@@ -26,6 +26,31 @@ export const KEY_REFUSALS_KEY = "model-key-refusals";
 /** The most of a provider's words kept: its first sentence or two, as the harness was sent them. */
 export const REFUSAL_WORDS_MAX = 300;
 
+/** The fewest characters of a held value's start that words cut at the limit lose (runnerWords): fewer is no secret. */
+const PARTIAL_MIN = 4;
+
+/** A run's process's words as its runner keeps them (run-child-host.ts `keyHeard`): cut by what the runner holds, which
+ *  the process did not hold. The process cut its words at REFUSAL_WORDS_MAX before it could know them for a secret, so a
+ *  secret that crossed that point reached the runner in part, which the cut (whole values, each also split by blanks)
+ *  would miss. Words that came at the limit first lose their last word, the one the limit split, and then any end that
+ *  could begin a value the runner holds, blanks aside. */
+export function runnerWords(words: string, cut: ((text: string) => string) & { readonly heldValues?: () => readonly string[] }): string {
+  let said = words;
+  if (words.length >= REFUSAL_WORDS_MAX) {
+    said = words.replace(/\S*$/, "").trimEnd();
+    const held = (cut.heldValues?.() ?? []).map((value) => value.replace(/\s+/g, "")).filter((value) => value.length >= PARTIAL_MIN);
+    // The earliest such end, so the most of it goes: a run of text that begins a held value, its blanks dropped.
+    for (let at = 0; at < said.length; at++) {
+      const end = said.slice(at).replace(/\s+/g, "");
+      if (end.length >= PARTIAL_MIN && held.some((value) => value.startsWith(end))) {
+        said = said.slice(0, at).trimEnd();
+        break;
+      }
+    }
+  }
+  return cut(said).slice(0, REFUSAL_WORDS_MAX);
+}
+
 export type RefusalKind = "refused" | "no_credit";
 /** A key's latest refusal as GET /v2/settings/tool-keys gives it: what the provider said (`kind`, its `status`, its
  *  `words`), when, and on which run's request. */

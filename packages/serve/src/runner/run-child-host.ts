@@ -42,7 +42,7 @@ import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
-import { storeSecrets } from "./store-secrets.js";
+import { holdStored, storeSecrets } from "./store-secrets.js";
 import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
@@ -113,7 +113,7 @@ import { agentsShut, attachedIn, type RunComputer, runTools, type RunTools } fro
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
-import { heardOf, keyRefusalsWriter } from "../key-refusals.js";
+import { heardOf, keyRefusalsWriter, runnerWords } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 
@@ -1544,6 +1544,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const read = readLaunchBody((await deps.store.runs.launch(claim.runId)).body);
         const launch = read && launchOnItsDisk(read);
         if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
+        // Every secret the server keeps sealed held by the runner's one redactor before the run's process starts, as a claim
+        // run in the runner holds them (adapter-run-spec.ts, workflow-spec.ts): the process holds none of them, so the words
+        // it tells this runner for the server to show (a key's refusal, its log lines) are cut here.
+        await holdStored(cut, deps.store, deps.sealKey, deps.data);
         const revisionRow = await deps.store.agents.revision(runRow.revisionId);
         if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
@@ -1728,7 +1732,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // the claim's own run, a known key's and in those fields alone (heardOf), never a row the process names.
                 const said = heardOf(args[0], args[1]);
                 if (!said) throw new ClaimRefused("a run's process told its runner a key's refusal it may not say");
-                return void keyHeard(said.key, said.heard);
+                // Its words cut by what this runner holds (runnerWords): the run's process holds none of the server's sealed
+                // secrets, so it cannot cut them itself.
+                return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);

@@ -19,7 +19,7 @@ const CREDIT = "Your credit balance is too low to access the Anthropic API. Plea
 
 /** Anthropic on loopback: its key check (GET /v1/models) always 200; a message answers as `mode.now` says: `credit` (the
  *  400 Anthropic gives an organization out of credit), `revoked` (a 401 that echoes the key back), `bare` (a 401 with
- *  no body), `held` (the credit 400 once `mode.held.released` settles, each key it was sent kept in `mode.held.sent`,
+ *  no body), `echo` (a 401 whose words echo `mode.echo`, another secret the server keeps, after `mode.pad`, split by a blank after `mode.split` characters), `held` (the credit 400 once `mode.held.released` settles, each key it was sent kept in `mode.held.sent`,
  *  `mode.held.arrived` called as each comes), or `ok` (a text). */
 async function anthropic(t) {
   const mode = { now: "ok" };
@@ -39,6 +39,7 @@ async function anthropic(t) {
       }
       if (mode.now === "credit") return credit();
       if (mode.now === "revoked") return json(401, { type: "error", error: { type: "authentication_error", message: `invalid x-api-key ${req.headers["x-api-key"]}` } });
+      if (mode.now === "echo") return json(401, { type: "error", error: { type: "authentication_error", message: `invalid x-api-key; this organization also uses ${mode.pad ?? ""}${mode.split ? `${mode.echo.slice(0, mode.split)} ${mode.echo.slice(mode.split)}` : mode.echo}` } });
       if (mode.now === "bare") { res.writeHead(401); return void res.end(); }
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
@@ -164,6 +165,54 @@ test("a workflow's model node on the saved key, and a pi run in a run's own proc
     const refusal = (await anthropicRow(api, (row) => row.run_refusal !== null)).run_refusal;
     assert.deepEqual([refusal?.kind, refusal?.status, refusal?.words, refusal?.run_id], ["no_credit", 400, CREDIT, drained.runId], JSON.stringify(refusal));
   });
+});
+
+test("a provider's refusal that echoes another secret the server keeps reads in Settings with that secret cut, from a workflow's model node and from a pi run in a run's own process", { timeout: 180_000 }, async (t) => {
+  // A secret the server keeps sealed that is neither the route's key nor a header the proxy adds: the runner's redactor
+  // holds it, so the words kept for Settings carry it no more than a run's journal would.
+  const other = `not-a-secret-openai-${process.pid}-${Date.now()}`;
+  const echoing = async (t, options, pad, split) => {
+    const server = await onSavedKey(t, options);
+    server.standIn.mode.pad = pad;
+    server.standIn.mode.split = split;
+    // OpenAI's key is saved unchecked (key-check.ts NOT_CHECKED), so the save reaches no network.
+    await answered(server.api("PUT", "/settings/tool-keys/openai", { values: { OPENAI_API_KEY: other } }), 204);
+    server.standIn.mode.now = "echo";
+    server.standIn.mode.echo = other;
+    return server;
+  };
+  const cut = (refusal) => {
+    assert.deepEqual([refusal?.kind, refusal?.status], ["refused", 401], JSON.stringify(refusal));
+    assert.ok(refusal.words.startsWith("invalid x-api-key; this organization also uses "), `the provider's words are kept: ${refusal.words}`);
+    // No part of it either: its first characters are already one no other secret shares.
+    assert.ok(!refusal.words.includes(other.slice(0, 16)), `the other secret is cut: ${refusal.words}`);
+  };
+  await t.test("a workflow's model node", async (t) => {
+    const { api } = await echoing(t);
+    await answered(api("POST", "/agents", flowAgent("flow-on-key", answerFlow())), 201);
+    const flow = await ran(api, "flow-on-key", { question: "What is six times seven?" });
+    assert.notEqual(flow.status, "completed");
+    cut((await anthropicRow(api, (row) => row.run_refusal?.run_id === flow.runId)).run_refusal);
+  });
+  await t.test("a pi run in its own process", async (t) => {
+    const { api } = await echoing(t, { childRuns: {} });
+    const refused = await ran(api, "on-key", { content: "Report." });
+    assert.equal(refused.status, "failed");
+    cut((await anthropicRow(api, (row) => row.run_refusal?.run_id === refused.runId)).run_refusal);
+  });
+  // The words are kept to 300 characters. A secret that crosses the 300th is cut whole, never kept in part: a run's
+  // process cuts its words to 300 before its runner, which holds the secret, sees them.
+  const across = "and also ".repeat(25); // the secret then starts at character 273
+  // Split by a blank, which the redactor still reads as the secret, the limit falls in its second part.
+  for (const [name, options, split] of [["a workflow's model node", undefined], ["a pi run in its own process", { childRuns: {} }], ["a pi run in its own process", { childRuns: {} }, 20]]) {
+    await t.test(`${name}, the secret crossing the 300th character${split ? ", split by a blank" : ""}`, async (t) => {
+      const { api } = await echoing(t, options, across, split);
+      if (!options) await answered(api("POST", "/agents", flowAgent("flow-on-key", answerFlow())), 201);
+      const refused = options ? await ran(api, "on-key", { content: "Report." }) : await ran(api, "flow-on-key", { question: "What is six times seven?" });
+      assert.notEqual(refused.status, "completed");
+      cut((await anthropicRow(api, (row) => row.run_refusal?.run_id === refused.runId)).run_refusal);
+    });
+  }
 });
 
 test("a run claimed before its key was saved again keeps sending the key it opened: its refusal is of that key and never shows on the new one, and a run claimed after the save is shown", { timeout: 180_000 }, async (t) => {
