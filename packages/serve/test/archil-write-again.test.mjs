@@ -1,9 +1,11 @@
 // A write to Archil that fails, at a run's start (uploads-archil.ts place: its files copied into its folder) or at an
 // upload (/v2/files: the bytes and record on the uploads disk). Staging showed these fail together for about a minute
-// after a few hundred MiB were written, each saying only "Archil answered with an error", with nothing in the log but
-// the WorkspaceError. Here:
+// after a few hundred MiB were written, each saying only "Archil answered with an error", and the log line under each
+// said only "fetch failed": Archil never answered. Here:
 // - the runner log line of a failed write carries all Archil answered (workspace/archil-again.ts archilAnswer): its
-//   status, S3 code, request id and body, or for a call that got no answer the cause under undici's "fetch failed";
+//   status, S3 code, request id and body, or for a call that got no answer the cause under undici's "fetch failed"
+//   with its code; and how long the call ran;
+// - a call Archil never answered says so ("Archil didn't answer ... (<code>)"), never "answered with an error";
 // - a write that got no answer, or a 429 or 5xx, is made again on a backoff (archilAgain, againAfter): a start's copy
 //   until its 45 s deadline, letting its copy slot go while it waits; an upload's write for UPLOAD_WRITE_BUDGET_MS. A 4xx
 //   is never tried again.
@@ -33,7 +35,8 @@ const DISK = "dsk-0000000000000001";
 const FAKE_ARCHIL = "fake-test-key-archil-unit-01";
 
 /** A loopback S3 endpoint and control plane for disk DISK, in memory, plain PUTs only. `fault(n)` decides the n-th PUT
- *  (from 1): "reset" drops its connection before any answer, an { status, body } answers that, undefined stores it. */
+ *  (from 1): "reset" drops its connection before any answer, an { status, body, headers } answers that, undefined
+ *  stores it. */
 async function s3(t, fault = () => undefined) {
   const objects = new Map();
   let puts = 0;
@@ -50,7 +53,7 @@ async function s3(t, fault = () => undefined) {
       if (request.method !== "PUT") { response.writeHead(405); return response.end(); }
       const said = fault(++puts);
       if (said === "reset") return response.socket.destroy();
-      if (said) { response.writeHead(said.status, { "content-type": "application/xml" }); return response.end(said.body); }
+      if (said) { response.writeHead(said.status, { "content-type": "application/xml", ...said.headers }); return response.end(said.body); }
       objects.set(key, Buffer.concat(chunks));
       response.writeHead(200, { etag: '"one"' });
       response.end();
@@ -80,21 +83,33 @@ test("a write Archil refused logs all it answered on the runner log, under no ru
   const line = lines.find((one) => one.includes("files: other:"));
   assert.ok(line, JSON.stringify(lines));
   assert.match(line, /run \(unknown\) files: other: write "f1\/file\.json": ArchilS3Error: S3 PutObject failed: 400 InvalidArgument/);
-  assert.match(line, /\| status 400 \| code InvalidArgument \| request id req-7 \| body <\?xml .*<Code>InvalidArgument<\/Code>/);
+  assert.match(line, /\| status 400 \| code InvalidArgument \| request id req-7 \| body <\?xml .*<Code>InvalidArgument<\/Code>.* \| after \d+ ms$/);
 });
 
-test("a write that got no answer logs the cause under undici's \"fetch failed\", and is worth another try", async (t) => {
+test("a write that got no answer says Archil didn't answer, with the cause's code; its log line has the cause under undici's \"fetch failed\" and how long it ran; it is worth another try", async (t) => {
   const lines = runnerLines(t);
   // The SDK tries a PUT 4 times (3 retries): every one is reset.
   const { disk, puts } = await s3(t, () => "reset");
   const ws = archilWorkspace(disk, "runs/r1/work", { tell: { runId: "r1", log: (line) => lines.push(line) } });
   const error = await ws.write("inputs/head-smoke3.tar", Buffer.alloc(1024, 0x61)).then(() => undefined, (failure) => failure);
-  assert.ok(error instanceof WorkspaceError && /Archil answered with an error/.test(error.message), String(error));
+  assert.ok(error instanceof WorkspaceError, String(error));
+  assert.match(error.message, /Archil didn't answer: the connection failed before any reply \((?:UND_ERR_|E)[A-Z_]+\)\. Try again in a minute\.$/);
+  assert.doesNotMatch(error.message, /answered with an error/);
   assert.equal(puts(), 4, "the SDK's own tries");
-  const line = lines.find((one) => one.startsWith("run r1 files: other:"));
+  const line = lines.find((one) => one.startsWith("run r1 files: down:"));
   assert.ok(line, JSON.stringify(lines));
-  assert.match(line, /write "inputs\/head-smoke3\.tar": TypeError: fetch failed <- \w+: .* \| code [A-Z_]+/, "the cause under fetch failed, with its code");
+  assert.match(line, /write "inputs\/head-smoke3\.tar": TypeError: fetch failed \| after \d+ ms <- \w+: .* \| code [A-Z_]+/, "the cause under fetch failed, with its code, and how long it ran");
   assert.equal(archilAgain(error), true);
+});
+
+test("a call of serve's own that Archil answered with a Retry-After keeps it: logged, and the next try waits at least that long", async (t) => {
+  // createObject is serve's own conditional PUT (not the SDK's), so its answer's headers are there to read.
+  const slowDown = { status: 503, headers: { "retry-after": "7", "x-amz-request-id": "req-9" }, body: "<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>" };
+  const { disk } = await s3(t, () => slowDown);
+  const error = await disk.createObject("files/f2/file.json", Buffer.from("{}")).then(() => undefined, (failure) => failure);
+  assert.ok(error, "it failed");
+  assert.match(archilAnswer(error), /S3CallError: S3 PutObject \(If-None-Match: \*\) failed: 503 SlowDown .*\| status 503 \| code SlowDown \| request id req-9 \| retry-after 7000 ms \| body <Error><Code>SlowDown/);
+  assert.equal(againAfter(error, 1, { baseMs: 1_000, capMs: 8_000 }), 7_000);
 });
 
 test("archilAgain: no answer, a 429 or a 5xx is tried again; a 4xx, a held folder, a disk not there, a file not there, or a failure with no network sign is not", () => {
@@ -115,6 +130,8 @@ test("archilAgain: no answer, a 429 or a 5xx is tried again; a 4xx, a held folde
   assert.equal(archilAgain(new WorkspaceError("NOT_FOUND", "\"x\" is not there", { path: "x" })), false, "not UNAVAILABLE");
   assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => againAfter(unavailable(status(503)), n, { baseMs: 1_000, capMs: 8_000 })), [1_000, 2_000, 4_000, 8_000, 8_000, 8_000], "doubling, capped");
   assert.equal(againAfter(unavailable(status(400)), 1, { baseMs: 1_000, capMs: 8_000 }), undefined);
+  assert.equal(againAfter(unavailable(Object.assign(status(503, "SlowDown"), { retryAfterMs: 5_000 })), 1, { baseMs: 1_000, capMs: 8_000 }), 5_000, "a Retry-After longer than the pause is honoured");
+  assert.equal(againAfter(unavailable(Object.assign(status(503, "SlowDown"), { retryAfterMs: 200 })), 2, { baseMs: 1_000, capMs: 8_000 }), 2_000, "a shorter one does not shorten it");
   assert.match(archilAnswer(unavailable(new TypeError("fetch failed", { cause: reset }))), /^TypeError: fetch failed <- Error: Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM \| code ERR_HTTP2_STREAM_ERROR$/, "serve's own words left out");
 });
 
@@ -200,12 +217,12 @@ test("a copy Archil refused with a 4xx is not tried again", async (t) => {
   assert.equal(putsOf("inputs/wheels/triton.whl.02.part"), 1, "one try");
 });
 
-test("a copy whose next try would start past the deadline refuses the start then, in Archil's words, not as late", async (t) => {
+test("a copy whose next try would start past the deadline refuses the start then, saying Archil didn't answer and how, not as late", async (t) => {
   runnerLines(t);
   const { files, failing, launch, inputs, putsOf } = await mode2(t, { placeTimeoutMs: 2_000, backoff: { baseMs: 5_000, capMs: 5_000 } });
   failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? resetStream() : undefined);
   const at = Date.now();
-  await assert.rejects(files.place("run-late", "agent-late", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed" && /Archil answered with an error/.test(error.message) && !/took longer/.test(error.message));
+  await assert.rejects(files.place("run-late", "agent-late", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed" && /Archil didn't answer: the connection failed before any reply \(ERR_HTTP2_STREAM_ERROR\)/.test(error.message) && !/took longer/.test(error.message));
   assert.ok(Date.now() - at < 1_500, `refused at once (${Date.now() - at} ms)`);
   assert.equal(putsOf("inputs/wheels/triton.whl.02.part"), 1, "no try that could not finish in time");
   assert.deepEqual(inputs("run-late"), [], "nothing left");
@@ -227,7 +244,7 @@ test("a file waiting for its next try stops once another file has failed the cop
   assert.deepEqual(inputs("run-both"), [], "nothing left");
 });
 
-test("an upload whose bytes got no answer twice is written again on the backoff and is ready; a 4xx is not tried again; a failure past the budget is the upload's", async (t) => {
+test("an upload whose bytes got no answer twice is written again on the backoff and is ready; a 4xx is not tried again; no answer past the budget fails the upload saying Archil didn't answer, with the cause's code", async (t) => {
   runnerLines(t);
   const { uploads, failing, putsOf } = await mode2(t, { backoff: { baseMs: 100, capMs: 100 }, uploadWriteBudgetMs: 450 });
   // Sent in one call (POST /v2/files with the body): its bytes, then its record.
@@ -244,7 +261,7 @@ test("an upload whose bytes got no answer twice is written again on the backoff 
   const before = putsOf("/bytes");
   failing.fail = (key) => (key.endsWith("/bytes") ? resetStream() : undefined);
   const at = Date.now();
-  await assert.rejects((await uploads.take(new URLSearchParams({ path: "never.bin" }), "application/octet-stream", [Buffer.from("x")])).commit(), (error) => error instanceof WorkspaceError && /Archil answered with an error/.test(error.message));
+  await assert.rejects((await uploads.take(new URLSearchParams({ path: "never.bin" }), "application/octet-stream", [Buffer.from("x")])).commit(), (error) => error instanceof WorkspaceError && /Archil didn't answer: the connection failed before any reply \(ERR_HTTP2_STREAM_ERROR\)/.test(error.message));
   assert.ok(Date.now() - at < 1_000, `within its budget (${Date.now() - at} ms)`);
   assert.ok(putsOf("/bytes") - before >= 3, `tried again within the budget (${putsOf("/bytes") - before})`);
 });

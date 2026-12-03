@@ -59,7 +59,7 @@ import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, providerErrorWords, type ProviderTell } from "./provider-error-words.js";
-import { archilAnswer } from "./archil-again.js";
+import { archilAnswer, noAnswerCode } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -162,6 +162,10 @@ class FolderNotMade extends Error {
   }
 }
 
+/** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
+ *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). */
+export const noAnswerWords = (code: string): string => `Archil didn't answer: the connection failed before any reply (${code}). Try again in a minute.`;
+
 /** Where the disk's failures are said: Archil's disk, the run's files (provider-error-words.ts). */
 const DISK_AT = { provider: "Archil", kind: "disk", site: "files" } as const;
 /** Where a workspace made with no run's tell (a test's, a tool's) logs Archil's words. */
@@ -206,7 +210,9 @@ function failed(error: unknown, path: string, what: string, tell: ProviderTell):
   if (status === 404 && !(error instanceof ArchilDiskMissing)) return new WorkspaceError("NOT_FOUND", `${show(path)} is not there (${what})`, at);
   if (status === 413 || (error as { code?: unknown })?.code === "EntityTooLarge") return new WorkspaceError("TOO_LARGE", `${what} ${show(path)}: more than the disk takes in one call`, at);
   // A disk gone at Archil is the machine gone: its own words say so, and no status does.
-  const said = providerErrorWords(error instanceof ArchilDiskMissing ? { code: "gone", message: error.message } : error, DISK_AT);
+  // A call Archil never answered is said as one (noAnswerWords), never as an answer that was an error.
+  const silent = noAnswerCode(error);
+  const said = silent !== undefined ? { class: "down" as const, words: noAnswerWords(silent) } : providerErrorWords(error instanceof ArchilDiskMissing ? { code: "gone", message: error.message } : error, DISK_AT);
   // The runner log gets all Archil answered (archil-again.ts archilAnswer): its status, code, request id and body, or
   // for a call that got no answer the cause under undici's "fetch failed".
   tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error)}`, tell.secrets));
