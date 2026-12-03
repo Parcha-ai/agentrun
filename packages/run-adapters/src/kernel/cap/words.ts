@@ -109,14 +109,15 @@ export function allowanceRefusal(cap: number, spent: number, held: number, room:
 export function unraisedRefusal(figures: RefusalFigures & { readonly step: NonNullable<RefusalFigures["step"]> }): string {
   const { name, holdUsd, basis } = figures.step;
   const room = figures.allowance;
-  const pool = room ? centsMoney(Math.max(0, room.poolLeftUsd)) : undefined;
+  // Left amounts below a cent say so (spentMoney), where the cap's own pause words round them to $0.
+  const pool = room ? spentMoney(Math.max(0, room.poolLeftUsd)) : undefined;
   const left = !room
     ? ""
     : room.provider === null
       ? ` (the run's remaining budget has ${pool} left)`
       : room.allowanceLeftUsd === null
         ? ` (${room.provider} has no allowance on this run, and the run's remaining budget has ${pool} left)`
-        : ` (${room.provider}'s allowance has ${centsMoney(Math.max(0, room.allowanceLeftUsd))} left and the run's remaining budget ${pool})`;
+        : ` (${room.provider}'s allowance has ${spentMoney(Math.max(0, room.allowanceLeftUsd))} left and the run's remaining budget ${pool})`;
   return `${SPEND_CAP_REACHED}: Not sent: ${name} could cost up to ${money(holdUsd)} (${basis}), more than this run has left for it${left}. Nothing was sent or charged, and this run's budget will not be raised: go on without ${name}.`;
 }
 

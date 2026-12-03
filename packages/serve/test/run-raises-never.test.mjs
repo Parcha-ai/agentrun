@@ -178,7 +178,7 @@ test("raises never on a served run: a fal job past fal's allowance and the pool 
   const [answered] = rows.filter((row) => row.kind === "tool_result" && row.tool_name === RUN_MODEL);
   assert.equal(answered?.tool_status, "failed", JSON.stringify(answered));
   assert.match(answered.tool_result_preview, /^spend_cap_reached: Not sent: mcp:fal\/run_model could cost up to \$0\.50 \(fal's price for fal-ai\/flux\/schnell: /, "the refusal the agent read");
-  assert.match(answered.tool_result_preview, /more than this run has left for it \(fal's allowance has \$0 left and the run's remaining budget \$0\.01\)\. Nothing was sent or charged, and this run's budget will not be raised: go on without mcp:fal\/run_model\.$/);
+  assert.match(answered.tool_result_preview, /more than this run has left for it \(fal's allowance has less than a cent left and the run's remaining budget \$0\.01\)\. Nothing was sent or charged, and this run's budget will not be raised: go on without mcp:fal\/run_model\.$/);
   assert.equal(rows.at(-1)?.kind === "usage" ? rows.at(-2)?.kind : rows.at(-1)?.kind, "final_answer", "the agent answered after it");
   assert.doesNotMatch(said, /Raise the cap/);
   assert.equal(view.cost.tools_usd ?? 0, 0, "nothing charged for the job");
