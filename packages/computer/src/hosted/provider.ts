@@ -1811,15 +1811,15 @@ export class HostedProvider implements ComputerProvider {
 			const probe = await this.#probe(connection, name, signal);
 			return probe.ok ? ok({ drift: probeNetworkDrift(probe.value), probe: probe.value }) : probe;
 		}
-		const probe = await this.#probe(connection, name, signal, [...this.#probeTargets, EGRESS_RELAY]);
+		// The proxy's policy is read beside the probe, and held to the form after it, as when it was read after.
+		const { helloMs } = this.#timeouts;
+		const [probe, policy] = await Promise.all([this.#probe(connection, name, signal, [...this.#probeTargets, EGRESS_RELAY]), connection.client.call("files.read", { path: EGRESS_POLICY }, { signal: bounded(helloMs, signal) })]);
 		if (!probe.ok) return probe;
 		const form = formOf(network);
 		const drift: string[] = [];
 		const direct = probe.value.reached.filter((target) => target !== EGRESS_RELAY);
 		if (direct.length > 0) drift.push(`network: declared ${form} through the egress proxy alone, read back a direct answer from ${direct.join(", ")}`);
 		if (!probe.value.reached.includes(EGRESS_RELAY)) drift.push(`network: declared ${form} through the egress proxy, and init's relay at ${EGRESS_RELAY} did not answer from inside`);
-		const { helloMs } = this.#timeouts;
-		const policy = await connection.client.call("files.read", { path: EGRESS_POLICY }, { signal: bounded(helloMs, signal) });
 		if (!policy.ok) {
 			if (policy.error.code === "aborted") return signal?.aborted ? this.#fail("aborted", `reading ${EGRESS_POLICY} in ${name} was aborted`) : this.#fail("timeout", `reading ${EGRESS_POLICY} in ${name} did not answer within ${seconds(helloMs)}`);
 			drift.push(`network: declared ${form}, and the egress proxy's policy ${EGRESS_POLICY} could not be read: ${policy.error.message}`);
