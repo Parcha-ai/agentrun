@@ -10,7 +10,7 @@
 // line (a runner's lines carry its prefix), so a step began `ms` before `at`. Offsets are from the start of the run's
 // `run.create` (its earliest step's when the log has no create), and steps are ordered by their start, then their end.
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../../scripts/is-main.mjs";
 
 const MARK = /(?:^|\s)at=(\S+) event=step(?=\s|$)(.*)$/;
 const FIELD = /([A-Za-z_][\w.]*)=("[^"]*"|\S*)/g;
@@ -85,4 +85,4 @@ function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = main(process.argv.slice(2));
+if (isMain(import.meta)) process.exitCode = main(process.argv.slice(2));
