@@ -2483,6 +2483,12 @@ class SqliteStore implements Store {
         const row = await db.get<{ sealed: Uint8Array }>("SELECT sealed FROM sealed_keys WHERE name = ?", name);
         return row === undefined ? undefined : Uint8Array.from(row.sealed);
       },
+      getMany: async (names) => {
+        const asked = [...new Set(names)];
+        if (asked.length === 0) return new Map();
+        const rows = await db.all<{ name: string; sealed: Uint8Array }>(`SELECT name, sealed FROM sealed_keys WHERE name IN (${asked.map(() => "?").join(", ")})`, ...asked);
+        return new Map(rows.map((row) => [row.name, Uint8Array.from(row.sealed)]));
+      },
       put: async (name, sealed) => {
         await db.write([{ sql: "INSERT INTO sealed_keys (name, sealed, updated_at) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at", params: [name, sealed, now()] }]);
       },
