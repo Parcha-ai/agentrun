@@ -170,6 +170,12 @@ function realHost(dir, runId) {
   let said = "";
   events.stdout.on("data", (chunk) => (said += chunk));
   const destroyed = () => said.split("\n").filter(Boolean).map((nanos) => Number(BigInt(nanos) / 1_000_000n));
+  /** The volumes of the run's computers' names that Docker made with no label (watched): removed by name at the end. */
+  const watched = new Set();
+  const volume = async (name) => {
+    watched.add(name);
+    return (await run$(dockerBin, ["volume", "inspect", "--format", "{{.Name}}", name], { encoding: "utf8", timeout: 30_000 }).catch(() => ({ stdout: "" }))).stdout.trim() === name;
+  };
   const cleanup = async () => {
     front.killHeld();
     front.letGo();
@@ -178,8 +184,9 @@ function realHost(dir, runId) {
     if (ids.length > 0) await docker(["rm", "--force", "--volumes", ...ids]).catch(() => {});
     const volumes = (await docker(["volume", "ls", ...filter, "--format", "{{.Name}}"])).split("\n").filter(Boolean);
     if (volumes.length > 0) await docker(["volume", "rm", "--force", ...volumes]).catch(() => {});
+    for (const name of watched) if (await volume(name)) await docker(["volume", "rm", "--force", name]).catch(() => {});
   };
-  return { name: "real Docker", options: { docker: front.program, daemonPath, daemonCache: join(dir, "cache") }, front, left, destroyed, cleanup };
+  return { name: "real Docker", options: { docker: front.program, daemonPath, daemonCache: join(dir, "cache") }, front, left, volume, destroyed, cleanup };
 }
 
 /** The fake Docker host (computer/test/fake-docker.mjs) behind the wrapper: its containers and volumes are its state files. */
@@ -197,7 +204,8 @@ function fakeHost(dir, runId) {
     front.killHeld();
     front.letGo();
   };
-  return { name: "fake Docker", options: { ...fake.options, docker: front.program }, front, left, destroyed: () => [], cleanup };
+  const volume = async (name) => read("volumes.json").some((one) => one.Name === name);
+  return { name: "fake Docker", options: { ...fake.options, docker: front.program }, front, left, volume, destroyed: () => [], cleanup };
 }
 
 const HOSTS = [
@@ -413,6 +421,30 @@ for (const { name: hostName, make, skip } of HOSTS) {
     await run.teardown("lease lost (its create's removal failed)");
   });
 
+  test(`${hostName}: a runner killed mid-create whose docker run lands after the next claim began (its proxy and volume swept by then), completed by that claim, leaves no container and no volume of its computer's`, opts, async (t) => {
+    const run = await opened(t, make);
+    // runner-a dies held at its computer's docker run; that docker process lives on, as a CLI outlives its runner.
+    await run.lose("runner-a");
+    let open;
+    const gate = new Promise((resolve) => (open = resolve));
+    let asked = false;
+    const done = DONE();
+    await run.start("runner-b", { fetch: async (url, init) => ((asked = true), await gate, done(url, init)) });
+    await until(() => asked, "runner-b's claim began and asked its model");
+    // runner-a's docker run lands now: Docker makes its computer, and a volume for its mount where none is left.
+    run.host.front.letGo();
+    await until(() => !run.host.front.waiting(), "runner-a's docker run landed");
+    const computer = (await run.host.left()).map((one) => one.split("@")[0]).find((name) => /^computer-[0-9a-f]{12}$/.test(name));
+    assert.ok(computer, `runner-a's computer was made: ${JSON.stringify(await run.host.left())}`);
+    assert.equal(await run.host.volume(`${computer}-egress`), true, "Docker made a volume of its proxy's name for the computer's mount");
+    open();
+    const end = await run.theEnd();
+    assert.equal(end.status, "ended");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    assert.equal(await run.host.volume(`${computer}-egress`), false, "no volume of the computer's proxy's name is left, labelled or not");
+    await run.teardown("killed mid-create, its docker run landing late");
+  });
+
   test(`${hostName}: a run cancelled at its first claim while that claim's create is held leaves no container once its end is said`, opts, async (t) => {
     const run = await opened(t, make);
     await run.heldAt("runner-a");
@@ -440,27 +472,32 @@ for (const { name: hostName, make, skip } of HOSTS) {
 // its bound (the fake host alone: the failures are the wrapper's, whatever the daemon).
 const [FAKE] = HOSTS;
 
-test("fake Docker: a run's end whose leftover sweep fails twice asks again within its bound and removes the killed claim's proxy and volume", { timeout: 180_000 }, async (t) => {
+/** The run cancelled at its first claim (no claim before it, so no claim's start sweeps), its create held and cut off
+ *  there with its own removal of its proxy failing: the run's end is all that is left to remove it. */
+const cancelledLeavingItsProxy = async (run, options = {}) => {
+  await run.heldAt("runner-a", options);
+  run.host.front.failNextRm();
+  await sendCommand(run.server, run.runId, { kind: "cancel", body: {} });
+};
+
+test("fake Docker: a run's end whose leftover sweep fails twice asks again within its bound and removes the cut-off create's proxy", { timeout: 180_000 }, async (t) => {
   const run = await opened(t, FAKE.make);
-  await run.lose("runner-a");
-  // runner-b says it is done at once: no computer of its own, so its claim makes no sweep, and the run's end is the one.
   run.host.front.failSweeps(2);
-  await run.start("runner-b", { fetch: DONE() });
+  await cancelledLeavingItsProxy(run);
   const end = await run.theEnd();
-  assert.equal(end.status, "ended");
+  assert.equal(end.status, "cancelled");
   assert.equal(run.host.front.sweepsLeft(), 0, "both failing sweeps were asked");
   assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
-  assert.ok(run.logged.some((line) => /is over: removed what its claims left with no computer on docker, computer-[0-9a-f]{12}-egress, computer-[0-9a-f]{12}-egress \(volume\)$/.test(line)), `logged: ${JSON.stringify(run.logged)}`);
+  assert.ok(run.logged.some((line) => /is over: removed what its claims left with no computer on docker, computer-[0-9a-f]{12}-egress\b/.test(line)), `logged: ${JSON.stringify(run.logged)}`);
 });
 
 test("fake Docker: a run's end whose leftover sweep fails until its bound says so in the log, and the run's end stands", { timeout: 180_000 }, async (t) => {
   const run = await opened(t, FAKE.make);
-  await run.lose("runner-a");
   run.host.front.failSweeps(1_000_000);
-  await run.start("runner-b", { fetch: DONE(), endMs: 1_500 });
+  await cancelledLeavingItsProxy(run, { endMs: 1_500 });
   const end = await run.theEnd();
-  assert.equal(end.status, "ended");
+  assert.equal(end.status, "cancelled");
   assert.ok(run.host.front.sweepsLeft() < 1_000_000 - 1, "the sweep was asked more than once");
   assert.ok(run.logged.some((line) => /its computers could not be let go: on docker, .*is incomplete: .*could not remove what its claims left behind: .*the list failed.* \(asked until its bound\)$/.test(line)), `logged: ${JSON.stringify(run.logged)}`);
-  assert.deepEqual((await run.proxies()), ["1"], "the killed claim's proxy is left, said, for the janitor");
+  assert.deepEqual(await run.proxies(), ["1"], "the cut-off create's proxy is left, said, for the janitor");
 });

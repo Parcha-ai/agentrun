@@ -437,6 +437,10 @@ switch (args[0]) {
 			process.stderr.write("docker: Error response from daemon: failed to create task for container: OCI runtime create failed: the fake runtime refuses it\\n");
 			process.exit(125);
 		}
+		// A named volume the run mounts that is not there is made for it, with no label, as Docker 29 makes one.
+		const there = loadVolumes();
+		const absent = volumes.filter((v) => !there.some((one) => one.Name === v.src));
+		if (absent.length > 0) saveVolumes([...there, ...absent.map((v) => ({ Name: v.src, Labels: null, CreatedAt: new Date().toISOString().replace(/\\.\\d+Z$/, "Z"), Driver: "local" }))]);
 		commit(merge(made, config.patch), "computer");
 		break;
 	}

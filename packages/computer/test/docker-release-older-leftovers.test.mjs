@@ -79,6 +79,35 @@ test("claimsBelow is refused without the run's label, or with one that is not an
 	assert.deepEqual(calls(), []);
 });
 
+/** Computer `name` whose docker run landed after its cut-off create's proxy and volume were swept: Docker made a volume
+ *  of the proxy's name for its mount, with `labels` (none: null), and there is no proxy. */
+const landedLate = (name, labels, volumeLabels = null) => {
+	const made = allowed({ name, allow: ALLOW, labels, proxy: null });
+	return { containers: made.containers, volumes: [{ Name: proxyOf(name), Labels: volumeLabels, CreatedAt: new Date().toISOString(), Driver: "local" }] };
+};
+
+test("a computer whose docker run landed after its parts were swept: its delete removes the volume Docker made for its mount", async () => {
+	const { provider, names, volumeNames } = fakeDocker(seeded(landedLate(A1, labelsOf("run-a", 1))));
+	const done = await releaseOlder(provider, "run-a", 3);
+	assert.equal(done.ok, true, JSON.stringify(done));
+	assert.deepEqual(done.value.released.map((ref) => ref.name), [A1]);
+	assert.deepEqual([names(), volumeNames()], [[], []]);
+});
+
+test("a computer's delete never removes a volume of its proxy's name that carries a label it did not find, nor one it does not mount", async () => {
+	// A1 mounts a volume of its proxy's name that someone labelled; A2 mounts none (no network), and a volume of its
+	// proxy's name with no label is there anyway.
+	const other = landedLate(A1, labelsOf("run-a", 1), { "someone.else": "1" });
+	const bare = allowed({ name: A2, allow: ALLOW, labels: labelsOf("run-a", 2), proxy: null });
+	bare.containers[0].Mounts = bare.containers[0].Mounts.filter((mount) => mount.Name !== proxyOf(A2));
+	const { provider, names, volumeNames } = fakeDocker({ containers: [...other.containers, ...bare.containers], volumes: [...other.volumes, { Name: proxyOf(A2), Labels: null, CreatedAt: new Date().toISOString(), Driver: "local" }] });
+	const done = await releaseOlder(provider, "run-a", 3);
+	assert.equal(done.ok, true, JSON.stringify(done));
+	assert.deepEqual(done.value.released.map((ref) => ref.name).sort(), [A1, A2]);
+	assert.deepEqual(names(), []);
+	assert.deepEqual(volumeNames().sort(), [proxyOf(A1), proxyOf(A2)]);
+});
+
 test("a sweep that fails leaves releaseOlder incomplete, naming what it released and what it could not remove", async (t) => {
 	const fake = fakeDocker(seeded(young(A1, labelsOf("run-a", 1)), cutOff(A2, labelsOf("run-a", 2))));
 	// A docker in front of the fake one that fails the sweep's lists (by the egress label alone), as a daemon that errs.
