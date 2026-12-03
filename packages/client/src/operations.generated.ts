@@ -978,6 +978,11 @@ export type RunResult = {
   output: unknown;
   final_answer: string | null;
   output_error?: string;
+  cut?: {
+    reason: "output_limit";
+    output_tokens: number | null;
+    message: string;
+  };
 };
 
 export type CancelResult = {

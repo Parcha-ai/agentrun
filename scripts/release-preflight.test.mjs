@@ -166,6 +166,38 @@ test('a changed build cannot reuse previously verified package bytes', () => fix
   await writeFile(join(root, 'packages/dsl/dist/index.js'), 'export const fixture = false;\n');
   await assert.rejects(preflight(root), /Current package contents differ/);
 }));
+// The release's verify job publishes the merge queue's archives of the tag's tree as they are (release-prebuilt.mjs --trust): it built
+// nothing, so there is no build to repack. The tree the queue cut is the tag's instead, and the archives' changelogs are the fold's.
+const tree = 'a'.repeat(40);
+const queued = (root, options = {}) => releasePreflight(root, `v${version}`, { checkGit: false, npmView: published, queueVerified: tree, ...options });
+test('the queue\'s archives of this tree are released with no build to repack', () => fixture(async root => {
+  await writeFile(join(root, '.release/tree'), `${tree}\n`);
+  await rm(join(root, 'packages/dsl/dist'), { recursive: true });
+  const plan = await queued(root);
+  const receipt = JSON.parse(await readFile(join(root, '.release/verification.json'), 'utf8'));
+  assert.deepEqual(plan.packages.map(entry => entry.sha256), receipt.packages.filter(entry => plan.packages.some(planned => planned.name === entry.name)).map(entry => entry.sha256));
+  assert.equal(plan.queueVerified, tree);
+}));
+test('the queue\'s archives of another tree, or of none, are not released as this tag\'s', () => fixture(async root => {
+  await assert.rejects(queued(root), /The merge queue's archives name no tree/);
+  await writeFile(join(root, '.release/tree'), `${'b'.repeat(40)}\n`);
+  await assert.rejects(queued(root), /The merge queue cut the tree b{40}, not this tag's a{40}/);
+}));
+test('the queue\'s archives still carry the bytes it verified', () => fixture(async root => {
+  await writeFile(join(root, '.release/tree'), `${tree}\n`);
+  await writeFile(join(root, '.release/packages', `parcha-agentrun-dsl-${version}.tgz`), 'changed');
+  await assert.rejects(queued(root), /archive bytes changed/);
+}));
+test('a queue archive\'s changelog is the one this checkout folded', () => fixture(async root => {
+  await writeFile(join(root, '.release/tree'), `${tree}\n`);
+  await writeFile(join(root, 'packages/dsl/CHANGELOG.md'), '# Changelog\n\n## Unreleased\n\n## 0.0.1\n\n- Packed.\n');
+  await putJson(join(root, 'packages/dsl/package.json'), { ...manifest('dsl'), files: ['dist', 'CHANGELOG.md'] });
+  await recordPackages(root);
+  await writeFile(join(root, '.release/tree'), `${tree}\n`);
+  await queued(root);
+  await writeFile(join(root, 'packages/dsl/CHANGELOG.md'), '# Changelog\n\n## Unreleased\n\n## 0.0.1\n\n- Folded otherwise.\n');
+  await assert.rejects(queued(root), /@parcha\/agentrun-dsl's packed CHANGELOG.md is not this checkout's/);
+}));
 test('an added root notice must also be packed', () => fixture(async root => {
   await writeFile(join(root, 'NOTICE'), 'Example attribution\n');
   await assert.rejects(preflight(root), /NOTICE/);
@@ -601,13 +633,15 @@ test('a tag that carries no fragment needs a clean tree, as before', () => tagge
   await assert.rejects(checkReleaseTree(root, `v${version}`, version), /These changelogs are not the fold/);
 }));
 
-test('the release workflow folds what its tag carries after the daemon is built from the tagged tree, before it packs anything, and the preflight checks it after', () => {
+test('the release workflow folds what its tag carries first, before the queue\'s archives are checked against it and before anything is built or packed, and the preflight checks it after', () => {
   // The build, the fold and the checks are .github/actions/release-archives, run by the verify job or by the merge queue's run.
   const archives = readFileSync(new URL('../.github/actions/release-archives/action.yml', import.meta.url), 'utf8');
   const inArchives = text => { const index = archives.indexOf(text); assert.ok(index > 0, `the archives action runs ${text}`); return index; };
   const foldStep = inArchives('run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"');
-  // The daemon is built from the tree as tagged, before the fold edits it.
-  assert.ok(inArchives('run: pnpm --filter @parcha/agentrun-computer run build:daemon') < foldStep, 'after the daemon is built');
+  // The queue's archives are taken only when they pack this fold's changelogs (release-prebuilt.mjs --trust); nothing built reads
+  // a changelog, and the daemon's bytes are of its own source (computerd.json).
+  assert.ok(foldStep < inArchives('run: node scripts/release-prebuilt.mjs --trust'), 'before the queue\'s archives are checked');
+  assert.ok(foldStep < inArchives('run: pnpm run build'), 'before anything is built');
   assert.ok(foldStep < inArchives('run: pnpm run export:source'), 'before the source is exported');
   assert.ok(foldStep < inArchives('run: pnpm run verify:packages --console'), 'before the archives are packed and verified');
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');

@@ -14,14 +14,21 @@ import type { Compared, GraderReply } from "../learn/promote.js";
 // set once, by the loop's journal commit that applies it or by the runner's refusal, with `refused` its reason).
 export type { AlsoRow, Claim, Command, Journal };
 
-/** Why a run ends failed when the answer it would end on was cut at the model's output limit (stopReason "length"): the
- *  answer is unfinished, so the run never reads ended. `tokens`: what the cut answer used, when its harness says. */
+/** The words a subagent's cut answer is refused to its caller in (subagent.ts), and that a run cut at the model's output
+ *  limit failed in before such a run ended on its answer (cutNote): the answer is unfinished. `tokens`: what the cut
+ *  answer used, when its harness says. */
 export const cutAtLimit = (tokens?: number): string =>
   `the model stopped at its output limit${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` (${tokens} tokens)` : ""} before finishing its answer`;
 
-/** Why a run failed, kept on its end (EndData.stop) and served as its error's `details.reason`: the answer it would end on
- *  was cut at the model's output limit (loop.ts cutOf `limit`), read from the answer's stop, never from the words. */
+/** That the answer a run ended on was cut at the model's output limit (loop.ts cutOf `limit`), read from the answer's stop,
+ *  never from words: kept on its end (EndData.stop) and served as its result's `cut.reason`. A run that failed on such an
+ *  answer before cut answers ended runs serves it as its error's `details.reason`. */
 export const OUTPUT_LIMIT = "output_limit";
+
+/** What a run's read says of the answer it ended on when the model's output limit cut it (result.cut's message):
+ *  `tokens`, what the cut answer used, when its harness says. */
+export const cutNote = (tokens?: number): string =>
+  `The answer was cut at the model's output limit${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` (${tokens} tokens)` : ""}.`;
 
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
