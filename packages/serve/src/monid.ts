@@ -329,7 +329,17 @@ function inputSchema(input: unknown): Json {
 
 /** Why a save's monid grants cannot be pinned, each by its grant; or the pin, with a warning for each endpoint priced by
  *  usage it holds (`warnings`, by the grant that named it or its wildcard: the save's warnings). */
-type MonidPinOutcome = { pin: MonidPinBody; warnings: { tool: string; message: string }[] } | { refused: { tool: string; message: string }[] };
+type MonidPinOutcome = { pin: MonidPinBody; warnings: { tool: string; message: string }[] } | { refused: MonidRefusal[] };
+/** Why a save could not pin a monid grant, in words; `unread` when only because monid's listing could not be read then
+ *  (MONID_UNREAD): the same save sent again may pin it. */
+export type MonidRefusal = { tool: string; message: string; unread?: true };
+/** The field reason of a grant refused only because its read got no answer it could use now: monid out of reach, no
+ *  answer in time (the save's, a request's, monid's hold on the key), 408, 429 or a 5xx. Any other refusal (monid
+ *  refusing the key, 401; the wallet, 402; the endpoint, 403 or another 4xx; an endpoint monid does not list) is
+ *  `not_an_option`: sending the same save again does not help. */
+export const MONID_UNREAD = "unread";
+/** Whether a read that answered `status` (none: never answered) may answer otherwise when read again. */
+const unreadStatus = (status: unknown) => typeof status !== "number" || status === 0 || status === 408 || status === 429 || status >= 500;
 
 /** When one server's saves may send a key's next read (monidReads). */
 export type MonidPace = {
@@ -354,16 +364,24 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
   let heldUntil = 0;
   return {
     async slot(end, sleep, signal, after = 0) {
-      const now = Date.now();
-      while (sends.length && sends[0]! <= now - windowMs) sends.shift();
-      // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
-      const at = Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
-      if (at >= end || signal?.aborted) return false;
-      let i = sends.length;
-      while (i > 0 && sends[i - 1]! > at) i--;
-      sends.splice(i, 0, at);
-      if (at > now) await sleep(at - now, signal);
-      return !signal?.aborted;
+      for (;;) {
+        const now = Date.now();
+        while (sends.length && sends[0]! <= now - windowMs) sends.shift();
+        // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
+        const at = Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
+        if (at >= end || signal?.aborted) return false;
+        let i = sends.length;
+        while (i > 0 && sends[i - 1]! > at) i--;
+        sends.splice(i, 0, at);
+        if (at > now) await sleep(at - now, signal);
+        // A hold that came while this read waited (another read's 429) moves it past the hold: its place is given back,
+        // and it waits again, or is not sent when the hold runs past its save's time.
+        if (!signal?.aborted && heldUntil <= at) return true;
+        const mine = sends.indexOf(at);
+        if (mine >= 0) sends.splice(mine, 1);
+        if (signal?.aborted) return false;
+        after = 0;
+      }
     },
     hold(ms) {
       heldUntil = Math.max(heldUntil, Date.now() + ms);
@@ -449,7 +467,7 @@ export async function pinMonid(grants: readonly string[], options: { key: string
 }
 
 /** The grants `reads` read against monid's listing into `pin`; why each that could not be is refused. */
-async function readPins(named: readonly { tool: string; parsed: ToolName }[], pin: Record<string, MonidPinBody[string]>, options: { key: string; fetch?: typeof fetch; signal?: AbortSignal; sleep?: MonidOptions["sleep"]; shared?: MonidReads; readsEnd: number }): Promise<{ tool: string; message: string }[]> {
+async function readPins(named: readonly { tool: string; parsed: ToolName }[], pin: Record<string, MonidPinBody[string]>, options: { key: string; fetch?: typeof fetch; signal?: AbortSignal; sleep?: MonidOptions["sleep"]; shared?: MonidReads; readsEnd: number }): Promise<MonidRefusal[]> {
   const { readsEnd } = options;
   // monid's own words, which a save's refusal returns to its caller: the key they were read with cut from them, in
   // every form a run's error is redacted of (key-refusal.ts redacted).
@@ -458,17 +476,17 @@ async function readPins(named: readonly { tool: string; parsed: ToolName }[], pi
   // The shared reads are told apart by a digest of the key they were read with, never the key.
   const keyId = createHash("sha256").update(key).digest("hex");
   const client = monidClient({ key, readsEnd, ...(options.fetch ? { fetch: options.fetch } : {}), ...(options.sleep ? { sleep: options.sleep } : {}), ...(options.shared ? { pace: paceOf(options.shared, keyId) } : {}) });
-  const refused: { tool: string; message: string }[] = [];
+  const refused: MonidRefusal[] = [];
   // Each endpoint to pin, by catalog name: each wildcard's provider's as monid lists them, then the grants' own.
   const wanted = new Map<string, { provider: string; endpoint: string }>();
   const providers = new Set(named.flatMap(({ parsed }) => (parsed.kind === "monid-provider" ? [parsed.provider] : [])));
   if (providers.size) {
     // Every provider's endpoints, every page, a bounded number of them: monid's listing is not filtered by provider.
-    const listing = await sharedRead(options.shared, `${keyId} listing`, async (): Promise<{ listed: Map<string, string[]> } | { error: string }> => {
+    const listing = await sharedRead(options.shared, `${keyId} listing`, async (): Promise<{ listed: Map<string, string[]> } | { error: string; status?: number }> => {
       const listed = new Map<string, string[]>();
       for (let cursor: string | undefined, page = 0; (page === 0 || cursor) && page < 500; page++) {
         const res = await client.endpoints(cursor, options.signal);
-        if (res.error !== undefined) return { error: res.error };
+        if (res.error !== undefined) return { error: res.error, ...(typeof res.status === "number" ? { status: res.status } : {}) };
         for (const item of Array.isArray(res.items) ? res.items : []) {
           if (isObject(item) && typeof item.provider === "string" && typeof item.endpoint === "string") {
             const endpoints = listed.get(item.provider) ?? [];
@@ -480,7 +498,7 @@ async function readPins(named: readonly { tool: string; parsed: ToolName }[], pi
       }
       return { listed };
     }, (answer) => "listed" in answer, readsEnd, () => ({ error: OUT_OF_TIME }));
-    if ("error" in listing) return named.map(({ tool }) => ({ tool, message: `${tool} could not be pinned: monid's listing could not be read (${said(listing.error)}).` }));
+    if ("error" in listing) return named.map(({ tool }) => ({ tool, message: `${tool} could not be pinned: monid's listing could not be read (${said(listing.error)}).`, ...(unreadStatus(listing.status) ? { unread: true as const } : {}) }));
     const { listed } = listing;
     for (const { tool, parsed } of named) {
       if (parsed.kind !== "monid-provider") continue;
@@ -498,7 +516,7 @@ async function readPins(named: readonly { tool: string; parsed: ToolName }[], pi
       const [tool, at] = next;
       const res = await sharedRead(options.shared, `${keyId} inspect ${JSON.stringify([at.provider, at.endpoint])}`, () => client.inspect(at, options.signal), (answer) => answer.error === undefined, readsEnd, (): MonidAnswer => ({ error: OUT_OF_TIME }), PIN_READ_MS);
       if (res.status === 404) refused.push({ tool, message: `monid lists no endpoint ${at.endpoint} of a provider ${at.provider}.` });
-      else if (res.error !== undefined) refused.push({ tool, message: `${tool} could not be pinned: monid's listing of it could not be read (${said(res.error)}).` });
+      else if (res.error !== undefined) refused.push({ tool, message: `${tool} could not be pinned: monid's listing of it could not be read (${said(res.error)}).`, ...(unreadStatus(res.status) ? { unread: true as const } : {}) });
       else pin[tool] = { description: [res.description, res.summary].find((said): said is string => typeof said === "string" && said.trim() !== "")?.trim() ?? `${at.provider} ${at.endpoint}, an endpoint of monid's.`, input: inputSchema(res.input), usd: fixedUsd(res.price) ?? null };
     }
   };

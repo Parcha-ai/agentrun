@@ -165,6 +165,19 @@ test("monid's error that echoes the key it was sent is refused at the save with 
   }
 });
 
+test("a save's 422 gives each monid grant it could not pin a reason: `unread` when monid could not be read then, `not_an_option` when it refused", async (t) => {
+  for (const [env, reason] of [[{ AGENTRUN_TEST_FAUX_MONID_DOWN: "1" }, "unread"], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "403" }, "not_an_option"], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "402" }, "not_an_option"], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "401" }, "not_an_option"]]) {
+    await t.test(JSON.stringify(env), async (t) => {
+      withEnv(t, { MONID_API_KEY: KEY, ...env });
+      const { api } = await serve(t, { fauxMonid: FAUX_MONID });
+      const saved = await api("POST", "/agents", agent("reasons", { tools: ["read", "monid:faux/person/enrich"] }));
+      assert.equal(saved.status, 422, JSON.stringify(saved.body));
+      assert.deepEqual(saved.body.error.fields.map(({ field, reason }) => [field, reason]), [["definition.tools[1]", reason]]);
+      assert.match(saved.body.error.fields[0].message, /^monid:faux\/person\/enrich could not be pinned: monid's listing of it could not be read \(/, "the words as before");
+    });
+  }
+});
+
 test("an endpoint whose input the agent's harness refuses is refused at the save, at the grant that names it, in words; another harness takes it", async (t) => {
   withEnv(t, { MONID_API_KEY: KEY });
   const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
