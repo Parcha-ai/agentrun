@@ -31,9 +31,9 @@ jobs:
     # (.github/actions/release-archives, stage pack), and keeps .release/ as release-archives-<tree>. What runs here is the
     # lockfile's (the build tools, installed with --ignore-scripts) and nothing resolved fresh from the registry: the clean consumer
     # installs, which do resolve from it, are release-smoke's, a job of its own that starts once these are kept, so nothing it runs is
-    # on the runner that made the bytes npm gets. No OIDC token is held here either: release-sign signs what this job kept. release.yml's verify job waits for both jobs
+    # on the runner that made the bytes npm gets. No OIDC token is held here either: release-sign signs what this job kept. release.yml's verify job waits for all three jobs
     # and takes the archives only when their tree is the tag's, the artifact is the one this job kept (by id, made before it ended,
-    # each file signed here), and the smoke passed on them (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one
+    # each file signed by release-sign), and the smoke passed on them (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one
     # since the last release has a fragment, the cut that releases it alone first is packed and kept too (release-cut.mjs --alone).
     # A commit with no fragment to release is not cut. Not a required check: a failure here costs a release the time to build, and
     # stops no merge. On a GitHub-hosted runner, as release.yml's verify job is, set up as it is (npm and the repository's pnpm from

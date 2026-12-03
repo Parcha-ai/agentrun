@@ -391,7 +391,7 @@ test('before anything is built, the action looks for the queue\'s archives and r
   assert.equal(trust.id, 'trust');
   assert.equal(trust.if, "steps.download-receipts.outcome == 'success'", 'only archives and receipts that downloaded whole');
   assert.equal(trust['continue-on-error'], undefined, 'it never fails: archives it can\'t check are trusted=false');
-  assert.deepEqual(trust.env, { GH_TOKEN: '${{ inputs.github-token }}', PREBUILT_REF: '${{ steps.find.outputs.prebuilt-ref }}' }, 'gh attestation verify reads the attestations, pinned to the queue run\'s ref');
+  assert.deepEqual(trust.env, { GH_TOKEN: '${{ inputs.github-token }}', PREBUILT_RUN: '${{ steps.find.outputs.prebuilt-run }}', PREBUILT_REF: '${{ steps.find.outputs.prebuilt-ref }}' }, 'the queue run\'s attestation, read once by its run id, and verified at the queue run\'s ref');
   const untrusted = "steps.trust.outputs.trusted != 'true'";
   const notSmoke = `${untrusted} && inputs.stage != 'smoke'`;
   assert.equal(archives.runs.steps[archiveStep(/^rm -rf \.release$/)].if, notSmoke, 'whatever is not trusted goes, a partial download too; the smoke stage\'s .release/ is the archives it smokes');
@@ -485,6 +485,10 @@ test('the merge queue\'s archives are made in a workflow of their own, where onl
 
 test('release-sign signs every archive, packed.json and the tree of each cut, as release-archives kept them, and runs nothing else', () => {
   const job = queue.jobs[SIGN_JOB];
+  // Exactly these keys: a container: or services: image would run beside the OIDC token, an env: or defaults: would reach the
+  // signing steps, and strategy: would sign more than once.
+  assert.deepEqual(Object.keys(job).sort(), ['if', 'needs', 'permissions', 'runs-on', 'steps', 'timeout-minutes']);
+  for (const step of job.steps) assert.deepEqual(Object.keys(step).filter(key => !['if', 'uses', 'with'].includes(key)), [], 'a step is an action, its inputs and when: no env:, run: or shell:');
   assert.equal(job.needs, JOB);
   assert.equal(job.if, "needs.release-archives.outputs.tree != ''", 'no cut, nothing to sign');
   assert.equal(job['runs-on'], 'ubuntu-latest', '--deny-self-hosted-runners: a GitHub-hosted runner');

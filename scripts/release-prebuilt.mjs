@@ -13,11 +13,12 @@
 // artifacts it checked, which the verify job downloads by id), or prebuilt=false and why, waiting up to n minutes (12 by default)
 // for the queue's jobs. It never fails a release: a lookup that cannot be read, or finds nothing, leaves the verify job to build,
 // check and verify the tag. The verify job runs it before it builds anything.
-//   node scripts/release-prebuilt.mjs --trust <receipt directory>   (GITHUB_REPOSITORY, GH_TOKEN, PREBUILT_REF, GITHUB_OUTPUT; the
-//   checkout is the tag, folded, with the queue's archives in .release/ and its receipts in the directory)
-// trusted=true when the smoke kept all four receipts and passed, both receipts name every package the release publishes at the
-// tag's version, each archive is the one they list (sha256), release-sign signed packed.json, the tree and each archive (gh
-// attestation verify: exactly release-archives.yml at the queue run's ref, of the tag's parent), each packs this checkout's folded changelog, and the tree the queue cut is the tag's:
+//   node scripts/release-prebuilt.mjs --trust <receipt directory>   (GITHUB_REPOSITORY, GH_TOKEN, PREBUILT_RUN, PREBUILT_REF,
+//   GITHUB_OUTPUT; the checkout is the tag, folded, with the queue's archives in .release/ and its receipts in the directory)
+// trusted=true when the smoke kept all four receipts, each as the release reads it, and passed, both receipts name every package
+// the release publishes at the tag's version, each archive is the one they list (sha256), release-sign signed packed.json, the
+// tree and each archive (gh attestation verify against the queue run's own attestation: exactly release-archives.yml at the queue
+// run's ref, of the tag's parent), each packs this checkout's folded changelog, and the tree the queue cut is the tag's:
 // the receipts join the archives in .release/, and the release publishes those bytes and builds nothing. Anything else is
 // trusted=false, and the job builds, checks and verifies the tag, as it did before the queue built any.
 //   node scripts/release-prebuilt.mjs --check-archive <directory>   (the checkout holds .release/ with the release plan)
@@ -25,10 +26,11 @@
 // the one the receipt verified, by sha256 (the plan's, the receipt's and the file's).
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import { getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
 
@@ -116,11 +118,36 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
   return { found: true, run, ref: `refs/heads/${branch}`, artifact: archives.artifact, receipt: receipt.artifact };
 }
 
-/** The arguments of `gh` that check `file` carries an attestation release-archives.yml signed in `repository`, in the merge queue run
- *  of `parent` on `ref`, on a GitHub-hosted runner. The certificate's identity is matched whole (--cert-identity: the workflow at
- *  that ref), not by --signer-workflow, which matches a prefix of it. */
-export const attestationArgs = ({ file, repository, parent, ref }) => [
+/**
+ * The Sigstore bundle of the attestation the merge queue run `run` (findPrebuilt's) made of the file whose sha256 is `digest`, or
+ * undefined when it made none. `api(path)` reads the repository's REST API once (`attestations/...`); a read that fails is tried
+ * once more, `wait()` after, and a second failure throws. A file that did not change between queue runs (most archives) is the same
+ * bytes in each, so its digest has an attestation per run: gh attestation verify fetching them all would check a policy against
+ * runs that are not this one. The run is read from the provenance, which gh does not check: it only picks which bundle gh checks,
+ * and gh checks it at the identity findPrebuilt and the tag give (attestationArgs), so another run's bundle is refused.
+ */
+export async function queueBundle({ repository, run, digest, api, wait = () => sleep(5_000) }) {
+  if (!/^\d+$/.test(String(run ?? '')) || !/^[\w.-]+\/[\w.-]+$/.test(String(repository ?? ''))) return undefined;
+  const path = `attestations/sha256:${digest}?per_page=100`;
+  let listed;
+  try { listed = await api(path); } catch { await wait(); listed = await api(path); }
+  const own = `https://github.com/${repository}/actions/runs/${run}/attempts/`;
+  for (const { bundle } of Array.isArray(listed?.attestations) ? listed.attestations : []) {
+    let statement;
+    try { statement = JSON.parse(Buffer.from(String(bundle?.dsseEnvelope?.payload ?? ''), 'base64').toString('utf8')); } catch { continue; }
+    const invocation = statement?.predicate?.runDetails?.metadata?.invocationId;
+    if (typeof invocation === 'string' && invocation.startsWith(own) && /^\d+$/.test(invocation.slice(own.length))) return bundle;
+  }
+  return undefined;
+}
+
+/** The arguments of `gh` that check `file` against `bundle` (the queue run's attestation, queueBundle's, on disk): one
+ *  release-archives.yml signed in `repository`, in the merge queue run of `parent` on `ref`, on a GitHub-hosted runner. The
+ *  certificate's identity is matched whole (--cert-identity: the workflow at that ref), not by --signer-workflow, which matches a
+ *  prefix of it. */
+export const attestationArgs = ({ file, repository, parent, ref, bundle }) => [
   'attestation', 'verify', file,
+  '--bundle', bundle,
   '--repo', repository,
   '--cert-identity', `https://github.com/${repository}/${WORKFLOW}@${ref}`,
   '--signer-digest', parent,
@@ -130,10 +157,12 @@ export const attestationArgs = ({ file, repository, parent, ref }) => [
 ];
 
 /** A check of a file's attestation (attestationArgs) by `run(command, args)`, which rejects when gh exits non-zero: true when gh
- *  verifies one, false otherwise, and false without asking when the repository, commit or ref is unknown. */
-export const attestedBy = ({ repository, parent, ref, run = promisify(execFile) }) => async file => {
-  if (!repository || !parent || !ref) return false;
-  try { await run('gh', attestationArgs({ file, repository, parent, ref }), { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 }); return true; } catch { return false; }
+ *  verifies it, else gh's last line of error (`gh: ...`, for the log), and false without asking when the repository, commit, ref or
+ *  bundle is unknown. gh runs once: nothing it reads is fetched (the bundle is on disk) but Sigstore's trust root. */
+export const attestedBy = ({ repository, parent, ref, bundle, run = promisify(execFile) }) => async file => {
+  if (!repository || !parent || !ref || !bundle) return false;
+  try { await run('gh', attestationArgs({ file, repository, parent, ref, bundle }), { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 }); return true; }
+  catch (error) { return `gh: ${String(error?.stderr ?? error?.message ?? '').trim().split('\n').at(-1).slice(0, 300) || `exit ${error?.code}`}`; }
 };
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -159,9 +188,16 @@ export async function trustArchives({ root, tree, packages, receipts, attested }
   const release = join(root, '.release');
   const receipt = readJson(join(receipts, 'verification.json'));
   if (receipt === undefined) return { trusted: false, reason: 'the queue\'s smoke left no readable verification.json' };
-  // The release reads each of them after this (the audit for its notes, the preflight): one missing would fail it with nothing built.
+  // The release reads each of them after this (the audit for its notes, the preflight): one missing, or one it can't read as it
+  // will, would fail it with nothing built.
   for (const file of RECEIPT_FILES) if (!existsSync(join(receipts, file))) return { trusted: false, reason: `the queue's smoke kept no ${file}` };
   if (receipt?.status !== 'passed' || !Array.isArray(receipt.packages) || !receipt.packages.length) return { trusted: false, reason: 'the queue\'s smoke of its archives did not pass' };
+  // The preflight compares npm-audit.json's counts with the verification's (checkReleaseAudit).
+  const audit = readJson(join(receipts, 'npm-audit.json'));
+  const counts = audit?.metadata?.vulnerabilities;
+  if (!counts || typeof counts !== 'object' || Array.isArray(counts) || !isDeepStrictEqual(counts, receipt.audit?.vulnerabilities)) return { trusted: false, reason: 'the queue\'s smoke kept an npm-audit.json that is not its verification\'s audit' };
+  if (!readFileSync(join(receipts, 'audit-advisories.md'), 'utf8').trim()) return { trusted: false, reason: 'the queue\'s smoke kept an empty audit-advisories.md' };
+  if (readJson(join(receipts, 'source-consumer.json'))?.status !== 'passed') return { trusted: false, reason: 'the queue\'s smoke kept a source-consumer.json of no source check that passed' };
   const kept = readJson(join(release, 'packed.json'));
   if (kept?.status !== 'packed' || !Array.isArray(kept.packages) || !kept.packages.length) return { trusted: false, reason: 'the queue\'s archives have no packed.json of a pack that finished' };
   let cut;
@@ -184,8 +220,8 @@ export async function trustArchives({ root, tree, packages, receipts, attested }
   // The first alone, so gh fetches Sigstore's trust root once before the rest share it.
   const check = file => Promise.resolve().then(() => attested(join(root, file))).catch(() => false);
   const checks = [await check(signed[0]), ...await Promise.all(signed.slice(1).map(check))];
-  const unsigned = signed.find((_, at) => checks[at] !== true);
-  if (unsigned !== undefined) return { trusted: false, reason: `the queue's sign job signed no ${unsigned}` };
+  const at = checks.findIndex(check => check !== true);
+  if (at >= 0) return { trusted: false, reason: `the queue's sign job signed no ${signed[at]}${typeof checks[at] === 'string' ? ` (${checks[at]})` : ''}` };
   // The fold runs on this runner: a fragment that reached the tag after the queue's cut is in this checkout's changelog and not in
   // the archive, and then this job builds the tag.
   for (const { name, directory } of packages) {
@@ -238,7 +274,23 @@ if (isMain(import.meta) && process.argv[2] === '--check-archive') {
     const { releasePackages, releasePackageNames } = await import('./release-preflight.mjs');
     const [root, receipts] = [process.cwd(), process.argv[3]];
     const version = directory => JSON.parse(readFileSync(join(root, 'packages', directory, 'package.json'), 'utf8')).version;
-    const attested = attestedBy({ repository: process.env.GITHUB_REPOSITORY, parent: parents.length === 1 ? parents[0] : '', ref: process.env.PREBUILT_REF });
+    const { GITHUB_REPOSITORY: repository, GH_TOKEN: token, PREBUILT_RUN: run, PREBUILT_REF: ref } = process.env;
+    // The queue run's attestation, read once (one try, then queueBundle's one retry): a 404 is a run that signed nothing.
+    const listOnce = async path => {
+      const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, { headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) });
+      if (response.status === 404) return { attestations: [] };
+      if (!response.ok) throw new Error(`GitHub answered ${response.status} for the attestations of packed.json`);
+      return response.json();
+    };
+    let attested;
+    try {
+      const bundle = await queueBundle({ repository, run, digest: sha256(readFileSync(join(root, '.release', 'packed.json'))), api: listOnce });
+      if (bundle) {
+        const file = join(mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'queue-bundle-')), 'bundle.json');
+        writeFileSync(file, JSON.stringify(bundle));
+        attested = attestedBy({ repository, parent: parents.length === 1 ? parents[0] : '', ref, bundle: file });
+      } else attested = async () => `the queue run ${run} made no attestation of it`;
+    } catch (error) { const why = `its attestations could not be read: ${error instanceof Error ? error.message : 'unknown error'}`; attested = async () => why; }
     said = await trustArchives({ root, tree, receipts, attested, packages: releasePackages.map(directory => ({ name: releasePackageNames[directory], directory, version: version(directory) })) });
     if (said.trusted) adoptReceipts({ root, receipts });
   } catch (error) { said = { trusted: false, reason: `the queue's archives could not be checked (${error instanceof Error ? error.message : 'unknown error'})` }; }
