@@ -747,9 +747,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   mark("child.reach", at);
   holds.logTo(log);
   at = stepNow();
-  // The server's Archil settings (below) need nothing of the run's reads: asked beside them, awaited where they are used.
-  const archilRead = loadArchilSettings(deps.store, deps.env);
-  archilRead.catch(() => undefined);
   // In a run's own process, its runner's claim read (AdapterSpecDeps.claimRead): no round trip.
   const { run: runRow, revision: revisionRow } = await runAndRevision(deps, claim.runId);
   if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
@@ -769,7 +766,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in this
   // claim's memory only); else Mode 1, the run's local folder. The same for the pi and the CLI spec.
-  const archilSettings = await archilRead;
+  const archilSettings = await loadArchilSettings(deps.store, deps.env);
   const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
   // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
   const noExec = noExecRegionOf(archilSettings);
