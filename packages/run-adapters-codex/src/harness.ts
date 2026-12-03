@@ -455,7 +455,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
     const resume = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
     // Settled before Codex starts (below): a host call the rollout left with no output gets one.
     let lines = resume ? restored : [];
-    let rolloutBytes = new TextEncoder().encode(rolloutText(lines));
+    // The restored rollout's length in bytes, where the tail starts. Its bytes are made only for the upload (rolloutFile), never
+    // kept: the drive's frame lives as long as the drive, and a long run's rollout would be held there a second time.
+    let rolloutLength = 0;
+    const rolloutFile = (): Uint8Array => {
+      const bytes = new TextEncoder().encode(rolloutText(lines));
+      rolloutLength = bytes.length;
+      return bytes;
+    };
 
     // Codex's key: the attach's model key, which the relay checks (its hash armed the relay; only the attach's processes may use it). Never a credential: the handler adds that.
     const key = machine.modelKey;
@@ -472,6 +479,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
     let poll: ReturnType<typeof setInterval> | undefined;
     let builtins: BuiltinCalls | undefined;
     const clamps = new Map<string, ReturnType<typeof setTimeout>>();
+    // What the drive hung on the session's signal, taken off when it ends: that signal outlives every drive, and a listener
+    // left on it would keep the drive's whole frame (its model proxy and the request it last sent, the rollout's lines)
+    // alive for the rest of the session, one more for each turn.
+    const unlisten: (() => void)[] = [];
     try {
       if (resume) {
         // Validate before the bridge can approve or dispatch another effect. Earlier versions could retain a synthetic
@@ -488,7 +499,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
           await journal.flush();
           lines = settled;
         });
-        rolloutBytes = new TextEncoder().encode(rolloutText(lines));
       }
       // The log wins: the VM's cache dirs are wiped, and CODEX_HOME rebuilt from the log.
       await machine.files.wipe();
@@ -512,7 +522,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       machine.configure?.(config);
       await machine.files.upload('codex-home', [
         { path: 'config.toml', bytes: new TextEncoder().encode(toToml(config)) },
-        ...(resume ? [{ path: resume.path, bytes: rolloutBytes }] : []),
+        ...(resume ? [{ path: resume.path, bytes: rolloutFile() }] : []),
       ]);
       proc = await machine.spawn({
         command: codex.command,
@@ -550,7 +560,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       const stopped = new Promise<never>((_, reject) => {
         const fail = () => reject(ctx.signal.reason ?? new Error('agentrun-harness-codex: the drive stopped'));
         if (ctx.signal.aborted) fail();
-        else ctx.signal.addEventListener('abort', fail, { once: true });
+        else {
+          ctx.signal.addEventListener('abort', fail, { once: true });
+          unlisten.push(() => ctx.signal.removeEventListener('abort', fail));
+        }
       });
       const lost = new Promise<never>((_, reject) => {
         const fail = () => reject(new Error("agentrun-harness-codex: the link to the session's sandbox was lost"));
@@ -938,7 +951,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       if (resume) {
         await guard(rpc.request('thread/resume', { threadId: resume.threadId, ...threadParams, excludeTurns: true }));
         threadId = resume.threadId;
-        tail = await machine.tail('codex-home', resume.path, { offset: rolloutBytes.length });
+        tail = await machine.tail('codex-home', resume.path, { offset: rolloutLength });
       } else {
         const started = await guard(
           rpc.request('thread/start', {
@@ -1152,6 +1165,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         await live(journal.flush());
       }
     } finally {
+      for (const off of unlisten) off();
       if (poll) clearInterval(poll);
       for (const t of clamps.values()) clearTimeout(t);
       tail?.close();

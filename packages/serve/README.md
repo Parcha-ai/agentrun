@@ -780,13 +780,14 @@ runner you start yourself).
 | Harness | Reserved per run | Measured per run |
 | --- | --- | --- |
 | pi | 128 MiB | up to 106 MB |
-| codex | 192 MiB | up to 143 MB |
+| codex | 256 MiB | up to 220 MB |
 | claude-agent | 288 MiB | up to 215 MB |
 | opencode | 704 MiB | up to 524 MB |
 
-The measure is a short task (write a file, read it back, answer) on a real server in a container of its own; the table
-in `src/harness.ts` says how it was taken. So a 512 MB instance holds 3 pi runs, 2 codex runs or 1 claude-agent run at
-once (or 1 codex and 1 pi), 1 GB holds 7, 4 or 3, and 8 GB 63, 42 or 28; an opencode run, OpenCode's own process with
+The measure is a short task (write a file, read it back, answer) on a real server in a container of its own, and for
+codex a long thread as well, whose app-server grows with it until Codex compacts it; the table in
+`src/harness-table.ts` says how each was taken. So a 512 MB instance holds 3 pi runs, 1 codex run or 1 claude-agent run
+at once (or 1 codex and 1 pi), 1 GB holds 7, 3 or 3, and 8 GB 63, 31 or 28; an opencode run, OpenCode's own process with
 it, needs a 1 GB instance for one and 2 GB for two. A runner holds runs by this memory and by `--max-runs` (below): it
 claims a waiting run only while the runs it holds and that run's size fit the host's memory less the server's 128 MB,
 oldest first, so a run that does not fit yet waits `queued`, the runs behind it too, until one ends. A run is never
