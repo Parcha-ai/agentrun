@@ -45,7 +45,8 @@ const WORDS = wordsOf("c1");
 
 /** A sandbox provider whose every create answers with a tripwire of its own the test settles (`docker.settle(result, id)`,
  *  c1's when no id is given). One whose id is in `docker.failFast` fails while its connect is out, as a probe that read
- *  an outside answer at once does: the provider deletes it, then the connect answers gone. `docker.lose`: the id of a
+ *  an outside answer at once does: the provider deletes it, then the connect answers gone; one in `docker.failAfter` is
+ *  deleted under its connect, which answers gone first, and its tripwire fails 50 ms later. `docker.lose`: the id of a
  *  sandbox its vendor no longer has once the run's read of notes.txt reaches it (gone, as a lost one answers). What
  *  happens is kept in order in `docker.events`: each call that reached a sandbox, each tripwire's settling, each connect
  *  that answered gone, each release. */
@@ -62,7 +63,7 @@ function sandboxes() {
     }
     return wires.get(id);
   };
-  const docker = { held, made, events, failFast: new Set(), lose: undefined, settle: (result, id = "c1") => (events.push(`tripwire ${result.ok ? "passed" : "failed"}${id === "c1" ? "" : ` ${id}`}`), wireOf(id).settle(result)) };
+  const docker = { held, made, events, failFast: new Set(), failAfter: new Set(), lose: undefined, settle: (result, id = "c1") => (events.push(`tripwire ${result.ok ? "passed" : "failed"}${id === "c1" ? "" : ` ${id}`}`), wireOf(id).settle(result)) };
   docker.provider = {
     id: "fake",
     version: "0",
@@ -85,6 +86,12 @@ function sandboxes() {
         docker.settle({ ok: false, error: { code: "refused", message: wordsOf(ref.id) } }, ref.id);
         await wireOf(ref.id).promise;
         events.push(`connect gone ${ref.id}`);
+        return { ok: false, error: { code: "gone", message: `the computer ${ref.id} is gone` } };
+      }
+      if (docker.failAfter.has(ref.id)) {
+        held.delete(ref.id);
+        events.push(`connect gone ${ref.id}`);
+        setTimeout(() => docker.settle({ ok: false, error: { code: "refused", message: wordsOf(ref.id) } }, ref.id), 50);
         return { ok: false, error: { code: "gone", message: `the computer ${ref.id} is gone` } };
       }
       const client = {
@@ -226,6 +233,16 @@ for (const [where, startNow] of [["at the claim", true], ["at the run's first ca
     assert.ok(!order.some((event) => event.startsWith("call ")), `nothing reached it: ${JSON.stringify(order)}`);
   });
 }
+
+test("a sandbox deleted under its connect, which answers gone before its tripwire fails: the start waits for the tripwire, and the run ends failed in its words, none made in its place", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t);
+  run.docker.failAfter.add("c1");
+  await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }]));
+  await failedIn(run, WORDS);
+  assert.deepEqual(run.docker.made, ["c1"]);
+  const order = run.docker.events;
+  assert.ok(order.indexOf("connect gone c1") < order.indexOf("tripwire failed"), JSON.stringify(order));
+});
 
 test("a sandbox made in place of a lost one whose tripwire fails while its connect is out, the connect then answering gone: the run ends failed in that tripwire's words, and no third is made", { timeout: 120_000 }, async (t) => {
   const run = await opened(t);
