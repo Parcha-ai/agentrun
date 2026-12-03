@@ -587,7 +587,7 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     assert.equal(at(4).env.RELEASE_TAG, `\${{ ${tag} }}`);
     assert.deepEqual(at(5).with, { 'artifact-ids': `\${{ needs.release-archives.outputs.${id} }}`, 'merge-multiple': true, path: '.release' }, 'the archives as release-archives kept them: by id');
     assert.deepEqual(at(6).with, { version: `\${{ ${tag} }}`, stage: 'smoke' });
-    assert.deepEqual(at(7).with, { name: receiptName(`\${{ needs.release-archives.outputs.${tree} }}`), path: receiptPaths, 'if-no-files-found': 'error', 'retention-days': 3, overwrite: true }, 'its receipts, and none of the archives: release.yml takes the bytes from release-archives only');
+    assert.deepEqual(at(7).with, { name: receiptName(`\${{ needs.release-archives.outputs.${tree} }}`), path: receiptPaths, 'include-hidden-files': true, 'if-no-files-found': 'error', 'retention-days': 3, overwrite: true }, 'its receipts, and none of the archives: release.yml takes the bytes from release-archives only');
     for (const index of [4, 5, 6, 7]) assert.equal(at(index).if, when);
   }
   assert.equal(steps[8].if, "needs.release-archives.outputs.alone-tree != ''");

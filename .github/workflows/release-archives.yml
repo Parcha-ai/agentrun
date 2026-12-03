@@ -201,6 +201,8 @@ jobs:
             .release/npm-audit.json
             .release/audit-advisories.md
             .release/source-consumer.json
+          # Under .release/, a hidden directory, which upload-artifact skips otherwise.
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
           overwrite: true
@@ -245,6 +247,8 @@ jobs:
             .release/npm-audit.json
             .release/audit-advisories.md
             .release/source-consumer.json
+          # Under .release/, a hidden directory, which upload-artifact skips otherwise.
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
           overwrite: true
