@@ -130,15 +130,15 @@ test("a computer whose egress mount could not be read is not removed, so a later
 	assert.deepEqual([fake.names(), fake.volumeNames()], [[], []], "the next delete removed the computer and its volume");
 });
 
-test("a computer whose docker run landed after its parts were swept: a volume rm that fails once leaves the release incomplete, and the next one removes the volume", async (t) => {
+test("a computer whose docker run landed after its parts were swept: a release whose volume rm fails is incomplete, and the next one removes the volume", async (t) => {
 	const fake = fakeDocker();
-	// A docker in front of the fake one whose volume rm fails once while the flag file is there, as a daemon that errs
-	// after the computer is gone.
+	// A docker in front of the fake one whose volume rm fails while the flag file is there, as a daemon that errs after
+	// the computer is gone: the release's delete and its sweep both fail to remove the volume.
 	const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "release-older-leftovers-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const flag = join(dir, "failing");
 	const program = join(dir, "docker");
-	writeFileSync(program, ["#!/bin/sh", `if [ -e '${flag}' ] && [ "$1" = volume ] && [ "$2" = rm ]; then rm -f '${flag}'; echo "Error response from daemon: the rm failed" >&2; exit 1; fi`, `exec '${fake.program}' "$@"`, ""].join("\n"));
+	writeFileSync(program, ["#!/bin/sh", `if [ -e '${flag}' ] && [ "$1" = volume ] && [ "$2" = rm ]; then echo "Error response from daemon: the rm failed" >&2; exit 1; fi`, `exec '${fake.program}' "$@"`, ""].join("\n"));
 	chmodSync(program, 0o755);
 	const provider = new DockerProvider({ ...fake.options, docker: program });
 	const made = await provider.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: { allow: ALLOW }, labels: labelsOf("run-a", 1) }, { requestId: "landed-late-rm-fails" });
@@ -157,6 +157,7 @@ test("a computer whose docker run landed after its parts were swept: a volume rm
 	assert.equal(failed.ok, false, `the volume is still there, so the release is not complete: ${JSON.stringify(failed)}`);
 	assert.match(failed.error.message, /the rm failed/);
 	assert.deepEqual([fake.names(), fake.volumeNames()], [[], [proxyOf(name)]], "the computer went; its volume stayed");
+	rmSync(flag);
 	const done = await releaseOlder(provider, "run-a", 3);
 	assert.equal(done.ok, true, JSON.stringify(done));
 	assert.deepEqual([fake.names(), fake.volumeNames()], [[], []], "the next release removed the volume");
