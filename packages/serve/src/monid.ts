@@ -330,14 +330,18 @@ function inputSchema(input: unknown): Json {
 /** Why a save's monid grants cannot be pinned, each by its grant; or the pin, with a warning for each endpoint priced by
  *  usage it holds (`warnings`, by the grant that named it or its wildcard: the save's warnings). */
 type MonidPinOutcome = { pin: MonidPinBody; warnings: { tool: string; message: string }[] } | { refused: MonidRefusal[] };
-/** Why a save could not pin a monid grant, in words; `unread` when only because monid's listing could not be read then
- *  (MONID_UNREAD): the same save sent again may pin it. */
-export type MonidRefusal = { tool: string; message: string; unread?: true };
-/** The field reason of a grant refused only because its read got no answer it could use now: monid out of reach, no
- *  answer in time (the save's, a request's, monid's hold on the key), 408, 429 or a 5xx. Any other refusal (monid
- *  refusing the key, 401; the wallet, 402; the endpoint, 403 or another 4xx; an endpoint monid does not list) is
- *  `not_an_option`: sending the same save again does not help. */
+/** Why a save could not pin a monid grant, in words, and what monid's read of it said (`cause`): MONID_UNREAD or
+ *  MONID_REFUSED. A refusal by a rule of this server's (no key, a wildcard past MONID_WILDCARD_MAX, two endpoints
+ *  under one wire name, an input the harness refuses) has none. */
+export type MonidRefusal = { tool: string; message: string; cause?: typeof MONID_UNREAD | typeof MONID_REFUSED };
+/** The field reason of a grant refused only because its read got no answer it could use then: monid out of reach, no
+ *  answer in time (the save's, a request's, monid's hold on the key), 408, 429 or a 5xx. The same save sent again may
+ *  pin it. Its words say its listing "could not be read". */
 export const MONID_UNREAD = "unread";
+/** The field reason of a grant monid refused to read: the key (401), the wallet (402), the endpoint (403, another 4xx),
+ *  or one it does not list (404, a provider it lists nothing for). Sending the same save again does not pin it. Its
+ *  words never say "could not be read". */
+export const MONID_REFUSED = "refused";
 /** Whether a read that answered `status` (none: never answered) may answer otherwise when read again. */
 const unreadStatus = (status: unknown) => typeof status !== "number" || status === 0 || status === 408 || status === 429 || status >= 500;
 
@@ -498,12 +502,12 @@ async function readPins(named: readonly { tool: string; parsed: ToolName }[], pi
       }
       return { listed };
     }, (answer) => "listed" in answer, readsEnd, () => ({ error: OUT_OF_TIME }));
-    if ("error" in listing) return named.map(({ tool }) => ({ tool, message: `${tool} could not be pinned: monid's listing could not be read (${said(listing.error)}).`, ...(unreadStatus(listing.status) ? { unread: true as const } : {}) }));
+    if ("error" in listing) return named.map(({ tool }) => (unreadStatus(listing.status) ? { tool, message: `${tool} could not be pinned: monid's listing could not be read (${said(listing.error)}).`, cause: MONID_UNREAD } : { tool, message: `${tool} could not be pinned: monid refused to list its endpoints (${said(listing.error)}).`, cause: MONID_REFUSED }));
     const { listed } = listing;
     for (const { tool, parsed } of named) {
       if (parsed.kind !== "monid-provider") continue;
       const endpoints = listed.get(parsed.provider) ?? [];
-      if (!endpoints.length) refused.push({ tool, message: `monid lists no endpoint of a provider ${parsed.provider}.` });
+      if (!endpoints.length) refused.push({ tool, message: `monid lists no endpoint of a provider ${parsed.provider}.`, cause: MONID_REFUSED });
       else if (endpoints.length > MONID_WILDCARD_MAX) refused.push({ tool, message: `monid lists ${endpoints.length} endpoints of ${parsed.provider}, more than the ${MONID_WILDCARD_MAX} one grant may pin: grant its endpoints by name, monid:${parsed.provider}/<endpoint>.` });
       else for (const path of endpoints) wanted.set(formatToolName({ kind: "monid", provider: parsed.provider, endpoint: path.replace(/^\//, "") }), { provider: parsed.provider, endpoint: path });
     }
@@ -515,8 +519,9 @@ async function readPins(named: readonly { tool: string; parsed: ToolName }[], pi
     for (let next = queue.shift(); next; next = queue.shift()) {
       const [tool, at] = next;
       const res = await sharedRead(options.shared, `${keyId} inspect ${JSON.stringify([at.provider, at.endpoint])}`, () => client.inspect(at, options.signal), (answer) => answer.error === undefined, readsEnd, (): MonidAnswer => ({ error: OUT_OF_TIME }), PIN_READ_MS);
-      if (res.status === 404) refused.push({ tool, message: `monid lists no endpoint ${at.endpoint} of a provider ${at.provider}.` });
-      else if (res.error !== undefined) refused.push({ tool, message: `${tool} could not be pinned: monid's listing of it could not be read (${said(res.error)}).`, ...(unreadStatus(res.status) ? { unread: true as const } : {}) });
+      if (res.status === 404) refused.push({ tool, message: `monid lists no endpoint ${at.endpoint} of a provider ${at.provider}.`, cause: MONID_REFUSED });
+      else if (res.error !== undefined && unreadStatus(res.status)) refused.push({ tool, message: `${tool} could not be pinned: monid's listing of it could not be read (${said(res.error)}).`, cause: MONID_UNREAD });
+      else if (res.error !== undefined) refused.push({ tool, message: `${tool} could not be pinned: monid refused to read it (${said(res.error)}).`, cause: MONID_REFUSED });
       else pin[tool] = { description: [res.description, res.summary].find((said): said is string => typeof said === "string" && said.trim() !== "")?.trim() ?? `${at.provider} ${at.endpoint}, an endpoint of monid's.`, input: inputSchema(res.input), usd: fixedUsd(res.price) ?? null };
     }
   };

@@ -165,15 +165,15 @@ test("monid's error that echoes the key it was sent is refused at the save with 
   }
 });
 
-test("a save's 422 gives each monid grant it could not pin a reason: `unread` when monid could not be read then, `not_an_option` when it refused", async (t) => {
-  for (const [env, reason] of [[{ AGENTRUN_TEST_FAUX_MONID_DOWN: "1" }, "unread"], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "403" }, "not_an_option"], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "402" }, "not_an_option"], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "401" }, "not_an_option"]]) {
+test("a save's 422 gives each monid grant it could not pin a reason: `unread` when monid could not be read then, `refused` when monid refused it", async (t) => {
+  for (const [env, reason, words] of [[{ AGENTRUN_TEST_FAUX_MONID_DOWN: "1" }, "unread", "monid's listing of it could not be read (monid could not be reached: fetch failed)."], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "403" }, "refused", "monid refused to read it (monid answered 403: This key may not use this endpoint.)."], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "402" }, "refused", "monid refused to read it (the monid wallet's balance is too low for this call (402): This key may not use this endpoint.)."], [{ AGENTRUN_TEST_FAUX_MONID_STATUS: "401" }, "refused", "monid refused to read it (monid refused the key (401): This key may not use this endpoint.)."]]) {
     await t.test(JSON.stringify(env), async (t) => {
       withEnv(t, { MONID_API_KEY: KEY, ...env });
       const { api } = await serve(t, { fauxMonid: FAUX_MONID });
       const saved = await api("POST", "/agents", agent("reasons", { tools: ["read", "monid:faux/person/enrich"] }));
       assert.equal(saved.status, 422, JSON.stringify(saved.body));
       assert.deepEqual(saved.body.error.fields.map(({ field, reason }) => [field, reason]), [["definition.tools[1]", reason]]);
-      assert.match(saved.body.error.fields[0].message, /^monid:faux\/person\/enrich could not be pinned: monid's listing of it could not be read \(/, "the words as before");
+      assert.equal(saved.body.error.fields[0].message, `monid:faux/person/enrich could not be pinned: ${words}`);
     });
   }
 });
