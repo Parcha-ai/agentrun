@@ -175,3 +175,14 @@ test("a run's process handed another claim's look: the claim fails saying so, ne
   assert.ok(other.baked?.at, "the other claim's look holds");
   refusedIn(fx, claimIn(fx, other), OTHER_CLAIM);
 });
+
+test("a run's process whose runner found no install baked: the adapter loads the data's install, taking no look of its own at the image's", { skip }, async (t) => {
+  const fx = await fixture(t);
+  const { baked, vouch, ...none } = await runnerLook(fx);
+  assert.ok(baked?.at && none.claim, "the runner's look, its install left out");
+  const outcome = claimIn(fx, none);
+  assert.deepEqual(outcome.installs, [], `the data's install is whole: no install asked: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.walks, 0, `no walk of the image's install in the run's process: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.hashed, 0, "no file of it read");
+  assert.ok(fx.marks().includes("sdk loaded"), `the adapter loaded the SDK from the data's install: ${JSON.stringify(outcome)}`);
+});

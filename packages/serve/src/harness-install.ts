@@ -829,12 +829,14 @@ export async function installLacking(entry: HarnessInstallEntry, dir: string, pi
 export async function installRoot(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   const look = await bakedLook(entry, pins, env);
   if (look && "at" in look) return look.at;
-  if (look) throw new HarnessNotInstalled(entry, dir, pins.version, bakeRefused(entry, pins, look.why), entry.lock, false);
+  if (look) throw bakeRefusal(entry, dir, pins, look.why);
   return realpath(dir).catch(() => dir);
 }
 
-/** The words of a refusal where the image holds an install of `entry` at the pin that can't be used: no path, no command. */
-const bakeRefused = (entry: HarnessInstallEntry, pins: HarnessPins, why: string): string => `${entry.label} (${entry.package}@${pins.version}) can't run here: its image's install of it for ${pins.platform} can't be used (${why}), and a server whose image holds one installs no other`;
+/** The refusal where the image holds an install of `entry` at the pin that can't be used (`why`, a look's words): no
+ *  path, no command. A claim whose look refused it fails in these words (cli-run-spec.ts), as an install would. */
+export const bakeRefusal = (entry: HarnessInstallEntry, dir: string, pins: HarnessPins, why: string, lock: string = entry.lock): HarnessNotInstalled =>
+  new HarnessNotInstalled(entry, dir, pins.version, `${entry.label} (${entry.package}@${pins.version}) can't run here: its image's install of it for ${pins.platform} can't be used (${why}), and a server whose image holds one installs no other`, lock, false);
 
 /** `dir` made a link to the image's install at `baked`: the link made beside it, then renamed over it, so a look at
  *  `dir` finds an install or nothing. A folder there (an install from npm, or one cut short) goes aside first, then away. */
@@ -879,7 +881,7 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) can't run here: this server is API-only (${API_ONLY_ENV}) and fetches no harness at run time, and ${image} (an image built with AGENTRUN_BAKE_HARNESSES=${entry.id} holds one)`, lock, false);
   // An image that holds an install at the pin is the only source of it: one that can't be used is refused, never replaced
   // by an install from npm into the data, which anyone who can write the data could change after.
-  if (baked) throw new HarnessNotInstalled(entry, dir, version, bakeRefused(entry, pins, baked.why), lock, false);
+  if (baked) throw bakeRefusal(entry, dir, pins, baked.why, lock);
   const manifest = join(dirname(lock), "package.json");
   const root = (JSON.parse(await readFile(lock, "utf8")) as { packages?: Record<string, { dependencies?: Record<string, string> }> }).packages?.[""];
   const named = (JSON.parse(await readFile(manifest, "utf8")) as { dependencies?: Record<string, string> }).dependencies;

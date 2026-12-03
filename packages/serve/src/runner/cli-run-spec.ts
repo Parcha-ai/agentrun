@@ -15,7 +15,7 @@
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
 import { constants } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { chmod, type FileHandle, lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
+import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -25,7 +25,7 @@ import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, t
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
-import { type BakedFound, bakedCheck, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
+import { type BakedFound, bakedCheck, bakeRefusal, claimSettled,claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
@@ -586,8 +586,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // it: the install's wait (installLacking), then the adapter's loads (AdapterNeeds.installRoot). In a run's own process it
   // is the runner's look for this claim, held to by one walk of the install's stat lines here, never a read of its files
   // (harness-look.ts); in a runner, its own look, which reads only the files that changed since its last.
+  // In a run's own process the runner's look is the only one: a refusal of it (no look, another claim's, an install that
+  // changed since: harness-look.ts) fails the claim at once, in the words an install refuses that image's install in
+  // (bakeRefusal), before any wait or install. A fresh seal check here would pass a file put back with its bytes the same.
+  // Its folder is the adapter's, as found (none baked: the data's install, its real path read once): the adapter never
+  // takes a look of its own (installRoot) in a run's process.
   const mark = stepMarks(claim.runId, log);
   let looked: Promise<{ found: BakedFound; vouch?: string }> | undefined;
+  let dataRoot: string | undefined;
   if (entry.installs && entry.pins) {
     const installAt = stepNow();
     const installs = entry.installs;
@@ -603,6 +609,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     const pinned = await pins();
     const look = async (): Promise<{ found: BakedFound; vouch?: string }> => (ownProcess ? heldHarnessLook(await runnerSeam()!.harnessLook(), claim, installs, pinned, process.env) : { found: await bakedCheck(installs, pinned, process.env) });
     const baked = async (): Promise<BakedFound> => (await (looked ??= look())).found;
+    if (ownProcess) {
+      const found = await baked();
+      if (found && "why" in found) throw new HarnessUnavailable(bakeRefusal(installs, dir, pinned, found.why).message, "install");
+    }
     const settled = await (deps.installSettled ?? claimSettled)(installs, dir, pinned, { ...(waitOn ? { signal: waitOn } : {}), onWait: () => void ((waited = true), say()), baked });
     // The install it waited for failed: the run fails in its words. An earlier one that failed before this claim is tried again.
     if (typeof settled === "object" && waited) throw new HarnessUnavailable(settled.failed, "install");
@@ -614,12 +624,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         throw new HarnessUnavailable((error as Error).message, "install");
       });
     }
+    if (ownProcess && (await baked()) === undefined) dataRoot = await realpath(dir).catch(() => dir);
     mark("spec.install", installAt);
   }
-  // The folder the claim's look found holding, and the runner's pass of the harness's binary there, for its adapter.
+  // The folder the claim's look found holding, and the runner's pass of the harness's binary there, for its adapter; in a
+  // run's own process with none baked, the data's install.
   const installed = looked ? await looked : undefined;
   const installRoot = installed?.found && "at" in installed.found ? installed.found.at : undefined;
-  const fromLook: Pick<AdapterNeeds, "installRoot" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : {};
+  const fromLook: Pick<AdapterNeeds, "installRoot" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : {};
 
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in
