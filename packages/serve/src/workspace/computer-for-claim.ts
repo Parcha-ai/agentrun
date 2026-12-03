@@ -108,9 +108,6 @@ export interface ClaimLaunch {
    *  keeps a computer only this runner can reach again (computer-kept.ts pinnedOf) names both on its row, so the claim
    *  rule gives the run back to this runner while it is there. Absent: nothing kept is pinned. */
   readonly holder?: KeptHolder;
-  /** A sandbox that holds no folder of the run's (a workflow's code nodes, runner/code-sandbox.ts): none is mounted,
-   *  synced or attached, so the claim's Workspace is never read, and any provider's sandbox serves it in either mode. */
-  readonly folderless?: true;
 }
 
 /** What of the run a computer's spec is made from, besides its kind and provider: what it may reach, and whether the
@@ -1195,7 +1192,6 @@ export async function computerForClaim(
   const runs = store.runs;
   const holds = runs ? claimHolds((runId) => runs.get(runId), launch) : undefined;
   const diskOf = (): FolderStore | undefined => {
-    if (launch.folderless) return undefined;
     const disk = deps.workspace.syncStore?.();
     return disk && holds ? fencedStore(disk, holds) : disk;
   };
@@ -1770,7 +1766,7 @@ export async function computerForClaim(
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
-  const resolved = await resolveComputer(setting, deps.mode, kinds, side, { folderless: launch.folderless === true });
+  const resolved = await resolveComputer(setting, deps.mode, kinds, side);
   if ("refused" in resolved) throw unavailable(resolved.refused);
   if (resolved.kind === "none") return { computer: undefined, release: noop };
   // The program its provider runs on this machine (the phone's adb) is checked before anything is rented.

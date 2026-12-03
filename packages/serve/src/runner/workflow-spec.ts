@@ -21,12 +21,7 @@ import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyU
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeCeilingMessage, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
-import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
-import { codeNodesInProcess, codeSandboxSettingOf } from "../runnable.js";
-import type { ComputerDeps } from "../workspace/computer-deps.js";
-import type { ComputerForClaim } from "./adapter-run-spec.js";
-import { type CodeNodeEndCode } from "./code-nodes-off.js";
-import { type CodeSandbox, codeSandbox, NO_FOLDER } from "./code-sandbox.js";
+import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
@@ -171,10 +166,6 @@ export interface WorkflowSpecDeps {
   /** The claim's plane as the runner hands it (harness-loops.ts: the launch's, under the server's settings now), over the
    *  launch's own. */
   readonly plane?: RunLaunch["plane"];
-  /** Where the run's code nodes run (runner/code-sandbox.ts): the runner's claim-time computer, as the agent specs call
-   *  it, and the store it reads. Absent (a test's spec), a code node fails at its step (code_nodes_off) unless this
-   *  server runs code nodes in process (runnable.ts codeNodesInProcess). */
-  readonly codeSandbox?: { readonly computerForClaim: ComputerForClaim; readonly computerDeps: ComputerDeps; readonly store: Parameters<ComputerForClaim>[1] };
   /** Resolves the provider and cap model for each tier the workflow names (byTier's model, its provider, its price).
    *  Absent: the runner's model route (routeProviderOf), so a workflow and a pi run resolve models one way; a test gives a
    *  scripted one. */
@@ -257,7 +248,7 @@ function capRuleOf(capUsd: () => number): WorkflowCapRule {
 
 /** The claim-time builder: `specOf(claim)` the loop calls. Reads the run's launch and revision, resolves each tier's
  *  provider, and returns the spec. The model proxies and the booking are started per claim (release closes them). */
-export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string; runner?: string; epoch?: number }, run: WorkflowSpecRun) => Promise<WorkflowRunSpec> {
+export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string; runner?: string }, run: WorkflowSpecRun) => Promise<WorkflowRunSpec> {
   // The proxies a claim started: closed by the spec's release once the claim is done, or here when the claim fails before
   // its spec is returned (the loop then has no spec to release), so a failed claim leaves no proxy listening.
   return async (claim, run) => {
@@ -269,7 +260,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       throw error;
     }
   };
-  async function claimSpec(claim: { runId: string; runner?: string; epoch?: number }, run: WorkflowSpecRun, proxies: ModelProxy[]): Promise<WorkflowRunSpec> {
+  async function claimSpec(claim: { runId: string; runner?: string }, run: WorkflowSpecRun, proxies: ModelProxy[]): Promise<WorkflowRunSpec> {
     // A tier's proxy on the server's own key tells what its provider says of that key (key-refusals.ts): a refusal, a
     // request taken.
     const heard = deps.keyHeardFor?.(claim.runId);
@@ -406,39 +397,6 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     let decisionCap: RunDecisions | undefined;
     // The run's paid tool calls on its one cap (TOOL_SESSION), wired at harnessReady: a call node's hold and its request.
     let paidTools: RunTools | undefined;
-    // The run's code nodes, in a sandbox of its own (code-sandbox.ts), claimed at the first one reached: never in this
-    // process, but on a Mode 1 server whose operator turned the unsafe escape hatch on (codeNodesInProcess). The
-    // sandbox's time is the run's, booked on its one ledger as an agent run's sandbox is (compute-cost.ts), from the paid
-    // tool calls wired at harnessReady (before any node runs); a refusal of its next stretch parks the run.
-    const env = deps.env ?? process.env;
-    const hasCodeNodes = workflowNodes(claimed.workflow, inspectWorkflow(claimed.workflow)).some((node) => node.node === "code");
-    const archil = hasCodeNodes ? await loadArchilSettings(deps.store, env) : undefined;
-    const mode: 1 | 2 = archil === undefined ? 1 : 2;
-    const inProcess = hasCodeNodes && codeNodesInProcess(env, mode);
-    let code: CodeSandbox | undefined;
-    // Told by the host once its loop's hooks are wired (build): a run whose code nodes get no sandbox ends in its words.
-    let codeEnded: ((code: CodeNodeEndCode, words: string) => void) | undefined;
-    const codeSandboxDeps = deps.codeSandbox;
-    if (hasCodeNodes && !inProcess && codeSandboxDeps) {
-      const pause = async (refusal: { refuse: string; figures?: unknown }) => parkAt({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) } as CapRefusal);
-      // The sandbox is made at a node, inside the run's paid call: a cap with no room for its first stretch parks the run
-      // for a raise (pauseAtCreate), as a later stretch's refusal does, rather than failing the node.
-      code = codeSandbox(
-        async () => {
-          if (!paidTools) throw new Error("the run's ledger is not open yet, so no sandbox's time could be booked");
-          const setting = codeSandboxSettingOf(env);
-          return codeSandboxDeps.computerForClaim(
-            // No revision (a workflow names no computer), and no network: "none" said, never left out, since the claim fills
-            // an absent one from the run's launch (computer-deps.ts claimComputer). The claim itself, as the live view fences on it.
-            { runId: claim.runId, epoch: claim.epoch ?? 1, claim, folderless: true, boxAllow: "none", ...(setting ? { computer: setting } : {}) },
-            codeSandboxDeps.store,
-            { ...codeSandboxDeps.computerDeps, mode, noExec: noExecRegionOf(archil), workspace: NO_FOLDER, sealKey: deps.sealKey, compute: { ledger: { paid: paidTools, pause, pauseAtCreate: true }, env }, ...(run?.signal ? { signal: run.signal } : {}) },
-          );
-        },
-        (call) => (paidTools ? { call, paid: paidTools, pause } : { call }),
-        { refused: (error) => codeEnded?.(error.code, error.message), failed: (error) => codeEnded?.(error.code, error.message) },
-      );
-    }
     // The call nodes' effects as they run (KINDS.nodeEffect on NODE_LOG_SESSION), opened at harnessReady: the run's graph
     // lists its effects from them.
     let nodeLog: SessionWriter | undefined;
@@ -490,7 +448,6 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       trace: specTrace,
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);
-        codeEnded = (code, words) => loopHooks.codeNodeFailed(code, words);
         const hostDeps: WorkflowHostDeps = {
           modelOf,
           // Each model node's execution, kept on the node log (KINDS.nodeModel) before it runs: its path, the tier it asked
@@ -506,12 +463,10 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           nodeTool: (name) => nodeTools.get(name),
           runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve(), { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }),
           workRoot: claimed.workRoot,
-          // Code nodes run in the run's sandbox (code), or in this process only where this runner's own environment and
-          // mode allow it, read at its claim: the run-start check (runnable.ts) is the server's, and this one holds at the
-          // step whatever the server checked.
-          ...(code ? { runCode: code.runCode } : {}),
-          codeNodes: inProcess,
-          onCodeNodesOff: (error) => loopHooks.codeNodeFailed(error.code, error.message),
+          // Code nodes run each in an engine of its own (code-wasm.ts), on every server alike: its randomness seeded from the
+          // run, its run and what it cost on the node log as a `code` effect, and one that did not run to an outcome ends
+          // the run in its words (code_node_failed).
+          runCode: codeRunner({ seed: claim.runId, log: (line) => void nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]), failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the
@@ -574,15 +529,11 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         hooks.setPort(booking.models as never);
       },
       settle: async () => {
-        // The code sandbox's time up to now, booked before the run's end or park is written.
-        await code?.settle().catch((error: unknown) => console.warn(`[runner] ${claim.runId}: the code sandbox's time could not be settled: ${String((error as Error)?.message ?? error)}`));
         const left = await hooks.bookingsSettled();
         // Past the bound: the end is written, and each request still unbooked counts at its hold and bound (never less).
         if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended; each counts at its hold and bound`);
       },
       release: async () => {
-        // The code sandbox goes with the claim, at its end and at a park alike: a later claim claims its own.
-        await code?.release().catch(() => undefined);
         for (const proxy of proxies) await proxy.close().catch(() => undefined);
       },
     };

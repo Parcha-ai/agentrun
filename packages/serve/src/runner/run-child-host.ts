@@ -32,8 +32,6 @@ import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
-import { codeSandboxSettingOf } from "../runnable.js";
-import { NO_FOLDER } from "./code-sandbox.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
@@ -1097,27 +1095,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const made = await archilOf();
       const mode: 1 | 2 = made === undefined ? 1 : 2;
       const noExec = noExecRegionOf(made);
-      if (ask.code === true) {
-        // A code node's sandbox, as the run's spec claims one in a runner (workflow-spec.ts): folderless, no network ("none"
-        // said, so the claim never fills it from the run's launch), on the provider this runner's settings name, none
-        // where they name none. Nothing of it is the process's: it asks for one, and this runner builds the claim.
-        const setting = codeSandboxSettingOf(deps.env ?? {});
-        const ledgers = heldComputeLedgers(ask.compute, ledger);
-        const got = await deps.computerForClaim(
-          { runId: claim.runId, epoch: claim.epoch ?? 1, claim, folderless: true, boxAllow: "none", ...(setting ? { computer: setting } : {}) } as never,
-          store,
-          {
-            ...deps.computerDeps, mode, noExec, workspace: NO_FOLDER, sealKey,
-            // A cap with no room for its first stretch parks the run before the sandbox is made (pauseAtCreate).
-            compute: { ...ledgers, ledger: { ...ledgers.ledger, pauseAtCreate: true }, env: deps.env ?? {} },
-            ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
-            ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
-          } as never,
-        );
-        const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
-        if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
-        return got;
-      }
       const workspace = await runWorkspace();
       const say = typeof ask.say === "function" ? ask.say : undefined;
       const computeLedgers = heldComputeLedgers(ask.compute, ledger);

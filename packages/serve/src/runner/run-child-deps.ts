@@ -136,7 +136,7 @@ export async function computerHere(got: ClaimComputer): Promise<ClaimComputer> {
 
 /** The deps the run's loop runs with in this process: the runner's, with each thing it holds asked over the channel. */
 export function childDeps(init: ChildInit, store: Store, journal: Journal, held: Held, channel: Pick<Channel, "post" | "call">): AdapterSpecDeps {
-  const computerForClaim = (async (launch: unknown, _store: unknown, given: Record<string, unknown>) => {
+  const computerForClaim = (async (_launch: unknown, _store: unknown, given: Record<string, unknown>) => {
     const recordings = given.recordings as { say?: (words: string) => void } | undefined;
     // The run's ledger is this process's: handed to the runner, whose meter books the claim's computers' time on it. Its
     // admit and settle alone, never its sums.
@@ -155,8 +155,6 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onComputerNote === "function" ? { onComputerNote: given.onComputerNote as HeldComputerAsk["onComputerNote"] } : {}),
       ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
-      // Only a code node's sandbox is folderless (workflow-spec.ts): the runner makes that claim itself, from its settings.
-      ...((launch as { folderless?: unknown } | null)?.folderless === true ? { code: true as const } : {}),
     };
     return await computerHere((await held.computer(ask)) as ClaimComputer);
   }) as unknown as AdapterSpecDeps["computerForClaim"];
