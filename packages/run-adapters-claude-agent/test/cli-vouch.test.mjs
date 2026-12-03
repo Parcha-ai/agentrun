@@ -97,6 +97,22 @@ test("a CLI that fails --version at the host's check is vouched for by no one, a
   assert.equal(await claude.claudeAgentCliVouch(wrong.path, wrong.pins), undefined, 'another version is no pass');
 });
 
+test("a process finds its platform once: the diagnostic report that tells glibc from musl is taken at most once, however often a claim asks", () => {
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
+let reports = 0;
+const take = process.report.getReport.bind(process.report);
+process.report.getReport = (...args) => (reports++, take(...args));
+const claude = await import('@parcha/agentrun-harness-claude');
+const seen = [claude.claudeAgentPlatform(), claude.claudeAgentPlatform(), claude.claudeAgentPlatform()];
+console.log(JSON.stringify({ seen, reports }));
+`], { cwd: new URL('..', import.meta.url), env: { PATH: process.env.PATH }, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const { seen, reports } = JSON.parse(run.stdout.trim().split('\n').at(-1));
+  assert.equal(new Set(seen).size, 1, 'the same platform each time');
+  assert.equal(seen[0], process.platform === 'linux' ? (process.report.getReport().header.glibcVersionRuntime ? `linux-${process.arch}` : `linux-${process.arch}-musl`) : `${process.platform}-${process.arch}`);
+  assert.ok(reports <= 1, `the report was taken ${reports} times`);
+});
+
 test("with no sha256 pinned for the platform, the host vouches for nothing and each process runs --version itself", async () => {
   const one = cli('unpinned');
   const pins = { version: VERSION };
