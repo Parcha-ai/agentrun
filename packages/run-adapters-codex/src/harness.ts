@@ -374,8 +374,9 @@ interface EarlyStart {
 export interface CodexHarness extends Harness {
   /**
    * Start `ctx`'s machine and Codex's app-server now, before its first message, and initialize it: the drive that comes
-   * next takes them, so its turn starts on a process that is up. A session with a thread (it resumes it) or with the
-   * built-ins on starts nothing here. Nothing of the run's input reaches the process before the drive. The start is let
+   * next takes them, so its turn starts on a process that is up. For a new session (the adapter calls it on no other): a
+   * drive that finds a thread lets the start go and starts its own, and a session with the built-ins on starts nothing
+   * here. Nothing of the run's input reaches the process before the drive. The start is let
    * go (the process killed, the machine closed) when `ctx` stops, or by the function returned, unless the drive took it.
    * A start that fails is logged, and the drive starts its own as before.
    */
@@ -432,9 +433,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
     },
     warm(ctx: DriveContext) {
-      // Only a session with no thread (its first drive's start holds nothing of the log's), with the built-ins off (their
-      // sandbox verdict is written in the log), once per drive.
-      if (!spec || builtinsOn || ctx.signal.aborted || earlyStarts.has(ctx) || new NativeJournal(ctx).records(THREAD_STREAM).length) return async () => {};
+      // Only with the built-ins off (their sandbox verdict is written in the log), once per drive.
+      if (!spec || builtinsOn || ctx.signal.aborted || earlyStarts.has(ctx)) return async () => {};
       const started = earlyStart(ctx, spec).catch((err) => {
         if (!ctx.signal.aborted) log('codex: the app-server could not start before the first message: the drive starts it', { error: String((err as Error)?.message ?? err).slice(0, 200) });
         return undefined;
