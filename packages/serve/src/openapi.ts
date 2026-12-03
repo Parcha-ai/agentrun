@@ -4659,7 +4659,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     cut: {
       type: "object", additionalProperties: false, required: ["reason", "output_tokens", "message"],
       properties: {
-        reason: { const: OUTPUT_LIMIT },
+        reason: { type: "string", enum: [OUTPUT_LIMIT], description: "What cut the answer: `output_limit`, the model's own output limit. A closed set: another kind of cut is a change to this schema, never a new value under it." },
         output_tokens: { type: ["integer", "null"], minimum: 1, description: "What the cut answer used, when its harness reports it; null otherwise." },
         message: { type: "string", description: "The cut in words, for a person: \"The answer was cut at the model's output limit (N tokens).\"" },
       },

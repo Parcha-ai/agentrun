@@ -5638,7 +5638,12 @@ answer, a run's input among them, is kept and replayed as it was. A record an ea
 is rewritten at the start, and the log says how many.
 
 A completed agentic run's `result` is `{output: null, final_answer}`; a completed workflow run's is
-`{output: <the workflow's output>, final_answer: null}`.
+`{output: <the workflow's output>, final_answer: null}`. A completed run whose final answer the model's own output limit
+cut also has `cut`: `{reason: "output_limit", output_tokens, message}` (`output_tokens` null when the harness reports no
+count; `message` says it, e.g. "The answer was cut at the model's output limit (32000 tokens)."). `final_answer` is then
+the text the model wrote before the cut, never with the note in it. `cut` is absent on every other run, never null; its
+`reason` is a closed set, `output_limit` alone today. An answer cut at the output the run's spend cap left still fails
+the run (`run_failed`, in the cap's words).
 
 ## Learning
 

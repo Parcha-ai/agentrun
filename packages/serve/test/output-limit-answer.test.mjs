@@ -42,6 +42,14 @@ test("a run cut at the model's output limit reads completed on the text it wrote
   assert.deepEqual(rows.filter((row) => ["final_answer", "text_block", "error"].includes(row.kind)).map((row) => [row.kind, row.text]), [["final_answer", "The report so far: revenue rose 12%, and"]]);
 });
 
+test("a run that was not cut reads completed with no cut key at all, never cut: null", async (t) => {
+  const { api } = await cutGateway(t, "The report: revenue rose 12%.", 10, [], false);
+  const run = await ended(api, "whole");
+  assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
+  assert.deepEqual(run.result, { output: null, final_answer: "The report: revenue rose 12%." });
+  assert.ok(!("cut" in run.result), JSON.stringify(run.result));
+});
+
 test("a cut answer that misses the agent's output schema reads completed with why beside its cut, never asked again", async (t) => {
   const { api, endpoint } = await cutGateway(t, "```json\n{\"verdict\": \"cle");
   const run = await ended(api, "cut-schema", { output_schema: { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } } });
@@ -111,5 +119,6 @@ test("the run's result names a cut answer in an optional field (cutanswer/1): th
   assert.equal(cut["x-agentrun-serve"], "cutanswer/1");
   assert.ok(!(result.required ?? []).includes("cut"), "optional: a result without it reads as before");
   assert.deepEqual(cut.required, ["reason", "output_tokens", "message"]);
-  assert.equal(cut.properties.reason.const, "output_limit");
+  assert.deepEqual([cut.properties.reason.type, cut.properties.reason.enum], ["string", ["output_limit"]], "reason is a closed set: output_limit alone");
+  assert.equal(cut.additionalProperties, false);
 });
