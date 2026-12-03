@@ -347,6 +347,36 @@ test("direct: one job on fal's own queue with the server's fal key, booked as a 
   assert.ok(!JSON.stringify(answer).includes(FAL_KEY), "nor into the answer");
 });
 
+test("direct, on a run never to be raised: a job its fal allowance has no room for is answered in words that name no raise, nothing sent, nothing paused; without raises it pauses as before", async () => {
+  const step = { name: `fal ${MODEL}`, holdUsd: 0.003, basis: `this agent's price for one ${MODEL} job, made on this server's own fal key` };
+  const room = () =>
+    Object.assign(new Error(`spend_cap_reached: Not sent: fal's allowance has $0 left, and the next step, ${step.name}, could cost up to $0.003 (${step.basis}). Raise the cap to at least $0.01 to continue.`), {
+      code: "spend_cap_reached",
+      forGood: false,
+      spentUsd: 0,
+      figures: { spentUsd: 0, heldUsd: 0, needsUsd: 0.003, leastCapUsd: 0.01, step, allowance: { provider: "fal", allowanceLeftUsd: 0, poolLeftUsd: 0 } },
+    });
+  const tries = [];
+  for (const raises of ["never", undefined]) {
+    const fal = gateway(completesDirect());
+    const book = ledger(room());
+    let paused = 0;
+    const answer = await bookedIn({ call: "call-1", paid: book.paid, pause: async () => void paused++, ...(raises ? { raises } : {}) }, () =>
+      falJob({ model: MODEL, input: { prompt: "x" } }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard })),
+    );
+    assert.equal(fal.calls.length, 0, "nothing reaches fal");
+    assert.deepEqual(book.admits.map((a) => [a.chargedBy, a.onModelKey === true]), [["fal", false]], "held as fal's own paid step, the allowance's provider");
+    tries.push({ raises, ok: answer.ok, refused: answer.refused, paused });
+  }
+  const [never, before] = tries;
+  assert.equal(never.ok, false);
+  assert.match(never.refused, new RegExp(`Nothing was sent or charged, and this run's budget will not be raised: go on without fal ${MODEL.replaceAll("/", "\\/")}\\.$`), never.refused);
+  assert.equal(never.paused, 0);
+  assert.equal(before.ok, false);
+  assert.doesNotMatch(before.refused ?? "", /will not be raised/);
+  assert.equal(before.paused, 1, "without raises the run pauses for a raise, as before");
+});
+
 test("direct with no fal key of the server's: refused in words, nothing sent, nothing booked", async () => {
   for (const key of [undefined, () => undefined, () => " "]) {
     const fal = gateway(completesDirect());

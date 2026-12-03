@@ -299,8 +299,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
         ? { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, made on this server's own fal key`, by: FAL_TOOL, tool: FAL_TOOL }
         : { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, the model gateway's price for its route`, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
       () => ask(deps, key, "POST", `${queueOf(deps)}/${model}`, input),
-      // Taken: its price, as the gateway charges the key. Refused (a 4xx: the gateway's budget or route check, or fal's own
-      // check of the input): nothing, as the gateway charges a refused pass-through nothing. A 408 or a 5xx, or an answer
+      // Taken: its price, as the gateway (or, direct, fal) charges the key. Refused (a 4xx: the gateway's budget or route
+      // check, or fal's own check of the input): nothing, as a refused submit makes no job. A 408 or a 5xx, or an answer
       // lost after it was sent: its hold, since the job may have been made.
       (outcome) => ("thrown" in outcome ? null : outcome.result.status >= 200 && outcome.result.status < 300 ? price : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
       ledger.pause,
