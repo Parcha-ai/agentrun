@@ -21,7 +21,7 @@ let n = 0;
 const scratch = () => mkdtempSync(join(ROOT, `t${n++}-`));
 
 /** One turn whose "model" gives `answers` (each `{ text, cut? }`) in order, as the scripted SDK's `cut` command plays them. */
-async function turnOf(t, answers) {
+async function turnOf(t, answers, { ticket = { turn: 0 }, remoteModel = false } = {}) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const messages = [];
@@ -30,11 +30,11 @@ async function turnOf(t, answers) {
     provider: { origin: provider.url, credential: () => 'provider-secret' },
     price: () => 0,
     standIn: { command: process.execPath },
-    sdk: fakeSdk({ script: [`cut ${JSON.stringify(answers)}`], onMessage: (m) => messages.push(m) }),
+    sdk: fakeSdk({ script: [`cut ${JSON.stringify(answers)}`], onMessage: (m) => messages.push(m), ...(remoteModel ? { remoteModel: true } : {}) }),
   });
   const store = memorySessionStore();
   const events = [];
-  const io = { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: new AbortController().signal, dir: scratch(), onEvent: (event) => events.push(event) };
+  const io = { writer: await store.open('s1'), models: { beforeRequest: async () => ticket, afterRequest: async () => {} }, signal: new AbortController().signal, dir: scratch(), onEvent: (event) => events.push(event) };
   const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [], context: 'fresh' }, io);
   try {
     await session.send('go');
@@ -61,4 +61,17 @@ test('a turn whose recovery is spent ends completed, its turn_end saying stopRea
   assert.equal(end.status, 'completed');
   assert.deepEqual(events.filter((event) => event.type === 'turn_end'), [{ type: 'turn_end', status: 'completed', stopReason: 'length', outputTokens: 12 }]);
   assert.match(JSON.stringify(records), /"type":"turn","status":"completed","stopReason":"length","outputTokens":12/, "the turn's end in the session's records says it was cut");
+});
+
+test("a turn whose last answer went with the output the run's cap limited it to says so on its turn_end: the cap, and the least cap that sends it whole", async (t) => {
+  const capCut = { capUsd: 0.5, raiseToUsd: 1.83 };
+  const { end, events, records } = await turnOf(t, [{ text: 'The answer is', cut: true }], { ticket: { turn: 0, outputTokensMax: 7, capCut }, remoteModel: true });
+  assert.equal(end.status, 'completed');
+  assert.deepEqual(events.filter((event) => event.type === 'turn_end'), [{ type: 'turn_end', status: 'completed', stopReason: 'length', outputTokens: 12, capCut }]);
+  assert.match(JSON.stringify(records), /"type":"turn","status":"completed","stopReason":"length","outputTokens":12,"capCut":\{"capUsd":0.5,"raiseToUsd":1.83\}/, "the turn's end in the session's records says the cap cut it");
+});
+
+test("a turn cut with no limit of the cap on its last answer is the model's own cut: no capCut", async (t) => {
+  const { events } = await turnOf(t, [{ text: 'The answer is', cut: true }], { ticket: { turn: 0 }, remoteModel: true });
+  assert.deepEqual(events.filter((event) => event.type === 'turn_end'), [{ type: 'turn_end', status: 'completed', stopReason: 'length', outputTokens: 12 }]);
 });
