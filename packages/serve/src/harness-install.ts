@@ -36,6 +36,7 @@ import { BAKED_ROOT_FILE, bakedRoot, type SealedExecOnly, sealedExecOnly } from 
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
 import { withoutSecrets } from "./secrets.js";
+import { serveFile } from "./serve-file.js";
 
 /** The data's directory the first-use installs go into, one directory each. */
 export const HARNESSES_DIR = "harnesses";
@@ -213,7 +214,7 @@ const CLAUDE: HarnessInstallEntry = {
   id: claudeFacts.id,
   label: "Claude Code",
   package: CLAUDE_SDK,
-  lock: fileURLToPath(new URL("../harnesses/claude-agent/package-lock.json", import.meta.url)),
+  lock: fileURLToPath(serveFile("harnesses/claude-agent/package-lock.json")),
   // The SDK at the pin and its entry, this platform's CLI, and the MCP library (its server and its types).
   lacking: (dir, { version, platform }) => (!installedSdk(dir, version) ? `${CLAUDE_SDK}@${version}` : !claudeCliIn(dir, platform) ? `its CLI for ${platform}` : MCP_PARTS.find((part) => !inTree(dir, part))),
   // The CLI of each platform package the install holds (npm lays every libc variant of this platform it can).
@@ -264,7 +265,7 @@ const CODEX: HarnessInstallEntry = {
   id: codexFacts.id,
   label: "Codex",
   package: CODEX_PACKAGE,
-  lock: fileURLToPath(new URL("../harnesses/codex/package-lock.json", import.meta.url)),
+  lock: fileURLToPath(serveFile("harnesses/codex/package-lock.json")),
   // The launcher at the pin, and this platform's package at the pin with its binary.
   lacking: (dir, pins) => (versionIn(dir, CODEX_PACKAGE) !== pins.version ? `${CODEX_PACKAGE}@${pins.version}` : !codexBinaryIn(dir, pins) ? `its binary for ${pins.platform}` : undefined),
   // Codex, and every program it starts from its platform package: its code-mode and voice hosts, its sandbox and its rg.

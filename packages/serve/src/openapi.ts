@@ -97,6 +97,7 @@ import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { LEARNING_CHILD_MS } from "./learning-work.js";
 import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_SUBPROTOCOL, MAX_LINE_BYTES, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, PROTOCOL_VERSION } from "@parcha/agentrun-computer";
 import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } from "./computer-attach.js";
+import { serveFile } from "./serve-file.js";
 
 type Json = Record<string, unknown>;
 
@@ -5199,7 +5200,7 @@ const FORBIDDEN_DETAILS = {
 
 /** The contract as vendored, read once. */
 function contract(): Json {
-  vendored ??= JSON.parse(readFileSync(new URL("./openapi/agentrun-v2.openapi.json", import.meta.url), "utf8")) as Json;
+  vendored ??= JSON.parse(readFileSync(serveFile("dist/openapi/agentrun-v2.openapi.json"), "utf8")) as Json;
   return vendored;
 }
 
