@@ -28,9 +28,8 @@ const skip = (() => {
   }
 })();
 
-/** A machine whose proxy enforces the check, or only logs it (`enforce: false`, the default with no switch). `answerMs`:
- *  how long its provider takes to answer. */
-async function machineFor(t, { enforce = true, answerMs = 0 } = {}) {
+/** A machine whose proxy enforces the check, or only logs it (`enforce: false`, the default with no switch). */
+async function machineFor(t, { enforce = true } = {}) {
   const forwarded = [];
   const logged = [];
   const acquire = localMachine({ dir: mkdtempSync(join(ROOT, 'm-')), env: { ...process.env, ...(enforce ? { [PEER_CHECK_ENV]: 'enforce' } : {}) }, proxy: {
@@ -39,7 +38,6 @@ async function machineFor(t, { enforce = true, answerMs = 0 } = {}) {
     tools: [],
     fetch: async () => {
       forwarded.push(1);
-      if (answerMs > 0) await new Promise((resolve) => setTimeout(resolve, answerMs));
       return new Response(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', content: [], model: 'claude-main', usage: { input_tokens: 3, output_tokens: 1 } } })}\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
     },
   } });
@@ -90,14 +88,10 @@ test("the host that runs the SDK (the CLI's parent), with the session's key, is 
 });
 
 test("without the host's switch the check only logs: the outsider is admitted, and one would_refuse line names it, with no key", { skip, timeout: 60_000 }, async (t) => {
-  // The provider answers as a real one does, not at once: the check, which the request does not wait for, runs while
-  // the outsider still waits, and its line is logged when it lands.
-  const { machine, forwarded, logged } = await machineFor(t, { enforce: false, answerMs: 1_500 });
+  const { machine, forwarded, logged } = await machineFor(t, { enforce: false });
   assert.equal(await outsider(machine), '200');
   assert.equal(forwarded.length, 1);
-  const peerLines = () => logged.filter((line) => line.includes('model_proxy.peer'));
-  for (const end = Date.now() + 10_000; peerLines().length === 0; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'the verdict lands');
-  const lines = peerLines().map((line) => JSON.parse(line)[1]);
+  const lines = logged.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line)[1]);
   assert.deepEqual(lines.map((d) => [d.verdict, d.reason, d.session]), [['would_refuse', 'pid-chain', 'r-peer']]);
   assert.equal(logged.join('\n').includes(machine.modelKey), false, "the session's key is in no line");
 });

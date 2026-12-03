@@ -705,15 +705,12 @@ test("log-only (the default) admits every connection enforce refuses, and logs e
   assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'ENFORCE' }), 'log', 'only the exact word enforces');
   const seen = {};
   for (const mode of ['enforce', 'log']) {
-    // The provider answers as a real one does, not at once: log-only, each check runs while its client still waits.
-    const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode, answerMs: 1_000 });
+    const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode });
     const harness = proc(t);
     p.admitProcess(harness.pid);
     const outsider = await connected(t, port);
     await harness.run(`connect ${port}`);
     const statuses = [await status(harness), await status(outsider), (await caller(p.url, KEY, 1).go())];
-    // Log-only, a verdict is logged when it lands, which may be after its request was answered.
-    if (mode === 'log') await until(() => peerLines().length >= seen.enforce.lines.length, 'the verdicts land');
     seen[mode] = { statuses, sent: sent.length, lines: peerLines().map(([, d]) => [d.verdict, d.reason, d.holders.length]) };
     noKeyIn(logs);
   }
