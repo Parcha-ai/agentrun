@@ -62,14 +62,19 @@ const READ_WAIT_MIN_MS = 250;
 const READ_WAIT_MS = 10_000;
 const READ_WAITS_MS = 20_000;
 const READ_RESENDS = 20;
+/** Kept at 45 s, not longer, though a longer time would read more under monid's rate: the save that pins is a launch's
+ *  answer, which a caller waits on for a bounded time (90 s is usual), and its MCP listings are read before monid's. A
+ *  save past its reads keeps them (PIN_READ_MS) for the next. */
 const READ_BUDGET_MS = 45_000;
 /** Why a save's read is not sent, or not waited on, past its time (READ_BUDGET_MS). */
 const OUT_OF_TIME = "no answer within the save's time";
 /** How long one server's saves share a read of monid's listing that answered (monidReads). */
 const SHARED_READ_MS = 60_000;
-/** How long one server's saves share an inspect that answered: an agent granted more endpoints than one save can read
- *  under monid's rate is pinned over its next saves, each reading on from what the last one read. A price read this
- *  long ago is safe to hold a call at: the call goes with it as maxCost, and monid refuses one it now prices above. */
+/** How long one server's saves share an inspect that answered, by the key it was read on (its digest) and the endpoint,
+ *  its description, input and price whole: an agent granted more endpoints than one save can read under monid's rate
+ *  is pinned over its next saves, each reading on from what the last one read; the endpoints a save could not read are
+ *  refused in its words, each by its grant ("could not be read"). A price read this long ago is safe to hold a call
+ *  at: the call goes with it as maxCost, and monid refuses unrun, uncharged, one it now prices above that. */
 const PIN_READ_MS = 24 * 3_600_000;
 /** One server's saves send at most PACE_LIMIT of a key's reads (the listing, an inspect) in any PACE_WINDOW_MS, each at
  *  once while there is room: monid allows a key 60 calls a minute (RateLimit-Limit 60), and answers a call past them

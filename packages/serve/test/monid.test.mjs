@@ -269,7 +269,7 @@ test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-
     assert.ok(waits.length >= 1 && waits.every((ms) => ms > 29_000 && ms <= 30_000), `${headers.status}: ${waits}`);
     // A save whose time ends inside the hold is refused at once, unsent.
     const short = await pinMonid(["monid:apollo/organizations/enrich"], { key: KEY, fetch: async () => assert.fail("sent inside monid's hold"), shared: (shared.paces.forEach((pace) => pace.hold(30_000)), shared), sleep, budgetMs: 1_000 });
-    assert.match(short.refused[0].message, /no answer within the save's time/);
+    assert.deepEqual(short.refused, [{ tool: "monid:apollo/organizations/enrich", message: "monid:apollo/organizations/enrich could not be pinned: monid's listing of it could not be read (monid could not be reached: no answer within the save's time)." }]);
   }
 });
 
