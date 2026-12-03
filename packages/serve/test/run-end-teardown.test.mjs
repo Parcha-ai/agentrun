@@ -175,7 +175,7 @@ function realHost(dir, runId) {
   let said = "";
   events.stdout.on("data", (chunk) => (said += chunk));
   const destroyed = () => said.split("\n").filter(Boolean).map((nanos) => Number(BigInt(nanos) / 1_000_000n));
-  /** The volumes of the run's computers' names that Docker made with no label (watched): removed by name at the end. */
+  /** The volumes of the run's computers' names a test looked for (watched), labelled or not: removed by name at the end. */
   const watched = new Set();
   const volume = async (name) => {
     watched.add(name);
@@ -468,6 +468,7 @@ for (const { name: hostName, make, skip } of HOSTS) {
     const computer = (await run.host.left()).map((one) => one.split("@")[0]).find((name) => /^computer-[0-9a-f]{12}$/.test(name));
     assert.ok(computer, `runner-a's computer was made: ${JSON.stringify(await run.host.left())}`);
     assert.equal(await run.host.volume(`${computer}-egress`), true, "Docker made a volume of its proxy's name for the computer's mount");
+    assert.ok((await run.host.left()).includes(`${computer}-egress (volume)@1`), `the volume Docker made carries the mount's labels, the run's and runner-a's epoch among them: ${JSON.stringify(await run.host.left())}`);
     open();
     const end = await run.theEnd();
     assert.equal(end.status, "ended", `its summary: ${end.summary}`);

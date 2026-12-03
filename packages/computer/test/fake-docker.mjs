@@ -148,13 +148,14 @@ export const LOCAL = [...new Set(Object.values(networkInterfaces()).flat().map((
  * A computer with network allow, or open when `allow` is "open", as DockerProvider.create makes one, seeded: the
  * computer, its proxy container and its volume. `proxy` is merged over the proxy's report fields (to make it drift), or
  * null leaves the proxy out. `local` is the proxy's --local, this machine's public addresses by default; [] leaves the
- * flag out.
+ * flag out. `volumeLabels` are the egress mount's volume-labels, as Docker records them; none by default, as on a
+ * computer made before create gave its mount any.
  */
-export function allowed({ name, allow, deadline = new Date(Date.now() + 600_000).toISOString(), labels = {}, user = "1000:1000", running = true, proxy = {}, local = LOCAL }) {
+export function allowed({ name, allow, deadline = new Date(Date.now() + 600_000).toISOString(), labels = {}, user = "1000:1000", running = true, proxy = {}, local = LOCAL, volumeLabels }) {
 	const volume = `${name}-egress`;
 	const computer = container({
 		name, labels, deadline, user, running, cmd: ["init", "--deadline", deadline, "--egress", "/opt/agentrun/egress/egress.sock"],
-		volumes: [{ src: volume, dst: "/opt/agentrun/egress", readonly: true }],
+		volumes: [{ src: volume, dst: "/opt/agentrun/egress", readonly: true, ...(volumeLabels === undefined ? {} : { labels: volumeLabels }) }],
 	});
 	const cmd = ["/code/docker/egress-main.js", "--socket", "/egress/egress.sock", "--deadline", deadline, ...(allow === "open" ? ["--open", "public"] : ["--allow", allow.join(",")]), ...(local.length ? ["--local", local.join(",")] : [])];
 	const made = proxy === null ? [] : [proxyReport({

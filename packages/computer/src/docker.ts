@@ -50,6 +50,7 @@ import {
 	type EgressCode,
 	egressCode,
 	egressCodeProblem,
+	egressMountArg,
 	egressNameOf,
 	egressNetworkArgs,
 	egressNetworkProblem,
@@ -703,8 +704,8 @@ export class DockerProvider implements ComputerProvider {
 		args.push("--mount", daemonMount.value, "--entrypoint", DAEMON_IN_COMPUTER);
 		if (folderMount !== undefined) args.push("--mount", folderMount);
 		// The proxy's volume, read-only: the computer reaches its socket and cannot replace it. Its image was pulled before
-		// the volume was made, so this run never pulls.
-		if (allow !== undefined) args.push("--mount", `type=volume,src=${egressNameOf(name)},dst=${EGRESS_MOUNT},readonly`, "--pull", "never");
+		// the volume was made, so this run never pulls. The mount carries the volume's labels, for a volume this run makes.
+		if (allow !== undefined) args.push("--mount", egressMountArg(name, deadline, spec.labels ?? {}), "--pull", "never");
 		args.push("--workdir", spec.workdir ?? WORK);
 		// PID 1 ends the computer at the deadline the label holds, so a computer the janitor misses still stops. With open
 		// or an allowlist it relays its loopback port 3128 to the proxy's socket, and names that port as every program's proxy.
@@ -1473,10 +1474,12 @@ export class DockerProvider implements ComputerProvider {
 		};
 		const parts = (verb: string): [string, string][] => [[ref.name, `docker ${verb} ${ref.name}`], ...ids.map((id): [string, string] => [id, `docker ${verb} of ${proxyWords}`])];
 		// The volume Docker made for the computer's egress mount, where its docker run found none (its create's proxy and
-		// volume were removed first: a docker run that landed after its create was cut off and its parts swept). It has no
-		// label, so the label's pass never finds it: it is read off the computer's own mount before the computer goes, only
-		// when the computer has no proxy, and removed after the computer, only while unlabelled. A read that fails removes
-		// nothing: with the computer gone, no later delete could find that volume, so the computer stays for the next one.
+		// volume were removed first: a docker run that landed after its create was cut off and its parts swept). The mount
+		// carries the volume's labels (egressMountArg), so the label's pass below and every sweep find that volume. A
+		// computer made before the mount carried them has one with no label, which the label's pass never finds: it is read
+		// off the computer's own mount before the computer goes, only when the computer has no proxy, and removed after the
+		// computer, only while unlabelled. A read that fails removes nothing: with the computer gone, no later delete could
+		// find that volume, so the computer stays for the next one.
 		const unlabelled = how === "delete" && listed.ok && ids.length === 0 ? await this.#egressMount(ref.name) : ok(undefined);
 		if (!unlabelled.ok) return failAs(unlabelled.error, `${ref.name} was not removed: its egress mount could not be read, ${unlabelled.error.message}`);
 		if (how === "delete") {

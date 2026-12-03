@@ -6,7 +6,7 @@ import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, DEFAULT_CPUS, DEFAU
 import { type MountReadBack, WORKSPACE } from "../mount.js";
 import type { HelloResult } from "../protocol.js";
 import type { ComputerSpec, NetworkPolicy, NetworkSpec } from "../provider.js";
-import { EGRESS_MOUNT, EGRESS_SOCKET, type EgressCode, egressNameOf, egressOf, policyWords, RELAY_FLAG, sameAllow } from "./egress.js";
+import { EGRESS_MOUNT, EGRESS_SOCKET, type EgressCode, egressNameOf, egressOf, egressVolumeLabels, policyWords, RELAY_FLAG, sameAllow } from "./egress.js";
 import { type DockerVolume, engineOf, subpathOf } from "./volume.js";
 
 /** With the Docker provider's volume option, where the daemon's staged directory is mounted read-only: its computerd is
@@ -283,7 +283,8 @@ export function inspectDrift(spec: ComputerSpec, inspected: DockerInspect | null
 	if (!samePolicy(spec.network, network)) found.push(`network: declared ${policyWords(spec.network)}, read back ${policyWords(network)}`);
 	// Open and an allowlist each go through the egress proxy: its volume mounted, init relaying to its socket.
 	const allowed = spec.network === "open" || (typeof spec.network === "object" && spec.network !== null && "allow" in spec.network);
-	const volume = egressNameOf((inspected?.Name ?? "").replace(/^\//, ""));
+	const computer = (inspected?.Name ?? "").replace(/^\//, "");
+	const volume = egressNameOf(computer);
 	if (!sameList(host.CapDrop, ["ALL"])) mismatch("CapDrop", ["ALL"], host.CapDrop);
 	if ((host.CapAdd ?? []).length > 0) mismatch("CapAdd", [], host.CapAdd);
 	if (host.Privileged !== false) mismatch("Privileged", false, host.Privileged);
@@ -328,7 +329,23 @@ export function inspectDrift(spec: ComputerSpec, inspected: DockerInspect | null
 		...(folderAsked === undefined ? [] : [folderAsked]),
 		...(allowed ? [{ Type: "volume", Source: volume, Target: EGRESS_MOUNT, ReadOnly: true }] : []),
 	];
-	const hostMounts = host.Mounts ?? [];
+	// The egress mount's volume-labels (egressMountArg), which Docker records under its VolumeOptions with an empty
+	// DriverConfig: the computer's name, its deadline, and else only labels the computer itself carries, each the same.
+	// A computer made before create gave the mount its labels has none.
+	const ownLabels = config.Labels ?? {};
+	const egressLabels = (options: unknown): boolean => {
+		if (blank(options)) return true;
+		if (typeof options !== "object" || options === null) return false;
+		const { Labels: labels, ...rest } = options as Record<string, unknown>;
+		if (!Object.values(rest).every(blank) || typeof labels !== "object" || labels === null) return false;
+		const want = egressVolumeLabels(computer, expected.deadline);
+		return Object.keys(want).every((key) => key in labels) && Object.entries(labels).every(([key, value]) => value === (key in want ? want[key] : ownLabels[key]));
+	};
+	const hostMounts = (host.Mounts ?? []).map((mount) => {
+		if (!allowed || mount.Type !== "volume" || mount.Target !== EGRESS_MOUNT || !egressLabels(mount.VolumeOptions)) return mount;
+		const { VolumeOptions: _, ...rest } = mount;
+		return rest;
+	});
 	// An object (VolumeOptions) is the same when it holds the same fields; any other value, exactly.
 	const same = (value: unknown, want: unknown): boolean =>
 		typeof want === "object" && want !== null

@@ -1,6 +1,7 @@
 // DockerProvider's network "allow" against the fake docker in test/fake-docker.mjs: the egress proxy container and its
 // volume, made, read back, held to the computer and removed with it. No Docker and no network are needed.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +29,9 @@ const runs = (calls) => calls.filter((args) => args[0] === "run");
 const proxyRunOf = (calls) => runs(calls).find((args) => valuesOf(args, "--entrypoint")[0] === "node");
 const computerRunOf = (calls) => runs(calls).find((args) => valuesOf(args, "--entrypoint")[0] === "/opt/agentrun/computerd");
 const ref = (name) => ({ id: idOf(name), name });
+/** The computer's --mount of its egress volume, read-only, with the volume's labels as volume-labels. */
+const egressMount = (name, deadline, ...labels) =>
+	[`type=volume,src=${name}-egress,dst=/opt/agentrun/egress,readonly`, `volume-label=agentrun.computer.egress=${name}`, `volume-label=agentrun.computer.deadline=${deadline}`, ...labels.map((label) => `volume-label=${label}`)].join(",");
 
 test("capabilities: network none, open and allow; an allowlist holds names and CIDRs together, 256 of each, on ports 80 and 443; read back from Docker", () => {
 	const { provider } = fakeDocker();
@@ -111,8 +115,9 @@ test("create() with an allowlist makes the egress bridge, the volume, starts the
 	assert.match(EGRESS_IMAGE, /^node:22\.\d+\.\d+-trixie-slim@sha256:[0-9a-f]{64}$/, "the proxy's image is pinned by digest");
 	assert.deepEqual(valuesOf(computer, "--network"), ["none"], "the computer itself has no network");
 	assert.deepEqual(valuesOf(computer, "--env"), ["HOME=/work", ...NO_PROXY_ENV], "init's relay gives every program its proxy variables, not docker run, which sets each empty so config.json's proxies fill in none");
-	assert.deepEqual(valuesOf(computer, "--mount").at(-1), `type=volume,src=${volume},dst=/opt/agentrun/egress,readonly`);
-	assert.deepEqual(computer.slice(-6), ["debian:bookworm-slim", "init", "--deadline", deadline, "--egress", "/opt/agentrun/egress/egress.sock"]);
+	// The volume's labels go with its mount, for Docker to put on a volume this run makes (one swept before it landed).
+	assert.deepEqual(valuesOf(computer, "--mount").at(-1), egressMount(name, deadline, "team=a"));
+	assert.deepEqual(computer.slice(-6),["debian:bookworm-slim", "init", "--deadline", deadline, "--egress", "/opt/agentrun/egress/egress.sock"]);
 	assert.deepEqual(names().sort(), [name, volume].sort());
 	assert.deepEqual(volumeNames(), [volume]);
 	assert.deepEqual(await provider.network(made.value), { ok: true, value: { allow: ALLOW } });
@@ -151,8 +156,8 @@ test("create() with open runs the computer on no network of Docker's, through an
 	assert.deepEqual(valuesOf(proxy, "--network"), ["agentrun-egress"], "the proxy alone is on a network: the provider's egress bridge");
 	const computer = computerRunOf(calls());
 	assert.deepEqual(valuesOf(computer, "--network"), ["none"], "the computer itself has no network: no bridge");
-	assert.deepEqual(valuesOf(computer, "--mount").at(-1), `type=volume,src=${volume},dst=/opt/agentrun/egress,readonly`);
-	assert.deepEqual(computer.slice(-2), ["--egress", "/opt/agentrun/egress/egress.sock"], "init relays to the proxy's socket");
+	assert.deepEqual(valuesOf(computer, "--mount").at(-1), egressMount(name, computer[computer.indexOf("--deadline") + 1], "team=a"));
+	assert.deepEqual(computer.slice(-2),["--egress", "/opt/agentrun/egress/egress.sock"], "init relays to the proxy's socket");
 	assert.deepEqual(names().sort(), [name, volume].sort());
 	assert.deepEqual(volumeNames(), [volume]);
 	assert.deepEqual(await provider.network(made.value), { ok: true, value: "open" });
@@ -214,6 +219,46 @@ test("create() that finds no egress bridge, and whose own create of it Docker re
 	assert.deepEqual(networkCalls(calls()), ["network inspect", "network create", "network inspect"]);
 	assert.deepEqual(networkNames(), ["agentrun-egress"]);
 	assert.deepEqual(valuesOf(proxyRunOf(calls()), "--network"), ["agentrun-egress"]);
+});
+
+test("the egress mount's volume-labels read back as the volume's own or none (a computer made before them); any other is drift", async () => {
+	const deadline = new Date(Date.now() + 600_000).toISOString();
+	const own = { "agentrun.computer.egress": A, "agentrun.computer.deadline": deadline, team: "a" };
+	const cases = [
+		[undefined, false],
+		[own, false],
+		[{ ...own, team: "b" }, true],
+		[{ ...own, extra: "1" }, true],
+		[{ ...own, "agentrun.computer.egress": "computer-0000000000bb" }, true],
+		[{ ...own, "agentrun.computer.deadline": "2001-01-01T00:00:00.000Z" }, true],
+		[{ team: "a" }, true],
+	];
+	for (const [volumeLabels, drifted] of cases) {
+		const { provider } = fakeDocker(allowed({ name: A, allow: ALLOW, deadline, labels: { team: "a" }, volumeLabels }));
+		const attached = await provider.attach({ id: A });
+		assert.equal(attached.ok, !drifted, `${JSON.stringify(volumeLabels)}: ${JSON.stringify(attached)}`);
+		if (drifted) assert.match(attached.error.message, /HostConfig\.Mounts/);
+	}
+});
+
+test("a label with a comma or a quote reaches the volume a late computer run makes: the egress mount quotes it as CSV", async () => {
+	const { provider, calls, program, names, volumeNames } = fakeDocker();
+	const labels = { team: 'a,"b"', note: "x=y" };
+	const made = await provider.create({ ...SPEC, labels }, req());
+	assert.equal(made.ok, true, JSON.stringify(made));
+	const { name } = made.value;
+	const volume = `${name}-egress`;
+	const computer = computerRunOf(calls());
+	const deadline = computer[computer.indexOf("--deadline") + 1];
+	const quoted = [`type=volume,src=${volume},dst=/opt/agentrun/egress,readonly`, `volume-label=agentrun.computer.egress=${name}`, `volume-label=agentrun.computer.deadline=${deadline}`, '"volume-label=team=a,""b"""', "volume-label=note=x=y"];
+	assert.deepEqual(valuesOf(computer, "--mount").at(-1), quoted.join(","));
+	// The run again, as it would land after its create's proxy and volume were removed: Docker makes the volume.
+	execFileSync(program, ["rm", "--force", name, volume]);
+	execFileSync(program, ["volume", "rm", "--force", volume]);
+	execFileSync(program, computer);
+	assert.deepEqual([names(), volumeNames()], [[name], [volume]]);
+	const read = JSON.parse(execFileSync(program, ["volume", "inspect", "--format", "{{json .}}", volume], { encoding: "utf8" }));
+	assert.deepEqual(read.Labels, { "agentrun.computer.egress": name, "agentrun.computer.deadline": deadline, ...labels });
 });
 
 test("a computer on a network of Docker's (the bridge) reads back as one this provider never makes: open is only through the egress proxy", async () => {
