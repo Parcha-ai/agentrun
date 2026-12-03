@@ -614,6 +614,19 @@ test("create waits while the machine starts, and until the listing shows it twic
 	assert.ok(fake.calls.filter(([name]) => name === "list").length >= 4, "the listing by name first, then until it showed the machine twice");
 });
 
+test("create waits for the listing beside the daemon's upload and start, not after them: the listing is asked once the machine runs, before init boots", async () => {
+	// Each list call, with whether the vendor's create had been sent and whether the daemon had booted by then.
+	const lists = [];
+	const { provider, fake } = setup({}, { unlisted: 2, onStep: (name) => {
+		if (name === "list") lists.push({ created: fake.calls.some(([call]) => call === "create"), booted: fake.events.some(({ what }) => what === "run boot") });
+	} });
+	made(await create(provider));
+	// After the create, converge's one look comes before the machine runs; every other list before the boot is the
+	// listing's wait, started beside the rest.
+	const early = lists.filter(({ created, booted }) => created && !booted).length;
+	assert.ok(early >= 2, `the listing was asked before init booted: ${JSON.stringify(lists)}`);
+});
+
 test("create's listing wait needs two consecutive polls that show the machine: one shown, then not, starts over", async () => {
 	// The first listing after the vendor's answer is the convergence read; the wait's own polls follow, shown or not in turn.
 	const { provider, fake } = setup({}, { flaps: [true, true, false, true, false, true, true] });

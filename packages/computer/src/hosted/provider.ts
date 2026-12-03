@@ -350,6 +350,10 @@ export class HostedProvider implements ComputerProvider {
 	readonly #label: string;
 	readonly #fail: ReturnType<typeof failFor>;
 	readonly #daemonPath: string;
+	/** The listing's wait of each create in flight, started once its machine reads running (#prepare) and awaited at its
+	 *  end (#start), so it runs beside the daemon's upload, the mount and init instead of after them; `stop` ends one a
+	 *  create that failed leaves. */
+	readonly #listing = new Map<string, { readonly listed: Promise<Result<string[]>>; stop(): void }>();
 	readonly #kind: "desktop" | "linux";
 	readonly #desktop: Required<DesktopOptions> | undefined;
 	readonly #maxLifetimeMs: number;
@@ -759,6 +763,12 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge", at);
 		if (first.ok && first.value !== undefined && first.value.id !== ref.id) return this.#again(spec, name, first.value, signal);
 		const prepared = await this.#prepare(spec, ref, made, signal, mark);
+		// A listing's wait #start did not take is a failed create's: ended, its answer read by nobody.
+		const leftListing = this.#listing.get(ref.id);
+		if (leftListing !== undefined) {
+			this.#listing.delete(ref.id);
+			leftListing.stop();
+		}
 		const given = this.#given.get(ref.id);
 		this.#given.delete(ref.id);
 		// A create that fails from here deletes the machine: its tripwire's probe ends with it, its answer read by nobody.
@@ -1130,6 +1140,11 @@ export class HostedProvider implements ComputerProvider {
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
 		const drift = this.#machineDrift(running.value, labels);
 		if (drift.length > 0) return this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
+		// The machine is the vendor's now, with its name: the listing is waited for from here, beside the rest (#listing).
+		const stopListing = new AbortController();
+		const listed = this.#waitListed(ref, signal ? AbortSignal.any([signal, stopListing.signal]) : stopListing.signal, nameAsk(this.host, spec));
+		listed.catch(() => undefined);
+		this.#listing.set(ref.id, { listed, stop: () => stopListing.abort() });
 		const gpu = spec.gpu !== undefined;
 		const want: Expected = { user, isolation: (gpu ? this.#configuration.gpu?.isolation : undefined) ?? this.host.facts.isolation, gpu };
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
@@ -1274,7 +1289,9 @@ export class HostedProvider implements ComputerProvider {
 			if (wire === undefined) await opened.value.close();
 		}
 		at = performance.now();
-		const listed = await this.#waitListed(ref, signal, nameAsk(this.host, spec));
+		const early = this.#listing.get(ref.id);
+		this.#listing.delete(ref.id);
+		const listed = early !== undefined ? await early.listed : await this.#waitListed(ref, signal, nameAsk(this.host, spec));
 		marked(mark, "listed", at);
 		return listed.ok ? ok([...started, ...dialNotes, ...notes, ...listed.value]) : listed;
 	}

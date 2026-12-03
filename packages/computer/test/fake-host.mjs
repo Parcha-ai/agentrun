@@ -6,6 +6,7 @@
 // network, and no vendor SDK is loaded.
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { DEADLINE_LABEL } from "../dist/drift.js";
 import { HostError } from "../dist/host.js";
 import { EGRESS_POLICY as POLICY, EGRESS_RELAY as RELAY } from "../dist/hosted/network.js";
@@ -579,8 +580,11 @@ export function fakeHost({
 				const text = Buffer.concat(proc.chunks).toString("latin1");
 				if (text.length < length || stored) return;
 				stored = true;
-				m.files.set(argv[4], Buffer.from(text.slice(0, length), "base64"));
-				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec" });
+				// `... | base64 -d | gzip -dc > <path>`: a host that sends the bytes compressed (Archil's upload).
+				const gzipped = argv[2].includes("gzip -dc");
+				const decoded = Buffer.from(text.slice(0, length), "base64");
+				m.files.set(argv[4], gzipped ? gunzipSync(decoded) : decoded);
+				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec", ...(gzipped ? { gzipped: decoded.length } : {}) });
 				proc.exit(0);
 			};
 			proc.onWrite = done;

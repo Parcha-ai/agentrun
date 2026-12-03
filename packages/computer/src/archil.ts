@@ -15,9 +15,12 @@
 import { boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
-import { HostedProvider, type HostedOptions } from "./hosted/provider.js";
+import { HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
+import { readFile } from "node:fs/promises";
 import { dateOf, isWhole } from "./hosted/values.js";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { promisify } from "node:util";
+import { gzip as gzipCallback } from "node:zlib";
 import { PassThrough } from "node:stream";
 import type { ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
@@ -132,6 +135,34 @@ const LABEL_COUNT = 32;
 const ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
 /** The env names that carry a process's argv, in order. */
 const ARGV = (i: number) => `AGENTRUN_ARGV_${i}`;
+/** The daemon files a provider of this process compressed ahead of its first create (primeUpload). */
+const primed = new Set<string>();
+/** Reads and compresses the daemon at `path` in the background, once per path in this process, so the server's first
+ *  create uploads it as fast as its later ones (the compression took 0.2 s to 2.9 s of the first create's upload under
+ *  load, 12-03). A file that is not there is create's to say (daemon_read), never this. */
+function primeUpload(path: string): void {
+	if (primed.has(path)) return;
+	primed.add(path);
+	readFile(path).then((bytes) => compressedOf(bytes)).catch(() => primed.delete(path));
+}
+/** How much base64 text an upload writes to exec's stdin at a time. */
+const UPLOAD_PIECE_CHARS = 1 << 20;
+/** The last content an upload compressed, by its sha256, and its gzip (level 3: within 5% of level 6's size at half
+ *  its time). One entry: a server uploads one daemon per architecture, so a second content replaces the first. */
+let compressed: { readonly sha: string; readonly gzip: Promise<Buffer> } | undefined;
+/** Compressed on libuv's pool, never on the event loop: a server's other runs go on while its first create compresses. */
+const compressedOf = (bytes: Uint8Array): Promise<Buffer> => {
+	const sha = createHash("sha256").update(bytes).digest("hex");
+	if (compressed?.sha !== sha) {
+		const gzip = promisify(gzipCallback)(bytes, { level: 3 });
+		compressed = { sha, gzip };
+		// A compression that fails is tried again by the next upload.
+		gzip.catch(() => {
+			if (compressed?.gzip === gzip) compressed = undefined;
+		});
+	}
+	return compressed.gzip;
+};
 
 /** Archil's states as the adapter's (T SandboxStatus); one unknown here is stopped, so the janitor still ends it. */
 const STATES: Readonly<Record<string, Machine["state"] | "none">> = {
@@ -342,6 +373,26 @@ export class ArchilHost implements MachineHost {
 	 * comes; write is sendInput, end is closeStdin, kill is the SDK's kill; its exit code is the process's, or -1 when
 	 * it was killed or none was read.
 	 */
+	/**
+	 * Puts bytes at path as root: gzip-compressed, then base64 text through exec's stdin in pieces, decoded and
+	 * decompressed by root (the box image is Debian's, with gzip). For the daemon, about a third of the bytes the
+	 * adapter's default (uploadThroughExec, base64 alone) sends: the upload was the longest step of a create (1.2 s of
+	 * 8.5 MB, 12-03). The compressed bytes are kept for the last content uploaded (compressedOf), so a server's creates
+	 * after its first compress nothing.
+	 */
+	async upload(id: string, path: string, bytes: Uint8Array, ctx: HostCall): Promise<void> {
+		const text = (await compressedOf(bytes)).toString("base64");
+		const proc = await this.exec(id, ["sh", "-c", 'umask 077 && head -c "$2" | base64 -d | gzip -dc > "$1"', "sh", path, String(text.length)], ctx);
+		const said: Uint8Array[] = [];
+		const drained = Promise.all([proc.stdout, proc.stderr].map(async (stream) => {
+			for await (const chunk of stream) said.push(chunk);
+		}));
+		for (let at = 0; at < text.length; at += UPLOAD_PIECE_CHARS) await proc.write(Buffer.from(text.slice(at, at + UPLOAD_PIECE_CHARS), "latin1"));
+		const code = await proc.wait();
+		await drained;
+		if (code !== 0) throw new HostError("vendor", `the upload to ${path} exited with ${code}: ${Buffer.concat(said).toString("utf8").trim().slice(0, 300)}`);
+	}
+
 	async exec(id: string, argv: readonly string[], _ctx: HostCall): Promise<MachineProcess> {
 		if (argv.length === 0) throw new HostError("invalid", "exec needs a command: argv is empty");
 		const sandbox = await this.#sandbox(id);
@@ -486,5 +537,6 @@ export class ArchilProvider extends HostedProvider {
 		if (typeof Archil !== "function") throw new Error("options.Archil must be the disk SDK's Archil class");
 		const client = new (Archil as unknown as SdkArchil)({ apiKey, region });
 		super(new ArchilHost(client, region), { ...rest, kind: "linux" });
+		primeUpload(rest.daemonPath ?? hostedDaemonPath(this.host.facts.arch));
 	}
 }

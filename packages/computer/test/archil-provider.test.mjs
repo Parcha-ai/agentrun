@@ -133,6 +133,11 @@ test("create with an Archil mount: the image's root helper mounts the folder wit
 	assert.equal(request.name, computer.name, "the sandbox's name is the computer's");
 	assert.equal(request.baseImage, IMAGE);
 	noToken(request, "create's request");
+	// The daemon goes in compressed (ArchilHost.upload: gzip, then base64 through exec), and lands as uploaded: the fake
+	// host decodes and decompresses it, and install reads its sha256 back (create would have refused another).
+	const upload = vendor.fake.uploads.at(-1);
+	assert.equal(upload?.through, "exec", JSON.stringify(upload));
+	assert.ok(upload.gzipped > 0, `the daemon went compressed: ${JSON.stringify(upload)}`);
 	noToken(computer, "the create's answer");
 	// The helper's verbs, as root, in order, before init starts.
 	const m = vendor.machineOf(computer.id);
