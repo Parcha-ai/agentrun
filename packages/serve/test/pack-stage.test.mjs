@@ -4,10 +4,13 @@
 // server that starts from it and runs an agent to the end.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { packDirectory } from "../../../scripts/pack-packages.mjs";
 import { ENTRIES, stage } from "../scripts/pack-stage.mjs";
 import { agent, client, FAUX, follow, printed, scratch } from "./support.mjs";
 
@@ -74,6 +77,19 @@ test("serveFile in the bundle names the bundle's own root, whichever file of dis
   const { HARNESS_INSTALLS, bakedDirOf } = await import(pathToFileURL(join(out, "dist", "harness-install.js")).href);
   assert.equal(typeof bakedDirOf, "function");
   assert.ok(Object.keys(HARNESS_INSTALLS).length > 0);
+});
+
+test("two packs of the same build, each staged in a folder of its own, are the same bytes", { timeout: 300_000 }, async (t) => {
+  // The release takes the merge queue's archives only when its own build packs each byte for byte, and its preflight repacks
+  // the package to bind the build to the verified archive: a bundle that held where it was staged would match neither.
+  const packs = [];
+  for (let run = 0; run < 2; run++) {
+    const out = mkdtempSync(join(tmpdir(), "serve-pack-twice-"));
+    t.after(() => rmSync(out, { recursive: true, force: true }));
+    const packed = await packDirectory(PACKAGE, out);
+    packs.push({ files: packed.files.length, sha256: createHash("sha256").update(readFileSync(join(out, packed.filename))).digest("hex") });
+  }
+  assert.deepEqual(packs[1], packs[0]);
 });
 
 test("a server started from the bundle's cli.js runs an agent on the faux model to the end", { timeout: 120_000 }, async (t) => {

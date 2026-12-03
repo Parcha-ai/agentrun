@@ -8,22 +8,28 @@
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMain } from './is-main.mjs';
 import { npmExecFile } from './npm-command.mjs';
 
 export const PACKED_DIRECTORIES = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'eve', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
 
-/** Packs `directory` (under `root`/packages) into `out` with npm under `env`: npm's JSON for the archive (`name`, `version`,
- *  `filename`, `files`). A package with a scripts/pack-stage.mjs is packed from the folder that script lays (serve's: its
- *  dist bundled), not from its own; npm runs no script of either (--ignore-scripts), so the stage is this step's. Its
- *  archive's JSON adds `bundledFrom`: for each bundled file (a path in the package), the dist modules whose code it holds. */
-export async function packPackage(root, directory, out, env = process.env) {
-  const cwd = join(root, 'packages', directory);
+/** Packs `directory` (under `root`/packages) into `out` with npm under `env`: packDirectory of the package's folder. */
+export function packPackage(root, directory, out, env = process.env) {
+  return packDirectory(join(root, 'packages', directory), out, env);
+}
+
+/** Packs the package at `cwd` into `out` with npm under `env`: npm's JSON for the archive (`name`, `version`, `filename`,
+ *  `files`). A package with a scripts/pack-stage.mjs is packed from the folder that script lays (serve's: its dist bundled),
+ *  not from its own; npm runs no script of either (--ignore-scripts), so the stage is this step's. Its archive's JSON adds
+ *  `bundledFrom`: for each bundled file (a path in the package), the dist modules whose code it holds. Every pack of a
+ *  workspace package goes through here (the verification, the release's match against the queue and its preflight repack,
+ *  stranger), so each one lays the same bytes. */
+export async function packDirectory(cwd, out, env = process.env) {
   const stager = join(cwd, 'scripts', 'pack-stage.mjs');
   if (!existsSync(stager)) return npmPack(cwd, out, env);
-  const staged = await mkdtemp(join(tmpdir(), `agentrun-pack-${directory}-`));
+  const staged = await mkdtemp(join(tmpdir(), `agentrun-pack-${basename(cwd)}-`));
   try {
     const { stage } = await import(pathToFileURL(stager).href);
     const { from } = await stage(cwd, join(staged, 'package'));
