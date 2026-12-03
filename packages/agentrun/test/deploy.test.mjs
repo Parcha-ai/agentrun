@@ -236,6 +236,35 @@ test("agentrun deploy refuses a folder holding a link, a missing --to, and --pau
   assert.match(linked.err, /skills\/check\/host\.md is a symbolic link: a package holds files and folders alone/);
 });
 
+test("a folder's first deploy with no --to goes to the server this CLI is signed in to (agentrun login) and says so; signed in nowhere, the refusal names both fixes", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const pkg = folder(dir);
+  const none = await cli(env, ["deploy", pkg, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  assert.equal(none.code, 2, none.err);
+  assert.match(none.err, /--to URL/);
+  assert.match(none.err, /agentrun login --to URL/);
+  assert.equal(existsSync(join(pkg, ".agentrun", "deploy.json")), false);
+
+  const b = await server(t, dir, env, "b");
+  const proxy = await recorder(t, b.base);
+  // Signed in as login keeps it, the address without /v2: the deploy's target is its API base.
+  signedIn(dir, proxy.base.replace(/\/v2$/, ""), b.token);
+  const first = await cli(env, ["deploy", pkg, "--yes"]);
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.err, new RegExp(`To ${proxy.base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}, the server this CLI is signed in to`));
+  const done = first.json();
+  assert.equal(done.status, "deployed");
+  assert.equal(JSON.parse(readFileSync(join(pkg, ".agentrun", "deploy.json"), "utf8")).target, proxy.base);
+  assert.equal((await b.api("GET", `/agents/${done.agent_id}`)).status, 200);
+  assert.ok(proxy.seen.includes("POST /v2/templates/import"), proxy.seen.join("\n"));
+
+  // The next deploy reads its target from the lock, and says nothing of the sign-in.
+  const same = await cli(env, ["deploy", pkg, "--yes"]);
+  assert.equal(same.code, 0, same.err);
+  assert.equal(same.json().status, "up_to_date");
+  assert.doesNotMatch(same.err, /signed in to/);
+});
+
 test("agentrun deploy AGENT_ID: an agent of this install goes to another by its export, the export's sha256 is what the upload and the lock carry, and --pause-source turns its schedules off here", { timeout: 300_000 }, async (t) => {
   const { dir, env } = scratch();
   const a = await server(t, dir, env, "a");
