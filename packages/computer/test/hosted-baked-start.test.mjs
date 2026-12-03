@@ -121,6 +121,11 @@ test("a synced folder's create from a built image: the env names the folder too,
 test("a built image whose daemon reads another sha256: the entrypoint starts nothing, and the create is refused at once in init's log's words, its machine deleted and the image forgotten; the next create installs", async () => {
 	const { fake, provider } = setup({}, { timeouts: { ...TIMEOUTS, helloMs: 8_000 } });
 	const image = made(await provider.bakeImage("img"));
+	assert.deepEqual(
+		fake.builds.map(({ name }) => name),
+		[image],
+		"a built image, not a seed's snapshot",
+	);
 	fake.tamper(image);
 	const began = Date.now();
 	const refused = await create(provider);
@@ -130,6 +135,12 @@ test("a built image whose daemon reads another sha256: the entrypoint starts not
 	assert.ok(Date.now() - began < 3_000, `refused from init's log, never by waiting out helloMs: ${Date.now() - began} ms`);
 	assert.deepEqual(fake.forgotten, [image], "the image forgotten");
 	const machine = [...fake.machines.values()].find((one) => one.request?.image === image);
+	assert.equal(machine.request.env.AGENTRUN_DAEMON_SHA256, SHA256, "the entrypoint was given the sha256 it refused");
+	assert.equal(
+		runsOf(fake, machine.id).some((what) => what === "run boot" || what.startsWith("run verify")),
+		false,
+		`no install and no verify: the entrypoint refused it (${runsOf(fake, machine.id).join(", ")})`,
+	);
 	assert.equal(machine.init, undefined, "init never started");
 	assert.equal(machine.deleted, true, "its machine deleted");
 	const next = made(await create(provider));
@@ -230,7 +241,10 @@ test("on a host whose names are unique, a second machine of the request the over
 		},
 	});
 	made(await provider.bakeImage("img"));
+	fake.calls.length = 0;
 	const result = made(await create(provider));
+	const names = fake.calls.map(([name]) => name);
+	assert.equal(names[0], "create", `the create first, the convergence beside its start: ${names.join(", ")}`);
 	assert.notEqual(injected, undefined, "the listing showed the other machine");
 	assert.equal(result.id, injected.id, "the oldest is the request's computer");
 	const ours = [...fake.machines.values()].find((one) => one.request?.labels?.["agentrun.computer.name"] !== undefined && one.id !== injected.id);
