@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+On an Archil server, a write that got no answer, or a 429 or 5xx after the SDK's own retries, is now tried again with a backoff instead of failing at once with "Archil answered with an error". The pauses start at 1 s, double, and stop at 8 s. At a run's start, a run file's copy into the run's folder is tried until the start's 45 s deadline. While a file waits it holds none of the two copy slots every start shares, so other starts' copies go on. A file whose next try would begin past the deadline refuses the start at once, in Archil's words, not as "took longer than 45 s". On `/v2/files`, an upload's writes to the uploads disk (its bytes and its record) are tried for up to 45 s from the first try. A 4xx is never tried again. The runner log line for a failed Archil call (`run <id> files: <class>: ...`) now names the call and its path. It also carries all Archil answered: the SDK error's status, S3 code, request id and body (cut to 300 characters), or, for a call that got no answer, each cause under undici's "fetch failed" with its code. A run file's copy logs under the run's id, not `run (unknown)`.

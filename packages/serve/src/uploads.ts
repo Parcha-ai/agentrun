@@ -532,9 +532,9 @@ export async function readyFilesOf(ids: readonly unknown[], get: (id: string) =>
   return files;
 }
 
-/** When a file's failed write is made once more (copyFilesInto `again`): `when` says which failures are, and `afterMs` is
- *  the pause before the second write. */
-export type CopyAgain = { readonly when: (error: unknown) => boolean; readonly afterMs: number };
+/** When a file's failed copy is made again (copyFilesInto `again`): `after(error, tries)` is the pause before the next
+ *  try, or undefined for a failure that is not tried again; no try starts at or after `deadlineAt`. */
+export type CopyAgain = { readonly after: (error: unknown, tries: number) => number | undefined; readonly deadlineAt: number };
 
 /** Copies `files` into the workspace's `inputs/` (Uploads.copyInto), each at its `path` with its folders: a name taken
  *  already (the same path twice, a file where another's folder goes, or what the folder held before) gets the next free
@@ -542,9 +542,10 @@ export type CopyAgain = { readonly when: (error: unknown) => boolean; readonly a
  *  byte is written. Each copy is a new file written whole by the Workspace. `read`: a file's bytes. `concurrency`: how
  *  many files are read and written at once (default 1, one after another); `turn`: each file's read and write runs
  *  inside it, as a limit shared with other copies (slots) takes them; `signal`: stops the copy before its next file,
- *  rejecting with the signal's reason; `again`: a file whose write failed as `again.when` says is written once more,
- *  whole, `again.afterMs` later and inside its turn, unless the signal or another file's failure has stopped the copy by
- *  then (a write replaces, so a second one lands the same bytes). */
+ *  rejecting with the signal's reason; `again`: a file whose copy failed as `again.after` says is copied again, whole,
+ *  after that pause, in a turn of its own (the wait holds none), until it lands, fails otherwise, its next try would
+ *  start at or after `again.deadlineAt`, or the signal or another file's failure has stopped the copy (a write
+ *  replaces, so a later one lands the same bytes). */
 export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain } = {}): Promise<void> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace);
@@ -579,23 +580,27 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
     while (!failed && next < targets.length) {
       const { file, to } = targets[next++]!;
       try {
-        // Checked once the turn is had too: a file that waited for one past the deadline is not started.
-        signal?.throwIfAborted();
-        await turn(async () => {
+        let bytes: Uint8Array | undefined;
+        for (let tries = 1; ; tries++) {
+          // Checked once the turn is had too: a file that waited for one past the deadline is not started.
           signal?.throwIfAborted();
-          const bytes = await read(file);
           try {
-            await workspace.write(to, bytes);
+            await turn(async () => {
+              signal?.throwIfAborted();
+              bytes ??= await read(file);
+              await workspace.write(to, bytes);
+            });
+            break;
           } catch (error) {
-            // Not tried again once another file has failed the copy: the run will not start on it.
-            if (again === undefined || !again.when(error) || failed) throw error;
-            signal?.throwIfAborted();
-            await pauseFor(again.afterMs);
+            // Not tried again once another file has failed the copy (the run will not start on it), nor when the next
+            // try would start past the deadline: the start is refused now, in this failure's words.
+            const wait = again?.after(error, tries);
+            if (wait === undefined || failed || signal?.aborted || Date.now() + wait >= again!.deadlineAt) throw error;
+            await pauseFor(wait);
             signal?.throwIfAborted();
             if (failed) throw error;
-            await workspace.write(to, bytes);
           }
-        });
+        }
       } catch (error) {
         failed = true;
         stop();
