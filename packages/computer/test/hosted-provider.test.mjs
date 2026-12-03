@@ -32,7 +32,6 @@ const H100 = { type: "H100", count: 1 };
 /** The fake's descriptor with one H100, as Daytona's offers. */
 const WITH_GPU = { descriptor: gpuDescriptor({ types: ["H100"], max: 1 }) };
 const HOUR = 3_600_000;
-const ACCEPTED_NOTE = "network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443";
 const INSTALLER_NOTE = "the daemon was installed by root (uid 0), as root";
 const dir = mkdtempSync(join(tmpdir(), "computer-hosted-"));
 const DAEMON_PATH = join(dir, "computerd");
@@ -166,7 +165,8 @@ test("create names the computer from its request id, makes the machine with the 
 	const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "claim-1#3" }));
 	assert.equal(ref.name, `computer-${createHash("sha256").update("claim-1#3").digest("hex").slice(0, 12)}`);
 	assert.equal(ref.name, nameOf("claim-1#3"));
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE]);
+	// Network none's accepted addresses are its tripwire's, after create answers (hosted-network-none.test.mjs).
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE]);
 	const m = only(fake);
 	const { request } = m;
 	assert.equal(request.name, ref.name);
@@ -199,7 +199,7 @@ test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed t
 	const { provider, fake } = setup({}, { sockets });
 	assert.equal(fake.host.facts.vendorSockets, undefined, "no host fact names them");
 	const ref = made(await create(provider));
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx", ACCEPTED_NOTE]);
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx"]);
 	const runs = runsOf(fake, only(fake).id);
 	assert.deepEqual(runs.slice(0, 2), ["run boot", "run stdio"], "closed after the install, in the one command that installs the daemon and starts init: no command of their own");
 	assert.ok(!runs.includes("run sockets"), "no sockets command of its own");
@@ -207,7 +207,7 @@ test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed t
 	assert.deepEqual(hostedCommands().start.slice(4, 7), ["1", "/tmp/dbus-*", hostedCommands().log[4]], "start: the patterns' count, each pattern one argument, then init's log");
 	assert.deepEqual(hostedCommands().boot?.slice(13, 16), ["1", "/tmp/dbus-*", hostedCommands().log[4]], "boot: install's nine arguments, then start's");
 	const none = setup();
-	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "none found: nothing said");
+	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE], "none found: nothing said");
 	const failing = setup({}, { sockets, socketsFail: "/tmp/dbus-Y8OW6E3FDx" });
 	const refused = await create(failing.provider);
 	assert.equal(refused.error?.code, "refused");
@@ -302,7 +302,7 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	const ref = made(await create(provider));
 	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 3), ["run root-only", "run boot", "run stdio"], "first, before the install and init");
 	assert.deepEqual(fake.uploads.map(({ rootOnly }) => rootOnly), [paths], "made root's alone before the daemon's upload");
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "nothing said");
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE], "nothing said");
 	assert.deepEqual(hostedCommands({ rootOnly: paths }).rootOnly.slice(4), paths, "each path one argument");
 	const pid1 = setup({}, { facts: { ...USER_FACTS, rootOnly: paths } });
 	made(await create(pid1.provider));
@@ -1015,7 +1015,6 @@ test("nothing left behind: a failure or an abort at any step after the machine e
 		["an X server that dies", { display: "dies" }, /X server/],
 		["a machine the vendor reads gone, failed in its words", { failed: "the image could not be pulled" }, /Fakehost could not start computer-[0-9a-f]{12}: the image could not be pulled/],
 		["a daemon's network holding more than its loopback", { box: { interfaces: ["lo", "eth0"] } }, /daemon network/],
-		["a probe target that answers", { box: { reached: ["1.1.1.1:443"] } }, /1\.1\.1\.1:443/],
 		["a daemon of another uid", { box: { status: { Uid: "0\t0\t0\t0" } } }, /daemon user/],
 	];
 	for (const [what, fakeOptions, words] of cases) {
@@ -1929,8 +1928,9 @@ test("create under none, with every form declared, is as before: no egress, no n
 	assert.equal(m.init.network, "", "no proxy");
 	assert.equal(policyReads(fake), 0);
 	const probe = fake.requests.find(({ method, params }) => method === "exec.run" && params.argv[1] === "probe" && params.argv.includes("--connect"));
-	assert.ok(!probe.params.argv.includes(RELAY), "the probe tries the configured targets alone");
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE]);
+	assert.ok(!probe.params.argv.includes(RELAY), "the tripwire's probe tries the configured targets alone");
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE]);
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
 	assert.equal(made(await provider.network(ref)), "none");
 });
 
@@ -2322,7 +2322,8 @@ test("Archil: a failed root step refuses in words that never hold the token, ini
 
 test("Archil: release lets the folder go (the final sync, then checkin as root), then deletes; a failed checkin still deletes, and says so through onNote", async () => {
 	const notes = [];
-	const { provider, fake } = setup({ onNote: (note) => notes.push(note) }, { box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
+	// Nothing accepted: network none's tripwire says nothing on onNote either.
+	const { provider, fake } = setup({ onNote: (note) => notes.push(note) }, { box: { reached: [], accepted: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	assert.equal((await provider.release(ref, "delete")).ok, true);
 	const verbs = fake.rootRuns.map(({ verb }) => verb);

@@ -20,6 +20,13 @@ export const DAEMON = "/opt/agentrun/computerd";
 export const LINUX_GROUPS = ["exec", "files", "processes"];
 export const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"];
 const NO_CAPS = "0000000000000000";
+/** A fresh network namespace's routes with lo up, as computerd probe reads them over rtnetlink: the loopback's alone. */
+export const LOOPBACK_ROUTES = [
+	{ family: "inet", dst: "127.0.0.0/8", type: "local", table: 255, iface: "lo" },
+	{ family: "inet", dst: "127.0.0.1/32", type: "local", table: 255, iface: "lo" },
+	{ family: "inet", dst: "127.255.255.255/32", type: "broadcast", table: 255, iface: "lo" },
+	{ family: "inet6", dst: "::1/128", type: "local", table: 255, iface: "lo" },
+];
 const STDIN_VERBS = new Set(["mount", "revoke"]);
 /** What start says, as its script does, when a session bus would not close: init is then never started. */
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
@@ -129,7 +136,11 @@ const START = Date.now();
  *  - sha: "ok" or "lie"; install: the install's exit code; initFails: words init writes before it exits;
  *  - notListening: how many bridges find no daemon before one does;
  *  - box: what the daemon reports (hello patch, uid, gid, status, interfaces, reached, accepted, quiet, raised, and
- *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's);
+ *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's); what
+ *    network none's gate reads of the probe: routes (default the loopback's alone; null reads routesError back),
+ *    nameservers (default 127.0.0.53) and dns (port 53's listeners, default none), and probe "no-gate" for a probe that
+ *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "exit 1", "garbage"
+ *    (stdout not its report) or "error" (exec.run answers an error);
  *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
  *    finds no dbus-run-session) or "manager dies" (it ends at once);
  *  - lingers: { reads, lists, state } after a delete, a lingering read in state (running unless given); fileApi: false
@@ -342,6 +353,11 @@ export function fakeHost({
 				// Init's egress relay answers on the loopback where init started a proxy, unless the box says it is down.
 				const relayed = m.init?.network && m.box.relay !== "down" ? [RELAY] : [];
 				const targets = argv.slice(2).filter((_, i) => i % 2 === 1);
+				if (targets.length > 0 && m.box.tripwire === "hang") return undefined;
+				if (targets.length > 0 && m.box.tripwire === "error") return error("denied", "exec.run: the probe could not be started");
+				if (targets.length > 0 && m.box.tripwire === "exit 1") return result({ exitCode: 1, stdout: "", stderr: Buffer.from("computerd probe: socket: too many open files\n").toString("base64"), timedOut: false, truncated: false });
+				if (targets.length > 0 && m.box.tripwire === "garbage") return result({ exitCode: 0, stdout: Buffer.from("not json\n").toString("base64"), stderr: "", timedOut: false, truncated: false });
+				const routes = m.box.routes === undefined ? LOOPBACK_ROUTES : m.box.routes;
 				const report = {
 					uid: m.box.uid,
 					gid: m.box.gid,
@@ -349,10 +365,15 @@ export function fakeHost({
 					interfaces: m.box.interfaces,
 					quiet: m.box.quiet ?? [],
 					raised: m.box.raised ?? [],
+					routes,
+					...(routes === null ? { routesError: m.box.routesError ?? "cannot dump the inet routes over rtnetlink: operation not supported" } : {}),
+					nameservers: m.box.nameservers ?? ["127.0.0.53"],
+					dns: m.box.dns ?? { listeners: [], incomplete: [] },
 					reached: [...(m.box.reached ?? []), ...relayed.filter((t) => targets.includes(t))],
 					accepted: m.box.accepted ?? targets.filter((t) => !t.endsWith("/udp") && !t.startsWith("[") && t !== RELAY),
 				};
 				if (m.box.probe === "no-accepted") delete report.accepted;
+				if (m.box.probe === "no-gate") for (const key of ["routes", "routesError", "nameservers", "dns"]) delete report[key];
 				return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			}
 			// A command still running: its answer comes once it ends, which a test never lets it.
