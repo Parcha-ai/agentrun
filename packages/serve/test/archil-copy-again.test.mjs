@@ -1,7 +1,7 @@
 // A run's files copied into its folder on Archil at its start (uploads-archil.ts place), when Archil's gateway resets
 // streams: the server's one HTTP/2 connection to Archil's S3 host resets its streams with 3 or more large writes in
 // flight, and the SDK's putObject sent the parts of a file over 16 MiB 4 at a time, so two such files copied at once
-// were 8 (GRE-5269). Here a write sends its parts one at a time (archil-disk.ts PARTS_AT_ONCE), and a copy that got no
+// were 8. Here a write sends its parts one at a time (archil-disk.ts PARTS_AT_ONCE), and a copy that got no
 // answer, or a 429 or 5xx, is made once more (copyAgain), never past the start's deadline and never after a 4xx.
 // Over a loopback S3 server (real SDK, real HTTP) and the Archil fake: nothing leaves this process.
 import assert from "node:assert/strict";
@@ -25,6 +25,8 @@ const keepAlive = setInterval(() => {}, 1_000);
 after(() => clearInterval(keepAlive));
 
 const DISK = "dsk-0000000000000001";
+/** A fake Archil account key: the fake control plane takes any. */
+const FAKE_ARCHIL = "fake-test-key-archil-unit-01";
 const MiB = 1024 * 1024;
 
 /** A loopback S3 endpoint and control plane for disk DISK, in memory: plain PUTs and multipart uploads. Each part PUT
@@ -180,7 +182,7 @@ async function mode2(t, { fail = () => undefined, placeTimeoutMs } = {}) {
     return wrap(disks.get(id));
   };
   const control = archilControlFetch({ region: "aws-us-east-1" });
-  const files = archilUploads({ store, sealKey: undefined, env: { ARCHIL_API_KEY: "fake-test-key-archil-unit-01" }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => diskOf(disk) }, ...(placeTimeoutMs ? { placeTimeoutMs } : {}) });
+  const files = archilUploads({ store, sealKey: undefined, env: { ARCHIL_API_KEY: FAKE_ARCHIL }, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => diskOf(disk) }, ...(placeTimeoutMs ? { placeTimeoutMs } : {}) });
   const uploads = await files.here(true);
   const ids = [];
   for (const name of ["head-smoke3.tar", "wheels/triton.whl.02.part"]) ids.push((await (await uploads.take(new URLSearchParams({ path: name }), "application/octet-stream", [Buffer.from(name)])).commit()).file.file_id);
