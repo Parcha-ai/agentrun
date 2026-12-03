@@ -105,13 +105,16 @@ test("under limits, the time budget is no model budget, but a model allowance is
   assert.equal(modelKeyUsdOf({ timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "google", usd: 1 }, { provider: "daytona", usd: 3 }] }, new Set(["daytona"])), 1.5);
 });
 
-test("the key's budget holds only while the run holds its own key: a key a message hands it later counts from then", async () => {
-  const { launchAllowancesOf } = await import("../dist/run-limits.js");
-  let holds = false;
+test("the key's budget holds only while the run holds the key of its launch: a key a message hands it later is judged on the cap alone", async () => {
+  const [{ launchAllowancesOf }, { onClaimKey }] = await Promise.all([import("../dist/run-limits.js"), import("../dist/runner/claim-secrets.js")]);
   const launch = { limits: { timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "google", usd: 1 }, { provider: "daytona", usd: 3 }] } };
-  const { modelKeyUsd } = launchAllowancesOf(launch, new Set(["daytona"]), () => holds);
+  const keyOf = (first) => { let key = first; return { runKey: { key: () => key }, hand: (next) => { key = next; } }; };
+  const launched = keyOf("k-launch");
+  assert.equal(launchAllowancesOf(launch, new Set(["daytona"]), onClaimKey(launched.runKey)).modelKeyUsd(), 1.5, "on its launch key: other_usd and the model allowances");
+  const later = keyOf(undefined);
+  const { modelKeyUsd } = launchAllowancesOf(launch, new Set(["daytona"]), onClaimKey(later.runKey));
   assert.equal(modelKeyUsd(), undefined, "on the server's keys: the cap alone");
-  holds = true;
-  assert.equal(modelKeyUsd(), 1.5, "on its own key: other_usd and the model allowances");
+  later.hand("k-message");
+  assert.equal(modelKeyUsd(), undefined, "a key handed later carries none of the earlier spend: the cap alone");
   assert.equal(launchAllowancesOf({}, new Set(), () => true).modelKeyUsd, undefined, "no limits: no key budget");
 });
