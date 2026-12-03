@@ -2567,6 +2567,16 @@ class SqliteStore implements Store {
       },
       forRun: async (runId) =>
         (await db.all<RunAttemptRecord>("SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId)).map(attemptOf),
+      forRuns: async (runIds) => {
+        const out = new Map<string, RunAttemptRow[]>(runIds.map((runId) => [runId, []]));
+        if (runIds.length === 0) return out;
+        const rows = await db.all<RunAttemptRecord>(
+          `SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY run_id, epoch`,
+          ...runIds,
+        );
+        for (const row of rows.map(attemptOf)) out.get(row.runId)?.push(row);
+        return out;
+      },
     };
 
     const PAIRED = "SELECT id, name, hello, driver, labels, pairing_id, created_at, seen_at, revoked_at FROM paired_computers";
