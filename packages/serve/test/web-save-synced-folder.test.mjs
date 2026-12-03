@@ -1,6 +1,7 @@
 // web_save into a run's folder that a computer holds as a synced folder (synced-folder.ts): the attached Workspace
 // (attach.ts) writes each file to a temporary file beside its path, then moves it into place, and every call that may
-// change the folder answers once the folder's delta is on the runner's copy (syncingClient over the claim's FolderSync).
+// change the folder starts a sync of the folder's delta to the runner's copy and answers (syncingClient over the claim's
+// FolderSync, its sync left in the background); a checkpoint (mount.sync) waits for one that covers every call before it.
 // Several saves at once share those syncs: one sync's listing finds a save's temporary file, the save moves it into
 // place, and the sync then reads it. That move is no failure of anyone's: every save lands, and the computer's folder and
 // the runner's copy both end with each file, byte for byte, and no temporary one. Two of the saves are bigger than a
@@ -185,7 +186,10 @@ test(`${SMALL + BIG.length} web_saves at once into a synced folder, ${BIG.length
   // In the computer: each file, byte for byte, and no temporary one left.
   assert.deepEqual(readdirSync(join(box, "media")).sort(), bodies.map((_, i) => `f${i}.png`).sort());
   for (const [i, body] of bodies.entries()) assert.ok(readFileSync(join(box, "media", `f${i}.png`)).equals(body), `media/f${i}.png in the computer`);
-  // On the runner's copy: each file, byte for byte, and no temporary one.
+  // On the runner's copy at the next checkpoint (mount.sync, as grep and the release's final sync ask for it): the saves
+  // left their syncs in the background (attach.ts, "Durable at checkpoints"), so the copy is whole once a sync after them
+  // lands. That sync fails on no temporary file moved away under it, and leaves each file, byte for byte, and no temporary one.
+  assert.deepEqual(await computer.client.call("mount.sync", {}), { ok: true, value: { exitCode: 0 } }, "the checkpoint's sync succeeds");
   assert.deepEqual([...sink.files.keys()].sort(), bodies.map((_, i) => `media/f${i}.png`).sort());
   for (const [i, body] of bodies.entries()) assert.ok(sink.files.get(`media/f${i}.png`).equals(body), `media/f${i}.png on the runner's copy`);
   bigWrites.close();
