@@ -880,6 +880,70 @@ test("a retry whose read of the computer create kept unlisted fails answers that
 	assert.equal(made(await provider.create(SPEC, { requestId: "kept-read-fails" })).id, first.id, "the entry stayed: a retry that reads it answers it");
 });
 
+test("a retry whose one listing shows the computer create kept unlisted keeps it kept: only the background check's full window lets it go, so a listing that leaves it out again still finds it", async () => {
+	const fake = fakeHost();
+	let shown = false;
+	const host = { ...fake.host, list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []) };
+	// listedStableMs past the retry: the check cannot settle while the listing shows it for the retry alone.
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, listedMs: 30_000, listedStableMs: 1_000 } });
+	const first = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" }));
+	shown = true;
+	assert.equal(made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" })).id, first.id, "the retry's listing shows it");
+	shown = false;
+	assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id } }) => id), [first.id], "the listing leaves it out again, and list() still reads it by its id");
+	assert.equal(made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" })).id, first.id, "and so does a retry");
+	assert.equal(fake.creates(), 1, "one vendor create");
+	made(await provider.release(first, "delete"));
+});
+
+test("list() lets go of a computer create kept unlisted once a read by its id finds it gone or under another name: it is not shown, and never read again", async () => {
+	for (const [what, after] of [
+		["deleted out of band", async (fake, id) => void (await fake.host.delete(id, { timeoutMs: 1_000 }))],
+		["its id now another computer's", async (fake, id) => void (fake.machines.get(id).labels[NAME] = nameOf("someone-else"))],
+	]) {
+		const fake = fakeHost();
+		const host = { ...fake.host, list: async () => [] };
+		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, listedMs: 30_000 } });
+		const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-then-gone" }));
+		await after(fake, ref.id);
+		const reads = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
+		const before = reads();
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: list() shows nothing`);
+		assert.equal(reads(), before + 1, `${what}: list() read it by its id once`);
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: nor the next list()`);
+		assert.equal(reads(), before + 1, `${what}: which no longer reads it`);
+	}
+});
+
+test("an onNote that throws is no failure of the listing's check: no unhandled rejection, whether the computer is kept or deleted", async () => {
+	const rejections = [];
+	const onRejection = (reason) => rejections.push(reason);
+	process.on("unhandledRejection", onRejection);
+	try {
+		for (const [what, state, deleted] of [["kept", "running", false], ["deleted", "stopped", true]]) {
+			const fake = fakeHost();
+			let at = false;
+			const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return at && got && !got.deleted ? { ...got, state } : got; } };
+			let threw;
+			const thrown = new Promise((done) => (threw = done));
+			const onNote = (note) => {
+				if (!note.note.startsWith("the listing by the labels")) return;
+				threw(note);
+				throw new Error("the caller's onNote broke");
+			};
+			const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+			made(await create(provider));
+			at = true;
+			await thrown;
+			await new Promise((done) => setTimeout(done, 50));
+			assert.deepEqual(rejections, [], `${what}: no unhandled rejection`);
+			assert.equal(only(fake).deleted, deleted, `${what}: the check did as it would with an onNote that answers`);
+		}
+	} finally {
+		process.off("unhandledRejection", onRejection);
+	}
+});
+
 test("idempotent create: a retry of one request returns the computer the first made, and never makes a second", async () => {
 	const { provider, fake } = setup();
 	const first = made(await provider.create(SPEC, { requestId: "run-a#1" }));
@@ -964,6 +1028,45 @@ test("two provider instances racing one request each make a machine; both conver
 		const listed = await fake.host.list({ [NAME]: nameOf("two-instances") }, { timeoutMs: 1_000 });
 		assert.deepEqual(listed.map((m) => m.id), [kept.id], `${what}: and is no longer listed`);
 		assert.ok(kept.init !== undefined, `${what}: the one kept was brought up`);
+	}
+});
+
+// create no longer waits for the listing, so two instances' creates of one request can both answer before the vendor
+// lists either machine, each its own. The listing's check after them holds convergence's rule: once the listing shows
+// both, the oldest is kept, and the other is deleted, its request ended, and that said on its instance's onNote.
+test("two provider instances racing one request while the vendor's listing trails both creates: each answers its own machine, and once the listing shows both, the background check keeps the oldest and deletes the other, with a note", async () => {
+	for (const [what, born, keptIndex] of [
+		["by creation time: the machine made second is the older", (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000), 1],
+		["with no creation time: the lowest id", () => undefined, 0],
+	]) {
+		const fake = fakeHost({ create: "hold", born });
+		let shown = false;
+		const host = { ...fake.host, list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []) };
+		const timeouts = { ...TIMEOUTS, pollMs: 20, listedMs: 5_000, listedStableMs: 50 };
+		const sides = [noted(), noted()];
+		const [one, two] = sides.map(({ onNote }) => new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts, onNote }));
+		const pending = [one.create(SPEC, { requestId: "late-both" }), two.create(SPEC, { requestId: "late-both" })];
+		for (let i = 0; i < 100 && fake.creates() < 2; i++) await new Promise((done) => setImmediate(done));
+		assert.equal(fake.creates(), 2, `${what}: both instances called the vendor's create`);
+		await fake.release();
+		const answers = (await Promise.all(pending)).map(made);
+		const machines = [...fake.machines.values()];
+		assert.notEqual(answers[0].id, answers[1].id, `${what}: neither listing showed the other's machine, so each answered its own`);
+		const kept = machines[keptIndex];
+		const loser = answers.findIndex(({ id }) => id !== kept.id);
+		shown = true;
+		const said = await Promise.race([sides[loser].told, new Promise((done) => setTimeout(() => done(undefined), 3_000))]);
+		await listingQuiet(fake);
+		assert.deepEqual(fake.live().map((m) => m.id), [kept.id], `${what}: exactly one machine survives, the oldest`);
+		assert.ok(said !== undefined, `${what}: the deleted computer's instance said so on onNote`);
+		assert.equal(said.computer, answers[loser].name);
+		assert.match(said.note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${said.computer} shows ${kept.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${said.computer} \\(machine ${answers[loser].id}\\) was deleted$`));
+		assert.equal(sides[loser].notes.length, 1, `${what}: one note`);
+		assert.deepEqual(sides[1 - loser].notes, [], `${what}: the instance whose machine was kept says nothing`);
+		const retry = await [one, two][loser].create(SPEC, { requestId: "late-both" });
+		assert.equal(retry.error?.code, "exists", `${what}: the deleted computer's request ended on its instance, as at listedMs`);
+		assert.equal(made(await [one, two][1 - loser].create(SPEC, { requestId: "late-both" })).id, kept.id, `${what}: the kept one answers its instance's retry`);
+		assert.equal(fake.creates(), 2, `${what}: no third machine`);
 	}
 });
 
