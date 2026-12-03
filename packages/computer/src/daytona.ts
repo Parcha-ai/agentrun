@@ -105,7 +105,10 @@ export interface DaytonaProviderOptions extends Omit<HostedOptions, "desktop" | 
 	fetch?: typeof fetch;
 	/** For tests: every log stream opens through it. Default Node's global WebSocket. */
 	webSocket?: WebSocketFactory;
-	/** For tests: the pause before a request is tried again, given its ms and the call's signal. Default a timer. */
+	/**
+	 * For tests: the pause before a request is tried again, given its ms and the call's signal, and between two reads of a
+	 * command's exit code. Default a timer.
+	 */
 	pause?: (ms: number, signal?: AbortSignal) => Promise<void>;
 	timeouts?: Partial<DaytonaTimeouts>;
 }
@@ -174,6 +177,8 @@ const RETRY_ATTEMPTS = 3;
 const DELETE_ATTEMPTS = 4;
 /** How long a command's log stream may trail its exit code before the host stops reading it. */
 const LOG_GRACE_MS = 5_000;
+/** The first pause before an exit code the session's listing did not show yet is read again; each next one doubles. */
+const EXIT_POLL_MS = 20;
 const MAX_PAGES = 1000;
 const MAX_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 /** The toolbox's port, on every interface of the sandbox (daytonaio/daytona@b5a5d9e7 apps/daemon/pkg/toolbox/config/config.go:6). */
@@ -275,10 +280,12 @@ class DaytonaHost implements MachineHost {
 	readonly #autoStop: number;
 	readonly #autoDelete: number;
 	readonly #pollMs: number;
+	/** The pause between two reads of a command's exit code (DaytonaProviderOptions.pause). */
+	readonly #pause: (ms: number) => Promise<void>;
 	/** Each sandbox's toolbox URL, by id, once read: let go of at its delete. */
 	readonly #toolboxes = new Map<string, string>();
 
-	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; connect: "exec" | "dial" }) {
+	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; pause: (ms: number) => Promise<void>; connect: "exec" | "dial" }) {
 		this.descriptor = options.descriptor;
 		this.#rest = options.rest;
 		this.#headers = options.headers;
@@ -288,6 +295,7 @@ class DaytonaHost implements MachineHost {
 		this.#autoStop = options.autoStop;
 		this.#autoDelete = options.autoDelete;
 		this.#pollMs = options.pollMs;
+		this.#pause = options.pause;
 		// daemon child: Daytona's toolbox daemon is the sandbox's first process, and init a command started through it.
 		// maxLifetimeMs is the 30 days check() has always given; Daytona's TTL is in whole minutes and documents no cap of
 		// its own. The toolbox listens on 2280 on every interface and runs commands for whoever reaches it, so init starts
@@ -587,7 +595,8 @@ class DaytonaHost implements MachineHost {
 	 * line with 02 02 02; an echo of a request the client wrote is dropped. The stream ends once the command's exit code
 	 * is written (the toolbox reads the log until its exit code file holds one, daytonaio/daytona@b5a5d9e7
 	 * apps/daemon/internal/util/log_reader.go), so the events read the exit code from the session then, never while it
-	 * runs, within a grace for a read that lags; then the session is removed. write sends whole lines, since Daytona's
+	 * runs, read again after short doubling pauses within a grace for a read that lags; then the session is removed, a
+	 * command that exited not waiting for it. write sends whole lines, since Daytona's
 	 * input call ends what it is given with a newline (apps/daemon/pkg/session/input.go): the rest of a line waits for its
 	 * end, or end(). kill closes the stream and removes the session, which ends the command.
 	 */
@@ -700,6 +709,7 @@ class DaytonaHost implements MachineHost {
 
 	/** The command's output as its log stream gives it, then its exit code; the session is removed once they end. */
 	async *#events(command: Command): AsyncGenerator<FramedEvent> {
+		let exited = false;
 		try {
 			for (;;) {
 				const next = command.output.shift();
@@ -710,20 +720,29 @@ class DaytonaHost implements MachineHost {
 			if (command.failure) throw command.failure;
 			if (command.killed) return;
 			const until = Date.now() + LOG_GRACE_MS;
-			for (;;) {
+			// The session's listing may trail the stream's end by a moment: read again soon, each pause twice the one before,
+			// up to pollMs, never a fixed pollMs; the pauses and the clock both held to the grace.
+			let waited = 0;
+			for (let delay = Math.min(EXIT_POLL_MS, this.#pollMs); ; delay = Math.min(delay * 2, this.#pollMs)) {
 				const read = await this.#rest.json("GET", command.session, { retry: true });
 				if (!read.ok) throw new Error(`reading the command's exit code failed (${read.error.code}): ${read.error.message}`);
 				const found = ((read.value as { commands?: Array<{ id?: unknown; exitCode?: unknown }> } | null)?.commands ?? []).find((one) => one.id === command.commandId);
 				if (typeof found?.exitCode === "number") {
+					exited = true;
 					yield { exit: found.exitCode };
 					return;
 				}
 				// A stream that closed with the command still running (none written within the grace) is an exit never read.
-				if (Date.now() >= until) return;
-				await sleep(this.#pollMs);
+				const step = Math.min(delay, LOG_GRACE_MS - waited);
+				if (step <= 0 || Date.now() >= until) return;
+				await this.#pause(step);
+				waited += step;
 			}
 		} finally {
-			await this.#letGo(command);
+			// A command that exited has ended: its session's removal holds up nothing. One killed, or whose stream broke or
+			// closed with no exit read, is held until its session is gone, which ends it.
+			const removing = this.#letGo(command);
+			if (!exited) await removing;
 		}
 	}
 
@@ -823,6 +842,7 @@ export class DaytonaProvider extends HostedProvider {
 			autoStop: autoStopMinutes,
 			autoDelete: autoDeleteMinutes ?? NO_AUTO_DELETE,
 			pollMs,
+			pause: pause ?? ((ms) => sleep(ms)),
 			connect: via,
 		});
 		super(host, { ...hosted, timeouts: hostedTimeouts });

@@ -77,7 +77,7 @@ import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootO
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
-import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
+import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf, START_REFUSED } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
 export interface HostedTimeouts {
@@ -1169,15 +1169,22 @@ export class HostedProvider implements ComputerProvider {
 		const closed: string[] = [];
 		let at = performance.now();
 		if (this.host.facts.daemon === "child" && !this.#dialing) {
-			// The session buses in /tmp, closed to the computer's user before any program of its runs.
-			const shut = await runToExit(this.host, ref.id, commands.sockets, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `closing the session buses in /tmp in ${ref.name}` });
-			if (!shut.ok) return shut;
-			if (shut.value.exitCode !== 0) return this.#fail("refused", `closing the session buses in /tmp to the computer's user failed (exit ${shut.value.exitCode}): ${`${shut.value.stdout} ${shut.value.stderr}`.trim().slice(0, 300)}`);
-			const found = closedSocketsOf(shut.value.stdout);
-			if (found.length > 0) closed.push(`session buses in /tmp closed to the computer's user: ${found.join(", ")}`);
-			const init = await runToExit(this.host, ref.id, commands.start, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `starting the daemon in ${ref.name}` });
+			// One command: the session buses in /tmp closed to the computer's user, then init started, so no program of its
+			// runs before they are closed; a bus that will not close starts nothing (START_REFUSED).
+			const init = await runToExit(this.host, ref.id, commands.start, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `closing the session buses in /tmp and starting the daemon in ${ref.name}` });
 			if (!init.ok) return init;
-			if (init.value.exitCode !== 0) return this.#fail("refused", `starting the daemon failed (exit ${init.value.exitCode}): ${`${init.value.stdout} ${init.value.stderr}`.trim().slice(0, 500)}`);
+			const { exitCode, stdout, stderr } = init.value;
+			const lines = stdout.split("\n");
+			if (exitCode !== 0 && lines.includes(START_REFUSED)) {
+				const said = `${lines.filter((line) => line !== START_REFUSED).join("\n")} ${stderr}`.trim();
+				return this.#fail("refused", `closing the session buses in /tmp to the computer's user failed (exit ${exitCode}): ${said.slice(0, 300)}`);
+			}
+			if (exitCode !== 0) {
+				const said = `${lines.filter((line) => !line.startsWith("closed ")).join("\n")} ${stderr}`.trim();
+				return this.#fail("refused", `starting the daemon failed (exit ${exitCode}): ${said.slice(0, 500)}`);
+			}
+			const found = closedSocketsOf(stdout);
+			if (found.length > 0) closed.push(`session buses in /tmp closed to the computer's user: ${found.join(", ")}`);
 			marked(mark, "init", at);
 			at = performance.now();
 		}

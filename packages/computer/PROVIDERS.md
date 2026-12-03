@@ -949,8 +949,9 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   sha256, so a retried create finds the machine it already made. It deletes a machine whose create landed after the
   caller gave up. When two creates race, it keeps the oldest machine and deletes the rest. A GPU computer's GPUs go in
   the label `agentrun.computer.gpu` (`<type>:<count>`), which a retry and `attach` read back. Then it waits for the
-  machine to run, checks the labels `get` reads back, closes the session buses in `/tmp` (`/tmp/dbus-*`) to the
-  computer's user on a `child` host, uploads the daemon and checks its sha256, starts it, and probes from inside that
+  machine to run, checks the labels `get` reads back, uploads the daemon and checks its sha256, then starts it, on a
+  `child` host in one command that first closes the session buses in `/tmp` (`/tmp/dbus-*`) to the computer's user
+  and starts nothing if one stays open, and probes from inside that
   nothing answers directly and the kernel is the runtime you declare. Under `open` or a list, init starts the egress
   proxy before it leaves the machine's network, and the probe also checks that init's relay answers and that the
   proxy serves the spec's form. If any step fails after the machine exists, it

@@ -108,11 +108,43 @@ export const AGENTRUN_DIAL = "/usr/local/bin/agentrun-dial";
 export const INIT_LOG = `${SOCKET_DIR}-init.log`;
 
 /**
- * Starts init detached from the call that starts it: in a session of its own (setsid), its output to the log, its stdin
- * none, so the vendor's call ends at once and nothing of it holds init. As root, or through passwordless sudo, under
- * umask 077, so the log is root's alone whatever the vendor's umask.
+ * `shut <pattern>`: takes others' access off every path unix socket the pattern (a shell pattern with no space) names,
+ * as root ($p): the owner's and group's access stays, so the vendor's own service keeps its socket; the computer's user
+ * is neither. A link is never followed. Says `closed <path>` for each socket it closed and `failed <path>` for one it
+ * could not, which sets failed=1.
  */
-const START_SCRIPT = ["# agentrun-computer: start", "l=$1; shift", ROOT, `exec $p sh -c 'umask 077; exec >"$0" 2>&1 </dev/null; setsid "$@" &' "$l" "$@"`].join("\n");
+const SHUT = [
+	"shut() {",
+	"\tfor s in $1; do",
+	'\t\t[ -S "$s" ] && [ ! -L "$s" ] || continue',
+	'\t\tif $p chmod o-rwx "$s"; then echo "closed $s"; else echo "failed $s"; failed=1; fi',
+	"\tdone",
+	"}",
+];
+
+/** What start says, after the `failed <path>` lines, when a session bus would not close: init is then never started. */
+export const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
+
+/**
+ * A child's start, one command: [k, k patterns, log, init's argv]. First the session buses the patterns name are closed
+ * to others (shut), as the sockets script closes them; one that will not close starts nothing, and start says so
+ * (START_REFUSED) and fails. Then init starts detached from the call that starts it: in a session of its own (setsid),
+ * its output to the log, its stdin none, so the vendor's call ends at once and nothing of it holds init. As root, or
+ * through passwordless sudo, under umask 077, so the log is root's alone whatever the vendor's umask. One command, not
+ * one for the buses and one for init: on a vendor whose command costs round trips (Daytona's session commands), each
+ * is time before the computer answers.
+ */
+const START_SCRIPT = [
+	"# agentrun-computer: start",
+	ROOT,
+	"failed=0",
+	...SHUT,
+	"k=$1; shift",
+	'while [ "$k" -gt 0 ]; do shut "$1"; shift; k=$((k - 1)); done',
+	`[ "$failed" = 0 ] || { echo "${START_REFUSED}"; exit 1; }`,
+	"l=$1; shift",
+	`exec $p sh -c 'umask 077; exec >"$0" 2>&1 </dev/null; setsid "$@" &' "$l" "$@"`,
+].join("\n");
 
 /** Where read-stage leaves its copies: a directory root's alone (0700) in /run, which no other user can write. */
 export const READ_COPIES = `${SOCKET_DIR}-read`;
@@ -182,24 +214,11 @@ export const treeStage = (uid: string, gid: string, path: string, copy: string, 
 export const SESSION_BUSES: readonly string[] = ["/tmp/dbus-*"];
 
 /**
- * Takes others' access off every path unix socket the patterns ($@, each a shell pattern with no space) name, as
- * root: what init does itself under /run (daemon/internal/isolate CloseSystemSockets), for a vendor's socket
- * elsewhere. The owner's and group's access stays, so the vendor's own service keeps its socket; the computer's user
- * is neither. A link is never followed. Prints `closed <path>` for each socket it closed and `failed <path>` for one
- * it could not; any failure fails the script, and create then refuses the computer.
+ * Takes others' access off every path unix socket the patterns ($@) name, as root (shut): what init does itself under
+ * /run (daemon/internal/isolate CloseSystemSockets), for a vendor's socket elsewhere. Any failure fails the script.
+ * dialLaunch's step; on exec a child's start closes them itself, in the command that starts init.
  */
-const SOCKETS_SCRIPT = [
-	"# agentrun-computer: sockets",
-	ROOT,
-	"failed=0",
-	'for g in "$@"; do',
-	"\tfor s in $g; do",
-	'\t\t[ -S "$s" ] && [ ! -L "$s" ] || continue',
-	'\t\tif $p chmod o-rwx "$s"; then echo "closed $s"; else echo "failed $s"; failed=1; fi',
-	"\tdone",
-	"done",
-	"exit $failed",
-].join("\n");
+const SOCKETS_SCRIPT = ["# agentrun-computer: sockets", ROOT, "failed=0", ...SHUT, 'for g in "$@"; do shut "$g"; done', "exit $failed"].join("\n");
 
 /**
  * Makes each path ($@) root's alone, as root, and for a directory everything under it (no link is followed): root owns
@@ -272,9 +291,9 @@ export const ARCHIL_GATE = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.las
 /** The scripts the adapter runs, each one argv (see the file's head). */
 export interface HostedCommands {
 	install: string[];
-	/** child: init's start, detached; it answers once init is started. */
+	/** child: the session buses in /tmp (SESSION_BUSES) closed to others, then init's start, detached, one command; it answers once init is started. */
 	start: string[];
-	/** child: the session buses in /tmp (SESSION_BUSES) closed to others, run before start. */
+	/** The session buses alone, as dialLaunch closes them before agentrun-dial. */
 	sockets: string[];
 	/** Write taken off every user but root on the host's rootOnly paths, run before the daemon's upload. */
 	rootOnly: string[];
@@ -289,7 +308,7 @@ export interface HostedCommands {
  * always, the display and the most deadline.extend may move the deadline to when given. waitS bounds a pid1 entrypoint's
  * wait for the daemon (and gate, for an Archil computer); with atomic, install moves the daemon into place last, and only
  * once it reads sha256, when given, then writes nonce, when given, to the marker the entrypoint waits for. sockets are
- * the patterns a child's sockets command closes (default SESSION_BUSES); rootOnly the paths its root-only command takes
+ * the patterns a child's start closes before init (default SESSION_BUSES); rootOnly the paths its root-only command takes
  * others' write off (default none). With workspace, install makes WORKSPACE the user's, 0700: a synced folder's.
  */
 export function hostedCommands({
@@ -315,7 +334,7 @@ export function hostedCommands({
 	const atomicArgs = atomic ? ["1", sha256, nonce] : workspace ? ["", "", ""] : [];
 	return {
 		install: argvOf(INSTALL_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, ...atomicArgs, ...(workspace ? [WORKSPACE, user] : [])]),
-		start: argvOf(START_SCRIPT, [INIT_LOG, ...argvOf(INIT_SCRIPT, init)]),
+		start: argvOf(START_SCRIPT, [String(sockets.length), ...sockets, INIT_LOG, ...argvOf(INIT_SCRIPT, init)]),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),
 		log: argvOf(LOG_SCRIPT, [INIT_LOG]),
 		sockets: argvOf(SOCKETS_SCRIPT, sockets),

@@ -236,7 +236,7 @@ test("a child's start fails in its own words: init refused, a start that never e
 	const gone = await create(vanished.provider);
 	assert.ok(lost, "the machine went under the start");
 	assert.equal(gone.ok, false);
-	assert.match(gone.error.message, new RegExp(`closing the session buses in /tmp and starting the daemon in computer-[0-9a-f]{12} failed: machine ${lost} not found`));
+	assert.match(gone.error.message, new RegExp(`closing the session buses in /tmp and starting the daemon in computer-[0-9a-f]{12} failed: NotFound: machine ${lost} not found`));
 	await nothingLeft(vanished.fake, "a machine gone under the start");
 });
 
