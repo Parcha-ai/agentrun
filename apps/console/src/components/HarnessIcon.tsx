@@ -23,7 +23,7 @@ export function HarnessIcon({ harness, className, label }: { harness?: string; c
   const src = harness === "claude" || harness === "claude-code" || harness === "claude-agent" || harness === "claude-agent-sdk" ? claudeIcon
     : harness === "codex" || harness === "codex-sdk" ? codexIcon
     : harness === "eve" ? eveIcon : undefined;
-  const classes = cn("size-5 shrink-0", className);
+  const classes = "size-full";
   const Icon = harness === "workflow" ? Workflow : harness === "pi" ? Pi : Bot;
   const drawn = src ? <img src={src} alt="" aria-hidden width={20} height={20} className={cn(classes, "object-contain")} />
     : <Icon className={cn(classes, "text-muted-foreground")} aria-hidden />;
