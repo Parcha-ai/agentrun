@@ -105,16 +105,17 @@ test('a canary plan is verified only under canary, every package on one canary s
   await write(canary.map(pkg => ({ ...pkg, version: pkg.version.replace(/\.g[0-9a-f]+$/, '') })));
   await assert.rejects(verifyPublished(root, 'dsl', { canary: true, allowAbsent: true, wait, fetchImpl: none }), /is not a canary/);
 }));
-test('the command\'s arguments: --canary and --allow-absent after --package, alone or both in either order, each reach its mode; --pins alone', () => {
+test('the command\'s arguments: --canary and --allow-absent after --package, alone or both in either order, each reach its mode; --pins alone or with --self', () => {
   const args = list => commandArgs(['node', 'scripts/verify-published.mjs', ...list]);
-  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, canary: false, pins: false });
-  assert.deepEqual(args(['--package', 'all', '--canary']), { selected: 'all', allowAbsent: false, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: false, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent', '--canary']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--canary', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true });
+  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, canary: false, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'all', '--canary']), { selected: 'all', allowAbsent: false, canary: true, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: false, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'dsl', '--allow-absent', '--canary']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'dsl', '--canary', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true, self: false });
+  assert.deepEqual(args(['--package', 'agentrun', '--pins', '--self']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true, self: true });
   for (const bad of [['--package', 'dsl', '--canary', '--bogus'], ['--package', 'dsl', '--bogus'], ['--canary', '--package', 'dsl'], ['--package', 'dsl', '--canary', '--canary'], ['--package'],
-    ['--package', 'all', '--pins'], ['--package', 'serve', '--pins', '--allow-absent'], ['--package', 'serve', '--canary', '--pins'], ['--package', 'serve', '--pins', '--pins']]) {
+    ['--package', 'all', '--pins'], ['--package', 'serve', '--pins', '--allow-absent'], ['--package', 'serve', '--canary', '--pins'], ['--package', 'serve', '--pins', '--pins'], ['--package', 'serve', '--self'], ['--package', 'serve', '--self', '--pins'], ['--package', 'serve', '--pins', '--self', '--self'], ['--package', 'all', '--pins', '--self']]) {
     assert.throws(() => args(bad), /Usage: node scripts\/verify-published\.mjs/, bad.join(' '));
   }
 });
@@ -438,6 +439,28 @@ test('--pins waits until both packuments list every release package the package 
   assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
   assert.deepEqual([...asked], [`${registry}${encodeURIComponent(serve.name)}`], 'serve alone: pi-ai is not a release package');
   assert.ok(waited >= 240_000 && waited < 240_000 + 30_000, `waited ${waited} ms`);
+}));
+
+test('--pins with self waits for the package itself in the same wait, beside what it pins', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', { dependencies: { yaml: '2.8.0' } });
+  const launcher = packages.find(pkg => pkg.directory === 'agentrun');
+  let waited = 0;
+  const asked = new Set();
+  const listed = await waitForPins(root, 'agentrun', {
+    self: true,
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: async (url, init) => {
+      asked.add(String(url));
+      const pkg = String(url).endsWith(encodeURIComponent(serve.name)) ? serve : launcher;
+      // The launcher, uploaded beside serve, lists two minutes late; serve at once.
+      return packument(pkg, pkg === serve || waited >= 120_000);
+    },
+  });
+  assert.deepEqual(listed, [launcher, serve].sort((x, y) => packages.indexOf(x) - packages.indexOf(y)).map(pkg => `${pkg.name}@${pkg.version}`));
+  assert.deepEqual([...asked].sort(), [launcher, serve].map(pkg => `${registry}${encodeURIComponent(pkg.name)}`).sort());
+  assert.ok(waited >= 120_000 && waited < 120_000 + 30_000, `waited ${waited} ms`);
 }));
 
 test('--pins asks the registry nothing for a package that pins no release package', () => fixture(async root => {
