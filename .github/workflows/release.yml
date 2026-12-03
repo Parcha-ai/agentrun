@@ -90,6 +90,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      attestations: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
     steps:

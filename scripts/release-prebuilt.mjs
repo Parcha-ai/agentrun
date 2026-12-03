@@ -1,28 +1,33 @@
 // The archives the merge queue built for a release cut, so the verify job need not build them again. In the merge queue's run of a
-// main commit, ci.yml's release-archives job (on a GitHub-hosted runner) cuts that commit as release-cut.yml will
+// main commit, release-archives.yml's release-archives job (on a GitHub-hosted runner) cuts that commit as release-cut.yml will
 // (scripts/release-cut.mjs --local), builds, checks and packs the cut's archives (.github/actions/release-archives, stage pack),
-// and keeps `.release/` as the artifact `release-archives-<tree>`, named for the cut's tree, before anything from the registry runs.
-// Its release-smoke job then takes that artifact, installs and smokes those archives in clean consumers (stage smoke) and keeps
-// the receipts alone as `release-receipt-<tree>`. A tag cut off main is that main commit plus the release's own files, so when its
-// tree is the tree the queue's run cut, those are its archives, verified.
+// signs each archive, packed.json and the tree with an attestation of that workflow (it alone holds id-token: write), and keeps
+// `.release/` as the artifact `release-archives-<tree>`, named for the cut's tree, before anything from the registry runs. Its
+// release-smoke job then takes that artifact, installs and smokes those archives in clean consumers (stage smoke) and keeps the
+// receipts alone as `release-receipt-<tree>`. The workflow is its own, not a job of ci.yml: no job of ci.yml's run, whose tests run
+// code from the registry, holds a token that writes its artifacts. A tag cut off main is that main commit plus the release's own
+// files, so when its tree is the tree the queue's run cut, those are its archives, verified.
 //   node scripts/release-prebuilt.mjs [--wait-minutes <n>]   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
-// It writes prebuilt=true with prebuilt-run, prebuilt-artifact and prebuilt-receipt, or prebuilt=false and why, waiting up to n
-// minutes (12 by default) for the queue's jobs. It never fails a release: a lookup that cannot be read, or finds nothing, leaves
-// the verify job to build, check and verify the tag. The verify job runs it before it builds anything.
-//   node scripts/release-prebuilt.mjs --trust <receipt directory>   (GITHUB_OUTPUT; the checkout is the tag, folded, with the
-//   queue's archives in .release/ and its receipts in the directory)
-// trusted=true when the smoke's receipt passed, both receipts name every package the release publishes, each archive is the one
-// they list (sha256), packs this checkout's folded changelog, and the tree the queue cut is the tag's: the receipts join the
-// archives in .release/, and the release publishes those bytes and builds nothing. Anything else is trusted=false, and the job
-// builds, checks and verifies the tag, as it did before the queue built any.
+// It writes prebuilt=true with prebuilt-run, prebuilt-ref (the queue run's ref), prebuilt-artifact-id and prebuilt-receipt-id (the
+// artifacts it checked, which the verify job downloads by id), or prebuilt=false and why, waiting up to n minutes (12 by default)
+// for the queue's jobs. It never fails a release: a lookup that cannot be read, or finds nothing, leaves the verify job to build,
+// check and verify the tag. The verify job runs it before it builds anything.
+//   node scripts/release-prebuilt.mjs --trust <receipt directory>   (GITHUB_REPOSITORY, GH_TOKEN, PREBUILT_REF, GITHUB_OUTPUT; the
+//   checkout is the tag, folded, with the queue's archives in .release/ and its receipts in the directory)
+// trusted=true when the smoke's receipt passed, both receipts name every package the release publishes at the tag's version, each
+// archive is the one they list (sha256), release-archives signed packed.json, the tree and each archive (gh attestation verify, at
+// the tag's parent and the queue run's ref), each packs this checkout's folded changelog, and the tree the queue cut is the tag's:
+// the receipts join the archives in .release/, and the release publishes those bytes and builds nothing. Anything else is
+// trusted=false, and the job builds, checks and verifies the tag, as it did before the queue built any.
 //   node scripts/release-prebuilt.mjs --check-archive <directory>   (the checkout holds .release/ with the release plan)
 // In the publish step, before anything is uploaded: exit 1, naming both, when the archive the plan names for the package is not
 // the one the receipt verified, by sha256 (the plan's, the receipt's and the file's).
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
 
@@ -41,7 +46,9 @@ export const artifactName = tree => `release-archives-${tree}`;
 /** The artifact name for the receipts of the smoke of those archives. */
 export const receiptName = tree => `release-receipt-${tree}`;
 
-/** ci.yml's job that builds them, and the job that smokes them, which runs code from the registry, so it comes after. */
+/** The merge queue's workflow that makes them; its job that builds and signs them, and the job that smokes them, which runs code
+ *  from the registry, so it comes after. */
+export const WORKFLOW = '.github/workflows/release-archives.yml';
 export const JOB = 'release-archives';
 export const SMOKE_JOB = 'release-smoke';
 
@@ -49,32 +56,35 @@ export const SMOKE_JOB = 'release-smoke';
 export const RECEIPT_FILES = ['verification.json', 'npm-audit.json', 'audit-advisories.md', 'source-consumer.json'];
 
 const QUEUE_BRANCH = 'gh-readonly-queue/main/';
-const CI = '.github/workflows/ci.yml';
 
 /**
- * The artifacts the merge queue made for the tag: `{ found: true, run, artifact, receipt }` or `{ found: false, reason }`. `parents`
- * are the tag commit's parents; `api(path)` reads the repository's REST API (`actions/...`). Only a ci.yml merge_group run on main's
- * queue of exactly the tag's one parent counts: that run ran that commit's code, the code the tag carries. The newest such run is
- * read. The queue merges on the jobs main requires, and neither release-archives nor release-smoke is one, so they may still be
- * running: they are waited for until `deadline` (ms since the epoch), read every `every` ms, and the artifacts taken only when both
- * passed. The archives are taken only as release-archives kept them: an artifact of that name made after that job ended (a later
- * job of the run uploading over it, the smoke included) is refused.
+ * The artifacts the merge queue made for the tag: `{ found: true, run, ref, artifact: { name, id }, receipt: { name, id } }` or
+ * `{ found: false, reason }`. `parents` are the tag commit's parents; `api(path)` reads the repository's REST API (`actions/...`).
+ * Only a release-archives.yml merge_group run on main's queue of exactly the tag's one parent counts: that run ran that commit's
+ * code, the code the tag carries. The newest such run is read. The queue merges on the jobs main requires, and neither
+ * release-archives nor release-smoke is one, so they may still be running: they are waited for until `deadline` (ms since the
+ * epoch), read every `every` ms, and the artifacts taken only when both passed. Each artifact is taken only as its job kept it,
+ * by id: one of that name made after the job ended (a later job uploading over it), or two of one name, is refused.
  */
 export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000 }) {
   if (parents.length !== 1) return { found: false, reason: `the tag has ${parents.length} parents: only a cut off main (one parent) has queue-built archives` };
   const [parent] = parents;
-  const name = artifactName(tree);
-  const listed = await api(`actions/workflows/ci.yml/runs?event=merge_group&head_sha=${parent}&per_page=20`);
+  const listed = await api(`actions/workflows/release-archives.yml/runs?event=merge_group&head_sha=${parent}&per_page=20`);
   const runs = (Array.isArray(listed?.workflow_runs) ? listed.workflow_runs : [])
-    .filter(run => run?.head_sha === parent && run.event === 'merge_group' && run.path === CI
+    .filter(run => run?.head_sha === parent && run.event === 'merge_group' && run.path === WORKFLOW
       && typeof run.head_branch === 'string' && run.head_branch.startsWith(QUEUE_BRANCH))
     .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
   if (!runs.length) return { found: false, reason: `no merge queue run of ${parent}` };
-  const run = runs[0].id;
-  let built;
+  const { id: run, head_branch: branch } = runs[0];
+  let ended;
   for (;;) {
-    const jobs = await api(`actions/runs/${run}/jobs?per_page=100`);
-    const listedJobs = Array.isArray(jobs?.jobs) ? jobs.jobs : [];
+    const listedJobs = [];
+    for (let page = 1; ; page += 1) {
+      const read = await api(`actions/runs/${run}/jobs?per_page=100&page=${page}`);
+      const some = Array.isArray(read?.jobs) ? read.jobs : [];
+      listedJobs.push(...some);
+      if (!some.length || listedJobs.length >= Number(read?.total_count ?? 0)) break;
+    }
     const [archives, smoke] = [JOB, SMOKE_JOB].map(job => listedJobs.find(each => each?.name === job));
     let waiting;
     for (const [job, name] of [[archives, JOB], [smoke, SMOKE_JOB]]) {
@@ -82,23 +92,46 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
       if (job.status !== 'completed') { waiting ??= `${name} in the merge queue run ${run} of ${parent} was still ${job.status} at the deadline`; continue; }
       if (job.conclusion !== 'success') return { found: false, reason: `${name} in the merge queue run ${run} of ${parent} concluded ${job.conclusion}` };
     }
-    if (!waiting) { built = archives.completed_at; break; }
+    if (!waiting) { ended = { [JOB]: archives.completed_at, [SMOKE_JOB]: smoke.completed_at }; break; }
     if (now() + every > deadline) return { found: false, reason: waiting };
     await wait(every);
   }
-  const named = async artifactName => {
-    const kept = await api(`actions/runs/${run}/artifacts?name=${artifactName}&per_page=10`);
-    return (Array.isArray(kept?.artifacts) ? kept.artifacts : []).find(each => each?.name === artifactName && each.expired === false);
+  // The artifact `name` as `job` kept it: `{ artifact }`, or `{ reason }`.
+  const keptBy = async (name, job, missing) => {
+    const read = await api(`actions/runs/${run}/artifacts?name=${name}&per_page=10`);
+    const named = (Array.isArray(read?.artifacts) ? read.artifacts : []).filter(each => each?.name === name && each.expired === false);
+    if (!named.length) return { reason: missing };
+    if (named.length > 1) return { reason: `the merge queue run ${run} of ${parent} kept ${named.length} artifacts named ${name}` };
+    const [artifact] = named;
+    if (!(Date.parse(artifact.created_at) <= Date.parse(ended[job]))) return { reason: `${name} in the merge queue run ${run} of ${parent} was made at ${artifact.created_at}, not by ${job} (it ended at ${ended[job]})` };
+    return { artifact: { name, id: artifact.id } };
   };
-  const artifact = await named(name);
   // A run whose cut had another tree (a release tagged between the queue's cut and this one, or a cut on another day) kept another name.
-  if (!artifact) return { found: false, reason: `the merge queue run ${run} of ${parent} kept no ${name}: its cut was another tree` };
-  const [made, ended] = [Date.parse(artifact.created_at), Date.parse(built)];
-  if (!(made <= ended)) return { found: false, reason: `${name} in the merge queue run ${run} of ${parent} was made at ${artifact.created_at}, not by ${JOB} (it ended at ${built})` };
-  const receipt = receiptName(tree);
-  if (!await named(receipt)) return { found: false, reason: `the merge queue run ${run} of ${parent} kept no ${receipt}` };
-  return { found: true, run, artifact: name, receipt };
+  const archives = await keptBy(artifactName(tree), JOB, `the merge queue run ${run} of ${parent} kept no ${artifactName(tree)}: its cut was another tree`);
+  if (!archives.artifact) return { found: false, reason: archives.reason };
+  const receipt = await keptBy(receiptName(tree), SMOKE_JOB, `the merge queue run ${run} of ${parent} kept no ${receiptName(tree)}`);
+  if (!receipt.artifact) return { found: false, reason: receipt.reason };
+  return { found: true, run, ref: `refs/heads/${branch}`, artifact: archives.artifact, receipt: receipt.artifact };
 }
+
+/** The arguments of `gh` that check `file` carries an attestation release-archives.yml signed in `repository`, in the merge queue run
+ *  of `parent` on `ref`, on a GitHub-hosted runner. */
+export const attestationArgs = ({ file, repository, parent, ref }) => [
+  'attestation', 'verify', file,
+  '--repo', repository,
+  '--signer-workflow', `${repository}/${WORKFLOW}`,
+  '--signer-digest', parent,
+  '--source-digest', parent,
+  '--source-ref', ref,
+  '--deny-self-hosted-runners',
+];
+
+/** A check of a file's attestation (attestationArgs) by `run(command, args)`, which rejects when gh exits non-zero: true when gh
+ *  verifies one, false otherwise, and false without asking when the repository, commit or ref is unknown. */
+export const attestedBy = ({ repository, parent, ref, run = promisify(execFile) }) => async file => {
+  if (!repository || !parent || !ref) return false;
+  try { await run('gh', attestationArgs({ file, repository, parent, ref }), { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 }); return true; } catch { return false; }
+};
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -112,12 +145,14 @@ function readJson(file) {
  * `{ trusted: false, reason }`. `root/.release` holds what release-archives kept (the archives, `packed.json` listing each by sha256,
  * the tree it cut); `receipts` the directory release-smoke's receipts were downloaded to. They are taken only when the smoke's
  * verification passed, `packed.json` and the verification list the same archives by name, file and sha256, every package in
- * `packages` (`{ name, directory }`, what the release publishes) among them, each archive on disk has that sha256 and packs this
- * checkout's (folded) changelog, and the tree the queue cut is `tree`, the tag's. The release then publishes those bytes, and the
- * publish step checks each archive's sha256 against the receipt again before anything goes up (checkArchive). Anything else is
- * `trusted: false`: the job builds, checks and verifies the tag, as before.
+ * `packages` (`{ name, directory, version }`, what the release publishes) among them at its version, each archive on disk has that
+ * sha256, `attested(file)` (attestedBy) holds for packed.json, the tree and each archive, each archive packs this checkout's (folded)
+ * changelog, and the tree the queue cut is `tree`, the tag's. The release then publishes those bytes, and the publish step checks
+ * each archive's sha256 against the receipt again before anything goes up (checkArchive). Anything else is `trusted: false`: the
+ * job builds, checks and verifies the tag, as before.
  */
-export function trustArchives({ root, tree, packages, receipts }) {
+export async function trustArchives({ root, tree, packages, receipts, attested }) {
+  if (typeof attested !== 'function') throw new TypeError('trustArchives needs attested(file), the check of the queue\'s signature');
   const release = join(root, '.release');
   const receipt = readJson(join(receipts, 'verification.json'));
   if (receipt === undefined) return { trusted: false, reason: 'the queue\'s smoke left no readable verification.json' };
@@ -131,10 +166,20 @@ export function trustArchives({ root, tree, packages, receipts }) {
   if (JSON.stringify(kept.packages.map(entry).sort()) !== JSON.stringify(receipt.packages.map(entry).sort())) return { trusted: false, reason: 'the queue smoked other archives than the ones it packed' };
   const listed = new Map(kept.packages.map(each => [each.name, each]));
   for (const { name } of packages) if (!listed.has(name)) return { trusted: false, reason: `the queue verified no archive of ${name}` };
+  // The pack job packs two cuts when an earlier commit is released alone first, and signs both: each archive is this tag's version.
+  for (const { name, version } of packages) if (listed.get(name).version !== version) return { trusted: false, reason: `the queue packed ${name} ${listed.get(name).version}, not this tag's ${version}` };
   for (const { name, filename, sha256: verified } of kept.packages) {
     const archive = join(release, 'packages', String(filename));
     if (!existsSync(archive) || sha256(readFileSync(archive)) !== verified) return { trusted: false, reason: `the queue's archive of ${name} is not the one it verified` };
   }
+  // Signed by release-archives, the queue's one job that may sign: any job of its run may upload over its artifact, and the smoke runs
+  // code from the registry. packed.json lists the archives by sha256, and the tree says which cut they are.
+  const signed = ['packed.json', 'tree', ...kept.packages.map(({ filename }) => join('packages', String(filename)))].map(file => join('.release', file));
+  // The first alone, so gh fetches Sigstore's trust root once before the rest share it.
+  const check = file => Promise.resolve().then(() => attested(join(root, file))).catch(() => false);
+  const checks = [await check(signed[0]), ...await Promise.all(signed.slice(1).map(check))];
+  const unsigned = signed.find((_, at) => checks[at] !== true);
+  if (unsigned !== undefined) return { trusted: false, reason: `the queue's pack job signed no ${unsigned}` };
   // The fold runs on this runner: a fragment that reached the tag after the queue's cut is in this checkout's changelog and not in
   // the archive, and then this job builds the tag.
   for (const { name, directory } of packages) {
@@ -183,9 +228,12 @@ if (isMain(import.meta) && process.argv[2] === '--check-archive') {
   try {
     if (!process.argv[3]) throw new Error('--trust takes the directory of the smoke\'s receipts');
     const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+    const parents = execFileSync('git', ['rev-list', '--parents', '-n', '1', 'HEAD'], { encoding: 'utf8' }).trim().split(' ').slice(1);
     const { releasePackages, releasePackageNames } = await import('./release-preflight.mjs');
     const [root, receipts] = [process.cwd(), process.argv[3]];
-    said = trustArchives({ root, tree, receipts, packages: releasePackages.map(directory => ({ name: releasePackageNames[directory], directory })) });
+    const version = directory => JSON.parse(readFileSync(join(root, 'packages', directory, 'package.json'), 'utf8')).version;
+    const attested = attestedBy({ repository: process.env.GITHUB_REPOSITORY, parent: parents.length === 1 ? parents[0] : '', ref: process.env.PREBUILT_REF });
+    said = await trustArchives({ root, tree, receipts, attested, packages: releasePackages.map(directory => ({ name: releasePackageNames[directory], directory, version: version(directory) })) });
     if (said.trusted) adoptReceipts({ root, receipts });
   } catch (error) { said = { trusted: false, reason: `the queue's archives could not be checked (${error instanceof Error ? error.message : 'unknown error'})` }; }
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `trusted=${said.trusted}\n`);
@@ -201,7 +249,7 @@ if (isMain(import.meta) && process.argv[2] === '--check-archive') {
   } catch (error) {
     said = { found: false, reason: `the queue's archives could not be looked up (${error instanceof Error ? error.message : 'unknown error'})` };
   }
-  const lines = said.found ? [`prebuilt=true`, `prebuilt-run=${said.run}`, `prebuilt-artifact=${said.artifact}`, `prebuilt-receipt=${said.receipt}`] : ['prebuilt=false'];
+  const lines = said.found ? [`prebuilt=true`, `prebuilt-run=${said.run}`, `prebuilt-ref=${said.ref}`, `prebuilt-artifact-id=${said.artifact.id}`, `prebuilt-receipt-id=${said.receipt.id}`] : ['prebuilt=false'];
   if (output) appendFileSync(output, `${lines.join('\n')}\n`);
-  console.log(said.found ? `The merge queue's run ${said.run} built and smoked this tree's archives (${said.artifact}, ${said.receipt}): the verify job takes those.` : `${said.reason}: the verify job builds the archives.`);
+  console.log(said.found ? `The merge queue's run ${said.run} built and smoked this tree's archives (${said.artifact.name} ${said.artifact.id}, ${said.receipt.name} ${said.receipt.id}): the verify job takes those.` : `${said.reason}: the verify job builds the archives.`);
 }

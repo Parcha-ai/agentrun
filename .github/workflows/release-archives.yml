@@ -1,0 +1,250 @@
+name: Release archives
+
+# The merge queue's archives for the release (scripts/release-prebuilt.mjs), in a workflow of their own and not in ci.yml: ci.yml's
+# jobs run code from the registry (its tests install and run packages), and every job of a run holds a token that uploads to that
+# run's artifacts, so none of them may share a run with the archives. Here release-archives packs, signs and keeps them before
+# anything from the registry runs, and only release-smoke, which signs nothing, runs any after. release.yml takes an archive only
+# with this workflow's attestation, at the queue's commit and ref, made on a GitHub-hosted runner.
+on:
+  merge_group:
+
+permissions:
+  contents: read
+
+# As in ci.yml: a registry request that fails (reset, refused, timed out, 5xx) is retried 5 times, 20 s then 2 min apart (~8 min),
+# by every pnpm, npm and npx in every job.
+env:
+  pnpm_config_fetch_retries: '5'
+  pnpm_config_fetch_retry_mintimeout: '20000'
+  pnpm_config_fetch_retry_maxtimeout: '120000'
+  npm_config_fetch_retries: '5'
+  npm_config_fetch_retry_mintimeout: '20000'
+  npm_config_fetch_retry_maxtimeout: '120000'
+
+jobs:
+  release-archives:
+    # The release's archives, made in the merge queue so the release need not make them after the merge. The queue's commit is
+    # the commit main moves to, and release-cut.yml cuts each release off it: this job cuts it the same way, in this checkout only
+    # (scripts/release-cut.mjs --local: the same files, so the same tree, for a cut on the same day with the same previous
+    # release), then builds, checks, packs and inspects the cut's archives as release.yml's verify job would
+    # (.github/actions/release-archives, stage pack), and keeps .release/ as release-archives-<tree>. Nothing from the registry runs
+    # here: the clean consumer installs, which resolve from the registry, are release-smoke's, a job of its own that starts once
+    # these are kept, so nothing it runs is on the runner that made the bytes npm gets. release.yml's verify job waits for both jobs
+    # and takes the archives only when their tree is the tag's, the artifact is the one this job kept (by id, made before it ended,
+    # each file signed here), and the smoke passed on them (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one
+    # since the last release has a fragment, the cut that releases it alone first is packed and kept too (release-cut.mjs --alone).
+    # A commit with no fragment to release is not cut. Not a required check: a failure here costs a release the time to build, and
+    # stops no merge. On a GitHub-hosted runner, as release.yml's verify job is, set up as it is (npm and the repository's pnpm from
+    # npm, no dependency cache), since its archives are the ones npm gets. It signs each cut's archives, packed.json and tree with an
+    # attestation of this workflow, the only job here that may (id-token: write): release.yml takes no archive it did not sign.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      date: ${{ steps.date.outputs.date }}
+      tree: ${{ steps.cut.outputs.tree }}
+      alone-tree: ${{ steps.alone.outputs.tree }}
+      # The artifacts' ids, which release-smoke downloads: by name it would take the newest of that name.
+      archives-id: ${{ steps.keep.outputs.artifact-id }}
+      alone-archives-id: ${{ steps.keep-alone.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Every tag, for the previous release and the version; main, for which of them are off it; the history, for the fold.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      # The day both cuts are dated, which release-smoke cuts them on again.
+      - name: The day of the cuts
+        id: date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - name: Cut this commit as release-cut.yml will, tagged in this checkout only
+        id: cut
+        env:
+          CUT_DATE: ${{ steps.date.outputs.date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"
+      - name: Check out the cut
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+        run: git checkout -q --detach "$RELEASE_TAG"
+      - name: Build, check and pack the cut's archives
+        if: steps.cut.outputs.skip != 'true'
+        uses: ./.github/actions/release-archives
+        with:
+          version: ${{ steps.cut.outputs.tag }}
+          stage: pack
+      # What release.yml checks the signature of before it takes the archives (scripts/release-prebuilt.mjs): each archive, the
+      # packed.json that lists them by sha256, and the tree they are of.
+      - name: Sign the cut's archives
+        if: steps.cut.outputs.skip != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            .release/packages/*.tgz
+            .release/packed.json
+            .release/tree
+      - name: Keep the archives for the release
+        id: keep
+        if: steps.cut.outputs.skip != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-archives-${{ steps.cut.outputs.tree }}
+          path: .release
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      # release-cut.yml cuts each push, and a pushed commit whose cut run had not started when the next push came is folded into that
+      # push's release, as are the commits of one push. So the commits before this one since the last release are released with it
+      # (the cut above) or alone, depending on when they were pushed: when one of them has a fragment, the cut that releases each of
+      # them alone first is packed too, from a clean checkout, and kept under its own tree's name.
+      - name: Cut it again after each commit before it was released alone, tagged in this checkout only
+        id: alone
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+          CUT_DATE: ${{ steps.date.outputs.date }}
+        run: |
+          git tag -d "$RELEASE_TAG" > /dev/null
+          node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"
+      - name: Check out that cut in a clean tree
+        if: steps.alone.outputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.alone.outputs.tag }}
+        run: |
+          git checkout -q --force --detach "$RELEASE_TAG"
+          git clean -ffdxq
+      - name: Build, check and pack that cut's archives
+        if: steps.alone.outputs.tag != ''
+        uses: ./.github/actions/release-archives
+        with:
+          version: ${{ steps.alone.outputs.tag }}
+          stage: pack
+      - name: Sign that cut's archives
+        if: steps.alone.outputs.tag != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            .release/packages/*.tgz
+            .release/packed.json
+            .release/tree
+      - name: Keep those archives for the release too
+        id: keep-alone
+        if: steps.alone.outputs.tag != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-archives-${{ steps.alone.outputs.tree }}
+          path: .release
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  release-smoke:
+    # The rest of the verification of release-archives' archives: each cut's clean consumer installs, smoke, type checks and audit
+    # (verify:packages --packed) and verify:source, which install from the registry, in a job of its own once those archives are
+    # kept. It cuts the commit again as release-archives did (the same day, so the same tree, which it checks), takes that cut's
+    # archives from release-archives-<tree> as they are, builds nothing, and keeps the receipts alone as release-receipt-<tree>:
+    # release.yml takes the bytes from release-archives and only these receipts from here. It signs nothing: what it runs from the
+    # registry runs with no token that could.
+    needs: release-archives
+    if: needs.release-archives.outputs.tree != ''
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      - name: Cut this commit again as release-archives did, tagged in this checkout only
+        id: cut
+        env:
+          CUT_DATE: ${{ needs.release-archives.outputs.date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"
+      - name: Check out the cut, the tree release-archives packed
+        env:
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+          PACKED_TREE: ${{ needs.release-archives.outputs.tree }}
+        run: |
+          git checkout -q --detach "$RELEASE_TAG"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACKED_TREE"
+      - name: Take the cut's archives as release-archives kept them
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-archives.outputs.archives-id }}
+          merge-multiple: true
+          path: .release
+      - name: Install and smoke the cut's archives
+        uses: ./.github/actions/release-archives
+        with:
+          version: ${{ steps.cut.outputs.tag }}
+          stage: smoke
+      - name: Keep the receipts for the release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-receipt-${{ needs.release-archives.outputs.tree }}
+          path: |
+            .release/verification.json
+            .release/npm-audit.json
+            .release/audit-advisories.md
+            .release/source-consumer.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - name: Cut it again after each commit before it was released alone, tagged in this checkout only
+        id: alone
+        if: needs.release-archives.outputs.alone-tree != ''
+        env:
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+          CUT_DATE: ${{ needs.release-archives.outputs.date }}
+        run: |
+          git tag -d "$RELEASE_TAG" > /dev/null
+          node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"
+      - name: Check out that cut in a clean tree, the tree release-archives packed
+        if: needs.release-archives.outputs.alone-tree != ''
+        env:
+          RELEASE_TAG: ${{ steps.alone.outputs.tag }}
+          PACKED_TREE: ${{ needs.release-archives.outputs.alone-tree }}
+        run: |
+          git checkout -q --force --detach "$RELEASE_TAG"
+          git clean -ffdxq
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACKED_TREE"
+      - name: Take that cut's archives as release-archives kept them
+        if: needs.release-archives.outputs.alone-tree != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-archives.outputs.alone-archives-id }}
+          merge-multiple: true
+          path: .release
+      - name: Install and smoke that cut's archives
+        if: needs.release-archives.outputs.alone-tree != ''
+        uses: ./.github/actions/release-archives
+        with:
+          version: ${{ steps.alone.outputs.tag }}
+          stage: smoke
+      - name: Keep those receipts for the release too
+        if: needs.release-archives.outputs.alone-tree != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-receipt-${{ needs.release-archives.outputs.alone-tree }}
+          path: |
+            .release/verification.json
+            .release/npm-audit.json
+            .release/audit-advisories.md
+            .release/source-consumer.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
