@@ -1,36 +1,59 @@
-// A run whose answer was cut at the model's output limit ends failed (loop-contract's cutAtLimit words), and its read
-// serves the text the model wrote before the cut as the run's answer, as a run its cap ended serves the answer it paid
-// for: { output: null, final_answer: <the text as cut> }. The run still reads failed, run_failed in the cut's words, so a
-// caller never takes the cut text for a finished answer.
+// A run whose answer was cut at the model's output limit ends completed on it: its read serves the text the model wrote
+// before the cut as the run's answer, and says it was cut beside it (result.cut), its request booked once. A provider's
+// other incomplete answer (content_filter) still fails the run.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
+import { until } from "./runner-support.mjs";
 
 const { cutAtLimit } = await import("../dist/runner/loop-contract.js");
+/** What a run's read says of an answer the model's output limit cut, `tokens` its output. */
+const CUT = (tokens) => ({ reason: "output_limit", output_tokens: tokens, message: `The answer was cut at the model's output limit (${tokens} tokens).` });
 
 const GATEWAY_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENT_MODEL_API_KEY"];
 
-/** A server whose runs go to a Responses endpoint whose every answer stops at its length, saying `text`. No cap. */
-async function cutGateway(t, text, tokens = 10, replies = []) {
-  const endpoint = await responsesEndpoint(t, text, tokens, { incomplete: true, replies });
+/** A server whose runs go to a Responses endpoint whose every answer stops at its length (or for `incomplete`, the
+ *  provider's reason), saying `text`. No cap. Each request is priced at $1 a million tokens in and out. */
+async function cutGateway(t, text, tokens = 10, replies = [], incomplete = true) {
+  const endpoint = await responsesEndpoint(t, text, tokens, { incomplete, replies });
   withEnv(t, { AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL: "cut-model", AGENT_MODEL_PRICE: "1,1" }, GATEWAY_VARS);
-  return serve(t, { faux: undefined });
+  return { ...(await serve(t, { faux: undefined })), endpoint };
 }
 
-/** Starts a run of a new agent `id`, with no cap, and reads it once it ends. */
-async function ended(api, id) {
-  assert.equal((await api("POST", "/agents", agent(id))).status, 201);
+/** Starts a run of a new agent `id` (`extra`: its definition's), with no cap, and reads it once it ends. */
+async function ended(api, id, extra = {}) {
+  assert.equal((await api("POST", "/agents", agent(id, extra))).status, 201);
   const started = await api("POST", `/agents/${id}/runs`, { input: { content: "Write the report." } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   await follow(api, started.body.run_id, ["input_required", "completed", "failed", "cancelled"]);
   return (await api("GET", `/runs/${started.body.run_id}`)).body;
 }
 
-test("a run cut at the model's output limit reads failed in the cut's words and serves the text it wrote as its answer", async (t) => {
-  const { api } = await cutGateway(t, "The report so far: revenue rose 12%, and");
+test("a run cut at the model's output limit reads completed on the text it wrote, says it was cut, and books its request once", async (t) => {
+  const { api, endpoint } = await cutGateway(t, "The report so far: revenue rose 12%, and");
   const run = await ended(api, "cut");
-  assert.deepEqual([run.status, run.error?.code, run.error?.message], ["failed", "run_failed", cutAtLimit(10)], JSON.stringify(run.error));
-  assert.deepEqual(run.result, { output: null, final_answer: "The report so far: revenue rose 12%, and" }, "the cut answer is served, never thrown away");
+  assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
+  assert.deepEqual(run.result, { output: null, final_answer: "The report so far: revenue rose 12%, and", cut: CUT(10) }, "the cut answer as it came, and the cut beside it");
+  assert.equal(endpoint.bodies.length, 1, "one request: a cut answer is not asked again");
+  // 10 tokens in and 10 out at $1 a million each: booked once, never failed and never again for the cut.
+  assert.equal(run.cost?.usd, 20 / 1e6, JSON.stringify(run.cost));
+});
+
+test("a cut answer that misses the agent's output schema reads completed with why beside its cut, never asked again", async (t) => {
+  const { api, endpoint } = await cutGateway(t, "```json\n{\"verdict\": \"cle");
+  const run = await ended(api, "cut-schema", { output_schema: { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } } });
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.equal(run.result?.output, null);
+  assert.equal(typeof run.result?.output_error, "string", JSON.stringify(run.result));
+  assert.deepEqual(run.result?.cut, CUT(10));
+  assert.equal(endpoint.bodies.length, 1, "the schema's one retry is not spent on a cut answer: it would be cut again");
+});
+
+test("an answer the provider stopped for its content filter still fails the run, with no cut said", async (t) => {
+  const { api } = await cutGateway(t, "The report so far", 10, [], "content_filter");
+  const run = await ended(api, "filtered");
+  assert.equal(run.status, "failed", JSON.stringify(run.result));
+  assert.ok(!run.result?.cut, JSON.stringify(run.result));
 });
 
 test("a cut answer past the timeline's 2,000-character row is served whole, never the row's cut", async (t) => {
@@ -38,11 +61,11 @@ test("a cut answer past the timeline's 2,000-character row is served whole, neve
   assert.ok(long.length > 3_000);
   const { api } = await cutGateway(t, long);
   const run = await ended(api, "cut-long");
-  assert.deepEqual([run.status, run.error?.code], ["failed", "run_failed"], JSON.stringify(run.error));
+  assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
   assert.equal(run.result?.final_answer, long, `the whole cut answer: ${run.result?.final_answer?.length} of ${long.length} characters`);
 });
 
-test("a finished run opened again whose follow-up is cut serves the follow-up's text, never the earlier turn's answer", async (t) => {
+test("a finished run opened again whose follow-up is cut serves the follow-up's text with its cut, never the earlier turn's answer", async (t) => {
   const { api } = await cutGateway(t, "Q4 so far: margins fell 3% because", 10, [{ text: "Revenue rose 12% in Q3.", incomplete: false }]);
   assert.equal((await api("POST", "/agents", agent("again"))).status, 201);
   const started = await api("POST", "/agents/again/runs", { input: { content: "Write the Q3 report." } });
@@ -51,10 +74,10 @@ test("a finished run opened again whose follow-up is cut serves the follow-up's 
   assert.equal((await api("GET", `/runs/${started.body.run_id}`)).body.result?.final_answer, "Revenue rose 12% in Q3.");
   const asked = await api("POST", `/runs/${started.body.run_id}/messages`, { content: "Now the Q4 report." });
   assert.ok(asked.status < 300, JSON.stringify(asked.body));
-  await follow(api, started.body.run_id, ["failed"]);
+  await until(async () => (await api("GET", `/runs/${started.body.run_id}`)).body.result?.cut, "the follow-up ended on its cut answer", 30_000);
   const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
-  assert.deepEqual([run.status, run.error?.code, run.error?.message], ["failed", "run_failed", cutAtLimit(10)], JSON.stringify(run.error));
-  assert.deepEqual(run.result, { output: null, final_answer: "Q4 so far: margins fell 3% because" }, "the cut turn's own text");
+  assert.deepEqual([run.status, run.error], ["completed", null], JSON.stringify(run.error));
+  assert.deepEqual(run.result, { output: null, final_answer: "Q4 so far: margins fell 3% because", cut: CUT(10) }, "the cut turn's own text");
 });
 
 test("the cut words' reader knows every cut the runner writes, and no other failure", async () => {
@@ -65,4 +88,15 @@ test("the cut words' reader knows every cut the runner writes, and no other fail
   for (const words of [null, "", "the run gave no answer", `subagent: its answer is unfinished: ${cutAtLimit(7)}`, `${cutAtLimit(7)}.`]) {
     assert.equal(cutAnswerEnd(words), false, String(words));
   }
+});
+
+test("the run's result names a cut answer in an optional field (cutanswer/1): the contract's result reads as before without it", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const result = doc.components.schemas.RunResult;
+  const cut = result.properties.cut;
+  assert.equal(cut["x-agentrun-serve"], "cutanswer/1");
+  assert.ok(!(result.required ?? []).includes("cut"), "optional: a result without it reads as before");
+  assert.deepEqual(cut.required, ["reason", "output_tokens", "message"]);
+  assert.equal(cut.properties.reason.const, "output_limit");
 });

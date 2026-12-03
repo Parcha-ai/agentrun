@@ -11,7 +11,8 @@ import type { Run, RunFile, TimelineRow } from "@/lib/v2";
  *  (result.output_error), then the answer as written. Any other agentic run: its final answer as Markdown (one that ends
  *  in, or is, a JSON object reads that object as fields, AnswerFields). A workflow run: its typed output as JSON (with its
  *  written reports as Markdown). Nothing is invented when there is no answer. A link in it that names one of the run's
- *  `files` opens that file (`onOpen`, the Files tab's viewer); no other relative link leaves the page. */
+ *  `files` opens that file (`onOpen`, the Files tab's viewer); no other relative link leaves the page. A completed run
+ *  whose answer the model's output limit cut (result.cut) says so in a line under it. */
 export function RunResult({ run, rows, files = [], onOpen, schema, shared = false }: { run: Run; rows: TimelineRow[]; files?: RunFile[]; onOpen?: (file: RunFile) => void; schema?: unknown;
   /** A share's run (share/ShareView): its bundle carries no image, so its Markdown draws none (LinkedFiles `images`). */
   shared?: boolean }) {
@@ -19,13 +20,17 @@ export function RunResult({ run, rows, files = [], onOpen, schema, shared = fals
   const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], ...(shared ? { images: false as const } : {}) } : undefined;
   const open = openLinkedFile((path) => { const f = files.find((x) => x.path === path); if (f) onOpen?.(f); });
   const output = run.result?.output;
+  // The answer as the model wrote it, cut at its output limit: said under it, never written into it.
+  const cut = run.result?.cut;
+  const cutNote = cut ? <p className="text-small text-muted-foreground" data-testid="answer-cut">{cut.message}</p> : null;
   // An agentic run's output is there only when its agent has an output schema and the answer met it (serve's store-view).
   if (run.kind === "agentic" && output !== undefined && output !== null) {
     return (
-      <div className="min-w-0" onClick={open}>
+      <div className="min-w-0 space-y-6" onClick={open}>
         {typeof output === "object" && !Array.isArray(output)
           ? <AnswerFields record={output as Record<string, unknown>} schema={schema} linked={linked} />
           : <AnswerValue value={output} schema={schema} linked={linked} />}
+        {cutNote}
       </div>
     );
   }
@@ -33,16 +38,17 @@ export function RunResult({ run, rows, files = [], onOpen, schema, shared = fals
   const missedNote = missed ? <Banner tone="warning" title="The answer did not match the output schema">{missed}</Banner> : null;
   if (answer?.trim()) {
     const ends = answerRecord(answer);
-    if (!ends) return <div className="min-w-0 space-y-6">{missedNote}<article className="report max-w-none" onClick={open} dangerouslySetInnerHTML={{ __html: markdown(answer, linked) }} /></div>;
+    if (!ends) return <div className="min-w-0 space-y-6">{missedNote}<article className="report max-w-none" onClick={open} dangerouslySetInnerHTML={{ __html: markdown(answer, linked) }} />{cutNote}</div>;
     return (
       <div className="min-w-0 space-y-6">
         {missedNote}
         {ends.words && <article className="report max-w-none" onClick={open} dangerouslySetInnerHTML={{ __html: markdown(ends.words, linked) }} />}
         <AnswerFields record={ends.record} />
+        {cutNote}
       </div>
     );
   }
-  if (missedNote) return missedNote;
+  if (missedNote) return <div className="min-w-0 space-y-6">{missedNote}{cutNote}</div>;
   if (run.result?.output !== undefined && run.result.output !== null) {
     // A workflow's output can carry written reports (a text field of several lines): each reads as Markdown under its
     // field's name, and the rest of the output stays JSON.

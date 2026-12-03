@@ -1,0 +1,77 @@
+// A run whose final answer the model's own output limit cut ends completed on that answer, on every harness that can be
+// cut: claude-agent (once the CLI's own recovery of the cut is spent), Codex and pi. Its read serves the answer as the
+// model wrote it and says it was cut (result.cut), and the cut request is booked once, as any request is.
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { claudeAgentSpec, closeOpenSessions as closeClaude } from "./conformance-claude-agent.mjs";
+import { codexSpec, closeOpenSessions as closeCodex } from "./conformance-codex.mjs";
+import { closeOpenSessions as closePi, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+after(async () => {
+  await closeClaude();
+  await closeCodex();
+  await closePi();
+});
+
+const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
+const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
+/** What one model request costs here: each harness's booking prices every request it sends at this. */
+const PER_REQUEST = 0.0125;
+
+/** Runs `spec` (an adapter loop's spec) once to its end: the run's row and its read as GET /runs/{id} serves it. */
+async function runOnce(t, spec) {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const runner = startRunner({ store: opened.runners[0], createLoop: createAdapterLoop(spec, { restartLimit: MAX_RESTARTS }), name: "runner-a", ...TIMING });
+  t.after(() => runner.close());
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return ["ended", "failed"].includes(now.state) && now.runner === null && now;
+  }, "the run settled and released", 30_000);
+  return { row, view: await viewOverStore(opened.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] }) };
+}
+
+const setup = (script) => ({ script, tools: {}, hooks: quiet });
+const CUT_WORDS = /^The answer was cut at the model's output limit( \(\d+ tokens\))?\.$/;
+
+/** The read of a run that ended on an answer the model's output limit cut: completed, no error, `text` as its answer as the
+ *  model wrote it, and the cut said beside it. */
+function assertCompletedCut(row, view, text) {
+  assert.deepEqual([row.state, row.summary ?? null], ["ended", null], JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual([view.status, view.error], ["completed", null], JSON.stringify(view.error));
+  assert.equal(view.result?.final_answer, text, "the answer as the model wrote it, never with the cut written into it");
+  assert.equal(view.result?.cut?.reason, "output_limit", JSON.stringify(view.result));
+  assert.match(view.result.cut.message, CUT_WORDS);
+  assert.ok(view.result.cut.output_tokens === null || (Number.isSafeInteger(view.result.cut.output_tokens) && view.result.cut.output_tokens > 0), JSON.stringify(view.result.cut));
+}
+
+test("claude-agent: a final answer cut at the model's output limit once the CLI's recovery is spent ends the run completed on it", async (t) => {
+  // The CLI resumes a cut answer itself up to 3 times in its turn (its facts' recoversCutAnswers): the 4th cut is the turn's
+  // last answer, and its turn_end says stopReason "length".
+  const script = ["One.", "Two.", "Three.", "The answer is"].map((say) => ({ say, cut: true }));
+  const { row, view } = await runOnce(t, claudeAgentSpec(setup(script)));
+  assertCompletedCut(row, view, "The answer is");
+});
+
+test("codex: a final answer cut at the model's output limit ends the run completed on it, its request booked once", async (t) => {
+  const { row, view } = await runOnce(t, codexSpec(setup([{ say: "The answer is", cut: true }]), { price: () => PER_REQUEST }));
+  assertCompletedCut(row, view, "The answer is");
+  assert.equal(view.cost?.usd, PER_REQUEST, `the cut request is booked once, never again for the cut: ${JSON.stringify(view.cost)}`);
+});
+
+test("pi: a final answer cut at the model's output limit ends the run completed on it, its request booked once", async (t) => {
+  const { row, view } = await runOnce(t, piAdapterSpec(setup([{ say: "The answer is", cut: true }]), { price: () => PER_REQUEST }));
+  assertCompletedCut(row, view, "The answer is");
+  assert.equal(view.cost?.usd, PER_REQUEST, `the cut request is booked once, never again for the cut: ${JSON.stringify(view.cost)}`);
+});
+
+test("pi: an answer that was not cut ends completed with no cut said", async (t) => {
+  const { row, view } = await runOnce(t, piAdapterSpec(setup([{ say: "Done." }]), { price: () => PER_REQUEST }));
+  assert.deepEqual([row.state, view.status, view.result?.final_answer], ["ended", "completed", "Done."]);
+  assert.ok(!("cut" in view.result), JSON.stringify(view.result));
+});

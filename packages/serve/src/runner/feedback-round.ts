@@ -29,6 +29,7 @@ export interface KeptEnd {
   readonly summary?: string;
   readonly outcome?: EndData["outcome"];
   readonly stop?: EndData["stop"];
+  readonly outputTokens?: EndData["outputTokens"];
   readonly endedAt: number;
 }
 
@@ -78,7 +79,7 @@ export function jobEndOpen(entries: readonly { readonly kind: string }[]): boole
 export function keptEndOf(entries: readonly { readonly kind: string; readonly data?: unknown }[], commands: readonly Pick<Command, "kind" | "body" | "takenAt" | "refused">[]): KeptEnd | undefined {
   if (jobEndOpen(entries)) {
     const { end, endedAt } = entries.findLast((entry) => entry.kind === KINDS.jobEnd)!.data as JobEndData;
-    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), ...(end.stop !== undefined ? { stop: end.stop } : {}), endedAt };
+    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), ...(end.stop !== undefined ? { stop: end.stop } : {}), ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), endedAt };
   }
   const steer = commands.find((command) => command.kind === "steer" && command.takenAt === null && command.refused === null && feedbackOf(command.body) !== undefined);
   return steer ? feedbackOf(steer.body)!.kept : undefined;
