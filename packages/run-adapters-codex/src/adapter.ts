@@ -298,6 +298,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
       let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
       let closed = false;
+      // The session's one close, which every caller waits for: a second close returns when the first is done.
+      let closing: Promise<void> | undefined;
       const run = () => {
         const before = turnsIn(drive).length;
         const current = drive;
@@ -361,6 +363,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       };
       io.signal.addEventListener("abort", () => void closeHost(), { once: true });
       if (io.signal.aborted) await closeHost();
+      // A new session's Codex starts now (its machine, its app-server, initialized), while the host writes its first
+      // message: the drive its send begins takes it. Let go with the session, or when that drive stops before.
+      const letGo = state === "new" && !io.signal.aborted ? harness.warm(drive) : undefined;
       return {
         get state() { return state; },
         async send(text) {
@@ -399,12 +404,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // the harness placed it is still pending): open_turn, so a host that is done with it settles it here.
           if (holdsTurn(drive.state())) state = "open_turn";
         },
-        async close() {
-          if (closed) return;
+        close() {
           closed = true;
-          drive.halt?.(new SessionHalt("closed"));
-          await running?.catch(() => {});
-          await closeHost();
+          closing ??= (async () => {
+            drive.halt?.(new SessionHalt("closed"));
+            await running?.catch(() => {});
+            await letGo?.();
+            await closeHost();
+          })();
+          return closing;
         },
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
