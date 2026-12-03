@@ -18,7 +18,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { callerIn, servesCaller } from "./login.mjs";
+import { callerIn, configFileOf, servesCaller } from "./login.mjs";
 import { toUrl } from "./target.mjs";
 
 /** What of a folder its package is, as the target reads it (its readPackage reads nothing else): agent.md, these trees,
@@ -387,6 +387,19 @@ function remote(cli, values, env, io, base) {
 
 const enc = encodeURIComponent;
 const say = (io, line) => io.stderr.write(`${line}\n`);
+/** The API base of the server `agentrun login` signed this CLI in to (base_url in its config file), checked as every
+ *  base URL is; undefined when it is signed in nowhere. A config file that is not one is left to targetOf to refuse. */
+function signedInTo(cli, env) {
+  const file = configFileOf(env);
+  let config;
+  try {
+    config = JSON.parse(cli.privateFile(file) ?? "null");
+  } catch {
+    return undefined;
+  }
+  return typeof config?.base_url === "string" ? cli.baseOf(config.base_url, `base_url in ${file}`) : undefined;
+}
+
 /** `--to` as an API base (target.mjs toUrl), checked as every base URL is (exit 2 naming --to). */
 const toOf = (cli, given, env) => cli.baseOf(toUrl(given, env), "--to");
 
@@ -579,8 +592,14 @@ async function deploy(ctx) {
     if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) throw fail(2, `--params ${values.params} is not a JSON object of the package's parameters.`);
   }
   const prior = from.lock.read();
-  const base = targetFor(ctx, from, prior, fail);
-  if (base === undefined) throw fail(2, `Where to? Pass --to URL (cloud, or an AgentRun's address); a deploy after the first reads it from ${from.lock.file}.`);
+  // A folder's first deploy with no --to goes to the server this CLI is signed in to, and says so. An agent of an install
+  // is not given one: the install it comes from is found as every command finds its server, the sign-in among them.
+  const signedIn = values.to === undefined && !prior && from.kind === "folder" ? signedInTo(cli, env) : undefined;
+  const base = targetFor(ctx, from, prior, fail) ?? signedIn;
+  if (base === undefined) {
+    throw fail(2, `Where to? Pass --to URL (cloud, or an AgentRun's address)${from.kind === "folder" ? ", or sign in with `agentrun login --to URL` and a deploy goes to that server" : ""}; a deploy after the first reads it from ${from.lock.file}.`);
+  }
+  if (signedIn !== undefined) say(io, `To ${base}, the server this CLI is signed in to (agentrun login); --to URL names another.`);
   let lock = prior && prior.target === base ? prior : undefined;
   // --agent: the target's agent this deploy is for where no lock here names one there, by its id, or `new` for another.
   // With a lock it may name only the lock's agent while that agent is there: a deploy never moves to another agent on its
@@ -797,7 +816,7 @@ const ending = (work) => async (ctx) => {
 };
 
 const SOURCE = ["SOURCE", "a package folder (default: the current one), or an agent id of this install (its export)"];
-const TO = ["--to URL", "where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud)"];
+const TO = ["--to URL", "where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud); left out on a folder's first, the server agentrun login signed this CLI in to"];
 const TOKEN = "The target's token: AGENTRUN_API_KEY, else api_key in the CLI config for that address. An install agent's own install is --base-url, else as every command finds it.";
 
 export const DEPLOY = {
