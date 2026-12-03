@@ -157,6 +157,8 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     log: saidTo(record.lines),
     stopRun: async (words) => void record.stopped.push(words),
     ...(recreates === undefined ? {} : { recreates }),
+    // Each start is tried once: a provider not reached tried again is workspace-computer-launch-retry.test.mjs's.
+    launchRetry: { pausesMs: [], withinMs: 0, totalMs: 0 },
   });
   return { record, run };
 }
