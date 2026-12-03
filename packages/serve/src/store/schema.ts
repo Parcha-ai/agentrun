@@ -363,7 +363,7 @@ export const LEARNING_ROWS: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS learning_records_run ON learning_records (run_id)",
 ];
 
-/** A held run's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
+/** A pane's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
  *  run and CLI (`cli`: "codex"), where the session answers (`host`, a runner's live host, none for the server's own
  *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
  *  `epoch`. Gone with the run's end, a take or reclaim at a newer epoch, the session's stop, and the run. A table no

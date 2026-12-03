@@ -19,7 +19,7 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
-import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, ModelPort, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
+import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -850,43 +850,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   mark("child.mcp", at);
   at = stepNow();
 
-  // The run's model route: its model through routeOf (NEVER re-resolved — the launch's model, pinned at start), the catalog
-  // price with tiers for the cap, and the proxy's price (pi-ai calculateCost, tiered).
-  // pi speaks both of main's wires: an OpenAI-family model's route is OpenAI's Responses itself.
-  // The runner's one redactor (run.redact) goes to the route's translation and to the session's model proxy: a provider's
-  // error that echoes a secret reaches pi's record with none in it, on any route.
-  // The run's secrets for this claim, read from the one store (never this process's environment or a pipe): the keys its
-  // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
-  // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
-  at = stepNow();
-  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, revisionRow as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
-  // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
-  // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
-  // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
-  const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId);
-  const keyed = keyedAtClaim(runKey);
-  if (keyed) withoutModelKeys(toolEnv);
-  if (runKey) holdRunKey(cut, runKey);
-  // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
-  layJevRunKey(toolEnv, runKey);
-  // A host tool that sends to the model gateway itself (fal) runs on this key alone too (claim-secrets.ts layGatewayRunKey).
-  layGatewayRunKey(toolEnv, runKey);
-  // The keys it opened join the run's one redactor before any tool or model request can echo one.
-  holdClaimed(cut, toolEnv);
-  // The route reads its model's key from the runner's environment, else the one the claim opened from the store: a key
-  // saved in Settings → Model keys runs the next run with no restart (withModelKeys). A run with its own key: that key.
-  const modelEnv = claimModelEnv(deps.env, [toolEnv], runKey, claim);
-  // Its tools' and model's keys (the runner's answer, in a run's own process): names counted, never a value.
-  mark("child.secrets", at, { count: Object.keys(toolEnv).length });
-  at = stepNow();
-  // A held run its model kept from running at its create is never routed (heldRefusedRoute): its model's route chooses no
-  // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
-  // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
-  // takes no learning step (below).
-  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
-  await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
-  mark("child.route", at);
-  at = stepNow();
   // The run's computer, from the one shared claim-time function (the CLI spec takes the same): none for a runner place, a
   // Docker container for a sandbox, under the claim's epoch (the one fence). It throws computer_unavailable (nothing made)
   // when the computer cannot be had: the run fails in its words.
@@ -946,6 +909,43 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     holds.hold({ checkout });
   }
 
+  // The run's model route: its model through routeOf (NEVER re-resolved — the launch's model, pinned at start), the catalog
+  // price with tiers for the cap, and the proxy's price (pi-ai calculateCost, tiered).
+  // pi speaks both of main's wires: an OpenAI-family model's route is OpenAI's Responses itself.
+  // The runner's one redactor (run.redact) goes to the route's translation and to the session's model proxy: a provider's
+  // error that echoes a secret reaches pi's record with none in it, on any route.
+  // The run's secrets for this claim, read from the one store (never this process's environment or a pipe): the keys its
+  // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
+  // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
+  at = stepNow();
+  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, revisionRow as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
+  // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
+  // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
+  const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId);
+  const keyed = keyedAtClaim(runKey);
+  if (keyed) withoutModelKeys(toolEnv);
+  if (runKey) holdRunKey(cut, runKey);
+  // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
+  layJevRunKey(toolEnv, runKey);
+  // A host tool that sends to the model gateway itself (fal) runs on this key alone too (claim-secrets.ts layGatewayRunKey).
+  layGatewayRunKey(toolEnv, runKey);
+  // The keys it opened join the run's one redactor before any tool or model request can echo one.
+  holdClaimed(cut, toolEnv);
+  // The route reads its model's key from the runner's environment, else the one the claim opened from the store: a key
+  // saved in Settings → Model keys runs the next run with no restart (withModelKeys). A run with its own key: that key.
+  const modelEnv = claimModelEnv(deps.env, [toolEnv], runKey, claim);
+  // Its tools' and model's keys (the runner's answer, in a run's own process): names counted, never a value.
+  mark("child.secrets", at, { count: Object.keys(toolEnv).length });
+  at = stepNow();
+  // A held run its model kept from running at its create is never routed (heldRefusedRoute): its model's route chooses no
+  // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
+  // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
+  // takes no learning step (below).
+  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
+  await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
+  mark("child.route", at);
+  at = stepNow();
   // The run's models of other tiers, for its learned workflows' nodes of a tier (learnedTierRoutes, filled once the seed's
   // lay chose the workflows, below): read when the session opens (pi.ts options.tiers), each on a proxy of its own.
   const tierRoutes = new Map<string, ModelRoute>();

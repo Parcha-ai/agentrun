@@ -2102,10 +2102,10 @@ export interface LiveViewers {
   of(runId: string): Promise<LiveViewerRow[]>;
 }
 
-/** The agent CLIs whose own TUI may attach to a held run's live session (EXPERIMENTAL, agent-attach.ts). */
+/** The agent CLIs whose own TUI may attach to a pane's live session (EXPERIMENTAL, agent-attach.ts). */
 export type AttachCli = "codex";
 
-/** A held run's live agent session as the store keeps it: one row per (run, CLI), its token sealed
+/** A pane's live agent session as the store keeps it: one row per (run, CLI), its token sealed
  *  (sealedAt.agentAttach), `host` where it answers on a runner on another host than the server (none: the server's own
  *  machine), `at` the store's clock when it was put, `runner` the claim's holder. */
 export type AgentAttachRow = { cli: AttachCli; host?: string; port: number; sealed: Uint8Array; at: number; runner: string };

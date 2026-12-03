@@ -329,20 +329,20 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
   });
 }
 
-// The run's model route is read before its computer is made (the Codex session starts on it beside the box's make), so a
-// route that cannot be read ends the build with no computer made and no mount credential minted. A build that throws after
-// its computer is made is the test above (the read-back that fails).
-test("pi's spec in Mode 2: a build whose model route cannot be read throws its own error before any computer is made: none is made, and no mount credential is minted", async (t) => {
-  let made = 0;
+test("pi's spec in Mode 2: a build that throws after its computer and tools are made (its model route) lets the computer go once and removes the run's mount credential once, then throws its own error", async (t) => {
+  let released = 0;
   const counted = async (launch, store, given) => {
-    made += 1;
-    return mountingComputer(launch, store, given);
+    const made = await mountingComputer(launch, store, given);
+    return { release: async () => {
+      released += 1;
+      await made.release();
+    } };
   };
   const unrouted = new Error("the run's model route could not be read");
   const { error, control, outbound } = await mode2Spec(t, { build: adapterRunSpecFromLaunch, computer: counted, routeOf: async () => { throw unrouted; }, fails: true });
   assert.equal(error, unrouted, "the build throws the route's own error, unchanged");
-  assert.equal(made, 0, "no computer is made for a run that cannot be routed");
-  assert.deepEqual(callsOf(control).filter((call) => !call.startsWith("GET ")), [], "no credential minted, so none to remove");
+  assert.equal(released, 1, "the computer is let go, once");
+  assert.deepEqual(deletesOf(control), [`DELETE ${DISK_PATH}/users/token?identifier=tok-1`], "the credential removed, once");
   assert.deepEqual(outbound, []);
 });
 

@@ -1,4 +1,4 @@
-// EXPERIMENTAL (codex-attach.ts): the front of a held run's Codex session, between the server's attach proxy and
+// EXPERIMENTAL (codex-attach.ts): the front of a pane's Codex session, between the server's attach proxy and
 // `codex app-server`. Every JSON-RPC message passes through it unchanged but two, the TUI's own commands: a person's
 // `!command` (`thread/shellCommand`) and the commands its views run (`command/exec`: /diff's git, for one).
 //
