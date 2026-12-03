@@ -148,9 +148,12 @@ export async function clearArchilSettings(store: { settings: Pick<Settings, "rem
 export const noExecRegionOf = (archil: { readonly region: string } | undefined): string | undefined => (archil !== undefined && !archilHasExec(archil.region) ? archil.region : undefined);
 
 /** The computer providers' settings (computer-keys.ts ProviderSettings) a Mode 2 server's Archil settings `archil` name:
- *  Archil's sandboxes in the account key's region, the one its disks mount in. None in Mode 1 (`archil` undefined), so
- *  Archil's sandbox is not set up there. */
-export const archilProviderSettings = (archil: { readonly region: string } | undefined): Readonly<Record<string, string>> => (archil === undefined ? {} : { archilRegion: archil.region });
+ *  Archil's sandboxes in the account key's region, the one its disks mount in. None in Mode 1 (`archil` undefined), and
+ *  none in a region with no serverless exec (noExecRegionOf: gcp-us-central1), so Archil's sandbox is not set up there:
+ *  its sandboxes are proven live in aws-us-east-1 alone (12-03), and a region without Archil's exec is taken to have no
+ *  sandboxes either until one is proven there. */
+export const archilProviderSettings = (archil: { readonly region: string } | undefined): Readonly<Record<string, string>> =>
+  archil === undefined || noExecRegionOf(archil) !== undefined ? {} : { archilRegion: archil.region };
 
 /** The server's provider settings `given` with Archil's region over them (archilProviderSettings), read now from the
  *  store's row or the environment (loadArchilSettings): what every maker of a provider outside a claim (the janitor's
