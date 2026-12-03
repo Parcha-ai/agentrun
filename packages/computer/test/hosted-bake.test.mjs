@@ -12,7 +12,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fakeHost, gpuDescriptor } from "./fake-host.mjs";
+import { fakeHost, gpuDescriptor, NETWORK_DESCRIPTOR } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
 const { hostedCommands } = await import("../dist/hosted/scripts.js");
@@ -259,9 +259,11 @@ test("an onNote that throws while the bake a create kicked fails: no unhandled r
 	process.on("unhandledRejection", count);
 	try {
 		const notes = [];
-		const fake = fakeHost({ bake: "fail" });
+		const fake = fakeHost({ bake: "fail", descriptor: NETWORK_DESCRIPTOR });
 		const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, onNote: throwing(notes) });
-		const first = made(await create(provider));
+		// Network open: no tripwire, so the bake's failure is the one note said.
+		const first = made(await create(provider, { ...SPEC, network: "open" }));
+		assert.equal(first.tripwire, undefined);
 		await settled();
 		await new Promise((done) => setImmediate(done));
 		assert.deepEqual(unhandled, [], "the background bake's failure reached no unhandled rejection");
@@ -270,7 +272,7 @@ test("an onNote that throws while the bake a create kicked fails: no unhandled r
 		const refused = await provider.bakeImage("img");
 		assert.equal(refused.ok, false);
 		assert.match(refused.error.message, /500: the snapshot could not be made/);
-		const second = made(await create(provider));
+		const second = made(await create(provider, { ...SPEC, network: "open" }));
 		assert.equal(uploadsOf(fake, second.id).length, 1, "a later create installs the daemon as ever");
 		await settled();
 		assert.equal(fake.bakes.length, 1, "not again within the retry's wait");
@@ -281,6 +283,19 @@ test("an onNote that throws while the bake a create kicked fails: no unhandled r
 	} finally {
 		process.off("unhandledRejection", count);
 	}
+});
+
+test("an onNote that throws leaves network none's tripwire as its probe read it: it passes, and its note was said", async () => {
+	const notes = [];
+	const { fake } = setup();
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, onNote: throwing(notes) });
+	const ref = made(await create(provider));
+	assert.notEqual(ref.tripwire, undefined, "network none has a tripwire");
+	const read = await ref.tripwire.catch((error) => ({ ok: false, error: { message: `it threw: ${error.message}` } }));
+	assert.equal(read.ok, true, read.ok ? "" : read.error.message);
+	assert.ok(notes.length > 0, "its probe's note was said");
+	await settled();
+	await provider.release(ref, "delete");
 });
 
 test("an onNote that throws never changes a bake's answer: a failed bake answers its own failure, and a bake whose sweep could not list answers its image, which creates start from", async () => {
