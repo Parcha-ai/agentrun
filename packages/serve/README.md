@@ -2058,8 +2058,8 @@ key, no model key is on the env its decision nodes run under, so Jev's route on 
 
 A caller can hand a run its own tool keys with `keys` on `POST /v2/runs`, `POST /v2/agents/{agent_id}/runs` and
 `POST /v2/runs/{run_id}/messages`: `{"PARALLEL_API_KEY": "..."}`. The run's tools use each one in place of the server's
-key of that name. The names a run can carry are the tool keys: `PARALLEL_API_KEY` (`web_search`, `web_fetch`, Parallel
-decisions), `MONID_API_KEY`, `BROWSERBASE_API_KEY` with `BROWSERBASE_PROJECT_ID` or `KERNEL_API_KEY` (`browser`) and
+key of that name. The names a run can carry are the tool keys: `FIRECRAWL_API_KEY` (`web_search`, `web_fetch`), `PARALLEL_API_KEY`
+(`web_search`, `web_fetch`, Parallel decisions), `MONID_API_KEY`, `BROWSERBASE_API_KEY` with `BROWSERBASE_PROJECT_ID` or `KERNEL_API_KEY` (`browser`) and
 `TYPESAFE_API_KEY` (Jev). A model key goes in `model_key`, above.
 
 ```sh
@@ -2480,7 +2480,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `bash_list` | List the run's background processes: id, state or exit code, output size, start time and command | an agentic definition whose place is a sandbox | no, no |
 | `ask_person` | Ask the person who started the run; the turn ends until a message answers | nothing | no, no |
 | `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
-| `web_search` | Search the web, natively where the harness or the model's provider can, else through Parallel where the server holds its key, else keyless through Exa, or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`PARALLEL_API_KEY` for Parallel) | yes, yes |
+| `web_search` | Search the web, natively where the harness or the model's provider can, else through Firecrawl where the server holds its key, else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
 | `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, at the agent's own price for the model (`tool_settings.fal.models`): `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}`, `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
@@ -2721,12 +2721,14 @@ value; the server's own tool settings refuse it, and leaving it out runs Jev as 
 
 | | `claude-agent` | `codex` | pi |
 | --- | --- | --- | --- |
-| `web_search`, `auto` (the default) | Parallel on the server's key, else keyless Firecrawl, a host tool: Claude's own WebSearch is the `native` pick | the same: Codex's own search is the `native` pick | the same: the model provider's hosted search is the `native` pick |
+| `web_search`, `auto` (the default) | Firecrawl on the server's key, else Parallel on the server's key, else keyless Firecrawl, a host tool: Claude's own WebSearch is the `native` pick | the same: Codex's own search is the `native` pick | the same: the model provider's hosted search is the `native` pick |
 | `web_search`, `native` | Claude's own WebSearch, unavailable on OpenRouter or under a spend cap | Codex's own search, each search booked; unavailable behind a gateway, on OpenRouter or under a spend cap | one request to the run's own model provider with its hosted search (Anthropic, OpenAI direct); unavailable behind a gateway (`AGENT_MODEL_BASE_URL`) or on another provider: never a keyless search |
 | `web_search`, `off` | unavailable (`web_search is turned off in settings`): nothing is searched | the same | the same |
+| `web_search`, `firecrawl` | Firecrawl's search on the server's `FIRECRAWL_API_KEY`, a host tool | the same | the same |
 | `web_search`, `firecrawl-keyless` | Firecrawl's public MCP search, keyless Exa's behind it, a host tool | the same | the same |
 | `web_search`, `exa-keyless` | Exa's public MCP search alone, a host tool | the same | the same |
-| `web_fetch`, `auto` (the default) | Parallel's extract where the server holds a Parallel key, the guarded direct fetch behind it; else keyless Firecrawl | the same | the same |
+| `web_fetch`, `auto` (the default) | Firecrawl's scrape where the server holds a Firecrawl key, else Parallel's extract where it holds a Parallel key, the guarded direct fetch behind either; else keyless Firecrawl | the same | the same |
+| `web_fetch`, `firecrawl` | Firecrawl's scrape on the server's `FIRECRAWL_API_KEY`, the guarded direct fetch behind it: Firecrawl is sent each URL | the same | the same |
 | `web_fetch`, `firecrawl-keyless` | Firecrawl's public MCP scrape, the guarded direct fetch behind it: Firecrawl is sent each URL | the same | the same |
 | `web_fetch`, `kernel` | the guarded direct fetch | the same | the same |
 | either, `parallel` | Parallel's search and extract, host tools | the same | the same |
@@ -2736,8 +2738,8 @@ where none is set; `PUT /settings/tools` takes the same map and replaces it (a c
 default). An agent's `definition.tool_settings` has the same shape and is over the server's, except under the server's
 `kernel` for `web_fetch`, or its `native` or `off` for `web_search`, a ceiling no agent's pick raises, and a `deny`,
 which no agent's setting reaches past. A provider is one offered
-for its capability (`auto`, `native`, `firecrawl-keyless`, `exa-keyless`, `parallel` or `off` for `web_search`; `auto`,
-`firecrawl-keyless`, `kernel` or `parallel` for `web_fetch`;
+for its capability (`auto`, `firecrawl`, `firecrawl-keyless`, `parallel`, `exa-keyless`, `native` or `off` for `web_search`;
+`auto`, `firecrawl`, `firecrawl-keyless`, `parallel` or `kernel` for `web_fetch`;
 `auto`, `browserbase`, `kernel` or `chrome` for `browser`, [below](#tools)); an
 unknown capability or provider is `422`. Any tool's settings also take a `permission`, `allow`, `ask` or `deny`, which the
 tool gate holds every call to (an ask parks the run for the owner's approval), and an MCP tool's a `pin`, the arguments
@@ -2747,25 +2749,33 @@ settings are kept in the data directory
 (`tool-settings.json`, 0600, written whole and durably), not a secret, and read by every run launched from then on.
 `GET /capabilities` is the one tool catalog: each of the three tools there gives the providers offered (`providers`), the
 server's (`provider`, its default where it sets none), the built-in default (`default_provider`) and `resolves`, what it
-resolves to on each harness under the server's settings and default model (`native`, `kernel`, `firecrawl-keyless`,
+resolves to on each harness under the server's settings and default model (`native`, `kernel`, `firecrawl`, `firecrawl-keyless`,
 `exa-keyless`, `parallel`, or `unavailable: <reason>`), with `why`, keyed the same, one plain sentence for each (`Codex's own search`,
 `behind a gateway Codex has no own search; your Parallel key (saved)`, where `saved` is a key saved on Tool keys and
 `server` one in the server's environment), both recomputed at each `PUT` and each key saved or deleted. `GET /agents/{id}` projects it onto the agent:
 `tools`, each tool its current revision grants in the same order, and for one with a choice the provider in force,
 `provider_from` (`agent`, its own `tool_settings`; `server`; or `default`), `default_provider` (the server's) and
 `resolved`, on its harness and model. Parallel picked where
-the server holds no `PARALLEL_API_KEY` resolves `unavailable: parallel picked, no PARALLEL_API_KEY`, never to another
+the server holds no `PARALLEL_API_KEY` resolves `unavailable: parallel picked, no PARALLEL_API_KEY`, and Firecrawl picked
+where it holds no `FIRECRAWL_API_KEY` `unavailable: firecrawl picked, no FIRECRAWL_API_KEY`, never to another
 provider: a revision naming the tool saves with a warning, and its run is `409` with `details.missing`.
 
 The server resolves a run's tools at its first launch, from its pinned revision and the settings then, keeps the outcome
 in the run's `serve.json` for the run's life (a later `PUT` changes the next runs, never a run already started; a
-Parallel key gone since makes Parallel unavailable, never another provider), and hands its process the outcome as a
+Parallel or Firecrawl key gone since makes that provider unavailable, never another provider), and hands its process the outcome as a
 description with no secret in it (`AGENTRUN_SERVE_TOOL_PLANE`); the run reads its providers there, never from a request.
 A workflow's tools are those its revision lists and those its model and call nodes name.
 
 Upgrading to the tool gate: a workflow whose call node's tool is set to ask, by a setting or a default, now refuses its
 run (`409` with `details.asks`); set that tool to allow for the agent (`definition.tool_settings`). Built-in tools are
 allowed by default; catalog (`monid:<provider>/<endpoint>`) and MCP tools, which ask by default, are no call node's tools here.
+
+Upgrading: on a server holding `FIRECRAWL_API_KEY` (set where it starts, or saved as the `firecrawl` row of
+Settings → API Keys), `web_search` and `web_fetch` on `auto` search and read through Firecrawl on that key, ahead of a
+Parallel key the server also holds; with no Firecrawl key, Parallel's key is next, and with neither, keyless Firecrawl.
+Firecrawl's key reaches a run that grants `web_search` or `web_fetch`, and its run's Web uses it only where the plane
+resolves a web tool to `firecrawl`. To keep Parallel on a server holding both keys, set
+`PUT /v2/settings/tools {"web_search": {"provider": "parallel"}, "web_fetch": {"provider": "parallel"}}`.
 
 Upgrading: on a server holding `PARALLEL_API_KEY`, `web_fetch` on `auto` reads each page through Parallel's extract
 first, with the guarded direct fetch behind it, as `web_search` on `auto` searches through Parallel (keyless Firecrawl on
@@ -3148,9 +3158,10 @@ keys: a run's process gets it over its pipe, never in its environment.
 
 ## Tool keys
 
-A tool's key comes from one of two places. The server's own environment, through its launcher: `PARALLEL_API_KEY`,
-`MONID_API_KEY`, `BROWSERBASE_API_KEY` and `KERNEL_API_KEY` are among the secrets it hands the server over its pipe. Or the page, by name:
-`PUT /v2/settings/tool-keys/{id}` with `{values: {NAME: "..."}}` saves one, field by field (`parallel` takes
+A tool's key comes from one of two places. The server's own environment, through its launcher: `FIRECRAWL_API_KEY`,
+`PARALLEL_API_KEY`, `MONID_API_KEY`, `BROWSERBASE_API_KEY` and `KERNEL_API_KEY` are among the secrets it hands the server over its pipe. Or the page, by name:
+`PUT /v2/settings/tool-keys/{id}` with `{values: {NAME: "..."}}` saves one, field by field (`firecrawl` takes `FIRECRAWL_API_KEY`, which unlocks `web_search` and `web_fetch` and is
+the first key their `auto` asks, `parallel`
 `PARALLEL_API_KEY`, `monid` `MONID_API_KEY`, `browserbase` `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`,
 `kernel` `KERNEL_API_KEY`, `typesafe` `TYPESAFE_API_KEY`, which unlocks Jev's decisions, `decisions.jev`), and `DELETE` forgets it. A model
 provider's key is saved the same way (`anthropic`, `openai`, `particle` and `openrouter`, each `kind: "model"`, the others

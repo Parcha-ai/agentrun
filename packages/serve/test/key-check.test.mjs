@@ -198,13 +198,14 @@ test("a check never follows a redirect: a provider that answers 302 to another o
   }
 });
 
-const ROWS = { monid: "Monid", parallel: "Parallel", browserbase: "Browserbase", kernel: "Kernel", typesafe: "TypeSafe (Jev)", anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter", particle: "Particle" };
+const ROWS = { firecrawl: "Firecrawl", monid: "Monid", parallel: "Parallel", browserbase: "Browserbase", kernel: "Kernel", typesafe: "TypeSafe (Jev)", anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter", particle: "Particle" };
 
 test("each provider's check is one documented call that costs nothing, on the key, at the base this server sends that provider's calls to", async () => {
   const { KEY_CHECKS, checkKey } = await import("../dist/key-check.js");
   const key = fake();
   // Each a read or a search that the provider does not bill (key-check.ts cites the page for each): never a paid path.
   const expected = {
+    firecrawl: ["GET", "https://api.firecrawl.dev/v2/team/credit-usage", { authorization: `Bearer ${key}` }],
     monid: ["GET", "https://api.monid.ai/v1/endpoints?limit=1", { authorization: `Bearer ${key}` }],
     parallel: ["GET", "https://api.parallel.ai/v1/monitors?limit=1", { "x-api-key": key }],
     browserbase: ["GET", "https://api.browserbase.com/v1/projects", { "x-bb-api-key": key }],

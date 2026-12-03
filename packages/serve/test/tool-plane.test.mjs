@@ -34,7 +34,7 @@ test("the capabilities a grant may name are tools the table binds, the call-only
   assert.deepEqual([...CAPABILITIES], ["read", "write", "edit", "web_search", "web_fetch", "browser", "ask_person"]);
   for (const name of CAPABILITIES) assert.ok(BOUND_TOOLS.includes(name), name);
   for (const name of ["pdf_pages", "llm", "monid:faux/person/enrich"]) assert.ok(!CAPABILITIES.includes(name), name);
-  assert.deepEqual(PROVIDERS, { web_search: ["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"], web_fetch: ["auto", "firecrawl-keyless", "kernel", "parallel"], browser: ["auto", "browserbase", "kernel", "chrome"] });
+  assert.deepEqual(PROVIDERS, { web_search: ["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"], web_fetch: ["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"], browser: ["auto", "browserbase", "kernel", "chrome"] });
 });
 
 test("the resolver: the agent's pick over the server's; auto is agentrun's own search on every harness, keyless Firecrawl (keyless Exa behind it), a harness's own search or pi's hosted one an explicit pick; native is native only; web_fetch keyless Firecrawl; Parallel only with its key, never in its place", () => {
@@ -178,29 +178,38 @@ test("the server's off for web_search is absolute: an agent's pick of keyless Fi
   assert.equal(explainCapability("web_search", { ...base, harness: "pi", pick: "off", override: "firecrawl-keyless", permission: "deny" }).resolves, DENIED, "a deny: the gate refuses each call");
 });
 
-test("auto's order for both web tools is one table, DEFAULT_WEB_ORDER: Parallel first where the server holds its key, keyless Firecrawl else; with the key, web_fetch's why says Parallel with the guarded direct fetch behind it", () => {
-  assert.deepEqual(DEFAULT_WEB_ORDER, { web_search: ["parallel", "firecrawl-keyless"], web_fetch: ["parallel", "firecrawl-keyless"] });
+test("auto's order for both web tools is one table, DEFAULT_WEB_ORDER: Firecrawl first where the server holds its key, then Parallel where it holds that key, keyless Firecrawl else; with a key, web_fetch's why names it with the guarded direct fetch behind it", () => {
+  assert.deepEqual(DEFAULT_WEB_ORDER, { web_search: ["firecrawl", "parallel", "firecrawl-keyless"], web_fetch: ["firecrawl", "parallel", "firecrawl-keyless"] });
   const keyed = { ...base, parallelKey: true, parallelKeyFrom: "server", harness: "pi", facts: builtinFacts("pi") };
   assert.deepEqual(explainCapability("web_fetch", keyed), { resolves: "parallel", why: "Parallel's extract on your Parallel key (server), the guarded direct fetch behind it" }, "auto fetch on a keyed server: Parallel first, the direct fetch its fallback");
   assert.equal(explainCapability("web_fetch", { ...keyed, parallelKeyFrom: "saved" }).why, "Parallel's extract on your Parallel key (saved), the guarded direct fetch behind it");
   assert.deepEqual(explainCapability("web_fetch", { ...base, harness: "pi", facts: builtinFacts("pi") }), { resolves: "firecrawl-keyless", why: FIRECRAWL_FETCH }, "no key: keyless Firecrawl, as before");
   assert.deepEqual(explainCapability("web_fetch", { ...keyed, pick: "kernel" }), { resolves: "kernel", why: "the guarded direct fetch, picked in settings" }, "a pick of the direct fetch is still the direct fetch");
-  for (const capability of ["web_search", "web_fetch"]) for (const parallelKey of [true, false]) {
-    const input = { ...keyed, parallelKey };
-    assert.deepEqual(autoWeb(capability, input), explainCapability(capability, input), `${capability} auto${parallelKey ? " with" : " without"} the key: capabilities read the one order`);
+  // Firecrawl's key wins for both, Parallel's held or not; each why names the key and where it is from.
+  const firecrawl = { ...keyed, firecrawlKey: true, firecrawlKeyFrom: "saved" };
+  assert.equal(explainCapability("web_search", firecrawl).resolves, "firecrawl", "auto search: Firecrawl's key over Parallel's");
+  assert.match(explainCapability("web_search", firecrawl).why, /Firecrawl's search on your Firecrawl key \(saved\)$/);
+  assert.deepEqual(explainCapability("web_fetch", { ...firecrawl, firecrawlKeyFrom: "server" }).resolves, "firecrawl");
+  assert.match(explainCapability("web_fetch", { ...firecrawl, firecrawlKeyFrom: "server" }).why, /^Firecrawl's scrape on your Firecrawl key \(server\), the guarded direct fetch behind it\. web_fetch sends each URL to Firecrawl/);
+  assert.deepEqual(explainCapability("web_search", { ...firecrawl, parallelKey: false }).resolves, "firecrawl", "Firecrawl's key alone");
+  assert.deepEqual(explainCapability("web_search", { ...firecrawl, pick: "parallel" }).resolves, "parallel", "a pick of Parallel keeps Parallel");
+  for (const capability of ["web_search", "web_fetch"]) for (const parallelKey of [true, false]) for (const firecrawlKey of [true, false]) {
+    const input = { ...keyed, parallelKey, firecrawlKey };
+    assert.deepEqual(autoWeb(capability, input), explainCapability(capability, input), `${capability} auto, Parallel ${parallelKey}, Firecrawl ${firecrawlKey}: capabilities read the one order`);
+    assert.equal(autoWeb(capability, input).resolves, firecrawlKey ? "firecrawl" : parallelKey ? "parallel" : "firecrawl-keyless", `${capability}: Firecrawl's key, else Parallel's, else keyless Firecrawl`);
   }
 });
 
 test("the web tools' chains are the one table of what each resolution runs: the resolutions with a chain are the ones TypeSafe's key and Jev's why go with, for every resolution and every pick", () => {
-  const resolutions = ["native", "kernel", "firecrawl-keyless", "exa-keyless", "parallel", "browserbase", NO_PARALLEL_KEY, SEARCH_OFF, DENIED, NATIVE_ASKS, "unavailable: no native search for codex"];
-  assert.deepEqual(resolutions.filter((resolved) => searchChainOf(resolved).length), ["native", "firecrawl-keyless", "exa-keyless", "parallel"], "web_search runs these, each with its chain");
-  const fetchRuns = ["kernel", "firecrawl-keyless", "parallel"];
+  const resolutions = ["native", "kernel", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "browserbase", NO_PARALLEL_KEY, SEARCH_OFF, DENIED, NATIVE_ASKS, "unavailable: no native search for codex"];
+  assert.deepEqual(resolutions.filter((resolved) => searchChainOf(resolved).length), ["native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel"], "web_search runs these, each with its chain");
+  const fetchRuns = ["kernel", "firecrawl", "firecrawl-keyless", "parallel"];
   for (const resolved of resolutions) {
     assert.equal(handsJevWeb({ web_search: resolved }, {}, "pi"), searchChainOf(resolved).length > 0, `web_search ${resolved} on pi: TypeSafe's key goes where the search has a chain`);
     assert.equal(handsJevWeb({ web_fetch: resolved }, {}, "pi"), fetchRuns.includes(resolved), `web_fetch ${resolved}: TypeSafe's key goes where the fetch runs`);
     assert.equal(fetchChainOf(resolved).at(-1), "direct", `web_fetch ${resolved}: the guarded direct fetch is last in every chain`);
   }
-  assert.deepEqual(fetchRuns.map((resolved) => fetchChainOf(resolved)), [["direct"], ["firecrawl-keyless", "direct"], ["parallel", "direct"]]);
+  assert.deepEqual(fetchRuns.map((resolved) => fetchChainOf(resolved)), [["direct"], ["firecrawl", "direct"], ["firecrawl-keyless", "direct"], ["parallel", "direct"]]);
   assert.equal(handsJevWeb({ web_search: "native" }, {}, "codex"), false, "a harness's own search inside its CLI is not the run's Web, chain or not");
   for (const harness of ["pi", "codex"]) for (const parallelKey of [true, false]) for (const permission of ["allow", "ask", "deny"]) {
     const on = { ...base, harness, facts: builtinFacts(harness), parallelKey, permission, jevWhy: "J", jevFetchWhy: "F" };
@@ -326,7 +335,7 @@ test("settings are checked before anything is kept: an unknown tool, a provider 
   assert.deepEqual(settingsIssues({ web_search: { provider: "exa-keyless" }, web_fetch: {} }), []);
   assert.deepEqual(settingsIssues({ ask_person: { provider: "native" } }).map((i) => [i.field, i.reason]), [["ask_person.provider", "not_allowed"]]);
   assert.deepEqual(settingsIssues({ read_pages: {} }).map((i) => [i.field, i.reason]), [["read_pages", "not_allowed"]]);
-  assert.deepEqual(settingsIssues({ web_fetch: { provider: "native" } }).map((i) => [i.field, i.reason, i.message]), [["web_fetch.provider", "not_an_option", "web_fetch.provider is one of auto, firecrawl-keyless, kernel, parallel"]]);
+  assert.deepEqual(settingsIssues({ web_fetch: { provider: "native" } }).map((i) => [i.field, i.reason, i.message]), [["web_fetch.provider", "not_an_option", "web_fetch.provider is one of auto, firecrawl, firecrawl-keyless, parallel, kernel"]]);
   assert.deepEqual(settingsIssues({ web_search: { permission: "deny" } }, "definition.tool_settings"), []);
   assert.deepEqual(settingsIssues({ web_search: { permission: "never" } }, "definition.tool_settings").map((i) => [i.field, i.reason, i.message]), [["definition.tool_settings.web_search.permission", "not_an_option", "definition.tool_settings.web_search.permission is one of allow, ask, deny"]]);
   // The background tools follow bash's setting (tool-gate.ts SHELL_FAMILY): none is a name of the table's settings.
@@ -349,8 +358,8 @@ test("GET and PUT /v2/settings/tools: the defaults, a PUT that replaces them, ke
   const catalog = (await api("GET", "/capabilities")).body;
   meets("/capabilities", "get", catalog);
   assert.deepEqual(catalog.tools.filter((tool) => tool.providers && tool.name !== "browser").map((tool) => [tool.name, tool.providers, tool.provider, tool.default_provider, tool.resolves]), [
-    ["web_fetch", ["auto", "firecrawl-keyless", "kernel", "parallel"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
-    ["web_search", ["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
+    ["web_fetch", ["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
+    ["web_search", ["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
   ]);
 
   for (const [body, fields] of [
@@ -435,6 +444,14 @@ test("a kept plane at a later launch: as it was, but Parallel with its key gone 
   const plane = { web_search: "native", web_fetch: "parallel", model: "anthropic/claude-sonnet-5-5" };
   assert.deepEqual(recheckPlane(plane, { PARALLEL_API_KEY: "not-a-secret" }), plane);
   assert.deepEqual(recheckPlane(plane, {}), { ...plane, web_fetch: "unavailable: parallel picked, no PARALLEL_API_KEY" });
+});
+
+test("a kept plane on Firecrawl's key at a later launch: as it was with the key, unavailable without it (a blank key is none), never keyless Firecrawl or Parallel", () => {
+  const plane = { web_search: "firecrawl", web_fetch: "firecrawl" };
+  assert.deepEqual(recheckPlane(plane, { FIRECRAWL_API_KEY: "fc-not-a-secret" }), plane);
+  const gone = { web_search: "unavailable: firecrawl picked, no FIRECRAWL_API_KEY", web_fetch: "unavailable: firecrawl picked, no FIRECRAWL_API_KEY" };
+  assert.deepEqual(recheckPlane(plane, { PARALLEL_API_KEY: "not-a-secret" }), gone);
+  assert.deepEqual(recheckPlane(plane, { FIRECRAWL_API_KEY: "  " }), gone);
 });
 
 test("a workflow's model node naming web_search, its revision listing no tools, resolves and runs: on auto, to Parallel where the server holds its key; with keyless Exa picked, to Exa; an empty setting is no setting", async (t) => {

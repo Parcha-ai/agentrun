@@ -185,3 +185,13 @@ test("a shell tool on the runner is let by where the runner's shell is here (she
     assert.match(refused[0].message, /^bash runs only in a box, and this agent's place is the runner, which has no shell \(a shell needs a sandbox computer\), /);
   }
 });
+
+test("a web tool on a picked keyed provider with no key is a blocker that names the key it needs: Firecrawl's for firecrawl, Parallel's for parallel, so a client links its key row", async () => {
+  const { blockersOf } = await import("../dist/runnable.js");
+  const revision = { kind: "agentic", instructions: "Answer.", tools: ["web_search", "web_fetch"] };
+  const missing = async (env, provider) => (await blockersOf(env, revision, { web_search: { provider }, web_fetch: { provider } }, { offers: [{ id: "pi", available: true }] })).filter((one) => one.field.startsWith("definition.tools")).map((one) => [one.missing?.tool, one.missing?.vars]);
+  assert.deepEqual(await missing({}, "firecrawl"), [["web_search", ["FIRECRAWL_API_KEY"]], ["web_fetch", ["FIRECRAWL_API_KEY"]]]);
+  assert.deepEqual(await missing({ PARALLEL_API_KEY: "not-a-secret" }, "firecrawl"), [["web_search", ["FIRECRAWL_API_KEY"]], ["web_fetch", ["FIRECRAWL_API_KEY"]]], "Parallel's key never stands in");
+  assert.deepEqual(await missing({}, "parallel"), [["web_search", ["PARALLEL_API_KEY"]], ["web_fetch", ["PARALLEL_API_KEY"]]]);
+  assert.deepEqual(await missing({ FIRECRAWL_API_KEY: "fc-not-a-secret" }, "firecrawl"), [], "with its key, nothing blocks");
+});
