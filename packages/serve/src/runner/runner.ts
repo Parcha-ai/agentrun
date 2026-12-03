@@ -1132,7 +1132,8 @@ export function startRunner(options: RunnerOptions): Runner {
   };
 
   /** A claim of a turn that lost its runner `lost` times in a row (lostInARow): it only ends the run failed, with no loop,
-   *  renewed with the held claims (renewAll) while its end waits for the run's census. Its end is said (announceEnd), so
+   *  renewed with the held claims (renewAll) while its end waits for the run's census, its row keeping what its earlier
+ *  claims booked as its cost (bookedOf). Its end is said (announceEnd), so
    *  what its earlier claims left (a computer, a browser session) is ended with it (runEnded). A failed write that does
    *  not land gives nothing back: a release would leave the run running with no cut, and the next claim would start it as
    *  a new turn. The claim lapses instead, and the runner that takes the run over next is one more lost runner, so it ends
@@ -1141,7 +1142,9 @@ export function startRunner(options: RunnerOptions): Runner {
     const only: EndOnly = { claim, landed: false, renewing: false };
     endOnly.add(only);
     try {
-      await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...(await censusFor(claim.runId)) });
+      // What its earlier claims spent, as their journal booked it (bookedOf): the failed row keeps it as the run's cost.
+      const cost = await bookedOf(claim);
+      await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...cost, ...(await censusFor(claim.runId)) });
       only.landed = true;
       await store.flush();
       await announceEnd(claim);

@@ -289,10 +289,10 @@ test("a lapse said while the claim taking the run over is between its read and i
  *  then its runner dies (killed, no release) and the next takes the run over once its lease runs out. The last runner's
  *  claim is left to the run, holding it on `last` options (a long lease, say). Returns the loops and the last runner's
  *  events. */
-async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0) {
+async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0, step = { usd: [0.01], unfinished: true }) {
   const { server, runners } = await stores({ runners: names.length + spare });
   await queue(server, RUN);
-  const loops = bookingLoops(names.map(() => ({ usd: [0.01], unfinished: true })));
+  const loops = bookingLoops(names.map(() => step));
   const short = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100, ...extra };
   const events = [];
   for (let i = 0; i < names.length; i++) {
@@ -358,6 +358,14 @@ test("a turn the guard ends whose failed write is not taken is never resumed: th
   assert.ok(lost >= 4, row.summary);
   assert.equal(row.summary, lostTooOftenWords(lost));
   assert.equal(loops.claims.length, 3, "neither runner-d nor runner-e started a loop");
+});
+
+test("a turn the guard ends keeps what its lost claims spent: the failed row stores their booking as its cost", async (t) => {
+  // Each lost claim books two answered requests ($0.01 and $0.02) and nothing in flight: the run spent $0.09, a figure.
+  const { server } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, (store) => store, 0, { usd: [0.01, 0.02] });
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.deepEqual([micro(row.costUsd), Boolean(row.costUpperBound)], [micro(0.09), false], "the runs list reads what it spent, never unknown");
 });
 
 test("a turn the guard ends whose census outlasts its lease still ends failed: its claim is renewed until the end lands", async (t) => {
