@@ -1057,3 +1057,37 @@ test("the conformance module's daemon: an option's path over COMPUTER_E2B_DAEMON
 	assert.equal(drifted.ok, false);
 	assert.match(drifted.error.message, /no daemon binary at \/nonexistent\/untangle-drift\/computerd/);
 });
+
+test("E2B's bake hook: the seed's createSnapshot, full (memory too: a create from it resumes, never cold-boots), under the name given, with the key's connection; deleteSnapshot forgets one; its scope is the key's and the API's, never the key; no hook for an SDK with no createSnapshot, or on dial", async () => {
+	const calls = [];
+	const withSnapshots = {
+		...recorder().Sandbox,
+		createSnapshot: async (id, opts) => {
+			calls.push(["Sandbox.createSnapshot", id, opts]);
+			return { snapshotId: "team-fake/agentrun-seed-0123456789ab-01234567:abc", names: ["team-fake/agentrun-seed-0123456789ab-01234567:abc"] };
+		},
+		deleteSnapshot: async (id, opts) => {
+			calls.push(["Sandbox.deleteSnapshot", id, opts]);
+			return true;
+		},
+	};
+	const made = (options) => new E2BProvider({ apiKey: KEY, Sandbox: withSnapshots, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
+	const { bake } = made().host;
+	const image = await bake.snapshot("sbx-seed", "agentrun-seed-0123456789ab-01234567", { timeoutMs: 60_000 });
+	assert.deepEqual(image, { image: "team-fake/agentrun-seed-0123456789ab-01234567:abc" });
+	const [, id, opts] = calls[0];
+	assert.equal(id, "sbx-seed");
+	assert.equal(opts.name, "agentrun-seed-0123456789ab-01234567");
+	assert.equal(opts.mode, "full");
+	assert.equal(opts.apiKey, KEY);
+	assert.equal(opts.requestTimeoutMs, 60_000);
+	await bake.forget(image.image, { timeoutMs: 1_000 });
+	assert.deepEqual(calls[1].slice(0, 2), ["Sandbox.deleteSnapshot", image.image]);
+	assert.match(bake.scope, /^[0-9a-f]{64}$/);
+	assert.equal(bake.scope.includes(KEY), false);
+	assert.equal(made().host.bake.scope, bake.scope, "the same key");
+	assert.notEqual(made({ apiKey: `${KEY}x` }).host.bake.scope, bake.scope, "another key");
+	assert.notEqual(made({ domain: "e2b.example" }).host.bake.scope, bake.scope, "another cloud");
+	assert.equal(setup().provider.host.bake, undefined, "an SDK with no createSnapshot");
+	assert.equal(made({ connect: "dial" }).host.bake, undefined, "a dial machine fetches its daemon itself");
+});
