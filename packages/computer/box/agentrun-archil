@@ -1,10 +1,13 @@
 #!/bin/sh
-# agentrun-archil: the root helper of a remote computer, which keeps one run's work folder on the owner's Archil disk
-# at /workspace. It does four things and nothing else, each with fixed arguments to the archil client, to find and chown,
+# agentrun-archil: the root helper of a remote computer, which keeps one run's work folder (or, EXPERIMENTAL, its
+# agent's workspace, agents/<agent>/workspace, the one folder each Codex pane of the agent mounts) on the owner's
+# Archil disk at /workspace. It does four things and nothing else, each with fixed arguments to the archil client, to find and chown,
 # or to computerd:
 #
-#   mount  <disk> <region> agents/<agent>/runs/<run>/work [egress=<gateway>:<mount lane>:<data lane>]   the token on fd 0
-#   revoke <disk> <region> agents/<agent>/runs/<run>/work [egress=<gateway>:<mount lane>:<data lane>]   the token on fd 0
+#   mount  <disk> <region> <folder> [egress=<gateway>:<mount lane>:<data lane>]   the token on fd 0
+#   revoke <disk> <region> <folder> [egress=<gateway>:<mount lane>:<data lane>]   the token on fd 0
+#
+# where <folder> is agents/<agent>/runs/<run>/work or agents/<agent>/workspace.
 #   serve
 #   checkin
 #
@@ -92,11 +95,11 @@ RELAY_PORT=3129
 ARCHIL_PORTS='8100, 32050'
 
 take() {
-  [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || refuse "$verb takes <disk> <region> agents/<agent>/runs/<run>/work and at most egress=<gateway>:<mount lane>:<data lane>"
+  [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || refuse "$verb takes <disk> <region> agents/<agent>/runs/<run>/work (or agents/<agent>/workspace) and at most egress=<gateway>:<mount lane>:<data lane>"
   disk=$1 region=$2 folder=$3 egress=${4-}
   matches "$disk" 'dsk-[0-9a-f]{16}|[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}' || refuse "the disk is a disk id (dsk-...) or owner/name"
   matches "$region" '[a-z0-9]+-[a-z0-9][a-z0-9-]{0,62}' || refuse "the region is a provider, a dash and its region, lowercase letters, digits and dashes"
-  matches "$folder" 'agents/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/runs/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/work' || refuse "the folder is agents/<agent>/runs/<run>/work, nothing else"
+  matches "$folder" 'agents/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/(runs/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/work|workspace)' || refuse "the folder is agents/<agent>/runs/<run>/work or agents/<agent>/workspace, nothing else"
   if [ "$#" -eq 4 ]; then
     # egress=<IPv4>:<port>:<port>, as mount-archil.ts checks it; computerd archil-relay checks the same again.
     port='([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])'
