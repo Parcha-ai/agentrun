@@ -410,7 +410,8 @@ interface Held {
   handingBack?: Promise<void>;
   /** start() has returned: the run's end (its sweep, flush and release) is under way. A Fenced answer now is no lost claim. */
   ending: boolean;
-  /** Its start threw PlatformEnded: the runner ended it for its machine's memory (endable), not on its own terms. */
+  /** Its start threw PlatformEnded and its end as failed for it was written: the runner ended it for its machine's memory
+   *  (endable), not on its own terms, nor for a person's stop or cancel that was waiting. */
   platformEnded?: boolean;
   /** The write that ends the run has landed (the loop's own end commit, or the runner's end of it): the claim is spent,
    *  and renewed no more. Until then an ending claim is still renewed, while its end waits (its census, censusMs). */
@@ -1278,6 +1279,8 @@ export function startRunner(options: RunnerOptions): Runner {
           end = { state: "stopped" };
         } else {
           await endRun(claim, { state: "failed", summary: end.error.message }, [], "withdrawn", landed);
+          // Ended for the platform's cause once that end is written: a person's stop or cancel waiting ends it as theirs.
+          if (end.error.code === PLATFORM_ENDED) held.platformEnded = true;
         }
       }
       if (end.state === "ended" || end.state === "stopped" || end.state === "failed") {
@@ -1484,7 +1487,6 @@ export function startRunner(options: RunnerOptions): Runner {
         end = error instanceof FrameTooLarge
           ? { state: "failed", error: { code: TOO_LARGE, message: `the run's records no longer fit the channel to its process (${error.message}), so it cannot go on` } }
           : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : "loop-threw", message: message(error) } };
-        if (error instanceof PlatformEnded) held.platformEnded = true;
       }
       await finish(held, end, threw);
     })();

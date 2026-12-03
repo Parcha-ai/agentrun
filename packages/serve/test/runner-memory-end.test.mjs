@@ -461,6 +461,35 @@ test("a run whose own end lands as the end for memory comes reads as ended on it
   assert.equal(await runner.endable()[0].end(memoryEndCause(94, 700 * MIB)), false);
 });
 
+test("a run a person's cancel ends as the end for memory fails it reads as not ended for memory: end() resolves false", async (t) => {
+  const opened = await stores();
+  await queue(opened.server, "run-1");
+  let claimed;
+  const held = new Promise((resolve) => (claimed = resolve));
+  let fail;
+  let released;
+  const out = new Promise((resolve) => (released = resolve));
+  const loop = () => ({
+    start: async () => new Promise((_resolve, reject) => (fail = reject)),
+    command: async () => ({ later: "held" }),
+    stop: async () => fail(new Error("stopped")),
+    processes: () => ({ root: 4242 }),
+    // The person's cancel is written as the end for memory fails the loop: the runner's end of the run is the cancel's.
+    endFor: async (cause) => {
+      await opened.server.command("run-1", { kind: "cancel", body: {} });
+      fail(new PlatformEnded(cause));
+    },
+  });
+  const runner = startRunner({ store: opened.runners[0], name: "runner-1", ...TIMING, createLoop: loop, onEvent: (event) => (event.type === "claimed" && claimed(), event.type === "released" && released(event)) });
+  t.after(() => runner.close());
+  await held;
+  const ended = await runner.endable()[0].end(memoryEndCause(94, 700 * MIB));
+  const release = await out;
+  const row = await opened.server.runs.get("run-1");
+  assert.equal(release.end, "stopped", `the cancel's end: ${JSON.stringify(row)}`);
+  assert.equal(ended, false, "not an end for memory");
+});
+
 test("a run whose loop knows none of its processes (a loop in the runner's own process) is never endable", async (t) => {
   const opened = await stores();
   await queue(opened.server, "run-1");
