@@ -476,6 +476,29 @@ test("media on another host whose copy to fal's storage fails is refused unsent 
   assert.deepEqual(await open.turns(), [null], "an unknown charge");
 });
 
+test("calls that copy the same bytes at once share one copy, and a copy that failed is tried again", async (t) => {
+  const media = { "https://media.example/a.wav": SAMPLES.wav.bytes, "https://other.example/b.wav": SAMPLES.wav.bytes };
+  const stt = (url) => ({ endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: url } });
+  // fal gives each file it stores its own path; this upload takes a moment, so the two calls overlap.
+  let made = 0;
+  const upload = async () => {
+    const n = (made += 1);
+    await new Promise((done) => setTimeout(done, 50));
+    return { content: [{ type: "text", text: JSON.stringify({ cdn_url: `https://v3.fal.media/files/up/${n}-input.wav` }) }] };
+  };
+  const run = await setup(t, { capUsd: 5, media, upload, run: (args) => reply(args, { result: { text: "hello" } }) });
+  await Promise.all([run.call("run_model", stt("https://media.example/a.wav")), run.call("run_model", stt("https://other.example/b.wav"))]);
+  assert.equal(made, 1, "the same bytes are uploaded once");
+  assert.deepEqual(run.asked.jobs.map((sent) => sent.args.input.audio_url), ["https://v3.fal.media/files/up/1-input.wav", "https://v3.fal.media/files/up/1-input.wav"], "both leave naming the one copy");
+  // A copy that failed is not kept: the next call of the same bytes copies them again.
+  let fails = 1;
+  const flaky = await setup(t, { media, upload: () => (fails-- > 0 ? { isError: true, content: [{ type: "text", text: "upload failed" }] } : { content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://v3.fal.media/files/up/again.wav" }) }] }), run: (args) => reply(args, { result: { text: "hello" } }) });
+  assert.equal((await flaky.call("run_model", stt("https://media.example/a.wav"))).isError, true, "the first copy failed: refused");
+  await flaky.call("run_model", stt("https://media.example/a.wav"));
+  assert.equal(flaky.asked.uploads.length, 2, "a failed copy is tried again");
+  assert.deepEqual(flaky.asked.jobs.map((sent) => sent.args.input.audio_url), ["https://v3.fal.media/files/up/again.wav"]);
+});
+
 test("only an endpoint fal bills by the length of the media it is given is priced from that length; another billed per second whose input names none is unpriceable", async (t) => {
   const media = { "https://media.example/clip.mp4": SAMPLES.mp4.bytes, "https://media.example/voice.mp3": SAMPLES.mp3Info.bytes };
   const dub = await setup(t, { media, run: (args) => reply(args, { status: "processing" }) });

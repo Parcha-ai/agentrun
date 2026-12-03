@@ -732,10 +732,13 @@ export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { medi
       return { unread: url };
     }
   };
-  /** Each copy this meter made on fal's storage, by the sha256 of its bytes: the same bytes copied again name the same
-   *  copy, so a retry of a job under its submission_key leaves as the same request and fal's journal dedupes it. A file
-   *  on fal's storage never changes (onFalMedia), so the copy holds those bytes still. */
-  const copied = new Map<string, string>();
+  /** Each copy this meter made or is making on fal's storage, by the sha256 of its bytes: the same bytes copied again,
+   *  or at once by another call, name the same copy, so a retry of a job under its submission_key leaves as the same
+   *  request and fal's journal dedupes it. A file on fal's storage never changes (onFalMedia), so the copy holds those
+   *  bytes still. A copy that failed is dropped, so the next call of those bytes copies them again. The map lives as
+   *  long as this meter, one claim's gateway: a resumed run's retry copies again, and fal answers it submission_conflict
+   *  (no second job; the first is found by get_submission under the same key). */
+  const copied = new Map<string, Promise<{ url: string } | { why: string }>>();
   /** The longest the media at `urls` play (voiceSeconds), each read once: a file on fal's own media with FAL_MEDIA_READ,
    *  one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal), unless this
    *  meter copied the same bytes before. Every length is read before anything is uploaded. Else the URL whose length
@@ -757,10 +760,13 @@ export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { medi
     const copies = new Map<string, string>();
     for (const file of read.filter((one) => !one.onFal)) {
       const sum = createHash("sha256").update(file.bytes).digest("hex");
-      const before = copied.get(sum);
-      const copy = before ? { url: before } : await copyToFal(file.bytes, ask);
-      if ("why" in copy) return { uncopied: file.url, why: copy.why };
-      copied.set(sum, copy.url);
+      let copying = copied.get(sum);
+      if (!copying) copied.set(sum, (copying = copyToFal(file.bytes, ask)));
+      const copy = await copying;
+      if ("why" in copy) {
+        if (copied.get(sum) === copying) copied.delete(sum);
+        return { uncopied: file.url, why: copy.why };
+      }
       copies.set(file.url, copy.url);
     }
     return { seconds: Math.max(...read.map((file) => file.seconds)), copies };
