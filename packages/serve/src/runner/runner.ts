@@ -100,8 +100,9 @@ export const runnerName = (): string => `${hostname()}:${process.pid}:${randomUU
 
 /** A failed end's code when the claim was refused for good before any loop started (loop-contract's ClaimRefused). */
 const CLAIM_REFUSED = "claim-refused";
-/** A failed end's code when the run's records no longer cross the channel to its process (run-channel's FrameTooLarge):
- *  every try reads the same records, so none can go on. */
+/** A failed end's code when a record of the run does not cross the channel to its process (run-channel's FrameTooLarge:
+ *  its journal is read in pages that fit, so it is one record larger than a frame): every try reads the same record, so
+ *  none can go on. */
 const TOO_LARGE = "frame-too-large";
 /** The failed ends no resume can mend: a parked run that ends with one of these fails, never tries again. */
 const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE]);
@@ -1472,7 +1473,7 @@ export function startRunner(options: RunnerOptions): Runner {
         // A claim refused before any loop could start (the dispatch's ClaimRefused: a harness this host never holds) is
         // for good: the run fails in its words, whatever woke it.
         end = error instanceof FrameTooLarge
-          ? { state: "failed", error: { code: TOO_LARGE, message: `the run's records no longer fit the channel to its process (${error.message}), so it cannot go on` } }
+          ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
           : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : "loop-threw", message: message(error) } };
       }
       await finish(held, end, threw);
