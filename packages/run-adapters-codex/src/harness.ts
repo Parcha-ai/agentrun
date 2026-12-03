@@ -589,6 +589,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         for (const off of unlisten) off();
       }
       let state: 'open' | 'taken' | 'closed' = 'open';
+      let closing: Promise<void> | undefined;
       return {
         steps,
         machine,
@@ -602,12 +603,21 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           handed();
           return rpc;
         },
-        close: async () => {
-          if (state !== 'open') return;
-          state = 'closed';
-          if (child.alive()) child.kill('SIGKILL');
-          await machine.close().catch(() => {});
-          await steps.close();
+        // One close, which every caller waits for (the drive's stop and the session's close both let go): it returns with
+        // the process gone, not only told to go.
+        close: () => {
+          if (state === 'open') {
+            state = 'closed';
+            closing = (async () => {
+              if (child.alive()) {
+                child.kill('SIGKILL');
+                await child.exited;
+              }
+              await machine.close().catch(() => {});
+              await steps.close();
+            })();
+          }
+          return closing ?? Promise.resolve();
         },
       };
     } catch (err) {
