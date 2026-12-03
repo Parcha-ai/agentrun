@@ -1121,6 +1121,7 @@ __all__ = [
     "RunPending1",
     "RunPending2",
     "RunPending3",
+    "RunPending3Allowance",
     "RunPending4",
     "RunPending5",
     "RunPending6",
@@ -1156,6 +1157,7 @@ __all__ = [
     "RunSummaryPending1",
     "RunSummaryPending2",
     "RunSummaryPending3",
+    "RunSummaryPending3Allowance",
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
@@ -3927,7 +3929,14 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
+    allowance: RunSummaryPending3Allowance
     node: str | None
+
+
+class RunSummaryPending3Allowance(TypedDict):
+    provider: str | None
+    allowance_left_usd: float | None
+    pool_left_usd: float
 
 
 class RunSummaryPending4(TypedDict):
@@ -6356,7 +6365,14 @@ class RunPending3(_RunPending3Required, total=False):
     needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
+    allowance: RunPending3Allowance
     node: str | None
+
+
+class RunPending3Allowance(TypedDict):
+    provider: str | None
+    allowance_left_usd: float | None
+    pool_left_usd: float
 
 
 class RunPending4(TypedDict):

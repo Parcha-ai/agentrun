@@ -4298,6 +4298,15 @@ const PENDING: Json = {
         needs_usd: { type: "number", minimum: 0, description: "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`." },
         least_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`." },
         suggested_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. Absent with `spent_usd`." },
+        allowance: {
+          type: "object", additionalProperties: false, required: ["provider", "allowance_left_usd", "pool_left_usd"],
+          properties: {
+            provider: { type: ["string", "null"], description: "The provider the refused step's charge names; null when it names none." },
+            allowance_left_usd: { type: ["number", "null"], minimum: 0, description: "What was left of that provider's allowance; null when the run gives it none." },
+            pool_left_usd: { type: "number", minimum: 0, description: "What was left of the run's pool: the cap less every allowance, less every charge that drew it." },
+          },
+          description: "On a run started with allowances (`limits.allowances`): what the refused step could draw when it was refused, to a millionth. Its provider's allowance and the pool together fell short of `needs_usd`. A step whose provider has no allowance and whose pool has nothing left was not refused for want of cap, so raising the cap continues it only if the raise adds to the pool. Absent on a run without allowances, and on a pause written before it was kept.",
+        },
         said: { type: "string", description: "The cap's refusal, in its words: what was spent, what the refused request needs at the least, and the cap that would run it. At most 2000 characters." },
         at: { type: "string", format: "date-time", description: "When the request was refused." },
         node: { type: ["string", "null"], description: "A workflow run's: the label of the node whose step waits at the cap (a model node's request, a call node's call, a decision); null when it is not known. Absent on an agentic run.", "x-agentrun-serve": "workflowcap/1" },
