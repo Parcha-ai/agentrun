@@ -410,6 +410,23 @@ test("a CLI run whose runner died mid-claim: the dead claim's folder is swept an
   await until(() => !existsSync(scratch), () => `the run's scratch folder swept at its end; left: ${left()}`, 10_000);
 });
 
+// Which runner worked a run, and on which build: a phase row at its claim names both, once per runner and build, so a run
+// a stray runner took (an older build still claiming from the same store) says so on its Timeline, its export and /v2.
+for (const crashed of [false, true]) test(`a CLI run's Timeline names the runner that claimed it and its agentrun version, once${crashed ? ", after the dead runner's takeover row" : ""}`, async (t) => {
+  const gateway = await responsesGateway(t, "Hello from OpenCode.");
+  const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
+  const { row, server } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, crashed });
+  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  const rows = await runTimeline(server, RUN, ctx, { settled: true });
+  const named = rows.filter((r) => /^Run by runner /.test(r.summary ?? ""));
+  assert.deepEqual(named.map((r) => r.summary), [`Run by runner runner-a (agentrun ${version})`], `one row names the claim's runner and build: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  if (crashed) {
+    const resumed = rows.findIndex((r) => /runner-dead/.test(r.summary ?? ""));
+    assert.ok(resumed >= 0 && resumed < rows.indexOf(named[0]), "the takeover row comes first, then the new runner's");
+  }
+});
+
 // A claim's start sweeps what earlier claims of its run left (a killed runner's): its own folder and another run's stay.
 test("a CLI claim's start sweeps every earlier claim's folder of its run, never its own or another run's", async (t) => {
   const other = (dir) => join(scratchFolder(dir, "agent-1", "run-2"), "harness", "1", "home");

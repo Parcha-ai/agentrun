@@ -29,7 +29,7 @@ import { raisedAllowancesOf } from "../run-limits.js";
 import { absorbedProviders } from "../prices.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
-import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
+import { genAiTracing, type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { inputSaid } from "../otel/content.js";
 import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
 
@@ -3258,6 +3258,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // Taken over from a runner whose lease ran out mid-run: said on the run's timeline once, at this claim's first pass.
         if (restarts === 0 && claim.lost) await noteTakenOver(harness, root, claim.lost.runner);
+        // Which runner works this claim, and on which build: said once per runner and build, so a run a stray runner
+        // took (an old build still claiming from the store) names it on its timeline, its export and /v2.
+        if (restarts === 0) await noteClaimedBy(harness, root, claim.runner);
         // What this claim laid of the run's learning seed, once per claim: the newest is what the run was given.
         if (restarts === 0 && spec.learningLaid) {
           const [journalOf, rootOf, laid] = [harness, root, spec.learningLaid];
@@ -4756,6 +4759,22 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const written = await Promise.race([new Promise<boolean>((resolve) => writtenAll.push(() => resolve(true))), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
     clearTimeout(timer);
     if (!written) console.warn(`[runner] ${bookingsWriting} paid request booking(s) still being written after ${boundMs / 1000} s; going on without them: each reads at its hold, and the run's cost unknown`);
+  }
+
+  /** A phase row naming the claim's runner and its build (HOST_PHASE, its data's `runner` and `version` kept beside the
+   *  words): written unless the last one the run's root holds names the same runner and build, so a run worked by one
+   *  runner says it once, and a claim by another (or by the same one on another build) says it again. */
+  async function noteClaimedBy(on: Harness, conversation: Conversation, runner: string): Promise<void> {
+    const version = serveVersion();
+    const named = (await entriesOf(gate!.journal, conversation.id, context)).findLast((entry) => entry.kind === HOST_PHASE && typeof (entry.data as { runner?: unknown } | undefined)?.runner === "string");
+    const last = named?.data as { runner?: unknown; version?: unknown } | undefined;
+    if (last?.runner === runner && last?.version === version) return;
+    const said = runner.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 100) || "unnamed";
+    try {
+      await on.commit((tx) => tx.appendEntry(conversation.id, { kind: HOST_PHASE, data: { summary: `Run by runner ${said} (agentrun ${version})`, runner, version, at: now() } as unknown as JsonValue }), context);
+    } catch (error) {
+      if (!gate?.sealed) throw error;
+    }
   }
 
   /** The run's timeline says it went on after its runner was lost (RUN_RESUMED, `after: runner_lost`): one root entry,
