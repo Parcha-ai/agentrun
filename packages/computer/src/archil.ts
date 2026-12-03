@@ -1,36 +1,27 @@
 // The Archil host: a Linux sandbox on Archil's persistent sandboxes, microVMs that keep their disk through a stop and
 // their memory through a pause, every call through Archil's JS SDK (the `disk` package, this package's optional
 // dependency), of which it names only the slice it calls. Every computer starts from our box image, a public OCI ref
-// (box-image.ts boxImageRef). The run's folder is a subdirectory of an Archil disk that Archil mounts at /workspace
-// itself, from the sandbox's first boot (mount kind "disk"): no client, helper or token in the computer.
+// (box-image.ts boxImageRef). The run's folder is the shared Archil mount (mount kind "archil", mount-archil.ts): the
+// image's root helper mounts the run's folder with the run's own minted token, given on its stdin. Archil's own native
+// mount is never used: its client's token, root-readable in the box, reaches the disk's other folders (live, 12-01).
 //
 // Every process the adapter runs (computerd's upload, install and start, the stdio bridge) goes through the sandbox's
 // process API, no PTY: stdout and stderr apart, stdin as bytes, the exit code, a kill. Its argv is passed in env, never
 // quoted into the command. Sources, from disk@1.15.1: S = dist/src-*.mjs (the SDK's code), T = dist/archil-*.d.mts
 // (its types and docs).
 //
-// Unverified until the live run: processes run as root; Archil's native mount shows at /workspace in the guest's mount
-// table and stays exclusive until a stop; the egress deny leaves the native mount working; labels and the name read
-// back from the listing as create gave them; a pause keeps computerd's processes; the idle timer stays off with
-// idleTtlSeconds 0.
+// Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
+// packed); the sandbox id is the wire's sandbox_id.
 import { boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
-import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest, type VendorMount } from "./host.js";
+import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { HostedProvider, type HostedOptions } from "./hosted/provider.js";
 import { dateOf, isWhole } from "./hosted/values.js";
+import { randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
 import type { ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
-
-/** A disk mounted in a sandbox, as the SDK reads it back (T SandboxMount). */
-interface SdkMount {
-	diskId: string;
-	path: string;
-	subdirectory?: string;
-	readOnly: boolean;
-	conditional: boolean;
-}
 
 /** One output chunk of a process (T SandboxProcessOutput). */
 interface SdkOutput {
@@ -44,6 +35,8 @@ interface SdkProcess {
 	sendInput(data: Uint8Array): Promise<void>;
 	closeStdin(): Promise<void>;
 	kill(): Promise<void>;
+	/** Lets go of the process without ending it: what it runs keeps running. */
+	disconnect(): Promise<void>;
 	wait(): Promise<{ status: string; exitCode?: number }>;
 }
 
@@ -55,7 +48,6 @@ interface SdkSandbox {
 	labels?: Record<string, string>;
 	vcpuCount?: number;
 	memSizeMiB?: number;
-	mounts?: SdkMount[];
 	createdAt?: Date;
 	exitReason?: string;
 	run(command: string, options: { env: Record<string, string>; collectOutput: false }): Promise<SdkProcess>;
@@ -76,7 +68,6 @@ interface SdkCreate {
 	vcpuCount?: number;
 	memSizeMiB?: number;
 	network?: { egress: { default: "deny" } };
-	mounts?: Array<{ disk: string; subdirectory: string; path: string }>;
 }
 
 /** The client's sandboxes (T Sandboxes). */
@@ -134,12 +125,9 @@ const CPUS = { least: 1, most: 32 };
 const MEMORY_MIB = { least: 256, most: 65_536 };
 /** A public OCI reference: a registry path, then a tag or a digest. */
 const IMAGE = /^[a-z0-9][a-z0-9._:/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|@sha256:[0-9a-f]{64})?$/;
-/** A label's name and value (T CreateSandboxRequest.labels): 1 to 63 of letters, digits and `._/:-`; a value at most 256 bytes. */
-const LABEL_KEY = /^[A-Za-z0-9._/:-]{1,63}$/;
-const LABEL_VALUE_BYTES = 256;
+/** Archil's labels (its create's 400 words, live 12-03): a value of 1 to 63 letters, digits and ._-, at most 32 labels. */
+const LABEL_VALUE_BYTES = 63;
 const LABEL_COUNT = 32;
-/** Where the run's folder is mounted: the computer's home (MachineRequest.disk). */
-const WORKSPACE = "/workspace";
 /** The PATH a process runs with: the system's directories alone. */
 const ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
 /** The env names that carry a process's argv, in order. */
@@ -185,10 +173,65 @@ function codeOf(error: unknown): ComputerErrorCode {
 	return "vendor";
 }
 
-/** The command run() is given: argv from env, which it then unsets, so no argument is ever quoted into it. */
-function argvCommand(count: number): string {
+/** The env name of an exec's exit mark: a fresh nonce per exec, which the command takes and unsets. */
+const EXIT_MARK = "AGENTRUN_EXIT_MARK";
+/** How long the command's shell outlives its exit mark: the host's detach lands well inside it. */
+const DETACH_GRACE_S = 3;
+
+/**
+ * The command run() is given: argv from env, which it then unsets, so no argument is ever quoted into it. Archil ends
+ * every process an exec started (a setsid or nohup child too) when the exec exits while its connection is attached, and
+ * leaves them running when the connection detached first (live, 12-03). So the command runs argv as a child, then marks
+ * its exit on stdout and then stderr (a NUL, the nonce and the code: JSON, the bridge's wire, holds no NUL), and stays
+ * DETACH_GRACE_S longer: the host reads the code off the marks and detaches before the shell ends, so a daemon the
+ * command started (computerd init, the archil client, sync-serve) outlives it, as on every other vendor.
+ */
+export function argvCommand(count: number): string {
 	const names = Array.from({ length: count }, (_, i) => ARGV(i));
-	return `set -- ${names.map((name) => `"$${name}"`).join(" ")}; unset ${names.join(" ")}; exec "$@"`;
+	return `m=$${EXIT_MARK}; set -- ${names.map((name) => `"$${name}"`).join(" ")}; unset ${EXIT_MARK} ${names.join(" ")}; "$@"; r=$?; printf '\\000%s %d\\n' "$m" "$r"; printf '\\000%s %d\\n' "$m" "$r" >&2; sleep ${DETACH_GRACE_S}; exit "$r"`;
+}
+
+/**
+ * One stream's exit mark, cut from its bytes as they come: what precedes it is passed on at once, except a tail that
+ * could be the mark's start (it begins with a NUL, which the bridge's JSON never holds), which waits for the next chunk.
+ * Once the whole mark has come, `code` is the command's exit code, and anything after it is dropped.
+ */
+class ExitMarkCut {
+	code: number | undefined;
+	#held = Buffer.alloc(0);
+	readonly #mark: Buffer;
+	readonly #emit: (bytes: Buffer) => void;
+	constructor(nonce: string, emit: (bytes: Buffer) => void) {
+		this.#mark = Buffer.from(`\0${nonce} `);
+		this.#emit = emit;
+	}
+	push(chunk: Uint8Array): void {
+		if (this.code !== undefined) return;
+		const bytes = this.#held.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.#held, chunk]);
+		this.#held = Buffer.alloc(0);
+		const at = bytes.indexOf(this.#mark);
+		if (at >= 0) {
+			if (at > 0) this.#emit(bytes.subarray(0, at));
+			const end = bytes.indexOf(0x0a, at + this.#mark.length);
+			if (end < 0) {
+				this.#held = bytes.subarray(at);
+				return;
+			}
+			const code = Number(bytes.subarray(at + this.#mark.length, end).toString("latin1"));
+			this.code = Number.isInteger(code) ? code : -1;
+			return;
+		}
+		// The longest tail that is the mark's start waits; the rest goes now.
+		let keep = Math.min(bytes.length, this.#mark.length - 1);
+		while (keep > 0 && !this.#mark.subarray(0, keep).equals(bytes.subarray(bytes.length - keep))) keep--;
+		if (bytes.length > keep) this.#emit(bytes.subarray(0, bytes.length - keep));
+		if (keep > 0) this.#held = bytes.subarray(bytes.length - keep);
+	}
+	/** What waits at the stream's end, passed on: it was never a mark. */
+	flush(): void {
+		if (this.code === undefined && this.#held.length > 0) this.#emit(this.#held);
+		this.#held = Buffer.alloc(0);
+	}
 }
 
 /** One chunk of a process's output into a stream, unless the stream has ended. */
@@ -204,7 +247,9 @@ export class ArchilHost implements MachineHost {
 		maxLifetimeMs: MAX_TTL_S * 1000,
 		arch: "amd64",
 		vendorAgentPorts: [],
-		labels: { count: LABEL_COUNT },
+		// Archil takes a label value of 1 to 63 of letters, digits and ._- alone (its 400 on create, live 12-03): an ISO
+		// deadline or the mount's JSON is neither, so the adapter packs the labels (hosted/values.ts packLabels).
+		labels: { count: LABEL_COUNT, packed: { valueBytes: LABEL_VALUE_BYTES } },
 		parks: "pause",
 	};
 	readonly #client: SdkClient;
@@ -222,12 +267,11 @@ export class ArchilHost implements MachineHost {
 	}
 
 	/**
-	 * A size within Archil's bounds, a public OCI image, labels Archil stores, and a disk in the provider's own region:
-	 * Archil mounts a disk in its region alone, and a key is for one region.
+	 * A size within Archil's bounds and a public OCI image (the labels are packed: the adapter holds them to Archil's room).
 	 */
 	check(spec: Partial<ComputerSpec>): Refusal[] {
 		const refusals: Refusal[] = [];
-		const { cpus, memoryMb, image, mount, labels } = spec;
+		const { cpus, memoryMb, image } = spec;
 		if (cpus !== undefined && !(isWhole(cpus) && cpus >= CPUS.least && cpus <= CPUS.most)) refusals.push({ field: "cpus", message: `an Archil sandbox has ${CPUS.least} to ${CPUS.most} vCPU, a whole number, not ${JSON.stringify(cpus)}` });
 		if (memoryMb !== undefined && !(isWhole(memoryMb) && memoryMb >= MEMORY_MIB.least && memoryMb <= MEMORY_MIB.most)) {
 			refusals.push({ field: "memoryMb", message: `an Archil sandbox has ${MEMORY_MIB.least} to ${MEMORY_MIB.most} MiB of memory, a whole number, not ${JSON.stringify(memoryMb)}` });
@@ -235,23 +279,14 @@ export class ArchilHost implements MachineHost {
 		if (typeof image === "string" && image !== "" && !IMAGE.test(image)) {
 			refusals.push({ field: "image", message: `an image is a public OCI reference, such as "${boxImageRef()}" (the box image)` });
 		}
-		if (mount?.kind === "disk" && typeof mount.region === "string" && mount.region !== this.#region) {
-			refusals.push({ field: "mount", message: `the disk is in ${mount.region}, and this provider's sandboxes are in ${this.#region}: Archil mounts a disk in its own region alone` });
-		}
-		if (typeof labels === "object" && labels !== null) {
-			for (const [key, value] of Object.entries(labels)) {
-				if (!LABEL_KEY.test(key)) refusals.push({ field: "labels", message: `Archil takes a label name of 1 to 63 letters, digits and ._/:- alone, not ${JSON.stringify(key)}` });
-				else if (typeof value === "string" && Buffer.byteLength(value) > LABEL_VALUE_BYTES) refusals.push({ field: "labels", message: `Archil takes a label value of at most ${LABEL_VALUE_BYTES} bytes; ${key}'s is ${Buffer.byteLength(value)}` });
-			}
-		}
 		return refusals;
 	}
 
 	/**
 	 * sandboxes.create, answering its id at once (wait false: the adapter waits for running). The backstop is Archil's
 	 * maxTtlSeconds (at its timeout Archil pauses it, and the janitor still deletes it), the idle timer is off, since a
-	 * computer with no process attached is still in use, and network none adds Archil's egress deny under init's own. A
-	 * disk is Archil's native mount of the run's folder at /workspace: neither read-only nor conditional, so exclusive.
+	 * computer with no process attached is still in use, and network none adds Archil's egress deny under init's own. No
+	 * native mount: the run's folder is the helper's (mount kind archil).
 	 */
 	async create(req: MachineRequest, _ctx: HostCall): Promise<{ id: string }> {
 		const ttl = Math.min(MAX_TTL_S, Math.max(MIN_TTL_S, Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000)));
@@ -265,7 +300,6 @@ export class ArchilHost implements MachineHost {
 				...(req.cpus === undefined ? {} : { vcpuCount: req.cpus }),
 				...(req.memoryMb === undefined ? {} : { memSizeMiB: req.memoryMb }),
 				...(req.egress ? {} : { network: { egress: { default: "deny" as const } } }),
-				...(req.disk === undefined ? {} : { mounts: [{ disk: req.disk.disk, subdirectory: req.disk.folder, path: WORKSPACE }] }),
 			},
 			{ wait: false },
 		);
@@ -311,19 +345,34 @@ export class ArchilHost implements MachineHost {
 	async exec(id: string, argv: readonly string[], _ctx: HostCall): Promise<MachineProcess> {
 		if (argv.length === 0) throw new HostError("invalid", "exec needs a command: argv is empty");
 		const sandbox = await this.#sandbox(id);
-		const env: Record<string, string> = { PATH: ROOT_PATH };
+		const nonce = `agentrun-exit-${randomBytes(16).toString("hex")}`;
+		const env: Record<string, string> = { PATH: ROOT_PATH, [EXIT_MARK]: nonce };
 		argv.forEach((word, i) => (env[ARGV(i)] = word));
 		const proc = await sandbox.run(argvCommand(argv.length), { env, collectOutput: false });
 		const out = new PassThrough();
 		const err = new PassThrough();
+		const cuts = { stdout: new ExitMarkCut(nonce, (bytes) => push(out, bytes)), stderr: new ExitMarkCut(nonce, (bytes) => push(err, bytes)) };
+		let detached = false;
 		const exited = (async () => {
 			try {
-				for await (const chunk of proc.output) push(chunk.stream === "stderr" ? err : out, chunk.data);
+				for await (const chunk of proc.output) {
+					cuts[chunk.stream === "stderr" ? "stderr" : "stdout"].push(chunk.data);
+					// Both marks in: the command has ended and said all it had. Detach before its shell ends, so what it
+					// started keeps running (argvCommand).
+					if (cuts.stdout.code !== undefined && cuts.stderr.code !== undefined) {
+						detached = true;
+						await proc.disconnect().catch(() => {});
+						break;
+					}
+				}
 			} catch {
 				// An output stream that broke has given what it had.
 			}
+			cuts.stdout.flush();
+			cuts.stderr.flush();
 			out.end();
 			err.end();
+			if (detached) return cuts.stderr.code as number;
 			try {
 				const result = await proc.wait();
 				return typeof result.exitCode === "number" ? result.exitCode : -1;
@@ -335,10 +384,12 @@ export class ArchilHost implements MachineHost {
 			stdout: out,
 			stderr: err,
 			write: (bytes) => proc.sendInput(bytes),
-			end: () => proc.closeStdin(),
+			end: async () => {
+				if (!detached) await proc.closeStdin();
+			},
 			wait: () => exited,
 			kill: async () => {
-				await proc.kill().catch(() => {});
+				if (!detached) await proc.kill().catch(() => {});
 				out.end();
 				err.end();
 			},
@@ -373,7 +424,6 @@ export class ArchilHost implements MachineHost {
 		const cpus = positive(sandbox.vcpuCount);
 		const memoryMb = positive(sandbox.memSizeMiB);
 		const resources = { ...(cpus === undefined ? {} : { cpus }), ...(memoryMb === undefined ? {} : { memoryMb }) };
-		const mounts: VendorMount[] = (sandbox.mounts ?? []).map((mount) => ({ disk: mount.diskId, region: this.#region, path: mount.path, folder: mount.subdirectory ?? "", exclusive: !mount.readOnly && !mount.conditional }));
 		// A gone one in Archil's words where it gives them; one in a status this host doesn't know is listed as stopped, so
 		// the janitor still ends it.
 		const why = state === "gone" ? sandbox.exitReason || `Archil reads it as ${sandbox.status}` : state === undefined ? `Archil reads its status as ${sandbox.status}` : undefined;
@@ -384,7 +434,6 @@ export class ArchilHost implements MachineHost {
 			...(why === undefined ? {} : { why }),
 			...(created ? { createdAt: created } : {}),
 			...(Object.keys(resources).length > 0 ? { resources } : {}),
-			mounts,
 		};
 	}
 
@@ -423,7 +472,7 @@ const positive = (value: unknown): number | undefined => (typeof value === "numb
 
 /**
  * Computers that are Archil sandboxes, on the shared adapter: a sandbox (kind linux) from the box image, its run folder
- * Archil's own mount of a disk's subdirectory (mount kind disk) or a synced folder.
+ * the shared Archil mount (mount kind archil) or a synced folder.
  */
 export class ArchilProvider extends HostedProvider {
 	/** The box image, public: Archil pulls it at create, so there is nothing to prepare ahead of it. */

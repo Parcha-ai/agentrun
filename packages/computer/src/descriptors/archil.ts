@@ -1,5 +1,5 @@
-// Archil's descriptor: a sandbox on Archil's persistent sandboxes (microVMs), the run's folder a subdirectory of an Archil
-// disk that Archil mounts at /workspace itself (mount kind disk), with no token in the computer. Every computer starts
+// Archil's descriptor: a sandbox on Archil's persistent sandboxes (microVMs), the run's folder the shared Archil mount
+// (mount kind archil): the image's root helper mounts it with the run's own minted token, never Archil's native mount. Every computer starts
 // from our box image, the public tag its prepareImage() answers (box-image.ts boxImageRef).
 import { defineProvider } from "../descriptor.js";
 import { SANDBOX } from "./shared.js";
@@ -15,7 +15,7 @@ export const ARCHIL = defineProvider({
 	metered: true,
 	// Its create answers the vCPUs and memory Archil runs the sandbox at, which its time is priced by.
 	sized: true,
-	mounts: ["disk"],
+	mounts: ["archil"],
 	// None: its programs run in a network of their own, their loopback alone (isolation.ts), and the sandbox is made with
 	// Archil's egress deny as a second layer. Open and a list: Archil's default egress, and its programs' one way out is
 	// init's egress proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).

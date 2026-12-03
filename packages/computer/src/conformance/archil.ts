@@ -46,13 +46,8 @@ export interface ArchilRunFolderOptions {
 	disk: string;
 	/** Its region, such as aws-us-east-1. */
 	region: string;
-	/**
-	 * archil (default): the mount the computer's client makes, with the disk token; disk: the vendor's own mount of the
-	 * folder (an Archil sandbox's), with no token.
-	 */
-	kind?: "archil" | "disk";
-	/** The disk token an archil mount takes; a disk mount takes none. */
-	token?: string;
+	/** The disk token the mount takes. */
+	token: string;
 	/** The folder's agent; default "conformance". */
 	agent?: string;
 	/** The folder's run; default a fresh one. */
@@ -75,7 +70,7 @@ const REGION = new RegExp(`^${ARCHIL_REGION}$`);
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 /** Why an S3 endpoint is not one the account key may go to, or undefined: https, on an Archil host of the region. */
-export function s3Problem(s3BaseUrl: string, region: string): string | undefined {
+function s3Problem(s3BaseUrl: string, region: string): string | undefined {
 	let url: URL;
 	try {
 		url = new URL(s3BaseUrl);
@@ -128,14 +123,13 @@ async function sdkObjects({ disk, region, apiKey, s3BaseUrl, baseUrl, Archil }: 
 }
 
 /**
- * A fresh run folder, agents/<agent>/runs/<run>/work on the disk, and the mount that reaches it: an archil mount with the
- * token, or a disk mount with none. Outside, a file reads undefined when it is not there (the SDK's 404), and any other
- * failure is thrown; a path is inside the folder or refused. close removes every file the case wrote or read there (so
- * those the computer wrote and the case read back), and the folder's other keys are the disk's to keep.
+ * A fresh run folder, agents/<agent>/runs/<run>/work on the disk, and the Archil mount that reaches it, with the token.
+ * Outside, a file reads undefined when it is not there (the SDK's 404), and any other failure is thrown; a path is
+ * inside the folder or refused. close removes every file the case wrote or read there (so those the computer wrote and
+ * the case read back), and the folder's other keys are the disk's to keep.
  */
 export async function archilRunFolder(options: ArchilRunFolderOptions): Promise<RunFolder> {
-	const { disk, region, kind = "archil", token, agent = "conformance", run = `c${randomBytes(6).toString("hex")}` } = options;
-	if (kind === "archil" && !token) throw new Error("an Archil run folder for an archil mount needs the disk token the mount takes");
+	const { disk, region, token, agent = "conformance", run = `c${randomBytes(6).toString("hex")}` } = options;
 	if (!SEGMENT.test(agent)) throw new Error("the Archil run folder's agent is letters, digits, _ and -, starting with a letter or digit");
 	if (!SEGMENT.test(run)) throw new Error("the Archil run folder's run is letters, digits, _ and -, starting with a letter or digit");
 	const objects = options.objects ?? (await sdkObjects(options));
@@ -153,7 +147,7 @@ export async function archilRunFolder(options: ArchilRunFolderOptions): Promise<
 	await objects.putObject(marker, new Uint8Array());
 	touched.add(marker);
 	return {
-		mount: kind === "disk" ? { kind, disk, region, folder } : { kind, disk, region, folder, token: token as string },
+		mount: { kind: "archil", disk, region, folder, token },
 		run,
 		read: async (path) => {
 			const at = key(path);

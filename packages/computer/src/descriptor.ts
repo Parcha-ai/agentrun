@@ -93,8 +93,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly sized?: boolean;
 	/**
-	 * The mount kinds its computers take beside the synced folder, bind, archil or disk; [] for none. sync is never
-	 * listed: it is derived (syncs, derivedMounts), and capabilities().mount declares both.
+	 * The mount kinds its computers take beside the synced folder, bind or archil; [] for none. sync is never listed: it
+	 * is derived (syncs, derivedMounts), and capabilities().mount declares both.
 	 */
 	readonly mounts: readonly MountKind[];
 	/**
@@ -225,10 +225,10 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
 	if (typeof d.load !== "function") problems.push("load is not a function that imports the provider module");
-	if (!Array.isArray(d.mounts) || d.mounts.some((kind) => kind !== "bind" && kind !== "archil" && kind !== "disk")) problems.push("mounts is not a list of mount kinds (bind, archil, disk): sync is derived, never listed");
+	if (!Array.isArray(d.mounts) || d.mounts.some((kind) => kind !== "bind" && kind !== "archil")) problems.push("mounts is not a list of mount kinds (bind, archil): sync is derived, never listed");
 	if (d.unmounted !== undefined) {
 		const entries = typeof d.unmounted === "object" && d.unmounted !== null && !Array.isArray(d.unmounted) ? Object.entries(d.unmounted) : undefined;
-		if (entries === undefined || entries.some(([kind, why]) => !["bind", "archil", "sync", "disk"].includes(kind) || typeof why !== "string" || why.trim() === "")) problems.push("unmounted maps mount kinds (bind, archil, sync, disk) to why, in words");
+		if (entries === undefined || entries.some(([kind, why]) => (kind !== "bind" && kind !== "archil" && kind !== "sync") || typeof why !== "string" || why.trim() === "")) problems.push("unmounted maps mount kinds (bind, archil, sync) to why, in words");
 		else if (Array.isArray(d.mounts) && entries.some(([kind]) => d.mounts?.includes(kind as MountKind))) problems.push("unmounted names a mount kind that mounts declares");
 	}
 	if (d.mountsWith !== undefined) {

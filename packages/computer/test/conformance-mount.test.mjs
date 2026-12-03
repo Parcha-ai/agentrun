@@ -42,9 +42,6 @@ test("the mount group: one case per mount kind, the Archil contract's four, and 
 			["mount.archil-token", "full", ["mount:archil", "exec"]],
 			["mount.archil-isolated-durable", "full", ["mount:archil", "exec", "files"]],
 			["mount.archil-loop-tool-edit", "full", ["mount:archil", "exec", "files"]],
-			["mount.run-folder-disk", "full", ["mount:disk", "exec", "files"]],
-			["mount.disk-durable", "full", ["mount:disk", "exec", "files"]],
-			["mount.disk-region", "full", ["mount:disk"]],
 			["mount.sync-durable", "full", ["mount:sync", "exec", "files"]],
 			["mount.sync-push", "full", ["mount:sync", "exec", "files"]],
 			["mount.sync-delete", "full", ["mount:sync", "exec", "files"]],
@@ -159,14 +156,9 @@ test("a provider that declares no mount kind skips both run-folder cases in word
 });
 
 test("a provider that declares every kind has nothing for mount.undeclared-kind to refuse: it skips in words", async () => {
-	const report = await run({ mount: ["bind", "archil", "sync", "disk"] });
-	assert.deepEqual(statuses(report), { "mount.run-folder-bind": "pass", "mount.run-folder-archil": "pass", "mount.undeclared-kind": "skip" }, JSON.stringify(reasons(report)));
-	assert.equal(reasons(report)["mount.undeclared-kind"], "the provider declares every mount kind (bind, archil, sync, disk)");
-});
-
-test("a provider that declares every kind but disk refuses a disk mount in words: mount.undeclared-kind passes", async () => {
 	const report = await run({ mount: ["bind", "archil", "sync"] });
-	assert.equal(statuses(report)["mount.undeclared-kind"], "pass", reasons(report)["mount.undeclared-kind"]);
+	assert.deepEqual(statuses(report), { "mount.run-folder-bind": "pass", "mount.run-folder-archil": "pass", "mount.undeclared-kind": "skip" }, JSON.stringify(reasons(report)));
+	assert.equal(reasons(report)["mount.undeclared-kind"], "the provider declares every mount kind (bind, archil, sync)");
 });
 
 test("a run given no run folders skips the run-folder case in words: the provider's conformance module supplies mountFor", async () => {
@@ -238,7 +230,7 @@ test("the CLI passes a provider module's mountFor to the run: --only mount runs 
 	const report = JSON.parse(text);
 	assert.deepEqual(
 		statuses(report),
-		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-loop-tool-edit": "skip", "mount.run-folder-disk": "skip", "mount.disk-durable": "skip", "mount.disk-region": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
+		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-loop-tool-edit": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
 		JSON.stringify(reasons(report)),
 	);
 	assert.equal(code, 3, "a run of the mount group alone leaves Core out: partial");

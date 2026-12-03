@@ -20,35 +20,28 @@ export const WORKSPACE = "/workspace";
  * the run's folder inside an Archil disk in its region, mounted in the computer with the disk's token (a remote
  * computer). sync: a plain directory the computer's user owns, with nothing mounted there; the runner holds the folder
  * and keeps a working copy there, pushed at claim and pulled back after every call that may change it, so the computer
- * holds no disk, region or token. disk: the run's folder inside an Archil disk, which the vendor whose machine it is
- * mounts at /workspace itself when it makes the machine (an Archil sandbox's native mount), so no token is given or held.
+ * holds no disk, region or token.
  */
-export type MountSpec =
-	| { kind: "bind"; path: string }
-	| { kind: "archil"; disk: string; region: string; folder: string; token: string }
-	| { kind: "sync" }
-	| { kind: "disk"; disk: string; region: string; folder: string };
+export type MountSpec = { kind: "bind"; path: string } | { kind: "archil"; disk: string; region: string; folder: string; token: string } | { kind: "sync" };
 export type MountKind = MountSpec["kind"];
-export const MOUNT_KINDS: readonly MountKind[] = ["bind", "archil", "sync", "disk"];
+export const MOUNT_KINDS: readonly MountKind[] = ["bind", "archil", "sync"];
 
 /**
  * A computer's mount as read back from the computer itself: its kind and where it comes from, never the token. `other`
  * is a mount at WORKSPACE the provider never makes (read-only, a volume), in words. An Archil mount also reads back
  * whether it holds the folder exclusively (no other client writes it) and the claim epoch it was made under: the
  * computer's agentrun.epoch label (labels.ts), since Archil's hold on a folder carries no epoch of its own. A synced
- * folder reads back the claim epoch alone, the same label's, as nothing in the computer carries one. A disk mount reads
- * back as an Archil one does, from the vendor's own record of its mounts and the mount table inside.
+ * folder reads back the claim epoch alone, the same label's, as nothing in the computer carries one.
  */
 export type MountReadBack =
 	| { kind: "bind"; path: string }
 	| { kind: "archil"; disk: string; region: string; folder: string; exclusive: boolean; epoch: number }
 	| { kind: "sync"; epoch: number }
-	| { kind: "disk"; disk: string; region: string; folder: string; exclusive: boolean; epoch: number }
 	| { other: string };
 
-const SHAPE = 'mount is { kind: "bind", path }, { kind: "archil", disk, region, folder, token }, { kind: "sync" } or { kind: "disk", disk, region, folder }';
-const FIELDS: Record<MountKind, readonly string[]> = { bind: ["kind", "path"], archil: ["kind", "disk", "region", "folder", "token"], sync: ["kind"], disk: ["kind", "disk", "region", "folder"] };
-const NAMES: Record<MountKind, string> = { bind: "a bind", archil: "an archil", sync: "a sync", disk: "a disk" };
+const SHAPE = 'mount is { kind: "bind", path }, { kind: "archil", disk, region, folder, token } or { kind: "sync" }';
+const FIELDS: Record<MountKind, readonly string[]> = { bind: ["kind", "path"], archil: ["kind", "disk", "region", "folder", "token"], sync: ["kind"] };
+const NAMES: Record<MountKind, string> = { bind: "a bind", archil: "an archil", sync: "a sync" };
 const NUL = "a NUL byte cannot be passed to a mount";
 const filled = (value: unknown): value is string => typeof value === "string" && value !== "";
 
@@ -83,7 +76,7 @@ export function checkMount(mount: unknown, declared: readonly MountKind[] | unde
 	}
 	const extra = Object.keys(given).find((field) => !FIELDS[kind as MountKind].includes(field) && given[field] !== undefined);
 	if (extra !== undefined) return refuse(`mount.${extra} is not a field of ${NAMES[kind as MountKind]} mount`);
-	const found = kind === "bind" ? bindRefusals(given.path) : kind === "archil" || kind === "disk" ? archilRefusals(given, kind === "archil") : [];
+	const found = kind === "bind" ? bindRefusals(given.path) : kind === "archil" ? archilRefusals(given) : [];
 	return found.map((message) => ({ field: "mount", message }));
 }
 
@@ -104,11 +97,8 @@ function bindRefusals(path: unknown): string[] {
 	return [];
 }
 
-/**
- * An Archil or disk mount's refusals, by field: no value is ever in them, since a token may be in any field by mistake.
- * A disk mount has no token.
- */
-function archilRefusals({ disk, region, folder, token }: Record<string, unknown>, tokened: boolean): string[] {
+/** An Archil mount's refusals, by field: no value is ever in them, since the token may be in any field by mistake. */
+function archilRefusals({ disk, region, folder, token }: Record<string, unknown>): string[] {
 	const found: string[] = [];
 	if (!filled(disk)) found.push("mount.disk is required: the Archil disk's name");
 	else if (disk.includes("\0")) found.push(`mount.disk: ${NUL}`);
@@ -118,15 +108,14 @@ function archilRefusals({ disk, region, folder, token }: Record<string, unknown>
 	else if (folder.includes("\0")) found.push(`mount.folder: ${NUL}`);
 	else if (folder.startsWith("/")) found.push("mount.folder must be relative to the disk's root");
 	else if (folder.split("/").includes("..")) found.push('mount.folder must stay inside the disk: no ".." part');
-	if (!tokened) return found;
 	if (!filled(token)) found.push("mount.token is required: the disk's token, a non-empty string");
 	else if (token.includes("\0")) found.push(`mount.token: ${NUL}`);
 	return found;
 }
 
 /**
- * What a provider reads back of a mount it made as asked: its kind and source, never the token. An Archil or disk mount
- * is always exclusive, and it and a synced folder are read back under `epoch`, the computer's claim epoch. With no epoch,
+ * What a provider reads back of a mount it made as asked: its kind and source, never the token. An Archil mount is
+ * always exclusive, and it and a synced folder are read back under `epoch`, the computer's claim epoch. With no epoch,
  * or a value that is not one, either is `{ other }` in words: a folder under no claim, which no attach takes, never a
  * guessed epoch. A bind takes none.
  */
@@ -135,5 +124,5 @@ export function readBackOf(mount: MountSpec, epoch?: number): MountReadBack {
 	const problem = epochProblem(epoch);
 	if (mount.kind === "sync") return problem === undefined ? { kind: "sync", epoch: epoch as number } : { other: `a synced folder with no epoch to read it back under (${problem})` };
 	if (problem !== undefined) return { other: `an Archil mount of ${mount.disk}:/${mount.folder} with no epoch to read it back under (${problem})` };
-	return { kind: mount.kind, disk: mount.disk, region: mount.region, folder: mount.folder, exclusive: true, epoch: epoch as number };
+	return { kind: "archil", disk: mount.disk, region: mount.region, folder: mount.folder, exclusive: true, epoch: epoch as number };
 }

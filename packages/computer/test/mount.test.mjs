@@ -18,9 +18,9 @@ mkdirSync(dir);
 /** check's refusals for a mount, as fields and words. */
 const refusals = (mount, declared) => computer.checkMount(mount, declared);
 
-test("the workspace path in every computer is /workspace, and the mount kinds are bind, archil, sync and disk", () => {
+test("the workspace path in every computer is /workspace, and the mount kinds are bind, archil and sync", () => {
 	assert.equal(computer.WORKSPACE, "/workspace");
-	assert.deepEqual([...computer.MOUNT_KINDS], ["bind", "archil", "sync", "disk"]);
+	assert.deepEqual([...computer.MOUNT_KINDS], ["bind", "archil", "sync"]);
 });
 
 test("checkMount's sync rule: { kind: \"sync\" } alone, taken where declared; read back under the computer's claim epoch", () => {
@@ -67,7 +67,7 @@ test("checkMount refuses what is not a mount, or a kind it does not know, in wor
 	for (const mount of [null, "bind", 1, [], { path: dir }, { kind: "nfs", path: dir }]) {
 		const found = refusals(mount, ["bind", "archil"]);
 		assert.deepEqual(found.map((r) => r.field), ["mount"], JSON.stringify(mount));
-		assert.match(found[0].message, /mount is \{ kind: "bind", path \}, \{ kind: "archil", disk, region, folder, token \}, \{ kind: "sync" \} or \{ kind: "disk", disk, region, folder \}/);
+		assert.match(found[0].message, /mount is \{ kind: "bind", path \}, \{ kind: "archil", disk, region, folder, token \} or \{ kind: "sync" \}/);
 	}
 });
 

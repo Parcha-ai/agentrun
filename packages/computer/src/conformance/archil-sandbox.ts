@@ -4,9 +4,10 @@
 // ARCHIL_API_KEY), in the region COMPUTER_ARCHIL_REGION names. Every computer of a run lives at most 30 minutes, the
 // janitor's deadline; Archil's own timer (maxTtlSeconds) is the backstop past it.
 //
-// For the disk mount cases, mountFor("disk") makes a fresh run folder on the disk COMPUTER_ARCHIL_DISK names (dsk- and
-// 16 hex digits, in the same region), which Archil mounts at /workspace itself, with no token; the case reaches it from
-// outside through the disk's object API (COMPUTER_ARCHIL_S3_URL, with the same key). With no disk named they skip.
+// For the mount cases, mountFor("archil") makes a fresh run folder on the Archil disk COMPUTER_ARCHIL_DISK names (in
+// COMPUTER_ARCHIL_REGION, mounted by the image's root helper with the disk token COMPUTER_ARCHIL_TOKEN), and reaches it
+// from outside with the host's disk SDK (COMPUTER_ARCHIL_API_KEY and COMPUTER_ARCHIL_S3_URL, ./archil.ts); with no disk
+// named the cases are skipped.
 //
 // Its own cases (cases): a pause and resume that keep a process, a stop and start that keep a file, and the leftover
 // sweep, which lists every sandbox and keeps those of the run by name prefix and labels.
@@ -15,9 +16,8 @@ import { type ArchilOptions, type ArchilProvider, create } from "../archil.js";
 import { boxImageRef } from "../box-image.js";
 import { COMPUTER_LABEL } from "../drift.js";
 import type { HostCall, Machine, MachineHost } from "../host.js";
-import { type MountKind, WORKSPACE } from "../mount.js";
-import { DISK_ID } from "../mount-archil.js";
-import { type ArchilRunFolderOptions, archilRunFolder, s3Problem } from "./archil.js";
+import { WORKSPACE } from "../mount.js";
+import { type ArchilMountOptions, archilMountFor } from "./archil.js";
 import { type Env, type HostedModuleOptions, hostedModule, keyPrint, lifetimeFromEnv, requiredSecret, setOptions } from "./module-kit.js";
 import type { Case, CaseContext, RunFolder } from "./types.js";
 
@@ -29,10 +29,6 @@ export const ARCHIL_SANDBOX_ENV = {
 	key: "COMPUTER_ARCHIL_API_KEY",
 	/** region, required: the region of the key, its sandboxes and its disks, such as aws-us-east-1. */
 	region: "COMPUTER_ARCHIL_REGION",
-	/** For the disk mount cases: the disk the run folders are made on, dsk- and 16 hex digits. */
-	disk: "COMPUTER_ARCHIL_DISK",
-	/** For the disk mount cases: the disk's S3-compatible endpoint, https on an Archil host of the region. */
-	s3Url: "COMPUTER_ARCHIL_S3_URL",
 	/** daemonPath: the daemon binary; default this package's dist/computerd-linux-amd64. */
 	daemon: "COMPUTER_ARCHIL_DAEMON",
 	/** maxLifetimeMs: the cap, in ms; a run takes it when it is under 30 minutes, else 30 minutes. */
@@ -53,13 +49,10 @@ export function settingsFromEnv(env: Env = process.env): ArchilSandboxSettings {
 }
 
 export const conformanceNotes: string[] = [
-	"archil: every computer is an Archil persistent sandbox (a microVM, amd64) from the box image; the daemon is a child of a process on Archil's process API, its argv in env, no PTY; network none is init's, with Archil's egress deny under it; lifetime is the janitor's, capped at 30 minutes for the run, Archil's maxTtlSeconds the backstop. A disk mount is Archil's own mount of the run's folder at /workspace, with no token. Its own cases pause and resume, stop and start, and sweep leftovers.",
+	"archil: every computer is an Archil persistent sandbox (a microVM, amd64) from the box image; the daemon is a child of a process on Archil's process API, its argv in env, no PTY; network none is init's, with Archil's egress deny under it; lifetime is the janitor's, capped at 30 minutes for the run, Archil's maxTtlSeconds the backstop. The run's folder is the shared Archil mount, by the image's root helper with the run's minted token. Its own cases pause and resume, stop and start, and sweep leftovers.",
 ];
 
-export interface ArchilSandboxModuleOptions extends HostedModuleOptions, Pick<ArchilOptions, "Archil" | "daemonPath" | "timeouts" | "onNote"> {
-	/** For mountFor("disk"): the disk's object API, or the SDK's Archil client, in place of the `disk` package's. */
-	archil?: Pick<ArchilRunFolderOptions, "objects" | "Archil" | "baseUrl">;
-}
+export interface ArchilSandboxModuleOptions extends HostedModuleOptions, Pick<ArchilOptions, "Archil" | "daemonPath" | "timeouts" | "onNote">, ArchilMountOptions {}
 
 const archilSandbox = hostedModule<ArchilSandboxModuleOptions, ArchilSandboxSettings, ArchilProvider>({
 	live: { name: ENV.live, what: "the Archil conformance module makes real sandboxes, which bill while they run", whose: "a key for an account you can bill" },
@@ -78,23 +71,8 @@ export async function conformanceImage(): Promise<string> {
 	return boxImageRef();
 }
 
-/**
- * A fresh run folder for a disk mount on the disk COMPUTER_ARCHIL_DISK names; none for any other kind, or when no disk is
- * named. Reaching it is a call to Archil, so it needs the live switch.
- */
-export async function mountFor(kind: MountKind, { env = process.env, archil = {} }: Pick<ArchilSandboxModuleOptions, "env" | "archil"> = {}): Promise<RunFolder | undefined> {
-	if (kind !== "disk") return undefined;
-	const disk = env[ENV.disk];
-	if (!disk) return undefined;
-	archilSandbox.live(env);
-	const { apiKey, region } = settingsFromEnv(env);
-	if (!DISK_ID.test(disk)) throw new Error(`${ENV.disk} is a disk id, dsk- and 16 hex digits: Archil mounts a disk by its id`);
-	const s3BaseUrl = env[ENV.s3Url];
-	if (!s3BaseUrl) throw new Error(`set ${ENV.s3Url} to the disk's S3-compatible endpoint: the disk mount cases read and write the run's folder from outside through it`);
-	const s3 = s3Problem(s3BaseUrl, region);
-	if (s3 !== undefined) throw new Error(`${ENV.s3Url} ${s3}`);
-	return archilRunFolder({ kind: "disk", disk, region, apiKey, s3BaseUrl, ...archil });
-}
+/** A fresh run folder for an Archil mount (./archil.ts archilMountFor), behind this module's live switch. */
+export const mountFor = archilMountFor(archilSandbox.live);
 
 /** The host's calls beside MachineHost's that these cases make: an Archil host's stop. */
 type ParkingHost = MachineHost & { stop?(id: string, ctx: HostCall): Promise<void> };

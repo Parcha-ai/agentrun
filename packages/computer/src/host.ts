@@ -220,22 +220,6 @@ export interface MachineRequest {
 	 * AGENTRUN_INIT_ARGS.
 	 */
 	boot?: { env: Record<string, string> };
-	/**
-	 * A host whose descriptor mounts "disk" alone: the run's folder, a subdirectory of the vendor's disk in its region,
-	 * which the vendor mounts at /workspace itself, exclusive (no other client writes it), from the machine's first boot.
-	 * No token: the vendor's own account reaches the disk.
-	 */
-	disk?: { disk: string; region: string; folder: string };
-}
-
-/** A disk the vendor reads back as mounted in a machine: its folder at path, and whether no other client writes it. */
-export interface VendorMount {
-	disk: string;
-	region: string;
-	path: string;
-	/** The disk's subdirectory mounted there; "" for its root. */
-	folder: string;
-	exclusive: boolean;
 }
 
 /**
@@ -264,8 +248,6 @@ export interface Machine {
 	 *  limits its create set where the vendor reads none back and bills by use up to them (ComputerResources): a create
 	 *  returns these as its computer's resources. Absent where neither says any. */
 	resources?: ComputerResources;
-	/** A host whose descriptor mounts "disk": the disks the vendor says it mounted in the machine, read as get reads it. */
-	mounts?: readonly VendorMount[];
 }
 
 /** A process exec started: its output as it comes, its stdin, and its end. */

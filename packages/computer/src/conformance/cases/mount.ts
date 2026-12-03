@@ -11,10 +11,6 @@
 // the token is nowhere a tool can read it; and, on one computer, a tool reaches no network while its writes reach the
 // disk as each call returns.
 //
-// A disk mount is the vendor's own mount of an Archil disk's folder (an Archil sandbox's), with no token: its run folder
-// case holds to the Archil one's rules, a write by files.write and one by a program are on the disk once the computer is
-// deleted, and a disk in another region than the provider's is refused before any call.
-//
 // A synced folder has no disk of the provider's: the runner holds the copy (a SyncSink), pushes it in at the claim and
 // lands each call's delta on it before the call answers (FolderSync under syncingClient). Its cases hold that copy in
 // memory, as a runner would hold it, and check what the provider's computer gives the runner: a push restores modes and
@@ -57,7 +53,7 @@ function tokenless(t: CaseContext, asked: MountSpec, read: unknown, what: string
  * the agentrun.run label), else a fresh one.
  */
 function labelsFor(t: CaseContext, folder: RunFolder, epoch: number, name: string): Record<string, string> {
-	const ofFolder = folder.mount.kind === "archil" || folder.mount.kind === "disk" ? /^agents\/[^/]+\/runs\/([^/]+)\/work$/.exec(folder.mount.folder)?.[1] : undefined;
+	const ofFolder = folder.mount.kind === "archil" ? /^agents\/[^/]+\/runs\/([^/]+)\/work$/.exec(folder.mount.folder)?.[1] : undefined;
 	return { ...t.runLabels, ...claimLabels(folder.run ?? ofFolder ?? `mount-${randomBytes(6).toString("hex")}`, epoch), [CASE_LABEL]: name };
 }
 
@@ -93,8 +89,7 @@ export async function mounted(t: CaseContext, folder: RunFolder, epoch: number, 
 const text = (bytes: Uint8Array | undefined) => (bytes === undefined ? undefined : Buffer.from(bytes).toString("utf8"));
 
 /** "mounts the run's folder" for one kind: on a computer of its own, made with a fresh run folder from the run. A synced
- *  folder's cases are the sync-* ones, below. An Archil disk's folder (kind archil, or disk: the vendor's own mount of it)
- *  is held exclusively while the computer runs, so what crosses the file API then is recorded, never asserted. */
+ *  folder's cases are the sync-* ones, below. */
 const runFolder = (kind: Exclude<MountKind, "sync">): Case =>
 	mount(
 		`run-folder-${kind}`,
@@ -102,7 +97,6 @@ const runFolder = (kind: Exclude<MountKind, "sync">): Case =>
 			const folder = await t.runFolder(kind);
 			const asked = folder.mount;
 			t.equal(asked.kind, kind, "the kind of the run folder's mount");
-			const held = kind !== "bind";
 			const nonce = randomBytes(6).toString("hex");
 			// Outside in, before the computer: a file written to the folder from outside is read at /workspace.
 			const before = `before-${nonce}.txt`;
@@ -110,10 +104,10 @@ const runFolder = (kind: Exclude<MountKind, "sync">): Case =>
 			await folder.write(before, Buffer.from(beforeText));
 			// A folder made from outside too (a key ending in /), so the computer shows what owner and mode it was given.
 			const madeDir = `dir-${nonce}`;
-			if (held) await folder.write(`${madeDir}/`, new Uint8Array());
+			if (kind === "archil") await folder.write(`${madeDir}/`, new Uint8Array());
 			const { ref } = await mounted(t, folder, EPOCH, `mount-${kind}`);
 			const connected = await t.connect(ref);
-			if (held) {
+			if (kind === "archil") {
 				// Recorded, not asserted: the owner and mode a tool (agentrun-tool, 2510) writes against.
 				for (const [what, path] of [["a file", before], ["a folder", madeDir]]) {
 					const stat = await connected.client.call("files.stat", { path: `${WORKSPACE}/${path}` });
@@ -128,12 +122,12 @@ const runFolder = (kind: Exclude<MountKind, "sync">): Case =>
 			const outsideText = `written outside the computer ${nonce}\n`;
 			// An Archil computer holds the folder exclusively, so its disk may refuse the write (409, another client holds a
 			// write delegation): that is recorded, never a failure. A bind has no such hold, and its write must land.
-			const refused = held ? await folder.write(outside, Buffer.from(outsideText)).then(() => undefined, (error: unknown) => (error instanceof Error ? error.message : String(error))) : await folder.write(outside, Buffer.from(outsideText));
+			const refused = kind === "archil" ? await folder.write(outside, Buffer.from(outsideText)).then(() => undefined, (error: unknown) => (error instanceof Error ? error.message : String(error))) : await folder.write(outside, Buffer.from(outsideText));
 			if (typeof refused === "string") t.observe(`outside in, while held: the file API's write was refused: ${refused.replace(/\s+/g, " ").slice(0, 300)}`);
 			else {
 				const seen = await connected.client.call("files.read", { path: `${WORKSPACE}/${outside}` });
 				const seenText = seen.ok ? decode(seen.value.data) : undefined;
-				if (held) t.observe(`outside in, while held: a file the file API wrote is ${seenText === outsideText ? "read at /workspace as written" : seen.ok ? "read at /workspace with other bytes" : `not read at /workspace (${seen.error.code})`}`);
+				if (kind === "archil") t.observe(`outside in, while held: a file the file API wrote is ${seenText === outsideText ? "read at /workspace as written" : seen.ok ? "read at /workspace with other bytes" : `not read at /workspace (${seen.error.code})`}`);
 				else t.equal(seenText, outsideText, `files.read of ${WORKSPACE}/${outside}, a file written outside the computer`);
 			}
 
@@ -142,7 +136,7 @@ const runFolder = (kind: Exclude<MountKind, "sync">): Case =>
 			const insideText = `written inside the computer ${nonce}\n`;
 			t.ok(await connected.client.call("files.write", { path: `${WORKSPACE}/${inside}`, data: b64(insideText) }), `files.write of ${WORKSPACE}/${inside}`);
 			const back = text(await folder.read(inside));
-			if (held) t.observe(`inside out, while held: a file files.write made (synced before it answered) is ${back === insideText ? "read through the file API as written" : back === undefined ? "not found through the file API" : "read through the file API with other bytes"}`);
+			if (kind === "archil") t.observe(`inside out, while held: a file files.write made (synced before it answered) is ${back === insideText ? "read through the file API as written" : back === undefined ? "not found through the file API" : "read through the file API with other bytes"}`);
 			else t.equal(t.present(back, `the file files.write made at ${WORKSPACE}/${inside}, read outside the computer`), insideText, `${inside} read outside the computer`);
 
 			// A program run with cwd /workspace sees the folder: a relative path reaches the file written outside.
@@ -153,29 +147,26 @@ const runFolder = (kind: Exclude<MountKind, "sync">): Case =>
 		{ needs: [`mount:${kind}`, "exec", "files"] },
 	);
 
-/** "a write the computer answered is on the disk": one file by files.write and one by a program, the computer deleted,
- *  then both read outside through the disk. For an Archil disk's folder, mounted by the computer (archil) or by the
- *  vendor itself (disk). */
-const durable = (kind: "archil" | "disk"): Case =>
-	mount(
-		`${kind}-durable`,
-		async (t) => {
-			const folder = await t.runFolder(kind);
-			const { ref } = await mounted(t, folder, EPOCH, `mount-${kind}-durable`);
-			const connected = await t.connect(ref);
-			const nonce = randomBytes(6).toString("hex");
-			const name = `durable-${nonce}.txt`;
-			const body = `written inside, then the computer released ${nonce}\n`;
-			t.ok(await connected.client.call("files.write", { path: `${WORKSPACE}/${name}`, data: b64(body) }), `files.write of ${WORKSPACE}/${name}`);
-			const ran = await t.exec(["sh", "-c", `printf '%s\\n' ${nonce} > exec-${nonce}.txt`], { cwd: WORKSPACE }, connected.client);
-			t.equal(ran.exitCode, 0, `a program's write at ${WORKSPACE}: its exit code (${ran.err.trim()})`);
-			await connected.close();
-			t.ok(await t.provider.release(ref, "delete"), `release of ${ref.name}`);
-			t.equal(text(await folder.read(name)), body, `${name}, written by files.write, read outside once the computer is released`);
-			t.equal(text(await folder.read(`exec-${nonce}.txt`)), `${nonce}\n`, `exec-${nonce}.txt, written by a program, read outside once the computer is released`);
-		},
-		{ needs: [`mount:${kind}`, "exec", "files"], timeoutMs: 600_000 },
-	);
+/** "a write the computer answered is on the disk": written inside, the computer released, then read outside. */
+const archilDurable = mount(
+	"archil-durable",
+	async (t) => {
+		const folder = await t.runFolder("archil");
+		const { ref } = await mounted(t, folder, EPOCH, "mount-archil-durable");
+		const connected = await t.connect(ref);
+		const nonce = randomBytes(6).toString("hex");
+		const name = `durable-${nonce}.txt`;
+		const body = `written inside, then the computer released ${nonce}\n`;
+		t.ok(await connected.client.call("files.write", { path: `${WORKSPACE}/${name}`, data: b64(body) }), `files.write of ${WORKSPACE}/${name}`);
+		const ran = await t.exec(["sh", "-c", `printf '%s\\n' ${nonce} > exec-${nonce}.txt`], { cwd: WORKSPACE }, connected.client);
+		t.equal(ran.exitCode, 0, `a program's write at ${WORKSPACE}: its exit code (${ran.err.trim()})`);
+		await connected.close();
+		t.ok(await t.provider.release(ref, "delete"), `release of ${ref.name}`);
+		t.equal(text(await folder.read(name)), body, `${name}, written by files.write, read outside once the computer is released`);
+		t.equal(text(await folder.read(`exec-${nonce}.txt`)), `${nonce}\n`, `exec-${nonce}.txt, written by a program, read outside once the computer is released`);
+	},
+	{ needs: ["mount:archil", "exec", "files"], timeoutMs: 600_000 },
+);
 
 /** "a new claim takes the folder": epoch 1 writes, epoch 2 of the same run is made, epoch 1 is gone and 2 holds it. */
 const archilTakeover = mount(
@@ -440,48 +431,20 @@ const syncCap = mount(
 	{ needs: SYNC_NEEDS, timeoutMs: 600_000 },
 );
 
-/**
- * "a disk in another region is refused": the run's disk folder, its region swapped for another, is refused by check()
- * on the mount, in words that name that region, and by create before any vendor call; nothing is left.
- */
-const diskRegion = mount(
-	"disk-region",
-	async (t) => {
-		const folder = await t.runFolder("disk");
-		const asked = folder.mount as Extract<MountSpec, { kind: "disk" }>;
-		const elsewhere = asked.region === "aws-us-west-2" ? "aws-eu-west-1" : "aws-us-west-2";
-		const labels = labelsFor(t, folder, EPOCH, "mount-disk-region");
-		const spec = t.spec({ labels, mount: { ...asked, region: elsewhere } });
-		const refusals = t.provider.check(spec);
-		t.assert(
-			refusals.some(({ field, message }) => field === "mount" && message.includes(elsewhere)),
-			`check refuses a disk mount in ${elsewhere}, another region than the run's disk, on the mount and naming it: ${JSON.stringify(refusals)}`,
-		);
-		const error = t.refused(await t.attempt(spec), `create with a disk mount in ${elsewhere}`, ["refused"]);
-		t.match(error.message, new RegExp(elsewhere), "create's refusal names the disk's region");
-		t.deepEqual(t.ok(await t.provider.list(labels), "list").map((info) => info.ref.name), [], "the computers the refused create made");
-	},
-	{ needs: ["mount:disk"] },
-);
-
 /** A mount of each kind the provider does not declare, with a token this case alone knows. */
 function undeclaredMount(kind: MountKind, token: string): MountSpec {
 	if (kind === "sync") return { kind };
-	if (kind === "disk") return { kind, disk: "dsk-0000000000000000", region: "conformance-region", folder: "agents/conformance/runs/r/work" };
 	return kind === "bind" ? { kind, path: "/" } : { kind, disk: "conformance-disk", region: "conformance-region", folder: "agents/conformance/runs/r/work", token };
 }
 
 export const mountCases: Case[] = [
 	runFolder("bind"),
 	runFolder("archil"),
-	durable("archil"),
+	archilDurable,
 	archilTakeover,
 	archilToken,
 	archilIsolatedDurable,
 	archilLoopToolEdit,
-	runFolder("disk"),
-	durable("disk"),
-	diskRegion,
 	syncDurable,
 	syncPush,
 	syncDelete,
