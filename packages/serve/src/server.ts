@@ -80,6 +80,8 @@ import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARN
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
+import { loopDoing } from "./loop-doing.js";
+import { startServerGauge } from "./server-gauge.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
@@ -563,6 +565,8 @@ export type ServeOptions = {
   /** For tests: what GET /v2/live reads (liveness.ts), on a test's clock and ticked by the test. Default: one of the
    *  server's own, its bound AGENTRUN_LIVE_STALL_MS, started with the server and stopped with it. */
   loopWatch?: LoopWatch;
+  /** For tests: how often the server's gauge line is said (server-gauge.ts; default SERVER_GAUGE_EVERY_MS). */
+  gaugeEveryMs?: number;
   /** For tests: how the server opens its store (store/open.ts openStore, the default), so a test can hand it a double. */
   openStore?: typeof openStore;
   /** Where the log lines go (print.ts); none without it. AGENTRUN_LOG=quiet leaves out the request lines. */
@@ -1643,6 +1647,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
   // A start that fails stops it first, before the store closes, as every timer it set is.
   stops.unshift(async () => loopWatch.stop());
+  // A hold of the loop past its stall bound is said once it is over, with the work that overlapped it, background builds
+  // first and then requests, newest first (loop-doing.ts): a listing's build, a webhook's notice, a request. One of them
+  // held the loop.
+  loopWatch.onStall((heldMs) => {
+    const doing = loopDoing.during(heldMs).map((work) => `${work.label} ${work.ms}ms`).join(", ");
+    const line = logLine("server_loop_stall", { held_ms: Math.round(heldMs), doing: doing || "none" });
+    log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+  });
   // The packages served: the bundled ones, read and checked before the start, and those imported here, which the store
   // keeps and are checked again as they load (template-import.ts). One that no longer checks is left out, said in the log.
   const registry = new TemplateRegistry(templates);
@@ -7915,6 +7927,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Every request is served as its caller (run-caller.ts), read when a run is started: a run it starts records it.
   const onRequest = (req: IncomingMessage, res: ServerResponse) => asCaller(() => callerOf(req), () => serveRequest(req, res));
   const serveRequest = (req: IncomingMessage, res: ServerResponse) => {
+    // Under way until its answer is sent or its connection goes, for a stall's line (loop-doing.ts): its method and path,
+    // as its request line says them, never its query.
+    res.once("close", loopDoing.begin(`${req.method ?? "GET"} ${(req.url ?? "/").split("?")[0]}`));
     const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
     // Its span, with tracing on, once its answer is sent: by the operation it was routed to, from its start.
@@ -8106,6 +8121,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
+  // Its gauge (server-gauge.ts): the loop's delay, its memory and the work under way, every minute, where it logs.
+  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
+  stops.unshift(async () => gauge?.stop());
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);
@@ -8183,13 +8201,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const endOf = (row: RunRow) => ({ id: row.id, state: final(row) ? row.state : "running", ...(final(row) && row.endedAt !== null ? { endedAt: new Date(row.endedAt).toISOString() } : {}), ...(stopRow(row) ? { stop: true } : {}) });
   /** Agent `agentId`'s name as the store holds it now, for a webhook notice: its id when it has none, or is gone. */
   const agentNameOf = async (agentId: string): Promise<string> => (await store.agents.get(agentId))?.name || agentId;
-  /** The run as the store holds it now, with its notice (the run list's own view of it); null when there is no such run. */
-  const endNotice = async (id: string) => {
+  /** The run as the store holds it now, with its notice (the run list's own view of it); null when there is no such run.
+   *  Work `notice <run>` while it builds, for every caller (a change the feed read, a start's catch-up), so a stall during
+   *  its view's build names it (loop-doing.ts). */
+  const endNotice = (id: string) => loopDoing.around(`notice ${id}`, async () => {
     const row = await store.runs.get(id);
     const summary = row && (await summaryOverStore(store, id, viewDepsFor(ownOriginOf())));
     if (!row || !summary) return null;
     return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status: String(summary.status), title: typeof summary.title === "string" ? summary.title : "" } };
-  };
+  });
   /** The run-end read's look at a run: its end from its row alone when it has none, or one told already; else its
    *  endNotice. The run's view redacts the run's words (its title, its output) on every build, and the newest runs are
    *  read every RUN_ENDS_POLL_MS, so only an end still to tell builds one. */
@@ -8385,6 +8405,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     stopping.abort();
     clearInterval(localSourceTimer);
     loopWatch.stop();
+    gauge?.stop();
     // Cancel a pending ChatGPT callback without signing out or changing the saved credential. One past its code's
     // exchange is waited for a short while (planClosed), so its row lands before the store closes.
     const planStopped = planClosed(plan, options.planCloseMs ?? PLAN_CLOSE_MS);
