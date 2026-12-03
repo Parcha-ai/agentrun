@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { bookedIn } from "../dist/paid-calls.js";
+import { putSealedKey } from "../dist/server-keys.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { LAUNCH_RETRY, launchUnreached, retryRequestId } from "../dist/workspace/computer-for-claim.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -25,7 +26,7 @@ const TIMEOUT = { code: "timeout", message: "Groundbox's create did not answer w
 const BAD_GATEWAY = { code: "vendor", vendor: "groundbox", message: "POST /sandboxes answered 502 internal: upstream error" };
 
 /** A provider whose creates answer `creates` in turn (then ok), and whose connects answer `connects` in turn (then ok). */
-function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [] } = {}) {
+function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false } = {}) {
   const computer = fakeComputer(root);
   const record = { requests: [], connects: 0, released: [] };
   let made = 0;
@@ -37,6 +38,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
     async list(labels) {
       (record.listed ??= []).push(labels);
+      if (listFails && record.requests.length > 0) return { ok: false, error: { code: "timeout", message: "GET /sandboxes did not answer within 30 s" } };
       return { ok: true, value: listed };
     },
     async create(_spec, context) {
@@ -65,22 +67,25 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
   mkdirSync(root);
   const { provider, record } = scripted(root, script);
+  const sealed = new Map();
   const store = {
     agents: { revision: async () => undefined },
-    sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] },
+    sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed.keys()].map((name) => ({ name })) },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
   };
+  const sealKey = randomBytes(32);
+  for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const lines = [];
   const answer = await computerForClaim(
-    { runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "docker" } },
+    { runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: id } },
     store,
-    { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: { docker: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry },
+    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry },
   );
   const made = answer.computer?.lazy ? bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()) : Promise.resolve();
   return { answer, made, record, lines };
@@ -171,4 +176,20 @@ test("a failed create is not tried again while the provider lists a computer of 
   await assert.rejects(made, /couldn't be reached/);
   assert.deepEqual(record.requests, ["run-1#3"]);
   assert.deepEqual(record.listed.at(-1), { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "listed by the claim's run and epoch");
+});
+
+test("a failed create is not tried again when the listing does not answer: a computer it could not list may be up", async () => {
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], listFails: true });
+  await assert.rejects(made, /couldn't be reached/);
+  assert.deepEqual(record.requests, ["run-1#3"]);
+});
+
+test("a retry's log line cuts the provider's saved keys from the provider's words", async () => {
+  const KEY = "opaque0key0with0no0known0shape";
+  const { made, lines } = await claim({ creates: [{ code: "vendor", vendor: "e2b", message: `POST /sandboxes answered 503: upstream refused ${KEY}` }] }, { provider: "e2b", mode: 2, keys: { E2B_API_KEY: KEY } });
+  await made;
+  const tried = lines.filter((line) => line.includes("computer start, try"));
+  assert.equal(tried.length, 1);
+  assert.ok(!tried[0].includes(KEY), tried[0]);
+  assert.match(tried[0], /answered 503: upstream refused /);
 });

@@ -726,10 +726,10 @@ const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void>
  *  ended by each delete that answers ok. A create refused for capacity is said on `log` (createRefusal). `olderGone`: the
  *  claim released the older ones already (a sandbox made at the run's first call of it, lazyLaunch), so none are here.
  *  A create or connect whose provider was not reached (launchUnreached) is tried again as `retry` says, each try a new
- *  request (retryRequestId), and only once the failed try left nothing up: a failed create is not tried again while the
- *  provider lists a computer under the claim's labels, one it never answered is deleted by the provider as it lands (the
+ *  request (retryRequestId), and only once the failed try left nothing up: a failed create is tried again only once the
+ *  provider's listing answers no computer under the claim's labels, one it never answered is deleted by the provider as it lands (the
  *  computer package's hosted adapter), and a computer that was made but did not connect is tried again only once its
- *  delete answered ok. Each try that is tried again is one line on `log`. */
+ *  delete answered ok. Each try that is tried again is one line on `log`, `secrets` (the provider's keys) cut from it. */
 async function providerLaunch(
   provider: ComputerProvider,
   claim: { readonly runId: string; readonly epoch: number },
@@ -737,7 +737,7 @@ async function providerLaunch(
   signal: AbortSignal | undefined,
   interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true },
   log: (line: string) => void,
-  retry: LaunchRetry = LAUNCH_RETRY,
+  { retry = LAUNCH_RETRY, secrets = [] }: { readonly retry?: LaunchRetry; readonly secrets?: readonly string[] } = {},
 ): Promise<ProviderComputer & { releasedOlder: boolean }> {
   const { writes, entry, keptGone } = interval;
   // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
@@ -750,15 +750,16 @@ async function providerLaunch(
   const told = (step: string, ms: number) => log(stepLine(claim.runId, `computer.vendor.${step}`, ms, vendor));
   const began = Date.now();
   const aborted = (): boolean => signal?.aborted === true;
-  // What a failed create left under the claim's labels: "kept" where the provider lists a computer of this claim's (one
-  // the failed try made after all, not yet deleted), else "nothing". A listing that fails says nothing either way: the
-  // provider deletes a create it never answered as it lands, and sweeps a failed one by its request's name.
+  // What a failed create left under the claim's labels: "nothing" only where the provider's listing answers none of this
+  // claim's; "kept" where it lists one (the failed try made it after all, not yet deleted) or does not answer, since a
+  // computer it could not list may still be up. A create the provider never answered and makes later is deleted by the
+  // provider as it lands.
   const claimUp = async (): Promise<"nothing" | "kept"> => {
     try {
       const listed = await provider.list(runLabels(claim.runId, claim.epoch), signal ? { signal } : {});
-      return listed.ok && listed.value.length > 0 ? "kept" : "nothing";
+      return listed.ok && listed.value.length === 0 ? "nothing" : "kept";
     } catch {
-      return "nothing";
+      return "kept";
     }
   };
   for (let times = 0; ; times++) {
@@ -770,7 +771,7 @@ async function providerLaunch(
       if (!tryAgain) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
-      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, was not reached (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, [], Number.POSITIVE_INFINITY)}`);
+      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, was not reached (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
       await launchPause(pauseMs, signal);
       return !aborted();
     };
@@ -1522,7 +1523,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, gpu)), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            fresh = await providerLaunch(provider, launch, spec, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, deps.launchRetry);
+            fresh = await providerLaunch(provider, launch, spec, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, { ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)] });
           } catch (error) {
             throw await lazy.failure(error);
           }
@@ -1790,7 +1791,7 @@ export async function computerForClaim(
         // janitor's pass is left to wait for, and the run's end removes the row (forgetEnded).
         const ended = givenBack;
         const keptGone = !pairedRow && ended && store.settings ? { id: ended.id, gone: async () => void (await finishedKept(store.settings!, launch.runId, ended)) } : undefined;
-        const fresh = await saying(providerLaunch(provider, launch, spec, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, pairedRow ? NO_LAUNCH_RETRY : deps.launchRetry));
+        const fresh = await saying(providerLaunch(provider, launch, spec, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)] }));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const { releasedOlder } = fresh;
