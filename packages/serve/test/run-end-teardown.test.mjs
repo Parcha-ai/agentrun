@@ -1,20 +1,28 @@
 // Every way a run ends tears down every container its claims made, every epoch's: its computers and their egress
-// proxies (the allowlist sidecar Docker starts before the computer). A runner that dies between its proxy's start and
-// its computer's docker run (a crash mid-create) leaves a proxy with no computer, labelled with the run and that claim's
-// epoch. Through the runner, its store, the spec builder pi really uses (adapter-run-spec.ts), the claim's computer
+// proxies (the allowlist sidecar Docker starts before the computer), with the proxies' volumes. A runner that dies between
+// its proxy's start and its computer's docker run (a crash mid-create) leaves a proxy with no computer, labelled with the
+// run and that claim's epoch; once the run's end is said, none of that is left. Each end: completed, failed, cancelled
+// (by its loop, and by a claim that only ends it), the resume limit's failure (lost too often), a lost lease whose runner
+// lives on, and an end at the run's first claim.
+//
+// Through the runner, its store, the spec builder pi really uses (adapter-run-spec.ts), the claim's computer
 // (computer-for-claim.ts) and the run's end (run-end-computers.ts) as the runner process composes them, on the real
-// Docker provider over the real Docker daemon: each claim's create is held at its computer's docker run (a wrapper in
-// front of docker), and its runner killed there, as a runner killed mid-create leaves it. Skipped in words on a host
-// where Docker does not answer or the images are not there (nothing is pulled).
+// Docker provider. Each claim's create is held at its computer's docker run by a wrapper in front of docker (while the
+// test's hold file is there), and its runner is killed there, as a runner killed mid-create leaves it. Two hosts: the fake
+// Docker (computer/test/fake-docker.mjs), which CI runs, and the real Docker daemon, skipped in words on a host where
+// Docker does not answer or the images are not there (nothing is pulled, no network is made). On the real daemon each
+// end's time from the run's terminal state to its last container gone is said in the log (TEARDOWN_MS lines).
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { promisify } from "node:util";
 import { EGRESS_IMAGE, readBackOf } from "@parcha/agentrun-computer";
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
+import { fakeDocker } from "../../computer/test/fake-docker.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -22,17 +30,23 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
 const { computerForClaim } = await import("../dist/workspace/index.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
+const run$ = promisify(execFile);
 const SEAL_KEY = Buffer.alloc(32, 7);
 /** A lease short enough that a killed runner's claim runs out within the test. */
 const TIMING = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 800, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 after(closeOpenSessions);
 /** A model turn that runs a bash through codemode: the run's first tool call that uses its sandbox, which makes it. */
 const BASH = { call: "codemode", args: { script: "return await tools.bash({ command: 'true' });" } };
+/** A model that answers a bash at every step, or says it is done at every step. */
+const BASHES = () => scriptedOrigin(Array.from({ length: 8 }, () => BASH));
+const DONE = () => scriptedOrigin(Array.from({ length: 8 }, () => ({ say: "done" })));
 /** The image the claims start from: one the host has, so nothing is pulled. */
 const BASE = "debian:bookworm-slim";
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const until = async (done, what, ms = 60_000) => {
   const end = Date.now() + ms;
@@ -40,7 +54,7 @@ const until = async (done, what, ms = 60_000) => {
     const value = await done();
     if (value) return value;
     if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await wait(25);
   }
 };
 
@@ -49,7 +63,6 @@ const dockerBin = (() => {
   const found = spawnSync("sh", ["-c", "command -v docker"], { encoding: "utf8" });
   return found.status === 0 ? found.stdout.trim() : undefined;
 })();
-const docker = (args) => execFileSync(dockerBin, args, { encoding: "utf8", timeout: 30_000 });
 /** Why the real Docker host can't be used here, or false: Docker answers, and the images and the egress bridge are there
  *  (nothing is pulled, and no network is made on a shared host). */
 const NO_DOCKER = (() => {
@@ -62,81 +75,163 @@ const NO_DOCKER = (() => {
 })();
 
 /**
- * The real Docker host, behind a wrapper: every docker call goes through as it is, but the computer's docker run (the one
- * that carries agentrun.computer=1) never answers. Each one held writes its pid to `held`, so a create is known to be
- * between its proxy's start and its computer: a runner killed then leaves the proxy with no computer. The test's end
- * kills those pids (and only those) and removes what carries the run's label (a run id of this test's own).
+ * A wrapper in front of `docker` (a program path) in `dir`: every call goes through as it is, but while the hold file is
+ * there a computer's docker run (the one that carries agentrun.computer=1) waits, its pid written to the held file, and
+ * goes on once the hold file is gone. A held run whose pid is killed never reaches Docker.
  */
-function realDocker(dir, runId) {
+function wrapper(dir, docker) {
+  const hold = join(dir, "hold");
   const held = join(dir, "held");
+  const failRm = join(dir, "fail-rm");
   const program = join(dir, "docker");
   writeFileSync(held, "");
+  writeFileSync(hold, "");
   writeFileSync(program, [
     "#!/bin/sh",
+    `if [ "$1" = rm ] && [ -e '${failRm}' ]; then`,
+    `  rm -f '${failRm}'`,
+    "  echo 'Error response from daemon: the removal failed this once' >&2",
+    "  exit 1",
+    "fi",
     'if [ "$1" = run ]; then',
     '  for arg in "$@"; do',
-    `    if [ "$arg" = agentrun.computer=1 ]; then echo $$ >> '${held}'; exec sleep 600; fi`,
+    `    if [ "$arg" = agentrun.computer=1 ] && [ -e '${hold}' ]; then`,
+    `      echo $$ >> '${held}'`,
+    `      while [ -e '${hold}' ]; do sleep 0.05; done`,
+    "      break",
+    "    fi",
     "  done",
     "fi",
-    `exec '${dockerBin}' "$@"`,
+    `exec '${docker}' "$@"`,
     "",
   ].join("\n"));
   chmodSync(program, 0o755);
-  const daemonPath = join(dir, "computerd");
-  writeFileSync(daemonPath, "a computerd the held run never starts");
-  const options = { docker: program, daemonPath, daemonCache: join(dir, "cache") };
   /** The pids of the computer runs held so far. */
   const heldPids = () => readFileSync(held, "utf8").split("\n").filter(Boolean).map(Number);
-  /** Every container and volume that carries the run's label, as "<name>@<epoch>". */
-  const left = () => {
-    const containers = docker(["ps", "-a", "--no-trunc", "--filter", `label=agentrun.run=${runId}`, "--format", '{{.Names}}@{{.Label "agentrun.epoch"}}']);
-    const volumes = docker(["volume", "ls", "--filter", `label=agentrun.run=${runId}`, "--format", '{{.Name}} (volume)@{{.Label "agentrun.epoch"}}']);
-    return [...containers.split("\n"), ...volumes.split("\n")].map((line) => line.trim()).filter(Boolean).sort();
-  };
-  const cleanup = () => {
-    for (const pid of heldPids()) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // Gone already.
-      }
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
     }
-    // Only what carries this test's own run id, by the ids Docker answers for it.
-    const ids = docker(["ps", "-a", "--no-trunc", "--filter", `label=agentrun.run=${runId}`, "--format", "{{.ID}}"]).split("\n").filter(Boolean);
-    if (ids.length > 0) spawnSync(dockerBin, ["rm", "--force", "--volumes", ...ids], { timeout: 30_000 });
-    const volumes = docker(["volume", "ls", "--filter", `label=agentrun.run=${runId}`, "--format", "{{.Name}}"]).split("\n").filter(Boolean);
-    if (volumes.length > 0) spawnSync(dockerBin, ["volume", "rm", "--force", ...volumes], { timeout: 30_000 });
   };
-  return { options, heldPids, left, cleanup };
+  return {
+    program,
+    heldPids,
+    /** Whether any held run still waits. */
+    waiting: () => existsSync(hold) && heldPids().some(alive),
+    /** The next docker rm fails (exit 1, a daemon's error) without reaching Docker; the ones after it go through. */
+    failNextRm: () => writeFileSync(failRm, ""),
+    /** Lets every held run, and every later one, go on to Docker. */
+    letGo: () => existsSync(hold) && unlinkSync(hold),
+    /** Kills every held run (only those pids), so none reaches Docker. */
+    killHeld: () => {
+      for (const pid of heldPids()) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Gone already.
+        }
+      }
+    },
+  };
 }
 
+/** The real Docker host behind the wrapper. `left()`: every container and volume that carries the run's label, as
+ *  "<name>@<epoch>". The test's end removes only what carries the run's label (a run id of this test's own), by the ids
+ *  Docker answers for it. `destroyed()`: when each of the run's containers was removed, in ms (Docker's events). */
+function realHost(dir, runId) {
+  const front = wrapper(dir, dockerBin);
+  const daemonPath = join(dir, "computerd");
+  writeFileSync(daemonPath, "a computerd the held run never starts");
+  const docker = async (args) => (await run$(dockerBin, args, { encoding: "utf8", timeout: 30_000 })).stdout;
+  const filter = ["--filter", `label=agentrun.run=${runId}`];
+  const left = async () => {
+    const containers = await docker(["ps", "-a", "--no-trunc", ...filter, "--format", '{{.Names}}@{{.Label "agentrun.epoch"}}']);
+    const volumes = await docker(["volume", "ls", ...filter, "--format", '{{.Name}} (volume)@{{.Label "agentrun.epoch"}}']);
+    return [...containers.split("\n"), ...volumes.split("\n")].map((line) => line.trim()).filter(Boolean).sort();
+  };
+  // Docker's own clock of each removal of the run's containers, from before anything is made.
+  const events = spawn(dockerBin, ["events", ...filter, "--filter", "type=container", "--filter", "event=destroy", "--format", "{{.TimeNano}}"], { stdio: ["ignore", "pipe", "ignore"] });
+  let said = "";
+  events.stdout.on("data", (chunk) => (said += chunk));
+  const destroyed = () => said.split("\n").filter(Boolean).map((nanos) => Number(BigInt(nanos) / 1_000_000n));
+  const cleanup = async () => {
+    front.killHeld();
+    front.letGo();
+    events.kill("SIGKILL");
+    const ids = (await docker(["ps", "-a", "--no-trunc", ...filter, "--format", "{{.ID}}"])).split("\n").filter(Boolean);
+    if (ids.length > 0) await docker(["rm", "--force", "--volumes", ...ids]).catch(() => {});
+    const volumes = (await docker(["volume", "ls", ...filter, "--format", "{{.Name}}"])).split("\n").filter(Boolean);
+    if (volumes.length > 0) await docker(["volume", "rm", "--force", ...volumes]).catch(() => {});
+  };
+  return { name: "real Docker", options: { docker: front.program, daemonPath, daemonCache: join(dir, "cache") }, front, left, destroyed, cleanup };
+}
+
+/** The fake Docker host (computer/test/fake-docker.mjs) behind the wrapper: its containers and volumes are its state files. */
+function fakeHost(dir, runId) {
+  const fake = fakeDocker({ settleMs: 1_000, settleQuietMs: 200 });
+  const front = wrapper(dir, fake.program);
+  const state = dirname(fake.options.daemonPath);
+  const read = (file) => (existsSync(join(state, file)) ? JSON.parse(readFileSync(join(state, file), "utf8")) : []);
+  const left = async () => {
+    const containers = read("containers.json").filter((one) => one.Config?.Labels?.["agentrun.run"] === runId).map((one) => `${one.Name.slice(1)}@${one.Config.Labels["agentrun.epoch"]}`);
+    const volumes = read("volumes.json").filter((one) => one.Labels?.["agentrun.run"] === runId).map((one) => `${one.Name} (volume)@${one.Labels["agentrun.epoch"]}`);
+    return [...containers, ...volumes].sort();
+  };
+  const cleanup = async () => {
+    front.killHeld();
+    front.letGo();
+  };
+  return { name: "fake Docker", options: { ...fake.options, docker: front.program }, front, left, destroyed: () => [], cleanup };
+}
+
+const HOSTS = [
+  { name: "fake Docker", make: fakeHost, skip: false },
+  { name: "real Docker", make: realHost, skip: NO_DOCKER },
+];
+
 /** The real provider over `options`, its image step answering the base image the host has (the recipe's build is not
- *  this test's), every other call its own. */
-const provided = (options) => {
+ *  this test's), or failing when `prepare` says so; every other call its own. */
+const provided = (options, prepare = "ok") => {
   const provider = new DockerProvider(options);
   return new Proxy(provider, {
     get(target, key) {
-      if (key === "prepareImage") return async () => ({ ok: true, value: BASE });
+      if (key === "prepareImage") return async () => (prepare === "fail" ? { ok: false, error: { code: "unavailable", message: "the image could not be had" } } : { ok: true, value: BASE });
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
 };
 
-async function opened(t) {
+/** `store` whose renews throw while `cut.on`, as a store that stops answering one runner: its claims run out. */
+const renewsCut = (store, cut) =>
+  new Proxy(store, {
+    get(target, key) {
+      if (key === "renewMany") return async (...args) => {
+        if (cut.on) throw new Error("the store did not answer the renew");
+        return target.renewMany(...args);
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+async function opened(t, hostOf) {
   const runId = `run-${randomBytes(6).toString("hex")}`;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-end-teardown-"));
   const data = join(dir, "data");
   mkdirSync(data);
-  const host = realDocker(dir, runId);
+  const host = hostOf(dir, runId);
   const server = await openSqliteStore({ dataDir: data, role: "server" });
   const stores = [server];
   const runners = [];
-  /** The model requests left hanging by a killed runner: cut at the test's end. */
+  /** The model requests left hanging: cut at the test's end. */
   const cuts = [];
   t.after(async () => {
     for (const cut of cuts) cut();
-    host.cleanup();
+    await host.cleanup();
     for (const runner of runners) await runner.close().catch(() => {});
     for (const store of stores.reverse()) await store.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -146,60 +241,168 @@ async function opened(t) {
   const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
-  /** Each `ended` the runners said, with when (ms) and what carried the run's label then. */
+  /** Each `ended` the runners said, with what carried the run's label then. */
   const ended = [];
   const logged = [];
-  const start = async (name, { fetch = scriptedOrigin([BASH, BASH, { say: "done" }]) } = {}) => {
-    const store = await openSqliteStore({ dataDir: data, role: "runner" });
-    stores.push(store);
+  /** A model whose first request answers by `first`, and every later one never answers (cut at the test's end). */
+  const hangingAfter = (first) => {
+    let requests = 0;
+    return async (url, init = {}) => {
+      requests += 1;
+      if (first && requests === 1) return first(url, init);
+      return await new Promise((_resolve, reject) => {
+        const cut = () => reject(Object.assign(new Error("the request was cut"), { name: "AbortError" }));
+        cuts.push(cut);
+        init.signal?.addEventListener("abort", cut, { once: true });
+      });
+    };
+  };
+  /** Runner `name`: its model `fetch`, its provider's image step `prepare`, and `wrap` over its store. */
+  const start = async (name, { fetch = DONE(), prepare = "ok", wrap = (store) => store } = {}) => {
+    const own = await openSqliteStore({ dataDir: data, role: "runner" });
+    stores.push(own);
+    const store = wrap(own);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const computerDeps = { kinds: KINDS, providers: { docker: () => provided(host.options) }, spec: () => ({ image: BASE, lifetimeMs: 600_000, network: { allow: ["example.com"] } }), check: { readBackOf } };
+    const computerDeps = { kinds: KINDS, providers: { docker: () => provided(host.options, prepare) }, spec: () => ({ image: BASE, lifetimeMs: 600_000, network: { allow: ["example.com"] } }), check: { readBackOf } };
     const deps = { env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
     const createLoop = createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim));
     const runner = startRunner({
       store, name, ...TIMING, createLoop,
       runEnded: runEndComputers({ store, computers: computerDeps, log: (line) => logged.push(line), retryMs: 50 }),
       onEvent: (event) => {
-        if (event.type === "ended") ended.push({ at: Date.now(), status: event.status });
+        if (event.type === "ended") ended.push({ status: event.status, at: Date.now(), left: host.left() });
       },
     });
     runners.push(runner);
     return runner;
   };
-  /** A runner `name` that takes the run, starts its sandbox at its first bash, and is killed while that create is held at
-   *  its computer's docker run (its proxy up, its computer never run): nothing of its claim is stopped or let go. */
-  const lose = async (name) => {
-    const before = host.heldPids().length;
-    // Its first request answers a bash at whichever step of the turn this claim resumes; any later one never answers.
-    const bash = scriptedOrigin(Array.from({ length: 8 }, () => BASH));
-    let requests = 0;
-    const hanging = async (url, init = {}) => {
-      requests += 1;
-      if (requests === 1) return bash(url, init);
-      return await new Promise((_resolve, reject) => {
-        const cut = () => reject(Object.assign(new Error("the runner is gone"), { name: "AbortError" }));
-        cuts.push(cut);
-        init.signal?.addEventListener("abort", cut, { once: true });
-      });
-    };
-    const runner = await start(name, { fetch: hanging });
-    await until(() => host.heldPids().length > before, `${name}'s create reached its computer's docker run`);
-    runner.kill();
+  /** Runner `name` takes the run and starts its sandbox at its first bash; it waits until that create is held at its
+   *  computer's docker run (its egress proxy up, its computer never run). */
+  const heldAt = async (name, options = {}) => {
+    const before = host.front.heldPids().length;
+    const runner = await start(name, { fetch: hangingAfter(BASHES()), ...options });
+    await until(() => host.front.heldPids().length > before, `${name}'s create reached its computer's docker run`);
     return runner;
   };
-  const theEnd = () => until(() => ended[0], "the runner says the run ended");
-  return { runId, server, host, start, lose, theEnd, logged };
+  /** Runner `name` held there, then killed: nothing of its claim is stopped or let go. */
+  const lose = async (name) => (await heldAt(name)).kill();
+  /** The run's end as the runners said it: its status, and what carried the run's label then. */
+  const theEnd = async () => {
+    const end = await until(() => ended[0], "the runner says the run ended");
+    return { ...end, left: await end.left };
+  };
+  /** The run's proxies left now, by epoch. */
+  const proxies = async () => (await host.left()).filter((one) => !one.includes("(volume)")).map((one) => one.split("@")[1]).sort();
+  /** ms from the run's terminal state (its row's endedAt) to its last container's removal (Docker's events), said. */
+  const teardown = async (end) => {
+    if (host.name !== "real Docker") return;
+    const row = await server.runs.get(runId);
+    await wait(500);
+    const last = Math.max(...host.destroyed());
+    t.diagnostic(`TEARDOWN_MS end=${end} ms=${last - row.endedAt} removals=${host.destroyed().length}`);
+  };
+  return { runId, server, host, start, heldAt, lose, theEnd, proxies, teardown, hangingAfter, logged };
 }
 
-test("a run the resume limit fails after three runners were killed mid-create leaves no container of any epoch: each claim's egress proxy goes with the run", { timeout: 180_000, skip: NO_DOCKER }, async (t) => {
-  const run = await opened(t);
-  for (const name of ["runner-a", "runner-b", "runner-c"]) await run.lose(name);
-  const proxies = run.host.left().filter((one) => !one.includes("(volume)"));
-  assert.deepEqual(proxies.map((one) => one.split("@")[1]).sort(), ["1", "2", "3"], `each killed claim left its proxy with no computer: ${proxies.join(", ")}`);
-  await run.start("runner-d");
-  const end = await run.theEnd();
-  assert.equal(end.status, "failed");
-  const row = await run.server.runs.get(run.runId);
-  assert.match(String(row.summary), /lost its runner 3 times in a row/);
-  assert.deepEqual(run.host.left(), [], `no container or volume of the run is left once its end is said; logged: ${JSON.stringify(run.logged)}`);
-});
+for (const { name: hostName, make, skip } of HOSTS) {
+  const opts = { timeout: 180_000, skip };
+
+  test(`${hostName}: a run the resume limit fails after three runners were killed mid-create leaves no container of any epoch`, opts, async (t) => {
+    const run = await opened(t, make);
+    for (const name of ["runner-a", "runner-b", "runner-c"]) await run.lose(name);
+    await run.start("runner-d");
+    const end = await run.theEnd();
+    assert.equal(end.status, "failed");
+    assert.match(String((await run.server.runs.get(run.runId)).summary), /lost its runner 3 times in a row/);
+    assert.deepEqual(end.left, [], `no container or volume of the run is left once its end is said; logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("lost-too-often");
+  });
+
+  test(`${hostName}: a run completed by the claim after a runner killed mid-create leaves that claim's egress proxy behind none`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.lose("runner-a");
+    assert.deepEqual(await run.proxies(), ["1"], "the killed claim left its proxy with no computer");
+    await run.start("runner-b", { fetch: DONE() });
+    const end = await run.theEnd();
+    assert.equal(end.status, "ended");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("completed");
+  });
+
+  test(`${hostName}: a run failed by the claim after a runner killed mid-create (its image fails) leaves no container`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.lose("runner-a");
+    await run.start("runner-b", { fetch: BASHES(), prepare: "fail" });
+    const end = await run.theEnd();
+    assert.equal(end.status, "failed");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("failed");
+  });
+
+  test(`${hostName}: a run cancelled through its loop after a runner killed mid-create leaves no container`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.lose("runner-a");
+    await run.start("runner-b", { fetch: run.hangingAfter(undefined) });
+    await until(async () => (await run.server.runs.get(run.runId)).epoch >= 2, "runner-b took the run");
+    await wait(300);
+    await sendCommand(run.server, run.runId, { kind: "cancel", body: {} });
+    const end = await run.theEnd();
+    assert.equal(end.status, "cancelled");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("cancelled (loop)");
+  });
+
+  test(`${hostName}: a run cancelled by a claim that only ends it (its end retried, no loop) after a runner killed mid-create leaves no container`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.lose("runner-a");
+    await sendCommand(run.server, run.runId, { kind: "cancel", body: {} });
+    const [cancel] = (await run.server.commands(run.runId, 0)).filter((row) => row.kind === "cancel");
+    // A claim whose stopped end was refused once: its cancel row has a try, and the run is given back running.
+    const refused = await until(() => run.server.claim(run.runId, "runner-x"), "runner-a's lease ran out");
+    assert.equal(await run.server.retry(refused, cancel.id), 1);
+    await run.server.release(refused, { state: "running" });
+    await run.start("runner-b", { fetch: BASHES() });
+    const end = await run.theEnd();
+    assert.equal(end.status, "cancelled");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("cancelled (no loop)");
+  });
+
+  test(`${hostName}: a run whose first runner lost its lease mid-create but lives on, completed by the next claim, leaves no container once that create is done`, opts, async (t) => {
+    const run = await opened(t, make);
+    const cut = { on: false };
+    await run.heldAt("runner-a", { wrap: (store) => renewsCut(store, cut) });
+    cut.on = true;
+    await run.start("runner-b", { fetch: DONE() });
+    const end = await run.theEnd();
+    assert.equal(end.status, "ended");
+    // runner-a's create goes on to Docker now, its claim long lost: whatever it makes is gone once it is done.
+    run.host.front.letGo();
+    await until(() => !run.host.front.waiting(), "runner-a's held create went on");
+    await wait(3_000);
+    assert.deepEqual(await run.host.left(), [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("lease lost");
+  });
+
+  test(`${hostName}: a run cancelled at its first claim while that claim's create is held leaves no container once its end is said`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.heldAt("runner-a");
+    await sendCommand(run.server, run.runId, { kind: "cancel", body: {} });
+    const end = await run.theEnd();
+    assert.equal(end.status, "cancelled");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("cancelled (epoch 1)");
+  });
+
+  test(`${hostName}: a run cancelled at its first claim whose create could not remove its own proxy (one docker rm failed) leaves no container once its end is said`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.heldAt("runner-a");
+    // The cut-off create's own removal of its proxy is that rm: it fails, and the run's end is all that is left to do it.
+    run.host.front.failNextRm();
+    await sendCommand(run.server, run.runId, { kind: "cancel", body: {} });
+    const end = await run.theEnd();
+    assert.equal(end.status, "cancelled");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("cancelled (epoch 1, its create's removal failed)");
+  });
+}
