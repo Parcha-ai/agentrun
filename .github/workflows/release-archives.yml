@@ -2,9 +2,10 @@ name: Release archives
 
 # The merge queue's archives for the release (scripts/release-prebuilt.mjs), in a workflow of their own and not in ci.yml: ci.yml's
 # jobs run code from the registry (its tests install and run packages), and every job of a run holds a token that uploads to that
-# run's artifacts, so none of them may share a run with the archives. Here release-archives packs, signs and keeps them before
-# anything from the registry runs, and only release-smoke, which signs nothing, runs any after. release.yml takes an archive only
-# with this workflow's attestation, at the queue's commit and ref, made on a GitHub-hosted runner.
+# run's artifacts, so none of them may share a run with the archives. Here release-archives packs and keeps them, running the
+# lockfile's packages (installed with no script) and nothing resolved fresh from the registry; release-sign, the only job that holds
+# an OIDC token, signs what it kept and runs nothing else; release-smoke, which signs nothing, runs code from the registry after.
+# release.yml takes an archive only with this workflow's attestation, at the queue's commit and ref, made on a GitHub-hosted runner.
 on:
   merge_group:
 
@@ -27,27 +28,25 @@ jobs:
     # the commit main moves to, and release-cut.yml cuts each release off it: this job cuts it the same way, in this checkout only
     # (scripts/release-cut.mjs --local: the same files, so the same tree, for a cut on the same day with the same previous
     # release), then builds, checks, packs and inspects the cut's archives as release.yml's verify job would
-    # (.github/actions/release-archives, stage pack), and keeps .release/ as release-archives-<tree>. Nothing from the registry runs
-    # here: the clean consumer installs, which resolve from the registry, are release-smoke's, a job of its own that starts once
-    # these are kept, so nothing it runs is on the runner that made the bytes npm gets. release.yml's verify job waits for both jobs
+    # (.github/actions/release-archives, stage pack), and keeps .release/ as release-archives-<tree>. What runs here is the
+    # lockfile's (the build tools, installed with --ignore-scripts) and nothing resolved fresh from the registry: the clean consumer
+    # installs, which do resolve from it, are release-smoke's, a job of its own that starts once these are kept, so nothing it runs is
+    # on the runner that made the bytes npm gets. No OIDC token is held here either: release-sign signs what this job kept. release.yml's verify job waits for both jobs
     # and takes the archives only when their tree is the tag's, the artifact is the one this job kept (by id, made before it ended,
     # each file signed here), and the smoke passed on them (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one
     # since the last release has a fragment, the cut that releases it alone first is packed and kept too (release-cut.mjs --alone).
     # A commit with no fragment to release is not cut. Not a required check: a failure here costs a release the time to build, and
     # stops no merge. On a GitHub-hosted runner, as release.yml's verify job is, set up as it is (npm and the repository's pnpm from
-    # npm, no dependency cache), since its archives are the ones npm gets. It signs each cut's archives, packed.json and tree with an
-    # attestation of this workflow, the only job here that may (id-token: write): release.yml takes no archive it did not sign.
+    # npm, no dependency cache), since its archives are the ones npm gets.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     outputs:
       date: ${{ steps.date.outputs.date }}
       tree: ${{ steps.cut.outputs.tree }}
       alone-tree: ${{ steps.alone.outputs.tree }}
-      # The artifacts' ids, which release-smoke downloads: by name it would take the newest of that name.
+      # The artifacts' ids, which release-sign and release-smoke download: by name it would take the newest of that name.
       archives-id: ${{ steps.keep.outputs.artifact-id }}
       alone-archives-id: ${{ steps.keep-alone.outputs.artifact-id }}
     steps:
@@ -80,16 +79,6 @@ jobs:
         with:
           version: ${{ steps.cut.outputs.tag }}
           stage: pack
-      # What release.yml checks the signature of before it takes the archives (scripts/release-prebuilt.mjs): each archive, the
-      # packed.json that lists them by sha256, and the tree they are of.
-      - name: Sign the cut's archives
-        if: steps.cut.outputs.skip != 'true'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            .release/packages/*.tgz
-            .release/packed.json
-            .release/tree
       - name: Keep the archives for the release
         id: keep
         if: steps.cut.outputs.skip != 'true'
@@ -127,14 +116,6 @@ jobs:
         with:
           version: ${{ steps.alone.outputs.tag }}
           stage: pack
-      - name: Sign that cut's archives
-        if: steps.alone.outputs.tag != ''
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            .release/packages/*.tgz
-            .release/packed.json
-            .release/tree
       - name: Keep those archives for the release too
         id: keep-alone
         if: steps.alone.outputs.tag != ''
@@ -147,13 +128,53 @@ jobs:
           retention-days: 3
           overwrite: true
 
+  release-sign:
+    # Signs what release-archives kept, each cut's archives, packed.json and tree, with an attestation of this workflow: release.yml
+    # takes no archive it did not sign (scripts/release-prebuilt.mjs). The only job that holds an OIDC token, and it runs nothing of
+    # the repository's or the registry's: no checkout, no setup, no run step, two pinned actions. It downloads the artifacts by the
+    # ids release-archives kept them under, so an upload over one after that job ended is another artifact, and nothing is signed.
+    needs: release-archives
+    if: needs.release-archives.outputs.tree != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-archives.outputs.archives-id }}
+          merge-multiple: true
+          path: archives
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            archives/packages/*.tgz
+            archives/packed.json
+            archives/tree
+      - if: needs.release-archives.outputs.alone-tree != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.release-archives.outputs.alone-archives-id }}
+          merge-multiple: true
+          path: alone-archives
+      - if: needs.release-archives.outputs.alone-tree != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            alone-archives/packages/*.tgz
+            alone-archives/packed.json
+            alone-archives/tree
+
   release-smoke:
     # The rest of the verification of release-archives' archives: each cut's clean consumer installs, smoke, type checks and audit
     # (verify:packages --packed) and verify:source, which install from the registry, in a job of its own once those archives are
     # kept. It cuts the commit again as release-archives did (the same day, so the same tree, which it checks), takes that cut's
     # archives from release-archives-<tree> as they are, builds nothing, and keeps the receipts alone as release-receipt-<tree>:
-    # release.yml takes the bytes from release-archives and only these receipts from here. It signs nothing: what it runs from the
-    # registry runs with no token that could.
+    # release.yml takes the bytes from release-archives (as release-sign signed them) and only these receipts from here. It signs
+    # nothing: what it runs from the registry runs with no token that could. Its receipts are not signed, and need not be: they can
+    # stop the release from taking the queue's archives, never change them (docs/releasing.md).
     needs: release-archives
     if: needs.release-archives.outputs.tree != ''
     runs-on: blacksmith-4vcpu-ubuntu-2404

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import * as prebuilt from './release-prebuilt.mjs';
 
-const { adoptReceipts, artifactName, attestationArgs, attestedBy, checkArchive, findPrebuilt, JOB, RECEIPT_FILES, receiptName, SMOKE_JOB, trustArchives, waitMinutes, WORKFLOW } = prebuilt;
+const { adoptReceipts, artifactName, attestationArgs, attestedBy, checkArchive, findPrebuilt, JOB, RECEIPT_FILES, receiptName, SIGN_JOB, SMOKE_JOB, trustArchives, waitMinutes, WORKFLOW } = prebuilt;
 
 const PARENT = 'a'.repeat(40);
 const TREE = 'b'.repeat(40);
@@ -28,7 +28,7 @@ const FOUND = { found: true, run: 1, ref: `refs/heads/${QUEUE_BRANCH}`, artifact
 /** An API over fixed answers: `jobs` and `smoke` are lists of release-archives' and release-smoke's states read in turn (the last
  *  one repeats), null for a run without that job. `others` jobs of the run come first, listed `perPage` to a page. Records every
  *  path read. */
-function fake({ runs = [queueRun(1)], jobs = [passed], smoke = [{ ...passed, completed_at: SMOKED }], artifacts = [kept, receipts], others = 1, perPage = 100 } = {}) {
+function fake({ runs = [queueRun(1)], jobs = [passed], sign = [passed], smoke = [{ ...passed, completed_at: SMOKED }], artifacts = [kept, receipts], others = 1, perPage = 100 } = {}) {
   const read = [];
   let turn = 0;
   const api = async path => {
@@ -37,9 +37,9 @@ function fake({ runs = [queueRun(1)], jobs = [passed], smoke = [{ ...passed, com
     const paged = path.match(/^actions\/runs\/\d+\/jobs\?per_page=100&page=(\d+)$/);
     if (paged) {
       const page = Number(paged[1]);
-      const [job, smoked] = [jobs, smoke].map(states => states[Math.min(turn, states.length - 1)]);
+      const [job, signed, smoked] = [jobs, sign, smoke].map(states => states[Math.min(turn, states.length - 1)]);
       if (page === 1) turn += 1;
-      const all = [...Array.from({ length: others }, (_, at) => ({ name: `other ${at}`, status: 'completed', conclusion: 'success' })), ...(job ? [{ name: JOB, ...job }] : []), ...(smoked ? [{ name: SMOKE_JOB, ...smoked }] : [])];
+      const all = [...Array.from({ length: others }, (_, at) => ({ name: `other ${at}`, status: 'completed', conclusion: 'success' })), ...(job ? [{ name: JOB, ...job }] : []), ...(signed ? [{ name: SIGN_JOB, ...signed }] : []), ...(smoked ? [{ name: SMOKE_JOB, ...smoked }] : [])];
       return { total_count: all.length, jobs: all.slice((page - 1) * perPage, page * perPage) };
     }
     if (/^actions\/runs\/\d+\/artifacts\?/.test(path)) return { artifacts };
@@ -98,20 +98,21 @@ test('the run\'s jobs are read page by page until every one is listed', async ()
 });
 
 test('a job still running at the deadline, one that did not pass, or none at all leaves the verify job to build', async () => {
-  for (const [states, name] of [[{ jobs: [{ status: 'in_progress' }] }, JOB], [{ smoke: [{ status: 'in_progress' }] }, SMOKE_JOB]]) {
+  assert.equal(SIGN_JOB, 'release-sign');
+  for (const [states, name] of [[{ jobs: [{ status: 'in_progress' }] }, JOB], [{ sign: [{ status: 'in_progress' }] }, SIGN_JOB], [{ smoke: [{ status: 'in_progress' }] }, SMOKE_JOB]]) {
     const time = clock();
     const late = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake(states).api, ...time, deadline: 60_000, every: 15_000 });
     assert.deepEqual(late, { found: false, reason: `${name} in the merge queue run 1 of ${PARENT} was still in_progress at the deadline` });
     assert.ok(time.now() <= 60_000, 'it does not wait past the deadline');
   }
   for (const conclusion of ['failure', 'cancelled', 'skipped']) {
-    for (const [states, name] of [[{ jobs: [{ status: 'completed', conclusion }] }, JOB], [{ smoke: [{ status: 'completed', conclusion }] }, SMOKE_JOB]]) {
+    for (const [states, name] of [[{ jobs: [{ status: 'completed', conclusion }] }, JOB], [{ sign: [{ status: 'completed', conclusion }] }, SIGN_JOB], [{ smoke: [{ status: 'completed', conclusion }] }, SMOKE_JOB]]) {
       const { api, read } = fake(states);
       assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api, ...clock() }), { found: false, reason: `${name} in the merge queue run 1 of ${PARENT} concluded ${conclusion}` });
       assert.ok(!read.some(path => path.includes('/artifacts?')), 'no artifact of a job that did not pass is read');
     }
   }
-  for (const [states, name] of [[{ jobs: [null] }, JOB], [{ smoke: [null] }, SMOKE_JOB]]) {
+  for (const [states, name] of [[{ jobs: [null] }, JOB], [{ sign: [null] }, SIGN_JOB], [{ smoke: [null] }, SMOKE_JOB]]) {
     assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake(states).api, ...clock() }), { found: false, reason: `the merge queue run 1 of ${PARENT} has no ${name} job` });
   }
 });
@@ -178,7 +179,7 @@ function tgz(t, files) {
   return readFileSync(join(staging, 'out.tgz'));
 }
 
-function checkout(t, { tree = TREE, packed, receipt, archives, folded = CHANGELOG } = {}) {
+function checkout(t, { tree = TREE, packed, receipt, archives, folded = CHANGELOG, missing = [] } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'release-prebuilt-'));
   const smoked = mkdtempSync(join(tmpdir(), 'release-prebuilt-receipts-'));
   t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(smoked, { recursive: true, force: true }); });
@@ -195,7 +196,8 @@ function checkout(t, { tree = TREE, packed, receipt, archives, folded = CHANGELO
   const write = (file, value) => { if (value !== null) writeFileSync(file, JSON.stringify(value)); };
   write(join(root, '.release', 'packed.json'), packed !== undefined ? packed : { status: 'packed', packages: entries });
   write(join(smoked, 'verification.json'), receipt !== undefined ? receipt : { status: 'passed', packages: entries });
-  writeFileSync(join(smoked, 'audit-advisories.md'), 'No advisories.\n');
+  for (const [file, text] of [['npm-audit.json', '{}\n'], ['audit-advisories.md', 'No advisories.\n'], ['source-consumer.json', '{"status":"passed"}\n']]) if (!missing.includes(file)) writeFileSync(join(smoked, file), text);
+  for (const file of missing) rmSync(join(smoked, file), { force: true });
   if (tree !== null) writeFileSync(join(root, '.release', 'tree'), `${tree}\n`);
   return { root, receipts: smoked, bytes, entries };
 }
@@ -211,8 +213,8 @@ const signer = (root, unsigned = []) => {
 
 // Before any build (trustArchives): the queue's archives are taken without one only when its smoke passed on the very archives it
 // packed, every package the release publishes among them at this tag's version, each archive is the one listed, signed by the
-// queue's pack job, and packs this checkout's folded changelog, and the tree it cut is this tag's. Anything else builds, as before.
-test('the queue\'s archives are taken before any build when its smoke passed on the archives it packed, each the one listed and signed by its pack job, with this checkout\'s changelog, of the tag\'s tree', async t => {
+// queue's sign job, and packs this checkout's folded changelog, and the tree it cut is this tag's. Anything else builds, as before.
+test('the queue\'s archives are taken before any build when its smoke passed on the archives it packed, each the one listed and signed by its sign job, with this checkout\'s changelog, of the tag\'s tree', async t => {
   const { root, receipts } = checkout(t);
   const { attested, asked } = signer(root);
   assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested }), { trusted: true });
@@ -229,24 +231,26 @@ test('the first signature is checked alone, so gh fetches the trust root once, t
 });
 
 // The merge queue run's other jobs hold the run's artifact token: one of them (release-smoke runs code from the registry) could upload
-// other bytes, a packed.json listing them and a tree. Only release-archives signs (it alone holds id-token: write), so those are refused.
-test('an archive, packed.json or tree the queue\'s pack job did not sign is not taken: the job builds', async t => {
+// other bytes, a packed.json listing them and a tree. Only release-sign signs (it alone holds id-token: write, and runs no code of the
+// repository's or the registry's), what release-archives kept, by artifact id: anything else is refused.
+test('an archive, packed.json or tree the queue\'s sign job did not sign is not taken: the job builds', async t => {
   for (const unsigned of SIGNED) {
     const { root, receipts } = checkout(t);
-    assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: signer(root, [unsigned]).attested }), { trusted: false, reason: `the queue's pack job signed no ${unsigned}` }, unsigned);
+    assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: signer(root, [unsigned]).attested }), { trusted: false, reason: `the queue's sign job signed no ${unsigned}` }, unsigned);
   }
   const { root, receipts } = checkout(t);
   const broken = async () => { throw new Error('gh: not found'); };
-  assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: broken }), { trusted: false, reason: 'the queue\'s pack job signed no .release/packed.json' }, 'a check that cannot run signs nothing');
+  assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: broken }), { trusted: false, reason: 'the queue\'s sign job signed no .release/packed.json' }, 'a check that cannot run signs nothing');
   await assert.rejects(trustArchives({ root, tree: TREE, packages, receipts }), /attested/, 'no check, no trust');
 });
 
-test('a signature is gh attestation verify\'s, of release-archives.yml in this repository at the queue\'s commit and ref, on a GitHub-hosted runner', async () => {
+test('a signature is gh attestation verify\'s, by exactly release-archives.yml at the queue\'s ref, of the queue\'s commit, on a GitHub-hosted runner', async () => {
   const ref = `refs/heads/${QUEUE_BRANCH}`;
   assert.deepEqual(attestationArgs({ file: '/w/.release/tree', repository: 'Parcha-ai/agentrun', parent: PARENT, ref }), [
     'attestation', 'verify', '/w/.release/tree',
     '--repo', 'Parcha-ai/agentrun',
-    '--signer-workflow', 'Parcha-ai/agentrun/.github/workflows/release-archives.yml',
+    // The certificate's whole identity, not --signer-workflow, which matches a prefix of it.
+    '--cert-identity', `https://github.com/Parcha-ai/agentrun/.github/workflows/release-archives.yml@${ref}`,
     '--signer-digest', PARENT,
     '--source-digest', PARENT,
     '--source-ref', ref,
@@ -300,6 +304,16 @@ test('anything short of that builds, as before', async t => {
   assert.deepEqual(await trustArchives({ root, tree: TREE, packages: packages.map(each => ({ ...each, version: '1.0.1' })), receipts, attested: signer(root).attested }), { trusted: false, reason: 'the queue packed @x/a 1.0.0, not this tag\'s 1.0.1' });
 });
 
+// The release reads every receipt after the trust step (the audit report for its notes, the preflight's checks): a missing one would
+// fail the release with nothing built, where any other gap builds.
+test('the queue\'s archives are taken only with all four receipts of its smoke: one missing builds', async t => {
+  for (const file of RECEIPT_FILES) {
+    const { root, receipts } = checkout(t, { missing: [file] });
+    const reason = file === 'verification.json' ? 'the queue\'s smoke left no readable verification.json' : `the queue's smoke kept no ${file}`;
+    assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: signer(root).attested }), { trusted: false, reason }, file);
+  }
+});
+
 test('only the smoke\'s receipts join the archives: nothing else of its artifact reaches .release/', async t => {
   const { root, receipts } = checkout(t);
   mkdirSync(join(receipts, 'packages'));
@@ -309,7 +323,7 @@ test('only the smoke\'s receipts join the archives: nothing else of its artifact
   const before = readFileSync(join(root, '.release', 'packages', 'x-a-1.0.0.tgz'));
   adoptReceipts({ root, receipts });
   assert.deepEqual(RECEIPT_FILES, ['verification.json', 'npm-audit.json', 'audit-advisories.md', 'source-consumer.json']);
-  assert.deepEqual(readdirSync(join(root, '.release')).sort(), ['audit-advisories.md', 'packages', 'packed.json', 'tree', 'verification.json'], 'the receipts it kept; npm-audit.json and source-consumer.json were not among them');
+  assert.deepEqual(readdirSync(join(root, '.release')).sort(), ['audit-advisories.md', 'npm-audit.json', 'packages', 'packed.json', 'source-consumer.json', 'tree', 'verification.json'], 'the four receipts, and nothing else of the artifact');
   assert.deepEqual(readFileSync(join(root, '.release', 'packages', 'x-a-1.0.0.tgz')), before);
   assert.equal(readFileSync(join(root, '.release', 'tree'), 'utf8'), `${TREE}\n`);
   assert.equal(existsSync(join(root, '.release', 'verification.json')), true);
