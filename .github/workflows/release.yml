@@ -702,12 +702,13 @@ jobs:
         run: gh run cancel "$RUN_ID"
 
   # AgentRun Server's container image, built from the same reviewed tag (packages/serve/docker/Dockerfile) for linux/amd64 and
-  # linux/arm64, each on its own native runner: under QEMU the arm64 build took over half an hour. The image builds from the
-  # checkout and never reads npm, so it starts with the run, before the approval, and pushes each build by its digest alone;
+  # linux/arm64, each on its own native runner: under QEMU the arm64 build took over half an hour. The image lays its packages
+  # from the verify job's archives, the bytes publish uploads, and never reads npm, so it starts once verify is done, before
+  # the approval (the launcher's wait for npm leaves it minutes to spare), and pushes each build by its digest alone;
   # image-release tags them once the approved publish job passes, so nothing is tagged for a release that did not publish.
   # It pushes with this run's GITHUB_TOKEN, so it needs no environment. Every action is pinned by commit, and BuildKit by digest.
   image:
-    needs: gate
+    needs: [gate, verify]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     strategy:
       fail-fast: true
@@ -733,6 +734,14 @@ jobs:
           persist-credentials: false
       - name: Match the checkout to the provenance commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      # The archives the verify job checked and the publish job uploads: the image lays its packages from them (the
+      # Dockerfile's layout stage, through the build context `packed`), so it runs the bytes npm serves, never a build of
+      # its own. Outside the checkout, which is the build's context.
+      - name: Take the verified archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-verified
+          path: ${{ runner.temp }}/release-verified
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=docker.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
@@ -746,6 +755,7 @@ jobs:
         with:
           context: .
           file: packages/serve/docker/Dockerfile
+          build-contexts: packed=${{ runner.temp }}/release-verified/packages
           platforms: ${{ matrix.platform }}
           provenance: mode=max
           sbom: true

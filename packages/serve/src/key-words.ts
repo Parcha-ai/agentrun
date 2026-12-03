@@ -3,10 +3,16 @@
 // variable to set where the server starts, since a key saved and then removed in Settings was never in the environment.
 import { MODEL_KEYS } from "./model.js";
 
+/** Firecrawl's key: web_search and web_fetch on it, the first provider their `auto` asks (tool-plane.ts DEFAULT_WEB_ORDER),
+ *  and the name @parcha/agentrun-web's firecrawl provider reads. */
+export const FIRECRAWL_KEY_ENV = "FIRECRAWL_API_KEY";
+
 /** Each tool key a person may save, fixed here: its fields (BROWSERBASE_PROJECT_ID is no secret, and is kept the same
  *  way), and what it may unlock: tools by name, `<source>:*` every tool of a catalog source, and `decisions.<id>`, a
  *  workflow's decision provider. */
 export const TOOL_KEY_ROWS = [
+  // First: the web tools' own key, the one their `auto` asks before Parallel's.
+  { id: "firecrawl", kind: "tool", label: "Firecrawl", fields: [FIRECRAWL_KEY_ENV], unlocks: ["web_search", "web_fetch"] },
   { id: "parallel", kind: "tool", label: "Parallel", fields: ["PARALLEL_API_KEY"], unlocks: ["web_fetch", "web_search", "decisions.parallel"] },
   // Every monid endpoint (`monid:<provider>/<endpoint>`, a provider's wildcard too): `<source>:*` unlocks a source's tools.
   { id: "monid", kind: "tool", label: "Monid", fields: ["MONID_API_KEY"], unlocks: ["monid:*"] },

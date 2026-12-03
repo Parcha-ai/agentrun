@@ -139,7 +139,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {
   const { image, 'image-release': release, publish } = jobs;
-  assert.deepEqual(needs('image'), ['gate'], 'it builds from the checkout, never from npm, so it does not wait for publish');
+  assert.deepEqual(needs('image').sort(), ['gate', 'verify'], 'it lays the archives verify checked, never reads npm, so it does not wait for publish');
   assert.equal(image.environment, undefined);
   assert.equal(image.if, publish.if);
   assert.deepEqual(image.permissions, { contents: 'read', packages: 'write' });
@@ -152,6 +152,15 @@ test('the server image is built natively per architecture from the start, pushed
   assert.ok(image.steps.some(step => step.run === 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), 'the checkout is the provenance commit');
   const build = image.steps.find(step => /^docker\/build-push-action@/.test(step.uses ?? ''));
   assert.equal(build.with.file, 'packages/serve/docker/Dockerfile');
+  // The image runs the bytes npm serves: the Dockerfile's stage `packed` is replaced by the archives the verify job checked
+  // and handed to publish, downloaded outside the checkout (the build's context).
+  const verified = jobs.verify.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? '') && step.with.name === 'release-verified');
+  assert.equal(verified.with.path, '.release/', 'verify keeps .release/, its archives under packages/');
+  const taken = image.steps.find(step => /^actions\/download-artifact@/.test(step.uses ?? ''));
+  assert.deepEqual(taken.with, { name: 'release-verified', path: '${{ runner.temp }}/release-verified' }, 'the image job takes the verified archives');
+  assert.ok(image.steps.indexOf(taken) < image.steps.indexOf(build), 'before it builds');
+  assert.equal(build.with['build-contexts'], 'packed=${{ runner.temp }}/release-verified/packages', 'and the build lays its packages from them');
+  assert.equal(build.with.context, '.');
   assert.equal(build.with.platforms, '${{ matrix.platform }}');
   assert.equal(build.with.provenance, 'mode=max');
   assert.equal(build.with.sbom, true);
