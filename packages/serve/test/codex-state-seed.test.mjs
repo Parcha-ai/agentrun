@@ -125,10 +125,10 @@ test("a run's process, another user than the data's, reads the seed: the harness
   const dir = join(codexStateSeedRoot(data), (await import("@parcha/agentrun-harness-codex")).CODEX_VERSION);
   // What a session's copy does, as uid 65534: open each file of the seed by its path, and list the harnesses' folder.
   const asNobody = () =>
-    spawnSync(process.execPath, ["-e", `const fs = require("node:fs"), p = require("node:path"), d = process.argv[1];
+    spawnSync(process.execPath, ["-e", `const fs = require("node:fs"), p = require("node:path"), d = ${JSON.stringify(dir)};
       let n = 0; for (const f of fs.readdirSync(d)) n += fs.readFileSync(p.join(d, f)).length;
       let listed = "no"; try { fs.readdirSync(p.dirname(p.dirname(d))); listed = "yes"; } catch {}
-      console.log(JSON.stringify({ n, listed }));`, dir], { uid: 65534, gid: 65534, encoding: "utf8" });
+      console.log(JSON.stringify({ n, listed }));`], { uid: 65534, gid: 65534, encoding: "utf8" });
   const read = asNobody();
   assert.equal(read.status, 0, read.stderr);
   const said = JSON.parse(read.stdout);
