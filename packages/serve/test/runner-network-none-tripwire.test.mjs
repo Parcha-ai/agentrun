@@ -234,14 +234,29 @@ for (const [where, startNow] of [["at the claim", true], ["at the run's first ca
   });
 }
 
-test("a sandbox deleted under its connect, which answers gone before its tripwire fails: the start waits for the tripwire, and the run ends failed in its words, none made in its place", { timeout: 120_000 }, async (t) => {
+for (const [where, startNow] of [["at the claim", true], ["at the run's first call of it", false]]) {
+  test(`a sandbox made ${where} deleted under its connect, which answers gone before its tripwire fails: the start waits for the tripwire, and the run ends failed in its words, none made in its place`, { timeout: 120_000 }, async (t) => {
+    const run = await opened(t, { startNow });
+    run.docker.failAfter.add("c1");
+    await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }]));
+    await failedIn(run, WORDS);
+    assert.deepEqual(run.docker.made, ["c1"]);
+    const order = run.docker.events;
+    assert.ok(order.indexOf("connect gone c1") < order.indexOf("tripwire failed"), JSON.stringify(order));
+  });
+}
+
+test("a sandbox made in place of a lost one, deleted under its connect, which answers gone before its tripwire fails: the start waits for the tripwire, the run ends failed in its words, and no third is made", { timeout: 120_000 }, async (t) => {
   const run = await opened(t);
-  run.docker.failAfter.add("c1");
-  await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }]));
-  await failedIn(run, WORDS);
-  assert.deepEqual(run.docker.made, ["c1"]);
+  run.docker.failAfter.add("c2");
+  run.docker.lose = "c1";
+  await run.start(scriptedOrigin([WRITE, READ, READ, READ, READ, { say: "done" }]));
+  await until(() => run.docker.events.some((event) => event.startsWith("call ")), "a call reached the sandbox");
+  run.docker.settle({ ok: true, value: undefined });
+  await failedIn(run, wordsOf("c2"));
+  assert.deepEqual(run.docker.made, ["c1", "c2"], "the lost one was made again once; the new one's refusal is no loss");
   const order = run.docker.events;
-  assert.ok(order.indexOf("connect gone c1") < order.indexOf("tripwire failed"), JSON.stringify(order));
+  assert.ok(order.indexOf("connect gone c2") < order.indexOf("tripwire failed c2"), JSON.stringify(order));
 });
 
 test("a sandbox made in place of a lost one whose tripwire fails while its connect is out, the connect then answering gone: the run ends failed in that tripwire's words, and no third is made", { timeout: 120_000 }, async (t) => {
