@@ -185,6 +185,9 @@ test("an install changed before the runner's first look is refused at the runner
 test("a write landing while the runner reads a file is refused at the runner: no digest is paired with a stat line taken after a read of other bytes", { skip }, async (t) => {
   const fx = await fixture(t);
   const text = readFileSync(fx.file, "utf8");
+  // Its times set again as they were: its bytes the seal's, its change time new, so the runner's look reads it.
+  const st = statSync(fx.file);
+  utimesSync(fx.file, st.atime, st.mtime);
   let landed = false;
   install.treeProbe.afterRead = (path) => {
     if (path !== fx.file || landed) return;
@@ -289,7 +292,7 @@ test("a CLI that fails --version at the runner's check: the runner vouches for n
   const sdk = async (version) => ({ sdk: { query() {} }, sdkVersion: version, cliPath: bad.path, mcp: { server: {}, types: {} } });
   await assert.rejects(claudeOf(KEYED, { ...NEEDS, ...(vouch ? { cliVouch: vouch } : {}) }, load, sdk), (error) => {
     assert.ok(error instanceof HarnessUnavailable, String(error));
-    assert.match(error.message, new RegExp(`^agentrun-harness-claude: the Claude Agent CLI at ${bad.path} is not the pinned build: its cli version is unreadable \\(.*\\), not 2\\.1\\.286\\. Install @anthropic-ai/claude-agent-sdk@\\S+ again with: `));
+    assert.match(error.message, new RegExp(`^agentrun-harness-claude: the Claude Agent CLI at ${bad.path} is not the pinned build: its cli version is unreadable \\([\\s\\S]*\\), not 2\\.1\\.286\\. Install @anthropic-ai/claude-agent-sdk@\\S+ again with: `));
     return true;
   });
   // A CLI that passes is vouched for once, and the claim made with that pass runs no --version of its own.

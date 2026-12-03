@@ -35,10 +35,11 @@ function replace(path, text) {
 }
 
 const CHILD = `
-const [path, vouch, pinsText] = process.argv.slice(1);
+const [path, vouchText, pinsText] = process.argv.slice(1);
 const claude = await import('@parcha/agentrun-harness-claude');
 const pins = JSON.parse(pinsText);
-const kept = vouch === 'none' ? false : claude.keepClaudeAgentCliVouch(path, vouch, pins);
+const vouch = JSON.parse(vouchText);
+const kept = vouch === null ? false : claude.keepClaudeAgentCliVouch(path, vouch, pins);
 const result = await claude.verifyClaudeAgentCliAsync(path, pins);
 const again = claude.verifyClaudeAgentCli(path, pins);
 console.log(JSON.stringify({ kept, result: result instanceof Error ? { error: result.name, pin: result.pin, message: result.message } : result, again: again instanceof Error ? { error: again.name } : again }));
@@ -46,7 +47,8 @@ console.log(JSON.stringify({ kept, result: result instanceof Error ? { error: re
 
 /** What a run's own process (a fresh one) makes of the CLI at `path` handed `vouch` (none: no pass). */
 function runProcess(path, vouch, pins) {
-  const run = spawnSync(process.execPath, ['--input-type=module', '-e', CHILD, path, vouch ?? 'none', JSON.stringify(pins)], { cwd: new URL('..', import.meta.url), env: { PATH: process.env.PATH }, encoding: 'utf8' });
+  // The pass as JSON: it holds NUL separators, which an argument can't.
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', CHILD, path, JSON.stringify(vouch ?? null), JSON.stringify(pins)], { cwd: new URL('..', import.meta.url), env: { PATH: process.env.PATH }, encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   return JSON.parse(run.stdout.trim().split('\n').at(-1));
 }
@@ -87,7 +89,7 @@ test("a CLI that fails --version at the host's check is vouched for by no one, a
   const seen = runProcess(bad.path, vouch, bad.pins);
   assert.equal(seen.result.error, 'ClaudeAgentPinMismatch');
   assert.equal(seen.result.pin, 'cli_version');
-  assert.match(seen.result.message, new RegExp(`^agentrun-harness-claude: the Claude Agent CLI at ${bad.path} is not the pinned build: its cli version is unreadable \\(.*\\), not ${VERSION.replaceAll('.', '\\.')}$`));
+  assert.match(seen.result.message, new RegExp(`^agentrun-harness-claude: the Claude Agent CLI at ${bad.path} is not the pinned build: its cli version is unreadable \\([\\s\\S]*\\), not ${VERSION.replaceAll('.', '\\.')}$`));
   assert.equal(seen.again.error, 'ClaudeAgentPinMismatch', "the adapter's own check refuses it too");
   // A pass that names the failing CLI as it is now is not kept either: the host never handed one, and a forged one is
   // not a check that passed here.

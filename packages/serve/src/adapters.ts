@@ -12,7 +12,7 @@ import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parc
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CLAUDE_SDK, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
+import { CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
@@ -295,8 +295,11 @@ export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>
  *  (run-launch.ts hold.refused): its provider is the stand-in that refuses every request in them (providerOf).
  *  `skillArgs`: claude-agent hands a skill the arguments the model's Skill call gives it (its `$ARGUMENTS`), set only on a
  *  server that serves its owner alone (serves-others.ts); elsewhere the model's arguments are dropped, and the skill loads
- *  by its name alone. */
-export type AdapterNeeds = { model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean };
+ *  by its name alone. `installRoot`: the folder of the harness's install its claim's look already found holding
+ *  (cli-run-spec.ts: the image's install, held to its seal), loaded from without another look. `cliVouch`: the claim's
+ *  runner's pass of claude-agent's CLI there (harness-table.ts vouch), which a run's own process keeps in place of its own
+ *  sha256 read and `claude --version` while the CLI is the same file. */
+export type AdapterNeeds = { model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string };
 
 /** The limits of a model the route translates onto a harness's wire (`provider.fetch`: provider.ts routedProvider), for
  *  an adapter that takes them: its window and its most output tokens, from the model's pi-ai entry in the run's models
@@ -386,8 +389,18 @@ const CLAUDE_PACKAGE = "@parcha/agentrun-harness-claude";
 const loadClaude = (): Promise<unknown> => import(CLAUDE_PACKAGE);
 
 /** What serve reads of the claude-agent package: the adapter, the SDK version it pins and the SDK's install line it
- *  names, and this platform's suffix for the SDK's CLI package. */
-type ClaudePackage = { LOCAL_STREAM_IDLE_MS: number; claudeAgentAdapter(options: Record<string, unknown>): AgentAdapter; verifyClaudeAgentCliAsync(path: string | undefined): Promise<unknown>; CLAUDE_AGENT_SDK_VERSION: string; CLAUDE_AGENT_SDK_INSTALL: string; claudeAgentPlatform(): string };
+ *  names, this platform's suffix for the SDK's CLI package, and a runner's pass of the CLI handed to a run's process. */
+type ClaudePackage = { LOCAL_STREAM_IDLE_MS: number; claudeAgentAdapter(options: Record<string, unknown>): AgentAdapter; verifyClaudeAgentCliAsync(path: string | undefined): Promise<unknown>; claudeAgentCliVouch(path: string): Promise<string | undefined>; keepClaudeAgentCliVouch(path: string, vouch: string): boolean; CLAUDE_AGENT_SDK_VERSION: string; CLAUDE_AGENT_SDK_INSTALL: string; claudeAgentPlatform(): string };
+
+/** A runner's pass of claude-agent's CLI in the image's install at `root` (the package's claudeAgentCliVouch: its sha256
+ *  against the pin, then `claude --version`, once per CLI while it stays the same file), for the claim's own process to
+ *  keep (AdapterNeeds.cliVouch). None where it failed or no sha256 is pinned: that process checks the CLI itself, and
+ *  refuses one that fails in the words it always has. */
+export async function claudeCliVouch(root: string, load: () => Promise<unknown> = loadClaude): Promise<string | undefined> {
+  const claude = (await load()) as ClaudePackage;
+  const cli = claudeCliIn(root, claude.claudeAgentPlatform());
+  return cli === undefined ? undefined : claude.claudeAgentCliVouch(cli);
+}
 
 /** This server's data, as `env` names it (the server sets it for itself and its runs). */
 const dataOf = (env: NodeJS.ProcessEnv): string => env[DATA_ENV] || defaultData(env);
@@ -439,8 +452,9 @@ export function nativeOptions(facts: AdapterFacts, env: NodeJS.ProcessEnv): { we
 
 /** claude-agent's adapter, from `load` (the package; a test gives its own), on the Agent SDK, its CLI and the MCP library
  *  `sdkOf` loads (by default from the data's harnesses directory, where a first use installed them, and from nowhere
- *  else: harness-install.ts). Not installed there, it says the command that installs it by hand. */
-export async function claudeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<unknown> = loadClaude, sdkOf: (version: string, platform: string) => Promise<LoadedSdk> = (version, platform) => loadSdk(installDirOf(dataOf(env), claudeFacts.id), { version, platform })): Promise<AgentAdapter> {
+ *  else: harness-install.ts; from `needs.installRoot` where the claim's look found it). Not installed there, it says the
+ *  command that installs it by hand. */
+export async function claudeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<unknown> = loadClaude, sdkOf: (version: string, platform: string) => Promise<LoadedSdk> = (version, platform) => loadSdk(installDirOf(dataOf(env), claudeFacts.id), { version, platform }, needs.installRoot)): Promise<AgentAdapter> {
   const claude = (await load()) as ClaudePackage;
   const dir = installDirOf(dataOf(env), claudeFacts.id);
   const line = installLine(dir, harnessOf(env, claudeFacts.id)!.installs!.lock);
@@ -472,7 +486,9 @@ export async function claudeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load
     const priced = provider ? { ...needs, model: provider.priceModel } : native;
     // Its CLI checked off the event loop first (hashed and run as a child), so the server goes on answering: a pass is
     // kept, and the adapter's own check answers from it. A CLI that fails its pins is the adapter's to report, in its
-    // order (the SDK before the CLI).
+    // order (the SDK before the CLI). A run's own process keeps its runner's pass of the same CLI (needs.cliVouch) while
+    // it is that file, unchanged, so it reads and runs nothing here; where the pass is not kept the check runs as before.
+    if (needs.cliVouch && sdk.cliPath) claude.keepClaudeAgentCliVouch(sdk.cliPath, needs.cliVouch);
     await claude.verifyClaudeAgentCliAsync(sdk.cliPath);
     // The skills only when there are some: with none, the adapter keeps its Skill tool off.
     // On Claude Code's login on this machine: the login's directories in place of a provider, billed to the plan, never
@@ -504,10 +520,10 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
     const dir = installDirOf(dataOf(env), codexFacts.id);
     const pins = await codexPins();
     // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
-    // data's link, so what was checked is what runs.
-    const root = await installRoot(entry, dir, pins).catch((error: Error) => {
+    // data's link, so what was checked is what runs; the folder the claim's look found holding (needs.installRoot), as it is.
+    const root = needs.installRoot ?? (await installRoot(entry, dir, pins).catch((error: Error) => {
       throw new HarnessUnavailable(error.message, "install");
-    });
+    }));
     const missing = entry.lacking(root, pins);
     if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
     binary = codexBinaryIn(root, pins);
