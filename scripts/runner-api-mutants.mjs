@@ -57,6 +57,13 @@ export const MUTANTS = [
     tests: ["runner-api-custody.test.mjs"],
     killedBy: "the claim cap",
   },
+  {
+    id: "M9", name: "a restart frees the slots of runners whose claims the store still holds",
+    file: "runner-api/routes.js",
+    edits: [["now - this.startedAt <= this.graceMs", "false"]],
+    tests: ["runner-api-custody.test.mjs"],
+    killedBy: "the live cap holds across a restart",
+  },
 ];
 
 /** Copies what a mutant's tests read (serve's package.json, launcher, dist and test) into `dir`. */

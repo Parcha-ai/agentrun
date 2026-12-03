@@ -86,28 +86,46 @@ export interface RunnerApiDeps {
 /** Counts of the refusals, by code, for the operator's alerts and the tests. */
 export type Refusals = Map<string, number>;
 
-/** The runners each key keeps live: by the key's hash, each runner's name and when it was last heard (ms). */
+/** What the live cap reads of the store: whether a runner holds a claim, and every runner that holds one now. */
+interface LiveReads {
+  holdsClaims(runner: string): Promise<boolean>;
+  holders(): Promise<ReadonlySet<string>>;
+}
+
+/** The runners each key keeps live: by the key's hash, each runner's name and when it was last heard (ms). Kept in this
+ *  process alone, so for one lease (`graceMs`) after `startedAt` a runner the store says holds a claim, and this process
+ *  has not heard yet, takes a slot of every key: it may be a runner a process before this one counted, whose claims and
+ *  tokens the store still keeps. A restart never frees its slot for a new runner. Past that lease every runner that still
+ *  holds a claim renewed it here, so it is counted under its own key. */
 class LiveRunners {
   readonly #byKey = new Map<string, Map<string, number>>();
-  constructor(readonly maxLive: number) {}
+  constructor(readonly maxLive: number, readonly startedAt: number, readonly graceMs: number) {}
   /** Marks `runner` heard under `key` at `now`; false, nothing marked, when it is new and the key already keeps maxLive
-   *  live. A runner unheard past RUNNER_STALE_MS gives up its slot only once it holds no claim (`holdsClaims`): one key
-   *  never holds more runners' claims than its cap by calling under new names while the old ones' leases run on. */
-  async touch(key: string, runner: string, now: number, holdsClaims: (runner: string) => Promise<boolean>): Promise<boolean> {
+   *  live. A runner unheard past RUNNER_STALE_MS gives up its slot only once it holds no claim: one key never holds more
+   *  runners' claims than its cap by calling under new names while the old ones' leases run on. */
+  async touch(key: string, runner: string, now: number, reads: LiveReads): Promise<boolean> {
     const runners = this.#byKey.get(key) ?? new Map<string, number>();
-    if (!runners.has(runner) && runners.size >= this.maxLive) {
-      for (const [name, at] of runners) {
-        if (now - at <= RUNNER_STALE_MS || (await holdsClaims(name))) continue;
-        // Dropped only when it was not heard meanwhile: a runner heard (and so free to claim) during the read keeps its slot.
-        if (runners.get(name) === at) runners.delete(name);
+    if (!runners.has(runner)) {
+      const unplaced = now - this.startedAt <= this.graceMs ? [...(await reads.holders())].filter((name) => name !== runner && !this.#placed(name)).length : 0;
+      if (runners.size + unplaced >= this.maxLive) {
+        for (const [name, at] of runners) {
+          if (now - at <= RUNNER_STALE_MS || (await reads.holdsClaims(name))) continue;
+          // Dropped only when it was not heard meanwhile: a runner heard (and so free to claim) during the read keeps its slot.
+          if (runners.get(name) === at) runners.delete(name);
+        }
+        // Checked again after the reads, with the mark below in the same step: two new runners at once never both take the
+        // one slot a stale runner gave up.
+        if (!runners.has(runner) && runners.size + unplaced >= this.maxLive) return false;
       }
-      // Checked again after the reads, with the mark below in the same step: two new runners at once never both take the
-      // one slot a stale runner gave up.
-      if (!runners.has(runner) && runners.size >= this.maxLive) return false;
     }
     runners.set(runner, now);
     this.#byKey.set(key, runners);
     return true;
+  }
+  /** Whether any key counts `runner` already. */
+  #placed(runner: string): boolean {
+    for (const runners of this.#byKey.values()) if (runners.has(runner)) return true;
+    return false;
   }
   forget(key: string, runner: string): void {
     this.#byKey.get(key)?.delete(runner);
@@ -124,7 +142,7 @@ const claimAnswer = (claim: Claim, token: string) => ({ claim, token, envelope: 
 /** The routes, over `deps`, and the close of what they watch. Each route is listed here and nowhere else. */
 export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly RunnerRoute[]; close(): void } {
   const { store, caps, leaseMs } = deps;
-  const live = new LiveRunners(caps.maxLive);
+  const live = new LiveRunners(caps.maxLive, (deps.now ?? Date.now)(), leaseMs);
   /** Each waiting claims:wait, woken when a run is queued through this server's store, so it claims it at once. */
   const waiting = new Set<() => void>();
   const queued = (): { readonly woken: Promise<void>; done(): void } => {
@@ -150,9 +168,12 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     });
     return mine;
   };
-  const holdsClaims = async (runner: string) => (await store.runs.claimsOf(runner)).length > 0;
+  const reads: LiveReads = {
+    holdsClaims: async (runner) => (await store.runs.claimsOf(runner)).length > 0,
+    holders: async () => new Set((await store.runners.capacity(0)).held.keys()),
+  };
   const heard = async (request: RouteRequest) => {
-    if (!(await live.touch(request.key, request.runner, (deps.now ?? Date.now)(), holdsClaims))) throw new RunnerApiError(429, "live_cap", `this runner key already keeps ${caps.maxLive} runners live (AGENTRUN_RUNNER_MAX_LIVE): runner ${request.runner} is refused until one of them stops`);
+    if (!(await live.touch(request.key, request.runner, (deps.now ?? Date.now)(), reads))) throw new RunnerApiError(429, "live_cap", `this runner key already keeps ${caps.maxLive} runners live (AGENTRUN_RUNNER_MAX_LIVE): runner ${request.runner} is refused until one of them stops`);
   };
   const route = (method: RunnerRoute["method"], path: string, scope: RunnerRoute["scope"], handle: RunnerRoute["handle"]): RunnerRoute => ({ method, path: `${RUNNER_API_PREFIX}${path}`, scope, handle });
   const routes: RunnerRoute[] = [

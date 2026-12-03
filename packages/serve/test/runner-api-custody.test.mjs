@@ -238,6 +238,33 @@ test("the live cap holds while a runner holds claims: a runner unheard past RUNN
   assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-c" })).status, 200);
 });
 
+test("the live cap holds across a restart: for one lease after the API starts, a runner that holds claims and has not been heard since takes a slot, so a new name never gets it while those claims and tokens run on", async (t) => {
+  const { server, clock } = await stores({ runners: 0 });
+  const leaseMs = 600_000;
+  const keys = [runnerKey()];
+  const before = await apiOver(t, server, { keys, caps: { maxClaims: 1, maxLive: 1 }, leaseMs });
+  const a = await claimed(server, before.call, "runner-a");
+  await before.api.close();
+  // A new process over the same store: it has heard no runner, while runner-a's claim and token are still good.
+  let heardAt = Date.now();
+  const after = await apiOver(t, server, { keys, caps: { maxClaims: 1, maxLive: 1 }, leaseMs, now: () => heardAt });
+  const refused = await after.call("POST", "/v2/runner/hello", { runner: "runner-b" });
+  assert.equal(refused.status, 429, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "live_cap");
+  // runner-a takes its slot back, and renews with the token it was handed before the restart.
+  assert.equal((await after.call("POST", "/v2/runner/hello", { runner: "runner-a" })).status, 200);
+  const renewed = await after.call("POST", "/v2/runner/claims:renew", { runner: "runner-a", body: { claims: [{ runId: a.runId, epoch: a.epoch, token: a.token }] } });
+  assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
+  assert.equal((await after.call("POST", "/v2/runner/hello", { runner: "runner-b" })).status, 429, "runner-a is counted under its key now");
+  // Past one lease, a holder nobody heard no longer counts: its claim lapsed, or it renewed here and is counted already.
+  const restarted = await apiOver(t, server, { keys, caps: { maxClaims: 1, maxLive: 1 }, leaseMs, now: () => heardAt });
+  assert.equal((await restarted.call("POST", "/v2/runner/hello", { runner: "runner-c" })).status, 429, "within the lease, runner-a's claim holds the slot");
+  heardAt += leaseMs + 1_000;
+  clock.skewMs += leaseMs + 1_000;
+  t.after(() => void (clock.skewMs -= leaseMs + 1_000));
+  assert.equal((await restarted.call("POST", "/v2/runner/hello", { runner: "runner-c" })).status, 200);
+});
+
 test("the live cap holds across a long claims:wait: a wait whose runner lost its slot meanwhile claims nothing, and the run stays queued", async (t) => {
   const { server } = await stores({ runners: 0 });
   let heardAt = Date.now();
