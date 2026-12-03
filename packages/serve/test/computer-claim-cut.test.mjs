@@ -75,18 +75,23 @@ test("claimCutClient: from release() on (the run's end), the claim's abort cuts 
   assert.equal(await within(after, 200), "pending", "and one made in the end too");
 });
 
-test("a run's hands on a sandbox whose daemon never answers: the start ends once the claim's signal aborts, in words, never held for good", async () => {
+test("a run's hands on a sandbox whose daemon never answers: its first program, which waits on the scratch, ends once the claim's signal aborts, in words, never held for good", async () => {
   const root = join(realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-claim-cut-"))), "work");
   dirs.push(join(root, ".."));
   mkdirSync(root);
   // The mount reads back as the run's folder (its attach's check passes); every computerd call hangs.
   const computer = { id: "box-1", client: silent(), readBack: async () => ({ ok: true, value: { kind: "bind", path: root } }) };
   const claim = new AbortController();
-  const starting = runHands(localWorkspace(root), { kind: "sandbox", computer, check: { readBackOf } }, { mode: 1, context, signal: claim.signal });
-  assert.equal(await within(starting, 200), "pending", "its scratch folder's call waits on the daemon");
+  // The start no longer waits for the scratch's mkdir (run-tools.ts afterScratch): the first program that runs with its
+  // TMPDIR does, so that is what a hung daemon holds, and what the claim's abort must end.
+  const started = await within(runHands(localWorkspace(root), { kind: "sandbox", computer, check: { readBackOf } }, { mode: 1, context, signal: claim.signal }), 2_000);
+  assert.notEqual(started, "pending", "the run's hands are bound with the scratch's call still out");
+  assert.ok(started.value, `the start answered its hands: ${JSON.stringify(started.error?.message)}`);
+  const first = started.value.hands.exec("true", { timeoutS: 10 });
+  assert.equal(await within(first, 200), "pending", "its first program waits on the scratch folder's call to the daemon");
   claim.abort(new Error("the runner is closing"));
-  const ended = await within(starting, 2_000);
-  assert.notEqual(ended, "pending", "the claim's abort ends the start");
+  const ended = await within(first, 2_000);
+  assert.notEqual(ended, "pending", "the claim's abort ends the program's wait");
   assert.ok(ended.error, `it failed: ${JSON.stringify(ended)}`);
   assert.match(ended.error.message, /aborted/);
 });
