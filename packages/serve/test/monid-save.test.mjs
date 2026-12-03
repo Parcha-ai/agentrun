@@ -182,6 +182,16 @@ test("an endpoint whose input the agent's harness refuses is refused at the save
   assert.deepEqual(Object.keys(await pinOf(store, "tagger-pi")), ["monid:tagger/tag"]);
 });
 
+test("an endpoint whose input holds propertyNames (monid's exa/answer, its body's outputSchema) is saved on codex: Codex only drops it, and the adapter describes it and checks each call", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("exa-codex", { harness: "codex", tools: ["monid:exa/answer"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "exa-codex");
+  assert.deepEqual(Object.keys(pin), ["monid:exa/answer"]);
+  assert.deepEqual(pin["monid:exa/answer"].input.properties.body.properties.outputSchema.propertyNames, { type: "string" }, "the pin keeps the schema whole");
+});
+
 test("a carried pin is still held to the harness when the monid key is gone: a move to a harness that refuses its input is refused, never only the key's warning", async (t) => {
   withEnv(t, {}, ["MONID_API_KEY"]);
   const { api } = await serve(t, { fauxMonid: FAUX_MONID });

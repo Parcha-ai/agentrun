@@ -5,9 +5,13 @@
 //  - a keyword Codex only strips (a bound, a pattern, a format, a title, a default) is DESCRIBED, in plain words, in the
 //    tool's description, which Codex forwards whole. The host and the DSL still validate against the original schema;
 //    only the model's copy is described.
+//  - `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` are stripped too, whole,
+//    and the node keeps its type (test/fixtures/schema-column.json, the codex-probe rows): they are DESCRIBED, their value
+//    written out, and a call to a tool whose schema holds one is checked against the original schema by the adapter
+//    before it runs (needsArgumentCheck), so a call that breaks what the model was not shown is refused, unrun.
 
-/** The keywords Codex strips and the adapter describes, with the words for each. */
-const DESCRIBED: Readonly<Record<string, (value: unknown) => string | undefined>> = Object.freeze({
+/** The keywords Codex strips and the adapter describes, with the words for each (`node`: the position they are at). */
+const DESCRIBED: Readonly<Record<string, (value: unknown, node: Record<string, unknown>) => string | undefined>> = Object.freeze({
   minLength: (v) => `at least ${show(v)} characters`,
   maxLength: (v) => `at most ${show(v)} characters`,
   maxItems: (v) => `at most ${show(v)} items`,
@@ -28,13 +32,26 @@ const DESCRIBED: Readonly<Record<string, (value: unknown) => string | undefined>
   deprecated: (v) => (v === true ? "deprecated" : undefined),
   readOnly: (v) => (v === true ? "read only" : undefined),
   writeOnly: (v) => (v === true ? "write only" : undefined),
+  // Schema-valued: written out whole, since Codex drops the whole value. A name rule every JSON name meets says nothing.
+  propertyNames: (v) => (v === false ? "no properties" : anyName(v) ? undefined : `property names match ${JSON.stringify(v)}`),
+  contains: (v, node) => containsWords(v, node.minContains, node.maxContains),
+  // Said with contains; without it they bound nothing.
+  minContains: () => undefined,
+  maxContains: () => undefined,
+  dependentRequired: (v) => {
+    const rules = isObject(v) ? Object.entries(v).filter((rule): rule is [string, string[]] => Array.isArray(rule[1]) && rule[1].length > 0) : [];
+    return rules.length ? rules.map(([name, needs]) => `when ${name} is given, ${needs.join(" and ")} ${needs.length > 1 ? "are" : "is"} required too`).join("; ") : undefined;
+  },
 });
+/** The keywords above whose value is a schema or a rule Codex drops whole: a call to a tool with one is checked by the
+ *  adapter (needsArgumentCheck). */
+const DROPPED_WHOLE: readonly string[] = Object.freeze(["propertyNames", "contains", "minContains", "maxContains", "dependentRequired"]);
 /** Keywords Codex strips that mean nothing to a model: a comment for people, the dialect marker `$schema` (Codex drops it
  *  whatever it names, and the shared check has already refused one that names no dialect the harnesses take), and the
  *  DSL's own `criteria`, which the DSL removes from the model's copy itself. Dropped without a word. */
 const NOISE: readonly string[] = Object.freeze(["$comment", "$schema", "criteria"]);
 /** The order the words of one position are written in. */
-const ORDER = ["pattern", "format", "exclusiveMinimum", "exclusiveMaximum", "minimum", "maximum", "multipleOf", "minLength", "maxLength", "maxItems", "minProperties", "maxProperties", "uniqueItems", "nullable", "readOnly", "writeOnly", "deprecated", "default", "examples", "title"];
+const ORDER = ["pattern", "format", "exclusiveMinimum", "exclusiveMaximum", "minimum", "maximum", "multipleOf", "minLength", "maxLength", "maxItems", "minProperties", "maxProperties", "propertyNames", "dependentRequired", "contains", "uniqueItems", "nullable", "readOnly", "writeOnly", "deprecated", "default", "examples", "title"];
 export const CODEX_DESCRIBED_KEYWORDS: readonly string[] = Object.freeze(Object.keys(DESCRIBED));
 
 /** The heading the described constraints go under, in the tool's description. */
@@ -43,11 +60,22 @@ export const DESCRIBED_HEADING = "Constraints on the arguments (checked on every
 const show = (v: unknown): string => (typeof v === "string" ? v : JSON.stringify(v));
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const SCALAR = (v: unknown) => v === null || ["string", "number", "boolean"].includes(typeof v);
+/** Whether a `propertyNames` schema holds every name: `true`, `{}`, or only `{ "type": "string" }` (a name is a string). */
+const anyName = (v: unknown) => v === true || (isObject(v) && Object.entries(v).every(([key, value]) => key === "type" && value === "string"));
+/** What a `contains` asks of an array, with its `minContains` and `maxContains`; undefined when that is nothing. */
+const containsWords = (schema: unknown, min: unknown, max: unknown): string | undefined => {
+  const least = typeof min === "number" ? min : 1;
+  const most = typeof max === "number" ? max : undefined;
+  if (least === 0 && most === undefined) return undefined;
+  const count = most === undefined ? `at least ${least}` : least === 0 ? `at most ${most}` : least === most ? `exactly ${least}` : `at least ${least} and at most ${most}`;
+  return `${count} ${count === "at least 1" || count === "exactly 1" || count === "at most 1" ? "item matches" : "items match"} ${JSON.stringify(schema)}`;
+};
 
-/** The keywords whose value is a map of schemas, a schema, or a list of schemas: where a schema position is. */
+/** The keywords whose value is a map of schemas, a schema, or a list of schemas: where a schema position is. Not
+ *  `contains` or `propertyNames`: Codex drops their schema whole, and it is described whole at its parent. */
 const SCHEMA_MAPS = ["properties", "$defs", "definitions", "dependentSchemas"] as const;
 const SCHEMA_LISTS = ["anyOf", "oneOf", "allOf"] as const;
-const SCHEMA_ONES = ["items", "additionalProperties", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"] as const;
+const SCHEMA_ONES = ["items", "additionalProperties", "unevaluatedItems", "unevaluatedProperties"] as const;
 
 /** One schema position: its JSON pointer, a readable path for a person, and its node. */
 interface Position { pointer: string; path: string; node: Record<string, unknown>; inAllOf: boolean }
@@ -114,7 +142,6 @@ export function codexSchemaProblems(tool: string, schema: unknown): string[] {
     // With no `type`, Codex types an enum or a const `string`: a number, a boolean or a null in it would be mistyped.
     const values = Array.isArray(node.enum) ? node.enum : node.const !== undefined ? [node.const] : [];
     if (node.type === undefined && values.every(SCALAR) && values.some((v) => typeof v !== "string")) refuse(`${pointer}/${Array.isArray(node.enum) ? "enum" : "const"}`, "enum with non-string values and no type (Codex types it string)");
-    for (const key of ["contains", "dependentRequired", "propertyNames"]) if (node[key] !== undefined) refuse(`${pointer}/${key}`, key);
     if (node.items === true || node.items === false) refuse(`${pointer}/items`, "items (a boolean)");
     if (Array.isArray(node.allOf) && node.allOf.some((member) => isObject(member) && positions(member).some((p) => CODEX_DESCRIBED_KEYWORDS.some((k) => k !== "title" && k !== "default" && p.node[k] !== undefined)))) refuse(`${pointer}/allOf`, "allOf with constraints in its members");
   }
@@ -125,7 +152,7 @@ export function codexSchemaProblems(tool: string, schema: unknown): string[] {
 export function describeDropped(schema: unknown): string[] {
   const lines: [string, string][] = [];
   for (const { pointer, path, node } of positions(schema)) {
-    const words = ORDER.flatMap((key) => (node[key] === undefined ? [] : [DESCRIBED[key]!(node[key])].filter((w): w is string => w !== undefined)));
+    const words = ORDER.flatMap((key) => (node[key] === undefined ? [] : [DESCRIBED[key]!(node[key], node)].filter((w): w is string => w !== undefined)));
     if (!words.length) continue;
     const type = typeof node.type === "string" ? [node.type] : [];
     lines.push([pointer, `${path || "(the whole value)"}: ${[...type, ...words].join(", ")}`]);
@@ -146,6 +173,8 @@ export function stripDescribed(schema: unknown): unknown {
   const copy = structuredClone(schema);
   for (const { node } of positions(copy)) {
     let stripped = false;
+    // A keyword Codex drops whole leaves the node's type as it was (measured: an untyped node is forwarded `{}`).
+    for (const key of DROPPED_WHOLE) delete node[key];
     for (const key of [...CODEX_DESCRIBED_KEYWORDS, ...NOISE]) if (key in node) { delete node[key]; stripped = true; }
     // A const is an enum of one; an enum or const with no type is typed string (strings only: the others are refused).
     if (node.const !== undefined) { node.enum = [node.const]; delete node.const; }
@@ -154,4 +183,10 @@ export function stripDescribed(schema: unknown): unknown {
     if (node.type === "object" && node.properties === undefined) node.properties = {};
   }
   return copy;
+}
+
+/** Whether a call to a tool with `schema` is checked against it by the adapter before it runs: when the schema holds a
+ *  keyword Codex drops whole (DROPPED_WHOLE), which the model is told in words but not given in its schema. */
+export function needsArgumentCheck(schema: unknown): boolean {
+  return positions(schema).some(({ node }) => DROPPED_WHOLE.some((key) => node[key] !== undefined));
 }

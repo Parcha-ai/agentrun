@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-harness-codex, @parcha/agentrun-kernel
+kind: fix
+---
+A codex agent can now use a tool whose input schema holds `propertyNames`, `contains` (with `minContains` and `maxContains`) or `dependentRequired`, such as monid's `exa/answer` and `exa/contents`, whose `body.outputSchema` lists `propertyNames`. Before, the save was refused with a 422 ("propertyNames is not supported by Codex 0.164.0 (it drops or retypes it)"). Codex 0.164.0 only drops these keywords and keeps the node's type, as measured on the pinned binary (`test/fixtures/schema-column.json`). The adapter now writes each rule into the tool's description with its value spelled out. A rule every property name meets, like `{ "type": "string" }`, adds nothing. Before such a tool runs a call, the adapter checks the call against the tool's original schema. A call that breaks the schema gets an error naming the rule, and the tool doesn't run. The kernel exports that check as `toolArgumentProblems(schema, args)`.

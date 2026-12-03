@@ -2,7 +2,7 @@
 // name and JSON pointer. The cases are SCHEMA_CHECK_CASES, which each adapter's own check() test runs too.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { toolSchemaProblems } from '@parcha/agentrun-kernel';
+import { toolArgumentProblems, toolSchemaProblems } from '@parcha/agentrun-kernel';
 import { SCHEMA_CHECK_CASES } from '@parcha/agentrun-kernel/testing';
 
 /** The JSON pointers a problem list names (`<tool>: <pointer>: <why>`). */
@@ -34,4 +34,13 @@ test('a schema that is not JSON (a cycle in its objects, a BigInt) is refused at
   assert.match(problem, /^loop: \/: the schema is not JSON \(.*circular/i);
   assert.deepEqual(rest, []);
   assert.match(toolSchemaProblems('big', { type: 'object', properties: { n: { type: 'integer', maximum: 10n } } })[0], /^big: \/: the schema is not JSON/);
+});
+
+test("toolArgumentProblems: where a call's arguments break the tool's own schema, by pointer; none when they meet it", () => {
+  const schema = { $schema: "http://json-schema.org/draft-07/schema#", type: "object", properties: { m: { type: "object", propertyNames: { pattern: "^a" } }, site: { type: "string", format: "uri" } }, required: ["m"] };
+  assert.deepEqual(toolArgumentProblems(schema, { m: { ab: 1 }, site: "not a uri" }), [], "met; a format is a name, not checked; $schema read as 2020-12");
+  assert.deepEqual(toolArgumentProblems(schema, { m: { zz: 1, ay: 2 } }), ['/m (the property name "zz"): must match pattern "^a"']);
+  assert.deepEqual(toolArgumentProblems(schema, {}), ["/: must have required property 'm'"]);
+  assert.equal(toolArgumentProblems(schema, { m: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`z${i}`, i])) }).length, 5, "at most five");
+  assert.match(toolArgumentProblems({ type: "object", properties: { a: { $ref: "#/$defs/Missing" } } }, {})[0], /^\/: the tool's schema could not be compiled to check the call/);
 });
