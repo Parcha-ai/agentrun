@@ -1,7 +1,7 @@
 // The session's local machine, attacked from the side Codex sits on: the child's environment, and the directories it
 // may write and tail. No network.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { request } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -349,4 +349,71 @@ test("a session's lines reach the app-server unchanged, in order and at once; on
   guarded.send(late);
   guarded.send(interrupt);
   assert.deepEqual(got.slice(lines.length), [JSON.stringify(interrupt)], 'a stopped drive starts no turn; its other lines still go');
+});
+
+/** What `promise` came to within `ms`, or 'pending': the bound only limits how long a red run takes. */
+const within = (promise, ms) => Promise.race([promise.then(() => 'resolved', (err) => `rejected: ${err?.message ?? err}`), new Promise((resolve) => setTimeout(() => resolve('pending'), ms))]);
+
+test("a second machine on a session directory another one holds waits for that one's close: it never makes the live session's codex-home over", async () => {
+  const dir = scratch();
+  const acquire = localMachine({ dir, proxy: { hooks, tools: [] }, leaseWaitMs: 60_000 });
+  const first = await acquire({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  // A file of the live session's own in its codex-home: a second machine's wipe would take it.
+  const mark = join(first.dirs['codex-home'], 'live-mark');
+  writeFileSync(mark, 'live');
+  // The same session opened again while the first is still open (serve's restart after a kernel fault, its close past
+  // its bound): the same directory.
+  const second = acquire({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  assert.equal(await within(second, 1_000), 'pending', 'the second machine was given the directory while the first held it');
+  assert.ok(existsSync(mark), "the live session's codex-home was made over");
+  await first.close();
+  const next = await second;
+  try {
+    await next.files.wipe();
+    assert.equal(existsSync(mark), false, 'the directory is the second machine\'s once the first closed');
+  } finally {
+    await next.close();
+  }
+  assert.equal(existsSync(join(dir, '.lease')), false, 'the lease goes with the last close');
+});
+
+test("a machine whose directory stays held past its wait refuses, naming it; one stopped while it waits stops; the holder is untouched", async () => {
+  const dir = scratch();
+  const acquire = (options) => localMachine({ dir, proxy: { hooks, tools: [] }, ...options });
+  const first = await acquire({})({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  writeFileSync(join(first.dirs['codex-home'], 'live-mark'), 'live');
+  try {
+    await assert.rejects(acquire({ leaseWaitMs: 200 })({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) }), /the session directory .* is held by another session's machine, still open after 200 ms/);
+    const stop = new AbortController();
+    const stopped = acquire({ leaseWaitMs: 60_000 })({ ctx: { runId: 'r1', signal: stop.signal }, model: gatewayHandler(route) });
+    stop.abort(new Error('the open was stopped'));
+    await assert.rejects(stopped, /the open was stopped/);
+    assert.ok(existsSync(join(first.dirs['codex-home'], 'live-mark')), "the holder's codex-home was touched");
+  } finally {
+    await first.close();
+  }
+  // Once it closed, the directory is free at once.
+  const again = await acquire({ leaseWaitMs: 0 })({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  await again.close();
+});
+
+test("a session directory another process holds is waited for; one a process that is gone held is taken over", async () => {
+  const dir = scratch();
+  const acquire = (waitMs) => localMachine({ dir, proxy: { hooks, tools: [] }, leaseWaitMs: waitMs })({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  // Another process's lease: one that is running.
+  const other = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    writeFileSync(join(dir, '.lease'), String(other.pid));
+    await assert.rejects(acquire(300), /is held by another session's machine/);
+  } finally {
+    other.kill('SIGKILL');
+    await new Promise((resolve) => other.once('exit', resolve));
+  }
+  // Its process gone (the host was killed, say): the lease is stale, and taken over.
+  const machine = await acquire(0);
+  try {
+    assert.equal(readFileSync(join(dir, '.lease'), 'utf8'), String(process.pid));
+  } finally {
+    await machine.close();
+  }
 });

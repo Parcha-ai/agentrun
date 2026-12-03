@@ -187,9 +187,9 @@ async function initializeOnce(command: string, env: Record<string, string>, cwd:
  * The seed for `binary` in `<root>/<version>`, made there afresh (one already there is removed first, never taken): the
  * binary run once in an empty CODEX_HOME of its own (stateSeedEnv) until it answers `initialize`, its five databases checked and
  * vacuumed into the seed, with the stamp, read-only, put in place by one rename. Resolves with the seed's folder and
- * whether this call made it, or why there is none (the sessions then run as without one). Throws nothing. `signal` stops it: its Codex is killed, and nothing of the make is left.
+ * how long the make took, or why there is none (the sessions then run as without one). Throws nothing. `signal` stops it: its Codex is killed, and nothing of the make is left.
  */
-export async function makeStateSeed(options: StateSeedBinary & { root: string; signal?: AbortSignal }): Promise<{ dir: string; made: boolean; ms: number } | { why: string }> {
+export async function makeStateSeed(options: StateSeedBinary & { root: string; signal?: AbortSignal }): Promise<{ dir: string; ms: number } | { why: string }> {
   const started = performance.now();
   const ms = () => Math.round(performance.now() - started);
   const { root, command, version, sha256: binarySha, signal } = options;
@@ -232,34 +232,26 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string; s
     await writeFile(join(out, STATE_SEED_STAMP), JSON.stringify(stamp), { mode: 0o444 });
     // Whatever the process's umask: read by every user.
     await chmod(join(out, STATE_SEED_STAMP), 0o444);
-    // One that is there and can't be read (another build's, cut short) is this user's to replace; another user's stays.
-    const there = await lstat(dir).catch(() => undefined);
-    if (there) {
-      if (there.uid !== owner) return { why: `${dir} is there, owned by uid ${there.uid}, not this process's ${owner}` };
-      await writableTree(dir);
-      await rm(dir, { recursive: true, force: true });
-    }
-    try {
-      // Read by every user, written by this one alone: its files are read-only, and its owner can still remove it (the
-      // data folder it is in goes with an rm -rf).
-      await rename(out, dir);
-      await chmod(dir, 0o755);
-    } catch (error) {
-      // Another runner on this data put its own in place first: that one is the seed.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error;
-      const theirs = readStateSeed(root, { version, sha256: binarySha, owner });
-      if (!('files' in theirs)) return { why: theirs.why };
-      // Checked as a make of this call's own is: one with a row, a trigger or a view is removed, not given to runs.
-      const rows = seedRowsWhy(dir);
-      if (rows) {
-        await removeOwn(dir, owner);
-        return { why: `${rows} (the seed another make put there, removed)` };
+    // Put in place by one rename. One there already (an earlier build's cut short, another make's, or one written while
+    // this one ran) is never taken, however it reads: it is removed, if this user's, and this make's own, checked above,
+    // put in its place. Once: a second one there means makes on this data race, and this one gives way with no seed.
+    for (let tries = 0; ; tries += 1) {
+      try {
+        // Read by every user, written by this one alone: its files are read-only, and its owner can still remove it (the
+        // data folder it is in goes with an rm -rf).
+        await rename(out, dir);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'ENOTDIR') throw error;
+        if (tries > 0) return { why: `another seed was put in ${dir} again while this make put its own there` };
+        const left = await removeOwn(dir, owner);
+        if (left) return { why: left };
       }
-      return { dir, made: false, ms: ms() };
     }
+    await chmod(dir, 0o755);
     const read = readStateSeed(root, { version, sha256: binarySha, owner });
-    return 'files' in read ? { dir, made: true, ms: ms() } : { why: read.why };
+    return 'files' in read ? { dir, ms: ms() } : { why: read.why };
   } catch (error) {
     return { why: String((error as Error)?.message ?? error).slice(0, 300) };
   } finally {

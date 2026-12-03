@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-harness-codex, @parcha/agentrun-serve
+kind: fix
+---
+A Codex session's directory is held by one machine at a time. A session opened again on the same directory while the first one is still closing (serve restarts a run's session after a kernel fault, and gives the old one's close 2 s) used to make over, then wipe, the live session's `codex-home` under its Codex. Now the second machine waits for the first one's close, up to `leaseWaitMs` (default 30 s) and while its drive holds, then refuses, naming the directory. The lease is held in the process and in a `.lease` lockfile in the directory, so another process's machine is waited for too; a lockfile whose process is gone is taken over. The Codex state seed is never taken from another make either: a seed another make put in place while this one ran is removed and this make's own put there (`makeStateSeed`'s result no longer has `made`). A runner's start removes only its own Codex version's seed, so other versions' seeds and a make under way in another runner on the same data stay. `@parcha/agentrun-harness-codex/facts` also exports `CODEX_VERSION`.
