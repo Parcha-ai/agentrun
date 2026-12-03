@@ -4656,12 +4656,22 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Why `output` is null on an agentic run whose agent has an `output_schema`: the final answer still had no json block meeting it after the one retry. Absent when the output met the schema, the agent has none, or the run is a workflow's.",
       "x-agentrun-serve": "outputcontract/1",
     },
+    cut: {
+      type: "object", additionalProperties: false, required: ["reason", "output_tokens", "message"],
+      properties: {
+        reason: { type: "string", enum: [OUTPUT_LIMIT], description: "What cut the answer: `output_limit`, the model's own output limit. A closed set: another kind of cut is a change to this schema, never a new value under it." },
+        output_tokens: { type: ["integer", "null"], minimum: 1, description: "What the cut answer used, when its harness reports it; null otherwise." },
+        message: { type: "string", description: "The cut in words, for a person: \"The answer was cut at the model's output limit (N tokens).\"" },
+      },
+      description: `On a completed run whose answer was cut at the model's output limit, and only then: \`final_answer\` is the text the model wrote before the cut, as it came, unfinished. Read from that answer's stop, never from its words. A run whose answer was cut at the output its cap left it fails instead (\`run_failed\`, in the cap's words). With an \`output_schema\`, a cut answer is not asked again: when it misses the schema, \`output_error\` says why beside this. Absent on every other run, and on a run that ended before this field was added.`,
+      "x-agentrun-serve": "cutanswer/1",
+    },
   },
   RunError: {
     details: {
       type: "object", additionalProperties: false, required: ["reason"],
       properties: { reason: { enum: [LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, OUTPUT_LIMIT, WORKFLOW_FAILED_REASON] } },
-      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started; \`${CAPACITY_REASON}\`, with \`computer_unavailable\`, the provider refused to create the run's computer for capacity (the one retryable failure); \`${OUTPUT_LIMIT}\`, with \`run_failed\`, the answer the run would end on was cut at the model's output limit, so it is unfinished: read from that answer's stop, never from the error's words, and set by the run's end, so a run that ended before this value was added has none. \`result.final_answer\` holds the text it wrote before the cut; \`${WORKFLOW_FAILED_REASON}\`, with \`run_failed\`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's.`,
+      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started; \`${CAPACITY_REASON}\`, with \`computer_unavailable\`, the provider refused to create the run's computer for capacity (the one retryable failure); \`${OUTPUT_LIMIT}\`, with \`run_failed\`, on a run that failed before a cut answer ended a run completed (\`result.cut\`): the answer the run would end on was cut at the model's output limit, so it is unfinished, read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. No run ends so now; \`${WORKFLOW_FAILED_REASON}\`, with \`run_failed\`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's.`,
       "x-agentrun-serve": "outputlimit/1",
     },
     limit: {

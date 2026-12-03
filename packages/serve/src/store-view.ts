@@ -20,7 +20,7 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { cutAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -306,9 +306,10 @@ interface StoreRun {
   readonly output: unknown;
   /** An escalated workflow run's review, as its end kept it (EndData.review); undefined when it kept none. */
   readonly review?: EndData["review"];
-  /** Why a failed run failed, as the end it is served by kept it (EndData.stop; a look-back's kept end's): undefined when
-   *  it kept none. */
+  /** That the answer the run ended on was cut at the model's output limit, as the end it is served by kept it (EndData.stop
+   *  and its outputTokens; a look-back's kept end's): undefined when it kept none. */
   readonly stop?: EndData["stop"];
+  readonly cutTokens?: number;
   /** An ended agentic run's structured answer against its revision's output schema (definition.output_schema), read off
    *  its final answer as the journal keeps it, whole and uncut (answer-json.ts structuredAnswer), or why it has none (a
    *  run with no final answer among them: result.output_error): undefined when the agent has no schema or the run has not
@@ -623,7 +624,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // An escalated workflow run's review, as its end kept it (the escalate node's kind, label and summary).
   const review = (end?.data as EndData | undefined)?.review;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const stop = lookingBack ? lookingBack.stop : (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.stop;
+  const servedEnd: Pick<EndData, "stop" | "outputTokens"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const stop = servedEnd?.stop;
+  const cutTokens = stop ? servedEnd?.outputTokens : undefined;
   // What its decisions booked (their own session, never on the usage row, which counts its model requests and paid tools).
   const booked = bookedSpend(records.entries as never, "decisions");
   const decisions = booked.requests ? booked : undefined;
@@ -648,7 +651,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     github: unshown ? null : factoryGithub(launch, (text) => withoutLoopback(redacted(text, values))),
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -908,7 +911,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // whose answer was cut at the model's output limit, or at the output its cap left (loop-contract's cutAnswerEnd): the
   // model wrote it and never finished, and the run still reads failed in the cut's words, so it is never taken for done.
   // Its answer is its last turn's (cutTurnRowOf), never the row's summary, which holds the cap's or the cut's words.
-  const keepsCut = status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary));
+  // A completed run that ended on an answer the model's output limit cut (its end's stop) serves that answer the same way.
+  const limitCut = status === "completed" && run.stop === OUTPUT_LIMIT;
+  const keepsCut = (status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary))) || limitCut;
   // A text the timeline cut at its cap is read whole from the journal and served as an answer row is (wholeAnswerFor).
   const capRow = keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
   let capAnswer = capRow?.text ?? null;
@@ -919,7 +924,10 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // Why a completed agentic run with an output schema has no output (its answer still missed the schema after the runner's
   // one retry), in shown words: a JSON parse error can quote the answer.
   const outputError = row.kind === "agentic" && !unshown && structured && "why" in structured ? { output_error: shownWords(structured.why) } : {};
-  const result = status === "completed" ? { output: servedOutput, final_answer: servedAnswer(finalAnswer), ...outputError } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
+  // A completed run whose answer the model's output limit cut says so beside it (its end's stop, never words): the answer
+  // is the model's own text as it came, and `cut` names the limit and what the answer used (openapi cutanswer/1).
+  const cut = limitCut ? { cut: { reason: OUTPUT_LIMIT, output_tokens: typeof run.cutTokens === "number" && Number.isSafeInteger(run.cutTokens) && run.cutTokens > 0 ? run.cutTokens : null, message: cutNote(run.cutTokens) } } : {};
+  const result = status === "completed" ? { output: servedOutput, final_answer: servedAnswer(limitCut ? capAnswer ?? finalAnswer : finalAnswer), ...outputError, ...cut } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
   // A failed run's reason in the model's own words when the store holds them: the last model-error row's text (a provider's
   // refusal, rendered from its pi.assistant error entry), else the run row's summary (the runner's generic "gave no answer").
   // It reads as the run's Timeline error row does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain

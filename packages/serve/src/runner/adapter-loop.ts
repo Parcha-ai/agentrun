@@ -3776,11 +3776,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             parkOn = callId;
           }
           else {
-            // An answer cut at the model's output limit is unfinished: the run fails, saying so, never ended (loop.ts cutOf,
-            // the direct loop's rule: the words are loop-contract's cutAtLimit). A cut at the model's own limit keeps that on
-            // its end (EndData.stop), so the run's read names it by the answer's stop, never by its words.
+            // An answer cut at the output the run's cap left it is unfinished for the cap: the run fails in the cap's words
+            // (loop.ts cutOf `cap`, cutWords), never ended. One the model's own output limit cut is the run's answer as it
+            // came: the run ends on it, its end keeping the cut (EndData.stop, the cut's output), so the run's read says so
+            // by the answer's stop, never by words (result.cut). Either is the last answer: one the run went on from is none.
             const answerCut = cutOf(settledEntries);
-            const cut = answerCut && cutWords(answerCut);
+            const cut = answerCut?.by === "cap" ? cutWords(answerCut) : undefined;
+            const limitCut = answerCut?.by === "limit" ? answerCut : undefined;
             // The rows the runner has not handed on yet (its next poll may be half a second away): handed on now, so a
             // message sent while the turn worked is one of the run's turns below, never refused by its end. Bounded: a
             // command that waits on this loop cannot hold its end.
@@ -3811,12 +3813,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // in the same session, never a second time (outputRetried reads the record, so a later claim does not ask
             // either), and not once the run is wrapping up at its cap (the room left is its answer's, and a retry that
             // could not fit would park the run for the retry's sake). The run's result then says why (output_error).
-            const miss = cut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(lastAnswerText(settledEntries), spec.outputSchema);
+            // A cut answer is not asked again: what a retry would ask for is the same long answer, which the limit would cut
+            // again. One that misses the schema is served with why (output_error) beside its cut.
+            const miss = cut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(lastAnswerText(settledEntries), spec.outputSchema);
             if (miss !== undefined && !(await wrapUp())) {
               turn = sendOutputRetry(miss);
               continue;
             }
-            data = cut ? { state: "failed", summary: cut, ...(answerCut?.by === "limit" ? { stop: OUTPUT_LIMIT } : {}) } : { state: "ended" };
+            data = cut ? { state: "failed", summary: cut } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : { state: "ended" };
           }
           break;
         }
