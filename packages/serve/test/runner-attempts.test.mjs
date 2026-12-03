@@ -456,6 +456,30 @@ test("a turn short of the bound whose learning deadlines cannot be read is not g
   assert.equal(loops.claims.length, 1, "runner-b started no loop");
 });
 
+/** `store` on which every run is a learning child past its deadline (runs.learningDeadlines) and no command is written
+ *  (command): every other call as is. */
+const overdueCancelRefused = (store) => {
+  const bound = (target, key) => {
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const runs = new Proxy(store.runs, {
+    get: (target, key) => (key === "learningDeadlines" ? async (runIds) => new Map(runIds.map((runId) => [runId, 0])) : bound(target, key)),
+  });
+  return new Proxy(store, {
+    get: (target, key) => (key === "runs" ? runs : key === "command" ? async () => { throw new Error("the cancel was not written"); } : bound(target, key)),
+  });
+};
+
+test("a turn at its third lost runner, past its learning deadline, whose cancel is not written still ends failed: the claim is not given back", async (t) => {
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, overdueCancelRefused);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3, "runner-d started no loop");
+  assert.ok(events.some((event) => event.type === "learning-deadline"), "its deadline was seen");
+  assert.equal(events.filter((event) => event.type === "handed-back").length, 0);
+});
+
 test("a batch whose lost runners take longer than a lease to read keeps its claims: renewed while they wait, the turn ends at its third lost runner", async (t) => {
   // runner-d's read takes three leases (400 ms each).
   const slow = lostReadsBy(async (target, runIds) => {
