@@ -81,6 +81,21 @@ export function evict(key: string, image: string): void {
 	if (BAKES.get(key)?.image === image) BAKES.delete(key);
 }
 
+/** The images refused for the daemon they hold (refuse), each with its key: a set of `key image` lines. */
+const REFUSED = new Set<string>();
+
+/**
+ * The key's image refused for the daemon it holds: evicted, and remembered for this process whether or not the vendor's
+ * copy was deleted, so a find that answers it again is never taken (refused), and the next bake makes a new build.
+ */
+export function refuse(key: string, image: string): void {
+	evict(key, image);
+	REFUSED.add(`${key} ${image}`);
+}
+
+/** Whether image was refused for key in this process (refuse). */
+export const refused = (key: string, image: string): boolean => REFUSED.has(`${key} ${image}`);
+
 /**
  * How long an old daemon build's image is kept past its last use (or its making, where the vendor reports no use) where
  * the vendor keeps images until deleted, when HostedOptions.bake gives no sweepAfterMs.
