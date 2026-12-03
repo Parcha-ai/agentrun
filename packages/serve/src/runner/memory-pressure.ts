@@ -71,10 +71,16 @@ const cgroupPaths = (membership: string): { v2?: string; v1?: string } => {
   return paths;
 };
 
+/** The fullest of `levels`, by the share of its limit it holds: undefined when there are none. */
+const fullest = (levels: readonly ContainerMemory[]): ContainerMemory | undefined =>
+  levels.reduce<ContainerMemory | undefined>((most, level) => (most === undefined || level.usedBytes * most.limitBytes > most.usedBytes * level.limitBytes ? level : most), undefined);
+
 /** The container's memory under the cgroup mount `root` (cgroup v2, else v1), or undefined when it has no limit or none
- *  can be read. Read in the process's own cgroup (`membership`, its /proc/self/cgroup), else the nearest parent with a
- *  limit (cgroupDirs). v2: memory.current less memory.stat's inactive_file, of memory.max ("max": none). v1:
- *  memory/memory.usage_in_bytes less memory.stat's total_inactive_file, of memory/memory.limit_in_bytes. */
+ *  can be read. Read in the process's own cgroup (`membership`, its /proc/self/cgroup) and each parent up to the mount
+ *  (cgroupDirs): of every level with a limit, the fullest, since the OOM kill comes at whichever limit is reached first (a
+ *  container well under its own limit can fill a pod's). v2: memory.current less memory.stat's inactive_file, of
+ *  memory.max ("max": none). v1: memory/memory.usage_in_bytes less memory.stat's total_inactive_file, of
+ *  memory/memory.limit_in_bytes. */
 export function containerMemory(root: string = CGROUP_ROOT, read: (path: string) => string = (path) => readFileSync(path, "utf8"), membership: () => string = () => readFileSync(SELF_CGROUP, "utf8")): ContainerMemory | undefined {
   const of = (name: string): string | undefined => {
     try {
@@ -90,25 +96,25 @@ export function containerMemory(root: string = CGROUP_ROOT, read: (path: string)
     // No membership to read: the mount alone.
   }
   let unified = false;
+  const v2: ContainerMemory[] = [];
   for (const dir of cgroupDirs(paths.v2)) {
     const max = of(`${dir}/memory.max`);
     if (max === undefined) continue;
     unified = true;
     const limit = bytesOf(max);
-    if (limit === undefined || limit <= 0) continue;
     const usage = bytesOf(of(`${dir}/memory.current`) ?? "");
-    if (usage === undefined) return undefined;
-    return held(usage, statOf(of(`${dir}/memory.stat`) ?? "", "inactive_file"), limit);
+    if (limit === undefined || limit <= 0 || usage === undefined) continue;
+    v2.push(held(usage, statOf(of(`${dir}/memory.stat`) ?? "", "inactive_file"), limit));
   }
-  if (unified) return undefined;
+  if (unified) return fullest(v2);
+  const v1: ContainerMemory[] = [];
   for (const dir of cgroupDirs(paths.v1)) {
     const limit = bytesOf(of(`/memory${dir}/memory.limit_in_bytes`) ?? "");
-    if (limit === undefined || limit <= 0 || limit >= V1_UNLIMITED) continue;
     const usage = bytesOf(of(`/memory${dir}/memory.usage_in_bytes`) ?? "");
-    if (usage === undefined) return undefined;
-    return held(usage, statOf(of(`/memory${dir}/memory.stat`) ?? "", "total_inactive_file"), limit);
+    if (limit === undefined || limit <= 0 || limit >= V1_UNLIMITED || usage === undefined) continue;
+    v1.push(held(usage, statOf(of(`/memory${dir}/memory.stat`) ?? "", "total_inactive_file"), limit));
   }
-  return undefined;
+  return fullest(v1);
 }
 
 /** What `memory` holds of its limit, in percent. */
