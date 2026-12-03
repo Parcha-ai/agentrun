@@ -72,7 +72,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
-import { type ContainerMemory, containerMemory, firstRefusal, memoryGate } from "./memory-pressure.js";
+import { type ContainerMemory, containerMemory, memoryGate } from "./memory-pressure.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
@@ -327,10 +327,13 @@ export function checkRunner(options: { dataDir: string; name: string; now?: () =
 export const runnerCensus = (store: Store, dataDir: string, sealKey: Buffer, env: NodeJS.ProcessEnv, makeDisk?: ServerRunWorkspaceOptions["makeDisk"]): ReturnType<typeof runCensus> =>
   runCensus(store, { data: dataDir, sealKey, env: withSecrets(env, "own"), ...(makeDisk ? { makeDisk } : {}) });
 
-/** A runner's claim gate (runner.ts claimGate): its container's memory first (memory-pressure.ts memoryGate, read by
- *  `readMemory`), then its disk (disk-free.ts diskFreeGate). A refusal ends the asking. */
-export const runnerClaimGate = (store: Parameters<typeof diskFreeGate>[0], dataDir: string, env: Parameters<typeof diskFreeGate>[2], kind: string, readMemory: () => ContainerMemory | undefined = containerMemory): ((fresh: boolean) => Promise<string | undefined>) =>
-  firstRefusal(memoryGate(readMemory), diskFreeGate(store, dataDir, env, kind));
+/** A runner's gates on its claims (runner.ts): its container's memory as a pause (claimPause: memory-pressure.ts
+ *  memoryGate, read by `readMemory`), which passes, so the runs queued wait for it; its disk as a refusal (claimGate:
+ *  disk-free.ts diskFreeGate), on its presence row. */
+export const runnerGates = (store: Parameters<typeof diskFreeGate>[0], dataDir: string, env: Parameters<typeof diskFreeGate>[2], kind: string, readMemory: () => ContainerMemory | undefined = containerMemory): { claimPause: (fresh: boolean) => Promise<string | undefined>; claimGate: (fresh: boolean) => Promise<string | undefined> } => ({
+  claimPause: memoryGate(readMemory),
+  claimGate: diskFreeGate(store, dataDir, env, kind),
+});
 
 /** Opens the store as a runner and starts claiming runs. */
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
@@ -390,11 +393,11 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       memory,
       ...(options.onEvent ? { onEvent: options.onEvent } : {}),
       runEnded,
-      // A runner whose container holds 85% of its memory limit claims nothing until it is below 80% (memory-pressure.ts),
-      // so a claim never takes it to its OOM kill. A runner on a disk of its own claims nothing while the server keeps
-      // runs' folders on the server's disk (Mode 1), and says why on its presence row (disk-free.ts): those runs wait for
-      // a runner on the server's disk.
-      claimGate: runnerClaimGate(store, options.dataDir, env, kind),
+      // A runner whose container holds 85% of its memory limit pauses its claims until it is below 80% (memory-pressure.ts),
+      // so a claim never takes it to its OOM kill; the runs queued wait. A runner on a disk of its own claims nothing while
+      // the server keeps runs' folders on the server's disk (Mode 1), and says why on its presence row (disk-free.ts):
+      // those runs wait for a runner on the server's disk.
+      ...runnerGates(store, options.dataDir, env, kind),
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
     });
   } catch (error) {
@@ -675,7 +678,7 @@ export function lastResort(name: string, write: (line: string) => void = (line) 
 
 /** One line of what the runner did, in its name. */
 function said(name: string, event: RunnerEvent): string | undefined {
-  if (event.type === "refusing") return event.reason === null ? `Runner ${name} claims runs again` : undefined;
+  if (event.type === "refusing" || event.type === "pausing") return event.reason === null ? `Runner ${name} claims runs again` : undefined;
   if (event.type === "claimed") return `Runner ${name} claimed ${event.claim.runId} (epoch ${event.claim.epoch})`;
   if (event.type === "released") return `Runner ${name} released ${event.runId} (${event.end})`;
   if (event.type === "started" || event.type === "ended") return runLine(event);
@@ -688,6 +691,7 @@ function said(name: string, event: RunnerEvent): string | undefined {
  *  lapse of every claim at once shows its cause. */
 export function troubleLine(name: string, event: RunnerEvent): string | undefined {
   if (event.type === "refusing" && event.reason !== null) return `Runner ${name} claims nothing: ${event.reason}`;
+  if (event.type === "pausing" && event.reason !== null) return `Runner ${name} claims nothing for now: ${event.reason}`;
   if (event.type === "claim-lost") return `Runner ${name} lost its claim on ${event.runId} (${event.why})`;
   if (event.type === "error") return `Runner ${name}: ${event.step}${event.runId ? ` ${event.runId}` : ""}: ${event.message}`;
   return undefined;
@@ -798,7 +802,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
         // Each a log record too (line-out.ts): an error at `error`, a refusal and a lost claim at `warn`.
         // A line of a run (beside.ts eventRun) is in the run's trace, its run named, whether or not its words have a field.
         const run = eventRun(event);
-        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "", event.type === "error" ? "error" : "warn", run);
+        if (event.type === "error" || ((event.type === "refusing" || event.type === "pausing") && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "", event.type === "error" ? "error" : "warn", run);
         const line = said(runnerOf, event);
         if (line) outLine(line, event.type === "claim-lost" ? "warn" : "info", run);
         // Its metric line beside it (runner-metrics.ts): claims, hand-backs by cause, the drain.
