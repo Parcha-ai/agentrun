@@ -4,8 +4,9 @@
 // lists every package it pins, so a release's time from upload to installable is the slowest pin's lag plus the launcher's own.
 //   node scripts/release-listing-lag.mjs   (the checkout's .release/, after the verification waited for every package)
 // It writes `.release/listing-lag.json` (kept with the release's evidence, so lags can be compared across releases) and prints a
-// Markdown table for the step summary. It only measures: it exits 0 whatever it reads, and a package npm's time can't be read for
-// says so in its row.
+// Markdown table for the step summary. It only measures: a package npm's time can't be read for says so in its row, and a release
+// it can't measure at all (no plan, no record of uploads, an evidence file it can't write) says why and exits 1, for the workflow
+// to warn and go on.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMain } from './is-main.mjs';
@@ -19,14 +20,17 @@ export const minutes = ms => {
   return `${ms < 0 ? '-' : ''}${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 };
 
-/** npm's time for `name@version`, or undefined when it can't be read: two tries, each bounded by `timeoutMs`. */
+/**
+ * npm's time for `name@version`, or undefined when it can't be read: two tries, each bounded by `timeoutMs`. A packument without a
+ * readable time for the version (a cached one from before npm listed it) is a failed try too.
+ */
 export async function listedAt(name, version, { registry = REGISTRY, fetchImpl = fetch, timeoutMs = 15_000 } = {}) {
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       const response = await fetchImpl(`${registry}${encodeURIComponent(name)}`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
       if (response.ok) {
         const at = (await response.json())?.time?.[version];
-        return typeof at === 'string' && !Number.isNaN(Date.parse(at)) ? at : undefined;
+        if (typeof at === 'string' && !Number.isNaN(Date.parse(at))) return at;
       }
     } catch {
       // A read that fails is tried once more, then left unread.
@@ -59,6 +63,7 @@ export function lagTable(rows) {
   return `${lines.join('\n')}\n`;
 }
 
+/** `{ measured, summary }`: the table, or why the release could not be measured at all. */
 export async function main({ root = process.cwd(), registry, fetchImpl } = {}) {
   let rows = [];
   try {
@@ -67,9 +72,13 @@ export async function main({ root = process.cwd(), registry, fetchImpl } = {}) {
     rows = await listingLags({ plan, uploads, registry, fetchImpl });
     writeFileSync(join(root, '.release/listing-lag.json'), `${JSON.stringify(rows, null, 2)}\n`);
   } catch (error) {
-    return `npm's listing lag was not measured (${error instanceof Error ? error.message : 'unknown error'}).\n`;
+    return { measured: false, summary: `npm's listing lag was not measured (${error instanceof Error ? error.message : 'unknown error'}).\n` };
   }
-  return lagTable(rows);
+  return { measured: true, summary: lagTable(rows) };
 }
 
-if (isMain(import.meta)) process.stdout.write(await main());
+if (isMain(import.meta)) {
+  const { measured, summary } = await main();
+  process.stdout.write(summary);
+  if (!measured) process.exitCode = 1;
+}

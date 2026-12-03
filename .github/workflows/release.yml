@@ -492,7 +492,8 @@ jobs:
             fi
           done
           # How long npm took to list each upload, now that every one was waited for: a table in the step summary, and
-          # .release/listing-lag.json in the release's evidence. It only measures, so it never fails the step.
+          # .release/listing-lag.json in the release's evidence. It only measures: a release it could not measure is a warning, never
+          # a failed step.
           node scripts/release-listing-lag.mjs >> "$GITHUB_STEP_SUMMARY" || echo "::warning::npm's listing lag could not be measured."
           [ "${#refused[@]}" -eq 0 ] || { echo "npm refused publishing ${refused[*]}; every package published was verified" >&2; exit 1; }
           [ "${#bad[@]}" -eq 0 ] || { echo "a published package failed verification against the registry: ${bad[*]}" >&2; exit 1; }

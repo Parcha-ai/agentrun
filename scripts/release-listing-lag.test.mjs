@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { lagTable, listedAt, listingLags, main, minutes } from './release-listing-lag.mjs';
 
@@ -44,13 +46,19 @@ test('npm\'s time for a version is read from its full packument, once more after
   let calls = 0;
   const flaky = async (...args) => (calls++ === 0 ? new Response(null, { status: 503 }) : fetchImpl(...args));
   assert.equal(await listedAt('@scope/serve', '0.1.0-beta.9', { registry: REGISTRY, fetchImpl: flaky }), '2026-12-02T22:46:00.000Z');
+  let reads = 0;
+  const stale = async (...args) => (reads++ === 0 ? Response.json({ time: { '0.1.0-beta.8': '2026-12-01T00:00:00.000Z' } }) : fetchImpl(...args));
+  assert.equal(await listedAt('@scope/serve', '0.1.0-beta.9', { registry: REGISTRY, fetchImpl: stale }), '2026-12-02T22:46:00.000Z', 'a cached packument from before npm listed the version is read again');
+  assert.equal(reads, 2);
   for (const answer of [503, new Error('socket hang up')]) {
     const failing = registry({ '@scope/serve': answer });
     assert.equal(await listedAt('@scope/serve', '0.1.0-beta.9', { registry: REGISTRY, fetchImpl: failing.fetchImpl }), undefined);
     assert.equal(failing.asked.length, 2, 'two tries, no more');
   }
   for (const time of [{}, { '0.1.0-beta.9': 'soon' }, { '0.1.0-beta.9': 7 }]) {
-    assert.equal(await listedAt('@scope/serve', '0.1.0-beta.9', { registry: REGISTRY, fetchImpl: registry({ '@scope/serve': time }).fetchImpl }), undefined);
+    const unreadable = registry({ '@scope/serve': time });
+    assert.equal(await listedAt('@scope/serve', '0.1.0-beta.9', { registry: REGISTRY, fetchImpl: unreadable.fetchImpl }), undefined);
+    assert.equal(unreadable.asked.length, 2, 'an unreadable time is tried once more too');
   }
 });
 
@@ -80,18 +88,31 @@ test('each upload\'s lag is npm\'s time less the upload\'s, slowest first, unrea
   assert.equal(lagTable([]), 'No upload to measure npm\'s listing lag for.\n');
 });
 
-test('the command writes the evidence file and prints the table, and a release with no record says so without failing', async t => {
+test('the command writes the evidence file and prints the table, and a release it can\'t measure says why, as not measured', async t => {
   const root = mkdtempSync(join(tmpdir(), 'listing-lag-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, '.release/publish'), { recursive: true });
-  assert.match(await main({ root, registry: REGISTRY, fetchImpl: registry({}).fetchImpl }), /^npm's listing lag was not measured \(.*release-plan\.json.*\)\.\n$/);
+  const none = await main({ root, registry: REGISTRY, fetchImpl: registry({}).fetchImpl });
+  assert.equal(none.measured, false);
+  assert.match(none.summary, /^npm's listing lag was not measured \(.*release-plan\.json.*\)\.\n$/);
   writeFileSync(join(root, '.release/release-plan.json'), JSON.stringify({ packages: plan }));
-  assert.match(await main({ root, registry: REGISTRY, fetchImpl: registry({}).fetchImpl }), /^npm's listing lag was not measured \(.*uploaded.*\)\.\n$/);
+  const noUploads = await main({ root, registry: REGISTRY, fetchImpl: registry({}).fetchImpl });
+  assert.equal(noUploads.measured, false);
+  assert.match(noUploads.summary, /^npm's listing lag was not measured \(.*uploaded.*\)\.\n$/);
   writeFileSync(join(root, '.release/publish/uploaded'), 'serve 2026-12-02T22:35:46.000Z\n');
   const { fetchImpl } = registry({ '@scope/serve': { '0.1.0-beta.9': '2026-12-02T22:45:58.000Z' } });
-  const table = await main({ root, registry: REGISTRY, fetchImpl });
+  const { measured, summary: table } = await main({ root, registry: REGISTRY, fetchImpl });
+  assert.equal(measured, true);
   assert.match(table, /\| @scope\/serve \| 0\.1\.0-beta\.9 \| 2026-12-02T22:35:46\.000Z \| 2026-12-02T22:45:58\.000Z \| 10:12 \|/);
   assert.deepEqual(JSON.parse(readFileSync(join(root, '.release/listing-lag.json'), 'utf8')), [
     { package: '@scope/serve', version: '0.1.0-beta.9', uploaded: '2026-12-02T22:35:46.000Z', listed: '2026-12-02T22:45:58.000Z', lagMs: 612_000 },
   ]);
+});
+
+test('run as a command, a release it can\'t measure prints why and exits 1, for the workflow to warn', t => {
+  const root = mkdtempSync(join(tmpdir(), 'listing-lag-cli-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL('./release-listing-lag.mjs', import.meta.url))], { cwd: root, encoding: 'utf8' });
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /^npm's listing lag was not measured \(.*release-plan\.json.*\)\.\n$/);
 });
