@@ -1434,6 +1434,25 @@ test("Daytona's descriptor declares the connect setting, with no default of its 
 	assert.deepEqual(DAYTONA.settings, [{ name: "daytonaConnect", option: "connect" }]);
 });
 
+test("a Daytona computer never bakes (no bake hook, on exec or dial): every create installs the daemon as before, from the spec's image, with no seed and no request to Daytona's snapshots", async () => {
+	const fetched = [];
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async (url) => (fetched.push(String(url)), assert.fail("no request to Daytona")), timeouts: { ...TIMEOUTS, listedStableMs: 0 } });
+	assert.equal(provider.host.bake, undefined, "exec: no bake hook");
+	assert.equal(new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf() }).host.bake, undefined, "dial: none either");
+	const { fake } = fakeHostFor(provider);
+	for (const requestId of ["r-no-bake-1", "r-no-bake-2"]) {
+		const made = await provider.create(SPEC, { requestId });
+		assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+		const runs = fake.events.filter(({ machine, what }) => machine === made.value.ref.id && what.startsWith("run ")).map(({ what }) => what);
+		assert.equal(runs[0], "run boot", `${requestId}: the daemon uploaded and installed, then init (${runs.join(", ")})`);
+		assert.equal(fake.machines.get(made.value.ref.id).request.image, SPEC.image, `${requestId}: from the spec's image`);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.deepEqual(fake.seeds(), [], "no seed machine");
+	assert.equal(fake.machines.size, 2, "one machine per create");
+	assert.deepEqual(fetched, [], "no request to Daytona");
+});
+
 // --- the baked snapshot (src/hosted/bake.ts): the seed committed, then a snapshot of that with an entrypoint of its own ---
 
 const SEED_ID = "sb-seed-0001";
