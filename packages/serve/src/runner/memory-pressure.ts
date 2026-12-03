@@ -13,6 +13,10 @@ import { logLine } from "../print.js";
 export interface ContainerMemory {
   readonly usedBytes: number;
   readonly limitBytes: number;
+  /** The cgroup level read ("v2:<dir>" or "v1:<dir>"), when read from one. */
+  readonly level?: string;
+  /** What every level read with it holds (bytes), by level: what an end freed is read at the level it was chosen at. */
+  readonly usedAt?: ReadonlyMap<string, number>;
 }
 
 /** Where the cgroup filesystem is mounted: the container's own cgroup under a cgroup namespace of its own, else the host's
@@ -47,7 +51,7 @@ const statOf = (stat: string, key: string): number => {
   return (line && bytesOf(line.slice(key.length + 1))) || 0;
 };
 
-const held = (usage: number, inactive: number, limit: number): ContainerMemory => ({ usedBytes: Math.max(0, usage - inactive), limitBytes: limit });
+const held = (usage: number, inactive: number, limit: number, level: string): ContainerMemory => ({ usedBytes: Math.max(0, usage - inactive), limitBytes: limit, level });
 
 /** The directories to read a cgroup's memory in, under the mount: the process's own cgroup (`path`, its line of
  *  /proc/self/cgroup), then each of its parents up to the mount. Under a cgroup namespace of its own the path is "/", the
@@ -72,9 +76,12 @@ const cgroupPaths = (membership: string): { v2?: string; v1?: string } => {
   return paths;
 };
 
-/** The fullest of `levels`, by the share of its limit it holds: undefined when there are none. */
-const fullest = (levels: readonly ContainerMemory[]): ContainerMemory | undefined =>
-  levels.reduce<ContainerMemory | undefined>((most, level) => (most === undefined || level.usedBytes * most.limitBytes > most.usedBytes * level.limitBytes ? level : most), undefined);
+/** The fullest of `levels`, by the share of its limit it holds, with what each of them holds (`usedAt`): undefined when
+ *  there are none. */
+const fullest = (levels: readonly ContainerMemory[]): ContainerMemory | undefined => {
+  const most = levels.reduce<ContainerMemory | undefined>((most, level) => (most === undefined || level.usedBytes * most.limitBytes > most.usedBytes * level.limitBytes ? level : most), undefined);
+  return most && { ...most, usedAt: new Map(levels.map((level) => [level.level!, level.usedBytes])) };
+};
 
 /** The container's memory under the cgroup mount `root` (cgroup v2, else v1), or undefined when it has no limit or none
  *  can be read. Read in the process's own cgroup (`membership`, its /proc/self/cgroup) and each parent up to the mount
@@ -105,7 +112,7 @@ export function containerMemory(root: string = CGROUP_ROOT, read: (path: string)
     const limit = bytesOf(max);
     const usage = bytesOf(of(`${dir}/memory.current`) ?? "");
     if (limit === undefined || limit <= 0 || usage === undefined) continue;
-    v2.push(held(usage, statOf(of(`${dir}/memory.stat`) ?? "", "inactive_file"), limit));
+    v2.push(held(usage, statOf(of(`${dir}/memory.stat`) ?? "", "inactive_file"), limit, `v2:${dir || "/"}`));
   }
   if (unified) return fullest(v2);
   const v1: ContainerMemory[] = [];
@@ -113,7 +120,7 @@ export function containerMemory(root: string = CGROUP_ROOT, read: (path: string)
     const limit = bytesOf(of(`/memory${dir}/memory.limit_in_bytes`) ?? "");
     const usage = bytesOf(of(`/memory${dir}/memory.usage_in_bytes`) ?? "");
     if (limit === undefined || limit <= 0 || limit >= V1_UNLIMITED || usage === undefined) continue;
-    v1.push(held(usage, statOf(of(`/memory${dir}/memory.stat`) ?? "", "total_inactive_file"), limit));
+    v1.push(held(usage, statOf(of(`/memory${dir}/memory.stat`) ?? "", "total_inactive_file"), limit, `v1:${dir || "/"}`));
   }
   return fullest(v1);
 }
@@ -271,8 +278,9 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
   let ending: Promise<void> | undefined;
   let lastAt: number | undefined;
   let ended = 0;
-  /** The last end's memory, as read when it was chosen, and what its run held: the next read is held to it. */
-  let freeing: { usedBytes: number; rssBytes: number } | undefined;
+  /** The last end's memory, as read when it was chosen (its cgroup level's), and what its run held: the next read of that
+   *  level is held to it. */
+  let freeing: { usedBytes: number; level?: string; rssBytes: number } | undefined;
   let notFreed = false;
   let said: MemoryEndHeld | undefined;
   const say = (line: string) => {
@@ -297,7 +305,10 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
       said = undefined;
       return undefined;
     }
-    if (last && last.usedBytes - memory.usedBytes < MEMORY_END_FREED_SHARE * last.rssBytes) notFreed = true;
+    // What the last end freed, at the level it was chosen at: the fullest level now may be another (a pod's, once its
+    // container's end freed it), and a level not read again tells nothing.
+    const usedNow = last && (last.level === memory.level ? memory.usedBytes : last.level === undefined ? undefined : memory.usedAt?.get(last.level));
+    if (last && usedNow !== undefined && last.usedBytes - usedNow < MEMORY_END_FREED_SHARE * last.rssBytes) notFreed = true;
     if (notFreed) return held("not_freed", memory);
     const scoped = runs().flatMap((run) => {
       const scope = run.processes();
@@ -334,7 +345,7 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
       ending = (async () => {
         if (!(await run.end(memoryEndCause(pct, rss)))) return;
         ended += 1;
-        freeing = { usedBytes: memory.usedBytes, rssBytes: rss };
+        freeing = { usedBytes: memory.usedBytes, ...(memory.level === undefined ? {} : { level: memory.level }), rssBytes: rss };
         say(logLine("runner_memory_end", { runner, run: run.runId, rss_mib: Math.round(rss / MIB), mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: pct }));
       })()
         .catch(() => undefined)

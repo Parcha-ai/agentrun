@@ -300,6 +300,50 @@ test("an end that frees half its run's memory or more lets the next come", async
   assert.deepEqual(ended.map((one) => one.runId), ["run-a", "run-b"], "the next run is ended");
 });
 
+test("what an end freed is read at the cgroup level it was chosen at, though another level is the fullest now", async () => {
+  // The container (990/1000 MiB) is the fullest at the end; its 100 MiB run's end frees 100 of the container's and of its
+  // pod's, and the pod (1850/2000) is the fullest next. Freed is the container's 990 -> 890, never 990 -> 1850.
+  const ended = [];
+  const clock = { now: 0 };
+  const reads = [
+    { usedBytes: 990 * MIB, limitBytes: 1000 * MIB, level: "v2:/pod/c", usedAt: new Map([["v2:/pod/c", 990 * MIB], ["v2:/pod", 1950 * MIB]]) },
+    { usedBytes: 1850 * MIB, limitBytes: 2000 * MIB, level: "v2:/pod", usedAt: new Map([["v2:/pod/c", 890 * MIB], ["v2:/pod", 1850 * MIB]]) },
+  ];
+  let n = 0;
+  const { it, lines } = ender({ memory: () => reads[Math.min(n++, reads.length - 1)], runs: [run("run-a", 10, ended), run("run-b", 20, ended)], rows: () => procs([11, 10, 100], [21, 20, 50])().filter((one) => one.pgid !== 10 || ended.length === 0), clock });
+  await it.check();
+  clock.now += 65_000;
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a", "run-b"], `the next run is ended for the pod: ${lines.join(" | ")}`);
+});
+
+test("an end that freed nothing at its own level holds the next, its readings tagged with their level", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  const read = () => ({ usedBytes: 990 * MIB, limitBytes: 1000 * MIB, level: "v2:/", usedAt: new Map([["v2:/", 990 * MIB]]) });
+  const { it, lines } = ender({ memory: read, runs: [run("run-a", 10, ended), run("run-b", 20, ended)], rows: () => procs([11, 10, 100], [21, 20, 90])().filter((one) => one.pgid !== 10 || ended.length === 0), clock });
+  await it.check();
+  clock.now += 65_000;
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a"]);
+  assert.equal(fieldsOf(lines.at(-1)).why, "not_freed");
+});
+
+test("an end whose level cannot be read again holds nothing back for it", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  const reads = [
+    { usedBytes: 990 * MIB, limitBytes: 1000 * MIB, level: "v2:/pod/c", usedAt: new Map([["v2:/pod/c", 990 * MIB]]) },
+    { usedBytes: 1880 * MIB, limitBytes: 2000 * MIB, level: "v2:/pod", usedAt: new Map([["v2:/pod", 1880 * MIB]]) },
+  ];
+  let n = 0;
+  const { it } = ender({ memory: () => reads[Math.min(n++, reads.length - 1)], runs: [run("run-a", 10, ended), run("run-b", 20, ended)], rows: () => procs([11, 10, 100], [21, 20, 60])().filter((one) => one.pgid !== 10 || ended.length === 0), clock });
+  await it.check();
+  clock.now += 65_000;
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a", "run-b"]);
+});
+
 test("a run that ended on its own terms before the end took is neither logged nor counted, and holds nothing back", async () => {
   const ended = [];
   const clock = { now: 0 };
