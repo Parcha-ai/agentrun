@@ -27,6 +27,8 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const RUN = "01a1d0b9-3e8b-7352-9497-a407e2909f53";
 const AGENT = "coder";
 const TOKEN = `tok-${randomBytes(16).toString("hex")}`;
+/** A stand-in E2B key, made here: the recorder never sends it anywhere. */
+const E2B_KEY = `e2b_${randomBytes(16).toString("hex")}`;
 
 const DIR = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "serve-pane-archil-"));
 const DAEMON_PATH = join(DIR, "computerd-linux-amd64");
@@ -56,7 +58,7 @@ function recorder() {
 test("a pane's own Mode 2 Workspace, its agent's workspace, passes the E2B provider's check: the sandbox is asked for with that folder recorded, never the token", async (t) => {
   const { store } = await storeOn(t);
   const sealKey = randomBytes(32);
-  await putSealedKey(store, sealKey, "E2B_API_KEY", "e2b_fake_test_key_0123456789abcdef");
+  await putSealedKey(store, sealKey, "E2B_API_KEY", E2B_KEY);
   const sdk = recorder();
   const disk = new FakeArchilDisk();
   const lines = [];
@@ -70,7 +72,7 @@ test("a pane's own Mode 2 Workspace, its agent's workspace, passes the E2B provi
   const made = (async () => {
     const answer = await computerForClaim({ runId: RUN, epoch: 1, computer: { kind: "sandbox", provider: "e2b" } }, store, {
       mode: 2, kinds: KINDS, sealKey,
-      providers: { e2b: async () => new E2BProvider({ apiKey: "e2b_fake_test_key_0123456789abcdef", Sandbox: sdk.Sandbox, daemonPath: DAEMON_PATH, kind: "linux" }) },
+      providers: { e2b: async () => new E2BProvider({ apiKey: E2B_KEY, Sandbox: sdk.Sandbox, daemonPath: DAEMON_PATH, kind: "linux" }) },
       spec: computerSpecOf({}),
       workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
     });
