@@ -598,7 +598,7 @@ test("a read by its id that fails at listedMs keeps the computer, with a note: a
 	made(await provider.release(ref, "delete"));
 });
 
-test("a computer the listing shows late, within listedMs, is left alone: no note and no delete", async () => {
+test("a computer the listing shows late, within listedMs, is left alone: no note and no delete; from then on list() goes by the listing alone", async () => {
 	const { notes, onNote } = noted();
 	// Left out of the name's listing, both convergence reads and the check's first five polls.
 	const { provider, fake } = setup({ onNote }, { unlisted: 8 });
@@ -609,37 +609,47 @@ test("a computer the listing shows late, within listedMs, is left alone: no note
 	assert.equal(only(fake).deleted, false);
 	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
 	assert.deepEqual(made(await provider.list({})).map(({ ref: { id } }) => id), [ref.id]);
+	// The entry went once the listing showed it: a listing that leaves it out now is read as it is, with no read by its id,
+	// so a provider holds no entry past its computer's listing.
+	fake.host.list = async () => [];
+	const gets = fake.calls.filter(([name]) => name === "get").length;
+	assert.deepEqual(made(await provider.list({})), []);
+	assert.equal(fake.calls.filter(([name]) => name === "get").length, gets, "no read by its id");
 });
 
 // The check must never hold a process open past the computer it checks: a script that creates and releases, or whose
 // create's signal ends, exits at once, though the vendor's listing never shows the computer and listedMs is a minute.
+// The check's pauses grow to pollMs (1 s here), so a pause it was not stopped in is a timer still there.
 test("create's background listing check stops when its computer is released or create's signal aborts: no timer is left, and the process exits", () => {
 	const script = `
 		import { HostedProvider } from ${JSON.stringify(new URL("../dist/hosted/provider.js", import.meta.url).href)};
 		import { fakeHost } from ${JSON.stringify(new URL("./fake-host.mjs", import.meta.url).href)};
-		const timeouts = ${JSON.stringify({ ...TIMEOUTS, listedMs: 60_000, listedStableMs: 1_000 })};
+		const timeouts = ${JSON.stringify({ ...TIMEOUTS, pollMs: 1_000, goneMs: 10_000, listedMs: 60_000, listedStableMs: 1_000 })};
 		const notes = [];
 		const onNote = (n) => n.note.startsWith("the listing by the labels") && notes.push(n);
 		const provider = (fake) => new HostedProvider({ ...fake.host, list: async () => [] }, { daemonPath: ${JSON.stringify(DAEMON_PATH)}, timeouts, onNote });
 		const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === "Timeout").length;
-		const released = provider(fakeHost());
-		const one = await released.create({ image: "img", lifetimeMs: 600000, network: "none" }, { requestId: "released" });
+		const spec = { image: "img", lifetimeMs: 600000, network: "open" };
+		const released = provider(fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} }));
+		const one = await released.create(spec, { requestId: "released" });
 		if (!one.ok) throw new Error(one.error.message);
 		const two = await released.release(one.value, "delete");
 		if (!two.ok) throw new Error(two.error.message);
+		const afterRelease = timers();
 		const ending = new AbortController();
-		const aborted = await provider(fakeHost()).create({ image: "img", lifetimeMs: 600000, network: "none" }, { requestId: "aborted", signal: ending.signal });
+		const aborted = await provider(fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} })).create(spec, { requestId: "aborted", signal: ending.signal });
 		if (!aborted.ok) throw new Error(aborted.error.message);
+		await new Promise((done) => setImmediate(done));
 		ending.abort();
 		await new Promise((done) => setImmediate(done));
-		console.log(JSON.stringify({ timers: timers(), notes }));
+		console.log(JSON.stringify({ afterRelease, afterAbort: timers(), notes }));
 	`;
 	const began = Date.now();
 	const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 20_000, env: { ...process.env, AGENTRUN_TELEMETRY: "0" } });
 	const took = Date.now() - began;
 	assert.equal(ran.signal, null, `the process exited by itself, not at the 20 s kill: ${ran.stderr}`);
 	assert.equal(ran.status, 0, ran.stderr);
-	assert.deepEqual(JSON.parse(ran.stdout.trim().split("\n").at(-1)), { timers: 0, notes: [] }, "no timer left, nothing said");
+	assert.deepEqual(JSON.parse(ran.stdout.trim().split("\n").at(-1)), { afterRelease: 0, afterAbort: 0, notes: [] }, "no timer left the moment release answers or the signal aborts, nothing said");
 	assert.ok(took < 10_000, `it exited ${took} ms in, well inside listedMs`);
 });
 
