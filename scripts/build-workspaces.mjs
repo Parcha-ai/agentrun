@@ -207,6 +207,8 @@ export function withStaleDeps(packages, names, stale) {
  *  (and after the names `after` gives it), at most `jobs` at a time. `build(name)` gives its exit status, or a promise of
  *  it. The first build that fails starts no other: those already running finish, and nothing after it is built.
  *  Resolves `{ built }`, the names built in the order they finished, and with a failure `failed` and its `status`.
+ *  Names that can never start, each waiting on another that waits on it (a cycle through `after`), are a failure too:
+ *  `stuck`, each name with the names it still waits on, never a run that ends as if they were built.
  *  `jobs: 1` builds them one at a time, in `order`. */
 export async function buildAll(packages, order, build, { jobs = 1, after = {} } = {}) {
   const byName = new Map(packages.map((p) => [p.name, p]));
@@ -239,7 +241,9 @@ export async function buildAll(packages, order, build, { jobs = 1, after = {} } 
         }
       }
       if (running === 0 && (failure || queued.length === 0 || !queued.some((name) => waitsOn(name).every((dep) => done.has(dep))))) {
-        resolve(failure ? { built, ...failure } : { built });
+        if (failure) resolve({ built, ...failure });
+        else if (queued.length) resolve({ built, stuck: Object.fromEntries(queued.map((name) => [name, [...new Set(waitsOn(name).filter((dep) => !done.has(dep)))]])) });
+        else resolve({ built });
       }
     };
     next();
@@ -312,6 +316,11 @@ if (isMain(import.meta)) {
     if (result.failed) {
       process.stderr.write(`build-workspaces: ${result.failed}'s build failed (${result.status}); nothing that waited for it was built\n`);
       process.exit(result.status || 1);
+    }
+    if (result.stuck) {
+      const waits = Object.entries(result.stuck).map(([name, on]) => `${name} waits on ${on.join(', ')}`).join('; ');
+      process.stderr.write(`build-workspaces: ${Object.keys(result.stuck).join(', ')} never started, each waiting on another (${waits}); nothing was built for them\n`);
+      process.exit(1);
     }
   }
 }
