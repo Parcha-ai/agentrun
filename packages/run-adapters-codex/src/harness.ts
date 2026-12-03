@@ -629,7 +629,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
@@ -843,9 +843,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
             const tool = bridge.get(String(p.tool));
             // A `never` tool's call: its own line in the log first (the barrier), else it is declined, never run. With the
             // host's gate, every fresh call's line goes in first too: a park seals the run's log, and a resume settles a
-            // parked call only from its line (a replay-safe call whose line lags is still asked, as before).
+            // parked call only from its line (a replay-safe call whose line lags is still asked, as before). A script's nested
+            // call has no line of its own: code mode tied it to its script's line before this, or declined it (code-mode.ts admit).
             const fresh = Boolean(callId) && !ctx.isMemoized(toolKey(callId));
-            const inLog = fresh && (tool?.replay === 'never' || options.gate) ? await barrier(callId) : true;
+            const inLog = fresh && !NESTED_CALL.test(callId) && (tool?.replay === 'never' || options.gate) ? await barrier(callId) : true;
             if (tool?.replay === 'never' && !inLog) {
               return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
             }
