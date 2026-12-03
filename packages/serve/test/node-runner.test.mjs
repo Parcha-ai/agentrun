@@ -140,6 +140,14 @@ test('a node that spends its delivery attempts fails for good, by rejections or 
   await silent.harness.close(ctx);
 });
 
+test('a node whose last submission the second reading sent back fails in the reading\'s words, not an earlier refusal\'s', async () => {
+  // The first submission misses the schema; the second meets it and is sent back, the last attempt.
+  const sent = await rig([submit({ nope: 1 }), submit({ verdict: 'buy' }), say('never asked')], { maxAttempts: 2 });
+  const review = async () => ({ accepted: false, message: 'the claim is not supported' });
+  await assert.rejects(sent.runNode(verdict({ review })), final(/^Verdict did not submit \(its delivery attempts are spent; the last was refused: the second reading disagrees: .*the claim is not supported\)$/));
+  await sent.harness.close(ctx);
+});
+
 test('a model that will not answer (a provider\'s content filter) fails the node for good, as an item failure a collecting map ends the item on', async () => {
   const filtered = await rig([fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'The response was blocked by the provider\'s content filter' }), say('never asked')]);
   await assert.rejects(filtered.runNode(verdict()), (error) => final(/^Verdict: the model did not answer \(model_error\)$/)(error)

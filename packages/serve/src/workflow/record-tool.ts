@@ -28,8 +28,8 @@ export const RecordDoc = defineDoc<{ record: JsonValue | null; attempts: number 
   checkpointWhen: () => false,
 });
 
-/** What refused a conversation's last refused submission (its reason and first problem), null before any: the words a
- *  node whose attempts are spent fails with. */
+/** What refused a conversation's last refused or sent-back submission (its reason and first problem, or what the second
+ *  reading disagreed with), null before any: the words a node whose attempts are spent fails with. */
 export const RefusalDoc = defineDoc<{ last: string | null }>({
   kind: "agentrun.refusal", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ last: null }),
   checkpointWhen: () => false,
@@ -59,8 +59,9 @@ export function recordStore(api: Pick<ToolExecutionApi, "commit" | "snapshot" | 
       state.attempts += 1;
       return state.attempts;
     }, context),
-    bounce: () => api.commit(async (tx) => {
+    bounce: (why) => api.commit(async (tx) => {
       (await tx.doc(GateDoc, id)).bounced = true;
+      (await tx.doc(RefusalDoc, id)).last = why;
       const state = await tx.doc(RecordDoc, id);
       state.attempts += 1;
       return state.attempts;

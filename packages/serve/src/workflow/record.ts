@@ -316,7 +316,8 @@ export type RecordStore = {
   read(): Promise<{ record: RecordState; gate: GateState }>;
   /** Spends an attempt on a refused submission; `why` is what refused it (the reason and its first problem). */
   reject(why: string): Promise<number>;
-  bounce(): Promise<number>;
+  /** Spends an attempt on a record the second reading sent back; `why` is what it disagreed with. */
+  bounce(why: string): Promise<number>;
   accept(record: unknown, disagreements: Disagreement[]): Promise<void>;
 };
 
@@ -390,7 +391,8 @@ export async function deliver(contract: RecordContract, store: RecordStore, args
     catch (error) { if (contract.fatal?.(error)) throw error; }
   }
   if (gate(state.gate.bounced, [disagreements.length ? "disagrees" : "agrees"]) === "bounce") {
-    const attempts = await store.bounce();
+    const first = disagreements[0];
+    const attempts = await store.bounce(`the second reading disagrees: ${first?.reasons[0] ?? first?.kind ?? "no reason given"}`);
     return { status: "bounced", attempts, spent: attempts >= max, disagreements };
   }
   await store.accept(candidate, disagreements);
