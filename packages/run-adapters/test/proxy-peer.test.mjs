@@ -103,8 +103,9 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
   return { p, sent, logs, peerLines, peerAt, credentialAt, port: Number(new URL(p.url).port) };
 }
 
-/** A node caller: waits for a line on stdin, then asks the proxy with `key` and prints the status. With `depth` it starts a
- *  child of its own instead (and that one its own, ...), and the deepest asks: a harness's child, or its child's child. */
+/** A node caller: waits for a line on stdin, then asks the proxy with `key`, reads the whole answer, prints the status and
+ *  exits at once (as a CLI does after its last answer). With `depth` it starts a child of its own instead (and that one its
+ *  own, ...), and the deepest asks: a harness's child, or its child's child. */
 const CALLER = `
 const { spawn } = require('node:child_process');
 const [url, key, depth] = process.argv.slice(2);
@@ -116,7 +117,7 @@ process.stdin.once('data', () => {
     return;
   }
   fetch(url + '/v1/test', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key }, body: '{}' })
-    .then((res) => { process.stdout.write(String(res.status)); process.exit(0); }, (e) => { process.stderr.write(String(e)); process.exit(1); });
+    .then(async (res) => { await res.text(); process.stdout.write(String(res.status)); process.exit(0); }, (e) => { process.stderr.write(String(e)); process.exit(1); });
 });
 `;
 const dir = mkdtempSync(join(tmpdir(), 'proxy-peer-'));
@@ -380,7 +381,7 @@ const countingPolicy = (seen) => ({
   authHeaders: (credential) => (seen.laid?.(), { authorization: `Bearer ${credential}` }),
 });
 
-test("log-only, a request does not wait for the check: a verdict that takes its waits lands after the request was sent on and answered, and is logged then, once", { skip: skipPy }, async (t) => {
+test("log-only, a request does not wait for the check: it is sent on, and its answer's head and first bytes reach the client, before a verdict that takes its waits; only the answer's end waits for the verdict, logged once", { skip: skipPy }, async (t) => {
   const { p, port, sent, peerLines, peerAt } = await proxyFor(t, { mode: 'log' });
   const harness = proc(t);
   p.admitProcess(harness.pid);
@@ -389,15 +390,35 @@ test("log-only, a request does not wait for the check: a verdict that takes its 
   // before it would refuse.
   const child = Number((await harness.run('fork')).split(' ')[1]);
   t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
-  assert.equal(await status(harness), '200');
+  const asked = Date.now();
+  const [, code, headAt, firstAt, endAt] = (await harness.run(`timed ${KEY}`)).split(' ').map((word, at) => (at > 1 ? Number(word) : word));
+  assert.equal(code, '200');
   assert.equal(sent.length, 1, 'sent on');
-  assert.deepEqual(peerLines(), [], 'answered before the verdict landed');
-  await until(() => peerLines().length > 0, 'the verdict lands');
+  assert.equal(peerLines().length, 1, 'the verdict landed before the answer ended');
   const [, detail] = peerLines()[0];
   assert.deepEqual([detail.verdict, detail.reason, detail.rescans], ['would_refuse', 'pid-chain', 10]);
   assert.ok(sent[0].at < peerAt[0], `sent on (${sent[0].at}) before the verdict (${peerAt[0]})`);
-  assert.equal(await status(harness), '200', 'the same connection again');
+  assert.ok(firstAt < peerAt[0], `the head (${headAt}) and first bytes (${firstAt}) before the verdict (${peerAt[0]})`);
+  assert.ok(firstAt - asked < 500, `the first bytes ${firstAt - asked} ms after the ask: not held`);
+  assert.ok(endAt >= peerAt[0], `the end (${endAt}) not before the verdict (${peerAt[0]})`);
+  const again = Date.now();
+  const [, code2, , first2, end2] = (await harness.run(`timed ${KEY}`)).split(' ').map((word, at) => (at > 1 ? Number(word) : word));
+  assert.equal(code2, '200', 'the same connection again');
+  assert.ok(end2 - again < 500 && first2 <= end2, `its verdict already in, nothing held (${end2 - again} ms)`);
   assert.equal(peerLines().length, 1, 'one line for the connection');
+});
+
+test("log-only, a provider that answers at once and a client that exits as soon as it has read its answer: the verdict still finds the client and names it", { skip: skipPy }, async (t) => {
+  const { p, sent, peerLines } = await proxyFor(t, { mode: 'log' });
+  p.admitProcess(proc(t).pid);
+  const outsider = caller(p.url, KEY);
+  assert.equal(await outsider.go(), '200');
+  assert.equal(sent.length, 1);
+  await until(() => peerLines().length > 0, 'the verdict is logged');
+  const [, detail] = peerLines()[0];
+  assert.equal(detail.verdict, 'would_refuse');
+  assert.notEqual(detail.reason, 'inode-not-found', 'the client was still there when its socket was read');
+  assert.deepEqual(detail.holders.map((pin) => pin.pid), [outsider.child.pid], 'the line names the client that sent the key');
 });
 
 test("enforced, a verdict that refuses is awaited before the provider's credential is read: nothing is sent, not even its token count, though the body was read and applied while the check ran", { skip: skipPy }, async (t) => {
