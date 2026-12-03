@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { consoleIsCurrent } from './build-console.mjs';
 import { isMain } from './is-main.mjs';
 import { spawn } from 'node:child_process';
 import { availableParallelism } from 'node:os';
@@ -226,7 +227,10 @@ export async function buildAll(packages, order, build, { jobs = 1, after = {} } 
           running += 1;
           Promise.resolve()
             .then(() => build(name))
-            .catch(() => 1)
+            .catch((error) => {
+              process.stderr.write(`build-workspaces: ${name}: ${error?.stack ?? error}\n`);
+              return 1;
+            })
             .then((status) => {
               running -= 1;
               if (status === 0) { done.add(name); built.push(name); } else failure ??= { failed: name, status };
@@ -265,8 +269,15 @@ if (isMain(import.meta)) {
   const only = flag('--only');
   const full = buildOrder(packages);
   const changed = process.argv.includes('--changed');
+  const withConsole = process.argv.includes('--console');
+  // The packages whose build reads the console's dist (READS): with --console each starts after the console's build.
+  const readers = withConsole ? Object.entries(READS).filter(([, r]) => r.also?.includes(`${CONSOLE}/dist`)).map(([name]) => name) : [];
+  const asksStale = only || changed || process.argv.includes('--stale');
+  // Staleness is read before the console builds: a console that will build again changes what its readers read, so they
+  // count as stale now, as they would after the console's build.
+  const consoleChanges = withConsole && asksStale && !consoleIsCurrent(root);
   // The files are only walked when a mode asks which packages are stale: the plain build rebuilds every package.
-  const stale = only || changed || process.argv.includes('--stale') ? stalePackages(packages, full, { inputs: (p) => inputsOf(p, root), force: new Set(only?.split(',').filter(Boolean)) }) : new Set();
+  const stale = asksStale ? stalePackages(packages, full, { inputs: (p) => inputsOf(p, root), force: new Set([...(only?.split(',').filter(Boolean) ?? []), ...(consoleChanges ? readers : [])]) }) : new Set();
   const named = only ? withStaleDeps(packages, only.split(',').filter(Boolean), stale) : undefined;
   let order = named ? subsetOrder(packages, named) : full;
   if (changed) order = order.filter((name) => stale.has(name));
@@ -275,14 +286,13 @@ if (isMain(import.meta)) {
   } else if (process.argv.includes('--stale')) {
     process.stdout.write(order.filter((name) => stale.has(name)).map((name) => `${name}\n`).join(''));
   } else {
-    const withConsole = process.argv.includes('--console');
     if (order.length === 0 && !withConsole) process.stdout.write('build-workspaces: every workspace is up to date\n');
     const byName = new Map(packages.map((p) => [p.name, p]));
     const jobs = flag('--jobs') ? Number(flag('--jobs')) : availableParallelism();
     if (!Number.isInteger(jobs) || jobs < 1) throw new Error(`build-workspaces: --jobs takes a whole number above 0, not ${flag('--jobs')}`);
     // With --console, the console builds beside the workspaces, and each package that reads its dist (READS) after it.
     const run = withConsole ? [CONSOLE, ...order] : order;
-    const after = withConsole ? Object.fromEntries(Object.entries(READS).filter(([, r]) => r.also?.includes(`${CONSOLE}/dist`)).map(([name]) => [name, [CONSOLE]])) : {};
+    const after = Object.fromEntries(readers.map((name) => [name, [CONSOLE]]));
     const result = await buildAll(packages, run, async (name) => {
       const started = Date.now();
       if (name === CONSOLE) {

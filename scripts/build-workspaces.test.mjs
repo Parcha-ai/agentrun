@@ -113,7 +113,15 @@ test('the build loop builds each package once in order, skips one with no build,
   assert.deepEqual(await mod.buildAll(packages, order, (name) => (calls.push(name), name === 'c' ? 2 : 0)), { built: ['a'], failed: 'c', status: 2 });
   assert.deepEqual(calls, ['a', 'c'], 'nothing after the failed build ran');
   calls.length = 0;
-  assert.deepEqual(await mod.buildAll(packages, order, (name) => { calls.push(name); if (name === 'c') throw new Error('spawn failed'); return 0; }), { built: ['a'], failed: 'c', status: 1 }, 'a build that throws fails');
+  const written = [];
+  const write = process.stderr.write;
+  process.stderr.write = (chunk) => (written.push(String(chunk)), true);
+  try {
+    assert.deepEqual(await mod.buildAll(packages, order, (name) => { calls.push(name); if (name === 'c') throw new Error('the cache is not writable'); return 0; }), { built: ['a'], failed: 'c', status: 1 }, 'a build that throws fails');
+  } finally {
+    process.stderr.write = write;
+  }
+  assert.match(written.join(''), /build-workspaces: c: Error: the cache is not writable/, 'with its cause');
 });
 
 /** A build whose builds end when the test says: `start` records each start, `finish(name, status)` ends one. */
@@ -384,7 +392,7 @@ test('--changed and --only on a tree of their own: stale packages build, current
 
 // The root build's way (`--console`), on a tree of its own: the console builds beside the workspaces, the server after it;
 // a console that fails stops the server's build and the run.
-test('--console builds the console beside the workspaces and the server after it; a failed console fails the run', () => {
+test('--console builds the console beside the workspaces and the server after it; a failed console fails the run', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'build-workspaces-console-'));
   try {
     const write = (path, text) => { mkdirSync(join(dir, path, '..'), { recursive: true }); writeFileSync(join(dir, path), text); };
@@ -398,6 +406,7 @@ test('--console builds the console beside the workspaces and the server after it
     const go = (...args) => spawnSync(process.execPath, [join(ROOT, 'scripts/build-workspaces.mjs'), '--root', dir, ...args], { encoding: 'utf8' });
     const built = () => (existsSync(join(dir, 'log')) ? readFileSync(join(dir, 'log'), 'utf8').trim().split('\n') : []);
 
+    const run = (...args) => { const r = go(...args); assert.equal(r.status, 0, r.stdout + r.stderr); return r; };
     const ok = go('--console', '--jobs', '4');
     assert.equal(ok.status, 0, ok.stdout + ok.stderr);
     assert.deepEqual(built(), ['a', 'console', 'serve'], 'a beside the console, the server after both');
@@ -413,6 +422,21 @@ test('--console builds the console beside the workspaces and the server after it
     assert.match(failed.stderr, /apps\/console's build failed \(4\)/);
 
     rmSync(join(dir, 'fail'));
+    rmSync(join(dir, 'log'));
+    // --changed reads staleness before the console builds: a console that will build again makes the server stale with it.
+    // Current: its dist records the hash of its inputs as they are (here, none of them there).
+    const { consoleInputsHash } = await import('./build-console.mjs');
+    write('apps/console/dist/index.html', 'console');
+    write('apps/console/dist/.build-hash', consoleInputsHash(dir));
+    run('--console', '--changed');
+    rmSync(join(dir, 'log'));
+    const quiet = run('--console', '--changed');
+    assert.deepEqual(built(), ['console'], 'a current console: the console script runs (and skips itself), nothing else is stale');
+    assert.doesNotMatch(quiet.stdout, /agentrun-serve built/);
+    rmSync(join(dir, 'log'));
+    write('apps/console/src/main.tsx', 'edited');
+    run('--console', '--changed');
+    assert.deepEqual(built(), ['console', 'serve'], 'a console source edited: the server builds again, after the console');
     rmSync(join(dir, 'log'));
     const plain = go('--jobs', '1');
     assert.equal(plain.status, 0, plain.stdout + plain.stderr);
