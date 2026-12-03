@@ -2,7 +2,8 @@
 // server's Archil settings, its key, the run's disk read at Archil) as soon as its runner has read the claim, beside its
 // keys, its slot, its viewer, its tracing and its scratch, not after them at its inputs: the disk's read at Archil is one
 // round trip on the way to the run's process. The one claim begun is the one its inputs and its process use: the run's
-// disk is read at Archil once a claim. No mount credential is minted for it there: that waits for the first use of one.
+// disk is read at Archil once a claim, and it is released with the claim. No mount credential is minted for it there:
+// that waits for the first use of one.
 //
 // Over the control fake (archil-control-fake.mjs, a fetch with no port) and the in-memory disk: no call leaves this
 // machine.
@@ -86,10 +87,12 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, AGENTRUN_TELEMETRY: "0", NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
   const computerDeps = { kinds: KINDS, providers: {}, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
   let disks = 0;
+  /** What the claim made its disk's client with: its key, which the claim's release takes back. */
+  const made = [];
   const deps = {
     env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim, computerDeps, log,
     mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
-    makeArchilDisk: () => (disks += 1, disk),
+    makeArchilDisk: (options) => (disks += 1, made.push(options), disk),
   };
   const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log, tracing });
   runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
@@ -102,4 +105,14 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
   assert.equal(control.requests.filter(diskRead).length, 1, `the run's disk read at Archil once for the claim: ${JSON.stringify(control.requests.map((one) => `${one.method} ${one.path}`))}`);
   assert.equal(disks, 1, "one disk client made for the claim");
   assert.deepEqual(control.requests.filter((one) => one.method === "POST"), [], "no mount credential minted (and no disk made) for a run with no computer");
+  // The claim begun early is released with the claim: its disk's key is taken back at the run's end.
+  const released = await until(() => {
+    try {
+      made[0].key();
+      return false;
+    } catch (error) {
+      return error;
+    }
+  }, "the claim's Archil keys released", 10_000);
+  assert.match(released.message, /released/);
 });
