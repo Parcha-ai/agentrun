@@ -167,18 +167,40 @@ export const MEMORY_END_PACE_MS = 60_000;
 export const MEMORY_END_EVERY_MS = 5_000;
 
 /** A process on this machine as its runner reads it for a run's memory (procRows): its pid, its parent's, its process
- *  group, its uid, and what it holds resident, bytes. */
+ *  group, its uid, and the memory it holds that a run's end frees, bytes (`memBytes`: its anonymous and shared memory, as
+ *  its status says them; memOf reads its share of them for the processes of a run). */
 export interface ProcRow {
   readonly pid: number;
   readonly ppid: number;
   readonly pgid: number;
   readonly uid: number;
-  readonly rssBytes: number;
+  readonly memBytes: number;
+}
+
+/** A process's memory as a run's (memOf), kB, from /proc/<pid>/smaps_rollup's `Pss_Anon` and `Pss_Shmem`: its
+ *  anonymous memory and its share of the shared memory it maps, a page N processes share counted 1/N in each, so a tree's
+ *  sum counts each page once (a browser's renderers sharing memory, never N times). A file it maps (model weights, a big
+ *  tree read) is the page cache's, not counted: the container's memory leaves out what the kernel can drop, and an end
+ *  frees none of it. Where smaps_rollup can't be read (another user's process, or a kernel without those fields), its
+ *  status's `RssAnon` and `RssShmem`. Undefined for a process with neither (a kernel thread, a zombie). */
+export function memKbOf(rollup: string | undefined, status: string): number | undefined {
+  const field = (text: string | undefined, name: string) => {
+    const kb = text === undefined ? undefined : new RegExp(`^${name}:\\s+(\\d+)\\s*kB`, "m").exec(text)?.[1];
+    return kb === undefined ? undefined : Number(kb);
+  };
+  const pssAnon = field(rollup, "Pss_Anon");
+  const pssShmem = field(rollup, "Pss_Shmem");
+  if (pssAnon !== undefined && pssShmem !== undefined) return pssAnon + pssShmem;
+  const anon = field(status, "RssAnon");
+  const shmem = field(status, "RssShmem");
+  return anon === undefined ? undefined : anon + (shmem ?? 0);
 }
 
 /** Every process under `root` (procfs) the runner can read: /proc/<pid>/stat's parent and process group (the two fields
- *  after the state, past the command's closing parenthesis, which may hold spaces) and /proc/<pid>/status's real uid and VmRSS (kB). A
- *  process gone while it is read, or one with no resident memory (a kernel thread), is left out. A machine with no procfs
+ *  after the state, past the command's closing parenthesis, which may hold spaces), and /proc/<pid>/status's real uid and
+ *  memory (memKbOf of its status alone: smaps_rollup walks a process's every mapping, seconds over a machine's processes,
+ *  so memOf reads it for a run's processes alone). A process gone while it is read, or one with no memory of its own (a
+ *  kernel thread, a zombie), is left out. A machine with no procfs
  *  to list (macOS) has none. */
 export function procRows(root: string = "/proc", read: (path: string) => string = (path) => readFileSync(path, "utf8"), list: () => readonly string[] = () => readdirSync(root)): ProcRow[] {
   const rows: ProcRow[] = [];
@@ -197,14 +219,28 @@ export function procRows(root: string = "/proc", read: (path: string) => string 
       const pgid = Number(after[2]);
       const status = read(`${root}/${name}/status`);
       const uid = Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]);
-      const rssKb = Number(/^VmRSS:\s+(\d+)\s*kB/m.exec(status)?.[1]);
-      if (!Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(uid) || !Number.isFinite(rssKb)) continue;
-      rows.push({ pid: Number(name), ppid, pgid, uid, rssBytes: rssKb * 1024 });
+      const memKb = memKbOf(undefined, status);
+      if (!Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(uid) || memKb === undefined || !Number.isFinite(memKb)) continue;
+      rows.push({ pid: Number(name), ppid, pgid, uid, memBytes: memKb * 1024 });
     } catch {
       // Gone while read, or not readable: not one of a run's.
     }
   }
   return rows;
+}
+
+/** A run's process's memory, bytes: its share of its anonymous and shared memory (memKbOf of its smaps_rollup), else
+ *  procRows' figure from its status (another user's process, or a kernel without the fields). Read for the processes of a
+ *  run alone, as its end is chosen. */
+export function memOf(row: ProcRow, root: string = "/proc", read: (path: string) => string = (path) => readFileSync(path, "utf8")): number {
+  let rollup: string | undefined;
+  try {
+    rollup = read(`${root}/${row.pid}/smaps_rollup`);
+  } catch {
+    return row.memBytes;
+  }
+  const kb = memKbOf(rollup, "");
+  return kb === undefined || !Number.isFinite(kb) ? row.memBytes : kb * 1024;
 }
 
 /** Where a run's processes are, as its loop knows them (Loop.processes): the tree under its own process, `root` (process
@@ -213,8 +249,10 @@ export type RunProcesses = { readonly root: number } | { readonly uid: number };
 
 /** The processes of `rows` that are `scope`'s: every process of its uid; or its root, every process descended from it
  *  (by parent), and every process in a group one of those leads. A harness host starts its CLI in a session of its own
- *  (setsid), and the tools that CLI starts stay in that CLI's group: they are the run's though they left the root's group,
- *  and they stay the run's once their parent is gone (an orphan, reparented to init, keeps its group). */
+ *  (setsid), and the tools that CLI starts stay in that CLI's group: they are the run's though they left the root's group.
+ *  A process whose parent exited is the root's child (the run's process is its tree's subreaper, subreaper.ts), so a
+ *  daemon that forked twice, or a tool left behind by a shell that exited with its group, is still found by parent. Once
+ *  the root itself has exited, its orphans are init's: only those in a group of a process still found are reached. */
 export function processesOf(scope: RunProcesses, rows: readonly ProcRow[]): ProcRow[] {
   if ("uid" in scope) return rows.filter((row) => row.uid === scope.uid);
   const byPid = new Map<number, ProcRow>();
@@ -240,27 +278,37 @@ export function processesOf(scope: RunProcesses, rows: readonly ProcRow[]): Proc
   return [...mine.values()];
 }
 
+/** How a run its runner ended for memory ended (EndableRun.end): `failed`, in the cause's words; `stopped` or
+ *  `cancelled`, its processes killed for memory but its end a person's stop or cancel that was waiting (theirs, never
+ *  retried); false, on its own terms before the end took (its processes not killed for it). */
+export type MemoryEndAs = "failed" | "stopped" | "cancelled" | false;
+
 /** A run its runner may end for memory (Runner.endable): `processes`, where its processes are (undefined while it has
  *  none of its own: not started, exited, or a loop in the runner's process), and `end`, which ends the run in `cause`'s
- *  words and resolves once it is gone: true when it ended so, false when it ended on its own terms first. */
+ *  words and resolves once it is gone, with how it ended (MemoryEndAs). */
 export interface EndableRun {
   readonly runId: string;
   processes(): RunProcesses | undefined;
-  end(cause: string): Promise<boolean>;
+  end(cause: string): Promise<MemoryEndAs>;
 }
 
 const MIB = 1024 * 1024;
 
 /** The words a run ended for memory ends in, on its timeline: by whom, why, and the figures that chose it. */
-export const memoryEndCause = (memPct: number, rssBytes: number): string =>
-  `ended by the platform: this run's machine reached ${memPct}% of its memory limit, and this run was using the most of it (${Math.round(rssBytes / MIB)} MiB), so it was ended before the machine ran out of memory and every run on it ended with it.`;
+export const memoryEndCause = (memPct: number, memBytes: number): string =>
+  `ended by the platform: this run's machine reached ${memPct}% of its memory limit, and this run was using the most of it (${Math.round(memBytes / MIB)} MiB), so it was ended before the machine ran out of memory and every run on it ended with it.`;
 
 /** After an end, the memory read next must have fallen by at least this share of what the ended run held, or the runner
  *  ends no more until its memory is below MEMORY_END_PCT: what holds it is not the runs' (memoryEnder). */
 export const MEMORY_END_FREED_SHARE = 0.5;
 
-/** Why the runner holds its end while its memory is at MEMORY_END_PCT or more, said once each time it is
- *  (`runner_memory_end_held`):
+/** What an end freed is the least of this many reads after it (memoryEnder): the first, read once its processes are gone,
+ *  and one more for memory the cgroup counts late. A dip later in the pace (another run ending on its own) is not the
+ *  end's. */
+export const MEMORY_END_FREED_READS = 2;
+
+/** Why the runner holds its end while its memory is at MEMORY_END_PCT or more, each said once (`runner_memory_end_held`)
+ *  from the memory reaching MEMORY_END_PCT or an end, until the memory is below it or the next end:
  *  - `not_freed`: the last end did not free the memory its run held, so what holds it is not a run's;
  *  - `none_covers`: no run holds as much as the memory over MEMORY_END_PCT, so no one end brings it back below;
  *  - `none_seen`: runs with processes of their own are held, but none of their processes can be read (a /proc that hides
@@ -269,21 +317,26 @@ export type MemoryEndHeld = "not_freed" | "none_covers" | "none_seen";
 
 /** The runner's end at MEMORY_END_PCT: `check` reads the container's memory (`read`) and, from MEMORY_END_PCT, ends the
  *  run among `runs` whose processes (`procs`, processesOf each run's) hold the most, when that is at least the memory over
- *  MEMORY_END_PCT; a `runner_memory_end` line once the run ended so (not when it ended on its own terms first), and
- *  `ends`, how many did. It ends none while the last one is still ending, none within `paceMs` of the last one's end, and
- *  none once an end freed less than MEMORY_END_FREED_SHARE of its run's memory, until the memory is below MEMORY_END_PCT
- *  again (a `runner_memory_end_held` line says why it holds, once). It reads no process while no run has processes of its
- *  own. A read that throws ends nothing. */
-export function memoryEnder({ read, runs, procs = () => procRows(), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number } {
+ *  MEMORY_END_PCT; a `runner_memory_end` line once its processes were killed so (`as`: failed, or the person's stop or
+ *  cancel that took its end; none when it ended on its own terms first), and `ends`, how many ended failed so. It ends
+ *  none while the last one is still ending, none within `paceMs` of the last one's end, and none once an end freed less
+ *  than MEMORY_END_FREED_SHARE of its run's memory (the least of the first MEMORY_END_FREED_READS reads after it), until
+ *  the memory is below MEMORY_END_PCT again; a `runner_memory_end_held` line says why it holds, once per reason. It reads
+ *  no process while no run has processes of its own, while an end that freed nothing holds it, and at most once each
+ *  `paceMs` while no run's processes can be read or none covers the memory over MEMORY_END_PCT. A read that throws ends
+ *  nothing. */
+export function memoryEnder({ read, runs, procs = () => procRows(), mem = (row) => memOf(row), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; mem?: (row: ProcRow) => number; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number } {
   let ending: Promise<void> | undefined;
   let lastAt: number | undefined;
   let ended = 0;
   /** The last end's memory, as read when it was chosen (its cgroup level's), what its run held, and the least that level
-   *  read since (read while the next end waits, so memory another run takes again within the wait does not hide what the
-   *  end freed): the next end is held to it. */
-  let freeing: { usedBytes: number; level?: string; rssBytes: number; lowest?: number } | undefined;
+   *  read in the first MEMORY_END_FREED_READS reads after it (`reads` of them so far): the next end is held to it. */
+  let freeing: { usedBytes: number; level?: string; memBytes: number; lowest?: number; reads: number } | undefined;
   let notFreed = false;
+  /** The reason last said since the memory reached MEMORY_END_PCT or the last end: a line only when it changes. */
   let said: MemoryEndHeld | undefined;
+  /** A hold read from the processes (none_seen, none_covers), and when: kept, unread again, for `paceMs`. */
+  let walked: { why: "none_seen" | "none_covers"; at: number; most: number } | undefined;
   const say = (line: string) => {
     try {
       write(line);
@@ -299,40 +352,49 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
   /** What `memory` reads at `last`'s cgroup level: the fullest level now may be another (a pod's, once its container's end
    *  freed it), and a level not read again tells nothing. */
   const usedAtLevel = (last: NonNullable<typeof freeing>, memory: ContainerMemory): number | undefined => (last.level === memory.level ? memory.usedBytes : last.level === undefined ? undefined : memory.usedAt?.get(last.level));
-  /** The least `freeing`'s level read, kept while the next end waits. */
-  const keepLowest = (memory: ContainerMemory | undefined) => {
-    const used = freeing && memory && usedAtLevel(freeing, memory);
-    if (freeing && used !== undefined && (freeing.lowest === undefined || used < freeing.lowest)) freeing.lowest = used;
+  /** One of the first MEMORY_END_FREED_READS reads after the last end: the least of them is what it freed. */
+  const keepFreed = (memory: ContainerMemory | undefined) => {
+    if (!freeing || !memory || freeing.reads >= MEMORY_END_FREED_READS) return;
+    freeing.reads += 1;
+    const used = usedAtLevel(freeing, memory);
+    if (used !== undefined && (freeing.lowest === undefined || used < freeing.lowest)) freeing.lowest = used;
   };
-  const pick = (): { run: EndableRun; rss: number; memory: ContainerMemory } | undefined => {
+  const pick = (): { run: EndableRun; memBytes: number; memory: ContainerMemory } | undefined => {
     const memory = read();
     if (memory === undefined) return undefined;
-    keepLowest(memory);
+    keepFreed(memory);
     const last = freeing;
     freeing = undefined;
     if (memoryPct(memory) < MEMORY_END_PCT) {
       notFreed = false;
       said = undefined;
+      walked = undefined;
       return undefined;
     }
-    // What the last end freed, at the level it was chosen at, the least it read since the end.
-    const usedNow = last?.lowest;
-    if (last && usedNow !== undefined && last.usedBytes - usedNow < MEMORY_END_FREED_SHARE * last.rssBytes) notFreed = true;
+    if (last && last.lowest !== undefined && last.usedBytes - last.lowest < MEMORY_END_FREED_SHARE * last.memBytes) notFreed = true;
     if (notFreed) return held("not_freed", memory);
+    if (walked && now() - walked.at < paceMs) return held(walked.why, memory, walked.most);
+    walked = undefined;
     const scoped = runs().flatMap((run) => {
       const scope = run.processes();
       return scope ? [{ run, scope }] : [];
     });
     if (scoped.length === 0) return undefined;
     const rows = procs();
-    let most: { run: EndableRun; rss: number; memory: ContainerMemory } | undefined;
+    let most: { run: EndableRun; memBytes: number; memory: ContainerMemory } | undefined;
     for (const { run, scope } of scoped) {
-      const rss = processesOf(scope, rows).reduce((sum, row) => sum + row.rssBytes, 0);
-      if (rss > 0 && (most === undefined || rss > most.rss)) most = { run, rss, memory };
+      const memBytes = processesOf(scope, rows).reduce((sum, row) => sum + mem(row), 0);
+      if (memBytes > 0 && (most === undefined || memBytes > most.memBytes)) most = { run, memBytes, memory };
     }
-    if (!most) return held("none_seen", memory);
+    if (!most) {
+      walked = { why: "none_seen", at: now(), most: 0 };
+      return held("none_seen", memory);
+    }
     const over = memory.usedBytes - (MEMORY_END_PCT / 100) * memory.limitBytes;
-    if (most.rss < over) return held("none_covers", memory, most.rss);
+    if (most.memBytes < over) {
+      walked = { why: "none_covers", at: now(), most: most.memBytes };
+      return held("none_covers", memory, most.memBytes);
+    }
     return most;
   };
   return {
@@ -341,7 +403,7 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
       if (ending) return Promise.resolve();
       if (lastAt !== undefined && now() - lastAt < paceMs) {
         try {
-          keepLowest(freeing && read());
+          if (freeing && freeing.reads < MEMORY_END_FREED_READS) keepFreed(read());
         } catch {
           // A read that failed keeps nothing.
         }
@@ -354,15 +416,18 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
         most = undefined;
       }
       if (!most) return Promise.resolve();
-      const { run, rss, memory } = most;
+      const { run, memBytes, memory } = most;
       const pct = Math.round(memoryPct(memory));
       lastAt = now();
       // The pace runs from the end's close, once its processes are gone: the next check reads the memory that freed.
       ending = (async () => {
-        if (!(await run.end(memoryEndCause(pct, rss)))) return;
-        ended += 1;
-        freeing = { usedBytes: memory.usedBytes, ...(memory.level === undefined ? {} : { level: memory.level }), rssBytes: rss };
-        say(logLine("runner_memory_end", { runner, run: run.runId, rss_mib: Math.round(rss / MIB), mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: pct }));
+        const as = await run.end(memoryEndCause(pct, memBytes));
+        if (as === false) return;
+        if (as === "failed") ended += 1;
+        freeing = { usedBytes: memory.usedBytes, ...(memory.level === undefined ? {} : { level: memory.level }), memBytes, reads: 0 };
+        said = undefined;
+        walked = undefined;
+        say(logLine("runner_memory_end", { runner, run: run.runId, as, run_mib: Math.round(memBytes / MIB), mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: pct }));
       })()
         .catch(() => undefined)
         .finally(() => {

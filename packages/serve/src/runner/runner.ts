@@ -410,9 +410,10 @@ interface Held {
   handingBack?: Promise<void>;
   /** start() has returned: the run's end (its sweep, flush and release) is under way. A Fenced answer now is no lost claim. */
   ending: boolean;
-  /** Its start threw PlatformEnded and its end as failed for it was written: the runner ended it for its machine's memory
-   *  (endable), not on its own terms, nor for a person's stop or cancel that was waiting. */
-  platformEnded?: boolean;
+  /** Its start threw PlatformEnded (the runner killed its processes for its machine's memory, endable) and its end was
+   *  written: `failed` in the cause's words, or `stopped`/`cancelled` for a person's stop or cancel that was waiting.
+   *  Unset when it ended on its own terms. */
+  platformEnded?: "failed" | "stopped" | "cancelled";
   /** The write that ends the run has landed (the loop's own end commit, or the runner's end of it): the claim is spent,
    *  and renewed no more. Until then an ending claim is still renewed, while its end waits (its census, censusMs). */
   landed: boolean;
@@ -1274,13 +1275,16 @@ export function startRunner(options: RunnerOptions): Runner {
         // A loop that failed with no end written: a person's stop waiting now is the run's end (stopped, its row taken),
         // never refused as a failed run's; else the run ends failed with why. Either way its end is in the journal.
         const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
+        // Ended for the platform's cause once that end is written; a person's stop or cancel waiting ends it as theirs,
+        // and says so.
+        const platform = end.error.code === PLATFORM_ENDED;
         if (stop) {
           if (!(await endStopped(claim, stop, landed))) return;
           end = { state: "stopped" };
+          if (platform) held.platformEnded = stop.kind === "cancel" ? "cancelled" : "stopped";
         } else {
           await endRun(claim, { state: "failed", summary: end.error.message }, [], "withdrawn", landed);
-          // Ended for the platform's cause once that end is written: a person's stop or cancel waiting ends it as theirs.
-          if (end.error.code === PLATFORM_ENDED) held.platformEnded = true;
+          if (platform) held.platformEnded = "failed";
         }
       }
       if (end.state === "ended" || end.state === "stopped" || end.state === "failed") {
@@ -1993,7 +1997,7 @@ export function startRunner(options: RunnerOptions): Runner {
           end: async (cause: string) => {
             await held.loop.endFor!(cause);
             await held.done;
-            return held.platformEnded === true;
+            return held.platformEnded ?? false;
           },
         })),
     async close(loopsStopping?: (by: number) => void) {

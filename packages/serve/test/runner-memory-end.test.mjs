@@ -7,11 +7,12 @@
 // holds the memory is not a run's. One at a time: none while the last one's processes are still going, and none within a
 // minute of its end. The run ends failed for good (runner.ts PLATFORM_ENDED), never parked again for a retry.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { queue, stores } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
-const { MEMORY_END_FREED_SHARE, MEMORY_END_PCT, MEMORY_END_PACE_MS, memoryEnder, memoryEndCause, processesOf, procRows } = await import("../dist/runner/memory-pressure.js");
+const { MEMORY_END_FREED_READS, MEMORY_END_FREED_SHARE, MEMORY_END_PCT, MEMORY_END_PACE_MS, memKbOf, memOf, memoryEnder, memoryEndCause, processesOf, procRows } = await import("../dist/runner/memory-pressure.js");
 const { PlatformEnded } = await import("../dist/runner/loop-contract.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { gaugeLine } = await import("../dist/runner/runner-metrics.js");
@@ -25,8 +26,9 @@ const fieldsOf = (line) => Object.fromEntries(line.trim().split(" ").slice(1).ma
 const at = (pct) => ({ usedBytes: pct * 10 * MIB, limitBytes: 1000 * MIB });
 
 /** A run whose processes are the tree under `root` (here: the group `root` leads); its ends are counted in `ended` (its
- *  cause), each resolving when `release` (if given) does, to `so` (ended for the cause, not on its own terms first). */
-const run = (runId, root, ended, release, so = true) => ({
+ *  cause), each resolving when `release` (if given) does, to `so` (how it ended: failed for the cause, a person's stop or
+ *  cancel that took the end, or false, on its own terms first). */
+const run = (runId, root, ended, release, so = "failed") => ({
   runId,
   processes: () => ({ root }),
   end: async (cause) => {
@@ -37,12 +39,12 @@ const run = (runId, root, ended, release, so = true) => ({
 });
 
 /** Processes: [pid, pgid, MiB] each, their parent init (as a group's members whose leader the test leaves out). */
-const procs = (...rows) => () => rows.map(([pid, pgid, mib]) => ({ pid, ppid: 1, pgid, uid: 1000, rssBytes: mib * MIB }));
+const procs = (...rows) => () => rows.map(([pid, pgid, mib]) => ({ pid, ppid: 1, pgid, uid: 1000, memBytes: mib * MIB }));
 
 /** An ender over `runs` and `rows` at a memory `memory()` and a clock `clock.now`, its lines in `lines`. */
 const ender = ({ memory, runs, rows, clock = { now: 0 } }) => {
   const lines = [];
-  const it = memoryEnder({ read: memory, runs: () => runs, procs: rows, write: (line) => lines.push(line), runner: "runner-1", now: () => clock.now });
+  const it = memoryEnder({ read: memory, runs: () => runs, procs: rows, mem: (row) => row.memBytes, write: (line) => lines.push(line), runner: "runner-1", now: () => clock.now });
   return { it, lines, clock };
 };
 
@@ -53,14 +55,21 @@ test("the end is at 92% of the limit, once a minute at most", () => {
 
 test("procRows: each process's parent, group, real uid and resident memory, its command's parentheses and spaces read past; a kernel thread, an unreadable or a vanished process left out", () => {
   const files = {
+    // 150 MiB of its own, 200 MiB shared with three others (a quarter of it its share), and a 2 GiB file it maps (the
+    // page cache's, never counted), though it reads 2.4 GiB resident.
     "/p/101/stat": "101 (node) S 1 101 101 0 -1 4194560 0",
-    "/p/101/status": "Name:\tnode\nUid:\t1001\t1001\t1001\t1001\nVmRSS:\t  204800 kB\n",
-    // A command with a space and a ")" of its own: the group is read past the last ")".
+    "/p/101/status": "Name:\tnode\nUid:\t1001\t1001\t1001\t1001\nVmRSS:\t 2508800 kB\nRssAnon:\t  153600 kB\nRssFile:\t 2150400 kB\nRssShmem:\t  204800 kB\n",
+    "/p/101/smaps_rollup": "00400000-7fff0000 ---p 00000000 00:00 0  [rollup]\nRss:             2508800 kB\nPss:             2355200 kB\nPss_Anon:         153600 kB\nPss_File:        2150400 kB\nPss_Shmem:         51200 kB\n",
+    // A command with a space and a ")" of its own: the group is read past the last ")". Its smaps_rollup can't be read
+    // (another user's).
     "/p/102/stat": "102 (my (odd) cmd) R 101 101 101 0 -1 0 0",
-    "/p/102/status": "Name:\tmy (odd) cmd\nUid:\t1001\t1001\t1001\t1001\nVmRSS:\t1024 kB\n",
-    // A kernel thread: no VmRSS.
+    "/p/102/status": "Name:\tmy (odd) cmd\nUid:\t1001\t1001\t1001\t1001\nVmRSS:\t4096 kB\nRssAnon:\t1024 kB\nRssFile:\t2048 kB\nRssShmem:\t1024 kB\n",
+    // A kernel thread: no memory of its own.
     "/p/2/stat": "2 (kthreadd) S 0 0 0 0 -1 0 0",
     "/p/2/status": "Name:\tkthreadd\nUid:\t0\t0\t0\t0\n",
+    // A zombie: none either.
+    "/p/104/stat": "104 (sh) Z 101 101 101 0 -1 0 0",
+    "/p/104/status": "Name:\tsh\nState:\tZ (zombie)\nUid:\t1001\t1001\t1001\t1001\n",
     // Gone between its listing and its read: no status.
     "/p/103/stat": "103 (gone) S 1 103 103 0 -1 0 0",
   };
@@ -68,11 +77,29 @@ test("procRows: each process's parent, group, real uid and resident memory, its 
     if (!(path in files)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
     return files[path];
   };
-  const rows = procRows("/p", read, () => ["101", "102", "2", "103", "self", "meminfo"]);
+  const reads = [];
+  const rows = procRows("/p", (path) => (reads.push(path), read(path)), () => ["101", "102", "2", "104", "103", "self", "meminfo"]);
   assert.deepEqual(rows, [
-    { pid: 101, ppid: 1, pgid: 101, uid: 1001, rssBytes: 200 * MIB },
-    { pid: 102, ppid: 101, pgid: 101, uid: 1001, rssBytes: 1 * MIB },
-  ]);
+    { pid: 101, ppid: 1, pgid: 101, uid: 1001, memBytes: 350 * MIB },
+    { pid: 102, ppid: 101, pgid: 101, uid: 1001, memBytes: 2 * MIB },
+  ], "its status's anonymous and shared memory");
+  assert.ok(!reads.some((path) => path.endsWith("/smaps_rollup")), "no smaps_rollup read for every process: seconds over a machine's");
+  // A run's process: its share, read from its smaps_rollup; one that can't be read, its status's.
+  assert.equal(memOf(rows[0], "/p", read), 200 * MIB, "150 MiB of its own and a quarter of 200 MiB, never the file");
+  assert.equal(memOf(rows[1], "/p", read), 2 * MIB);
+});
+
+test("a process's memory is its own and its share of what it shares, never a file it maps: smaps_rollup's, else its status's", () => {
+  const rollup = (anon, file, shmem) => `Rss: 1 kB\nPss_Anon:  ${anon} kB\nPss_File:  ${file} kB\nPss_Shmem:  ${shmem} kB\n`;
+  const status = (anon, file, shmem) => `Uid:\t1\t1\t1\t1\nVmRSS:\t${anon + file + shmem} kB\nRssAnon:\t${anon} kB\nRssFile:\t${file} kB\nRssShmem:\t${shmem} kB\n`;
+  assert.equal(memKbOf(rollup(100, 9000, 25), status(100, 9000, 100)), 125, "a page four share counted a quarter in each");
+  assert.equal(memKbOf(undefined, status(100, 9000, 100)), 200, "no smaps_rollup: its status's anonymous and shared");
+  assert.equal(memKbOf("Rss: 1 kB\nPss: 9100 kB\n", status(100, 9000, 100)), 200, "a smaps_rollup without the split: its status's");
+  assert.equal(memKbOf(undefined, "Uid:\t1\t1\t1\t1\nRssAnon:\t7 kB\n"), 7);
+  assert.equal(memKbOf(undefined, "Uid:\t0\t0\t0\t0\n"), undefined, "a kernel thread or a zombie: none");
+  // Four processes sharing 400 MiB and holding 50 MiB each: their tree holds 600 MiB, never 1.8 GiB.
+  const sum = [1, 2, 3, 4].reduce((total) => total + memKbOf(rollup(50 * 1024, 0, 100 * 1024), status(50 * 1024, 0, 400 * 1024)), 0);
+  assert.equal(sum, 600 * 1024);
 });
 
 /** The live process reads need Linux's procfs; elsewhere (macOS) there is none to read. */
@@ -85,7 +112,7 @@ test("procRows with no procfs to list (macOS) reads no process, and throws nothi
 test("procRows on this machine reads this process, in its own group, with resident memory", { skip: !LINUX && "no procfs off Linux" }, () => {
   const self = procRows().find((row) => row.pid === process.pid);
   assert.ok(self, "this process is read");
-  assert.ok(self.rssBytes > 0);
+  assert.ok(self.memBytes > 0);
   assert.equal(self.uid, process.getuid());
 });
 
@@ -102,7 +129,7 @@ test("at 92% the run whose processes hold the most is ended, in words naming the
   assert.equal(ended[0].cause, memoryEndCause(93, 500 * MIB));
   assert.equal(it.ends(), 1);
   assert.equal(lines.length, 1);
-  assert.deepEqual(fieldsOf(lines[0]), { event: "runner_memory_end", runner: "runner-1", run: "run-b", rss_mib: "500", mem_mib: "930", mem_limit_mib: "1000", mem_pct: "93" });
+  assert.deepEqual(fieldsOf(lines[0]), { event: "runner_memory_end", runner: "runner-1", run: "run-b", as: "failed", run_mib: "500", mem_mib: "930", mem_limit_mib: "1000", mem_pct: "93" });
 });
 
 test("a run's memory is the sum of its processes: two of 300 outweigh one of 500", async () => {
@@ -211,7 +238,7 @@ test("no end when no run's processes can be counted, when no run is held, or whe
 });
 
 /** A process row: pid, its parent, its group, MiB. */
-const row = (pid, ppid, pgid, mib, uid = 1000) => ({ pid, ppid, pgid, uid, rssBytes: mib * MIB });
+const row = (pid, ppid, pgid, mib, uid = 1000) => ({ pid, ppid, pgid, uid, memBytes: mib * MIB });
 
 test("a run's processes are the tree under its own: its children by parent, a harness CLI in a session of its own and the tools in that CLI's group, an orphan of that group; never another run's or the runner's", () => {
   const rows = [
@@ -236,11 +263,11 @@ test("the run whose harness tree holds the most is ended, though its own process
   const lines = [];
   // run-a's process is 150 MiB and its CLI's build 2 GiB; run-b's process is 180 MiB, idle.
   const rows = [row(100, 50, 100, 150), row(200, 100, 200, 60), row(201, 200, 200, 2048), row(300, 50, 300, 180)];
-  const it = memoryEnder({ read: () => ({ usedBytes: 7600 * MIB, limitBytes: 8000 * MIB }), runs: () => [run("run-a", 100, ended), run("run-b", 300, ended)], procs: () => rows, write: (line) => lines.push(line), runner: "runner-1" });
+  const it = memoryEnder({ read: () => ({ usedBytes: 7600 * MIB, limitBytes: 8000 * MIB }), runs: () => [run("run-a", 100, ended), run("run-b", 300, ended)], procs: () => rows, mem: (row) => row.memBytes, write: (line) => lines.push(line), runner: "runner-1" });
   await it.check();
   assert.deepEqual(ended.map((one) => one.runId), ["run-a"]);
   assert.equal(ended[0].cause, memoryEndCause(95, (150 + 60 + 2048) * MIB));
-  assert.equal(fieldsOf(lines[0]).rss_mib, String(150 + 60 + 2048));
+  assert.equal(fieldsOf(lines[0]).run_mib, String(150 + 60 + 2048));
 });
 
 test("memory no run holds: no run is ended when none holds the memory over 92%, and the runner says so once", async () => {
@@ -404,10 +431,99 @@ test("runs with processes of their own whose processes none can be read (a /proc
   assert.equal(fieldsOf(lines[0]).why, "none_seen");
 });
 
+test("a run's memory is its processes' shares (mem): two runs' processes sharing pages are not counted the full pages each", async () => {
+  const ended = [];
+  const lines = [];
+  // run-a's three processes read 400 MiB each in their status, 300 of it the same pages they share: 100 + 100 each, 600
+  // MiB in all. run-b's one process holds 700 MiB of its own.
+  const rows = () => procs([11, 10, 400], [12, 10, 400], [13, 10, 400], [21, 20, 700])();
+  const share = (row) => (row.pgid === 10 ? 200 * MIB : row.memBytes);
+  const it = memoryEnder({ read: () => at(99), runs: () => [run("run-a", 10, ended), run("run-b", 20, ended)], procs: rows, mem: share, write: (line) => lines.push(line), runner: "runner-1" });
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-b"], "run-b holds the most, though run-a reads 1200 MiB summed");
+  assert.equal(fieldsOf(lines[0]).run_mib, "700");
+});
+
+test("what an end freed is the least of the first reads after it: a dip later in the pace never calls an end that freed nothing freed", async () => {
+  assert.equal(MEMORY_END_FREED_READS, 2);
+  const ended = [];
+  const clock = { now: 0 };
+  // run-a's end (500 MiB) frees nothing: 93% in the two reads after it; then something else dips the memory to 60% for a
+  // moment, inside the pace.
+  const memory = () => (clock.now >= 15_000 && clock.now < 20_000 ? at(60) : at(93));
+  const { it, lines } = ender({ memory, runs: [run("run-a", 10, ended), run("run-b", 20, ended)], rows: procs([11, 10, 500], [21, 20, 300]), clock });
+  await it.check();
+  for (clock.now = 5_000; clock.now <= 55_000; clock.now += 5_000) await it.check();
+  clock.now = 65_000;
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a"], "the next is held: the end freed nothing");
+  assert.deepEqual(lines.slice(1).map((line) => fieldsOf(line).why), ["not_freed"]);
+});
+
+test("an end whose memory is freed by the second read after it, then taken again, freed it: the next end comes", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  // run-a's end (500 MiB): still 93% on the first read after it (its processes' pages not yet given back), 50% on the
+  // second, then another run takes the memory back to 93%.
+  const memory = () => (clock.now >= 10_000 && clock.now < 15_000 ? at(50) : at(93));
+  const { it } = ender({ memory, runs: [run("run-a", 10, ended), run("run-b", 20, ended)], rows: () => procs([11, 10, 500], [21, 20, 300])().filter((one) => one.pgid !== 10 || ended.length === 0), clock });
+  await it.check();
+  for (clock.now = 5_000; clock.now <= 55_000; clock.now += 5_000) await it.check();
+  clock.now = 65_000;
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a", "run-b"]);
+});
+
+test("a hold is said once per reason it changes to, and a run's processes are walked once a pace while held: no line nor walk every check", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  let walks = 0;
+  // A run whose processes come and go between reads (none seen, then 50 MiB, never the 70 MiB over 92%).
+  const rows = () => (walks++ % 2 === 0 ? procs([11, 10, 50])() : []);
+  const { it, lines } = ender({ memory: () => at(99), runs: [run("run-a", 10, ended)], rows, clock });
+  for (clock.now = 0; clock.now < 60_000; clock.now += 5_000) await it.check();
+  assert.equal(walks, 1, "one walk in the pace");
+  assert.deepEqual(lines.map((line) => fieldsOf(line).why), ["none_covers"], "said once, though held every check");
+  for (; clock.now < 180_000; clock.now += 5_000) await it.check();
+  assert.equal(walks, 3, "one walk a pace");
+  assert.deepEqual(lines.map((line) => fieldsOf(line).why), ["none_covers", "none_seen", "none_covers"], "a line when the reason changes, once a pace at most");
+  assert.deepEqual(ended, []);
+});
+
+test("a reason held steady is said once; below 92% and back, it is said again", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  let pct = 99;
+  const { it, lines } = ender({ memory: () => at(pct), runs: [run("run-a", 10, ended)], rows: procs([11, 10, 50]), clock });
+  for (clock.now = 0; clock.now < 300_000; clock.now += 5_000) await it.check();
+  assert.equal(lines.length, 1);
+  pct = 80;
+  await it.check();
+  pct = 99;
+  clock.now += 5_000;
+  await it.check();
+  assert.deepEqual(lines.map((line) => fieldsOf(line).why), ["none_covers", "none_covers"]);
+});
+
+test("an end a person's stop or cancel took is logged as theirs and not counted, and is still read for what it freed", async () => {
+  for (const as of ["stopped", "cancelled"]) {
+    const ended = [];
+    const clock = { now: 0 };
+    const { it, lines } = ender({ memory: () => at(93), runs: [run("run-a", 10, ended, undefined, as), run("run-b", 20, ended)], rows: procs([11, 10, 500], [21, 20, 300]), clock });
+    await it.check();
+    assert.equal(it.ends(), 0, `${as}: not an end for memory`);
+    assert.equal(lines.length, 1);
+    assert.equal(fieldsOf(lines[0]).event, "runner_memory_end");
+    assert.equal(fieldsOf(lines[0]).as, as);
+    for (clock.now = 5_000; clock.now <= 65_000; clock.now += 5_000) await it.check();
+    assert.deepEqual(ended.map((one) => one.runId), ["run-a"], `${as}: it freed nothing, so none more`);
+  }
+});
+
 test("no process is read while no held run has processes of its own (not started, exited, or a loop in the runner's process)", async () => {
   const ended = [];
   let walks = 0;
-  const none = { runId: "run-a", processes: () => undefined, end: async () => (ended.push("run-a"), true) };
+  const none = { runId: "run-a", processes: () => undefined, end: async () => (ended.push("run-a"), "failed") };
   const { it, lines } = ender({ memory: () => at(99), runs: [none], rows: () => (walks++, procs([11, 10, 300])()) });
   await it.check();
   assert.equal(walks, 0);
@@ -474,7 +590,7 @@ for (const from of ["queued", "parked"]) {
     assert.deepEqual(endable.map((one) => one.runId), ["run-1"], "the held run is endable");
     assert.deepEqual(endable[0].processes(), { root: 4242 });
     const cause = memoryEndCause(94, 700 * MIB);
-    assert.equal(await endable[0].end(cause), true, "ended for the cause");
+    assert.equal(await endable[0].end(cause), "failed", "ended for the cause");
     const release = await first;
     const row = await opened.server.runs.get("run-1");
     assert.deepEqual(froms, [from]);
@@ -496,7 +612,7 @@ test("a run whose own end lands as the end for memory comes reads as ended on it
   assert.equal(await runner.endable()[0].end(memoryEndCause(94, 700 * MIB)), false);
 });
 
-test("a run a person's cancel ends as the end for memory fails it reads as not ended for memory: end() resolves false", async (t) => {
+test("a run a person's cancel ends as the end for memory fails it reads as the cancel's end: end() resolves cancelled", async (t) => {
   const opened = await stores();
   await queue(opened.server, "run-1");
   let claimed;
@@ -522,7 +638,7 @@ test("a run a person's cancel ends as the end for memory fails it reads as not e
   const release = await out;
   const row = await opened.server.runs.get("run-1");
   assert.equal(release.end, "stopped", `the cancel's end: ${JSON.stringify(row)}`);
-  assert.equal(ended, false, "not an end for memory");
+  assert.equal(ended, "cancelled", "its processes killed for memory, its end the cancel's");
 });
 
 test("a run whose loop knows none of its processes (a loop in the runner's own process) is never endable", async (t) => {
@@ -548,7 +664,7 @@ test("a run whose loop knows none of its processes (a loop in the runner's own p
 });
 
 /** A child loop over `argv` (a stand-in for the run's process) on run `runId` of a fresh store. */
-async function childLoopOn(t, argv) {
+async function childLoopOn(t, argv, options = {}) {
   const { childLoops } = await import("../dist/runner/run-child-host.js");
   const { launchBody } = await import("../dist/run-launch.js");
   const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -557,7 +673,7 @@ async function childLoopOn(t, argv) {
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
   const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
   const deps = { store, data, sealKey: Buffer.alloc(32, 7), env: {}, computerForClaim: async () => { throw new Error("no computer here"); } };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv })({
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv, ...options })({
     signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const started = loop.start(claim);
@@ -593,13 +709,13 @@ test("a harness-shaped run (its CLI in a session of its own, a big build under i
   };
   const tree = await until(() => {
     const rows = treeOf(a.loop);
-    return rows.length === 3 && rows.some((one) => one.rssBytes > 150 * MIB) && treeOf(b.loop).some((one) => one.rssBytes > 75 * MIB) ? rows : undefined;
+    return rows.length === 3 && rows.some((one) => one.memBytes > 150 * MIB) && treeOf(b.loop).some((one) => one.memBytes > 75 * MIB) ? rows : undefined;
   });
   assert.ok(tree, "run-a's tree: its process, the CLI and the build");
   const root = a.loop.processes().root;
   assert.ok(tree.some((one) => one.pid !== root && one.pgid !== root), "the CLI and its build are in a group of their own, out of run-a's process's group");
   const ended = [];
-  const endable = (name, loop) => ({ runId: name, processes: () => loop.processes(), end: async (cause) => (ended.push(name), await loop.endFor(cause), true) });
+  const endable = (name, loop) => ({ runId: name, processes: () => loop.processes(), end: async (cause) => (ended.push(name), await loop.endFor(cause), "failed") });
   const it = memoryEnder({ read: () => ({ usedBytes: 990 * MIB, limitBytes: 1000 * MIB }), runs: () => [endable("run-a", a.loop), endable("run-b", b.loop)], write: () => {}, runner: "runner-1" });
   await it.check();
   assert.deepEqual(ended, ["run-a"], "the run whose tree holds the most");
@@ -608,6 +724,49 @@ test("a harness-shaped run (its CLI in a session of its own, a big build under i
   const left = await until(() => (procRows().some((one) => pids.has(one.pid)) ? undefined : "none"));
   assert.equal(left, "none", `no process of run-a's tree is left: ${JSON.stringify(procRows().filter((one) => pids.has(one.pid)))}`);
   assert.ok(b.loop.processes(), "run-b goes on");
+});
+
+test("an orphan whose parent and group leader both exited (a daemon's start) is still the run's: counted, and killed with it", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  // The run's process R starts a CLI C in a session of its own; C starts B in a session of its own; B starts T (150 MiB,
+  // B's group) and exits. T's parent and its group's leader are gone: as gradle's, pg_ctl's or redis --daemonize's
+  // daemon, it reads as no process's under R but its subreaper's.
+  const mark = `orphan-${process.pid}-${Date.now()}`;
+  const spawnOf = (code, tag, detached) => `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(code)}, ${JSON.stringify(`${mark}-${tag}`)}], { stdio: "ignore"${detached ? ", detached: true" : ""} });`;
+  const B = `${spawnOf(holding(150), "T", false)} setTimeout(() => process.exit(0), 700);`;
+  const C = `setTimeout(() => { ${spawnOf(B, "B", true)} }, 100); setInterval(() => {}, 60000);`;
+  const R = `${spawnOf(C, "C", true)} setInterval(() => {}, 60000);`;
+  const pidsOf = (tag) => procRows().filter((one) => {
+    try {
+      return readFileSync(`/proc/${one.pid}/cmdline`, "utf8").split("\0").includes(`${mark}-${tag}`);
+    } catch {
+      return false;
+    }
+  }).map((one) => one.pid);
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", R]);
+  const orphan = await until(() => {
+    const [pid] = pidsOf("T");
+    return pid !== undefined && pidsOf("B").length === 0 && procRows().find((one) => one.pid === pid && one.memBytes > 140 * MIB) ? pid : undefined;
+  });
+  assert.ok(orphan, "T up and holding, B gone");
+  t.after(() => {
+    try {
+      process.kill(orphan, "SIGKILL");
+    } catch {
+      // Gone, as it should be.
+    }
+  });
+  const scope = loop.processes();
+  const root = scope.root;
+  const row = procRows().find((one) => one.pid === orphan);
+  assert.notEqual(row.pgid, root, "T is in B's group, not R's");
+  assert.equal(row.ppid, root, "T's parent is now R, its subreaper");
+  const tree = processesOf(scope, procRows());
+  assert.ok(tree.some((one) => one.pid === orphan), "T is counted as the run's");
+  assert.ok(tree.reduce((sum, one) => sum + memOf(one), 0) > 140 * MIB, "its memory is the run's");
+  await loop.endFor(memoryEndCause(95, 150 * MIB));
+  await assert.rejects(started, (error) => error instanceof PlatformEnded);
+  const gone = await until(() => (procRows().some((one) => one.pid === orphan) ? undefined : "gone"));
+  assert.equal(gone, "gone", "T is killed with its run");
 });
 
 test("a run in a process of its own: its loop's processes are the tree under its process, and endFor kills it and fails its start in the cause's words", { timeout: 30_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
@@ -619,7 +778,7 @@ test("a run in a process of its own: its loop's processes are the tree under its
   assert.ok(mine, "its process is read as the run's");
   assert.equal(mine.pgid, mine.pid, "the group its process leads");
   assert.ok(!processesOf(scope, procRows()).some((one) => one.pid === process.pid), "the runner is not the run's");
-  const cause = memoryEndCause(93, mine.rssBytes);
+  const cause = memoryEndCause(93, mine.memBytes);
   await loop.endFor(cause);
   await assert.rejects(started, (error) => error instanceof PlatformEnded && error.message === cause);
   assert.equal(await until(() => loop.processes() === undefined), true, "its process is gone: no processes");
@@ -631,4 +790,19 @@ test("a slot's hold reads settled once settled: the slot's processes are a run's
   assert.equal(hold.settled, false);
   await hold.settle();
   assert.equal(hold.settled, true);
+});
+
+test("the shim in front of a run's process: prctl by its number on x64 and arm64, Linux with a perl alone", async () => {
+  const { subreaperPrefix, SUBREAPER_PERL } = await import("../dist/runner/subreaper.js");
+  const yes = () => undefined;
+  const linux = (arch) => subreaperPrefix({ platform: "linux", arch, perl: "/usr/bin/perl", runnable: yes });
+  assert.deepEqual(linux("x64").slice(0, 2), ["/usr/bin/perl", "-e"]);
+  assert.equal(linux("x64")[3], "157");
+  assert.equal(linux("arm64")[3], "167");
+  assert.match(linux("x64")[2], /syscall\(shift @ARGV, 36, 1, 0, 0, 0\) == 0 or die/, "PR_SET_CHILD_SUBREAPER on, or the run does not start");
+  assert.match(linux("x64")[2], /exec \{ \$ARGV\[0\] \} @ARGV or die/);
+  assert.equal(linux("ia32"), undefined, "no known prctl number");
+  assert.equal(subreaperPrefix({ platform: "darwin", arch: "arm64", runnable: yes }), undefined);
+  assert.equal(subreaperPrefix({ platform: "linux", arch: "x64", runnable: () => { throw new Error("ENOENT"); } }), undefined, "no perl: none");
+  assert.equal(SUBREAPER_PERL, "/usr/bin/perl");
 });
