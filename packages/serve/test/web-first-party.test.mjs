@@ -63,8 +63,8 @@ const PI = { build: adapterRunSpecFromLaunch };
 const DEAD = "http://127.0.0.1:9";
 // The harness's package linked from the checkout's node_modules into the data dir, as an install leaves it: nothing installed.
 const linked = async (_server, _seal, dir) => linkHarnesses(dir);
-const CODEX = { before: linked, build: cliRunSpecFromLaunch, body: { harness: "codex" }, launch: { harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } }, env: { AGENT_MODEL_BASE_URL: `${DEAD}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "not-a-secret-gateway", AGENT_MODEL_PRICE: "1,2,0.5" } };
-const CLAUDE = { before: linked, build: cliRunSpecFromLaunch, body: { harness: "claude-agent" }, launch: { harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-opus-5-5" } }, env: { ANTHROPIC_API_KEY: "not-a-secret-anthropic", ANTHROPIC_BASE_URL: DEAD } };
+const CODEX = { before: linked, build: cliRunSpecFromLaunch, body: { harness: "codex" }, launch: { harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } }, env: { AGENT_MODEL_BASE_URL: `${DEAD}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL_PRICE: "1,2,0.5" } };
+const CLAUDE = { before: linked, build: cliRunSpecFromLaunch, body: { harness: "claude-agent" }, launch: { harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-opus-5-5" } }, env: { ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: DEAD } };
 const systemText = (spec) => [spec.session.system].flat().join("\n");
 
 for (const [name, given] of [["pi", PI], ["Codex", CODEX], ["Claude Agents", CLAUDE]]) {
