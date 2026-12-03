@@ -1590,17 +1590,22 @@ export class WarmChildren {
     // Its exit is waited for below: the runner's process stays up for it (unref'd while it waited for a claim, it would
     // let a runner that is closing end with this wait unsettled).
     child.child.ref();
-    if (isolation.kind === "uid" && child.slot !== undefined) {
-      // A reap that did not hold may have left the process alive: its slot is retired, and its exit not waited for.
-      if (!(await reapSlot(isolation, child.slot, [], log))) return this.#slots?.retire(child.slot);
-      await child.exited;
-      await this.#slots?.give(child.slot);
-      return;
-    }
+    // Its process group killed where this runner may signal it: always under process isolation; on a slot only where
+    // the slot's user is the runner's own (a slot's process of another uid refuses it, and the reap below ends it).
     if (child.child.pid !== undefined) {
       try {
         process.kill(-child.child.pid, "SIGKILL");
       } catch {}
+    }
+    if (isolation.kind === "uid" && child.slot !== undefined) {
+      // A reap that did not hold may have left the process alive: its slot is retired, and its exit not waited for.
+      if (!(await reapSlot(isolation, child.slot, [], log))) {
+        child.child.unref();
+        return this.#slots?.retire(child.slot);
+      }
+      await child.exited;
+      await this.#slots?.give(child.slot);
+      return;
     }
     await child.exited;
   }
