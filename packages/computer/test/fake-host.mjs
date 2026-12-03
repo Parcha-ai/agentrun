@@ -32,6 +32,8 @@ const STDIN_VERBS = new Set(["mount", "revoke"]);
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 /** What boot says, after install's own words, when install failed: nothing else ran. */
 const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
+/** Where a booting bake's image leaves what ready said at the machine's start (src/hosted/scripts.ts READY_LOG). */
+export const READY_LOG = "/run/agentrun-ready.log";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -176,7 +178,9 @@ const START = Date.now();
  *    "fail" (the snapshot throws), or "hold" (the snapshot answers once fake.releaseBake() is called); bakeScope, the
  *    hook's scope (default one of this fake's own); expiresIn, ms after which the vendor drops an image it made.
  *    fake.tamper(image) makes an image's daemon read another sha256 from then on; fake.bakes lists each snapshot,
- *    fake.forgotten each image the hook was asked to delete.
+ *    fake.forgotten each image the hook was asked to delete. boots: the hook's images run a create's ready themselves
+ *    as the machine starts (MachineRequest.ready, Daytona's snapshot entrypoint), its words in the ready log
+ *    (READY_LOG), which the log script reads by that path.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -216,6 +220,7 @@ export function fakeHost({
 	bake,
 	bakeScope = `fake-scope-${++counter}`,
 	expiresIn,
+	boots = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
@@ -561,6 +566,27 @@ export function fakeHost({
 		return [0, ""];
 	}
 
+	/**
+	 * ready's work on m, its words on proc's stdout: [exit code, stderr]. ready: [r, r root-only paths, verify's five, then
+	 * start's]: each step only once the one before passed.
+	 */
+	function readyOn(m, proc, scriptArgs) {
+		const args = [...scriptArgs];
+		const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
+		const verify = args.splice(0, 5);
+		if (rootOnly.length > 0) {
+			if (rootOnlyFail !== undefined) {
+				proc.out.push(`${rootOnlyFail}\n`);
+				return [5, ""];
+			}
+			m.rootOnly = rootOnly;
+		}
+		const said = verified(m, verify);
+		proc.out.push(said.out);
+		if (said.code !== 0) return [said.code, ""];
+		return startOn(m, proc, args);
+	}
+
 	/** Runs one argv as the machine's root shell would. */
 	function run(m, argv) {
 		const script = scriptOfWords(argv);
@@ -669,22 +695,8 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "ready") {
-			// ready: [r, r root-only paths, verify's five, then start's]: each step only once the one before passed.
-			const args = [...script.args];
-			const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
-			const verify = args.splice(0, 5);
 			queueMicrotask(() => {
-				if (rootOnly.length > 0) {
-					if (rootOnlyFail !== undefined) {
-						proc.out.push(`${rootOnlyFail}\n`);
-						return proc.exit(5);
-					}
-					m.rootOnly = rootOnly;
-				}
-				const said = verified(m, verify);
-				proc.out.push(said.out);
-				if (said.code !== 0) return proc.exit(said.code);
-				const [code, stderr] = startOn(m, proc, args);
+				const [code, stderr] = readyOn(m, proc, script.args);
 				proc.exit(code, stderr);
 			});
 			return proc;
@@ -728,7 +740,7 @@ export function fakeHost({
 		}
 		if (kind === "log") {
 			queueMicrotask(() => {
-				proc.out.push(m.initLog ?? "");
+				proc.out.push((script.args[0] === READY_LOG ? m.readyLog : m.initLog) ?? "");
 				proc.exit(0);
 			});
 			return proc;
@@ -831,6 +843,14 @@ export function fakeHost({
 					m.daemon = { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
 					delete m.daemon.marker;
 					m.bakedFrom = req.image;
+					// A booting bake's image runs the create's ready itself as the machine starts, its words to the ready log.
+					if (boots && req.ready !== undefined) {
+						const said = { out: [] };
+						fake.events.push({ machine: m.id, what: "start ready" });
+						const [code, stderr] = readyOn(m, said, scriptOfWords(req.ready).args);
+						m.readyLog = `${said.out.join("")}${stderr}`;
+						m.readyExit = code;
+					}
 				}
 				if (req.command && scriptOfWords(req.command)?.kind === "entrypoint") {
 					// The entrypoint's words: the daemon, the wait, the home, the display, the nonce, then --gate <path> or not,
@@ -958,6 +978,7 @@ export function fakeHost({
 			: {
 					bake: {
 						scope: bakeScope,
+						...(boots ? { boots: true } : {}),
 						async snapshot(id, name, ctx) {
 							const m = machines.get(id);
 							await step("snapshot", ctx, m);

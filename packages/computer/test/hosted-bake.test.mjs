@@ -12,10 +12,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fakeHost } from "./fake-host.mjs";
+import { fakeHost, gpuDescriptor, READY_LOG } from "./fake-host.mjs";
+import { scriptOfWords } from "./fake-shell.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { hostedCommands } = await import("../dist/hosted/scripts.js");
+const { bakedEntrypoint, hostedCommands, shellLine } = await import("../dist/hosted/scripts.js");
 
 const SPEC = { image: "img", lifetimeMs: 600_000, network: "none" };
 const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, listedStableMs: 0, mountMs: 2_000 };
@@ -150,6 +151,85 @@ test("a pid1 host's baked create: the entrypoint, then one verify command that r
 	assert.equal(verified.expected, SHA256);
 	assert.equal(verified.nonce, m.pid1.nonce, "its marker is this create's nonce");
 	assert.ok(m.init, "the entrypoint started init");
+	await provider.release(ref, "delete");
+});
+
+test("a host whose baked images start ready themselves (bake.boots, Daytona's): the create's request carries ready, and no command runs before the daemon's bridge; the daemon was held to this create's sha256 as the machine started, then init", async () => {
+	const { fake, provider } = setup({ boots: true, sockets: ["/tmp/dbus-Y8OW6E3FDx"] });
+	const first = made(await create(provider));
+	assert.equal(fake.machines.get(first.id).request.ready, undefined, "a create of the spec's image carries none");
+	const baked = made(await provider.bakeImage("img"));
+	const marks = [];
+	const ref = made(await create(provider, SPEC, (step) => marks.push(step)));
+	const m = fake.machines.get(ref.id);
+	assert.equal(m.request.image, baked);
+	const ready = scriptOfWords(m.request.ready ?? []);
+	assert.equal(ready?.kind, "ready", "ready's argv, as the exec path runs it");
+	assert.deepEqual(m.request.ready.slice(4, 9), ["0", "/opt/agentrun/computerd", SHA256, "", ""], "no root-only path; the daemon, this create's sha256, no marker, no folder");
+	assert.ok(fake.events.some(({ machine, what }) => machine === ref.id && what === "start ready"), "the machine ran it as it started");
+	assert.deepEqual(uploadsOf(fake, ref.id), [], "no upload");
+	assert.deepEqual(runsOf(fake, ref.id).filter((what) => what !== "run stdio"), [], "no command before the daemon's bridge");
+	assert.deepEqual(fake.verified.at(-1), { machine: ref.id, expected: SHA256, nonce: "" });
+	assert.equal(m.init?.user, "2510:2510", "init started");
+	for (const step of ["upload", "install", "init", "ready", "verify"]) assert.equal(marks.includes(step), false, `no ${step} mark: ${marks.join(", ")}`);
+	assert.ok(marks.includes("hello"), marks.join(", "));
+	await provider.release(first, "delete");
+	await provider.release(ref, "delete");
+});
+
+test("a booting baked image whose daemon reads another sha256: init never starts, ready's log is read once the daemon does not answer, and the create is refused in words naming both; its computer deleted, the image forgotten", async () => {
+	const { fake, provider } = setup({ boots: true });
+	const baked = made(await provider.bakeImage("img"));
+	fake.tamper(baked);
+	const refused = await create(provider);
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "refused");
+	assert.match(refused.error.message, new RegExp(`baked image ${baked}`));
+	assert.match(refused.error.message, new RegExp(`reads sha256 ${"1".repeat(64)}, not ${SHA256}`));
+	const [m] = [...fake.machines.values()].filter((one) => one.request?.image === baked);
+	assert.equal(m.init, undefined, "init never started");
+	assert.deepEqual(runsOf(fake, m.id).filter((what) => what !== "run stdio"), ["run log", "run log"], "init's log, then ready's");
+	assert.equal(m.deleted, true);
+	assert.deepEqual(fake.forgotten, [baked]);
+	const again = made(await create(provider));
+	assert.equal(fake.machines.get(again.id).request.image, "img", "the next installs as ever");
+	assert.equal(fake.machines.get(again.id).request.ready, undefined);
+	await provider.release(again, "delete");
+});
+
+test("a booting baked image that never ran ready (its log empty): the create is refused as reading back no sha256 and the image is forgotten; one whose bus would not close is refused in start's words, and the image kept", async () => {
+	const silent = setup({ boots: true });
+	const baked = made(await silent.provider.bakeImage("img"));
+	const realCreate = silent.fake.host.create.bind(silent.fake.host);
+	silent.fake.host.create = (req, ctx) => realCreate({ ...req, ready: undefined }, ctx);
+	const refused = await create(silent.provider);
+	assert.equal(refused.error?.code, "refused");
+	assert.match(refused.error.message, new RegExp(`the daemon in the baked image ${baked} reads back no sha256`));
+	assert.deepEqual(silent.fake.forgotten, [baked]);
+	const shut = setup({ boots: true, sockets: ["/tmp/dbus-AAAA"], socketsFail: "/tmp/dbus-AAAA" });
+	made(await shut.provider.bakeImage("img"));
+	const closed = await create(shut.provider);
+	assert.equal(closed.error?.code, "refused");
+	assert.match(closed.error.message, /closing the session buses in \/tmp to the computer's user failed/);
+	assert.match(closed.error.message, /failed \/tmp\/dbus-AAAA/);
+	assert.deepEqual(shut.fake.forgotten, [], "the image read back right: kept");
+});
+
+test("ready's log is root's alone and read by the log script at READY_LOG; a booting bake's ready is the exec path's ready, word for word", () => {
+	const commands = hostedCommands({ deadline: "2026-12-03T10:00:00.000Z", user: "2510:2510", sha256: SHA256 });
+	assert.deepEqual(scriptOfWords(commands.readyLog ?? []), { kind: "log", args: [READY_LOG] });
+	assert.equal(commands.ready[2], hostedCommands().ready[2]);
+});
+
+test("a GPU computer never starts from a baked image and never bakes one: the seed has no GPU, so its image is not a GPU computer's", async () => {
+	const { fake, provider } = setup({ descriptor: gpuDescriptor({ types: ["H100"], max: 1 }) });
+	made(await provider.bakeImage("img"));
+	const spec = { ...SPEC, gpu: { type: "H100", count: 1 } };
+	const ref = made(await create(provider, spec));
+	await settled();
+	assert.equal(fake.machines.get(ref.id).request.image, "img", "the spec's image");
+	assert.equal(uploadsOf(fake, ref.id).length, 1, "the daemon installed");
+	assert.equal(fake.bakes.length, 1, "no bake for it");
 	await provider.release(ref, "delete");
 });
 
@@ -321,6 +401,41 @@ test("ready, run by sh: one command reads the daemon back, closes the session bu
 		const until = Date.now() + 5_000;
 		while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.equal(existsSync(started), true, "init started, once the daemon read back");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a booting bake's entrypoint, run by sh: with no AGENTRUN_READY it does nothing; with one, it runs that argv as root, its words in ready's log, 0600; a daemon that reads another sha256 starts nothing", async () => {
+	const { root, daemon, sh } = shellRoot("computer-entry-");
+	try {
+		assert.deepEqual(bakedEntrypoint.slice(0, 2), ["sh", "-c"]);
+		assert.match(bakedEntrypoint[2], /^# agentrun-computer: baked entry\n/);
+		assert.deepEqual(bakedEntrypoint.slice(3), ["sh", READY_LOG], "its one argument, ready's log");
+		const log = join(root, "ready.log");
+		const started = join(root, "started");
+		const entry = [...bakedEntrypoint.slice(0, 4), log];
+		const readyOf = (sha256) => {
+			const words = [...hostedCommands({ sha256 }).ready];
+			words[5] = daemon;
+			assert.equal(words[10], "0", "no session bus pattern");
+			return [...words.slice(0, 11), join(root, "init.log"), "touch", started];
+		};
+		const none = sh(entry);
+		assert.equal(none.code, 0, none.out);
+		assert.equal(existsSync(log), false, "no ready, no log");
+		const wrong = sh(entry, { AGENTRUN_READY: shellLine(readyOf("0".repeat(64))) });
+		assert.equal(wrong.code, 7, "ready's exit");
+		assert.match(readFileSync(log, "utf8"), new RegExp(`reads sha256 ${SHA256}, not ${"0".repeat(64)}, so it is not started`));
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal(existsSync(started), false, "init never started");
+		const good = sh(entry, { AGENTRUN_READY: shellLine(readyOf(SHA256)) });
+		assert.equal(good.code, 0, good.out);
+		assert.match(readFileSync(log, "utf8"), new RegExp(`^sha256 ${SHA256}$`, "m"));
+		assert.equal(statSync(log).mode & 0o777, 0o600, "root's alone");
+		const until = Date.now() + 5_000;
+		while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(existsSync(started), true, "init started");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -1058,7 +1058,7 @@ test("the conformance module's daemon: an option's path over COMPUTER_E2B_DAEMON
 	assert.match(drifted.error.message, /no daemon binary at \/nonexistent\/untangle-drift\/computerd/);
 });
 
-test("E2B's bake hook: the seed's createSnapshot, full (memory too: a create from it resumes, never cold-boots), under the name given, with the key's connection; deleteSnapshot forgets one; its scope is the key's and the API's, never the key; no hook for an SDK with no createSnapshot, or on dial", async () => {
+test("E2B's bake hook: the seed's createSnapshot, filesystem alone (a create from it boots its own kernel: its own boot_id and entropy, never the seed's memory), under the name given, with the key's connection; deleteSnapshot forgets one; its scope is the key's and the API's, never the key; no hook for an SDK with no createSnapshot, or on dial", async () => {
 	const calls = [];
 	const withSnapshots = {
 		...recorder().Sandbox,
@@ -1078,7 +1078,7 @@ test("E2B's bake hook: the seed's createSnapshot, full (memory too: a create fro
 	const [, id, opts] = calls[0];
 	assert.equal(id, "sbx-seed");
 	assert.equal(opts.name, "agentrun-seed-0123456789ab-01234567");
-	assert.equal(opts.mode, "full");
+	assert.equal(opts.mode, "filesystem", "two creates from a full snapshot read one boot_id (live 12-03): never full");
 	assert.equal(opts.apiKey, KEY);
 	assert.equal(opts.requestTimeoutMs, 60_000);
 	await bake.forget(image.image, { timeoutMs: 1_000 });
