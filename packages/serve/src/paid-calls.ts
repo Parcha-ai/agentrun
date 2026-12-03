@@ -59,7 +59,7 @@ const pauseOn = async (error: unknown, pause: Ledger["pause"] = ledgers.getStore
 /** What a paid call's refusal for room answers on a run no raise will come to (Ledger.raises): unraisedRefusal's words,
  *  read from the refusal's own figures; undefined for any other refusal (one for good, a hold not kept, a model request's,
  *  which name no step), which is told and pauses as ever. */
-const unraisedOf = (error: unknown): string | undefined => {
+export const unraisedOf = (error: unknown): string | undefined => {
   const figures = roomOf(error)?.figures;
   return figures?.step ? unraisedRefusal({ ...figures, step: figures.step }) : undefined;
 };

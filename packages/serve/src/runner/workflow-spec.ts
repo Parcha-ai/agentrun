@@ -38,7 +38,7 @@ import { quotaCovers, quotaKeysOf, quotaNodeText } from "../tool-quotas.js";
 import { loadToolSettings, planeOf, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agentrun-web";
-import { bookedIn, type PaidBooking } from "../paid-calls.js";
+import { bookedIn, unraisedOf, type PaidBooking } from "../paid-calls.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { money, pricingOf, requestPrice, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, layJevRunKey, withoutModelKeys } from "./claim-secrets.js";
@@ -482,12 +482,14 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // a call node's tool failure the driver recorded as its effect's outcome is thrown past the driver
           // (failingEffects, main's `failing`), on the first run and on a resume that answers it from its receipt alike.
           // Once the engine has admitted it, each call's most cost is held on the run's one ledger (holdAtEffects): a hold
-          // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable.
+          // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable; on a
+          // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
           cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { paused: () => hooks.paused(), pause: () => hooks.pause(), park: parkAt }) : identityWorkflowCap()), {
             paid: () => paidTools,
             holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel),
             park: parkAt,
             flush: () => deps.store.flush(),
+            ...(claimed.raises ? { raises: claimed.raises } : {}),
           }), hooks, flight),
         };
         return workflowHost(hostDeps) as { extensions: readonly Extension[]; host: never };
@@ -776,11 +778,14 @@ function reservedBooking(held: Reservation): PaidBooking {
  *     hold it counts. Held, the effect runs with the hold as its reservation; what is not taken is given back at its end.
  *     A hold the cap refuses ends the effect completed with nothing sent: refused for room, as held (CAP_HELD); refused
  *     for good, as the call's failure in the cap's words (TOOL_FAILED). So does the net: a call whose answer cost more
- *     than its hold (an `llm` answer priced at its usage).
+ *     than its hold (an `llm` answer priced at its usage). On a run its host never raises (`raises` "never",
+ *     RunLaunch.raises), a paid tool's call (a Parallel search or extract) refused for room ends as the call's failure
+ *     instead, in words that name no raise (paid-calls.ts unraisedOf), and nothing parks; an `llm` call's hold, a model
+ *     request's, is held and parks as ever.
  *   - `effect`, outside the driver: an effect this process ended held parks the run (`park`, as a model request's refusal
  *     does) once that end is durable (`flush`), and waits on the node's signal. One an earlier claim ended held (its
  *     receipt, replayed) is the park that claim made: the call goes again, a new effect judged at this claim's cap. */
-export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => RunTools | undefined; readonly holdOf: (tool: string, input: Record<string, unknown>) => CallHold; readonly park: (refusal: CapRefusal) => void; readonly flush: () => Promise<void> }): WorkflowCap {
+export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => RunTools | undefined; readonly holdOf: (tool: string, input: Record<string, unknown>) => CallHold; readonly park: (refusal: CapRefusal) => void; readonly flush: () => Promise<void>; readonly raises?: RunLaunch["raises"] }): WorkflowCap {
   let seq = 0;
   /** Effects between the driver's admission and its end, and the held ends waiting for none (see `effect`). */
   let running = 0;
@@ -834,6 +839,9 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
           await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}) });
         } catch (error) {
           if (error instanceof CapRefused && !error.forGood) {
+            // A run no raise will come to: a paid tool's call fails in words that name none, and nothing parks.
+            const unraised = deps.raises === "never" && !hold.llm ? unraisedOf(error) : undefined;
+            if (unraised !== undefined) return failed(params.node.label, unraised);
             // Held, nothing sent: an outcome a continuation never answers a call from (`ok: false`, a returned failure).
             const outcome = { ok: false, [CAP_HELD]: error.message, held_at: Date.now() };
             heldHere.set(outcome, error);
