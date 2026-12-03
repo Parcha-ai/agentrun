@@ -1258,6 +1258,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    tool_providers?: Array<string>;
     allowances: boolean;
   };
   learning_model: {

@@ -153,6 +153,7 @@ export interface components {
     limits: components["Limits"];
     budgets: {
       limits: boolean;
+      tool_providers?: string[];
       allowances: boolean;
     };
     learning_model: {

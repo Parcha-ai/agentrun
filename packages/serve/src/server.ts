@@ -42,6 +42,7 @@ import { triggersInWorkspace } from "./trigger-scope.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
+import { FAL_TOOL } from "./fal-gateway-models.js";
 import { budgetProviders, pricesInForce } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, runKeysTriggerSkipped, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -1335,8 +1336,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     },
     /** A run's budgets (run-limits.ts): `allowances` is true because each provider's allowance is enforced (a charge
      *  draws its provider's allowance, then the run's pool); `limits` stays false while the pool's split between
-     *  `time_usd` and `other_usd` is not, and turns true once every budget is. */
-    budgets: { limits: false, allowances: true },
+     *  `time_usd` and `other_usd` is not, and turns true once every budget is. `tool_providers`: the paid tools whose
+     *  provider an allowance may name (prices.ts budgetProviders), so a caller sends one only to a server that takes it. */
+    budgets: { limits: false, allowances: true, tool_providers: [FAL_TOOL] },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },

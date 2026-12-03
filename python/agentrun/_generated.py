@@ -9404,9 +9404,13 @@ class LimitsMaxCostUsd(TypedDict):
 Usd: TypeAlias = "float"
 
 
-class CapabilitiesBudgets(TypedDict):
+class _CapabilitiesBudgetsRequired(TypedDict):
     limits: bool
     allowances: bool
+
+
+class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    tool_providers: list[str]
 
 
 class CapabilitiesLearningModel(TypedDict):
