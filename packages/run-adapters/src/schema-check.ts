@@ -90,7 +90,10 @@ const checkOf = (schema: Record<string, unknown>) => {
   if (!check) {
     const { $schema: _dialect, ...body } = schema;
     try {
-      check = new Ajv2020({ strict: false, allErrors: true, validateFormats: false, logger: false }).compile(body);
+      const compiledCheck = new Ajv2020({ strict: false, allErrors: true, validateFormats: false, logger: false }).compile(body);
+      // An `$async` schema compiles to a check that answers a Promise: a call must be checked before it runs, so one
+      // that can only be checked later is refused here, never taken as met.
+      check = (compiledCheck as { $async?: boolean }).$async ? new Error("an $async schema is checked only later, not before the call runs") : compiledCheck;
     } catch (error) {
       check = new Error(String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 120));
     }

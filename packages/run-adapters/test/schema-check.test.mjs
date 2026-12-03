@@ -46,6 +46,10 @@ test("toolArgumentProblems: where a call's arguments break the tool's own schema
   assert.match(toolArgumentCheckProblem(missing), /^the tool's schema could not be compiled to check its calls/);
   assert.match(toolArgumentProblems(missing, {})[0], /^\/: the tool's schema could not be compiled to check its calls/);
   assert.equal(toolArgumentCheckProblem(schema), undefined);
+  // An $async schema can't be checked before the call runs: refused, never a Promise taken as met.
+  const later = { $async: true, type: "object", propertyNames: { pattern: "^a" } };
+  assert.match(toolArgumentCheckProblem(later), /\$async schema is checked only later/);
+  assert.match(toolArgumentProblems(later, { bad: 1 })[0], /^\/: the tool's schema could not be compiled to check its calls \(an \$async schema/);
   // Two schemas with the same $id each compile (no shared instance holds the first).
   const a = { $id: "https://example.com/same", type: "object", properties: { x: { type: "string" } } };
   const b = { $id: "https://example.com/same", type: "object", properties: { x: { type: "number" } } };

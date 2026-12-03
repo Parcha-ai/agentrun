@@ -60,6 +60,7 @@ test('propertyNames, contains (with minContains, maxContains) and dependentRequi
     'names from a list': [P({ type: 'object', propertyNames: { enum: ['a', 'b'] }, additionalProperties: { type: 'number' } }), ['p: object, property names match {"enum":["a","b"]}']],
     'no properties': [P({ type: 'object', propertyNames: false }), ['p: object, no properties']],
     'a rule every name meets (a record of any keys) says nothing': [EXA, ['body.query: string, at least 1 characters']],
+    'a rule that binds the keys (the exa/search shape) is named where it sits': [P({ type: 'object', properties: { body: { type: 'object', properties: { outputSchema: { type: 'object', propertyNames: { pattern: '^[a-z_]+$' }, additionalProperties: {} } } } } }), ['p.body.outputSchema: object, property names match {"pattern":"^[a-z_]+$"}']],
     'contains': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' } }), ['p: array, at least 1 item matches {"const":"a"}']],
     'contains, counted': [P({ type: 'array', items: { type: 'number' }, contains: { type: 'number', const: 1 }, minContains: 2, maxContains: 3 }), ['p: array, at least 2 and at most 3 items match {"type":"number","const":1}']],
     'contains, at most': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0, maxContains: 1 }), ['p: array, at most 1 item matches {"const":"a"}']],
