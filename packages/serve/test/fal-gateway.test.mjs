@@ -423,10 +423,10 @@ test("direct: fal's price not read (an error, or no USD price) refuses the job u
   }
 });
 
-test("direct: a job fal bills by its input media's length is priced from that media, read through the job's download guard; media it can't read refuses the job unsent", async () => {
+test("direct: a job fal bills by its input media's length is priced from that media on fal's own storage, read through the job's download guard; media elsewhere or unreadable refuses the job unsent", async () => {
   // speech-to-text at $0.03 a minute of its audio (fal-meter.test.mjs prices the same job the same): the 2 s WAV, $0.001.
   const STT = "fal-ai/elevenlabs/speech-to-text";
-  const VOICE = "https://media.example/voice.wav";
+  const VOICE = "https://v3.fal.media/files/voice.wav";
   const routes = {
     [`GET ${FAL_PRICING}?endpoint_id=${encodeURIComponent(STT)}`]: json({ prices: [{ endpoint_id: STT, unit_price: 0.03, unit: "minutes", currency: "USD" }], next_cursor: null, has_more: false }),
     [`POST ${DIRECT}/${STT}`]: json({ request_id: REQ }),
@@ -445,10 +445,24 @@ test("direct: a job fal bills by its input media's length is priced from that me
 
   // Audio that isn't there: its length can't be read, so the job is refused and never sent.
   const lost = gateway(routes);
-  const refused = await run(ledger(), { model: STT, input: { audio_url: "https://media.example/gone.wav" } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: lost.fetch, work: work().ws, guard: network({}).guard }));
+  const refused = await run(ledger(), { model: STT, input: { audio_url: "https://v3.fal.media/files/gone.wav" } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: lost.fetch, work: work().ws, guard: network({}).guard }));
   assert.equal(refused.ok, false);
   assert.match(refused.refused, /could not be worked out: .*gone\.wav could not be read/, refused.refused);
   assert.ok(lost.calls.every((c) => c.method === "GET" && c.url.startsWith(FAL_PRICING)), "no job sent");
+
+  // Audio on a host of the caller's choosing: it could be read short here and fetched long by fal, on this server's key.
+  // It is never read, and the job is refused unsent, in words that say where the file has to be.
+  for (const audio_url of ["https://media.example/voice.wav", "https://fal.media.example/voice.wav", "http://v3.fal.media/files/voice.wav", "https://V3.FAL.MEDIA/files/voice.wav"]) {
+    const off = gateway(routes);
+    const elsewhere = network({ [audio_url]: () => new Response(SAMPLES.wav.bytes, { status: 200, headers: { "content-type": "audio/wav" } }) });
+    const book = ledger();
+    const answer = await run(book, { model: STT, input: { audio_url } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: off.fetch, work: work().ws, guard: elsewhere.guard }));
+    assert.equal(answer.ok, false, audio_url);
+    assert.match(answer.refused, /is not an https URL on fal\.media, written as fal answered it .*Nothing was sent\.$/, answer.refused);
+    assert.deepEqual(elsewhere.dialled, [], `${audio_url} never read`);
+    assert.ok(off.calls.every((c) => c.method === "GET" && c.url.startsWith(FAL_PRICING)), "no job sent");
+    assert.equal(book.admits.length, 0);
+  }
 });
 
 test("direct with no fal key of the server's: refused in words, nothing sent, nothing booked", async () => {

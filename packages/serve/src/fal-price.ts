@@ -354,15 +354,24 @@ export function rateOf(endpoint: string, unit: string, input: unknown): { ratio:
 /** A talking head's voice: its input's audio_url when that is an https URL on fal's own media, written as it parses
  *  (TALKING_HEADS). */
 function voiceOf(input: Record<string, unknown>): string | undefined {
-  const url = typeof input.audio_url === "string" ? URL.parse(input.audio_url) : null;
-  // The cap rests on this check. It assumes a file on fal.media never changes: fal gives each file its own path and
-  // never overwrites one, so the voice this meter reads (VOICE_READ, no redirect followed) is the voice fal fetches. If
-  // fal ever serves changing bytes at one fal.media URL, this is where the cap breaks. The host is the parsed URL's, so
-  // fal.media as a user name, a path or a query is not it.
-  // The URL read is the URL fal is sent, as written: one whose parsed form differs (case, spaces, dot segments, a port)
-  // is not priced, so no difference between two URL parsers can make the read and fal's fetch two files.
-  return url?.protocol === "https:" && url.href === input.audio_url && (url.hostname === "fal.media" || url.hostname.endsWith(".fal.media")) ? url.href : undefined;
+  return onFalMedia(input.audio_url);
 }
+
+/** `raw` when it is an https URL on fal's own media (fal.media and its subdomains), written as it parses; else none.
+ *  The cap rests on this check. It assumes a file on fal.media never changes: fal gives each file its own path and never
+ *  overwrites one, so the file this meter reads (FAL_MEDIA_READ or VOICE_READ, no redirect followed) is the file fal
+ *  fetches. If fal ever serves changing bytes at one fal.media URL, this is where the cap breaks. The host is the parsed
+ *  URL's, so fal.media as a user name, a path or a query is not it. The URL read is the URL fal is sent, as written: one
+ *  whose parsed form differs (case, spaces, dot segments, a port) is not priced, so no difference between two URL
+ *  parsers can make the read and fal's fetch two files. */
+export function onFalMedia(raw: unknown): string | undefined {
+  const url = typeof raw === "string" ? URL.parse(raw) : null;
+  return url?.protocol === "https:" && url.href === raw && (url.hostname === "fal.media" || url.hostname.endsWith(".fal.media")) ? url.href : undefined;
+}
+
+/** How a job's input media is read where only fal's own media is priced (falMeter's `onlyFalMedia`): https only,
+ *  following no redirect, so a fal.media URL can't send the read to a host whose bytes may change. */
+export const FAL_MEDIA_READ = { httpsOnly: true, maxRedirects: 0 } as const;
 
 /** ffmpeg-api/compose's timeline end in seconds: the last keyframe's end across its tracks (timestamp and duration are
  *  milliseconds, by its OpenAPI). */
@@ -640,8 +649,11 @@ export const falResults: McpResults = {
 };
 
 /** A fal server's meter: fal's unit prices read through the gateway's `ask`, kept per endpoint for PRICE_TTL_MS.
- *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. */
-export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?: () => number } = {}): McpMeter {
+ *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. `onlyFalMedia`: a job fal
+ *  bills by its input media's length is priced only when every such file is on fal's own media (onFalMedia), read with
+ *  FAL_MEDIA_READ, as a talking head's voice always is: for a payer who can't take the difference when a file read short
+ *  is fetched long by fal (a server's own fal key). */
+export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { media?: MediaReader; now?: () => number; onlyFalMedia?: boolean } = {}): McpMeter {
   type Read = { unitPrice: number; unit: string; at: number } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
@@ -706,7 +718,9 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
     if ("unknown" in rate) return { job, why: rate.unknown };
     let units = unitsBefore(job.endpoint, price.unit, job.input);
     if ("media" in units) {
-      const seconds = await longest(units.media, signal);
+      const elsewhere = onlyFalMedia ? units.media.find((url) => onFalMedia(url) === undefined) : undefined;
+      if (elsewhere !== undefined) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and ${elsewhere.slice(0, 200)} is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` };
+      const seconds = await longest(units.media, signal, onlyFalMedia ? FAL_MEDIA_READ : undefined);
       if (typeof seconds !== "number") return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
       units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
     }

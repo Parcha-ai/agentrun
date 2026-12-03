@@ -292,11 +292,12 @@ async function directQuote(deps: FalJobDeps, key: string, model: string, input: 
     }
   };
   // A job fal bills by the length of its input media (a voice, a clip) has that media read first, through the same public
-  // guard and save slots its outputs are fetched with (publicMedia, as the MCP route reads it). With no guard, none is read
-  // and such a job is refused as unpriceable.
+  // guard and save slots its outputs are fetched with (publicMedia, as the MCP route reads it). Only media on fal's own
+  // storage is priced (onlyFalMedia): this server pays fal on its own key, and a file elsewhere could be read short and
+  // fetched long by fal. With no guard, none is read and such a job is refused as unpriceable.
   const guard = deps.guard;
   const media = guard ? publicMedia(async () => guard, deps.slots) : undefined;
-  const quote = await falMeter(media ? { media } : {}).quote("run_model", { endpoint_id: model, input }, pricing, signal);
+  const quote = await falMeter({ ...(media ? { media } : {}), onlyFalMedia: true }).quote("run_model", { endpoint_id: model, input }, pricing, signal);
   if (quote.unpriceable !== undefined) return { refused: scrub(`refused: fal's price for this ${model} job could not be worked out: ${quote.unpriceable}. This server pays fal for it on its own key, so it sends no job unpriced. Nothing was sent.`, key) };
   return { holdUsd: quote.holdUsd, basis: `${quote.basis} (fal's pricing API), on this server's own fal key` };
 }
@@ -451,7 +452,7 @@ export function falDescription(models: FalJobDeps["models"], route: FalRoute = "
   const list = priced(models);
   const names = list.length ? list.map(([id, usd]) => `${id} (${money(usd)})`).join(", ") : "none: this agent lists no fal models, so every call is refused";
   const how = route === "direct"
-    ? "on fal.ai with this server's own fal key: it is priced at fal's list price for its input and counts toward the run's spend as a tool's, so name what fal bills it by in input (image_size and num_images, a duration, ...): a job whose price can't be read from its input is refused unsent"
+    ? "on fal.ai with this server's own fal key: it is priced at fal's list price for its input and counts toward the run's spend as a tool's, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent"
     : "through this server's model gateway, on the run's own model key: its price is charged to the run like a model request";
   const listed = route === "direct" ? "Models, with the agent's price of one job as a guide (each job is held at fal's price for its own input)" : "Models, with the price of one job";
   return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. ${listed}: ${names}.`;
