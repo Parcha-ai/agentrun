@@ -3,11 +3,12 @@ import { after, before, test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, readdirSync } from 'node:fs';
+import { packPackage } from './pack-packages.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 import { fold } from './changes.mjs';
 import { checkManifest, launcherPins, checkNotice, checkPublished, noticeAppendices, checkReleaseAudit, checkReleaseDispatch, checkReleaseTree, heldPackages, listedPackages, ownVersionPackages, releasePackages, releasePackageNames, releasePreflight } from './release-preflight.mjs';
@@ -141,6 +142,22 @@ test('public identity, exact dependencies and beta-only policy are mandatory', (
     assert.throws(() => checkManifest({ ...manifest('jev'), [key]: value }, 'jev', version, 'MIT'), reason);
   }
 });
+test('a package with a pack stage is released from the staged archive it was verified as, which the repack lays the same way', () => fixture(async root => {
+  // serve's scripts/pack-stage.mjs lays its dist bundled; a repack of the package's own folder would be other bytes.
+  await mkdir(join(root, 'packages/serve/scripts'), { recursive: true });
+  await copyFile(fileURLToPath(new URL('./fixtures/pack-stage.mjs', import.meta.url)), join(root, 'packages/serve/scripts/pack-stage.mjs'));
+  const packed = await packPackage(root, 'serve', join(root, '.release/packages'));
+  const sha256 = createHash('sha256').update(await readFile(join(root, '.release/packages', packed.filename))).digest('hex');
+  const receipt = JSON.parse(await readFile(join(root, '.release/verification.json'), 'utf8'));
+  const serve = receipt.packages.find(entry => entry.name === releasePackageNames.serve);
+  assert.equal(serve.filename, packed.filename);
+  assert.notEqual(serve.sha256, sha256, 'the staged archive is other bytes than a pack of the folder');
+  serve.sha256 = sha256;
+  await putJson(join(root, '.release/verification.json'), receipt);
+  const plan = await preflight(root);
+  assert.equal(plan.packages.find(entry => entry.name === releasePackageNames.serve).sha256, sha256);
+}));
+
 test('a changed archive is not released with an older receipt', () => fixture(async root => {
   await writeFile(join(root, '.release/packages', `parcha-agentrun-dsl-${version}.tgz`), 'changed');
   await assert.rejects(preflight(root), /archive bytes changed/);
