@@ -65,6 +65,17 @@ export async function writeLaunchLearning(tx: Pick<SqliteExecutor, "run" | "get"
   return true;
 }
 
+/** A census written in the place of a marker (Runs.recensus), inside `tx`: one UPDATE whose WHERE holds the whole check
+ *  (the census still exactly `over.json`, no sealed secrets), so a message that seals secrets again, or an end or count
+ *  that writes the census, before or after it, leaves it nothing to match. */
+export async function writeRecensus(tx: Pick<SqliteExecutor, "get">, runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved"> {
+  const wrote = await tx.get<{ run_id: string }>("UPDATE run_launch SET census = ? WHERE run_id = ? AND census = ? AND sealed IS NULL RETURNING run_id", census, runId, over.json);
+  if (wrote) return "written";
+  if (!over.sealed) return "moved";
+  const now = await sealedOf(tx, runId);
+  return now !== null && Buffer.compare(Buffer.from(now), Buffer.from(over.sealed)) === 0 ? "waiting" : "moved";
+}
+
 /** The run's launch row, read by the runner at its claim (and the server for views). StoreLaunchMissing when the run has
  *  none, never a default. */
 export async function readLaunch(executor: Pick<SqliteExecutor, "get">, runId: string): Promise<RunLaunchRow> {
