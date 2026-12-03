@@ -1256,6 +1256,8 @@ test("E2B's bake images (the old builds' sweep), in the shapes E2B answered live
 	await assert.rejects(made(listing([[snap(`${PREFIX}dddddddddddd`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /404/, "no template has its name: the sweep stops, none deleted");
 	aliases[`team-fake/${PREFIX}eeeeeeeeeeee`] = "tpl-gone";
 	await assert.rejects(made(listing([[snap(`${PREFIX}eeeeeeeeeeee`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /404/, "its template gone: the same");
+	aliases[`team-fake/${PREFIX}ffffffffffff`] = "";
+	await assert.rejects(made(listing([[snap(`${PREFIX}ffffffffffff`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /named no template/, "an answer with no template id: never GET /templates/, which lists every template");
 	const endless = listing(Array.from({ length: 51 }, () => []));
 	await assert.rejects(made(endless).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /past 50 pages/);
 	const { listSnapshots, ...noList } = listing([]);
