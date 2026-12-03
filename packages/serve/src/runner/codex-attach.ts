@@ -185,7 +185,9 @@ type Held = { readonly client: ComputerClient; readonly codex: string };
 
 /** The session's sandbox: one at a time, made on the first need and shared by every need until it is let go, once nothing
  *  has been asked of it for `idleMs` (`busy` and `idle` count what is in flight). Each user names what it does when the
- *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again. */
+ *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again.
+ *  A need that comes while the last sandbox is being let go waits for that release before a new one is made: both would
+ *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused. */
 export type SharedBox = {
   get(gone: () => void): Promise<Held>;
   busy(): void;
@@ -195,6 +197,8 @@ export type SharedBox = {
 
 export function sharedBox(make: () => Promise<Held & { release(): Promise<void> }>, idleMs: number, log?: (line: string) => void): SharedBox {
   let current: Promise<Held & { release(): Promise<void> }> | undefined;
+  // The last sandbox's release while it runs: the next make waits for it, whatever it answers.
+  let releasing: Promise<void> | undefined;
   let inFlight = 0;
   let timer: NodeJS.Timeout | undefined;
   const users = new Set<() => void>();
@@ -208,7 +212,8 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
   const box: SharedBox = {
     get(gone) {
       if (!current) {
-        const making = make();
+        const before = releasing;
+        const making = before ? before.then(make) : make();
         current = making;
         making.then(arm, () => {
           if (current === making) current = undefined;
@@ -237,7 +242,10 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
       const made = await was.catch(() => undefined);
       if (!made) return;
       log?.(`codex-attach: the sandbox goes (${why})`);
-      await made.release().catch((error: unknown) => log?.(`codex-attach: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      const release = made.release().catch((error: unknown) => log?.(`codex-attach: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      releasing = release;
+      await release;
+      if (releasing === release) releasing = undefined;
     },
   };
   return box;

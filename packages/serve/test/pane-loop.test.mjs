@@ -130,6 +130,36 @@ test("the shared sandbox: made once for every need, let go only once nothing is 
   assert.deepEqual(released, [1, 3]);
 });
 
+test("the shared sandbox: a need that comes while the last one is still being let go waits for its release before a new one is made, so the claim never has two at once", async () => {
+  // A pane's sandboxes are one claim's, at one epoch: a create while the last still holds the folder finds it held by a
+  // computer of its own epoch, which a create never forces off, and is refused.
+  const events = [];
+  let finish;
+  let makes = 0;
+  const box = sharedBox(async () => {
+    makes += 1;
+    const n = makes;
+    events.push(`make ${n}`);
+    return {
+      client: { n },
+      codex: "/c",
+      release: () => (events.push(`release ${n} begins`), n === 1 ? new Promise((resolve) => { finish = () => (events.push("release 1 ends"), resolve()); }) : Promise.resolve()),
+    };
+  }, 60_000);
+  await box.get(() => {});
+  const dropping = box.drop("idle");
+  await until(() => finish !== undefined, "the first release began", 2_000);
+  const next = box.get(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(events, ["make 1", "release 1 begins"], "no sandbox is made while the last is being let go");
+  finish();
+  const two = await next;
+  await dropping;
+  assert.equal(two.client.n, 2);
+  assert.deepEqual(events, ["make 1", "release 1 begins", "release 1 ends", "make 2"]);
+  await box.drop("test");
+});
+
 /** A WebSocket's stand-in for the bridge: frames in by emit, out into `sent`. */
 const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, sent: [], send(frame) { this.sent.push(frame); }, close() { this.readyState = 3; this.emit("close"); } });
 
