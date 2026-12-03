@@ -2,16 +2,18 @@
 // ended, what it used and what it cost, for a person who debugs a run. Nothing here is measured again: a tool call is its
 // two served Timeline rows (run-timeline-served.ts, cut by the run's one cut), joined by the call's id, with the charges
 // booked under it; a model request is one answer of pi's as the usage row counts it (timeline answeredRequests), with the
-// tokens, the cost and the times that answer carries. What a record does not keep is said, never made up: a CLI harness's
-// record keeps no request (`model_requests: "not_recorded"`), a workflow's model nodes' requests carry no cost of their
-// own (`"tokens_only"`: the run's cost is its booking's; its decisions' receipts are requests too, each with its own),
-// and a computer's time is its provider's to bill, so no span has it.
+// tokens, the cost and the times that answer carries; a CLI harness's (Codex's, Claude Agents') is one request its session's
+// model proxy booked, from when it left to when it was booked (bookedRequests). What a record does not keep is said, never
+// made up: a CLI run whose booking keeps no request (a plan's: `model_requests: "not_recorded"`), a workflow's model
+// nodes' requests carry no cost of their own (`"tokens_only"`: the run's cost is its booking's; its decisions' receipts
+// are requests too, each with its own), and a computer's time is its provider's to bill, so no span has it.
 import type { Context } from "@earendil-works/chord/context";
 import { ApiError } from "./errors.js";
 import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { type ApprovalAnswer, answersOf, asksOf, WITHHELD_SIGN_IN } from "./run-view.js";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { costIsBooked } from "./runner/metrics.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { isCliRecord, piShaped, runEntries } from "./store-reads/journal.js";
@@ -75,8 +77,9 @@ export type RunTrace = {
   run_id: string;
   /** What the run's record keeps of its model requests. `priced`: each is a span with its tokens and its cost.
    *  `tokens_only`: a workflow run. Each model node's request is a span with its tokens and no cost (the run's cost is
-   *  its booking's); each decision is a span with its own cost. `not_recorded`: the harness's record keeps no request,
-   *  so the spans are its tool calls alone. */
+   *  its booking's); each decision is a span with its own cost. A CLI harness's run is `priced` too, its requests its
+   *  booking's. `not_recorded`: the harness's record keeps no request (a plan-billed run, an older record), so the spans
+   *  are its tool calls alone. */
   model_requests: "priced" | "tokens_only" | "not_recorded";
   spans: TraceSpan[];
   /** Spans left out past TRACE_SPANS_MAX. */
@@ -131,7 +134,7 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
   const said = (text: string) => (options.redact ? options.redact(text) : text);
   const cli = isCliRecord(entries);
   const booked = costIsBooked(entries, cli);
-  // A CLI harness's messages are no requests (its booking counts those, with no time): none is a span.
+  // A CLI harness's messages are no requests: its requests are its booking's (cliRequests), each with its own times.
   const requests = cli ? [] : answeredRequests(piShaped(entries));
 
   // Each call's rows are its own conversation's (two conversations may each make a call of one id), so a call is known
@@ -187,6 +190,23 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
       // A request cut before its end reported no final usage and no cost (the usage row counts it unknown).
       tokens: aborted ? null : tokensOf(message.usage, failed),
       usd: booked || aborted || total === undefined || total < 0 ? null : noiseOff(total), decision: false,
+      charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
+    });
+  }
+
+  // A CLI harness's requests, as its session's model proxy booked them: each a span from when it left (its request's
+  // record) to when it was booked (its turn's; an older booking kept no time, so its end is not known), with the tokens
+  // and the cost booked for it. Its model's own requests alone, as the run's first-request mark counts them: a side call
+  // (a title on the harness's smaller model), a host's request beside the session's, a decision's and a paid tool's
+  // charge are not; one given back or never sent used nothing. One still out has no span until it is booked.
+  const cliRequests = cli ? bookedRequests(entries) : [];
+  for (const request of cliRequests) {
+    spans.push({
+      at: request.at, id: `m:${keyOf(request.conv, `r${request.turn}`)}`, kind: "model", parent_id: null, name: said(request.model), agent_label: null,
+      started_at: iso(request.at)!, ended_at: request.end === undefined ? null : iso(request.end) ?? null, status: request.status,
+      stop_reason: request.status === "failed" ? "error" : request.status === "interrupted" ? "aborted" : null,
+      tokens: request.status === "interrupted" && request.cut ? null : tokensOf(request.usage, request.status === "failed"),
+      usd: request.cut || request.usd === undefined || request.usd < 0 ? null : noiseOff(request.usd), decision: false,
       charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
     });
   }
@@ -305,7 +325,10 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
   // In the order they started; a request before the calls it made at the same instant.
   spans.sort((a, b) => a.at - b.at || (a.kind === b.kind ? 0 : a.kind === "model" ? -1 : 1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const kept = spans.slice(0, TRACE_SPANS_MAX).map(({ at: _at, ...span }) => span);
-  return { model_requests: cli ? "not_recorded" : booked ? "tokens_only" : "priced", spans: kept, dropped: spans.length - kept.length };
+  // A CLI run whose booking keeps no request (one billed to a plan, whose requests never reach the host, or an older
+  // record) still says so.
+  const recorded = cli ? (cliRequests.length > 0 ? "priced" : "not_recorded") : booked ? "tokens_only" : "priced";
+  return { model_requests: recorded, spans: kept, dropped: spans.length - kept.length };
 }
 
 /** Run `runId`'s trace as served: its spans over its served Timeline rows and its journal, the model's name through the
@@ -324,4 +347,41 @@ export async function servedRunTrace(deps: ServedTimelineDeps, store: Store, run
   // (the run's usage row says its cost is unknown then: decision-rows.ts withDecisions).
   const decisions = await decisionsOverStore(store, runId, context).catch(() => []);
   return { run_id: runId, ...traceSpans(rows, entries, { redact: (text) => redacted(text, cut.values), approvals, decisions }) };
+}
+
+type BookedRequest = { conv: number; turn: number; model: string; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
+
+/** A CLI run's model requests from its booking's records (run-adapters runner.ts: `runner.request` when a request left,
+ *  `runner.turn` once it was booked), the session's model's own, booked, in the order they left. Its cost is what the
+ *  run was charged for it (`bookedUsd`), else its price; a cut one's is not known (booked at its hold, a bound). */
+function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
+  const sent = new Map<string, { conv: number; turn: number; model: string; at: number }>();
+  for (const entry of entries) {
+    if (entry.kind !== RUNNER_RECORDS.request) continue;
+    const d = obj(entry.data) ?? {};
+    const at = typeof d.at === "string" ? Date.parse(d.at) : Number.NaN;
+    const turn = count(d.turn);
+    if (!Number.isFinite(at) || turn === undefined || typeof d.model !== "string" || d.model.startsWith("decision:")) continue;
+    if (d.paid === true || d.side === true || d.host !== undefined) continue;
+    const conv = entry.conversationId ?? 0;
+    sent.set(keyOf(conv, turn), { conv, turn, model: d.model, at });
+  }
+  const booked: BookedRequest[] = [];
+  for (const entry of entries) {
+    if (entry.kind !== RUNNER_RECORDS.turn) continue;
+    const d = obj(entry.data) ?? {};
+    const turn = count(d.turn);
+    const key = turn === undefined ? "" : keyOf(entry.conversationId ?? 0, turn);
+    const request = sent.get(key);
+    // Booked once: a later record of the same turn (one rebooked) is not a request of its own.
+    if (!request) continue;
+    sent.delete(key);
+    if (d.givenBack === true || d.unsent === true) continue;
+    const end = typeof d.at === "string" ? Date.parse(d.at) : Number.NaN;
+    const cut = d.cut === true;
+    const status = cut || d.stopped === true ? "interrupted" : typeof d.providerError === "string" || typeof d.refusal === "string" ? "failed" : "ok";
+    const usd = finite(d.bookedUsd) ?? finite(d.usd);
+    booked.push({ ...request, ...(Number.isFinite(end) && end >= request.at ? { end } : {}), status, cut, usage: d.usage, ...(usd === undefined ? {} : { usd }) });
+  }
+  return booked.sort((a, b) => a.at - b.at);
 }
