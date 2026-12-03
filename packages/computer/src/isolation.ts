@@ -9,6 +9,7 @@
 // socket to the egress proxy init started outside it (hosted/network.ts), which goes to the public internet alone.
 import { DAEMON_IN_COMPUTER, type ProbeReport, probeReportOf } from "./drift.js";
 import type { ComputerClient } from "./protocol.js";
+import type { NetworkSpec } from "./provider.js";
 import { fail, failAs, ok, type Result } from "./result.js";
 
 /** The uid:gid the programs of a remote computer run as by default: the box image's agentrun-tool, no sudo. */
@@ -90,18 +91,28 @@ const isListeners = (value: unknown): value is { listeners: { protocol?: unknown
 	);
 };
 
+/** A network as the gate's words name it: none, open, or a list by its count ("allow (3 hosts)"), never its hosts. */
+export function declaredNetwork(network: NetworkSpec): string {
+	if (network === "none" || network === "open") return network;
+	const count = network.allow.length;
+	return `allow (${count} ${count === 1 ? "host" : "hosts"})`;
+}
+
 /**
- * Network none proven from the computer's own state, before its first call (README, "Network none, read from inside"):
- * the drift of the probe's report from a namespace with no way out, in words; none when it has none. Its live
- * interfaces are held to lo alone by probeOwnNetworkDrift; this holds the rest. No default route, IPv4 or IPv6, and no
- * route on an interface other than lo, but one that drops what it is given (DROPPING_ROUTES). No resolver the namespace
- * can reach: nothing listens on port 53 in it, so the nameservers resolv.conf names (the vendor's file: init gives its
- * programs no mount namespace) answer nobody, loopback or not. A report that lacks any of these, or could not read them
- * whole (routes null, a port-53 table unread), proves nothing: it is drift, never a pass.
+ * The network gate (README, "Network none, read from inside", its gate on every network): the drift of the probe's report from a namespace with
+ * no way out, in words naming the network declared; none when it has none. It is the same rule for every form: under
+ * open or a list the programs' namespace is network none's, and they reach out only through init's relay on their own
+ * loopback (EGRESS_RELAY), which carries each connection over a Unix socket to the egress proxy outside it, where names
+ * resolve. Its live interfaces are held to lo alone by probeOwnNetworkDrift; this holds the rest. No default route, IPv4
+ * or IPv6, and no route on an interface other than lo, but one that drops what it is given (DROPPING_ROUTES). No
+ * resolver the namespace can reach: nothing listens on port 53 in it, so the nameservers resolv.conf names (the vendor's
+ * file: init gives its programs no mount namespace) answer nobody, loopback or not. A report that lacks any of these, or
+ * could not read them whole (routes null, a port-53 table unread), proves nothing: it is drift, never a pass.
  */
-export function networkNoneGate(report: { routes?: unknown; routesError?: unknown; nameservers?: unknown; dns?: unknown }): string[] {
+export function networkGate(report: { routes?: unknown; routesError?: unknown; nameservers?: unknown; dns?: unknown }, network: NetworkSpec): string[] {
 	const found: string[] = [];
 	const { routes, dns } = report;
+	const declared = `network: declared ${declaredNetwork(network)}`;
 	if (!Array.isArray(routes) || !routes.every(isRoute)) {
 		const why =
 			typeof report.routesError === "string" && report.routesError !== ""
@@ -109,32 +120,33 @@ export function networkNoneGate(report: { routes?: unknown; routesError?: unknow
 				: routes === undefined
 					? "the probe reported no routes"
 					: `the probe reported routes ${String(JSON.stringify(routes)).slice(0, 200)}`;
-		found.push(`network: declared none, and the routes could not be read (${why}), so no default route is proven absent`);
+		found.push(`${declared}, and the routes could not be read (${why}), so no default route is proven absent`);
 	} else {
 		const out = routes.filter((route) => !DROPPING_ROUTES.includes(route.type) && (route.dst.endsWith("/0") || route.iface !== "lo"));
-		if (out.length > 0) found.push(`network: declared none, read back a route out: ${out.map((route) => `${route.family} ${route.type} ${route.dst}${route.iface === "" ? "" : ` dev ${route.iface}`}`).join(", ")}`);
+		if (out.length > 0) found.push(`${declared}, read back a route out: ${out.map((route) => `${route.family} ${route.type} ${route.dst}${route.iface === "" ? "" : ` dev ${route.iface}`}`).join(", ")}`);
 	}
 	const nameservers = names(report.nameservers);
-	if (nameservers === undefined) found.push("network: declared none, and the probe reported no nameservers, so no resolver is proven unreachable");
-	if (!isListeners(dns)) found.push("network: declared none, and the probe reported no port-53 listeners, so no resolver is proven unreachable");
+	if (nameservers === undefined) found.push(`${declared}, and the probe reported no nameservers, so no resolver is proven unreachable`);
+	if (!isListeners(dns)) found.push(`${declared}, and the probe reported no port-53 listeners, so no resolver is proven unreachable`);
 	else {
 		if (dns.listeners.length > 0) {
 			const listening = dns.listeners.map((one) => `${String(one.protocol)} ${String(one.address)}:${String(one.port)}`).join(", ");
-			found.push(`network: declared none, read back a resolver it can reach: ${listening} listens on port 53${nameservers === undefined ? "" : ` (resolv.conf names ${nameservers.join(", ")})`}`);
+			found.push(`${declared}, read back a resolver it can reach: ${listening} listens on port 53${nameservers === undefined ? "" : ` (resolv.conf names ${nameservers.join(", ")})`}`);
 		}
-		if (dns.incomplete.length > 0) found.push(`network: declared none, and the port-53 listeners could not all be read (${dns.incomplete.join("; ")}), so no resolver is proven unreachable`);
+		if (dns.incomplete.length > 0) found.push(`${declared}, and the port-53 listeners could not all be read (${dns.incomplete.join("; ")}), so no resolver is proven unreachable`);
 	}
 	return found;
 }
 
 /**
- * Network none's gate on a computer just started: computerd probe with no target, as the computer's user, held to its own
- * network (probeOwnNetworkDrift) and to no way out (networkNoneGate). Its value is the drift in words, and the report.
+ * The network gate on a computer just started, whatever its network: computerd probe with no target, as the computer's
+ * user, held to its own network (probeOwnNetworkDrift) and to no way out (networkGate). Its value is the drift in words,
+ * and the report.
  */
-export async function readNetworkNone(client: ComputerClient, timeoutMs: number, signal?: AbortSignal): Promise<Result<{ drift: string[]; report: ProbeReport }>> {
+export async function readNetworkGate(client: ComputerClient, network: NetworkSpec, timeoutMs: number, signal?: AbortSignal): Promise<Result<{ drift: string[]; report: ProbeReport }>> {
 	const ran = await runOwnProbe(client, timeoutMs, signal);
 	if (!ran.ok) return ran;
 	const report = probeReportOf(ran.value);
-	if ("not" in report) return fail("refused", `computerd probe, reading network none back, ${report.not}`);
-	return ok({ drift: [...probeOwnNetworkDrift(report), ...networkNoneGate(report)], report });
+	if ("not" in report) return fail("refused", `computerd probe, reading network ${declaredNetwork(network)} back, ${report.not}`);
+	return ok({ drift: [...probeOwnNetworkDrift(report), ...networkGate(report, network)], report });
 }
