@@ -9,12 +9,17 @@
 // it), then pipes the bytes both ways. The session outlives the TUI: a closed laptop or an exit leaves it running (a turn
 // it was in goes on), it parks once nothing has used it for a while, and `agentrun codex --run RUN_ID` attaches again
 // (waking it) where it was left. `agentrun runs stop RUN_ID` ends it.
-import { spawn } from "node:child_process";
+//
+// The agent is the project: run in a checkout whose origin is on GitHub, it runs the agent bound to that repo (its
+// `repo`, owner/name), and makes one when there is none. The server answers a pane start of an agent with a live pane
+// with that pane (`existing: true`), so `agentrun codex` in the same checkout attaches to the same session again.
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as tcp } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { connect as tls } from "node:tls";
+import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
 
 /** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
 const REFUSED = 2;
@@ -30,6 +35,100 @@ const WATCH_MS = 5_000;
 const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
+
+/** How many ids an agent made for a repo tries, each taken one passed over. */
+const ID_TRIES = 20;
+/** The provider of the sandbox an agent made for a repo runs on when the default codex agent names none. */
+const SANDBOX_PROVIDER = "e2b";
+
+/** owner/name of a GitHub remote's address: https (with a user or token, never kept), ssh:// or git://, or scp-like
+ *  `git@github.com:owner/name`, with or without `.git`. Undefined for any other host, path or form. */
+export function githubRepo(remote) {
+  const given = typeof remote === "string" ? remote.trim() : "";
+  let host;
+  let path;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(given)) {
+    if (!URL.canParse(given)) return undefined;
+    const url = new URL(given);
+    if (!/^(https?|ssh|git|git\+ssh|ssh\+git):$/.test(url.protocol)) return undefined;
+    [host, path] = [url.hostname, url.pathname];
+  } else {
+    const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)(.+)$/.exec(given);
+    if (!scp) return undefined;
+    [host, path] = [scp[1], scp[2]];
+  }
+  if (host.toLowerCase() !== "github.com") return undefined;
+  const named = /^\/?([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/.exec(path);
+  if (!named || /^\.{1,2}$/.test(named[2])) return undefined;
+  return `${named[1]}/${named[2]}`;
+}
+
+/** The id an agent made for `repo` takes: the repo's name in the letters an id takes both here (--agent) and on the
+ *  server (a letter or digit first), at most 90 of them; the first of it, it-2, it-3... not in `taken`. */
+export function agentIdOf(repo, taken) {
+  const stem = repo.split("/")[1].replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 90).replace(/[^A-Za-z0-9]+$/, "") || "repo";
+  for (let n = 1; ; n++) {
+    const id = n === 1 ? stem : `${stem}-${n}`;
+    if (!taken.has(id)) return id;
+  }
+}
+
+/** The address of the origin of the checkout this command runs in, or undefined (no checkout, no origin, no git). */
+function originOf(env) {
+  try {
+    return execFileSync("git", ["remote", "get-url", "origin"], { env: { ...env, GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Every agent the server lists (not archived), page by page. */
+async function agentsOf(cli, target, io) {
+  const all = [];
+  let cursor;
+  for (let pages = 0; pages < 1000; pages++) {
+    const listed = await call(cli, target, io, "GET", `/agents?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (listed.refused) throw cli.fail(1, `The agents were not listed: ${listed.refused.code}: ${listed.refused.message}`);
+    all.push(...(Array.isArray(listed.answer?.agents) ? listed.answer.agents : []));
+    cursor = listed.answer?.next_cursor;
+    if (typeof cursor !== "string" || !cursor) break;
+  }
+  return all;
+}
+
+/** The agents bound to `repo` (their definition's `repo`, as GitHub names compare: in any case), oldest first: the list
+ *  is newest first. */
+const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
+
+/** The agent `repo` is: the first made of those bound to it, else one made now. A new one runs Codex on a sandbox with the
+ *  repo bound (the pane checks it out in its workspace), on the default codex agent's computer and model when that agent
+ *  is there and its computer is a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the
+ *  repo's name, made unique (agentIdOf); an id taken meanwhile (by an archived agent, or another `agentrun codex` in the
+ *  same checkout) reads the list again, which may now hold the repo's agent, before the next is tried. */
+async function repoAgent(cli, target, io, repo, env) {
+  for (let tries = 0, taken = new Set(); tries < ID_TRIES; tries++) {
+    const agents = await agentsOf(cli, target, io);
+    const [bound, ...others] = boundTo(agents, repo);
+    if (bound) {
+      io.stderr.write(`agentrun codex: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
+      return bound.agent_id;
+    }
+    for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
+    const id = agentIdOf(repo, taken);
+    const fallback = agents.find((agent) => agent?.agent_id === (env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT))?.definition;
+    const computer = fallback?.computer?.kind === "sandbox" ? fallback.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
+    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness: "codex", computer, ...(typeof fallback?.model === "string" ? { model: fallback.model } : {}), repo };
+    const made = await call(cli, target, io, "POST", "/agents", { definition });
+    if (made.refused?.code === "agent_exists") {
+      taken.add(id);
+      continue;
+    }
+    if (made.refused) throw cli.fail(1, `No agent was made for ${repo}: ${made.refused.code}: ${made.refused.message} Name one with --agent AGENT_ID.`);
+    io.stderr.write(`agentrun codex: made agent ${id} for ${repo}\n`);
+    return id;
+  }
+  throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
+}
 
 /** Of the person's own Codex config, what the TUI shows and sends the way they set it: how hard and in what voice the
  *  model works, and the TUI's own look and features. Never a sign-in, provider, MCP server, hook, project or permission:
@@ -191,33 +290,47 @@ export const CODEX = {
   summary: "EXPERIMENTAL: your own Codex TUI on a run whose agent loop and tools run in AgentRun (its tools in the run's sandbox)",
   route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex",
   help: [
-    ["--agent AGENT_ID", "start a run of this agent (its computer a sandbox, its model a Responses one) and attach (default: AGENTRUN_CODEX_AGENT, else the agent codex)"],
+    ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)"],
     ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
     ["--task TEXT", "the run's input, as its record names it (default: \"Codex session\")"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
-    ["--codex PATH", "the Codex CLI to run (default: CODEX_BIN, else codex on PATH); the session runs Codex 0.172.0"],
+    ["--codex PATH", `the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, ${CODEX_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)`],
     ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given)"],
   ],
   options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
   restArgs: true,
   async run({ values, args, env, io, cli }) {
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
-    if (values.run === undefined) values = { ...values, agent: values.agent ?? (env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT) };
     for (const [flag, value] of [["--agent", values.agent], ["--run", values.run]]) if (value !== undefined && !ID.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
+    const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
+    if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
+    const effort = values.run === undefined ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
+    if (effort !== undefined && !["low", "medium", "high"].includes(effort)) throw cli.fail(REFUSED, `--effort ${effort}: low, medium or high.`);
     const target = cli.targetOf(values, env);
+    // The TUI's Codex, before anything is asked of the server: one that cannot run starts no run.
+    let program;
+    try {
+      program = await codexToRun({ given: values.codex, env, io });
+    } catch (error) {
+      if (error instanceof CodexPinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
+      throw error;
+    }
     let runId = values.run;
-    if (values.agent !== undefined) {
-      const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
-      if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
-      const effort = values.effort ?? ownEffort(ownConfig(env));
-      if (effort !== undefined && !["low", "medium", "high"].includes(effort)) throw cli.fail(REFUSED, `--effort ${effort}: low, medium or high.`);
+    let again = values.run !== undefined;
+    if (runId === undefined) {
+      // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default codex agent.
+      const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
+      const agent = values.agent ?? (repo ? await repoAgent(cli, target, io, repo, env) : env.AGENTRUN_CODEX_AGENT || DEFAULT_AGENT);
+      if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
       const body = { input: { content: values.task ?? "Codex session" }, pane: "codex", ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
-      const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(values.agent)}/runs`, body);
+      const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
       if (made.refused) throw cli.fail(1, `The run was not started: ${made.refused.code}: ${made.refused.message}`);
       runId = made.answer?.run_id;
       if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, "The server started a run and named no run id.");
-      io.stderr.write(`agentrun codex: run ${runId}\n`);
+      // The agent's pane already live (one pane per agent): attached again, at its latest conversation, as --run does.
+      again = made.answer?.existing === true;
+      io.stderr.write(again ? `agentrun codex: reattaching to run ${runId}, the agent's live pane\n` : `agentrun codex: run ${runId}\n`);
     }
     const base = new URL(target.base);
     const path = `${base.pathname.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/attach/codex`;
@@ -247,7 +360,7 @@ export const CODEX = {
     }
 
     // Not under a temp folder: Codex refuses to set its helper commands up in a CODEX_HOME there, and says so on screen.
-    const cache = join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agentrun");
+    const cache = cacheOf(env);
     mkdirSync(cache, { recursive: true, mode: 0o700 });
     const dir = mkdtempSync(join(cache, "codex-"));
     const sock = join(dir, "codex.sock");
@@ -264,7 +377,7 @@ export const CODEX = {
     // of this machine's.
     const work = join(dir, "workspace");
     mkdirSync(work, { mode: 0o700 });
-    const codex = spawn(values.codex ?? env.CODEX_BIN ?? "codex", ["--remote", `unix://${sock}`, ...tuiArgs(args, values.run !== undefined)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
+    const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(args, again)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const ignore = () => {};
     process.on("SIGINT", ignore);
     // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why.

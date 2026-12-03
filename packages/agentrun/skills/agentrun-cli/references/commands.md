@@ -322,12 +322,12 @@ EXPERIMENTAL: your own Codex TUI on a run whose agent loop and tools run in Agen
 
 Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex`.
 
-- `--agent AGENT_ID` (string, this CLI's own): start a run of this agent (its computer a sandbox, its model a Responses one) and attach (default: AGENTRUN_CODEX_AGENT, else the agent codex)
+- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)
 - `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its latest conversation
 - `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Codex session")
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)
-- `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH); the session runs Codex 0.172.0
+- `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.172.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
 - `-- ARGS` (string, this CLI's own): passed to codex after --remote (default -C /workspace unless given)
 
 ## connectors
