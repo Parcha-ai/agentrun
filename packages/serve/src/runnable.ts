@@ -15,11 +15,11 @@ import type { BoxOffer } from "./place-offers.js";
 import { noExecWords } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, shellTools, toolOf, workflowTools } from "./tools.js";
-import { DENIED, isUnavailable, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
-import { keyNeeded } from "./key-words.js";
+import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { MONID_KEY_ENV } from "./monid.js";
 import { mcpHeaderProblem } from "./mcp-gateway.js";
 import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
@@ -118,7 +118,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
    *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. */
   const unavailable = (field: string, tools: readonly string[], tool: string) => {
     const resolved = planeFor(env, { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(revision.toolSettings ? { overrides: revision.toolSettings } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
-    if (isUnavailable(resolved) && resolved !== DENIED) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${whyUnavailable(resolved)}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : {}) });
+    if (isUnavailable(resolved) && resolved !== DENIED) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${whyUnavailable(resolved)}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}) });
   };
   /** A bound tool whose variables this host does not set: a warning at save, a 409 at a run. */
   const unset = (field: string, tool: string) => {

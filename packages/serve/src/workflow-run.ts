@@ -86,6 +86,10 @@ type RunOptions = {
   tools: readonly string[];
 };
 
+/** The `details.reason` of a workflow run's `run_failed` error: its words are the workflow's own (workflowCarry: the
+ *  nodes that completed and the node it failed at), not a model's or a provider's. */
+export const WORKFLOW_FAILED_REASON = "workflow_failed";
+
 /** The two refusals `startWorkflowRevision` makes before any task: no task, so no journal for `workflowCarry` to read. */
 const BEFORE_ANY_TASK = new Set(["TOOL_NOT_REGISTERED", "INPUT_NOT_TAKEN"]);
 

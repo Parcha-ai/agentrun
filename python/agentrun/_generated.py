@@ -1757,13 +1757,13 @@ class DefinitionToolSettingsAskPerson(TypedDict, total=False):
 
 
 class DefinitionToolSettingsWebFetch(TypedDict, total=False):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
 
 class DefinitionToolSettingsWebSearch(TypedDict, total=False):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
@@ -2278,13 +2278,13 @@ class DefinitionInputToolSettingsAskPerson(TypedDict, total=False):
 
 
 class DefinitionInputToolSettingsWebFetch(TypedDict, total=False):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
 
 class DefinitionInputToolSettingsWebSearch(TypedDict, total=False):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
@@ -3859,7 +3859,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "workflow_failed"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -9538,7 +9538,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
+    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -10498,7 +10498,7 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
+    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
     kind: Literal["tool", "model"]
     label: str
     unlocks: list[str]
@@ -10563,7 +10563,7 @@ class GetToolSettingsResponse(TypedDict):
 
 
 class _GetToolSettingsResponseWebSearchRequired(TypedDict):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"]
 
 
 class GetToolSettingsResponseWebSearch(_GetToolSettingsResponseWebSearchRequired, total=False):
@@ -10571,7 +10571,7 @@ class GetToolSettingsResponseWebSearch(_GetToolSettingsResponseWebSearchRequired
 
 
 class _GetToolSettingsResponseWebFetchRequired(TypedDict):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"]
 
 
 class GetToolSettingsResponseWebFetch(_GetToolSettingsResponseWebFetchRequired, total=False):
@@ -10634,12 +10634,12 @@ class PutToolSettingsBodyAskPerson(TypedDict, total=False):
 
 
 class PutToolSettingsBodyWebFetch(TypedDict, total=False):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"]
     permission: Literal["allow", "ask", "deny"]
 
 
 class PutToolSettingsBodyWebSearch(TypedDict, total=False):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"]
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -10719,7 +10719,7 @@ class PutToolSettingsResponse(TypedDict):
 
 
 class _PutToolSettingsResponseWebSearchRequired(TypedDict):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "exa-keyless", "native", "off"]
 
 
 class PutToolSettingsResponseWebSearch(_PutToolSettingsResponseWebSearchRequired, total=False):
@@ -10727,7 +10727,7 @@ class PutToolSettingsResponseWebSearch(_PutToolSettingsResponseWebSearchRequired
 
 
 class _PutToolSettingsResponseWebFetchRequired(TypedDict):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"]
 
 
 class PutToolSettingsResponseWebFetch(_PutToolSettingsResponseWebFetchRequired, total=False):

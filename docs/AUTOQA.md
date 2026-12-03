@@ -296,8 +296,8 @@ land (native and picked web search and tool settings, monid on every harness, th
    crash comes back interrupted, never re-run.
 5. A monid endpoint's call (`monid:<provider>/<endpoint>`) is sent once and never retried; a wallet refusal (402) or a workspace control (`BLOCKED`) comes back
    by name; an answer over 60,000 characters is filed under `work/evidence/monid/`.
-6. On pi with no native search, `web_search` searches through Parallel where the server holds a Parallel key (its fee a
-   `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
+6. On pi with no native search, `web_search` searches through Firecrawl where the server holds a Firecrawl key, else
+   Parallel where it holds a Parallel key (either fee a `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
    the server), with Exa's keyless endpoint behind it (only `{query, numResults}`, over IPv4). Firecrawl's free limit
    spent turns it off for the run and Exa answers the same call; both off, `web_search` answers `search is unavailable
    for the rest of this run`. A rate limit is a tool error in our words (`Free web search is rate-limited right now…`), never Firecrawl's

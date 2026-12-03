@@ -13,6 +13,8 @@ import { HARNESS_INSTALLS, installLine } from "../dist/harness-install.js";
 const CLAUDE_LOCK = HARNESS_INSTALLS["claude-agent"].lock;
 import { fileURLToPath } from "node:url";
 import { anthropicModelId, HarnessUnavailable, modelOn, providerFor } from "../dist/provider.js";
+import { calculateCost } from "@earendil-works/pi-ai";
+import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 
 const openai = { provider: "openai", modelId: "gpt-6-luna" };
 const refused = (pattern) => (error) => error instanceof HarnessUnavailable && pattern.test(error.message);
@@ -33,6 +35,35 @@ test("codex's price is the catalog's per million tokens, cached input at its own
   const models = { getModel: (_p, id) => (id === "priced" ? { cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 } } : undefined) };
   assert.equal(priceOf({ model: { provider: "openai", modelId: "priced" }, models })("priced", { input: 1000, output: 100, cacheRead: 2000 }), (1000 * 1 + 100 * 2 + 2000 * 0.5) / 1e6);
   assert.equal(priceOf({ model: { provider: "openai", modelId: "unpriced" }, models })("unpriced", { input: 1, output: 1 }), null);
+  // A price that names no cache rates (a gateway model priced by AGENT_MODEL_PRICE alone) prices cached tokens at none.
+  const bare = { getModel: () => ({ cost: { input: 1, output: 2 } }) };
+  assert.ok(Math.abs(priceOf({ model: { provider: "agent-model", modelId: "bare" }, models: bare })("bare", { input: 1000, output: 100, cacheRead: 2000 }) - (1000 * 1 + 100 * 2) / 1e6) < 1e-12);
+});
+
+test("a codex or claude-agent request whose prompt is past its model's long-context tier is priced at that tier, as pi-ai prices pi's; one at or under it stays at the base rates", () => {
+  // The catalog's own entries, so the tiers are the ones a run is priced by: gpt-6.1-terra's above 272K prompt tokens,
+  // claude-haiku-5-5's above 100K. The prompt is the request's input, cache reads and cache writes together.
+  const catalog = builtinModels().getModels();
+  const models = { getModel: (provider, id) => catalog.find((model) => model.provider === provider && model.id === id) };
+  const wrong = [];
+  const near = (actual, expected, label) => { if (!(Math.abs(actual - expected) < 1e-12)) wrong.push(`${label}: ${actual} != ${expected}`); };
+  const cases = [
+    // 20K new and 280K cached is a 300K prompt: the whole request at the tier ($2 in, $7.5 out, $0.1 cached), not $0.054.
+    { label: "gpt-6.1-terra, 300K prompt", provider: "openai", id: "gpt-6.1-terra", usage: { input: 20_000, output: 4_000, cacheRead: 280_000 }, usd: (20_000 * 2 + 4_000 * 7.5 + 280_000 * 0.1) / 1e6 },
+    { label: "claude-haiku-5-5, 115K prompt", provider: "anthropic", id: "claude-haiku-5-5", usage: { input: 10_000, output: 2_000, cacheRead: 100_000, cacheWrite: 5_000 }, usd: (10_000 * 0.5 + 2_000 * 2.5 + 100_000 * 0.05 + 5_000 * 0.625) / 1e6 },
+    // The controls: a 120K prompt, and prompts exactly at each threshold, are priced at the base rates.
+    { label: "gpt-6.1-terra, 120K prompt", provider: "openai", id: "gpt-6.1-terra", usage: { input: 20_000, output: 4_000, cacheRead: 100_000 }, usd: (20_000 * 1 + 4_000 * 5 + 100_000 * 0.05) / 1e6 },
+    { label: "gpt-6.1-terra, 272K prompt", provider: "openai", id: "gpt-6.1-terra", usage: { input: 22_000, output: 1_000, cacheRead: 250_000 }, usd: (22_000 * 1 + 1_000 * 5 + 250_000 * 0.05) / 1e6 },
+    { label: "claude-haiku-5-5, 100K prompt", provider: "anthropic", id: "claude-haiku-5-5", usage: { input: 10_000, output: 2_000, cacheRead: 85_000, cacheWrite: 5_000 }, usd: (10_000 * 0.1 + 2_000 * 0.5 + 85_000 * 0.01 + 5_000 * 0.125) / 1e6 },
+  ];
+  for (const { label, provider, id, usage, usd } of cases) {
+    const priced = priceOf({ model: { provider, modelId: id }, models })(id, usage);
+    near(priced, usd, label);
+    // The same figure pi-ai books a pi run's request at (calculateCost), for the same entry and usage.
+    const pi = calculateCost(models.getModel(provider, id), { cacheRead: 0, cacheWrite: 0, ...usage, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }).total;
+    near(priced, pi, `${label}, against pi-ai`);
+  }
+  assert.deepEqual(wrong, []);
 });
 
 test("claude-agent's provider: Anthropic Messages only, at ANTHROPIC_BASE_URL's base or api.anthropic.com, with its key; serve's gateway neither disables it nor ever receives its requests", () => {

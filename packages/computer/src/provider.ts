@@ -389,6 +389,13 @@ export interface ComputerResources {
 export interface CreatedComputer extends ComputerRef {
 	notes?: ReadBackNotes;
 	resources?: ComputerResources;
+	/**
+	 * Network none's tripwire, where the provider proved network none from inside before create answered and tries the
+	 * outside addresses after (the hosted providers, README "Network none, read from inside"): settled ok once none of them
+	 * answered; failed, in words, once one answered or the probe ended in no report, the computer deleted by then. A caller
+	 * holds every answer of the computer's until it settles, and ends its use of the computer on a failure.
+	 */
+	tripwire?: Promise<Result<void>>;
 }
 
 /** A computer attach found: its ref, and the spec read back from it, so a caller sees what it attached to (root, open). */

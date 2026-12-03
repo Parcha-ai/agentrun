@@ -37,6 +37,9 @@ export const KEY_CHECKS: Record<string, (key: string, env: NodeJS.ProcessEnv) =>
   // One endpoint of monid's listing, the read a save pins grants from (monid.ts pinMonid): monid prices running an
   // endpoint, never its listing (https://docs.monid.ai/guide/pricing.html).
   monid: (key) => ({ url: `${MONID_API}/v1/endpoints?limit=1`, headers: { authorization: `Bearer ${key}` } }),
+  // The team's credit usage: Firecrawl bills a scrape, search, crawl or extract in credits, never a read of its usage
+  // (https://docs.firecrawl.dev/api-reference/endpoint/credit-usage, https://www.firecrawl.dev/pricing).
+  firecrawl: (key) => ({ url: "https://api.firecrawl.dev/v2/team/credit-usage", headers: { authorization: `Bearer ${key}` } }),
   // A list of the key's monitors: Parallel prices searches, extracts, decisions, task runs and a monitor's executions,
   // never a list (https://docs.parallel.ai/api-reference/monitor/list-monitors, https://docs.parallel.ai/getting-started/pricing).
   parallel: (key) => ({ url: "https://api.parallel.ai/v1/monitors?limit=1", headers: { "x-api-key": key } }),
