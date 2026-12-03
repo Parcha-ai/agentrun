@@ -42,6 +42,8 @@ test("builtInWebOn: a web tool granted and not turned off on the run's plane", (
   assert.deepEqual(builtInWebOn(["web_search", "web_fetch"], undefined), ["web_search", "web_fetch"], "no plane: as granted");
   assert.deepEqual(builtInWebOn(["web_search", "web_fetch"], { web_search: "unavailable: web_search is turned off in settings" }), ["web_fetch"], "turned off: not on");
   assert.deepEqual(builtInWebOn(["read", "monid:exa/*"], undefined), [], "neither granted");
+  const denySearch = (tool) => (tool === "web_search" ? "deny" : "ask");
+  assert.deepEqual(builtInWebOn(["web_search", "web_fetch"], undefined, denySearch), ["web_fetch"], "denied: its calls are refused, so not on");
 });
 
 test("the web section names the tools that are on and says to use them for every search and page read; none when neither is on", () => {
@@ -49,8 +51,11 @@ test("the web section names the tools that are on and says to use them for every
   const both = webSection(["web_search", "web_fetch"]);
   assert.match(both, /^# Web\n/);
   assert.match(both, /web_search and web_fetch are this platform's own web tools/);
-  assert.match(both, /Use web_search for every web search and web_fetch for every web page you read/);
+  assert.match(both, /Use web_search for every web search and web_fetch to read a public page/);
   assert.match(both, /not another tool/);
+  assert.match(both, /web_fetch keeps no session: a page behind a sign-in, or one that needs an earlier page, goes through the browser/, "the browser keeps the pages web_fetch cannot read");
+  assert.match(webSection(["web_fetch"]), /a page behind a sign-in/);
+  assert.doesNotMatch(webSection(["web_search"]), /sign-in/, "web_search alone says nothing of page reads");
   assert.match(webSection(["web_fetch"]), /web_fetch is this platform's own web page reader/);
   assert.doesNotMatch(webSection(["web_fetch"]), /web_search/);
   const system = systemPrompt({ environment: "env", instructions: "Do the task.", web: ["web_search"] });
@@ -75,6 +80,16 @@ for (const [name, given] of [["pi", PI], ["Codex", CODEX], ["Claude Agents", CLA
     assert.deepEqual(monid.toSorted(), ["monid__apollo__people", "monid__exa__find_similar"], `monid's data endpoints only: ${JSON.stringify(monid)}`);
     assert.match(systemText(spec), /web_search and web_fetch are this platform's own web tools/, "the instructions name the built-in tools");
     if (name === "pi") for (const tool of ["web_search", "web_fetch"]) assert.ok(toolNames(spec).includes(tool), `offers ${tool}`);
+  });
+
+  test(`${name}: with web_search denied, the run keeps monid's searches and the web section names web_fetch alone`, { timeout: 120_000 }, async (t) => {
+    const { spec } = await specFor(t, { ...given, body: { ...given.body, tools: ["read", "web_search", "web_fetch", "monid:exa/*", "monid:apollo/people"] }, monidPin: PIN, settings: { web_search: { permission: "deny" } } });
+    t.after(() => spec.release?.());
+    const monid = (spec.mcp?.tools.map((tool) => tool.name) ?? []).toSorted();
+    assert.deepEqual(monid, ["monid__apollo__people", "monid__exa__answer", "monid__exa__find_similar", "monid__exa__search", "monid__keenable__v1__search"], `a denied web_search leaves the searches it was granted: ${JSON.stringify(monid)}`);
+    const system = systemText(spec);
+    assert.match(system, /web_fetch is this platform's own web page reader/);
+    assert.doesNotMatch(system, /web_search is|Use web_search/, "a denied tool is not the one to use");
   });
 
   test(`${name}: with no web tool, every monid endpoint is offered and no web section is written`, { timeout: 120_000 }, async (t) => {
