@@ -362,6 +362,8 @@ interface EarlyStart {
   init: { userAgent?: string; codexHome?: string };
   /** Its credential's context: the drive that takes it puts its own here. */
   context: CredentialContext;
+  /** Whether its process still runs, its client's link to it is open and its sandbox's link holds. */
+  alive(): boolean;
   /** The drive's from here on, unless it was let go: false then. */
   claim(): boolean;
   /** The app-server's client, its lines handed to the drive's handlers from here on, the ones that came before first. */
@@ -590,12 +592,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
       let state: 'open' | 'taken' | 'closed' = 'open';
       let closing: Promise<void> | undefined;
+      let ended = false;
+      void rpc.closed.then(() => void (ended = true), () => void (ended = true));
       return {
         steps,
         machine,
         proc: child,
         init,
         context,
+        alive: () => !ended && child.alive() && !machine.signal.aborted,
         claim: () => (state === 'open' ? ((state = 'taken'), true) : false),
         take: (own) => {
           handlers = own;
@@ -628,14 +633,17 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     }
   }
 
-  /** The drive's early start, if `warm` made one and it started: the drive's own (`usable`), or closed. */
+  /** The drive's early start, if `warm` made one and it started: the drive's own (`usable`), or closed. One whose process
+   *  or link ended before the drive came is closed too, and the drive starts its own as it does with none. */
   async function takeEarly(ctx: DriveContext, usable: boolean): Promise<EarlyStart | undefined> {
     const started = earlyStarts.get(ctx);
     if (!started) return undefined;
     earlyStarts.delete(ctx);
     const early = await started;
     if (!early) return undefined;
-    if (usable && early.claim()) return early;
+    const alive = early.alive();
+    if (usable && alive && early.claim()) return early;
+    if (usable && !alive) log('codex: the app-server started before the first message ended before it: the drive starts its own');
     await early.close();
     return undefined;
   }
