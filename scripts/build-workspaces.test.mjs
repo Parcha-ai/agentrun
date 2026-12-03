@@ -16,8 +16,9 @@ const ordering = () => import('./build-workspaces.mjs').catch(() => undefined);
 
 test("the root build builds the workspaces through build-workspaces.mjs, in dependency order, never npm's `--workspaces` order", () => {
   const build = manifest('package.json').scripts.build;
-  assert.match(build, /node scripts\/build-workspaces\.mjs/, build);
+  assert.match(build, /node scripts\/build-workspaces\.mjs --console/, build);
   assert.doesNotMatch(build, /--workspaces/, build);
+  assert.doesNotMatch(build, /build-console\.mjs/, 'the console builds inside build-workspaces, beside the workspaces, not before them');
 });
 
 test("the order from this repository's package.jsons: every package once, after each workspace package it names", async () => {
@@ -106,11 +107,103 @@ test('the build loop builds each package once in order, skips one with no build,
   const packages = [{ name: 'a', deps: [], build: true }, { name: 'b', deps: ['a'], build: false }, { name: 'c', deps: ['b'], build: true }, { name: 'd', deps: ['c'], build: true }];
   const order = mod.buildOrder(packages);
   const calls = [];
-  assert.deepEqual(mod.buildAll(packages, order, (name) => (calls.push(name), 0)), { built: ['a', 'c', 'd'] });
+  assert.deepEqual(await mod.buildAll(packages, order, (name) => (calls.push(name), 0)), { built: ['a', 'c', 'd'] });
   assert.deepEqual(calls, ['a', 'c', 'd'], 'each once, in order, b (no build) skipped');
   calls.length = 0;
-  assert.deepEqual(mod.buildAll(packages, order, (name) => (calls.push(name), name === 'c' ? 2 : 0)), { built: ['a'], failed: 'c', status: 2 });
+  assert.deepEqual(await mod.buildAll(packages, order, (name) => (calls.push(name), name === 'c' ? 2 : 0)), { built: ['a'], failed: 'c', status: 2 });
   assert.deepEqual(calls, ['a', 'c'], 'nothing after the failed build ran');
+  calls.length = 0;
+  assert.deepEqual(await mod.buildAll(packages, order, (name) => { calls.push(name); if (name === 'c') throw new Error('spawn failed'); return 0; }), { built: ['a'], failed: 'c', status: 1 }, 'a build that throws fails');
+});
+
+/** A build whose builds end when the test says: `start` records each start, `finish(name, status)` ends one. */
+function heldBuilds() {
+  const started = [];
+  const ends = new Map();
+  let running = 0;
+  let most = 0;
+  const build = (name) => new Promise((resolve) => {
+    started.push(name);
+    running += 1;
+    most = Math.max(most, running);
+    ends.set(name, (status) => { running -= 1; resolve(status); });
+  });
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  return { build, started, most: () => most, finish: async (name, status = 0) => { ends.get(name)(status); await tick(); await tick(); }, tick };
+}
+
+// With jobs above 1, a package starts once every dependency it names has built, never before; packages with none between
+// them build at once, up to jobs at a time.
+test('the build loop runs independent builds at once, each after its dependencies, at most jobs at a time', async () => {
+  const mod = await ordering();
+  const packages = [
+    { name: 'dsl', deps: [], build: true }, { name: 'browser', deps: [], build: true }, { name: 'import', deps: [], build: true },
+    { name: 'kernel', deps: ['dsl'], build: true }, { name: 'web', deps: ['browser'], build: true },
+    { name: 'serve', deps: ['dsl', 'kernel', 'web', 'import'], build: true }, { name: 'bench', deps: ['serve'], build: true },
+  ];
+  const order = mod.buildOrder(packages);
+  assert.deepEqual(order, ['dsl', 'kernel', 'browser', 'web', 'import', 'serve', 'bench']);
+  const held = heldBuilds();
+  const done = mod.buildAll(packages, order, held.build, { jobs: 2 });
+  await held.tick();
+  assert.deepEqual(held.started, ['dsl', 'browser'], 'two at once: the first two in order with nothing to wait for (kernel waits for dsl)');
+  await held.finish('dsl');
+  assert.deepEqual(held.started.slice(2), ['kernel'], 'a slot freed: kernel, its dependency built');
+  await held.finish('kernel');
+  assert.deepEqual(held.started.slice(3), ['import'], 'web still waits for browser: import takes the slot');
+  await held.finish('browser');
+  assert.deepEqual(held.started.slice(4), ['web']);
+  await held.finish('import');
+  assert.equal(held.started.length, 5, 'serve waits for web, though a slot is free');
+  await held.finish('web');
+  assert.deepEqual(held.started.slice(5), ['serve'], 'serve once every dependency has built');
+  await held.finish('serve');
+  assert.deepEqual(held.started.slice(6), ['bench']);
+  await held.finish('bench');
+  assert.deepEqual(await done, { built: ['dsl', 'kernel', 'browser', 'import', 'web', 'serve', 'bench'] }, 'in the order they finished');
+  assert.equal(held.most(), 2, 'never more than jobs at once');
+});
+
+test('a failed build with others running starts nothing more, lets those finish, and builds nothing that waited for it', async () => {
+  const mod = await ordering();
+  const packages = [{ name: 'a', deps: [], build: true }, { name: 'b', deps: [], build: true }, { name: 'c', deps: [], build: true }, { name: 'd', deps: ['a'], build: true }];
+  const held = heldBuilds();
+  const done = mod.buildAll(packages, mod.buildOrder(packages), held.build, { jobs: 2 });
+  await held.tick();
+  assert.deepEqual(held.started, ['a', 'b']);
+  await held.finish('b', 3);
+  assert.deepEqual(held.started, ['a', 'b'], 'c, ready and with a free slot, is not started after the failure');
+  let settled = false;
+  done.then(() => { settled = true; });
+  await held.tick();
+  assert.equal(settled, false, 'the loop waits for a, still running');
+  await held.finish('a');
+  assert.deepEqual(await done, { built: ['a'], failed: 'b', status: 3 });
+  assert.deepEqual(held.started, ['a', 'b'], 'd, which waited for a, never started after the failure');
+});
+
+test('`after` holds a build for a name outside the workspaces: serve for the console', async () => {
+  const mod = await ordering();
+  const packages = [{ name: 'dsl', deps: [], build: true }, { name: 'serve', deps: ['dsl'], build: true }, { name: 'web', deps: [], build: true }];
+  const held = heldBuilds();
+  const done = mod.buildAll(packages, ['console', ...mod.buildOrder(packages)], held.build, { jobs: 4, after: { serve: ['console'] } });
+  await held.tick();
+  assert.deepEqual(held.started, ['console', 'dsl', 'web'], 'the console beside the workspaces');
+  await held.finish('dsl');
+  assert.ok(!held.started.includes('serve'), 'serve waits for the console, though its dependencies have built');
+  await held.finish('console');
+  assert.deepEqual(held.started.slice(3), ['serve']);
+  await held.finish('serve');
+  await held.finish('web');
+  assert.deepEqual((await done).built, ['dsl', 'console', 'serve', 'web']);
+  const failing = heldBuilds();
+  const stopped = mod.buildAll(packages, ['console', ...mod.buildOrder(packages)], failing.build, { jobs: 4, after: { serve: ['console'] } });
+  await failing.tick();
+  await failing.finish('console', 1);
+  await failing.finish('dsl');
+  await failing.finish('web');
+  assert.deepEqual(await stopped, { built: ['dsl', 'web'], failed: 'console', status: 1 });
+  assert.ok(!failing.started.includes('serve'), 'a failed console builds no server');
 });
 
 // Freshness (#1025): a package builds against its dependencies' dists as the tree's sources make them. The root build rebuilds
@@ -284,6 +377,47 @@ test('--changed and --only on a tree of their own: stale packages build, current
     assert.equal(run('--stale').stdout, '@t/a\n@t/b\n', 'a rebuilt-by-hand, unfinished dist is stale, and so is what depends on it');
     run('--changed');
     assert.equal(run('--stale').stdout, '', 'built by the script: current');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The root build's way (`--console`), on a tree of its own: the console builds beside the workspaces, the server after it;
+// a console that fails stops the server's build and the run.
+test('--console builds the console beside the workspaces and the server after it; a failed console fails the run', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'build-workspaces-console-'));
+  try {
+    const write = (path, text) => { mkdirSync(join(dir, path, '..'), { recursive: true }); writeFileSync(join(dir, path), text); };
+    const log = join(dir, 'log').replaceAll('\\', '/');
+    const build = (name) => `node -e "const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.appendFileSync('${log}','${name}\\n')"`;
+    write('package.json', JSON.stringify({ name: 'root', workspaces: ['packages/*'] }));
+    write('packages/a/package.json', JSON.stringify({ name: '@t/a', version: '1.0.0', scripts: { build: build('a') } }));
+    write('packages/serve/package.json', JSON.stringify({ name: '@parcha/agentrun-serve', version: '1.0.0', dependencies: { '@t/a': '1' }, scripts: { build: build('serve') } }));
+    // The console's build is slower than a's, so the server's wait is for it, not for a.
+    write('scripts/build-console.mjs', `const fs=await import('node:fs');await new Promise((r)=>setTimeout(r,1500));if(fs.existsSync(${JSON.stringify(join(dir, 'fail'))})){console.error('console broke');process.exit(4)}fs.appendFileSync('${log}','console\\n');console.log('console out');\n`);
+    const go = (...args) => spawnSync(process.execPath, [join(ROOT, 'scripts/build-workspaces.mjs'), '--root', dir, ...args], { encoding: 'utf8' });
+    const built = () => (existsSync(join(dir, 'log')) ? readFileSync(join(dir, 'log'), 'utf8').trim().split('\n') : []);
+
+    const ok = go('--console', '--jobs', '4');
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.deepEqual(built(), ['a', 'console', 'serve'], 'a beside the console, the server after both');
+    assert.match(ok.stdout, /console out\nbuild-workspaces: apps\/console built in \d+\.\ds\n/, "the console's output, whole, then its time");
+    assert.match(ok.stdout, /build-workspaces: @parcha\/agentrun-serve built in \d+\.\ds\n/);
+
+    write('fail', '1');
+    rmSync(join(dir, 'log'));
+    const failed = go('--console', '--jobs', '4');
+    assert.equal(failed.status, 4, 'the console\'s status');
+    assert.deepEqual(built(), ['a'], 'no server without its console');
+    assert.match(failed.stdout, /console broke\nbuild-workspaces: apps\/console failed in/);
+    assert.match(failed.stderr, /apps\/console's build failed \(4\)/);
+
+    rmSync(join(dir, 'fail'));
+    rmSync(join(dir, 'log'));
+    const plain = go('--jobs', '1');
+    assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+    assert.deepEqual(built(), ['a', 'serve'], 'without --console, no console');
+    for (const jobs of ['0', 'two', '1.5']) assert.match(go('--jobs', jobs).stderr, /--jobs takes a whole number above 0/, jobs);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
