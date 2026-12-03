@@ -12,6 +12,7 @@ import type { HeldRedact } from "../redact.js";
 import { facts as openCodeFacts } from "../../harness-opencode/facts.js";
 import { harnessOf, ON_TABLE } from "../../harness-table.js";
 import { piAdapter, type PiAdapterOptions } from "./pi.js";
+import type { KeyWatch } from "../../key-refusals.js";
 
 /** What every adapter is given for one claim, from the run's launch. */
 export interface HarnessLaunch {
@@ -22,7 +23,7 @@ export interface HarnessLaunch {
   /** Where the session's model proxy forwards: the provider's origin, its credential (asked for when a request leaves)
    *  and any headers the launch's provider takes; `api`, the wire it speaks (pi's proxy policy and client follow it; a CLI
    *  harness speaks its own, AdapterFacts.wire). Absent: Anthropic's Messages. */
-  readonly provider: { readonly api?: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key" };
+  readonly provider: { readonly api?: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly watch?: KeyWatch };
   /** The price of a request's usage, for the proxy's booking (the runner's one ledger). */
   readonly price?: (model: string, usage: never) => number | null;
   /** Where a CLI session keeps its private directory (its HOME and the CLI's own files), one per session key. */
@@ -58,7 +59,7 @@ export function piOptionsOf(launch: HarnessLaunch, extra: Readonly<Record<string
   return {
     run: launch.run,
     model: launch.model,
-    provider: { api: launch.provider.api ?? "anthropic-messages", origin: launch.provider.origin, credential: launch.provider.credential, ...(launch.provider.headers ? { headers: launch.provider.headers } : {}), ...(launch.provider.auth ? { auth: launch.provider.auth } : {}) },
+    provider: { api: launch.provider.api ?? "anthropic-messages", origin: launch.provider.origin, credential: launch.provider.credential, ...(launch.provider.headers ? { headers: launch.provider.headers } : {}), ...(launch.provider.auth ? { auth: launch.provider.auth } : {}), ...(launch.provider.watch ? { watch: launch.provider.watch } : {}) },
     ...(launch.price ? { price: launch.price } : {}),
     ...(launch.fetch ? { fetch: launch.fetch } : {}),
     ...(launch.local ? { stallMs: LOCAL_MODEL_STALL_MS } : {}),

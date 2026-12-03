@@ -19,9 +19,14 @@
 // part the provider would fetch (`fileData`, a URI) or one only its hosted code runner writes is refused, never trimmed.
 // Inline data is an image or nothing: each image is held, before the request leaves, at what Gemini bills it as by its
 // size (the kernel's image rule), never its bytes; audio, video, a PDF, whose bill no header bounds, are refused.
-// `generationConfig.maxOutputTokens` is clamped. Usage is read from the answer's last `usageMetadata`, by its place in the
+// `generationConfig.maxOutputTokens` is clamped, and thinking goes at a level the gateway meters (a budget or MINIMAL as
+// LOW: THINKING_LEVELS). Usage is read from the answer's last `usageMetadata`, by its place in the
 // answer (a long stream's last chunk walked back from its end), never from a function call's arguments: the prompt, less what the provider read from its cache, as input; the answer and its
 // thoughts as output.
+//
+// Behind a gateway (a bearer key), each request leaves with the text it sends as `input` too (gatewayInputOf): LiteLLM's
+// budget reservation counts a request's prompt from it, and drops it before it builds Gemini's request. A gateway's
+// refusal for a spent key budget (`budget_exceeded`) ends the run in its own words (gatewayFinal).
 //
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
@@ -45,6 +50,11 @@ const PART_KEYS: ReadonlySet<string> = new Set(["text", "thought", "thoughtSigna
 const RESPONSE_PART_KEYS: ReadonlySet<string> = new Set(["inlineData"]);
 /** The answer's finish reasons that are the provider's content filter. */
 const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"]);
+/** The thinking levels a request leaves with: the ones a gateway answers on Gemini 4 natively, with the usage it billed.
+ *  On a thinking budget, or at MINIMAL, it answers by a translation that reports every token count as 0 (measured on
+ *  `gemini-4-neon`), so a request asking either goes at LOW: agy asks a budget on its title call and MINIMAL on the call
+ *  that rates a command. */
+const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 /** The tokens a request keeps for its answer when its output is limited. */
 const ANSWER_TOKENS_LEAST = 1024;
 
@@ -159,14 +169,33 @@ export function limitGeminiOutput(body: Record<string, unknown>, max: number): R
   return { ...body, generationConfig: out };
 }
 
-/** The body the provider gets: checked, its output clamped. The model is the route's (the path's), never the body's. */
+/** `body` with its thinking asked as a level the gateway meters (THINKING_LEVELS): a budget dropped, the level kept
+ *  beside it, else LOW; MINIMAL sent as LOW. A level it does not know is refused. */
+function meteredThinking(body: Record<string, unknown>): Record<string, unknown> {
+  const config = body.generationConfig;
+  if (config === undefined) return body;
+  if (!isPlain(config)) return refuse(400, "generationConfig must be an object");
+  const thinking = config.thinkingConfig;
+  if (thinking === undefined) return body;
+  if (!isPlain(thinking)) return refuse(400, "generationConfig.thinkingConfig must be an object");
+  const { thinkingBudget, thinkingLevel, ...rest } = thinking;
+  if (thinkingLevel !== undefined && typeof thinkingLevel !== "string") return refuse(400, "thinkingLevel must be a string");
+  const asked = thinkingLevel?.toUpperCase();
+  if (asked !== undefined && asked !== "MINIMAL" && !THINKING_LEVELS.has(asked)) return refuse(400, `thinkingLevel ${JSON.stringify(thinkingLevel).slice(0, 40)} is not one this session sends`);
+  if (asked === undefined && thinkingBudget === undefined) return body;
+  const level = asked === undefined || asked === "MINIMAL" ? "LOW" : asked;
+  return { ...body, generationConfig: { ...config, thinkingConfig: { ...rest, thinkingLevel: level } } };
+}
+
+/** The body the provider gets: checked, its thinking at a metered level, its output clamped. The model is the route's
+ *  (the path's), never the body's. */
 export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record<string, unknown> {
   if (!isPlain(body)) return refuse(400, "the body is not an object");
   for (const key of Object.keys(body)) if (!BODY_KEYS.has(key)) refuse(403, "generateContent: a key outside the API's own client-side ones is not allowed");
   if (!Array.isArray(body.contents)) refuse(400, "contents must be a list");
   for (const content of body.contents as unknown[]) parts(content, "a content");
   parts(body.systemInstruction, "systemInstruction");
-  let out: Record<string, unknown> = body;
+  let out: Record<string, unknown> = meteredThinking(body);
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools)) refuse(400, "tools must be a list");
     const ours = new Set(options.tools.map((name) => agyToolName(name, options.server)));
@@ -180,7 +209,7 @@ export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record
       // agy's own tools are never offered: only ours, by the name agy gives them at this start.
       kept.push(...(declared as unknown[]).filter((d) => isPlain(d) && typeof d.name === "string" && ours.has(d.name)));
     }
-    const { tools: _offered, ...rest } = body;
+    const { tools: _offered, ...rest } = out;
     // None of ours left: the request offers no tool, and function calling is off, so the model calls none.
     out = kept.length ? { ...rest, tools: [{ functionDeclarations: kept }] } : { ...rest, toolConfig: { functionCallingConfig: { mode: "NONE" } } };
   }
@@ -323,14 +352,17 @@ function answerFields(text: string): AnswerFields {
 }
 
 /** The usage an answer reports: its last `usageMetadata`, once a candidate said why it finished (or the prompt was
- *  blocked). Input is the prompt less the tokens read from the provider's cache; output is the answer and its thoughts. */
+ *  blocked), and only when it counts the prompt. Input is the prompt less the tokens read from the provider's cache;
+ *  output is the answer and its thoughts. */
 export function geminiUsage(text: string): ProxyUsage | undefined {
   const fields = answerFields(text);
   if (fields.finish === undefined && !fields.blocked) return undefined;
   const usage = fields.usage;
   if (!usage) return undefined;
+  // A request always has a prompt: a usage counting none (a gateway's translation writes every count as 0) counted
+  // nothing, and the request's cost is unknown, never $0.
   const prompt = tokenCount(usage.promptTokenCount);
-  if (prompt === undefined) return undefined;
+  if (prompt === undefined || prompt === 0) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
   const thoughts = tokenCount(usage.thoughtsTokenCount) ?? 0;
   const answer = tokenCount(usage.candidatesTokenCount) ?? 0;
@@ -362,6 +394,53 @@ function addNote(body: Record<string, unknown>, text: string): Record<string, un
   return { ...body, contents: [...contents, { role: "user", parts: [note] }] };
 }
 
+/** The text a request sends, for a gateway's budget reservation to count (the policy's `gatewayFields`, as `input`): its
+ *  system instruction's and contents' text, their function calls and responses, and the tools it offers, as JSON. Not an
+ *  image's bytes (Gemini bills an image by its size, a few hundred tokens, never its bytes) nor a thought's signature,
+ *  which no tokenizer counts as the prompt.
+ *
+ *  LiteLLM (1.106.12, the gateway's) holds each request's worst case against its key before the request runs, its input
+ *  counted from `messages`, `prompt` or `input` alone. A native Gemini body has none of them (`contents`), so it holds the
+ *  model's whole context window as input: 1,048,576 tokens, $3.46 on gemini-4-neon, more than a run key's budget, which
+ *  the hold then takes whole, so agy's next request, or its side call beside the turn, is refused (`budget_exceeded`).
+ *  The gateway builds Gemini's request from the API's own fields and drops `input`: Gemini reads, and bills, the request
+ *  as it was. */
+export function gatewayInputOf(body: Record<string, unknown>): string {
+  const out: string[] = [];
+  const contents = [body.systemInstruction, ...(Array.isArray(body.contents) ? body.contents : [])];
+  for (const content of contents) {
+    if (!isPlain(content) || !Array.isArray(content.parts)) continue;
+    for (const part of content.parts as unknown[]) {
+      if (!isPlain(part)) continue;
+      if (typeof part.text === "string") out.push(part.text);
+      if (isPlain(part.functionCall)) out.push(JSON.stringify(part.functionCall));
+      if (isPlain(part.functionResponse)) {
+        const { parts: _media, ...response } = part.functionResponse;
+        out.push(JSON.stringify(response));
+      }
+    }
+  }
+  if (body.tools !== undefined) out.push(JSON.stringify(body.tools));
+  return out.join("\n");
+}
+
+/** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
+ *  No retry mends it while the run's requests hold the key, and agy would write the error up as its answer. Only on the
+ *  turn's own request: a side call (a title) refused beside a turn whose hold took most of the key goes to agy as it came,
+ *  and agy finishes its turn without it; a key that is spent ends the run on the turn's next request. */
+export function gatewayFinal(status: number, text: string, request: { answering: boolean } = { answering: true }): { message: string; code: string } | undefined {
+  if (!request.answering) return undefined;
+  if (status < 400 || status >= 500) return undefined;
+  let error: unknown;
+  try {
+    error = (JSON.parse(text) as Record<string, unknown> | null)?.error;
+  } catch {
+    return undefined;
+  }
+  if (!isPlain(error) || error.type !== "budget_exceeded") return undefined;
+  return { message: "The model gateway refused the run's request: the run's model budget there is spent.", code: "model_budget_spent" };
+}
+
 /** agy's provider policy for one session. */
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
@@ -383,6 +462,8 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     usageOf: geminiUsage,
     filtered,
     cut,
+    // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
+    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
   };
 }
 

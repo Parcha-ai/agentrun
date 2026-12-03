@@ -295,7 +295,7 @@ test("the build stage builds the workspace from the checkout without the console
   assert.deepEqual(await allowlist(), ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages", "scripts"], "the allowlist, less apps/console");
   assert.deepEqual(contextCopies(build), ["tsconfig.base.json ./", "scripts scripts", "packages packages"], "the stage copies the allowlist's entries the deps stage does not hold, and not the console");
   // The root's build script, less the console's step: the console's stage ran that.
-  assert.equal(JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")).scripts.build, "node scripts/check-node.mjs && node scripts/build-console.mjs && node scripts/build-workspaces.mjs", "the root's build: when it changes, change the build stage with it");
+  assert.equal(JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")).scripts.build, "node scripts/check-node.mjs && node scripts/build-workspaces.mjs --console", "the root's build: when it changes, change the build stage with it");
   const at = (text) => build.indexOf(text);
   const built = at("\nRUN node scripts/check-node.mjs && node scripts/build-workspaces.mjs \\\n");
   const consoleIn = at("\nCOPY --from=console /src/apps/console/dist apps/console/dist\n");

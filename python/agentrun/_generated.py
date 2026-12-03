@@ -256,6 +256,7 @@ __all__ = [
     "DefinitionInputToolSettingsEmailRead",
     "DefinitionInputToolSettingsEmailSearch",
     "DefinitionInputToolSettingsEmailSend",
+    "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
     "DefinitionInputToolSettingsOpenrouter",
@@ -291,6 +292,7 @@ __all__ = [
     "DefinitionToolSettingsEmailRead",
     "DefinitionToolSettingsEmailSearch",
     "DefinitionToolSettingsEmailSend",
+    "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
     "DefinitionToolSettingsOpenrouter",
@@ -865,6 +867,7 @@ __all__ = [
     "ListToolKeysResponseKeysItemCheck2",
     "ListToolKeysResponseKeysItemCheck3",
     "ListToolKeysResponseKeysItemFieldsItem",
+    "ListToolKeysResponseKeysItemRunRefusal",
     "ListToolKeysResponseReenter",
     "ListTriggerFiringsResponse",
     "ListTriggerFiringsResponseFiringsItem",
@@ -969,6 +972,7 @@ __all__ = [
     "PutToolSettingsBodyEmailRead",
     "PutToolSettingsBodyEmailSearch",
     "PutToolSettingsBodyEmailSend",
+    "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
     "PutToolSettingsBodyOpenrouter",
@@ -1710,6 +1714,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     web_fetch: DefinitionToolSettingsWebFetch
     web_search: DefinitionToolSettingsWebSearch
     web_save: DefinitionToolSettingsWebSave
+    fal: DefinitionToolSettingsFal
     email_search: DefinitionToolSettingsEmailSearch
     email_read: DefinitionToolSettingsEmailRead
     email_draft: DefinitionToolSettingsEmailDraft
@@ -1762,6 +1767,11 @@ class DefinitionToolSettingsWebSearch(TypedDict, total=False):
 
 class DefinitionToolSettingsWebSave(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionToolSettingsFal(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+    models: dict[str, float]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -2225,6 +2235,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     web_fetch: DefinitionInputToolSettingsWebFetch
     web_search: DefinitionInputToolSettingsWebSearch
     web_save: DefinitionInputToolSettingsWebSave
+    fal: DefinitionInputToolSettingsFal
     email_search: DefinitionInputToolSettingsEmailSearch
     email_read: DefinitionInputToolSettingsEmailRead
     email_draft: DefinitionInputToolSettingsEmailDraft
@@ -2277,6 +2288,11 @@ class DefinitionInputToolSettingsWebSearch(TypedDict, total=False):
 
 class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionInputToolSettingsFal(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+    models: dict[str, float]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -3816,7 +3832,7 @@ class RunError(_RunErrorRequired, total=False):
     limit: Literal["usd", "requests"]
 
 
-RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\", \"harness_not_allowed\", \"code_nodes_off\"]"
+RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\", \"harness_not_allowed\", \"code_nodes_off\", \"code_node_failed\"]"
 
 
 NextAction: TypeAlias = "RequestAction | PersonAction"
@@ -8877,6 +8893,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
     absorbed: Literal["create_race"]
+    on_model_key: Literal[True]
     so_far_usd: float
     unpriced: int
     upper_bound: Literal[True]
@@ -9198,6 +9215,7 @@ class Features(_FeaturesRequired, total=False):
     api_keys: FeaturesApiKeys
     slack: FeaturesSlack
     triggers: FeaturesTriggers
+    launch_hook: bool
     sdk_runs: FeaturesSdkRuns
 
 
@@ -9386,9 +9404,13 @@ class LimitsMaxCostUsd(TypedDict):
 Usd: TypeAlias = "float"
 
 
-class CapabilitiesBudgets(TypedDict):
+class _CapabilitiesBudgetsRequired(TypedDict):
     limits: bool
     allowances: bool
+
+
+class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    tool_providers: list[str]
 
 
 class CapabilitiesLearningModel(TypedDict):
@@ -9412,6 +9434,9 @@ class _CapabilitiesLearningRequired(TypedDict):
 
 class CapabilitiesLearning(_CapabilitiesLearningRequired, total=False):
     approve_needs: Literal["password"]
+    kept: bool
+    judged_by: Literal["host"] | None
+    not_kept: Literal["no_launch_hook"]
 
 
 class _CapabilitiesPlacesRequired(TypedDict):
@@ -10459,6 +10484,7 @@ class ListToolKeysResponseKeysItem(TypedDict):
     fields: list[ListToolKeysResponseKeysItemFieldsItem]
     secrets: list[SecretMeta]
     check: ListToolKeysResponseKeysItemCheck1 | ListToolKeysResponseKeysItemCheck2 | ListToolKeysResponseKeysItemCheck3 | None
+    run_refusal: ListToolKeysResponseKeysItemRunRefusal | None
 
 
 class _ListToolKeysResponseKeysItemFieldsItemRequired(TypedDict):
@@ -10489,6 +10515,14 @@ class _ListToolKeysResponseKeysItemCheck3Required(TypedDict):
 
 class ListToolKeysResponseKeysItemCheck3(_ListToolKeysResponseKeysItemCheck3Required, total=False):
     at: str
+
+
+class ListToolKeysResponseKeysItemRunRefusal(TypedDict):
+    kind: Literal["refused", "no_credit"]
+    status: int
+    words: str
+    at: str
+    run_id: str
 
 
 class ListToolKeysResponseReenter(TypedDict):
@@ -10539,6 +10573,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     web_fetch: PutToolSettingsBodyWebFetch
     web_search: PutToolSettingsBodyWebSearch
     web_save: PutToolSettingsBodyWebSave
+    fal: PutToolSettingsBodyFal
     email_search: PutToolSettingsBodyEmailSearch
     email_read: PutToolSettingsBodyEmailRead
     email_draft: PutToolSettingsBodyEmailDraft
@@ -10587,6 +10622,10 @@ class PutToolSettingsBodyWebSearch(TypedDict, total=False):
 
 
 class PutToolSettingsBodyWebSave(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 

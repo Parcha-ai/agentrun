@@ -33,6 +33,7 @@ import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARN
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
 import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { captureCrash } from "../sentry.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
@@ -59,12 +60,14 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import type { LoopFactory } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
+import { keyRefusalsWriter } from "../key-refusals.js";
 import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
 import { sweepEndedScratch } from "./scratch-sweep.js";
 import { runCensus } from "../run-census.js";
 import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
+import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
@@ -174,8 +177,10 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
  *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
  *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
  *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
- *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_");
+ *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. And every Sentry
+ *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
+ *  operator's project. */
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name
@@ -239,6 +244,8 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // A run's log lines (a sweep that failed) on the runner's stderr, as its
     // warnings are.
     log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
+    // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
+    keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, (line) => errLine(`agentrun-serve runner: ${line}`)),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
@@ -644,10 +651,17 @@ export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & 
  *  next epoch, and the fence refuses the dead loop's late writes. The line is written to stderr synchronously
  *  (writeSync), so a pipe's slow reader still gets the whole stack before the exit. Exported for its test. */
 export function lastResort(name: string, write: (line: string) => void = (line) => void writeSync(2, line), exit: (code: number) => void = (code) => process.exit(code)): (reason: unknown) => void {
+  // With SENTRY_DSN set, the error is a fatal issue first (sentry.ts captureCrash), and the exit waits for it at most
+  // SENTRY_FLUSH_MS; a second error in that wait is said, and waits for the same exit. With none, the exit is at once.
+  let reporting = false;
   return (reason) => {
     const said = reason instanceof Error ? (reason.stack ?? `${reason.name}: ${reason.message}`) : String(reason);
     write(`agentrun-serve runner: Runner ${name}: an error nothing handled, so the runner exits (its claims lapse, and are taken back): ${said}\n`);
-    exit(1);
+    if (reporting) return;
+    const reported = captureCrash(reason, { runner: name });
+    if (!reported) return exit(1);
+    reporting = true;
+    void reported.finally(() => exit(1));
   };
 }
 
@@ -742,7 +756,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // the login's folder (claude-login-token.ts sayLoginRunner), for a runner whose runs are users of their own to read.
   sayLoginRunner(args.dataDir, runnerOf, isolation.kind === "uid" ? "uid" : "process");
   // The last resort, in this process only (never the library, the server's CLI or the runner beside a server): an error
-  // nothing handled is said with its stack, and the process exits 1 at once (lastResort: crashing is the safe failure).
+  // nothing handled is said with its stack, and the process exits 1 (lastResort: crashing is the safe failure), at once,
+  // or with SENTRY_DSN set once its issue is sent, within SENTRY_FLUSH_MS. The server's CLI adds its own only with a DSN.
   const fatal = lastResort(runnerOf);
   process.on("unhandledRejection", fatal);
   process.on("uncaughtException", fatal);
@@ -772,12 +787,15 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       janitor: true,
       onEvent: (event) => {
         // Off the event loop when stdout or stderr is a file (line-out.ts): a disk that stalls never holds its renews.
-        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "");
+        // Each a log record too (line-out.ts): an error at `error`, a refusal and a lost claim at `warn`.
+        // A line of a run (beside.ts eventRun) is in the run's trace, its run named, whether or not its words have a field.
+        const run = eventRun(event);
+        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "", event.type === "error" ? "error" : "warn", run);
         const line = said(runnerOf, event);
-        if (line) outLine(line);
+        if (line) outLine(line, event.type === "claim-lost" ? "warn" : "info", run);
         // Its metric line beside it (runner-metrics.ts): claims, hand-backs by cause, the drain.
         const metric = metricLine(runnerOf, event);
-        if (metric) outLine(metric);
+        if (metric) outLine(metric, "info", run);
       },
     });
   } catch (error) {
@@ -797,7 +815,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: outLine });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null) });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.

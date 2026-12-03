@@ -22,10 +22,12 @@ import { held, held as runnerSeam } from "./held.js";
 import { savedGatewayIn } from "../model-gateway.js";
 import type { HeldRedact } from "./redact.js";
 import { type HeldModelKey, noServerKeyWords, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
+import { withGatewayRunKey } from "../gateway-run-key.js";
 import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal.js";
 import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
+import { withFetchRun } from "../fetch-budget.js";
 
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
  *  them). Read from the store into a working environment, then scoped to the run below. */
@@ -103,6 +105,8 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   // in its place, and the run would hold a key its model never sends and lack the one it does.
   const scoped = launch.model && !needs.tiers ? { ...needs, model: `${launch.model.provider}/${launch.model.modelId}` } : needs;
   const env: NodeJS.ProcessEnv = { ...base };
+  // The claim's run, named for web_fetch's budget where its tools run in this process (fetch-budget.ts withFetchRun).
+  if (runId !== undefined) withFetchRun(env, runId);
   // The key of a gateway saved in the console (model-gateway.ts) stays on the run environment its model routes read, never
   // on the tools': it is read there by name alone (claimModelEnv), as a run's own model key is.
   const savedGateway = savedGatewayIn(deps.env ?? {});
@@ -422,6 +426,18 @@ export function holdRunKey(redact: HeldRedact, runKey: ClaimModelKey): void {
 export function layJevRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | undefined): NodeJS.ProcessEnv {
   const base = jevGatewayBase(env);
   if (runKey && base !== undefined && jevRoute(env) === "gateway" && new URL(base).origin === runKey.origin) withJevRunKey(env, () => runKey.key());
+  return env;
+}
+
+/** `env`, a claim's tool environment, with the run's own model key for a host tool that sends to the model gateway itself
+ *  (fal-gateway.ts): a reader of `runKey` (gateway-run-key.ts withGatewayRunKey), asked at each request, so a message's
+ *  new key is the next request's and no other claim's is ever read. Only where the key was handed for the gateway at
+ *  AGENT_MODEL_BASE_URL (runModelOrigin): a key handed for another origin, no gateway named, or no key holder (a run
+ *  that sends no model key) lays none, and the tool then refuses in words. Never a key the server holds, and never a
+ *  variable: a spawn, a sandbox or a harness's own environment never carries it. */
+export function layGatewayRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | undefined): NodeJS.ProcessEnv {
+  const origin = runModelOrigin(env);
+  if (runKey && origin !== undefined && origin === runKey.origin) withGatewayRunKey(env, () => runKey.key());
   return env;
 }
 

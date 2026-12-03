@@ -4,17 +4,22 @@ description: >-
   release publishes them: the build, the daemon, the fold, the source checks, verify:packages and verify:source. It leaves
   .release/ with the archives and their receipts, the folded changelogs under .release/changelog/, and the tree it built in
   .release/tree. Used by release.yml's verify job and by ci.yml's release-archives job in the merge queue, so both make the
-  archives the same way. Node and the repository's pnpm are set up by the caller. With prebuilt, .release/ already holds the
-  queue's verified archives: the checkout is still built, and when it packs every one of them byte for byte the checks and the
-  verification are the queue's and are skipped; otherwise those archives are dropped and this build is checked and verified.
+  archives the same way. Node and the repository's pnpm are set up by the caller. With find-prebuilt, once the checkout is built,
+  the merge queue's verified archives of its tree are looked for (scripts/release-prebuilt.mjs) and downloaded into .release/:
+  when this build packs every one of them byte for byte the checks and the verification are the queue's and are skipped;
+  otherwise those archives are dropped and this build is checked and verified.
 inputs:
   version:
     description: The release version the fold writes (a leading v, as in the tag, is dropped).
     required: true
-  prebuilt:
-    description: "'true' when .release/ holds the merge queue's archives of this tree (release.yml's verify job)."
+  find-prebuilt:
+    description: "'true' to look for the merge queue's archives of this tree once it is built (release.yml's verify job)."
     required: false
     default: 'false'
+  github-token:
+    description: The token that reads the merge queue's run and downloads its artifact (actions read), with find-prebuilt.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -43,11 +48,33 @@ runs:
       env:
         RELEASE_VERSION: ${{ inputs.version }}
       run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"
+    # A tag cut off main whose tree the merge queue's run of its parent cut, built and verified. The queue merges on the jobs main
+    # requires, and its release-archives job is not one, so it may still run: it is waited for, after this build and for no
+    # longer than this job's own checks and verification would take (3 minutes), so a late queue costs the release little.
+    # Anything else (no such run or artifact, a job that failed or still runs then, a lookup that fails) is prebuilt=false,
+    # and this build is checked and verified as before. Never a reason to stop the release.
+    - name: The archives the merge queue built for this tree, if it did
+      id: find
+      if: inputs.find-prebuilt == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: node scripts/release-prebuilt.mjs --wait-minutes 3
+    - name: Download the archives the merge queue built and verified
+      id: download
+      if: steps.find.outputs.prebuilt == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: ${{ steps.find.outputs.prebuilt-artifact }}
+        run-id: ${{ steps.find.outputs.prebuilt-run }}
+        github-token: ${{ inputs.github-token }}
+        path: .release
     # The queue's archives are taken only when this build, on this runner, packs each of them byte for byte; the queue checked and
     # verified those bytes. Otherwise they go, and this build is checked and verified here.
     - name: Match this build to the merge queue's archives
       id: match
-      if: inputs.prebuilt == 'true'
+      if: steps.download.outcome == 'success'
       shell: bash
       run: node scripts/release-prebuilt.mjs --match
     # Anything in .release/ that is not matched (a download that failed partway, or archives this build does not pack) goes.
@@ -56,35 +83,35 @@ runs:
       shell: bash
       run: rm -rf .release
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       run: node scripts/generate-author-contract.mjs --check
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       run: node scripts/check-typescript-floor.mjs
     # The Codex pins for every platform, not only this runner's (a wrong one refuses every Codex start on its platform):
     # each platform package at its pinned integrity, its binary and code-mode host hashed against the pins.
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       run: node scripts/check-codex-pins.mjs
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       run: node scripts/generate-schema.mjs --check
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       run: pnpm run export:source
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       run: node scripts/check-generated.mjs
     # --console: a server archive without the console and its notices stops the release. The dependency audit is report
     # only here (AGENTRUN_AUDIT=report): its advisories go into the release notes (the release-audit artifact), and a pull
     # request that changes the dependencies is where the audit blocks (ci.yml).
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       env:
         AGENTRUN_AUDIT: report
       run: pnpm run verify:packages --console
     - shell: bash
-      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      if: steps.match.outputs.matched != 'true'
       run: pnpm run verify:source
     # What the release needs besides the archives: the folded changelogs (the release notes, and release-preflight's check
     # that the tree is the tag plus the fold) and the tree these archives are of.

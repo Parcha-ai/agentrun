@@ -23,6 +23,8 @@ import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, type Provider, providerFor } from "../provider.js";
+import { type KeyHeard, type KeyWatch, keyWatchOf } from "../key-refusals.js";
+import { anthropicKeyIsServers } from "../run-model-key.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "../uncut-fetch.js";
 import { keepText, type Redact, runnerSecrets, secretRedactor } from "./redact.js";
 import { type EdgeAsks, responsesFetch } from "./responses-fetch.js";
@@ -47,7 +49,10 @@ export interface ModelRoute {
   /** `plan`: a ChatGPT plan's route (provider.ts billing "plan"), billed to the plan: no price, its rules on the wire.
    *  Whether its answers state what they cost is the proxy's to read from `origin` (statesUsageCost): OpenRouter's, or
    *  this route's own translation of one (ROUTE_ORIGIN). */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void> };
+  /** `key`: the server's own key the route sends (model.ts MODEL_KEYS' id), never a run's model key or a gateway's: what
+   *  its provider says of that key a run's proxy tells the runner (key-refusals.ts), through `watch` once the run's spec
+   *  gives it one (watchedRoute). */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch };
   readonly model: string;
   /** The model as the run names it (`provider/model-id`, chooseModel's): what the `llm` tool's answer says it ran on,
    *  never the session provider the runner reaches it through. */
@@ -135,7 +140,9 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   if (chosen.model.provider === "anthropic") {
     const origin = target.baseUrl ?? "https://api.anthropic.com";
     const headers = gatewayHeadersAt(env, origin);
-    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}) } };
+    // The server's own Anthropic key, unless the model gateway fills ANTHROPIC_API_KEY (a run's model key, or the gateway's).
+    const own = env.ANTHROPIC_API_KEY && anthropicKeyIsServers(env) ? { key: "anthropic" } : {};
+    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}), ...own } };
   }
   // A Claude model of serve's gateway (model.ts gatewayWire), for a caller that speaks Messages: the gateway itself, on
   // Messages, so the prompt cache marks pi-ai puts on the request reach it (provider.ts).
@@ -168,6 +175,13 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // Where pi-ai sends the translated requests (its model's baseUrl), for the run's trace: none under the faux model.
   const upstreamOrigin = target.provider !== FAUX_PROVIDER && target.baseUrl ? { upstreamOrigin: target.baseUrl } : {};
   return { ...route, ...heldOn(), ...(like ? { like } : {}), ...(local ? { local: true } : {}), ...upstreamOrigin, provider: { api: "anthropic-messages", origin: ROUTE_ORIGIN, credential: () => "model-route" }, fetch: messagesFetch(models as unknown as PiModels, target, redact ?? secretRedactor(runnerSecrets(env)), upstream, env) };
+}
+
+/** `route` whose proxies tell `heard` what its provider says of the server's own key it sends (`provider.key`: a refusal, or
+ *  a request taken; key-refusals.ts), else `route` as it is: a route on no server key of its own (a run's model key, the
+ *  gateway, a translation) is never watched. */
+export function watchedRoute<R extends { readonly provider: ModelRoute["provider"] }>(route: R, heard: KeyHeard | undefined): R {
+  return heard && route.provider.key ? { ...route, provider: { ...route.provider, watch: keyWatchOf(heard, route.provider.key) } } : route;
 }
 
 /** Whether pi-ai sends `target`'s requests to OpenRouter (pi-ai's own test, utils/openrouter-cost.js isOpenRouterModel). */

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
-import { artifactName, findPrebuilt, JOB, matchArchives } from './release-prebuilt.mjs';
+import { artifactName, findPrebuilt, JOB, matchArchives, waitMinutes } from './release-prebuilt.mjs';
 
 const PARENT = 'a'.repeat(40);
 const TREE = 'b'.repeat(40);
@@ -80,6 +80,17 @@ test('a job still running at the deadline, one that did not pass, or none at all
   }
   const none = async path => (path.includes('/jobs?') ? { jobs: [{ name: 'verify', status: 'completed', conclusion: 'success' }] } : fake().api(path));
   assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api: none, ...clock() }), { found: false, reason: `the merge queue run 1 of ${PARENT} has no ${JOB} job` });
+});
+
+test('the wait is 12 minutes unless --wait-minutes names one from 0 to 60', () => {
+  assert.equal(waitMinutes(['node', 'release-prebuilt.mjs']), 12);
+  assert.equal(waitMinutes(['node', 'release-prebuilt.mjs', '--wait-minutes', '3']), 3);
+  assert.equal(waitMinutes(['node', 'release-prebuilt.mjs', '--wait-minutes', '0']), 0);
+  assert.equal(waitMinutes(['node', 'release-prebuilt.mjs', '--wait-minutes', '60']), 60);
+  assert.equal(waitMinutes(['node', 'release-prebuilt.mjs', '--wait-minutes', '1.5']), 1.5);
+  for (const bad of [[], [''], ['-1'], ['61'], ['soon'], ['Infinity']]) {
+    assert.throws(() => waitMinutes(['node', 'release-prebuilt.mjs', '--wait-minutes', ...bad]), /--wait-minutes takes a number of minutes from 0 to 60/);
+  }
 });
 
 test('archives of another tree, or expired ones, are not this tag\'s', async () => {

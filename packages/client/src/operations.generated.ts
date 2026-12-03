@@ -231,6 +231,10 @@ export type DefinitionInput = {
     web_save?: {
       permission?: "allow" | "ask" | "deny";
     };
+    fal?: {
+      permission?: "allow" | "ask" | "deny";
+      models?: Record<string, number>;
+    };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
       scope?: "thread" | "mailbox";
@@ -644,7 +648,7 @@ export type RunError = {
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -1254,6 +1258,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    tool_providers?: Array<string>;
     allowances: boolean;
   };
   learning_model: {
@@ -1272,6 +1277,9 @@ export type Capabilities = {
     pending: true;
     approve: boolean;
     approve_needs?: "password";
+    kept?: boolean;
+    judged_by?: "host" | null;
+    not_kept?: "no_launch_hook";
   };
   places: {
     modes: Array<"runner" | "sandbox">;
@@ -1529,6 +1537,7 @@ export type Features = {
     };
     public_url?: boolean;
   };
+  launch_hook?: boolean;
   sdk_runs?: {
     started_at: boolean;
     title: boolean;
@@ -5633,6 +5642,7 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
     absorbed?: "create_race";
+    on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;
     unpriced?: number;
@@ -6526,6 +6536,13 @@ export type ListToolKeysResponse = {
       reason: string;
       at?: string;
     } | null;
+    run_refusal: {
+      kind: "refused" | "no_credit";
+      status: number;
+      words: string;
+      at: string;
+      run_id: string;
+    } | null;
   }>;
   reenter: {
     reason: "seal_key_changed" | "file_unreadable";
@@ -6581,6 +6598,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  fal?: {
     permission?: "allow" | "ask" | "deny";
   };
   email_search?: {

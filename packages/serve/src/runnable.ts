@@ -39,15 +39,14 @@ export type RevisionShape =
   | { kind: "workflow"; workflow: unknown; tools?: readonly string[]; harness?: string; place?: { mode: string; box?: string }; unnamed?: true; toolSettings?: ToolSettingsMap; approvals?: "never" };
 
 /** One thing that keeps a revision from running here. `host`: a setting of this host could fix it. `tool` (one it does
- *  not bind), `missing` (a bound tool's unset variables), `adapter`, `decision` (a decision provider's unset key), `codeNodes`
- *  (code nodes this server does not run), `shell` (a shell or executor call), `tier`, `harness`, `box` (the place's,
+ *  not bind), `missing` (a bound tool's unset variables), `adapter`, `decision` (a decision provider's unset key), `shell` (a shell or executor call), `tier`, `harness`, `box` (the place's,
  *  which this server does not have) and `denied` (a tool a workflow's call node calls that is set to deny) name it for a
  *  run's 409 details; `notGrantable` a tool no setup makes grantable (a known MCP meta tool, mcp-meta.ts), with why.
  *  `short`: a save's cap below what its model needs for one more step and an answer, a warning alone (cap-short.ts).
  *  `model`: an agentic revision's model is the blocker (no key for it, its harness refusing it or unavailable here for
  *  want of a model key alone, no price under a cap): a held run's create defers it to the run's start (server.ts
  *  runnable, computer-held.ts). */
-export type Blocker = InputIssue & { host: boolean; tool?: string; notGrantable?: { tool: string; reason: string }; missing?: { tool: string; vars: string[] }; adapter?: string; decision?: { provider: string; needs: string[] }; codeNodes?: true; shell?: true; tier?: string; harness?: string; box?: string; denied?: string; asks?: string; unpriced?: true; short?: true; model?: true };
+export type Blocker = InputIssue & { host: boolean; tool?: string; notGrantable?: { tool: string; reason: string }; missing?: { tool: string; vars: string[] }; adapter?: string; decision?: { provider: string; needs: string[] }; shell?: true; tier?: string; harness?: string; box?: string; denied?: string; asks?: string; unpriced?: true; short?: true; model?: true };
 
 /**
  * The model `harness` runs an agentic revision on here: `ref`, its own `provider/model-id`, or with none this host's
@@ -92,10 +91,6 @@ async function refusedBy(env: NodeJS.ProcessEnv, harness: string, model: ModelRe
 export const NOT_SET_UP = "not_set_up_here";
 /** How a capped run on a model with no price is made to run: the price, where AgentRun starts, or no cap. */
 const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead tokens) where AgentRun starts, or run without a spend cap.";
-
-/** Set to 1 (`--allow-code-nodes`), this server runs workflows' `code` nodes: in the run's process, through the DSL's
- *  `new Function` transform, which is no sandbox. Off by default. */
-export const CODE_NODES_ENV = "AGENTRUN_SERVE_CODE_NODES";
 
 /** The kind of an agentic `revision`'s computer setting when every tool that computer serves is set to deny under the
  *  server's tool `settings` (tool-gate.ts computerDenied), with its shell where `shellOf` puts it: a run of it never
@@ -311,10 +306,10 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     }
     out.push({ field: "definition.workflow", reason: "not_an_option", message: `${runs}; this workflow also needs ${adapter}.`, host: false, adapter });
   }
-  // `code` nodes run here (the DSL's pure transform) when the server allows them; a call through a shell or the executor never does.
+  // `code` nodes run here, each in an engine of its own (runner/code-wasm.ts); a call through a shell or the executor
+  // never does.
   const shells = nodes.some((node) => node.node === "call" && (node.via === "shell" || node.via === "executor"));
   if (requires.executableCode && shells) out.push({ field: "definition.workflow", reason: "not_an_option", message: `${runs}, code nodes and calls via tool; this workflow also calls a shell or the executor.`, host: false, shell: true });
-  else if (requires.executableCode && env[CODE_NODES_ENV] !== "1") out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This server runs no code nodes: start it with --allow-code-nodes (or ${CODE_NODES_ENV}=1) to run this workflow's.`, host: true, codeNodes: true });
   const named = workflowTools(nodes);
   for (const tool of named.nodes) {
     // A catalog tool is said once, by catalogGrant above.

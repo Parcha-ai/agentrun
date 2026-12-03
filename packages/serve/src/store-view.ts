@@ -19,7 +19,7 @@ import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
-import { CODE_NODES_OFF_CODE, codeNodesOffMessage } from "./runner/code-nodes-off.js";
+import { codeNodeEndOf } from "./runner/code-nodes-off.js";
 import { cutAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
@@ -59,7 +59,7 @@ import {
   windDownOf,
 } from "./run-view.js";
 import { reflects, type Reflect } from "./reflect-range.js";
-import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed } from "./run-usage.js";
+import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
@@ -69,7 +69,7 @@ import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
 import { wireName } from "./catalog.js";
 import { mcpToolName } from "./tool-names.js";
-import { nameMapOf, pinnedEffect, settingsKeyOf, shellToolOf } from "./tool-gate.js";
+import { heldAs, nameMapOf, pinnedEffect, settingsKeyOf, shellToolOf } from "./tool-gate.js";
 import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
@@ -226,9 +226,10 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   // A claim its runner refused for a harness it does not offer (harness-allow.ts notAllowedEnd): harness_not_allowed.
   const notAllowed = notAllowedEndMessage(summary);
   if (notAllowed !== undefined) return { code: HARNESS_NOT_ALLOWED, message: notAllowed, retryable: false };
-  // A workflow run whose runner runs no code nodes reached one (runner/code-nodes-off.ts): code_nodes_off, in its words.
-  const codeOff = codeNodesOffMessage(summary);
-  if (codeOff !== undefined) return { code: CODE_NODES_OFF_CODE, message: codeOff, retryable: false };
+  // A workflow run failed at a code node (runner/code-nodes-off.ts): code_node_failed where it stopped short of an
+  // outcome in its engine, code_nodes_off on a run that ended before every server ran them, each in its words.
+  const codeEnd = codeNodeEndOf(summary);
+  if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
   // An answer cut at the model's output limit, as the run's end kept it (EndData.stop): `details.reason` output_limit.
   return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT ? { details: { reason: OUTPUT_LIMIT } } : {}) };
@@ -732,7 +733,9 @@ function costOfView(run: StoreRun): Record<string, unknown> {
  *  and not there (an ended run's record no longer moves); and for an imported, native or SDK run, whose `usd` is its import's or its
  *  harness's own figure, with no booking of its paid tool calls (a native or SDK run never opens the paid-tools session),
  *  and for an unknown run. A browser a create race left running that the run never held is in none of it: its time is
- *  absorbed (run-usage.ts withoutAbsorbed), booked in `usd` and never billed. */
+ *  absorbed (run-usage.ts withoutAbsorbed), booked in `usd` and never billed. Nor is a charge sent on the run's own model
+ *  key (a fal job through the model gateway, run-usage.ts withoutModelKeyed): the gateway bills that key for it beside the
+ *  run's model requests, so it is in `usd` with them. */
 export async function toolsUsdOverStore(store: Store, runId: string): Promise<number | null> {
   return (await paidPartsOverStore(store, runId)).tools_usd;
 }
@@ -755,7 +758,9 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const absorbed_usd = await absorbedOfRecords(store, runId, records);
   if (!ended) return { tools_usd: null, absorbed_usd };
   const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT)) : new Set<string>();
-  const words = costWordsOf([bookedSpend(withoutAbsorbed(entries), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
+  // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
+  // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
+  const words = costWordsOf([bookedSpend(withoutModelKeyed(withoutAbsorbed(entries)), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
   return { tools_usd: words.upper_bound ? null : words.usd, absorbed_usd };
 }
 
@@ -1027,9 +1032,12 @@ async function toolQuotasRead(store: Store, runId: string, launch: RunLaunch, re
   for (const name of Object.keys(revision?.monidPin ?? {})) catalog.set(wireName(name), name);
   const harness = launch.harness ?? harnessOfBody((revision?.body ?? {}) as { harness?: string });
   const names = nameMapOf(harness, builtinHarness(harness)?.facts);
-  const covered = (i: number) => (recorded: string): boolean => {
+  // A call's settings keys as its gate asks it (RunGate.askedAs): a script's computer op by the tool its arguments hold it
+  // to (heldAs: bash for its shell, write or read for its files), any other by its own name's key.
+  const covered = (i: number) => (recorded: string, args: unknown): boolean => {
     const name = catalog.get(recorded) ?? recorded;
-    return quotaCovers(quotas[i]!, quotaKeysOf([name, shellToolOf(name) ?? settingsKeyOf(harness, name, names) ?? name]), pin ? pinnedEffect(pin, name) : undefined);
+    const asked = heldAs(name, args)?.tool ?? name;
+    return quotaCovers(quotas[i]!, quotaKeysOf([name, shellToolOf(asked) ?? settingsKeyOf(harness, asked, names) ?? asked]), pin ? pinnedEffect(pin, name) : undefined);
   };
   return quotasView(quotas, quotas.map((_, i) => {
     const calls = toolCalls(entries, covered(i));

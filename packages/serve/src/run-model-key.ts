@@ -47,6 +47,13 @@ function anthropicOnGateway(env: NodeJS.ProcessEnv, origin: string): boolean {
   }
 }
 
+/** Whether a model route's ANTHROPIC_API_KEY is the server's own Anthropic key (Settings → API Keys' Anthropic row): not
+ *  where ANTHROPIC_BASE_URL names the model gateway, where the gateway's key, or a run's own, fills it (runKeyNames). */
+export function anthropicKeyIsServers(env: NodeJS.ProcessEnv): boolean {
+  const origin = runModelOrigin(env);
+  return origin === undefined || !anthropicOnGateway(env, origin);
+}
+
 /** The variables a run's model key fills in a model route's env, for a gateway at `origin`: the gateway's key, and
  *  ANTHROPIC_API_KEY where ANTHROPIC_BASE_URL is that same gateway. */
 export function runKeyNames(env: NodeJS.ProcessEnv, origin: string): string[] {

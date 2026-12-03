@@ -1,6 +1,6 @@
 // A runner's metrics as log lines, in the server's one log format (print.ts logLine: `at=<ISO> event=<name> key=value`),
 // so a log-based metric counts them or reads a figure from them with no metrics server. Runner names, run ids, epochs,
-// causes and numbers only: never a prompt, a key, a path or a customer's word. Seven lines:
+// causes and numbers only: never a prompt, a key, a path or a customer's word. Nine lines:
 //
 // - `runner_claimed runner run epoch from`, one per claim; `took_over=1` when it took the run over from a runner whose
 //   lease ran out (`lost_runner`, that runner): the run's earlier runner died or lost its claim.
@@ -14,11 +14,21 @@
 // - `runner_gauge runner active slots rss_mib loop_delay_ms`, every RUNNER_GAUGE_EVERY_MS while the runner runs: the runs
 //   it holds, the most it holds at once, its process's resident memory, and the longest its event loop was held over the
 //   interval (its renews wait as long).
-// - `runner_census_failed runner run cause`, one per end that made no census (runner.ts census-failed: the error's code
-//   or name, or "timeout"): that end writes "unscanned" and the run's files are withheld after it. Any of these is worth
-//   an alert: a runner that can't count a run's files (its Archil key, its disk) fails every end the same way.
+// - `runner_census runner run ms files bytes capped`, one per census made: at a run's end, and with `retry=1` for the one
+//   retry after an end that made none, once it is written in the marker's place. `ms` how long it took, `files` and
+//   `bytes` what it read, `capped=1` when a cap cut the walk short (2,000 files, 64 MiB, a file past 256 KiB, a folder
+//   past the list's depth: run-census.ts CensusTally).
+// - `runner_census_failed runner run cause ms files bytes`, one per end that made no census (runner.ts census-failed: the
+//   error's code or name, "timeout", or "unscanned" / "uncovered" / "locked" when no count can be made over an earlier end's
+//   marker): that end writes "unscanned" and the run's files are withheld after it. `ms` how long the end waited,
+//   `files` and `bytes` what the count had read by then. Any of these is worth an alert: a runner that can't count a
+//   run's files (its Archil key, its disk) fails every end the same way.
+// - `runner_census_retry_failed runner run cause ms files bytes`, when that one retry made no census either or could not
+//   write it (`cause=moved`: a message or a later census replaced the marker first). Its own event, so the count of
+//   `runner_census_failed` stays one per end.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { logLine } from "../print.js";
+import { stepLine } from "../step-marks.js";
 import type { RunnerEvent } from "./runner.js";
 
 /** How often a runner says its gauge line. */
@@ -43,7 +53,14 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
     case "drained":
       return logLine("runner_drained", { runner, ms: event.ms, held: event.held, left: event.left });
     case "census-failed":
-      return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause });
+      return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes });
+    case "step":
+      // A run's step mark the runner says itself (step-marks.ts): the one step line every site says, no runner field.
+      return stepLine(event.runId, event.step, event.ms, event.fields, event.at);
+    case "census":
+      return logLine("runner_census", { runner, run: event.runId, ms: event.ms, files: event.files, bytes: event.bytes, capped: event.capped ? 1 : 0, ...(event.retry ? { retry: 1 } : {}) });
+    case "census-retry-failed":
+      return logLine("runner_census_retry_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes });
     default:
       return undefined;
   }

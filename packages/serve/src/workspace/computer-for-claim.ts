@@ -85,6 +85,7 @@ import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js"
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, storedFolder } from "./synced-folder.js";
 import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
+import { stepLine, stepMarks, stepNow } from "../step-marks.js";
 import type { Workspace } from "./workspace.js";
 
 /** What the claim knows of the run: its id, the claim's epoch, and where its computer setting is (the launch's own, else
@@ -707,11 +708,22 @@ async function providerLaunch(
   stop: (words: string) => Promise<void>,
 ): Promise<ProviderComputer & { releasedOlder: boolean }> {
   const { writes, entry, keptGone } = interval;
+  // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
+  // computer.vendor.<step>, under the provider's registry id.
+  const mark = stepMarks(claim.runId, log);
+  let at = stepNow();
   const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) })).length > 0;
+  if (!interval.olderGone) mark("computer.release_older", at);
   // Its first stretch held under the run's cap at what the create asks for, before anything is made: refused, nothing is.
+  at = stepNow();
   const ahead = await interval.meter?.before(entry, figuresOf(spec));
+  mark("computer.meter", at);
   // The claim is the request: a retry of this launch under the same epoch gets the computer it made, never a second.
-  const created = await provider.create(spec, { requestId: claimRequestId(claim), ...(signal ? { signal } : {}) });
+  const vendor = { vendor: entry };
+  const told = (step: string, ms: number) => log(stepLine(claim.runId, `computer.vendor.${step}`, ms, vendor));
+  at = stepNow();
+  const created = await provider.create(spec, { requestId: claimRequestId(claim), mark: told, ...(signal ? { signal } : {}) });
+  mark("computer.create", at, vendor);
   if (!created.ok) {
     void ahead?.drop();
     throw createRefusal(created.error, claim.runId, entry, log);
@@ -719,10 +731,14 @@ async function providerLaunch(
   const ref = { id: created.value.id, name: created.value.name };
   // What it was made with: its provider's figures where it said them, else what was asked. Metered from here.
   const figures = figuresOf(spec, created.value.resources);
+  at = stepNow();
   await writes.opened(entry, ref.id, claim.runId, interval.kind, figures);
+  mark("computer.interval", at);
   interval.meter?.start(entry, ref.id, figures, ahead);
   const ended = () => writes.ended(entry, ref.id);
+  at = stepNow();
   const connected = await provider.connect(ref);
+  mark("computer.connect", at, vendor);
   if (!connected.ok) {
     const released = await provider.release(ref, "delete").catch(() => undefined);
     if (released?.ok) await ended();
@@ -1320,7 +1336,9 @@ export async function computerForClaim(
     // registry, so a run of it unbuilt would be refused. The spec comes first, so a setting it refuses builds nothing. A
     // configuration that names its image starts from it, else the kind's default.
     const asked = deps.spec(entry, kind as Exclude<ComputerSettingKind, "none">, runOf(provider), configuration.image);
+    const at = stepNow();
     const ready = await readyImage(entry, provider, signal, deps.onImageWait);
+    stepMarks(launch.runId, tell.log)("computer.image", at, { vendor: entry.id });
     const image = ready ?? asked.image;
     if (image === undefined) throw ownWords(`${entry.label} names no image for its ${kind} computer and prepares none`);
     return { ...asked, image, labels: runLabels(launch.runId, launch.epoch), ...(gpu ? { gpu } : {}) };
@@ -1421,7 +1439,9 @@ export async function computerForClaim(
     })) === true;
     // An older claim's machine (its runner lost, a crash) goes now, as the launch would let it go: never left running for
     // a run that may make none.
+    const releaseAt = stepNow();
     const releasedOlder = (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes })).length > 0;
+    stepMarks(launch.runId, deps.log ?? stderrLog)("computer.release_older", releaseAt);
     if (releasedOlder || journalSays) replaced = { kind: "sandbox", folderKept: deps.mode === 2 && lazy.folder !== undefined };
     startedHere = true;
     /** What it was made with: a new one in place of a lost one is made from it. */
