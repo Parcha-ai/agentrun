@@ -8,12 +8,16 @@
 //   document, never the bytes written. The SDK keeps no response headers on its errors, so its calls have no
 //   Retry-After to read.
 // - noAnswerCode: a call Archil never answered, and the network code under it, for words that say so.
+// - answeredStatus: the HTTP status of a call Archil did answer, for words that carry it.
+// - archilSaid: a failed Archil call in serve's words, saying which of the two it was: no answer (noAnswerWords), or an
+//   answer that was an error, with its status (answeredWords).
 // - archilAgain: whether a write is worth another try. That is a call that got no answer (no HTTP status; a network code
 //   on it or its cause, or undici's "fetch failed"), or a 429 or 5xx after the SDK's own short retries. A 4xx is never
 //   tried again: Archil refused that write and would again.
 // - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs), and a write made
 //   again on those pauses until it lands, fails otherwise, or the next try would start past its deadline.
 import { isWorkspaceError } from "./workspace.js";
+import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
 import { ArchilDiskMissing } from "./archil-disk.js";
 
 /** The most characters of an error body archilAnswer keeps. */
@@ -59,6 +63,17 @@ function layerWords(layer: unknown): string {
 export function archilAnswer(error: unknown): string {
   const said = [...layers(error)].filter((layer) => !isWorkspaceError(layer)).map(layerWords);
   return said.length ? said.join(" <- ") : layerWords(error);
+}
+
+/** The HTTP status Archil answered a call with: the first one in the error or a cause under it. Undefined for a call it
+ *  never answered. */
+export function answeredStatus(error: unknown): number | undefined {
+  for (const layer of layers(error)) {
+    if (isWorkspaceError(layer)) continue;
+    const status = field(layer, "status") ?? field(layer, "statusCode");
+    if (typeof status === "number") return status;
+  }
+  return undefined;
 }
 
 /** For a call Archil never answered (no HTTP status anywhere in it; a network code, or undici's "fetch failed"): the
@@ -123,4 +138,23 @@ export async function writeAgain<T>(write: () => Promise<T>, { deadlineAt, ...ba
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
+}
+
+/** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
+ *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). */
+export const noAnswerWords = (code: string): string => `Archil didn't answer: the connection failed before any reply (${code}). Try again in a minute.`;
+
+/** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again. */
+export const answeredWords = (status: number): string => `Archil answered with an error (HTTP ${status}).${status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
+
+/** A failed Archil call sorted and said (provider-error-words.ts), with what Archil did in the words: a call it never
+ *  answered says so and how (noAnswerWords), and one it answered with a 5xx or a status no class names carries that
+ *  status (answeredWords). A refused key, a quota or a disk gone keep their own words, which say what to do. */
+export function archilSaid(error: unknown, at: Pick<ProviderAt, "provider" | "kind">): ProviderSaid {
+  const silent = noAnswerCode(error);
+  if (silent !== undefined) return { class: "down", words: noAnswerWords(silent) };
+  const missing = error instanceof ArchilDiskMissing;
+  const said = providerErrorWords(missing ? { code: "gone", message: error.message } : error, at);
+  const status = missing ? undefined : answeredStatus(error);
+  return status !== undefined && (said.class === "down" || said.class === "other") ? { class: said.class, words: answeredWords(status) } : said;
 }

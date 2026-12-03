@@ -58,8 +58,8 @@ import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
-import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, providerErrorWords, type ProviderTell } from "./provider-error-words.js";
-import { archilAnswer, noAnswerCode } from "./archil-again.js";
+import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
+import { archilAnswer, archilSaid } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -162,10 +162,6 @@ class FolderNotMade extends Error {
   }
 }
 
-/** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
- *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). */
-export const noAnswerWords = (code: string): string => `Archil didn't answer: the connection failed before any reply (${code}). Try again in a minute.`;
-
 /** Where the disk's failures are said: Archil's disk, the run's files (provider-error-words.ts). */
 const DISK_AT = { provider: "Archil", kind: "disk", site: "files" } as const;
 /** Where a workspace made with no run's tell (a test's, a tool's) logs Archil's words. */
@@ -195,7 +191,7 @@ class FolderHeld extends Error {
  *  about the agent's own path, and one too big for a call (413) TOO_LARGE. A folder another client held past the wait
  *  (FolderHeld) says so in serve's words, Archil's status and code in them, and Archil's own message goes to the runner
  *  log. Any other failure, a disk that is not there at Archil (UNAVAILABLE, never a file or folder that is not there, so
- *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (providerErrorWords), and
+ *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (archil-again.ts archilSaid), and
  *  all Archil answered (archil-again.ts archilAnswer) on one runner log line through `tell`. */
 function failed(error: unknown, path: string, what: string, tell: ProviderTell): WorkspaceError {
   if (error instanceof WorkspaceError) return error;
@@ -209,10 +205,8 @@ function failed(error: unknown, path: string, what: string, tell: ProviderTell):
   // Serve's words alone: Archil's own for a 404 add nothing the agent acts on, and name the disk's keys.
   if (status === 404 && !(error instanceof ArchilDiskMissing)) return new WorkspaceError("NOT_FOUND", `${show(path)} is not there (${what})`, at);
   if (status === 413 || (error as { code?: unknown })?.code === "EntityTooLarge") return new WorkspaceError("TOO_LARGE", `${what} ${show(path)}: more than the disk takes in one call`, at);
-  // A disk gone at Archil is the machine gone: its own words say so, and no status does.
-  // A call Archil never answered is said as one (noAnswerWords), never as an answer that was an error.
-  const silent = noAnswerCode(error);
-  const said = silent !== undefined ? { class: "down" as const, words: noAnswerWords(silent) } : providerErrorWords(error instanceof ArchilDiskMissing ? { code: "gone", message: error.message } : error, DISK_AT);
+  // A call Archil never answered is said as one, never as an answer that was an error; one it answered carries its status.
+  const said = archilSaid(error, DISK_AT);
   // The runner log gets all Archil answered (archil-again.ts archilAnswer): its status, code, request id and body, or
   // for a call that got no answer the cause under undici's "fetch failed".
   tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error)}`, tell.secrets));
@@ -756,7 +750,7 @@ class ArchilWorkspace implements Workspace {
           await this.#settle(rel, () => this.#disk.deleteObject(refused.key)).catch((error: unknown) => {
             if (error instanceof FolderHeld) throw error;
             // Archil's words for the file it kept go to the runner log; the agent reads how many, and serve's words.
-            const said = providerErrorWords(error, DISK_AT);
+            const said = archilSaid(error, DISK_AT);
             this.#tell.log(providerErrorLine(this.#tell.runId, DISK_AT.site, said.class, `remove ${show(refused.key)}: ${archilAnswer(error)}`, this.#tell.secrets));
             throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${errors.length} of ${files.length} files under ${show(rel)} were not removed: ${said.words}`, { path: rel, cause: error }));
           });

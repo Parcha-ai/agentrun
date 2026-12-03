@@ -5,7 +5,8 @@
 // - the runner log line of a failed write carries all Archil answered (workspace/archil-again.ts archilAnswer): its
 //   status, S3 code, request id and body, or for a call that got no answer the cause under undici's "fetch failed"
 //   with its code; and how long the call ran;
-// - a call Archil never answered says so ("Archil didn't answer ... (<code>)"), never "answered with an error";
+// - a call Archil never answered says so ("Archil didn't answer ... (<code>)"), never "answered with an error", and one it
+//   answered with an error carries the status ("Archil answered with an error (HTTP 503)");
 // - a write that got no answer, or a 429 or 5xx, is made again on a backoff (archilAgain, againAfter): a start's copy
 //   until its 45 s deadline, letting its copy slot go while it waits; an upload's write for UPLOAD_WRITE_BUDGET_MS. A 4xx
 //   is never tried again.
@@ -79,7 +80,7 @@ test("a write Archil refused logs all it answered on the runner log, under no ru
   const lines = runnerLines(t);
   const { disk } = await s3(t, () => ({ status: 400, body: invalidArgument }));
   const ws = archilWorkspace(disk, "files");
-  await assert.rejects(ws.write("f1/file.json", "{}"), (error) => error instanceof WorkspaceError && /Archil answered with an error/.test(error.message));
+  await assert.rejects(ws.write("f1/file.json", "{}"), (error) => error instanceof WorkspaceError && /: Archil answered with an error \(HTTP 400\)\. The server log has its answer\.$/.test(error.message));
   const line = lines.find((one) => one.includes("files: other:"));
   assert.ok(line, JSON.stringify(lines));
   assert.match(line, /run \(unknown\) files: other: write "f1\/file\.json": ArchilS3Error: S3 PutObject failed: 400 InvalidArgument/);
@@ -99,6 +100,19 @@ test("a write that got no answer says Archil didn't answer, with the cause's cod
   const line = lines.find((one) => one.startsWith("run r1 files: down:"));
   assert.ok(line, JSON.stringify(lines));
   assert.match(line, /write "inputs\/head-smoke3\.tar": TypeError: fetch failed \| after \d+ ms <- \w+: .* \| code [A-Z_]+/, "the cause under fetch failed, with its code, and how long it ran");
+  assert.equal(archilAgain(error), true);
+});
+
+test("a write Archil answered with a 5xx every time says Archil answered with an error, with the status, never that it didn't answer", async (t) => {
+  const lines = runnerLines(t);
+  const { disk, puts } = await s3(t, () => ({ status: 503, body: "<Error><Code>ServiceUnavailable</Code><Message>try later</Message></Error>" }));
+  const ws = archilWorkspace(disk, "runs/r1/work", { tell: { runId: "r1", log: (line) => lines.push(line) } });
+  const error = await ws.write("inputs/head-smoke3.tar", Buffer.alloc(1024, 0x61)).then(() => undefined, (failure) => failure);
+  assert.ok(error instanceof WorkspaceError, String(error));
+  assert.match(error.message, /: Archil answered with an error \(HTTP 503\)\. Try again in a minute\. The server log has its answer\.$/);
+  assert.doesNotMatch(error.message, /didn't answer|couldn't be reached/);
+  assert.equal(puts(), 4, "the SDK's own tries");
+  assert.ok(lines.some((one) => one.startsWith("run r1 files: down:") && one.includes("| status 503")), JSON.stringify(lines));
   assert.equal(archilAgain(error), true);
 });
 
@@ -213,7 +227,7 @@ test("a copy Archil refused with a 4xx is not tried again", async (t) => {
   runnerLines(t);
   const { files, failing, launch, putsOf } = await mode2(t);
   failing.fail = (key) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") ? invalidPart() : undefined);
-  await assert.rejects(files.place("run-400", "agent-400", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed" && /Archil answered with an error/.test(error.message));
+  await assert.rejects(files.place("run-400", "agent-400", launch()), (error) => error instanceof ApiError && error.code === "upstream_failed" && /Archil answered with an error \(HTTP 400\)/.test(error.message));
   assert.equal(putsOf("inputs/wheels/triton.whl.02.part"), 1, "one try");
 });
 
