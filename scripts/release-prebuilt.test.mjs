@@ -2,13 +2,11 @@
 // tag's one parent, once its release-archives job passed, named for the tag's tree; anything else builds them in the verify job.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { packPackage } from './pack-packages.mjs';
-import { artifactName, findPrebuilt, JOB, matchArchives, waitMinutes } from './release-prebuilt.mjs';
+import { artifactName, checkArchive, findPrebuilt, JOB, trustArchives, waitMinutes } from './release-prebuilt.mjs';
 
 const PARENT = 'a'.repeat(40);
 const TREE = 'b'.repeat(40);
@@ -102,7 +100,7 @@ test('archives of another tree, or expired ones, are not this tag\'s', async () 
   }
 });
 
-// The verify job's own build against the queue's archives (matchArchives): a checkout of packages a and b, the queue's .release/.
+// A checkout of packages a and b, with the queue's .release/ in it.
 function checkout(t, { receipt, archives } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'release-prebuilt-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -112,60 +110,63 @@ function checkout(t, { receipt, archives } = {}) {
     mkdirSync(join(root, 'packages', name), { recursive: true });
     writeFileSync(join(root, 'packages', name, 'package.json'), JSON.stringify({ name: `@x/${name}`, version: '1.0.0' }));
   }
-  mkdirSync(join(root, 'packages', 'docs'));
   mkdirSync(join(root, '.release', 'packages'), { recursive: true });
   const files = archives ?? { 'x-a-1.0.0.tgz': bytes.a, 'x-b-1.0.0.tgz': bytes.b };
   for (const [file, data] of Object.entries(files)) writeFileSync(join(root, '.release', 'packages', file), data);
   const listed = receipt !== undefined ? receipt : { status: 'passed', packages: [{ name: '@x/a', filename: 'x-a-1.0.0.tgz', sha256: sha(bytes.a) }, { name: '@x/b', filename: 'x-b-1.0.0.tgz', sha256: sha(bytes.b) }] };
   if (listed !== null) writeFileSync(join(root, '.release', 'verification.json'), JSON.stringify(listed));
-  const packed = [];
-  const pack = (here = bytes) => async directory => { packed.push(basename(directory)); return here[basename(directory)]; };
-  return { root, bytes, packed, pack };
+  return { root, bytes };
 }
 
-test('the queue\'s archives are taken when this build packs every one of them byte for byte', async t => {
-  const { root, packed, pack } = checkout(t);
-  assert.deepEqual(await matchArchives({ root, pack: pack() }), { matched: true });
-  assert.deepEqual(packed, ['a', 'b'], 'every package the receipt lists is packed here');
+// Before any build (trustArchives): the queue's archives are taken without one only when its receipt passed, names every package the
+// release publishes, each archive is the one it verified, and the tree it cut is this tag's. Anything else builds, as before.
+function queued(t, { tree = TREE, receipt, archives } = {}) {
+  const made = checkout(t, { receipt, archives });
+  if (tree !== null) writeFileSync(join(made.root, '.release', 'tree'), `${tree}\n`);
+  return made;
+}
+
+test('the queue\'s archives are taken before any build when its receipt passed, lists every release package, each archive is the one it verified, and its tree is the tag\'s', async t => {
+  const { root } = queued(t);
+  assert.deepEqual(trustArchives({ root, tree: TREE, packages: ['@x/a', '@x/b'] }), { trusted: true });
 });
 
-test('a package this build packs differently, or a queue archive that is not the one verified, is no match', async t => {
-  const one = checkout(t);
-  assert.deepEqual(await matchArchives({ root: one.root, pack: one.pack({ ...one.bytes, b: Buffer.from('built here') }) }), { matched: false, reason: '@x/b packed here differs from the queue\'s verified archive' });
-  const changed = checkout(t, { archives: { 'x-a-1.0.0.tgz': Buffer.from('archive of a'), 'x-b-1.0.0.tgz': Buffer.from('swapped') } });
-  assert.deepEqual(await matchArchives({ root: changed.root, pack: changed.pack() }), { matched: false, reason: 'the queue\'s archive of @x/b is not the one it verified' });
-  const gone = checkout(t, { archives: { 'x-a-1.0.0.tgz': Buffer.from('archive of a') } });
-  assert.deepEqual(await matchArchives({ root: gone.root, pack: gone.pack() }), { matched: false, reason: 'the queue\'s archive of @x/b is not the one it verified' });
-});
-
-test('no receipt, one that did not pass or lists nothing, or a package this checkout lacks, is no match, and nothing is packed', async t => {
-  for (const [receipt, reason] of [
-    [null, 'the queue\'s archives have no readable verification.json'],
-    [{ status: 'failed', packages: [{ name: '@x/a', filename: 'x-a-1.0.0.tgz', sha256: '0' }] }, 'the queue\'s verification did not pass'],
-    [{ status: 'passed', packages: [] }, 'the queue\'s verification did not pass'],
-    [{ status: 'passed', packages: [{ name: '@x/c', filename: 'x-c-1.0.0.tgz', sha256: '0' }] }, '@x/c is not a package of this checkout'],
+test('anything short of that builds, as before: another tree, no tree, a package missing, an archive swapped or gone, a receipt that did not pass', async t => {
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  for (const [setup, reason] of [
+    [{ tree: 'd'.repeat(40) }, `the queue cut the tree ${'d'.repeat(40)}, not this tag's ${TREE}`],
+    [{ tree: null }, 'the queue\'s archives say no tree'],
+    [{ receipt: { status: 'passed', packages: [{ name: '@x/a', filename: 'x-a-1.0.0.tgz', sha256: sha(Buffer.from('archive of a')) }] } }, 'the queue verified no archive of @x/b'],
+    [{ archives: { 'x-a-1.0.0.tgz': Buffer.from('archive of a'), 'x-b-1.0.0.tgz': Buffer.from('swapped') } }, 'the queue\'s archive of @x/b is not the one it verified'],
+    [{ archives: { 'x-a-1.0.0.tgz': Buffer.from('archive of a') } }, 'the queue\'s archive of @x/b is not the one it verified'],
+    [{ receipt: { status: 'failed', packages: [] } }, 'the queue\'s verification did not pass'],
+    [{ receipt: null }, 'the queue\'s archives have no readable verification.json'],
   ]) {
-    const { root, packed, pack } = checkout(t, { receipt });
-    assert.deepEqual(await matchArchives({ root, pack: pack() }), { matched: false, reason });
-    assert.deepEqual(packed, []);
+    const { root } = queued(t, setup);
+    assert.deepEqual(trustArchives({ root, tree: TREE, packages: ['@x/a', '@x/b'] }), { trusted: false, reason }, reason);
   }
 });
 
-/** A pack stage that lays other bytes than the package's own folder holds (fixtures/pack-stage.mjs). */
-const STAGER = fileURLToPath(new URL('./fixtures/pack-stage.mjs', import.meta.url));
+// At upload (checkArchive): the archive the publish step would upload is the one the plan names and the receipt verified, by sha256.
+function planned(t, { plan } = {}) {
+  const made = checkout(t);
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  const packages = plan ?? [{ name: '@x/a', directory: 'a', filename: 'x-a-1.0.0.tgz', sha256: sha(made.bytes.a) }, { name: '@x/b', directory: 'b', filename: 'x-b-1.0.0.tgz', sha256: sha(made.bytes.b) }];
+  writeFileSync(join(made.root, '.release', 'release-plan.json'), JSON.stringify({ status: 'passed', packages }));
+  return made;
+}
 
-test('a package with a pack stage is matched by the staged archive the queue verified, not by a pack of its own folder', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'release-prebuilt-staged-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const cwd = join(root, 'packages', 'staged');
-  mkdirSync(join(cwd, 'dist'), { recursive: true });
-  mkdirSync(join(cwd, 'scripts'));
-  writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: '@x/staged', version: '1.0.0', files: ['dist'] }));
-  writeFileSync(join(cwd, 'dist', 'index.js'), 'export const fixture = true;\n');
-  copyFileSync(STAGER, join(cwd, 'scripts', 'pack-stage.mjs'));
-  mkdirSync(join(root, '.release', 'packages'), { recursive: true });
-  const packed = await packPackage(root, 'staged', join(root, '.release', 'packages'));
-  const sha256 = createHash('sha256').update(readFileSync(join(root, '.release', 'packages', packed.filename))).digest('hex');
-  writeFileSync(join(root, '.release', 'verification.json'), JSON.stringify({ status: 'passed', packages: [{ name: '@x/staged', filename: packed.filename, sha256 }] }));
-  assert.deepEqual(await matchArchives({ root }), { matched: true });
+test('the archive a package would upload is the one the release verified: the plan\'s and the receipt\'s sha256 both', async t => {
+  const { root } = planned(t);
+  assert.equal(checkArchive({ root, directory: 'a' }), 'x-a-1.0.0.tgz');
+  writeFileSync(join(root, '.release', 'packages', 'x-b-1.0.0.tgz'), 'other bytes');
+  assert.throws(() => checkArchive({ root, directory: 'b' }), /The archive of @x\/b, x-b-1\.0\.0\.tgz, is not the one the release verified: sha256 [0-9a-f]{64}, verified [0-9a-f]{64}/);
+  assert.throws(() => checkArchive({ root, directory: 'c' }), /The release plan names no package c/);
+});
+
+test('a plan whose sha256 is not the receipt\'s is refused, whichever matches the file', async t => {
+  const { root } = planned(t, { plan: [{ name: '@x/a', directory: 'a', filename: 'x-a-1.0.0.tgz', sha256: '0'.repeat(64) }] });
+  assert.throws(() => checkArchive({ root, directory: 'a' }), /The archive of @x\/a, x-a-1\.0\.0\.tgz, is not the one the release verified/);
+  rmSync(join(root, '.release', 'verification.json'));
+  assert.throws(() => checkArchive({ root, directory: 'a' }), /ENOENT/);
 });
