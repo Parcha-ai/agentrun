@@ -1482,9 +1482,10 @@ export class HostedProvider implements ComputerProvider {
 	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user, baked, machine }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const { execMs } = this.#timeouts;
 		let at = performance.now();
-		// The machine as the vendor's create answered it, where it reads running as declared: no get. Else read while it starts.
+		// The machine as the vendor's create answered it, where it reads as declared (running, its labels): no get. Else read
+		// while it starts.
 		const answered = machine === undefined ? undefined : unpacked(this.host, machine);
-		const asAnswered = answered?.state === "running" && this.#machineDrift(answered, labels).length === 0;
+		const asAnswered = answered !== undefined && this.#machineDrift(answered, labels).length === 0;
 		const running = asAnswered ? ok(answered) : await this.#running(ref, signal);
 		if (!asAnswered) marked(mark, "running", at);
 		if (!running.ok) return running;

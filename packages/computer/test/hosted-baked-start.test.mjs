@@ -253,6 +253,69 @@ test("on a host whose names are unique, a second machine of the request the over
 	await provider.release(result, "delete");
 });
 
+test("on a host whose names are unique, a machine of the request listed only after the first convergence read is settled by the last, from the bridge's hello, before the answer", async () => {
+	let lists = 0;
+	let injected;
+	const { fake, provider } = setup({
+		answersMachine: true,
+		facts: { uniqueNames: true },
+		onStep: (step) => {
+			if (step !== "list") return;
+			const ours = [...fake.machines.values()].find((one) => one.request?.labels?.["agentrun.computer.name"] !== undefined && !one.deleted);
+			// The first read (from the vendor's answer) lists none; the next, the last, lists another instance's, older.
+			if (ours === undefined || ++lists !== 2) return;
+			injected = fake.add({ labels: ours.request.labels, image: ours.image });
+			injected.createdAt = new Date(0);
+			injected.daemon = { ...ours.daemon };
+			injected.init = { ...ours.init };
+		},
+	});
+	made(await provider.bakeImage("img"));
+	const result = made(await create(provider));
+	assert.notEqual(injected, undefined, "the last convergence read listed again");
+	assert.equal(result.id, injected.id, "the oldest is the request's computer");
+	const ours = [...fake.machines.values()].find((one) => one.request?.labels?.["agentrun.computer.name"] !== undefined && one.id !== injected.id);
+	assert.equal(ours.deleted, true, "this create's machine deleted");
+	await provider.release(result, "delete");
+});
+
+test("a create whose answer reads the machine still starting reads it until it runs: the answer stands for a get only where it reads as declared", async () => {
+	const { fake, provider } = setup({ answersMachine: true, facts: { uniqueNames: true }, starting: 2 });
+	made(await provider.bakeImage("img"));
+	fake.calls.length = 0;
+	const marks = [];
+	const ref = made(await create(provider, SPEC, (step) => marks.push(step)));
+	const names = fake.calls.map(([name]) => name);
+	assert.ok(names.includes("get"), `read while it starts: ${names.join(", ")}`);
+	assert.ok(marks.includes("running"), marks.join(", "));
+	await provider.release(ref, "delete");
+});
+
+test("the daemon's four reads go out with hello, before its answer: a hello held holds none of them", async () => {
+	let holding = false;
+	let done = false;
+	const during = [];
+	const { provider } = setup({
+		answersMachine: true,
+		facts: { uniqueNames: true },
+		onStep: (step) => {
+			if (holding) during.push(step);
+			if (step !== "hello" || holding || done) return;
+			holding = true;
+			return pause(150).then(() => {
+				holding = false;
+				done = true;
+			});
+		},
+	});
+	made(await provider.bakeImage("img"));
+	const ref = made(await create(provider));
+	assert.equal(done, true, "hello was held");
+	assert.ok(during.includes("files.read"), `sent while hello was held: ${during.join(", ")}`);
+	assert.ok(during.filter((step) => step === "files.stat").length >= 2, `sent while hello was held: ${during.join(", ")}`);
+	await provider.release(ref, "delete");
+});
+
 test("network none's tripwire on a computer from a built image: an outside address that answers deletes it, as ever", async () => {
 	const { fake, provider } = setup({ box: { reached: ["1.1.1.1:443"] } });
 	made(await provider.bakeImage("img"));
