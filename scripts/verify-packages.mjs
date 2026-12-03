@@ -26,6 +26,13 @@ const exec = promisify(execFile);
 // `--console`: the server's packed dist must carry the console it answers at "/" (apps/console, built before the server's
 // build, which copies it in). Its files are scanned like every packed file either way.
 const requireConsole = process.argv.includes('--console');
+// The run in two halves, for the merge queue, which keeps the archives before anything from the registry runs. `--pack-only`
+// packs and inspects every package, keeps the archives in .release/packages and lists them in .release/packed.json (status
+// 'packed'), and installs nothing. `--packed` takes those archives, each only at the sha256 packed.json lists, then installs and
+// smokes them and writes .release/verification.json, as one run with neither flag does.
+const packOnly = process.argv.includes('--pack-only');
+const fromPacked = process.argv.includes('--packed');
+assert.ok(!(packOnly && fromPacked), '--pack-only and --packed are the two halves of one run: pass one of them');
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const receiptDir = join(root, '.release');
 const [major, minor, patch] = process.versions.node.split('.').map(Number);
@@ -34,9 +41,35 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/(
 const receipt = { status: 'running', startedAt: new Date().toISOString(), node: process.version, packages: [], demos: [], checks: [], limitations: ['The content scan is heuristic, not proof of complete secret detection.', 'Smoke tests use fake adapters and prohibit networking; live provider behavior is verified separately.', 'License and publication ownership remain separate release decisions.'] };
 await mkdir(receiptDir, { recursive: true });
 await rm(join(receiptDir, 'typescript-diagnostics.txt'), { force: true });
-const writeReceipt = () => writeFile(join(receiptDir, 'verification.json'), JSON.stringify(receipt, null, 2) + '\n');
+const writeReceipt = () => writeFile(join(receiptDir, packOnly ? 'packed.json' : 'verification.json'), JSON.stringify(receipt, null, 2) + '\n');
 await writeReceipt();
 const temporary = await mkdtemp(join(tmpdir(), 'agentrun-package-check-'));
+/** The archives in .release/packages, as the publish step uploads them. */
+async function keepArchives(tarballs) {
+  await rm(join(receiptDir, 'packages'), { recursive: true, force: true });
+  await mkdir(join(receiptDir, 'packages'), { recursive: true });
+  for (const tarball of tarballs) await cp(tarball, join(receiptDir, 'packages', tarball.split('/').at(-1)));
+}
+/** `--packed`: the archives a `--pack-only` run kept, copied to `temporary` in PACKED_DIRECTORIES order, each only when its bytes
+ *  are the ones packed.json lists (sha256). Their inspection's checks and entries go into this receipt. */
+async function loadPacked() {
+  const kept = JSON.parse(await readFile(join(receiptDir, 'packed.json'), 'utf8'));
+  assert.equal(kept.status, 'packed', '.release/packed.json is not the receipt of a --pack-only run that finished');
+  assert.equal(kept.packages?.length, PACKED_DIRECTORIES.length, '.release/packed.json lists another set of packages');
+  const tarballs = [];
+  for (const [at, directory] of PACKED_DIRECTORIES.entries()) {
+    const { name, filename, sha256 } = kept.packages[at];
+    assert.equal(name, (await json(join(root, 'packages', directory, 'package.json'))).name, `.release/packed.json lists ${name} where packages/${directory} is`);
+    assert.ok(typeof filename === 'string' && /^[\w.-]+\.tgz$/.test(filename), `.release/packed.json names no archive file for ${name}`);
+    const tarball = join(temporary, filename);
+    await cp(join(receiptDir, 'packages', filename), tarball);
+    assert.equal(createHash('sha256').update(await readFile(tarball)).digest('hex'), sha256, `.release/packages/${filename} is not the archive .release/packed.json lists`);
+    tarballs.push(tarball);
+  }
+  receipt.packages = kept.packages;
+  receipt.checks.push(...kept.checks);
+  return tarballs;
+}
 async function run(command, args, cwd = root, allowFailure = false, commandEnv = env) {
   try { return { ...(await exec(command, args, { cwd, env: commandEnv, maxBuffer: 16 * 1024 * 1024, timeout: 180_000 })), exitCode: 0 }; }
   catch (error) {
@@ -224,7 +257,9 @@ const requiredFiles = {
   eve: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.mjs', 'package/dist/index.d.ts', 'package/dist/tools/index.mjs', 'package/dist/tools/index.d.ts', 'package/dist/extension/_manifest.json', 'package/dist/extension/extension.mjs', 'package/dist/extension/hooks/learning.mjs', 'package/dist/extension/instructions.mjs', 'package/dist/extension/tools/learned_workflow.mjs'],
 };
 
-try {
+/** Packs every published package into `temporary` and inspects each archive (paths, allowlist, secret scan, boundaries,
+ *  attribution), listing each in the receipt with its sha256. Nothing installed from the registry runs here. Returns the archives. */
+async function packAndInspect() {
   // JSON keeps the last of two equal keys, so a merge that leaves a key twice passes every later check.
   for (const entry of await readdir(join(root, 'packages'), { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -313,6 +348,14 @@ try {
   assert.ok(attributed.includes('@parcha/agentrun-harness-codex'), 'the Codex adapter is checked for its attribution');
   receipt.checks.push(`Boundary rules passed on every package; attribution rules for vercel-labs/durable-harness code passed: ${attributed.join(', ')}.`);
   receipt.checks.push('Archive paths, file allowlist, heuristic secret scan, and dependency boundary inspection passed.');
+  return tarballs;
+}
+
+/** Installs `tarballs` in clean consumers (no lockfile: dependencies resolve from the registry) and runs the smoke, the type
+ *  checks and the dependency audit there. This runs code from the registry, so the merge queue keeps the archives before it
+ *  (--pack-only, then --packed in a job of its own). */
+async function smoke(tarballs) {
+  const packageDirectories = PACKED_DIRECTORIES;
   const consumer = join(temporary, 'consumer');
   await mkdir(consumer);
   // The consumer has no lockfile, so the @earendil-works packages that an upstream @earendil-works package depends on by
@@ -709,11 +752,20 @@ try { console.log(JSON.stringify({ cliPath: verifyClaudeAgent({}).cliPath })); }
   assert.ok(installed.cliPath, `after "${missing.install}", the adapter's checks still fail: ${JSON.stringify(installed)}`);
   receipt.checks.push(`@parcha/agentrun-harness-claude without its SDK prints one install line ("${missing.install}"); run as printed in a clean consumer, it makes the adapter's pins pass.`);
   receipt.checks.push('Installed ESM imports, core execution, fake Jev/Pi adapters, and strict TypeScript consumer compilation passed.');
-  await rm(join(receiptDir, 'packages'), { recursive: true, force: true });
-  await mkdir(join(receiptDir, 'packages'), { recursive: true });
-  for (const tarball of tarballs) await cp(tarball, join(receiptDir, 'packages', tarball.split('/').at(-1)));
-  receipt.status = 'passed';
-  console.log('Clean consumer execution, declarations, and dependency audit passed. Receipt: .release/verification.json');
+}
+
+try {
+  const tarballs = fromPacked ? await loadPacked() : await packAndInspect();
+  if (packOnly) {
+    await keepArchives(tarballs);
+    receipt.status = 'packed';
+    console.log('Packed and inspected every package; the archives are in .release/packages. Receipt: .release/packed.json');
+  } else {
+    await smoke(tarballs);
+    if (!fromPacked) await keepArchives(tarballs);
+    receipt.status = 'passed';
+    console.log('Clean consumer execution, declarations, and dependency audit passed. Receipt: .release/verification.json');
+  }
 } catch (error) {
   receipt.status = 'failed';
   receipt.error = error instanceof Error ? error.message : 'Unknown verification failure';

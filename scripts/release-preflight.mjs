@@ -206,8 +206,11 @@ export async function checkReleaseTree(root, tag, version) {
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-/** `npmView` asks npm whether a package exists (default: the registry's own answer; a test hands in its own). */
-export async function releasePreflight(root, tag, { checkGit = true, npmView: view = npmView } = {}) {
+/** `npmView` asks npm whether a package exists (default: the registry's own answer; a test hands in its own). `queueVerified` is the
+ *  tag's tree when the archives in .release/ are the merge queue's of that tree, published as the queue verified them with no build
+ *  here (scripts/release-prebuilt.mjs --trust): there is no build to repack, so the tree the queue cut must be this one and each
+ *  archive's changelog the one this checkout folded. Every other check is the same. */
+export async function releasePreflight(root, tag, { checkGit = true, npmView: view = npmView, queueVerified } = {}) {
   const workspace = await json(join(root, 'package.json'));
   assert.match(workspace.version, /^\d+\.\d+\.\d+-beta\.\d+$/, 'Only an explicit beta version can be released');
   assert.equal(tag, `v${workspace.version}`, 'Tag must match the exact workspace version');
@@ -229,6 +232,12 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
     assert.equal(await command('git', ['rev-parse', `refs/tags/${tag}^{commit}`], root), commit, 'Release tag must identify the checked-out source');
     await checkReleaseTree(root, tag, workspace.version);
     if (process.env.GITHUB_ACTIONS === 'true') checkReleaseDispatch(tag, commit, process.env);
+  }
+  if (queueVerified !== undefined) {
+    let cut;
+    try { cut = (await readFile(join(root, '.release/tree'), 'utf8')).trim(); }
+    catch (error) { if (error.code === 'ENOENT') assert.fail('The merge queue\'s archives name no tree (.release/tree)'); throw error; }
+    assert.equal(cut, queueVerified, `The merge queue cut the tree ${cut}, not this tag's ${queueVerified}`);
   }
   const receipt = await json(join(root, '.release/verification.json'));
   assert.equal(receipt.status, 'passed', 'Clean package verification must pass first');
@@ -282,22 +291,32 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
       // A package in noticeAppendices may carry third-party notices after the repository's NOTICE, never instead of it; every other
       // package's packed NOTICE is the root NOTICE exactly.
       if (notice !== undefined) checkNotice(directory, await command('tar', ['-xOf', archive, 'package/NOTICE'], root), notice);
-      // Bind the checked source/build to the already verified bytes. Publish these exact archives, never a fresh pack.
-      const repacked = await packDirectory(join(root, 'packages', directory), temporary);
-      assert.equal(digest(await readFile(join(temporary, repacked.filename))), verified.sha256, 'Current package contents differ from the verified archive');
+      if (queueVerified !== undefined) {
+        // The queue packed these from this tree; the changelogs are the one part the fold writes on this runner.
+        if ((await command('tar', ['-tzf', archive], root)).split('\n').includes('package/CHANGELOG.md')) {
+          const folded = await readFile(join(root, 'packages', directory, 'CHANGELOG.md'), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+          assert.equal(folded?.trim(), (await command('tar', ['-xOf', archive, 'package/CHANGELOG.md'], root)).trim(), `${manifest.name}'s packed CHANGELOG.md is not this checkout's folded one`);
+        }
+      } else {
+        // Bind the checked source/build to the already verified bytes. Publish these exact archives, never a fresh pack.
+        const repacked = await packDirectory(join(root, 'packages', directory), temporary);
+        assert.equal(digest(await readFile(join(temporary, repacked.filename))), verified.sha256, 'Current package contents differ from the verified archive');
+      }
       packages.push({ name: manifest.name, version: manifest.version, directory, filename, sha256: verified.sha256, integrity: `sha512-${digest(bytes, 'sha512')}` });
     }
   } finally { await rm(temporary, { recursive: true, force: true }); }
-  return { status: 'passed', tag, commit, license: workspace.license, registry: 'https://registry.npmjs.org/', distTag: 'beta', packages };
+  return { status: 'passed', tag, commit, license: workspace.license, registry: 'https://registry.npmjs.org/', distTag: 'beta', ...(queueVerified !== undefined ? { queueVerified } : {}), packages };
 }
 
 if (isMain(import.meta)) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  assert.equal(process.argv.length, 4, 'Usage: node scripts/release-preflight.mjs --tag v0.1.0-beta.1');
-  assert.equal(process.argv[2], '--tag');
+  const usage = 'Usage: node scripts/release-preflight.mjs --tag v0.1.0-beta.1 [--queue-verified]';
+  assert.ok(process.argv.length === 4 || (process.argv.length === 5 && process.argv[4] === '--queue-verified'), usage);
+  assert.equal(process.argv[2], '--tag', usage);
   const output = join(root, '.release/release-plan.json');
   await rm(output, { force: true });
-  const result = await releasePreflight(root, process.argv[3]);
+  const queueVerified = process.argv[4] === '--queue-verified' ? await command('git', ['rev-parse', 'HEAD^{tree}'], root) : undefined;
+  const result = await releasePreflight(root, process.argv[3], { queueVerified });
   await mkdir(join(root, '.release'), { recursive: true });
   await writeFile(output, JSON.stringify(result, null, 2) + '\n');
   console.log(`Release preflight passed for ${result.tag} at ${result.commit}. Exact archive hashes: .release/release-plan.json`);

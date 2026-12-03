@@ -90,6 +90,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      attestations: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
@@ -118,14 +119,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci-gate.mjs
-      # The archives: this job builds the tag on this runner either way (.github/actions/release-archives). Once its build is done,
-      # the action looks for the merge queue's archives of this tree, waiting a little for the queue's job, which may still run
-      # (find-prebuilt). The queue's job runs on while this one builds, so only what is left of it is waited for. When they download, the action takes them
-      # if this build packs each one byte for byte, and skips the checks and the verification the queue ran on those bytes;
-      # else it drops them and checks and verifies its own build. An artifact that is gone (a re-run after its retention) is
-      # the second case, never a failure. Either way .release/ then holds the archives, their receipts and the tree, and the
-      # checkout holds the fold.
-      - name: Build the archives, and verify them unless they are the queue's
+      # The archives: first the merge queue's of this tree, waiting a little for the queue's job, which may still run (find-prebuilt).
+      # When each one is the archive the queue verified (sha256 against its receipt) and the queue cut this tree, the release
+      # publishes those bytes and nothing is built here (queue-verified); the dependencies are still installed, for the preflight. Otherwise, an artifact that is missing or gone (a re-run
+      # after its retention) included, they go and this job builds, checks and verifies the tag, never a failure. Either way
+      # .release/ then holds the archives, their receipts and the tree, and the checkout holds the fold.
+      - name: Take the queue's verified archives, or build and verify them
+        id: archives
         uses: ./.github/actions/release-archives
         with:
           version: ${{ inputs.tag }}
@@ -150,9 +150,12 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           overwrite: true
-      - run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"
+      # With the queue's archives there is no build here to repack: the preflight checks that the queue cut this tree and that the
+      # archives pack this checkout's folded changelogs instead (--queue-verified).
+      - run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG" ${QUEUE_VERIFIED:+--queue-verified}
         env:
           AGENTRUN_AUDIT: report
+          QUEUE_VERIFIED: ${{ steps.archives.outputs.queue-verified == 'true' && 'true' || '' }}
       # The archives, the release plan and the audit report, exactly as the checks above left them: the publish job publishes these
       # bytes and installs nothing.
       - name: Keep the verified archives for the publish job
@@ -254,6 +257,13 @@ jobs:
           check() {
             local package="$1" dir=".release/check/$1" status hosted tag picked line found=publish
             mkdir -p "$dir"
+            # The archive it would upload is the one the release verified: the file's sha256 is the receipt's and the release
+            # plan's (the merge queue's receipt, when the verify job took the queue's archives). Any other bytes stop the release
+            # before anything is published.
+            if ! node scripts/release-prebuilt.mjs --check-archive "$package" >> "$dir/log" 2>&1; then
+              stop_check "$dir" 1 "the archive check of $package stopped the release: $(tail -n 1 "$dir/log")"
+              return 0
+            fi
             # Exit 3 means an authoritative registry 404. Unknown failures and mismatched published bytes stop the release; they
             # never publish.
             if node scripts/verify-published.mjs --package "$package" --allow-absent >> "$dir/log" 2>&1; then
