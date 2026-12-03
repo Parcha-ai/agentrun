@@ -5,7 +5,8 @@ description: >-
   .release/ with the archives and their receipts, the folded changelogs under .release/changelog/, and the tree it built in
   .release/tree. Used by release.yml's verify job and by release-archives.yml's release-archives and release-smoke jobs in the
   merge queue, so both make the archives the same way. Node and the repository's pnpm are set up by the caller. The merge queue runs it in two
-  stages: pack (everything up to the packed and inspected archives, nothing from the registry run) and smoke (the clean consumer
+  stages: pack (everything up to the packed and inspected archives: the lockfile's packages, installed with no script, and nothing
+  resolved fresh from the registry) and smoke (the clean consumer
   installs and verify:source, on the archives the pack stage kept). With find-prebuilt, before anything is built, the merge
   queue's archives and smoke receipts of this tree are looked for (scripts/release-prebuilt.mjs) and downloaded: when each archive
   is the one the queue packed, signed and smoked (sha256, attestation), with this checkout's folded changelog, and the queue cut this tree, those are the
@@ -26,7 +27,7 @@ inputs:
   stage:
     description: >-
       'all' (the default) builds and verifies; the merge queue's 'pack' stops once the archives are packed and inspected, kept in
-      .release/ with packed.json, before anything from the registry runs; its 'smoke' takes those from .release/ and runs the
+      .release/ with packed.json, before anything resolved fresh from the registry runs; its 'smoke' takes those from .release/ and runs the
       clean consumer installs and verify:source on them, building nothing.
     required: false
     default: all
@@ -49,7 +50,7 @@ runs:
         RELEASE_VERSION: ${{ inputs.version }}
       run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"
     # A tag cut off main whose tree the merge queue's run of its parent cut, built and verified. The queue merges on the jobs main
-    # requires, and its release-archives and release-smoke jobs are not among them, so they may still run: they are waited for, for
+    # requires, and its release-archives, release-sign and release-smoke jobs are not among them, so they may still run: they are waited for, for
     # no longer than 3 minutes (in the releases measured the queue's one job had ended before the verify job started, but for one,
     # 21 s after; the smoke now starts once the archives are kept). Anything else (no such run or
     # artifact, a job that failed or still runs then, a lookup that fails) is prebuilt=false, and this checkout is built, checked
@@ -86,10 +87,11 @@ runs:
         run-id: ${{ steps.find.outputs.prebuilt-run }}
         github-token: ${{ inputs.github-token }}
         path: ${{ runner.temp }}/queue-receipts
-    # The queue's archives are the release's when its smoke passed, it and the pack list the same archives, every package the
-    # release publishes among them at this version, each archive is the one they list (sha256), release-archives signed each one,
-    # packed.json and the tree (gh attestation verify: release-archives.yml, at the tag's parent and the queue run's ref, on a
-    # GitHub-hosted runner), each packs this checkout's folded changelog, and the tree the queue cut is this one. The release
+    # The queue's archives are the release's when its smoke passed and kept all four receipts, each as the release reads it, it and the pack list the same archives, every package the
+    # release publishes among them at this version, each archive is the one they list (sha256), release-sign signed each one,
+    # packed.json and the tree (gh attestation verify against the queue run's own attestation, read once by its run id, one file at
+    # a time within 3 minutes in all, the count and time in the job summary: release-archives.yml, at the tag's parent and the
+    # queue run's ref, on a GitHub-hosted runner), each packs this checkout's folded changelog, and the tree the queue cut is this one. The release
     # publishes those bytes: nothing here is built, and the publish job checks each archive against the receipt again before it
     # uploads it.
     - name: Take the merge queue's archives if each is the one it packed, signed and smoked
@@ -98,6 +100,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        PREBUILT_RUN: ${{ steps.find.outputs.prebuilt-run }}
         PREBUILT_REF: ${{ steps.find.outputs.prebuilt-ref }}
       run: node scripts/release-prebuilt.mjs --trust "$RUNNER_TEMP/queue-receipts"
     # Anything in .release/ that is not trusted (a download that failed partway, or archives that are not the ones the queue
