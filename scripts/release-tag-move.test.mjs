@@ -82,8 +82,30 @@ test('npm refusing the add is the result: nothing is read or removed, and the su
   assert.match(result.said, /403 Forbidden/);
   const summary = moveSummary(result);
   assert.match(summary, /npm refused it \(E403\): the package's trusted publisher does not allow `npm dist-tag`\. Nothing was measured, and no tag moved\./);
-  const other = moveSummary(await tagMove({ name: NAME, version: VERSION, tag: TAG, ...world({ add: { code: 1, output: 'npm error code ETIMEDOUT' } }) }));
-  assert.match(other, /npm refused it \(failed\)/);
+});
+
+test('an add that failed without a refusal may still have landed: the tag is removed anyway, and the summary says how that went', async () => {
+  const w = world({ add: { code: 1, output: 'npm error code ETIMEDOUT' } });
+  const result = await tagMove({ name: NAME, version: VERSION, tag: TAG, ...w });
+  assert.equal(result.added, 'failed');
+  assert.deepEqual(w.events, [`npm dist-tag add ${NAME}@${VERSION} ${TAG}`, `npm dist-tag rm ${NAME} ${TAG}`], 'nothing read, the tag removed');
+  assert.equal(result.removed, 'removed');
+  assert.match(moveSummary(result), /npm refused it \(failed\)\. Nothing was measured\. The add may have gone through before it failed, so the probe tag was removed\./);
+  const stuck = await tagMove({ name: NAME, version: VERSION, tag: TAG, ...world({ add: { code: 1, output: 'npm error code ETIMEDOUT' }, rm: { code: 1, output: 'npm error code ETIMEDOUT' } }) });
+  assert.match(moveSummary(stuck), /`npm dist-tag rm @scope\/launcher probe-77-1` failed too \(failed\) \(the tag may never have been added\): `npm dist-tag ls @scope\/launcher` shows whether it is there/);
+  const unauthorized = await tagMove({ name: NAME, version: VERSION, tag: TAG, ...world({ add: { code: 1, output: 'npm error code E401' } }) });
+  assert.equal(unauthorized.removed, null, 'a 401 moved nothing, so nothing is removed');
+});
+
+test('each packument is timed when its own read comes back: a slow full read never makes a fast abbreviated one look slow', async () => {
+  const w = world({ reads: { abbreviated: 1, full: 1 } });
+  const fetchImpl = async (url, options) => {
+    if (options.headers.accept === FULL) { await new Promise(done => setTimeout(done, 50)); w.wait(9_000); }
+    return w.fetchImpl(url, options);
+  };
+  const result = await tagMove({ name: NAME, version: VERSION, tag: TAG, ...w, fetchImpl });
+  assert.equal(result.lagAbbreviatedMs, 0, 'the abbreviated read came back at once');
+  assert.equal(result.lagFullMs, 9_000, 'the full read took 9 s to come back');
 });
 
 test('a packument that never shows the move within the limit is a row that says so, and the tag is still removed', async () => {

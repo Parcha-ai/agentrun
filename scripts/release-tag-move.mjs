@@ -9,15 +9,12 @@
 // script writes `.release/tag-move.json` (kept with the release's evidence) and prints a line for the step summary. It exits 1
 // only when it could not measure at all (no plan, no such package, an evidence file it can't write), for the workflow to warn and
 // go on.
-import { execFile } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import { isMain } from './is-main.mjs';
+import { npmExecFile } from './npm-command.mjs';
 import { minutes, REGISTRY } from './release-listing-lag.mjs';
-
-const exec = promisify(execFile);
 
 /** What `npm install` asks for: the abbreviated packument, cached apart from the full one. */
 export const ABBREVIATED = 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*';
@@ -32,7 +29,7 @@ export const probeTag = (env = process.env) => `probe-${env.GITHUB_RUN_ID ?? 'lo
 /** `npm dist-tag <args>` against the registry: `{ code, output }`, never a throw. */
 export async function npmDistTag(args, { registry = REGISTRY } = {}) {
   try {
-    const { stdout, stderr } = await exec('npm', ['dist-tag', ...args, `--registry=${registry}`], { timeout: 120_000 });
+    const { stdout, stderr } = await npmExecFile(['dist-tag', ...args, `--registry=${registry}`], { timeout: 120_000 });
     return { code: 0, output: `${stdout}${stderr}` };
   } catch (error) {
     return { code: typeof error?.code === 'number' ? error.code : 1, output: `${error?.stdout ?? ''}${error?.stderr ?? ''}` || String(error?.message ?? error) };
@@ -61,9 +58,8 @@ export async function firstShown(name, tag, version, { since, registry, fetchImp
   const accepts = { abbreviated: ABBREVIATED, full: FULL };
   for (;;) {
     const pending = Object.keys(shown).filter(key => shown[key] === null);
-    const reads = await Promise.all(pending.map(key => shows(name, tag, version, accepts[key], { registry, fetchImpl })));
-    const at = new Date(now()).toISOString();
-    pending.forEach((key, index) => { if (reads[index]) shown[key] = at; });
+    // Each read is timed when it comes back, so a slow full packument never makes a fast abbreviated one look slow.
+    await Promise.all(pending.map(key => shows(name, tag, version, accepts[key], { registry, fetchImpl }).then(ok => { if (ok) shown[key] = new Date(now()).toISOString(); })));
     if (shown.abbreviated !== null && shown.full !== null) return shown;
     if (now() - since >= limitMs) return shown;
     await wait(every);
@@ -83,6 +79,12 @@ export async function tagMove({ name, version, tag, distTag = npmDistTag, regist
     // The line that names the status (`403 Forbidden - PUT ...`), else the first error line.
     const lines = add.output.trim().split('\n').map(line => line.trim());
     result.said = lines.find(line => /\b[45]\d\d\b/.test(line) && !/\bcode\b/.test(line)) ?? lines.find(line => /err/i.test(line)) ?? lines[0] ?? '';
+    // A 403 or 401 moved nothing. Any other failure (a timeout, an answer lost on the way back) may have come after npm applied
+    // the add, so the tag is removed anyway, and the summary says how that went.
+    if (result.added === 'failed') {
+      const remove = await distTag(['rm', name, tag], { registry });
+      result.removed = remove.code === 0 ? 'removed' : refusal(remove.output);
+    }
     return result;
   }
   result.added = 'added';
@@ -101,7 +103,10 @@ export function moveSummary(result) {
   const head = `### How long npm took to show a dist-tag move\n\n`;
   if (result.added !== 'added') {
     const why = result.added === 'forbidden' ? 'npm refused it (E403): the package\'s trusted publisher does not allow `npm dist-tag`' : `npm refused it (${result.added})`;
-    return `${head}\`npm dist-tag add ${result.package}@${result.version} ${result.tag}\`: ${why}. Nothing was measured, and no tag moved.${result.said ? `\n\n> ${result.said}` : ''}\n`;
+    const after = result.removed === null ? 'Nothing was measured, and no tag moved.'
+      : result.removed === 'removed' ? 'Nothing was measured. The add may have gone through before it failed, so the probe tag was removed.'
+      : `Nothing was measured. The add may have gone through before it failed, and \`npm dist-tag rm ${result.package} ${result.tag}\` failed too (${result.removed}) (the tag may never have been added): \`npm dist-tag ls ${result.package}\` shows whether it is there, and an npm owner can remove it.`;
+    return `${head}\`npm dist-tag add ${result.package}@${result.version} ${result.tag}\`: ${why}. ${after}${result.said ? `\n\n> ${result.said}` : ''}\n`;
   }
   const lines = [head.trimEnd(), '', '| Package | Version | Tag | Added | Abbreviated packument | Full packument | Removed |', '|---|---|---|---|---|---|---|'];
   const shown = (at, ms) => (at ? `${at} (${minutes(ms)})` : 'not within 10 min');
