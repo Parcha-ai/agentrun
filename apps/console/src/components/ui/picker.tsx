@@ -1,6 +1,6 @@
 import { Listbox, ListboxButton, ListboxOption, ListboxOptions } from "@headlessui/react";
 import { Check, ChevronDown } from "lucide-react";
-import { type ButtonHTMLAttributes, forwardRef, useId } from "react";
+import { type ButtonHTMLAttributes, type ReactNode, forwardRef, useId } from "react";
 import { Chip, type ChipTone } from "@/components/ui/chip";
 import { useFieldWiring } from "@/components/ui/field";
 import { cn } from "@/lib/utils";
@@ -16,7 +16,7 @@ PickerButton.displayName = "PickerButton";
 /** One choice: its value and words. `description` explains the choice beneath its label in the open list, including
  *  why a disabled choice is unavailable; `title` is an optional hover hint. `tag`: a fact about it ("Free · 1M context"),
  *  a chip after its words in the list. The closed field always shows only the label. */
-export type PickerOption = { value: string; label: string; description?: string; disabled?: boolean; title?: string; tag?: string; tagTone?: ChipTone };
+export type PickerOption = { value: string; label: string; icon?: ReactNode; description?: string; disabled?: boolean; title?: string; tag?: string; tagTone?: ChipTone };
 
 /** The console's picker, every dropdown's: a field that opens its list right under itself (Headless UI's Listbox,
  *  anchored "bottom start" and kept inside the viewport), in place of a native <select>, which a phone opens detached
@@ -42,12 +42,18 @@ export function Picker({ value, onChange, options, label, id, className, disable
         className={cn("flex min-w-0 items-center justify-between gap-2 border border-input bg-background text-left font-mono hover:border-foreground/60 focus-visible:outline-offset-0 disabled:opacity-60 data-[open]:border-foreground",
           small ? "h-control-sm px-2 text-small" : "h-control-md px-3 text-body", className)}>
         {steady
-          // Every option's words share one grid cell with the picked ones: the cell, and so the field, is as wide as the longest.
+          // Every option shares a grid cell with the selection, including its decorative icon.
           ? <span className="grid min-w-0">
-              {options.map((o) => <span key={o.value} data-picker-sizer="" aria-hidden className="invisible col-start-1 row-start-1 h-0 min-w-0 truncate">{o.label}</span>)}
-              <span className={cn("col-start-1 row-start-1 min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span>
+              {options.map((o) => o.icon
+                ? <span key={o.value} data-picker-sizer="" aria-hidden className="invisible col-start-1 row-start-1 flex h-0 min-w-0 items-center gap-2"><span className="flex shrink-0">{o.icon}</span><span className="truncate">{o.label}</span></span>
+                : <span key={o.value} data-picker-sizer="" aria-hidden className="invisible col-start-1 row-start-1 h-0 min-w-0 truncate">{o.label}</span>)}
+              {picked?.icon
+                ? <span className="col-start-1 row-start-1 flex min-w-0 items-center gap-2"><span className="flex shrink-0" aria-hidden>{picked.icon}</span><span className="min-w-0 truncate">{picked.label}</span></span>
+                : <span className={cn("col-start-1 row-start-1 min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span>}
             </span>
-          : <span className={cn("min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span>}
+          : picked?.icon
+            ? <span className="flex min-w-0 items-center gap-2"><span className="flex shrink-0" aria-hidden>{picked.icon}</span><span className="min-w-0 truncate">{picked.label}</span></span>
+            : <span className={cn("min-w-0 truncate", !picked && "text-muted-foreground")}>{picked?.label ?? placeholder ?? ""}</span>}
         <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </ListboxButton>
       <ListboxOptions anchor="bottom start" data-picker-list=""
@@ -59,6 +65,7 @@ export function Picker({ value, onChange, options, label, id, className, disable
             className={cn("group flex min-h-10 cursor-pointer items-center gap-2 px-3 py-2 data-[disabled]:cursor-not-allowed data-[focus]:bg-accent data-[selected]:text-foreground",
               o.description ? "data-[disabled]:text-muted-foreground" : "data-[disabled]:opacity-50")}>
             <Check className={cn("invisible size-3.5 shrink-0 text-primary-text group-data-[selected]:visible", o.description && "mt-0.5 self-start")} aria-hidden />
+            {o.icon && <span className="flex shrink-0" aria-hidden>{o.icon}</span>}
             <span className="min-w-0 break-words">
               <span className="block">{o.label}</span>
               {o.description && <span id={`${descriptionId}-${i}`} className="mt-1 block font-sans text-small text-muted-foreground">{o.description}</span>}

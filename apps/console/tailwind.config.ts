@@ -50,6 +50,8 @@ export default {
         background: hsl("background"),
         foreground: hsl("foreground"),
         card: { DEFAULT: hsl("card"), foreground: hsl("card-foreground") },
+        "provider-icon-surface": hsl("provider-icon-surface"),
+        "provider-icon-foreground": hsl("provider-icon-foreground"),
         muted: { DEFAULT: hsl("muted"), foreground: hsl("muted-foreground") },
         accent: { DEFAULT: hsl("accent"), foreground: hsl("accent-foreground") },
         overlay: hsl("overlay"),

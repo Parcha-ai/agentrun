@@ -23,6 +23,17 @@ const mark = (el: Element | null) => el?.querySelector("img")?.getAttribute("src
 
 describe("an agent's icon", () => {
   const base = agentFixture("invoice-checker");
+  it("fits runtime artwork inside a small circular badge", () => {
+    for (const harness of ["codex", "pi"]) {
+      const host = mount(createElement(HarnessIcon, { harness, className: "size-4" }));
+      const badge = host.querySelector(".provider-icon");
+      const artwork = badge?.querySelector("img, svg");
+      expect(badge?.classList.contains("size-4"), harness).toBe(true);
+      expect(artwork?.classList.contains("size-full"), harness).toBe(true);
+      act(() => root?.unmount());
+      root = undefined;
+    }
+  });
   it("is its workflow's, else its runtime's, else its harness's, else pi's", () => {
     expect(agentHarness(with_(base, {}, "workflow"))).toBe("workflow");
     expect(agentHarness(with_(base, { harness: "codex" }))).toBe("codex");

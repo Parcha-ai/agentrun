@@ -22,11 +22,11 @@ const caps: EditorCaps = {
 };
 const agentOn = (harness: string, model?: string): Agent => ({ ...SERVED_AGENT, agent_id: "calc", kind: "agentic", revision: "r1", revisions: 1, archived_at: null, definition: { version: 1, name: "Calc", instructions: "Answer.", harness, skills: [], tools: [], ...(model ? { model } : {}) } });
 
-async function open(agent: Agent | null, onSave?: (fields: AgentFields) => void) {
+async function open(agent: Agent | null, onSave?: (fields: AgentFields) => void, viewCaps: EditorCaps = caps) {
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   const save = async (fields: AgentFields) => { onSave?.(fields); return null; };
-  await act(async () => { root!.render(createElement(AgentEditor, { agent, caps, step: "settings", onSave: save })); });
+  await act(async () => { root!.render(createElement(AgentEditor, { agent, caps: viewCaps, step: "settings", onSave: save })); });
   const model = () => picker(host, "Model")!;
   const custom = () => host.querySelector<HTMLInputElement>('input[aria-label="Custom model"]');
   const click = async (name: RegExp) => { await act(async () => { [...host.querySelectorAll<HTMLElement>("button")].find((b) => name.test(b.textContent ?? ""))!.click(); }); };
@@ -34,11 +34,28 @@ async function open(agent: Agent | null, onSave?: (fields: AgentFields) => void)
 }
 
 describe("AgentEditor, the Model picker", () => {
+  it("shows the vendor icon for a routed server default", async () => {
+    const routePrefix = "agent-model";
+    const routed: EditorCaps = { ...caps, routePrefix, harnesses: [{ id: "pi", available: true, default_model: `${routePrefix}/anthropic/claude-sonnet-5-5`, models: [`${routePrefix}/anthropic/claude-sonnet-5-5`] }] };
+    const page = await open(agentOn("pi"), undefined, routed);
+    expect(page.model().querySelector('[data-provider-icon="anthropic"]')).not.toBeNull();
+  });
+
   it("lists the harness's models in the form it takes, the server default first and Custom last; no free-text box until asked", async () => {
     const page = await open(agentOn("pi"));
     expect(page.model().textContent).toContain("Server default (anthropic/claude-sonnet-5-5)");
     expect(page.custom()).toBeNull();
     expect((await optionsOf(page.model())).map((o) => o.value)).toEqual(["", "anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5", "openai/gpt-6.1-sol", CUSTOM]);
+  });
+
+  it("shows each model's provider icon and changes the selected icon with the model", async () => {
+    const page = await open(agentOn("pi"));
+    expect(page.model().querySelector('[data-provider-icon="anthropic"]')).not.toBeNull();
+    await pick(page.model(), "openai/gpt-6.1-sol");
+    expect(page.model().querySelector('[data-provider-icon="openai"]')).not.toBeNull();
+    expect(page.model().querySelector('[data-provider-icon="anthropic"]')).toBeNull();
+    expect(page.model().getAttribute("aria-label")).toBe("Model");
+    expect(page.model().querySelector("img")?.getAttribute("alt")).toBe("");
   });
 
   it("picking a listed model sets it, and Save sends it", async () => {

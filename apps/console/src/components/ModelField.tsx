@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Field, Input } from "@/components/ui/field";
+import { ProviderIcon, providerIdForModel } from "@/components/ProviderIcon";
 import { type PickerOption, Picker } from "@/components/ui/picker";
 import type { ChipTone } from "@/components/ui/chip";
 import { Switch } from "@/components/ui/switch";
@@ -43,6 +44,7 @@ export function ModelField({ id, harness, model, onModel, harnesses, routePrefix
   // off, the full id in a title.
   const fallback = harnessDefault(harness, harnesses);
   const modelDefault = fallback ? modelLabel(fallback, routePrefix) : undefined;
+  const fallbackIconId = fallback ? providerIdForModel(fallback, routePrefix) ?? fallback : fallback;
   // The picker lists what the server offers for this harness (harnesses[].models); a model it does not list, or Custom
   // picked, shows the free-text box.
   const offered = harnessModels(harness, harnesses);
@@ -61,7 +63,7 @@ export function ModelField({ id, harness, model, onModel, harnesses, routePrefix
   const tagOf = (m: string) => [...(ready && !m.startsWith("chatgpt/") ? [providerLabel(m)] : []), ...(free.has(m) ? [`Free · ${contextSize(free.get(m)!.context_window)} context`] : []), ...(ready && !ready.includes(m) ? ["needs a key"] : [])].join(" · ");
   // A model that needs a key is a warning, a free one a good fact; a provider's name alone is neither.
   const tagToneOf = (m: string): ChipTone => ready && !ready.includes(m) ? "warning" : free.has(m) ? "success" : "plain";
-  const options: PickerOption[] = [{ value: "", label: modelDefault ? `Server default (${modelDefault.text})` : "Server default" }, ...listed.map((m) => { const tag = tagOf(m); return { value: m, label: modelLabel(m, routePrefix).text, ...(tag ? { tag, tagTone: tagToneOf(m) } : {}) }; }), { value: CUSTOM_MODEL, label: "Custom..." }];
+  const options: PickerOption[] = [{ value: "", label: modelDefault ? `Server default (${modelDefault.text})` : "Server default", icon: <ProviderIcon id={fallbackIconId} kind="model" /> }, ...listed.map((m) => { const tag = tagOf(m); return { value: m, label: modelLabel(m, routePrefix).text, icon: <ProviderIcon id={providerIdForModel(m, routePrefix) ?? m} kind="model" />, ...(tag ? { tag, tagTone: tagToneOf(m) } : {}) }; }), { value: CUSTOM_MODEL, label: "Custom..." }];
   return (
     <Field label="Model" id={id} optional note={modelDefault ? <>Empty uses the server's default (<span title={modelDefault.title}>{modelDefault.text}</span>).</> : NO_DEFAULT} error={now(error)} warning={now(warning)}>
       <Picker id={id} label="Model" className="w-full" value={customModel ? CUSTOM_MODEL : model ?? ""} options={options}
