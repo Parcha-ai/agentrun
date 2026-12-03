@@ -309,10 +309,10 @@ test("the learning rows' migration (0032) is breaking for runners: a schema migr
 });
 
 // The ledger's re-record mark (0034) and the imported packages' workspace keys (0036) are breaking for runners; the
-// workspace columns (0033), the hooked firing column (0035) and the agent sessions' hand-over table (0037) are additive:
-// the floor this build's Postgres store holds is 0036, so a runner of any earlier build is refused, and drains before
-// this build's server starts, while a runner of the build before 0037 keeps running.
-test("the reopened-run ledger mark (0034) and the upload keys (0036) are breaking, the workspace columns (0033), the hooked firing column (0035) and the attach hand-overs (0037) additive: this build's floor is 36", () => {
+// workspace columns (0033), the hooked firing column (0035), the agent sessions' hand-over table (0037) and the agents'
+// live panes (0038) are additive: the floor this build's Postgres store holds is 0036, so a runner of any earlier build is
+// refused, and drains before this build's server starts, while a runner of the builds before 0037 and 0038 keeps running.
+test("the reopened-run ledger mark (0034) and the upload keys (0036) are breaking, the workspace columns (0033), the hooked firing column (0035), the attach hand-overs (0037) and the live panes (0038) additive: this build's floor is 36", () => {
   const all = migrationsIn();
   const byName = (name) => all.find((m) => m.name === name);
   assert.deepEqual([byName("workspace")?.version, byName("workspace")?.breaking], [33, false], "0033_workspace.sql, additive");
@@ -320,16 +320,18 @@ test("the reopened-run ledger mark (0034) and the upload keys (0036) are breakin
   assert.deepEqual([byName("trigger_firing_hooked")?.version, byName("trigger_firing_hooked")?.breaking], [35, false], "0035_trigger_firing_hooked.sql, additive");
   assert.deepEqual([byName("imported_templates_by_workspace")?.version, byName("imported_templates_by_workspace")?.breaking], [36, true], "0036_imported_templates_by_workspace.sql, -- runners: breaking");
   assert.deepEqual([byName("agent_attaches")?.version, byName("agent_attaches")?.breaking], [37, false], "0037_agent_attaches.sql, additive");
-  assert.deepEqual(all.slice(-3).map((m) => m.version), [35, 36, 37], "0035, 0036, then 0037, in order");
+  assert.deepEqual([byName("agent_panes")?.version, byName("agent_panes")?.breaking], [38, false], "0038_agent_panes.sql, additive");
+  assert.deepEqual(all.slice(-4).map((m) => m.version), [35, 36, 37, 38], "0035, 0036, 0037, then 0038, in order");
   const latest = Math.max(...all.map((m) => m.version));
-  assert.equal(latest, 37);
+  assert.equal(latest, 38);
   const state = { version: latest, runnerFloor: floorAt(latest) };
   assert.equal(state.runnerFloor, 36);
   assert.equal(runnerOn(state, 33), "refused", "a runner that knows the workspace columns only");
   assert.equal(runnerOn(state, 34), "refused", "a runner that knows the ledger mark but not the hooked column");
   assert.equal(runnerOn(state, 35), "refused", "a runner of the build before the upload keys");
   assert.equal(runnerOn(state, 36), "opens", "a runner of the build before the attach hand-overs opens it");
-  assert.equal(runnerOn(state, 37), "opens", "this build's runner opens it");
+  assert.equal(runnerOn(state, 37), "opens", "a runner of the build before the live panes opens it");
+  assert.equal(runnerOn(state, 38), "opens", "this build's runner opens it");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

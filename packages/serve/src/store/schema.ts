@@ -381,6 +381,15 @@ export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
     PRIMARY KEY (run_id, cli)
   ) STRICT`;
 
+/** EXPERIMENTAL (runner/pane-loop.ts): an agent's pane, at most one live at once: the run that is its agent's pane
+ *  (Runs.create `pane`). A row whose run has ended is stale: the next pane start of the agent takes its place, in the
+ *  transaction that makes its run, so no end path keeps it. A table no earlier build reads: in STORE_DDL, and made at a
+ *  server open on a store an earlier build of this version made, as AGENT_ATTACHES is. */
+export const AGENT_PANES = `CREATE TABLE IF NOT EXISTS agent_panes (
+    agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE
+  ) STRICT`;
+
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
  *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
@@ -978,6 +987,7 @@ export const STORE_DDL: readonly string[] = [
   HAND_BACKS_AT,
   HAND_BACKS_RUN,
   AGENT_ATTACHES,
+  AGENT_PANES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   RUN_ATTEMPTS,

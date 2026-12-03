@@ -25,6 +25,8 @@ const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { viewOverStore } = await import("../dist/store-view.js");
+const { localFolderOf } = await import("../dist/workspace/local.js");
+const { agentDirName, runFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
@@ -178,7 +180,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
 function localSandbox() {
   const procs = new Map();
   let next = 0;
-  const made = { count: 0, released: 0, started: [], startNow: [] };
+  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [] };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -209,6 +211,8 @@ function localSandbox() {
     // How the pane asked for it: a sandbox not started now is made at the run's first tool call of it
     // (computer-for-claim.ts lazyLaunch), and a pane's commands come from its Codex session, never from a tool call.
     made.startNow.push(deps.startNow === true);
+    // The folder the sandbox mounts.
+    made.workspaces.push(localFolderOf(deps.workspace));
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
     return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
@@ -269,11 +273,11 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { server, store, sandbox, logged, requests, entries, runner };
+  return { server, store, sandbox, logged, requests, entries, runner, dir };
 }
 
 test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
-  const { server, sandbox, logged, requests, entries } = await paneRun(t, { idleMs: 1_500 });
+  const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500 });
   const said = () => logged.join("\n");
   const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
   // A pane has no messages of its own (they are its session's): its status is its session's, live or parked.
@@ -290,6 +294,8 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
   assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
   assert.deepEqual(sandbox.made.startNow, [true], "the pane's sandbox is started when it is asked for, never left to a tool call of the run's");
+  assert.deepEqual(sandbox.made.workspaces, [join(dir, "disk", "agents", agentDirName("agent-1"), "workspace")], "the pane mounts its agent's workspace, not its run's folder");
+  assert.notEqual(sandbox.made.workspaces[0], runFolder(dir, "agent-1", RUN));
   assert.equal(sandbox.made.released, 1, "the park let it go");
   assert.equal(requests.length, 1, `its model request reached the run's model: ${requests.join(" | ")} ${said()}`);
   const parked = await server.runs.get(RUN);
