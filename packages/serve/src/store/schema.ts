@@ -86,6 +86,11 @@ export const RUNS_COST_UPPER_BOUND = `ALTER TABLE runs ADD COLUMN ${COST_UPPER_B
 /** A run's labels (JSON, null for none): in STORE_DDL, and added at a server open to a store an earlier build of this version
  *  made, as RUNS_COST_UPPER_BOUND is (a run started before reads as given none). */
 export const RUNS_LABELS = `ALTER TABLE runs ADD COLUMN ${json("labels", true)}`;
+/** A remote runner's claim token, by its SHA-256 (hex): written in the claim's own transaction when the runner API claims
+ *  for a runner (runner-api/claims.ts), and cleared by every other claim and by a release, so a token is good only for the
+ *  claim it was minted with. In STORE_DDL, and added at a server open to a store an earlier build of this version made, as
+ *  RUNS_LABELS is (a run claimed before reads as holding no token). */
+export const RUNS_CLAIM_TOKEN_HASH = "ALTER TABLE runs ADD COLUMN claim_token_hash TEXT";
 /** Version 14 → 15 on SQLite (the server's open, sqlite/store.ts), given the runs' columns now: each run's disk
  *  (RunRow.disk), written for every run already there from its launch body, as a new run's is at its create, and the
  *  version, in one durable write. A run whose launch named no disk of its own reads as the default disk's, and so does a
@@ -696,7 +701,10 @@ export const STORE_DDL: readonly string[] = [
     -- given or did gone and its cost kept, which no list shows and every total still sums. Null: not purged.
     purged_at INTEGER,
     -- WORKSPACE_ADDED.
-    workspace TEXT
+    workspace TEXT,
+    -- RUNS_CLAIM_TOKEN_HASH: the SHA-256 (hex) of the claim token the runner API minted with the run's current claim;
+    -- null for a claim a runner on the store made itself, and after a release.
+    claim_token_hash TEXT
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS runs_by_agent ON runs (agent_id, started_at)`,
   `CREATE INDEX IF NOT EXISTS runs_by_revision ON runs (revision_id, started_at)`,

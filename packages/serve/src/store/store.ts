@@ -1362,7 +1362,13 @@ export interface Runs {
   /** Claims up to `k` claimable runs for `runner`, oldest first, in one transaction: each at its own epoch + 1, with its
    *  `from`. A runner fills its free loops with one call. `except`: runs left out whatever their state (the runs the
    *  runner still holds, whose lease may have run out while its process was held: runner.ts). */
-  claimMany(runner: string, k: number, options?: { leaseMs?: number; except?: readonly string[] }): Promise<Claim[]>;
+  claimMany(runner: string, k: number, options?: { leaseMs?: number; except?: readonly string[]; tokenHashes?: readonly string[] }): Promise<Claim[]>;
+  /** Whether `claim` still holds its run with the claim token whose SHA-256 (hex) is `tokenHash`: the run's epoch and runner
+   *  are the claim's, its lease has not run out on the store's clock (fence.ts claimFence), and its claim_token_hash is
+   *  `tokenHash`. `tokenHashes` on claimMany writes one per run it claims, in the order they are picked, in the claim's own
+   *  transaction; every other claim, and every release, clears it. What the runner API checks a run-scoped call by.
+   *  `revive`: the lease is not read, the run still running is (fence.ts "revive"), for renewMany's `revive`. */
+  claimTokenHeld(claim: Pick<Claim, "runId" | "epoch" | "runner">, tokenHash: string, options?: { readonly revive?: boolean }): Promise<boolean>;
   /** Changes the run's row under `claim`, and in the same commit writes `also` and marks `take`'s command rows taken (a
    *  stop the runner applies itself ends the run with its stop row taken, or neither). Refused, nothing written: Fenced when
    *  the run's epoch is not the claim's; CommandTaken when a command in `take` is taken already, or not the run's. When the

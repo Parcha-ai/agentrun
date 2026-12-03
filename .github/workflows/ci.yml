@@ -223,6 +223,11 @@ jobs:
         run: pnpm run export:source
       - if: matrix.shard == 'checks'
         run: node scripts/check-generated.mjs
+      # The runner API's guards (scripts/runner-api-mutants.mjs): each mutant drops one in serve's build, and the test it
+      # names must fail on it.
+      - name: Each runner API mutant is killed by its named test
+        if: matrix.shard == 'checks'
+        run: node scripts/runner-api-mutants.mjs
       # TypeScript 5.4.5, the consumers' TypeScript floor.
       - if: matrix.shard == 'checks'
         run: node scripts/check-typescript-floor.mjs

@@ -25,7 +25,7 @@ import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { FrameTooLarge } from "./run-channel.js";
-import { isFenced, type RunnerStore } from "./store-port.js";
+import { isFenced, type RunnerPort } from "./runner-port.js";
 import { FINAL_STATES, type Fenced, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
@@ -173,7 +173,7 @@ export const lostTooOftenWords = (lost: number): string =>
   `This run's turn lost its runner ${lost} times in a row (each runner stopped, or could not renew its hold, while working it), so it was not resumed again: something in the turn may take a runner down, such as running out of memory. Start the run again to retry.`;
 
 export interface RunnerOptions {
-  store: RunnerStore;
+  store: RunnerPort;
   createLoop: LoopFactory;
   /** The runs' live view (live-ticker.ts): each loop's held state written to the store once a tick, by this runner's one
    *  ticker, until close() has let every loop end. On by default where the store has a live view; its options (the tick),
@@ -1512,7 +1512,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const endingClaims = new Set<string>();
   /** store.release, but a release answered Unanswered (it may or may not have landed) is read back: a claim still held at
    *  its epoch is released again (fenced on that epoch, as every write is), one gone is done. */
-  const release = async (claim: Claim, options?: Parameters<RunnerStore["release"]>[1]): Promise<void> => {
+  const release = async (claim: Claim, options?: Parameters<RunnerPort["release"]>[1]): Promise<void> => {
     try {
       await store.release(claim, options);
     } catch (error) {

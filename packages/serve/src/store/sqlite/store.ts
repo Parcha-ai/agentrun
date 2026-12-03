@@ -12,7 +12,7 @@ import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
+import { COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_CLAIM_TOKEN_HASH, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ExternalBodyConflict, Fenced, FiringMoved, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents,
   type Claim, type Command, type FiringHooked, type FiringRow, type FiringStatus, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
@@ -229,8 +229,9 @@ const keptElsewhere = (d: Dialect, n: StoreNow, claimer: string): { sql: string;
   };
 };
 /** What a claim sets: the next epoch, the runner and its lease (from `n`, the deadlines' clock, plus a lease in ms), running,
- *  no backoff. Binds the runner, `n`'s parameters, then the lease. */
-const claimSet = (n: StoreNow): string => `epoch = epoch + 1, runner = ?, claimed_until = ${n.sql} + ?, state = 'running', backoff_until = NULL`;
+ *  no backoff, and no claim token (one the runner API mints is written after, in the same transaction: #claimRuns). Binds
+ *  the runner, `n`'s parameters, then the lease. */
+const claimSet = (n: StoreNow): string => `epoch = epoch + 1, runner = ?, claimed_until = ${n.sql} + ?, state = 'running', backoff_until = NULL, claim_token_hash = NULL`;
 
 /** A write under `claim` that keeps the run's epoch (a take, a retry, a pin; the journal's commit does the same): holds the
  *  run's row shared (dialect shareLock), so a write that moves the epoch waits for it and a renew never does, then checks
@@ -376,6 +377,8 @@ export const SQLITE_RUNNER_NEEDS: readonly { readonly table: string; readonly co
   { table: "settings", columns: ["connector_id"], why: "add native command ownership metadata" },
   { table: "runs", columns: ["cost_upper_bound"], why: "add the bound beside each run's cost" },
   { table: "runs", columns: ["labels"], why: "add each run's labels" },
+  // Every claim and release writes it (claimSet, release).
+  { table: "runs", columns: ["claim_token_hash"], why: "add each run's claim token" },
   { table: "run_launch", columns: ["census"], why: "add each run's census" },
   { table: "triggers", columns: ["template_id"], why: "add each trigger's package mark" },
   { table: "runners", columns: ["host"], why: "keep each runner's word that it is there and its relay in one table (runners)" },
@@ -546,6 +549,12 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
     if (!runColumns.has("labels")) {
       if (role === "runner") throw new StoreAwaitsServer("add each run's labels");
       await connection.write([{ sql: RUNS_LABELS }], { full: true });
+    }
+    // An earlier build of this version kept no claim token on a run (schema.ts RUNS_CLAIM_TOKEN_HASH): the server adds the
+    // column, nullable, every claim before reading as holding none. A runner's claim and release write it, so it waits.
+    if (!runColumns.has("claim_token_hash")) {
+      if (role === "runner") throw new StoreAwaitsServer("add each run's claim token");
+      await connection.write([{ sql: RUNS_CLAIM_TOKEN_HASH }], { full: true });
     }
     // An earlier build of this version kept no census on a run's launch (schema.ts RUN_LAUNCH_CENSUS): the server adds the
     // column, nullable: every run ended before reads as never handed a secret, and a launch that holds one now as not yet
@@ -1999,7 +2008,13 @@ class SqliteStore implements Store {
         const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string }>(`SELECT id, epoch, claimed_until FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
         return rows.map((row) => ({ runId: row.id, runner, epoch: Number(row.epoch), until: Number(row.claimed_until), from: "running" as const }));
       },
-      claimMany: (runner, k, { leaseMs = DEFAULT_LEASE_MS, except = [] } = {}) => this.#claimRuns(runner, leaseMs, { k, except }),
+      claimMany: (runner, k, { leaseMs = DEFAULT_LEASE_MS, except = [], tokenHashes } = {}) => this.#claimRuns(runner, leaseMs, { k, except }, tokenHashes),
+      claimTokenHeld: async (claim, tokenHash, { revive = false } = {}) => {
+        // The claim's own fence (fence.ts: its epoch, its lease on the deadlines' clock) and its runner, and the token the
+        // runner API minted with it: a token of an earlier claim, or of a claim another runner holds now, is not held.
+        const fence = claimFence(claim, clock(), revive ? "revive" : "held");
+        return (await db.get<{ held: number }>(`SELECT 1 AS held FROM runs WHERE ${fence.where} AND runner = ? AND claim_token_hash = ?`, ...fence.params, claim.runner, tokenHash)) !== undefined;
+      },
       update: async (claim, patch, rows = {}) => {
         if (Array.isArray(rows) || typeof rows !== "object" || rows === null) throw new TypeError("runs.update's third argument is { also?, take?, signInSettleMs? }");
         const { also = [], take = [], signInSettleMs = 0 } = rows;
@@ -3036,8 +3051,9 @@ class SqliteStore implements Store {
   /** Claims, in one transaction, the run `runId` when it is claimable, or up to `k` claimable runs oldest first: each read
    *  with its state (the claim's `from`) and moved to its next epoch under the same BEGIN IMMEDIATE, so no other claimer
    *  takes it between. `except`: runs a poll leaves out (claimMany's). */
-  async #claimRuns(runner: string, leaseMs: number, pick: { runId: string } | { k: number; except: readonly string[] }): Promise<Claim[]> {
+  async #claimRuns(runner: string, leaseMs: number, pick: { runId: string } | { k: number; except: readonly string[] }, tokenHashes?: readonly string[]): Promise<Claim[]> {
     if ("k" in pick && !(Number.isSafeInteger(pick.k) && pick.k > 0)) return [];
+    if (tokenHashes !== undefined && (!("k" in pick) || tokenHashes.length !== pick.k)) throw new TypeError(`claimMany's tokenHashes are one per run it may claim (${"k" in pick ? pick.k : 1}), not ${tokenHashes.length}`);
     return this.#db.transaction(async (tx) => {
       // The clock is read once the transaction holds the writer lock: a claim that waited for another writer runs its
       // lease from now, never comes back already run out. The deadlines' clock (the database's on Postgres) both judges what
@@ -3062,6 +3078,12 @@ class SqliteStore implements Store {
       );
       const epochs = new Map(rows.map((row) => [row.id, row.epoch]));
       const untils = new Map(rows.map((row) => [row.id, Number(row.claimed_until)]));
+      // Each run's claim token, in the order the runs were picked, in this same transaction: a claim the runner API made
+      // is never held without its token, and a token never outlives its claim (claimSet and release clear it).
+      if (tokenHashes !== undefined) await tx.run(
+        `UPDATE runs SET claim_token_hash = CASE id ${picked.map(() => "WHEN ? THEN ?").join(" ")} END WHERE id IN (${picked.map(() => "?").join(", ")})`,
+        ...picked.flatMap((row, i) => [row.id, tokenHashes[i]!]), ...picked.map((row) => row.id),
+      );
       // A take or reclaim leaves no viewer of an older claim behind: its rows go in this transaction, every kind, in one
       // statement for the whole batch (each run's epoch is the one just moved to), never one round trip a run.
       if (rows.length > 0) await tx.run(
@@ -3193,7 +3215,7 @@ class SqliteStore implements Store {
         // The epoch moves on at a release: the released claim is dead everywhere (its journal, its run updates, its takes),
         // never live until the next claim. A claim whose lease ran out releases nothing: the run, running with its lease run
         // out, is claimable at once, never stuck.
-        `UPDATE runs SET epoch = epoch + 1, runner = NULL, claimed_until = NULL, wake_at = ?, backoff_until = ?, state = coalesce(?, state)${leaving ? `, left_running_at = ${now.sql}` : ""} WHERE ${fence.where} AND runner = ?`,
+        `UPDATE runs SET epoch = epoch + 1, runner = NULL, claimed_until = NULL, claim_token_hash = NULL, wake_at = ?, backoff_until = ?, state = coalesce(?, state)${leaving ? `, left_running_at = ${now.sql}` : ""} WHERE ${fence.where} AND runner = ?`,
         [wakeAt, backoffUntil, state ?? null, ...(leaving ? now.params : []), ...fence.params, claim.runner],
       ));
       // A release that leaves the run running is a hand-back (schema.ts HAND_BACKS): kept in this same write for the

@@ -41,3 +41,6 @@ python/build/
 
 # Binaries scripts/build-binary.mjs compiles
 .binary/
+
+# The runner API mutants' copies of serve (scripts/runner-api-mutants.mjs)
+.mutants/

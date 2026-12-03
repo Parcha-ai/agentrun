@@ -72,6 +72,10 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { RunnerApiRefused } from "../runner-api/auth.js";
+import { RUNNER_KEY_ENV, RUNNER_SERVER_URL_ENV } from "../runner-api/names.js";
+import { type RemoteMode, remoteModeOf } from "./remote-mode.js";
+import { RemoteRunnerRefused, startRemoteRunner } from "./remote-runner.js";
 import { type ContainerMemory, containerMemory, memoryGate } from "./memory-pressure.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
@@ -175,14 +179,14 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
 
 /** The runner's own secrets, which a run never gets, not even in the runner's in-process environment: the server's
  *  tokens (the token and the token list) and API key, the seal key (the runner holds it as its sealKey), the store's connection (its URL holds a
- *  database password), the launch hook's signing secret (the server's alone), and the Composio account key, which the
+ *  database password), the runner key a runner in remote mode proves itself to the server's runner API with, the launch hook's signing secret (the server's alone), and the Composio account key, which the
  *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
  *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
  *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
  *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. And every Sentry
  *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
  *  operator's project. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === RUNNER_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name
@@ -328,6 +332,39 @@ export function checkRunner(options: { dataDir: string; name: string; now?: () =
 export const runnerCensus = (store: Store, dataDir: string, sealKey: Buffer, env: NodeJS.ProcessEnv, makeDisk?: ServerRunWorkspaceOptions["makeDisk"]): ReturnType<typeof runCensus> =>
   runCensus(store, { data: dataDir, sealKey, env: withSecrets(env, "own"), ...(makeDisk ? { makeDisk } : {}) });
 
+/** The runner's remote mode from `env` (remote-mode.ts), its refusal said as the runner's own. */
+export function runnerRemoteMode(env: NodeJS.ProcessEnv): RemoteMode | undefined {
+  try {
+    return remoteModeOf(env);
+  } catch (error) {
+    if (error instanceof RunnerApiRefused) throw new RunnerRefused(error.message, { cause: error });
+    throw error;
+  }
+}
+
+/** A runner in remote mode (remote-runner.ts): no store opened and no seal key booted. Its loop factory must be one of
+ *  loops alone: a factory of the store has no store to be given. */
+async function startRemoteRunnerProcess(options: RunnerProcessOptions, remote: RemoteMode, warn: (message: string) => void): Promise<RunnerProcess> {
+  const made = options.createLoop;
+  if (made === undefined || isStoreFactory(made)) throw new RunnerRefused(`${RUNNER_SERVER_URL_ENV} is set, so this runner reaches the store only through the server's runner API, and this build runs no run's loop that way yet: unset ${RUNNER_SERVER_URL_ENV} to run this runner on the store`);
+  const name = options.name ?? runnerName();
+  let started: Awaited<ReturnType<typeof startRemoteRunner>>;
+  try {
+    started = await startRemoteRunner({
+      remote, name, createLoop: made, warn,
+      ...(options.loops ? { loops: options.loops } : {}),
+      ...(options.drainMs ? { drainMs: options.drainMs } : {}),
+      ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+      ...(options.floorEveryMs ? { floorEveryMs: options.floorEveryMs } : {}),
+      onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
+    });
+  } catch (error) {
+    if (error instanceof RemoteRunnerRefused) throw new RunnerRefused(error.message, { cause: error });
+    throw error;
+  }
+  return { runner: started.runner, store: started.store, memoryMib: 0, outdated: started.outdated, close: started.close };
+}
+
 /** A runner's gates on its claims (runner.ts): its container's memory as a pause (claimPause: memory-pressure.ts
  *  memoryGate, read by `readMemory`), which passes, so the runs queued wait for it; its disk as a refusal (claimGate:
  *  disk-free.ts diskFreeGate), on its presence row. */
@@ -336,10 +373,13 @@ export const runnerGates = (store: Parameters<typeof diskFreeGate>[0], dataDir: 
   claimGate: diskFreeGate(store, dataDir, env, kind),
 });
 
-/** Opens the store as a runner and starts claiming runs. */
+/** Opens the store as a runner and starts claiming runs; in remote mode (AGENTRUN_RUNNER_SERVER_URL), says hello to the
+ *  server's runner API and claims through it instead, opening no store. */
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
   const warn = options.warn ?? ((message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`));
   const env = options.env ?? process.env;
+  const remote = runnerRemoteMode(env);
+  if (remote) return startRemoteRunnerProcess(options, remote, warn);
   const { store, kind, schema } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
   // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs.
   const opened = await store.schemaState?.().catch(() => undefined);
@@ -731,6 +771,15 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   }
   const env: NodeJS.ProcessEnv = { ...withoutFaux(given), ...modules, ...(args.faux ? { [FAUX_ENV]: resolve(args.faux) } : {}), ...(args.fauxBrowser ? { [FAUX_BROWSER_ENV]: resolve(args.fauxBrowser) } : {}) };
   const name = args.name ?? env.AGENTRUN_RUNNER_NAME ?? undefined;
+  // Remote mode (AGENTRUN_RUNNER_SERVER_URL) with a secret it must never hold (the store's URL, the seal key, the Archil
+  // key) is refused before anything else, in words: a mixed configuration fails loudly, never leaks quietly.
+  try {
+    runnerRemoteMode(env);
+  } catch (error) {
+    if (!(error instanceof RunnerRefused)) throw error;
+    console.error(`agentrun-serve runner: ${error.message}`);
+    return 2;
+  }
   if (args.check) return runnerCheck(args, env, name);
   let holds: ReturnType<typeof runnerHolds>;
   try {
