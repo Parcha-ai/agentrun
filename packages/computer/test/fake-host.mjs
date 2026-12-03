@@ -23,6 +23,8 @@ const NO_CAPS = "0000000000000000";
 const STDIN_VERBS = new Set(["mount", "revoke"]);
 /** What start says, as its script does, when a session bus would not close: init is then never started. */
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
+/** What boot says, after install's own words, when install failed: nothing else ran. */
+const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -471,6 +473,49 @@ export function fakeHost({
 		return failed;
 	}
 
+	/**
+	 * The install script's work on m, its words on proc's stdout: [exit code, stderr]. install: [s, d, h, r, a?, e?, n?, k?,
+	 * u?]. With a and e, the daemon is moved into place only once it reads e (sha "lie": it reads 64 zeros), as the script
+	 * checks it (exit 7, nothing moved).
+	 */
+	function installOn(m, proc, [staging, daemon, , , atomic, sha256, nonce, workspace, owner]) {
+		const bytes = m.files.get(staging);
+		if (install !== 0 || bytes === undefined) {
+			proc.out.push(`installing the daemon at ${daemon} failed\n`);
+			return [install || 5, ""];
+		}
+		const read = sha === "lie" ? "0".repeat(64) : createHash("sha256").update(bytes).digest("hex");
+		if (atomic === "1" && sha256 && read !== sha256) {
+			proc.out.push(`sha256 ${read}\nthe daemon written to ${daemon}.part reads sha256 ${read}, not ${sha256}, so it is not moved into place\n`);
+			return [7, ""];
+		}
+		m.files.delete(staging);
+		// A synced folder's directory, made the computer user's before init (box.workspace stands for another).
+		if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
+		m.daemon = { path: daemon, bytes, atomic: atomic === "1", sha256, ...(nonce ? { marker: nonce } : {}) };
+		proc.out.push(`installer 0 root\nsha256 ${read}\n`);
+		if (m.pid1) maybeEntry(m);
+		return [0, ""];
+	}
+
+	/**
+	 * start's work on m, its words on proc's stdout: [exit code, stderr]. start: [k, k patterns, log, "sh", "-c", INIT, "sh",
+	 * d, t, w, h, r, v?, m?, n?, g?, e?]: the session buses the patterns name closed, as the sockets script closes them, then
+	 * init started, only once every one closed.
+	 */
+	function startOn(m, proc, args) {
+		const count = Number(args[0]);
+		const patterns = args.slice(1, 1 + count);
+		const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = args.slice(1 + count);
+		if (closeSockets(proc, patterns)) {
+			proc.out.push(`${START_REFUSED}\n`);
+			return [1, ""];
+		}
+		if (startFails !== undefined) return [1, startFails];
+		startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
+		return [0, ""];
+	}
+
 	/** Runs one argv as the machine's root shell would. */
 	function run(m, argv) {
 		const script = scriptOfWords(argv);
@@ -526,38 +571,29 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "install") {
-			const [staging, daemon, , , atomic, sha256, nonce, workspace, owner] = script.args;
 			queueMicrotask(() => {
-				const bytes = m.files.get(staging);
-				if (install !== 0 || bytes === undefined) {
-					proc.out.push(`installing the daemon at ${daemon} failed\n`);
-					return proc.exit(install || 5);
-				}
-				m.files.delete(staging);
-				// A synced folder's directory, made the computer user's before init (box.workspace stands for another).
-				if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
-				m.daemon = { path: daemon, bytes, atomic: atomic === "1", sha256, ...(nonce ? { marker: nonce } : {}) };
-				proc.out.push(`installer 0 root\nsha256 ${sha === "lie" ? "0".repeat(64) : createHash("sha256").update(bytes).digest("hex")}\n`);
-				if (m.pid1) maybeEntry(m);
-				proc.exit(0);
+				const [code, stderr] = installOn(m, proc, script.args);
+				proc.exit(code, stderr);
 			});
 			return proc;
 		}
 		if (kind === "start") {
-			// start: [k, k patterns, log, "sh", "-c", INIT, "sh", d, t, w, h, r, v?, m?, n?, g?, e?]: the session buses the
-			// patterns name closed, as the sockets script closes them, then init started, only once every one closed.
-			const count = Number(script.args[0]);
-			const patterns = script.args.slice(1, 1 + count);
-			const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = script.args.slice(1 + count);
 			queueMicrotask(() => {
-				const failed = closeSockets(proc, patterns);
-				if (failed) {
-					proc.out.push(`${START_REFUSED}\n`);
-					return proc.exit(1);
+				const [code, stderr] = startOn(m, proc, script.args);
+				proc.exit(code, stderr);
+			});
+			return proc;
+		}
+		if (kind === "boot") {
+			// boot: [install's nine arguments, then start's]: start only once install exited 0, which says so when it did not.
+			queueMicrotask(() => {
+				const [installed] = installOn(m, proc, script.args.slice(0, 9));
+				if (installed !== 0) {
+					proc.out.push(`${INSTALL_REFUSED}\n`);
+					return proc.exit(installed);
 				}
-				if (startFails !== undefined) return proc.exit(1, startFails);
-				startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
-				proc.exit(0);
+				const [code, stderr] = startOn(m, proc, script.args.slice(9));
+				proc.exit(code, stderr);
 			});
 			return proc;
 		}
