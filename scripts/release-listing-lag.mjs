@@ -9,6 +9,7 @@
 // to warn and go on.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { isMain } from './is-main.mjs';
 
 export const REGISTRY = 'https://registry.npmjs.org/';
@@ -21,11 +22,13 @@ export const minutes = ms => {
 };
 
 /**
- * npm's time for `name@version`, or undefined when it can't be read: two tries, each bounded by `timeoutMs`. A packument without a
- * readable time for the version (a cached one from before npm listed it) is a failed try too.
+ * npm's time for `name@version`, or undefined when it can't be read: `tries` tries, `every` ms apart, each bounded by `timeoutMs`.
+ * A packument without a readable time for the version is a failed try too: the full packument is cached apart from the one the
+ * publish step waits on, so right after npm lists a version (the launcher, read last) it can still be the copy from before.
  */
-export async function listedAt(name, version, { registry = REGISTRY, fetchImpl = fetch, timeoutMs = 15_000 } = {}) {
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+export async function listedAt(name, version, { registry = REGISTRY, fetchImpl = fetch, timeoutMs = 15_000, tries = 4, every = 15_000, wait = sleep } = {}) {
+  for (let attempt = 1; attempt <= tries; attempt += 1) {
+    if (attempt > 1) await wait(every);
     try {
       const response = await fetchImpl(`${registry}${encodeURIComponent(name)}`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
       if (response.ok) {
@@ -43,13 +46,13 @@ export async function listedAt(name, version, { registry = REGISTRY, fetchImpl =
  * The lag of each upload: `[{ package, version, uploaded, listed, lagMs }]`, slowest first, packages npm's time can't be read for
  * last. `plan` is the release plan's packages; `uploads` is the publish step's lines.
  */
-export async function listingLags({ plan, uploads, registry, fetchImpl }) {
+export async function listingLags({ plan, uploads, registry, fetchImpl, wait }) {
   const byDirectory = new Map(plan.map(pkg => [pkg.directory, pkg]));
   const rows = await Promise.all(uploads.split('\n').filter(Boolean).map(async line => {
     const [directory, uploaded] = line.trim().split(/\s+/);
     const pkg = byDirectory.get(directory);
     if (!pkg || Number.isNaN(Date.parse(uploaded))) return undefined;
-    const listed = await listedAt(pkg.name, pkg.version, { registry, fetchImpl });
+    const listed = await listedAt(pkg.name, pkg.version, { registry, fetchImpl, wait });
     return { package: pkg.name, version: pkg.version, uploaded, listed: listed ?? null, lagMs: listed ? Date.parse(listed) - Date.parse(uploaded) : null };
   }));
   return rows.filter(Boolean).sort((a, b) => (b.lagMs ?? -Infinity) - (a.lagMs ?? -Infinity));
@@ -64,12 +67,12 @@ export function lagTable(rows) {
 }
 
 /** `{ measured, summary }`: the table, or why the release could not be measured at all. */
-export async function main({ root = process.cwd(), registry, fetchImpl } = {}) {
+export async function main({ root = process.cwd(), registry, fetchImpl, wait } = {}) {
   let rows = [];
   try {
     const plan = JSON.parse(readFileSync(join(root, '.release/release-plan.json'), 'utf8')).packages;
     const uploads = readFileSync(join(root, '.release/publish/uploaded'), 'utf8');
-    rows = await listingLags({ plan, uploads, registry, fetchImpl });
+    rows = await listingLags({ plan, uploads, registry, fetchImpl, wait });
     writeFileSync(join(root, '.release/listing-lag.json'), `${JSON.stringify(rows, null, 2)}\n`);
   } catch (error) {
     return { measured: false, summary: `npm's listing lag was not measured (${error instanceof Error ? error.message : 'unknown error'}).\n` };
