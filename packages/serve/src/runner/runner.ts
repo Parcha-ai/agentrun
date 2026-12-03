@@ -1182,6 +1182,20 @@ export function startRunner(options: RunnerOptions): Runner {
    *  not land gives nothing back: a release would leave the run running with no cut, and the next claim would start it as
    *  a new turn. The claim lapses instead, and the runner that takes the run over next is one more lost runner, so it ends
    *  the run again. */
+  /** Ends the run of `claim`, whose turn lost its runner `lost` times in a row, through lostEnded: said once, for its
+   *  metric line, and kept among the endings a close waits on. */
+  const endLost = (claim: Claim, lost: number) => {
+    emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
+    const key = `${claim.runId}:${claim.epoch}`;
+    endingClaims.add(key);
+    const ending = lostEnded(claim, lost);
+    endings.add(ending);
+    void ending.finally(() => {
+      endings.delete(ending);
+      endingClaims.delete(key);
+    });
+  };
+
   const lostEnded = async (claim: Claim, lost: number) => {
     const only: EndOnly = { claim, landed: false, renewing: false };
     endOnly.add(only);
@@ -1612,9 +1626,24 @@ export function startRunner(options: RunnerOptions): Runner {
           emit({ type: "error", runId: claim.runId, step: "claim", message: "claim lost before its loop started" });
           continue;
         }
+        // A turn that lost runners keeps its count of them (lostInARow) only while no claim of it is given back with nothing
+        // cut: a release starts the run's next claim on a new turn, its count at 0 again. So such a claim is never given
+        // back before its loop starts (a read that failed, a cancel not written): at maxLostRunners it ends the run as the
+        // guard below does; short of that it lapses, one more lost runner, as a claim whose count could not be read does.
+        const lost = lostRunners.get(claim.runId);
+        const keepsLost = (lost === "unread" || (typeof lost === "number" && lost > 0)) && !liveHold(runs.get(claim.runId));
+        const giveBack = async (said: boolean) => {
+          if (!keepsLost) {
+            await release(claim, {}).then(() => {
+              if (said) emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" });
+            }, () => {});
+            return;
+          }
+          if (typeof lost === "number" && lost >= maxLostRunners && !closed && !killed) endLost(claim, lost);
+        };
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
-          await release(claim, {}).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
+          await giveBack(true);
           continue;
         }
         const deadline = deadlines.get(claim.runId);
@@ -1627,12 +1656,12 @@ export function startRunner(options: RunnerOptions): Runner {
             return false;
           });
           if (!cancelled) {
-            await release(claim, {}).catch(() => {});
+            await giveBack(false);
             continue;
           }
           stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
           if (!stop) {
-            await release(claim, {}).catch(() => {});
+            await giveBack(false);
             continue;
           }
         }
@@ -1655,21 +1684,10 @@ export function startRunner(options: RunnerOptions): Runner {
         // A claim whose lost runners could not be read is not started either, nor given back: a release would leave the run
         // running with no cut, and the next claim would start it as a new turn. It lapses, and the runner that takes the
         // run over next reads again, this claim one more lost runner.
-        const lost = lostRunners.get(claim.runId);
         if (lost === "unread" && !liveHold(runs.get(claim.runId))) continue;
-        if (typeof lost === "number" && !liveHold(runs.get(claim.runId))) {
-          if (lost >= maxLostRunners && !closed && !killed) {
-            emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
-            const key = `${claim.runId}:${claim.epoch}`;
-            endingClaims.add(key);
-            const ending = lostEnded(claim, lost);
-            endings.add(ending);
-            void ending.finally(() => {
-              endings.delete(ending);
-              endingClaims.delete(key);
-            });
-            continue;
-          }
+        if (typeof lost === "number" && !liveHold(runs.get(claim.runId)) && lost >= maxLostRunners && !closed && !killed) {
+          endLost(claim, lost);
+          continue;
         }
         const before = runs.get(claim.runId);
         // A hold whose end landed holds nothing: that end commit released the run, and a message may have reopened it since.
