@@ -4737,6 +4737,9 @@ Known limits:
 - On Postgres, migration 0036 (each imported package keyed by its workspace) is breaking for runners and raises the
   floor to 36: drain and stop the runners of earlier builds before this build's server starts, then start this build's
   runners. On SQLite the server's open re-keys the table in place at version 18, and runners are unaffected.
+- On Postgres, migration 0037 changes no table and raises the runner floor to 37, so runners of earlier builds stop
+  (they choose a run's model differently from what this server admits): drain and stop them before this build's server
+  starts, then start this build's runners. One still running stops at its next lease renewal, naming the floor.
 
 ### Share host
 
