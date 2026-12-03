@@ -379,7 +379,8 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * Each computer create answered that the vendor's listing has not yet shown, by name to its machine id and the labels
 	 * create gave it: a retry of its request finds it here, and list() reads it, by its id, where the listing would not
-	 * show it yet. An entry goes once the listing shows the computer (#checkListed), a read finds the machine gone or not
+	 * show it yet. An entry goes once the listing's check sees the listing show the computer for its whole window
+	 * (#checkListed; a retry's one listing never lets it go), a read by a retry or list() finds the machine gone or not
 	 * this one, or release deletes it. This instance's alone: another instance's retry and list() go by the listing.
 	 */
 	readonly #keptUnlisted = new Map<string, { id: string; labels: Record<string, string> }>();
@@ -744,11 +745,13 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "list", at);
 		if (!listed.ok) return listed;
 		const found = listed.value.filter((machine) => ours(machine.labels, name));
+		// A kept computer this listing shows stays kept: one listing is no proof the next shows it, and only the listing's
+		// check lets it go, once its polls span listedStableMs (#untilListed).
 		if (found.length === 0) {
 			const kept = await this.#keptOf(name, signal);
 			if (!kept.ok) return kept;
 			if (kept.value !== undefined) return this.#again(spec, name, kept.value, signal);
-		} else this.#keptUnlisted.delete(name);
+		}
 		if (found.length > 1) return this.#fail("exists", `${found.length} machines carry the name ${name} (${found.map((m) => m.id).join(", ")}): create with a new request id`);
 		if (found.length === 1) return this.#again(spec, name, found[0] as Machine, signal);
 		if (taken) return taken;
@@ -780,8 +783,8 @@ export class HostedProvider implements ComputerProvider {
 			}
 			return this.#abandon(ref, prepared.error, signal);
 		}
-		// The last read of the name, once this machine is listed: one made by another instance and listed only now is
-		// settled here, the oldest kept and every other deleted.
+		// The last read of the name: one made by another instance and listed only now is settled here, the oldest kept and
+		// every other deleted; one the listing shows only after create answers, by the listing's check (#checkListed).
 		at = performance.now();
 		const last = await this.#converge(name, ref.id, signal);
 		marked(mark, "converge.last", at);
@@ -1584,15 +1587,24 @@ export class HostedProvider implements ComputerProvider {
 	 * first, the pause doubling up to pollMs, so a vendor slow to list costs a few calls. One not settled by listedMs is
 	 * read by its id (#unlisted). The check stops, with nothing said, once release or a failed tripwire lets the computer
 	 * go (#unkeep), or create's signal aborts.
+	 *
+	 * create no longer waits for the listing, so two instances' creates of one request can each answer its own machine
+	 * before the listing shows either. The check holds convergence's rule in their place: a poll that lists another machine
+	 * of the request settles the name as #converge does, the oldest kept and every other deleted. Where this computer is
+	 * not the one kept, it was deleted, and its request ends as at listedMs (#lost). A poll whose settling failed never
+	 * counts as one that showed it, so the check does not end with two machines listed.
 	 */
 	#checkListed(ref: ComputerRef, labels: Record<string, string>, signal?: AbortSignal, also?: Record<string, string>): void {
 		this.#keptUnlisted.set(ref.name, { id: ref.id, labels: { ...labels } });
 		const stop = new AbortController();
 		this.#listing.set(ref.id, stop);
 		const stopped = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
-		void this.#untilListed(ref, stopped, also).finally(() => {
-			if (this.#listing.get(ref.id) === stop) this.#listing.delete(ref.id);
-		});
+		void this.#untilListed(ref, stopped, also)
+			// An onNote that throws is no failure of create's, which has answered: the check ends there.
+			.catch(() => {})
+			.finally(() => {
+				if (this.#listing.get(ref.id) === stop) this.#listing.delete(ref.id);
+			});
 	}
 
 	async #untilListed(ref: ComputerRef, signal: AbortSignal, also?: Record<string, string>): Promise<void> {
@@ -1605,8 +1617,15 @@ export class HostedProvider implements ComputerProvider {
 			const listed = await listedBy(this.host, "the listing by name", byName(ref.name), listMs, signal, also);
 			if (signal.aborted || this.#keptUnlisted.get(ref.name)?.id !== ref.id) return;
 			seen.polls += 1;
+			let settled = true;
+			if (listed.ok && listed.value.some((machine) => machine.id !== ref.id && ours(machine.labels, ref.name) && alive(machine.state))) {
+				const kept = await this.#converge(ref.name, ref.id, signal);
+				if (signal.aborted || this.#keptUnlisted.get(ref.name)?.id !== ref.id) return;
+				if (kept.ok && kept.value !== undefined && kept.value.id !== ref.id) return this.#lost(ref, kept.value);
+				settled = kept.ok;
+			}
 			// A listing that failed shows nothing: the polls in a row start over, and listedMs still bounds the check.
-			if (listed.ok && listed.value.some((machine) => machine.id === ref.id)) {
+			if (settled && listed.ok && listed.value.some((machine) => machine.id === ref.id)) {
 				hits += 1;
 				seen.shown += 1;
 				since ??= Date.now();
@@ -1629,8 +1648,7 @@ export class HostedProvider implements ComputerProvider {
 	 * finds not running, or not there, is deleted, never signalled, and its request ends.
 	 */
 	async #unlisted(ref: ComputerRef, seen: { polls: number; shown: number; ms: number }, signal: AbortSignal): Promise<void> {
-		const asked = Object.entries(byName(ref.name)).map(([key, value]) => `${key}=${value}`).join(", ");
-		const what = `the listing by the labels ${asked} did not show ${ref.name} (machine ${ref.id}) on ${LISTED_ROUNDS} polls in a row within ${seconds(this.#timeouts.listedMs)} (${seen.polls} polls in ${seconds(seen.ms)}, ${seen.shown} of them showed it)`;
+		const what = `${listingWords(ref.name)} did not show ${ref.name} (machine ${ref.id}) on ${LISTED_ROUNDS} polls in a row within ${seconds(this.#timeouts.listedMs)} (${seen.polls} polls in ${seconds(seen.ms)}, ${seen.shown} of them showed it)`;
 		const read = await this.#get(ref.id, signal);
 		if (signal.aborted || this.#keptUnlisted.get(ref.name)?.id !== ref.id) return;
 		const say = (note: string) => this.#onNote?.({ computer: ref.name, note: `${what}; ${note}` });
@@ -1642,6 +1660,16 @@ export class HostedProvider implements ComputerProvider {
 		const { gone } = await this.#remove(ref, machine);
 		const found = machine === undefined ? (read.value === undefined ? "none" : "another machine, not this computer") : `it ${machine.state}`;
 		say(`a read by its id finds ${found}, so it ${gone.ok ? "was deleted" : `could not be deleted (${gone.error.message}); it ends at its deadline`}`);
+	}
+
+	/**
+	 * A computer create answered that #converge deleted from the listing's check (#untilListed), as another machine of its
+	 * request, kept, is the oldest: its request ends, as for one deleted at listedMs (#unlisted), and that is said.
+	 */
+	#lost(ref: ComputerRef, kept: Machine): void {
+		this.#unkeep(ref);
+		this.#end(ref.name);
+		this.#onNote?.({ computer: ref.name, note: `${listingWords(ref.name)} shows ${kept.id}, another machine of this request, which convergence keeps (the oldest), so ${ref.name} (machine ${ref.id}) was deleted` });
 	}
 
 	/** The listing's check of ref stopped, and its entry gone (#checkListed): its computer is let go. */
@@ -1787,8 +1815,9 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * Every computer this provider made that carries all of these labels, running or stopped: the listing finds them, and
 	 * a get of each reads its state, labels and end (foundBy). A computer create answered that the listing does not show
-	 * yet (#keptUnlisted) is read by its id where its labels match, so a sweep finds it the moment create answers. Its
-	 * network is the one its label records, as create made it (none without one); attach and network() read it from inside.
+	 * yet (#keptUnlisted) is read by its id where its labels match, so a sweep finds it the moment create answers; one that
+	 * read finds gone or under another name is let go, and its listing's check stopped. Its network is the one its label
+	 * records, as create made it (none without one); attach and network() read it from inside.
 	 */
 	async list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
 		const problem = filterProblem(labels);
@@ -1798,12 +1827,14 @@ export class HostedProvider implements ComputerProvider {
 		const listed = await foundBy(this.host, "the listing", wanted, this.#timeouts, signal);
 		if (!listed.ok) return listed.error.code === "timeout" ? this.#fail("timeout", `list did not finish within ${seconds(listMs)}: ${listed.error.message}`) : listed;
 		const shown = new Set(listed.value.map(({ id }) => id));
-		const kept = [...this.#keptUnlisted.values()].filter((entry) => !shown.has(entry.id) && carries(entry, wanted));
-		const reads = await Promise.all(kept.map(({ id }) => readMachine(this.host, id, requestMs, signal)));
+		const kept = [...this.#keptUnlisted].filter(([, entry]) => !shown.has(entry.id) && carries(entry, wanted));
+		const reads = await Promise.all(kept.map(async ([name, { id }]) => ({ ref: { id, name }, read: await readMachine(this.host, id, requestMs, signal) })));
 		const machines = [...listed.value];
-		for (const read of reads) {
+		for (const { ref, read } of reads) {
 			if (!read.ok) return read;
-			if (read.value !== undefined && carries(read.value, wanted)) machines.push(read.value);
+			// A read that finds it gone, or its id another name's, lets it go: no later list() reads it again (#keptOf).
+			if (read.value === undefined || !ours(read.value.labels, ref.name) || !alive(read.value.state)) this.#unkeep(ref);
+			else if (carries(read.value, wanted)) machines.push(read.value);
 		}
 		const infos: ComputerInfo[] = [];
 		for (const machine of machines) {
@@ -1992,6 +2023,9 @@ export class HostedProvider implements ComputerProvider {
 
 /** The labels a listing by one computer's name asks for. */
 const byName = (name: string): Record<string, string> => ({ [COMPUTER_LABEL]: "1", [NAME_LABEL]: name });
+
+/** A listing by one computer's name, in the listing check's notes' words. */
+const listingWords = (name: string): string => `the listing by the labels ${Object.entries(byName(name)).map(([key, value]) => `${key}=${value}`).join(", ")}`;
 
 /**
  * What a listing by a create's name asks beside byName on a host whose names carry the run and epoch (facts.labels.named):

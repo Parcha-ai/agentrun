@@ -885,7 +885,8 @@ test("a retry whose one listing shows the computer create kept unlisted keeps it
 	let shown = false;
 	const host = { ...fake.host, list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []) };
 	// listedStableMs past the retry: the check cannot settle while the listing shows it for the retry alone.
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, listedMs: 30_000, listedStableMs: 1_000 } });
+	// goneMs past pollMs: release's wait for the delete reads at pollMs too.
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, goneMs: 30_000, listedMs: 30_000, listedStableMs: 1_000 } });
 	const first = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" }));
 	shown = true;
 	assert.equal(made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" })).id, first.id, "the retry's listing shows it");
