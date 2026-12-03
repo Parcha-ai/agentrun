@@ -29,8 +29,9 @@ const FAST = { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 };
 const TIMEOUT = { code: "timeout", message: "Groundbox's create did not answer within 120 s" };
 const BAD_GATEWAY = { code: "vendor", vendor: "groundbox", message: "POST /sandboxes answered 502 internal: upstream error" };
 
-/** A provider whose creates answer `creates` in turn (then ok), and whose connects answer `connects` in turn (then ok). */
-function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false, holdSecond = false, slowRelease = 0 } = {}) {
+/** A provider whose creates answer `creates` in turn (then ok), and whose connects answer `connects` in turn (then ok).
+ *  `tripwires`: network none's tripwire of each computer made, in turn (CreatedComputer.tripwire; none past the list). */
+function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false, holdSecond = false, slowRelease = 0, tripwires = [] } = {}) {
   const computer = fakeComputer(root);
   const record = { requests: [], connects: 0, released: [], cutAt: [] };
   let made = 0;
@@ -55,7 +56,8 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
       const answer = creates.shift();
       if (answer) return { ok: false, error: answer };
       made += 1;
-      return { ok: true, value: { id: `c${made}`, name: `c${made}` } };
+      const tripwire = tripwires.shift();
+      return { ok: true, value: { id: `c${made}`, name: `c${made}`, ...(tripwire ? { tripwire: Promise.resolve(tripwire) } : {}) } };
     },
     async connect() {
       record.connects += 1;
@@ -145,6 +147,23 @@ test("a computer that did not connect for a timeout is deleted, then a new one i
   assert.deepEqual(record.released, [["c1", "delete"]], "the first deleted before the second is made");
   await answer.release();
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]]);
+});
+
+test("a computer that did not connect for a timeout but whose network none tripwire passed is tried again, the new one watched by its own tripwire", async () => {
+  const { answer, made, record } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }], tripwires: [{ ok: true, value: undefined }, { ok: true, value: undefined }] });
+  await made;
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
+  assert.deepEqual(record.released, [["c1", "delete"]]);
+  await answer.release();
+  assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]]);
+});
+
+test("a computer that did not connect for a timeout whose network none tripwire failed is never tried again: the start fails in the tripwire's words", async () => {
+  const words = "network none: an outside address answered from inside the computer c1; it was deleted";
+  const { made, record } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }], tripwires: [{ ok: false, error: { code: "refused", message: words } }] });
+  await assert.rejects(made, (error) => error.message.includes(words) && !/couldn't be reached/.test(error.message));
+  assert.deepEqual(record.requests, ["run-1#3"], "a tripwire's refusal is no provider not reached");
+  assert.deepEqual(record.released, [["c1", "delete"]]);
 });
 
 test("a computer that did not connect whose delete failed is not tried again: never two up at once", async () => {

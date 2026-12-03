@@ -26,7 +26,7 @@ import { type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type 
 import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
-import { recordedClient } from "../computer-calls.js";
+import { recordedClient, TripwireRefused } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
@@ -662,6 +662,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
         // to the server's log where it was thrown).
         if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind));
+        // Its tripwire's failure (network none's) under the start: the tripwire's words as they are, the run's end already.
+        if (error instanceof TripwireRefused) return error;
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
         if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode));
