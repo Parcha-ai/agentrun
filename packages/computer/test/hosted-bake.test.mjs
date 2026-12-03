@@ -432,13 +432,13 @@ test("bake.sweepAfterMs: the age past which the sweep deletes a group's old buil
 		["old-7.01d", { name: `${group}-dddddddddddd`, lastUsedAt: new Date(now - 7.01 * DAY) }],
 	];
 	const prefix = "agentrun-probe-sw4";
-	const group = await groupOf("sweep-d", prefix);
-	const shortened = fakeHost({ bake: "ok", bakeScope: "sweep-d", find: true, listImages: true, images: held(group) });
+	const group = await groupOf("sweep-f", prefix);
+	const shortened = fakeHost({ bake: "ok", bakeScope: "sweep-f", find: true, listImages: true, images: held(group) });
 	made(await new HostedProvider(shortened.host, { daemonPath: DAEMON_2, timeouts: TIMEOUTS, bake: { prefix, sweepAfterMs: 60_000 } }).bakeImage("img"));
 	assert.deepEqual(shortened.forgotten.sort(), ["old-2m", "old-6.99d", "old-7.01d"], "a minute: every build older than it");
 	const prefix2 = "agentrun-probe-sw5";
-	const group2 = await groupOf("sweep-e", prefix2);
-	const standing = fakeHost({ bake: "ok", bakeScope: "sweep-e", find: true, listImages: true, images: held(group2) });
+	const group2 = await groupOf("sweep-g", prefix2);
+	const standing = fakeHost({ bake: "ok", bakeScope: "sweep-g", find: true, listImages: true, images: held(group2) });
 	made(await new HostedProvider(standing.host, { daemonPath: DAEMON_2, timeouts: TIMEOUTS, bake: { prefix: prefix2 } }).bakeImage("img"));
 	assert.deepEqual(standing.forgotten, ["old-7.01d"], "none given: 7 days");
 	for (const sweepAfterMs of [0, -1, 1.5, "60000", Number.NaN, Number.POSITIVE_INFINITY, null]) {
