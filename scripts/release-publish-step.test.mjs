@@ -130,7 +130,9 @@ const DIST_TAGS = { '@scope/a': { latest: '0.1.0-beta.98' }, '@scope/b': { lates
 const REGISTRY = '--registry=https://registry.npmjs.org/';
 const published = (pkg, tag) => `publish .release/packages/${pkg}.tgz --ignore-scripts --access public --tag ${tag} --provenance ${REGISTRY}`;
 // The launcher goes up under the holding tag (release-<run id>, release-local here), then its own tag moves to it and the holding tag goes.
-const HOLD = 'release-local';
+// The run's own id names the holding tag: set here, as a runner sets it, so the tests read the same tag on a runner and off one.
+const RUN_ID = '4242';
+const HOLD = `release-${RUN_ID}`;
 const moved = tag => `dist-tag add @scope/launcher@0.4.38 ${tag} ${REGISTRY}`;
 const UNHELD = `dist-tag rm @scope/launcher ${HOLD} ${REGISTRY}`;
 const launched = tag => [published('c', HOLD), moved(tag), UNHELD];
@@ -224,7 +226,7 @@ async function publishRuns(runs) {
       const result = { status: 0, stdout: '', stderr: '' };
       for (const script of steps) {
         const ran = await exec('bash', ['-e', '-c', script], { cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RELEASE_TAG: 'v0.1.0-beta.99',
-        HOSTED_CAPABILITIES_URL: `http://127.0.0.1:${server.address().port}${prefix}/v2/capabilities`, AGENTRUN_TELEMETRY: '0', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, ...env } })
+        HOSTED_CAPABILITIES_URL: `http://127.0.0.1:${server.address().port}${prefix}/v2/capabilities`, AGENTRUN_TELEMETRY: '0', GITHUB_RUN_ID: RUN_ID, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, ...env } })
           .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
         Object.assign(result, { status: ran.status, stdout: result.stdout + ran.stdout, stderr: result.stderr + ran.stderr });
         if (ran.status !== 0) break;
