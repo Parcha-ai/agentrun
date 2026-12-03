@@ -123,15 +123,18 @@ test("on the machine: the session's model proxy starts while the catalog is read
   writeFileSync(catalog, JSON.stringify({ models: [entry('luna-test')] }, null, 2));
   const reading = join(dir, 'reading');
   const go = join(dir, 'go');
-  // The dump says it started, then holds until the test lets it go (at most 10 s).
-  const command = binaryIn(dir, `touch '${reading}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; cat '${catalog}'`);
+  // The dump says it started, then holds until the test lets it go (at most 20 s): on a loaded host the proxy may take
+  // seconds to listen, and it is given all of them.
+  const command = binaryIn(dir, `touch '${reading}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; cat '${catalog}'`);
   const listening = () => process.getActiveResourcesInfo().filter((kind) => kind === 'TCPServerWrap').length;
+  // An earlier test's proxy may still be closing: a count taken beside it would see that one go as this one comes.
+  for (const end = Date.now() + 10_000; listening() > 0; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "no earlier test's server is left");
   const before = listening();
   const acquired = localMachine({ dir: join(dir, 'session'), env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r3' }, model: gatewayHandler(route) });
   let started = false;
   try {
     for (const end = Date.now() + 10_000; !existsSync(reading); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'the catalog read starts');
-    for (const end = Date.now() + 3_000; !started && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20))) started = listening() > before;
+    for (const end = Date.now() + 15_000; !started && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20))) started = listening() > before;
   } finally {
     writeFileSync(go, '');
   }

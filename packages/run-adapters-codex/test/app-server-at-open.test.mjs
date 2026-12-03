@@ -7,6 +7,7 @@
 // On the stand-in app-server (fake-app-server.mjs), which logs every line it receives with when and in which process
 // (FAKE_CODEX_FRAMES), its model requests through the session's proxy to a scripted provider. No network, no Codex.
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,8 +23,9 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-open-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 
-/** A Codex adapter on the stand-in, its frames in `frames`, its model a provider that answers every request. */
-function adapter() {
+/** A Codex adapter on the stand-in, its frames in `frames`, its model a provider that answers every request with
+ *  `credential`. */
+function adapter(credential = () => 'provider-secret') {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   const frames = join(dir, 'frames.jsonl');
   const sessions = join(dir, 'sessions');
@@ -33,7 +35,7 @@ function adapter() {
   };
   const codex = codexAdapter({
     model: 'luna-test',
-    provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
+    provider: { origin: 'https://provider.invalid', credential },
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir: sessions,
     standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_FRAMES: frames } },
@@ -90,6 +92,20 @@ test("a new session's app-server starts and is initialized at open, and its firs
   assert.deepEqual([...new Set(frames.map((f) => f.pid))], [ready.pid], 'the turn ran on the process started at open');
 });
 
+test("the provider's credential is read in the send's async context, not the open's, though the session's proxy started at open", async (t) => {
+  const als = new AsyncLocalStorage();
+  const read = [];
+  const { codex, received } = adapter(() => (read.push(als.getStore()), 'provider-secret'));
+  const store = memorySessionStore();
+  const session = await als.run('open', async () => codex.open(spec(), await io(store, 'step:early')));
+  t.after(() => session.close());
+  await until(() => initialized(received()), 'the app-server is initialized at open');
+  await als.run('send', () => session.send('the message'));
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.ok(read.length > 0, 'the credential was read');
+  assert.deepEqual([...new Set(read)], ['send'], 'each read in the context of the send');
+});
+
 for (const how of ['closed', 'stopped by its host']) {
   test(`a session ${how} before its first message leaves no app-server and no model proxy`, async (t) => {
     const { codex, received, proxyUrl } = adapter();
@@ -101,8 +117,11 @@ for (const how of ['closed', 'stopped by its host']) {
     assert.ok(processAlive(ready.pid), 'the app-server runs');
     const url = proxyUrl();
     assert.ok(url, "Codex's config names the session's proxy");
-    if (how === 'closed') await session.close();
-    else host.abort(new Error('the run ended'));
+    if (how === 'closed') {
+      await session.close();
+      // A close waits for its early start to end: the process is gone when it returns.
+      assert.equal(processAlive(ready.pid), false, 'the app-server is gone when the close returns');
+    } else host.abort(new Error('the run ended'));
     await until(() => !processAlive(ready.pid), 'the app-server is gone', 5_000);
     let reached = true;
     for (const end = Date.now() + 5_000; reached && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) {
