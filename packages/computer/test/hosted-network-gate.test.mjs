@@ -68,6 +68,23 @@ test("networkGate: one rule for every form, its words naming the form; none's wo
 	]);
 });
 
+test("networkGate: each rule holds under every form on its own, one finding in that form's words", () => {
+	const faults = [
+		["routes unread", { routes: null, routesError: "cannot dump" }, "and the routes could not be read (cannot dump), so no default route is proven absent"],
+		["a default route through lo", { routes: [...LOOPBACK_ROUTES, route("inet", "0.0.0.0/0", "unicast", "lo")] }, "read back a route out: inet unicast 0.0.0.0/0 dev lo"],
+		["a route on another interface", { routes: [...LOOPBACK_ROUTES, route("inet", "10.0.0.0/8", "unicast", "eth0")] }, "read back a route out: inet unicast 10.0.0.0/8 dev eth0"],
+		["no nameservers", { nameservers: undefined }, "and the probe reported no nameservers, so no resolver is proven unreachable"],
+		["no port-53 table", { dns: undefined }, "and the probe reported no port-53 listeners, so no resolver is proven unreachable"],
+		["a port-53 listener", { dns: { listeners: [{ protocol: "udp", address: "127.0.0.53", port: 53 }], incomplete: [] } }, "read back a resolver it can reach: udp 127.0.0.53:53 listens on port 53 (resolv.conf names 127.0.0.53)"],
+		["a port-53 table half read", { dns: { listeners: [], incomplete: ["/proc/net/tcp6: permission denied"] } }, "and the port-53 listeners could not all be read (/proc/net/tcp6: permission denied), so no resolver is proven unreachable"],
+	];
+	for (const [network, declared] of [["none", "none"], ["open", "open"], [ALLOW, "allow (3 hosts)"]]) {
+		for (const [what, patch, words] of faults) {
+			assert.deepEqual(isolation.networkGate({ ...clean(), ...patch }, network), [`network: declared ${declared}, ${words}`], `${declared}, ${what}`);
+		}
+	}
+});
+
 // --- the gate on create, under open and a list ---
 
 test("create under open or a list runs the gate before it answers: the targetless probe first, its report the gate's, then the relay's probe; no tripwire", async () => {
@@ -95,6 +112,7 @@ test("a gate under open or a list that fails refuses create in words naming the 
 		["a resolver listening", { dns: { listeners: [{ protocol: "udp", address: "127.0.0.53", port: 53 }], incomplete: [] } }, "read back a resolver it can reach: udp 127\\.0\\.0\\.53:53 listens on port 53"],
 		["routes the probe could not dump", { routes: null }, "and the routes could not be read \\(cannot dump the inet routes over rtnetlink: operation not supported\\), so no default route is proven absent"],
 		["no nameservers read", { nameservers: null }, "and the probe reported no nameservers, so no resolver is proven unreachable"],
+		["no port-53 table read", { dns: null }, "and the probe reported no port-53 listeners, so no resolver is proven unreachable"],
 		["port-53 listeners not all read", { dns: { listeners: [], incomplete: ["/proc/net/udp6: permission denied"] } }, "and the port-53 listeners could not all be read \\(\\/proc\\/net\\/udp6: permission denied\\)"],
 		["a probe that reports none of it", { probe: "no-gate" }, "and the routes could not be read \\(the probe reported no routes\\)"],
 	];
