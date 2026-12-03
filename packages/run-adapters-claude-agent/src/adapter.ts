@@ -12,7 +12,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
-import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type GateCall, type HostSkill, type HostTool, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
+import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
@@ -414,6 +414,33 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
 
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
 
+/** A ticket's or a turn entry's `capCut` when it is one (two money figures). */
+const capCutOf = (value: unknown): CapCut | undefined => {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
+  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { capUsd, raiseToUsd } : undefined;
+};
+
+/** The runner's hooks, keeping the cap's cut (ModelTicket.capCut) of the last answer request they admitted: a request
+ *  of the turn's own (never a side call, nor one that answers no turn). The CLI reads a cut answer only from its result,
+ *  which never says that the cap limited it, so a turn whose final answer is cut asks these (`capCut`) at its end. */
+function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () => CapCut | undefined; reset: () => void } {
+  let last: CapCut | undefined;
+  const beforeRequest: ModelPort["beforeRequest"] = async (request) => {
+    const ticket = await hooks.beforeRequest(request);
+    if (!request.side && !request.unanswered) last = capCutOf((ticket as { capCut?: unknown } | undefined)?.capCut);
+    return ticket;
+  };
+  const kept = new Proxy(hooks, {
+    get(target, prop) {
+      if (prop === "beforeRequest") return beforeRequest;
+      const value = Reflect.get(target, prop, target) as unknown;
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+  return { hooks: kept, capCut: () => last, reset: () => void (last = undefined) };
+}
+
 /** Root keywords the pinned CLI (2.1.286) drops a tool for, with no word to the model or the host: measured, a root
  *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */
 const CLI_DROPS_ROOT = ["anyOf", "allOf", "oneOf"] as const;
@@ -482,6 +509,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const budget = windowBudget(spec.contextWindow ?? options.contextWindow, spec.system);
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : [])];
+      // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
+      const capCuts = keptCapCuts(io.models);
       const acquire = localMachine({
         dir,
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
@@ -489,7 +518,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(options.confine ? { confine: options.confine } : {}),
         // On a login, no proxy: the CLI calls Anthropic itself.
         ...(provider ? { proxy: {
-          hooks: io.models,
+          hooks: capCuts.hooks,
           ...(budget.resultBudget?.turn ? { turn: budget.resultBudget.turn } : {}),
           tools: tools.map((t) => t.name),
           ...(builtins.length ? { builtins } : {}),
@@ -514,6 +543,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       const sdk = withStopEndingPrompts(thinkingAt(options.sdk ?? (await import("@anthropic-ai/claude-agent-sdk")) as unknown as ClaudeAgentSdk, thinkingOf(spec, thinking)), () => drive.signal);
       const harness = claudeCodeHarness({
         name: CLAUDE_AGENT_ID,
+        capCut: capCuts.capCut,
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).
@@ -603,8 +633,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         running = (async () => {
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose final answer the model cut at its output limit, the CLI's recovery of it spent, says so on its
-          // turn_end: stopReason "length", with the output tokens its result reports.
-          let stop: { stopReason?: "length"; outputTokens?: number } = {};
+          // turn_end: stopReason "length", with the output tokens its result reports, and the cap's figures when the run's
+          // cap limited that answer's output.
+          let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
+          capCuts.reset();
           for (let attempt = 0; !outcome; attempt += 1) {
             const current = drive;
             try {
@@ -612,8 +644,11 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               // A steer written as the drive's inbox closed (the turn was ending) is pending, and no turn of the drive
               // sends it: the turn goes on with it, as the harness's own steer placed while a turn ends does.
               while (!current.signal.aborted && pendingSubmissions(current.state()).length > 0) await harness.drive(current);
-              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown } | undefined;
-              if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}) };
+              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
+              if (ended?.stopReason === "length") {
+                const capCut = capCutOf(ended.capCut);
+                stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCut ? { capCut } : {}) };
+              }
               outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
             } catch (error) {
               // Stopped by the session or its host: interrupted. Halted by anything else (a spend cap, the mirror, a refused
