@@ -8,7 +8,7 @@ import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { scratch } from "./support.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -50,11 +50,12 @@ test("the image's build context holds the workspace and the console's sources, a
 test("every stage builds on one digest-pinned debian trixie base, its Node the verified 24.22.3 alone, and the runtime has git 2.40 or newer", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stages = [...dockerfile.matchAll(/^FROM (?:--platform=\S+ )?(\S+)(?: AS (\S+))?$/gm)].map(([, image, name]) => ({ image, name }));
-  assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "inputs", "computerd", "runas", "phoned", "deps", "console", "build", "runtime-deps", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, the build inputs' stage, the daemon's, the run helper's and phoned's stages, the dependencies' stage, the console's, the build's and the runtime dependencies' stages, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
+  assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "inputs", "computerd", "runas", "phoned", "deps", "console", "build", "pack", "packed", "runtime-deps", "layout", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, the build inputs' stage, the daemon's, the run helper's and phoned's stages, the dependencies' stage, the console's, the build's, its archives' (pack, packed), the runtime dependencies' and the layout's stages, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
   assert.match(stages[0].image, /^debian:trixie-slim@sha256:[0-9a-f]{64}$/, "plain Debian, pinned by digest: no other Node in any layer");
-  // The three stages that start from the installed dependencies build on the deps stage, which builds on that base.
-  const onDeps = ["console", "build", "runtime-deps"];
-  for (const stage of stages) assert.equal(stage.image, onDeps.includes(stage.name) ? "deps" : stages[0].image, `one base for every stage: ${stage.name ?? "runtime"}`);
+  // The three stages that start from the installed dependencies build on the deps stage, which builds on that base; the
+  // pack stage on the build, the layout on the runtime dependencies, and packed holds the archives alone.
+  const on = { console: "deps", build: "deps", "runtime-deps": "deps", pack: "build", packed: "scratch", layout: "runtime-deps" };
+  for (const stage of stages) assert.equal(stage.image, on[stage.name] ?? stages[0].image, `one base for every stage: ${stage.name ?? "runtime"}`);
   // The node stage installs the release through install-node.sh, which verifies it against the pinned signer.
   const [, node] = dockerfile.split(/^FROM /m);
   assert.match(node, /^ARG NODE_VERSION=24\.22\.3$/m, "Node 24.22.3, the November 2026 security release");
@@ -218,9 +219,12 @@ test("phoned, the daemon and the run helper build in stages of their own, from t
     assert.ok(text.includes(` ${scripts[script]} \\\n`), `the ${name} stage runs ${script}'s command, ${scripts[script]}`);
     for (const file of await withImports(scripts[script].replace(/^node /, "packages/computer/"))) assert.ok(copiedPaths(text).includes(file), `the ${name} stage copies ${file}, which ${script} runs`);
   }
-  const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
-  assert.match(runtime, /^COPY --from=computerd --chown=root:root \/src\/packages\/computer\/dist\/ \/opt\/agentrun\/packages\/computer\/dist\/$/m, "the runtime takes the daemon into the computer package's dist");
-  assert.match(runtime, /^COPY --from=phoned --chown=root:root \/src\/packages\/computer\/dist\/phoned\.jar \/opt\/agentrun\/packages\/computer\/dist\/phoned\.jar$/m, "and phoned beside it");
+  // The daemons reach the image in the computer package's archive (the pack stage packs them, as the release's build:daemon
+  // leaves them); the fixture daemon and phoned, which no archive holds, the layout lays beside them.
+  assert.match(stageOf(dockerfile, "pack"), /^COPY --from=computerd \/src\/packages\/computer\/dist\/computerd-linux-amd64 \/src\/packages\/computer\/dist\/computerd-linux-arm64 \/src\/packages\/computer\/dist\/computerd\.json packages\/computer\/dist\/$/m, "the computer package packs with the daemon");
+  const layout = stageOf(dockerfile, "layout");
+  assert.match(layout, /^COPY --from=computerd \/src\/packages\/computer\/dist\/computerd-fixture-linux-amd64 packages\/computer\/dist\/$/m, "the fixture daemon beside it");
+  assert.match(layout, /^COPY --from=phoned \/src\/packages\/computer\/dist\/phoned\.jar packages\/computer\/dist\/$/m, "and phoned");
   // CI's phoned job lays out the same SDK files from the same zips: one pair of pins.
   const action = await readFile(join(ROOT, ".github/actions/android-toolchain/action.yml"), "utf8");
   const pins = (text) => [...new Set(text.match(/\b[0-9a-f]{64}\b/g))].sort();
@@ -308,7 +312,45 @@ test("the build stage builds the workspace from the checkout without the console
   assert.match(runs(build).find((run) => run.includes("copy-page.mjs")) ?? "", / && find \/src ! -type l [^\n]* -exec chmod a\+rX,go-w \{\} \+$/, "the tree ends readable by all and writable by root alone");
 });
 
-test("the runtime lays what changes least first: the tools, then the dependencies from a stage that reads no source, then the build's tree without them", async () => {
+test("the image's packages are laid from the archives the release packs: packed here outside a release, the release's own in one, and nothing of the checkout beside them but what the image names", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  const { PACKED_DIRECTORIES } = await import(pathToFileURL(join(ROOT, "scripts/pack-packages.mjs")).href);
+  // The pack stage: the build's tree, with the daemon its stage built, packed by the list verify-packages packs.
+  assert.match(dockerfile, /^FROM build AS pack$/m);
+  const pack = stageOf(dockerfile, "pack");
+  assert.deepEqual(runs(pack), ["RUN node scripts/pack-packages.mjs /packed"], "packed as the release packs, by its list");
+  assert.deepEqual(pack.match(/^COPY .*$/gm), ["COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/"], "the computer package packs with the daemon for both architectures, as the release's build:daemon leaves it");
+  // The stage the release replaces (--build-context packed=...): the archives alone, at its root.
+  assert.match(dockerfile, /^FROM scratch AS packed\nCOPY --from=pack \/packed\/ \/\n\n/m, "the archives alone, so a build context of the release's archives stands in for it");
+  // The layout: over the runtime's dependencies (each package's own node_modules from the lock), each package laid from
+  // its archive by the same list, then the image's own additions, each named.
+  assert.match(dockerfile, /^FROM runtime-deps AS layout$/m);
+  const layout = stageOf(dockerfile, "layout");
+  assert.match(layout, /^COPY --from=packed \/ \/tmp\/packed\/$/m, "it takes the stage packed, whichever stands for it");
+  assert.match(runs(layout)[0], /^RUN node \/tmp\/lay\/packages\/serve\/docker\/lay-packages\.mjs \/tmp\/packed \/src \\\n +\$\(node --input-type=module -e '[^']*PACKED_DIRECTORIES[^']*'\) \\\n && rm -rf \/tmp\/packed \/tmp\/lay$/, "lay-packages.mjs lays the list pack-packages.mjs packs, then the archives go");
+  assert.deepEqual(contextCopies(layout), [
+    "packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/",
+    "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
+    "packages/serve/docker packages/serve/docker",
+    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/",
+    "scripts/is-main.mjs scripts/",
+  ], "of the checkout, the layout's tools and the image's own additions alone");
+  assert.deepEqual([...layout.matchAll(/^COPY --from=(computerd|phoned) (\S+)/gm)].map(([, stage, path]) => `${stage} ${path}`), [
+    "computerd /src/packages/computer/dist/computerd-fixture-linux-amd64",
+    "phoned /src/packages/computer/dist/phoned.jar",
+  ], "and the two computer files no package ships");
+  assert.match(runs(layout).at(-1), /^RUN find \/src\/packages \/src\/scripts ! -type l .* -exec chmod a\+rX,go-w \{\} \+$/, "every file readable by all and writable by root alone");
+  // A workspace package the release does not pack leaves the image, and so does its link in node_modules.
+  const unpacked = [];
+  for (const directory of await readdir(join(ROOT, "packages"))) {
+    const manifest = join(ROOT, "packages", directory, "package.json");
+    if (existsSync(manifest) && !PACKED_DIRECTORIES.includes(directory)) unpacked.push(JSON.parse(await readFile(manifest, "utf8")).name);
+  }
+  const removed = runs(stageOf(dockerfile, "runtime-deps")).join("\n").match(/node_modules\/@parcha\/\S+/g) ?? [];
+  assert.deepEqual(removed.map((path) => path.slice("node_modules/".length)).sort(), unpacked.sort(), "runtime-deps drops the link of every workspace package the release does not pack, and no other");
+});
+
+test("the runtime lays what changes least first: the tools, then the dependencies from a stage that reads no source, then the packages laid from their archives", async () => {
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   assert.match(dockerfile, /^FROM deps AS runtime-deps$/m, "the runtime's dependencies start from the installed workspace");
   assert.equal(stageOf(dockerfile, "runtime-deps").match(/^(COPY|ADD) /gm), null, "and read nothing else: only a change to an install input rebuilds them");
@@ -318,18 +360,52 @@ test("the runtime lays what changes least first: the tools, then the dependencie
   assert.ok(deps >= 0, "the runtime takes node_modules from the runtime's dependencies");
   // One COPY of it: within one, the files pnpm linked to one inode stay one.
   assert.equal(runtime.match(/^COPY --from=runtime-deps /gm)?.length, 1, "in one COPY");
-  for (const copy of ["COPY --from=adb ", "COPY --from=docker ", "COPY --from=ffmpeg ", "COPY --from=runas ", "setcap cap_chown,cap_setuid,cap_setgid,cap_setpcap+ep"]) assert.ok(at(copy) >= 0 && at(copy) < deps, `${copy.trim()} comes before the dependencies`);
+  for (const copy of ["COPY --from=adb ", "COPY --from=docker ", "COPY --from=ffmpeg ", "COPY --from=runas ", "setcap cap_chown,cap_setuid,cap_setgid,cap_setpcap+ep"]) assert.ok(at(copy) >= 0 && at(copy) < deps, `${copy.trim()} comes before the dependencies, which change more often`);
   assert.equal(runtime.slice(deps).match(/^COPY --from=(adb|docker|ffmpeg|runas) /gm), null, "and none of them after");
-  // The build's tree, entry by entry, node_modules aside: a source edit replaces these layers alone.
-  const tree = [...runtime.matchAll(/^COPY --from=build (.*)$/gm)].map(([, args]) => args);
-  assert.deepEqual(tree, [
-    "--chown=root:root /src/package.json /src/pnpm-lock.yaml /src/pnpm-workspace.yaml /src/tsconfig.base.json /opt/agentrun/",
-    "--chown=root:root /src/scripts /opt/agentrun/scripts",
-    "--chown=root:root /src/packages /opt/agentrun/packages",
-    "--chown=root:root /opt/harnesses /opt/harnesses",
-  ], "the build's tree without node_modules, then the baked harnesses");
-  assert.ok(at("\nCOPY --from=build ") > deps, "after the dependencies, by far the image's largest layer");
-  for (const entry of await allowlist()) assert.ok(tree.some((args) => args.split(" ").includes(`/src/${entry}`)), `the runtime takes ${entry}, which the context's allowlist lets in`);
-  const packages = at("\nCOPY --from=build --chown=root:root /src/packages /opt/agentrun/packages\n");
-  for (const stage of ["computerd", "phoned"]) assert.ok(at(`\nCOPY --from=${stage} `) > packages, `${stage}'s output goes into the computer package's dist once the packages are in`);
+  // The packages from the layout stage, laid from the archives the release packs, then the baked harnesses: nothing of the
+  // checkout's tree (its scripts, its root manifests, a package's sources) reaches the runtime.
+  const copies = [...runtime.matchAll(/^COPY --from=(layout|build|computerd|phoned) (.*)$/gm)].map(([, stage, args]) => `${stage} ${args}`);
+  assert.deepEqual(copies, [
+    "layout --chown=root:root /src/packages /opt/agentrun/packages",
+    "layout --chown=root:root /src/scripts /opt/agentrun/scripts",
+    "build --chown=root:root /opt/harnesses /opt/harnesses",
+  ], "the laid packages, the one repository script they import, then the baked harnesses");
+  assert.ok(at("\nCOPY --from=layout ") > deps, "after the dependencies, by far the image's largest layer");
+  assert.equal(contextCopies(runtime).length, 0, "and nothing straight from the checkout");
+});
+
+test("every file the image adds beside the archives finds each file it imports by a relative path in the image", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  const layout = stageOf(dockerfile, "layout");
+  const { PACKED_DIRECTORIES } = await import(pathToFileURL(join(ROOT, "scripts/pack-packages.mjs")).href);
+  // What the layout adds from the context after the packages are laid (its own tools under /tmp/lay leave with the archives).
+  const added = contextCopies(layout).filter((args) => !args.endsWith(" /tmp/lay/") && !args.includes("/tmp/lay/")).flatMap((args) => {
+    const parts = args.split(" ");
+    const [dest, sources] = [parts.at(-1), parts.slice(0, -1)];
+    return sources.map((source) => ({ source, dest }));
+  });
+  const inImage = async (path) => {
+    for (const { source, dest } of added) {
+      if (path === source || (dest === source && path.startsWith(`${source}/`))) return true;
+      if (dest.endsWith("/") && path === `${dest}${source.split("/").at(-1)}`) return true;
+    }
+    // A file of a laid package: its archive holds what its package.json's `files` names (npm packs each entry whole).
+    const [top, directory, ...rest] = path.split("/");
+    if (top !== "packages" || !PACKED_DIRECTORIES.includes(directory)) return false;
+    const { files = [] } = JSON.parse(await readFile(join(ROOT, "packages", directory, "package.json"), "utf8"));
+    const under = rest.join("/");
+    return files.some((entry) => under === entry || under.startsWith(`${entry}/`));
+  };
+  const scripts = [];
+  for (const { source } of added) {
+    if (source.endsWith(".mjs")) scripts.push(source);
+    else if (source === "packages/serve/docker") for (const file of await readdir(join(ROOT, source))) if (file.endsWith(".mjs")) scripts.push(`${source}/${file}`);
+  }
+  assert.ok(scripts.includes("packages/serve/scripts/dial-conformance.mjs") && scripts.includes("packages/serve/scripts/bake-harnesses.mjs"));
+  for (const script of scripts) {
+    for (const file of await withImports(script)) {
+      if (file === script) continue;
+      assert.ok(await inImage(file), `${script} imports ${file}, which the image does not hold`);
+    }
+  }
 });
