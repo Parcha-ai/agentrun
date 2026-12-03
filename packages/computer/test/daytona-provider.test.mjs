@@ -289,15 +289,18 @@ test("with an Archil egress, the helper's mount names it as its last word: the D
 	assert.ok(!mount.argv.join(" ").includes(ARCHIL_SPEC.mount.token), "the token goes on stdin alone, never in argv");
 });
 
-test("DAYTONA_LISTED_MS is the provider's listedMs, create's wait for Daytona's eventually consistent label listing: a sandbox still unlisted then that reads started is kept; a value that is not a whole number of ms above 0 is refused", async () => {
+test("DAYTONA_LISTED_MS is the provider's listedMs, how long the check after a create looks for the sandbox in Daytona's eventually consistent label listing: a sandbox still unlisted then that reads started is kept; a value that is not a whole number of ms above 0 is refused", async () => {
 	assert.deepEqual(DAYTONA.keys.find((key) => key.name === "DAYTONA_LISTED_MS"), { name: "DAYTONA_LISTED_MS", option: "listedMs", required: false });
 	const { listedMs: _unset, ...timeouts } = TIMEOUTS;
-	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts, listedMs: "300" });
+	let said;
+	const told = new Promise((done) => (said = done));
+	const onNote = ({ note }) => note.startsWith("the listing by the labels") && said(note);
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts, listedMs: "300", onNote });
 	const { host } = fakeHostFor(provider);
 	host.list = async () => [];
 	const made = await provider.create(SPEC, { requestId: "r-listed-ms" });
 	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
-	assert.match(made.value.notes.join("\n"), /did not show computer-[0-9a-f]{12} \(machine [^)]+\) on 2 polls in a row within 0\.3 s .*so it is kept/);
+	assert.match(await told, /did not show computer-[0-9a-f]{12} \(machine [^)]+\) on 2 polls in a row within 0\.3 s .*so it is kept/);
 	const make = (listedMs) => () => new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request"), listedMs });
 	for (const bad of ["0", "-5", "1.5", "15s", 0, 2.5]) assert.throws(make(bad), /listedMs \(DAYTONA_LISTED_MS\) is a whole number of ms above 0/, String(bad));
 	assert.doesNotThrow(make(" 45000 "));
