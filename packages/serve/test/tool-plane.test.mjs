@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BOUND_TOOLS, TOOLS, toolsView } from "../dist/tools.js";
-import { autoWeb, CAPABILITIES, claimPlane, DEFAULT_WEB_ORDER, DENIED, explainCapability, explainsView, fetchChainOf, FIRECRAWL_FETCH, handsJevWeb, NATIVE_ASKS, NO_PARALLEL_KEY, planeFor, PROVIDERS, recheckPlane, relaunchPlane, SEARCH_OFF, searchChainOf, settingsIssues, TOOL_SETTINGS_KEY } from "../dist/tool-plane.js";
+import { autoWeb, CAPABILITIES, claimPlane, DEFAULT_WEB_ORDER, DENIED, explainCapability, explainsView, fetchChainOf, FIRECRAWL_FETCH, handsJevWeb, NATIVE_ASKS, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, planeFor, PROVIDERS, recheckPlane, relaunchPlane, SEARCH_OFF, searchChainOf, settingsIssues, TOOL_SETTINGS_KEY } from "../dist/tool-plane.js";
+import { firecrawlProxySend } from "../dist/web-run.js";
 import { builtinFacts, resolveOnBuiltin } from "./gate-support.mjs";
 import { tableTools } from "../dist/tool-list.js";
 import { openSqliteStore, STORE_FILE } from "../dist/store/sqlite/store.js";
@@ -30,11 +31,43 @@ test("a vendor picked without its key: capabilities' why names Settings → API 
   assert.equal(browserbase.why, "Browserbase is picked, and it needs a Browserbase key: save one in Settings → API Keys (or set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts)");
 });
 
+test("a keyed Firecrawl pick runs only with its run's key and keeps the same provider on search and fetch", () => {
+  for (const name of ["web_search", "web_fetch"]) {
+    assert.equal(explainCapability(name, { ...base, harness: "pi", pick: "firecrawl" }).resolves, NO_FIRECRAWL_KEY);
+    assert.equal(explainCapability(name, { ...base, harness: "pi", pick: "firecrawl", firecrawlKey: true }).resolves, "firecrawl");
+  }
+  const tooling = { tools: ["web_search", "web_fetch"], overrides: { web_search: { provider: "firecrawl" }, web_fetch: { provider: "firecrawl" } } };
+  const keyed = { FIRECRAWL_API_KEY: ["run", "owned", "key"].join("-") };
+  assert.deepEqual(planeFor(keyed, tooling, {}), { web_search: "firecrawl", web_fetch: "firecrawl" });
+  assert.deepEqual(recheckPlane({ web_search: "firecrawl", web_fetch: "firecrawl" }, {}), { web_search: NO_FIRECRAWL_KEY, web_fetch: NO_FIRECRAWL_KEY });
+  assert.deepEqual(searchChainOf("firecrawl"), ["firecrawl"]);
+  assert.deepEqual(fetchChainOf("firecrawl"), ["firecrawl"]);
+});
+
+test("a Firecrawl route bearer sends only search and scrape to its own Credential Proxy route", async () => {
+  const bearer = `cfr1.c-preview-1234.1.${"A".repeat(43)}`;
+  const sent = [];
+  const send = firecrawlProxySend("https://proxy.example.test", bearer, async (url, init) => {
+    sent.push({ url, init });
+    return Response.json({ ok: true });
+  });
+  const init = { method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" }, body: JSON.stringify({ query: "test" }) };
+  await send("https://api.firecrawl.dev/v2/search", init);
+  await send("https://api.firecrawl.dev/v2/scrape", init);
+  assert.deepEqual(sent.map((one) => one.url), [
+    "https://proxy.example.test/r/c-preview-1234/op/firecrawl_search",
+    "https://proxy.example.test/r/c-preview-1234/op/firecrawl_scrape",
+  ]);
+  assert.ok(sent.every((one) => one.init.body === init.body && one.init.headers.get("authorization") === `Bearer ${bearer}` && !one.init.headers.has("x-agentrun-service-token")), "the proxy gets the scoped route bearer and exact API body without the server token");
+  assert.throws(() => firecrawlProxySend("https://proxy.example.test", "unscoped-api-key"), /customer route bearer/);
+  assert.throws(() => send("https://other.example.test/v2/search", init), /only accepts search and scrape/);
+});
+
 test("the capabilities a grant may name are tools the table binds, the call-only tools not among them; web_search and web_fetch each offer their providers, the default first", () => {
   assert.deepEqual([...CAPABILITIES], ["read", "write", "edit", "web_search", "web_fetch", "browser", "ask_person"]);
   for (const name of CAPABILITIES) assert.ok(BOUND_TOOLS.includes(name), name);
   for (const name of ["pdf_pages", "llm", "monid:faux/person/enrich"]) assert.ok(!CAPABILITIES.includes(name), name);
-  assert.deepEqual(PROVIDERS, { web_search: ["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"], web_fetch: ["auto", "firecrawl-keyless", "kernel", "parallel"], browser: ["auto", "browserbase", "kernel", "chrome"] });
+  assert.deepEqual(PROVIDERS, { web_search: ["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"], web_fetch: ["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"], browser: ["auto", "browserbase", "kernel", "chrome"] });
 });
 
 test("the resolver: the agent's pick over the server's; auto is agentrun's own search on every harness, keyless Firecrawl (keyless Exa behind it), a harness's own search or pi's hosted one an explicit pick; native is native only; web_fetch keyless Firecrawl; Parallel only with its key, never in its place", () => {
@@ -326,7 +359,7 @@ test("settings are checked before anything is kept: an unknown tool, a provider 
   assert.deepEqual(settingsIssues({ web_search: { provider: "exa-keyless" }, web_fetch: {} }), []);
   assert.deepEqual(settingsIssues({ ask_person: { provider: "native" } }).map((i) => [i.field, i.reason]), [["ask_person.provider", "not_allowed"]]);
   assert.deepEqual(settingsIssues({ read_pages: {} }).map((i) => [i.field, i.reason]), [["read_pages", "not_allowed"]]);
-  assert.deepEqual(settingsIssues({ web_fetch: { provider: "native" } }).map((i) => [i.field, i.reason, i.message]), [["web_fetch.provider", "not_an_option", "web_fetch.provider is one of auto, firecrawl-keyless, kernel, parallel"]]);
+  assert.deepEqual(settingsIssues({ web_fetch: { provider: "native" } }).map((i) => [i.field, i.reason, i.message]), [["web_fetch.provider", "not_an_option", "web_fetch.provider is one of auto, firecrawl, firecrawl-keyless, kernel, parallel"]]);
   assert.deepEqual(settingsIssues({ web_search: { permission: "deny" } }, "definition.tool_settings"), []);
   assert.deepEqual(settingsIssues({ web_search: { permission: "never" } }, "definition.tool_settings").map((i) => [i.field, i.reason, i.message]), [["definition.tool_settings.web_search.permission", "not_an_option", "definition.tool_settings.web_search.permission is one of allow, ask, deny"]]);
   // The background tools follow bash's setting (tool-gate.ts SHELL_FAMILY): none is a name of the table's settings.
@@ -338,7 +371,7 @@ test("settings are checked before anything is kept: an unknown tool, a provider 
 });
 
 test("GET and PUT /v2/settings/tools: the defaults, a PUT that replaces them, kept as the store's tool-settings row across a restart; refusals by field; capabilities, the one catalog, and an agent's projection of it say what they resolve to at once", async (t) => {
-  withEnv(t, { AGENT_MODEL: "anthropic/claude-sonnet-5-5" }, ["PARALLEL_API_KEY", "AGENT_MODEL_BASE_URL"]);
+  withEnv(t, { AGENT_MODEL: "anthropic/claude-sonnet-5-5", FIRECRAWL_API_KEY: ["test", "firecrawl", "key"].join("-") }, ["PARALLEL_API_KEY", "AGENT_MODEL_BASE_URL"]);
   const first = await serve(t);
   const { api } = first;
   const doc = (await api("GET", "/openapi.json")).body;
@@ -349,9 +382,20 @@ test("GET and PUT /v2/settings/tools: the defaults, a PUT that replaces them, ke
   const catalog = (await api("GET", "/capabilities")).body;
   meets("/capabilities", "get", catalog);
   assert.deepEqual(catalog.tools.filter((tool) => tool.providers && tool.name !== "browser").map((tool) => [tool.name, tool.providers, tool.provider, tool.default_provider, tool.resolves]), [
-    ["web_fetch", ["auto", "firecrawl-keyless", "kernel", "parallel"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
-    ["web_search", ["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
+    ["web_fetch", ["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
+    ["web_search", ["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
   ]);
+
+  assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "firecrawl" }, web_fetch: { provider: "firecrawl" } })).status, 200);
+  const firecrawlCaps = (await api("GET", "/capabilities")).body;
+  for (const name of ["web_search", "web_fetch"]) assert.equal(firecrawlCaps.tools.find((tool) => tool.name === name).resolves.pi, "firecrawl");
+  meets("/capabilities", "get", firecrawlCaps);
+  const firecrawlAgent = await api("POST", "/agents", agent("keyed-firecrawl", { tools: ["web_search", "web_fetch"] }));
+  assert.equal(firecrawlAgent.status, 201, JSON.stringify(firecrawlAgent.body));
+  const firecrawlView = (await api("GET", "/agents/keyed-firecrawl")).body;
+  for (const name of ["web_search", "web_fetch"]) assert.equal(firecrawlView.tools.find((tool) => tool.name === name).resolved, "firecrawl");
+  meets("/agents/{agent_id}", "get", firecrawlView);
+  assert.equal((await api("PUT", "/settings/tools", {})).status, 200);
 
   for (const [body, fields] of [
     [{ ask_person: { provider: "native" } }, [["ask_person.provider", "not_allowed"]]],

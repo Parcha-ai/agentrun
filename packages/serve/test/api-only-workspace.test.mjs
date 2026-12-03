@@ -196,6 +196,7 @@ const TABLE = {
   fireTrigger: { triggers: true },
   rotateTriggerSecret: { triggers: true },
   getCapabilities: { method: "GET", path: "/v2/capabilities", served: true },
+  listMonidEndpoints: { catalog: true },
   getCaller: { method: "GET", path: "/v2/caller", served: true },
   getHealth: { method: "GET", path: "/v2/health", served: true },
   getLive: { method: "GET", path: "/v2/live", served: true },

@@ -219,12 +219,12 @@ export type DefinitionInput = {
       permission?: "allow" | "deny";
     };
     web_fetch?: {
-      provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
     web_search?: {
-      provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+      provider?: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
@@ -1365,7 +1365,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    key?: "parallel" | "firecrawl" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -2570,6 +2570,22 @@ export type GetLiveResponse = {
   checks: {
     event_loop: "ok" | "stalled";
   };
+};
+
+/** List the Monid endpoints this server can use (GET /monid/endpoints). */
+export interface ListMonidEndpointsParams {
+  cursor?: string;
+}
+export type ListMonidEndpointsResponse = {
+  items: Array<{
+    provider: string;
+    endpoint: string;
+    categories: Array<string>;
+    providerDisplayName?: string;
+    displayName?: string;
+    displayDescription?: string;
+  }>;
+  next_cursor: string | null;
 };
 
 /** Close an existing CLI prompt window exactly once (POST /cli-learning/runs/{run_id}/complete). */
@@ -6512,7 +6528,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    id: "parallel" | "firecrawl" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
     kind: "tool" | "model";
     label: string;
     unlocks: Array<string>;
@@ -6558,11 +6574,11 @@ export type SaveToolKeyBody = {
 /** The server's tool settings (GET /settings/tools). */
 export type GetToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -6590,11 +6606,11 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "deny";
   };
   web_fetch?: {
-    provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
     permission?: "allow" | "ask" | "deny";
   };
   web_search?: {
-    provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider?: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
@@ -6653,11 +6669,11 @@ export type PutToolSettingsBody = {
 };
 export type PutToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -8036,6 +8052,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listApiKeys: {"method":"GET","path":"/settings/api-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCapacity: {"method":"GET","path":"/capacity","pathParams":[],"multiSegment":[],"query":["window"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getLive: {"method":"GET","path":"/live","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listMonidEndpoints: {"method":"GET","path":"/monid/endpoints","pathParams":[],"multiSegment":[],"query":["cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeCliLearningRun: {"method":"POST","path":"/cli-learning/runs/{run_id}/complete","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollCliLearning: {"method":"POST","path":"/cli-learning/connections","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cliLearningEvents: {"method":"POST","path":"/cli-learning/runs/{run_id}/events","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8297,6 +8314,8 @@ export function resources(call: Call) {
       getCapacity: (params?: GetCapacityParams, options?: RequestOptions): Promise<GetCapacityResponse> => call("getCapacity", [], undefined, params, options),
       /** Whether this server's process is up and its event loop turns (GET /live). */
       getLive: (options?: RequestOptions): Promise<GetLiveResponse> => call("getLive", [], undefined, undefined, options),
+      /** List the Monid endpoints this server can use (GET /monid/endpoints). */
+      listMonidEndpoints: (params?: ListMonidEndpointsParams, options?: RequestOptions): Promise<ListMonidEndpointsResponse> => call("listMonidEndpoints", [], undefined, params, options),
     },
     cliLearning: {
       /** Close an existing CLI prompt window exactly once (POST /cli-learning/runs/{run_id}/complete). */

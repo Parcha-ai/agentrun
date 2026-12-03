@@ -237,6 +237,24 @@ test("--timeout bounds every request: a server that answers one page and then st
   }
 });
 
+test("the Monid catalogue CLI follows every endpoint page", async (t) => {
+  const env = { ...keptEnv(), AGENTRUN_BOXES: "none" };
+  const cli = cliOf({ ...env, AGENTRUN_API_KEY: "fake-test-key" }, []);
+  const asked = [];
+  const base = await loopback(t, (req, res) => {
+    const cursor = new URL(req.url, "http://host").searchParams.get("cursor");
+    asked.push(cursor);
+    const page = cursor === null
+      ? { items: [{ provider: "apollo", endpoint: "/people/match", categories: [] }], next_cursor: "page-2" }
+      : { items: [{ provider: "serpapi", endpoint: "/search", categories: [] }], next_cursor: null };
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(page));
+  });
+  const answer = await cli(["capabilities", "list-monid-endpoints", "--all", "--base-url", base]);
+  assert.equal(answer.code, 0, answer.err);
+  assert.deepEqual(asked, [null, "page-2"]);
+  assert.deepEqual(answer.json().items.map(({ provider }) => provider), ["apollo", "serpapi"]);
+});
+
 test("a list command with --all reads every page and prints one list, its next_cursor null; a server that never ends its pages stops it, exit 1", { timeout: 60_000 }, async (t) => {
   const env = { ...keptEnv(), AGENTRUN_BOXES: "none" };
   const cli = cliOf({ ...env, AGENTRUN_API_KEY: "fake-test-key" }, []);

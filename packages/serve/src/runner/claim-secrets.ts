@@ -20,7 +20,7 @@ import { handsJevWeb, handsParallel } from "../tool-plane.js";
 import type { Revision } from "../agent-rows.js";
 import { held, held as runnerSeam } from "./held.js";
 import { savedGatewayIn } from "../model-gateway.js";
-import type { HeldRedact } from "./redact.js";
+import { mustHold, type HeldRedact } from "./redact.js";
 import { type HeldModelKey, noServerKeyWords, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
 import { withGatewayRunKey } from "../gateway-run-key.js";
 import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal.js";
@@ -28,6 +28,13 @@ import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { withFetchRun } from "../fetch-budget.js";
+
+/** Web provider credentials available to this run's resolved tool plane. */
+const webKeyForPlane = (name: string, plane: RunLaunch["plane"] | undefined, needs: RunNeeds): boolean => {
+  if (name === "PARALLEL_API_KEY") return needs.decisionProviders.includes("parallel") || (plane !== undefined && handsParallel(plane));
+  if (name === "FIRECRAWL_API_KEY") return plane !== undefined && (plane.web_search === "firecrawl" || plane.web_fetch === "firecrawl");
+  return true;
+};
 
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
  *  them). Read from the store into a working environment, then scoped to the run below. */
@@ -43,6 +50,8 @@ export interface ClaimSecretsDeps {
   /** The runner's seal key: with none, no saved key is opened, and only the environment's values are read. */
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv;
+  /** The run's journal cut when opening its own decision key after the claim. */
+  readonly redact?: HeldRedact;
 }
 
 /** A claimed run's hand-back for its plan readers (chatgpt-plan.ts handingBack): its loop's handBack and abort signal, so a
@@ -112,7 +121,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const savedGateway = savedGatewayIn(deps.env ?? {});
   // A model key is never enumerable, as withModelKeys lays a route's, but unlike a route's it stays writable and deletable
   // (withoutModelKeys drops it); a tool key is a plain value, which its tools read and hand on.
-  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
+  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && webKeyForPlane(name, launch.plane, needs) && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const decision = decisionKeysFor(working, { providers: needs.decisionProviders, parallelWeb: launch.plane ? handsParallel(launch.plane) : false, jevWeb: launch.plane && !keyless ? handsJevWeb(launch.plane, working, needs.harness) : false });
@@ -123,7 +132,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   if (runId !== undefined && deps.sealKey && deps.store.runs) {
     const carried = await openRunKeys({ runs: deps.store.runs, sealKey: deps.sealKey }, runId);
     const declared = carried ? declaredFrom(needs, revision) : [];
-    const laid = Object.entries(carried ?? {}).filter(([name]) => declared.includes(name));
+    const laid = Object.entries(carried ?? {}).filter(([name]) => declared.includes(name) && webKeyForPlane(name, launch.plane, needs));
     if (laid.length) {
       if (!deps.redact) throw new Error(`Run ${runId} carries its own tool keys (${laid.map(([name]) => name).join(", ")}), and this claim has no redactor to cut them from what the run writes: none is laid.`);
       deps.redact.carry(runId, laid.map(([, value]) => value));
@@ -199,7 +208,7 @@ export function underClaimed(env: NodeJS.ProcessEnv, keys: Readonly<Record<strin
  *  lay chose for the run's learned_workflow tool (runner/learning-seed.ts), so this read comes after the lay. A
  *  workflow that does not parse or inspect names no provider: the tool refuses it before any node runs. No workflow, or
  *  no provider left, reads nothing. A fresh object per call, so no run's keys reach another's. */
-export async function learnedDecisionKeys(deps: ClaimSecretsDeps, workflows: readonly Pick<LearnedWorkflow, "workflow">[], allowed: (provider: string) => boolean): Promise<Record<string, string>> {
+export async function learnedDecisionKeys(deps: ClaimSecretsDeps, workflows: readonly Pick<LearnedWorkflow, "workflow">[], allowed: (provider: string) => boolean, runId?: string): Promise<Record<string, string>> {
   if (!workflows.length) return {};
   const { inspectWorkflow } = await import("@parcha/agentrun-dsl");
   const named = new Set<string>();
@@ -213,7 +222,13 @@ export async function learnedDecisionKeys(deps: ClaimSecretsDeps, workflows: rea
     }
     for (const id of providersNamed(nodes)) named.add(id);
   }
-  return hostDecisionKeys(deps, [...named].filter((id) => allowed(id)));
+  const providers = [...named].filter((id) => allowed(id));
+  const saved = await hostDecisionKeys(deps, providers);
+  if (!providers.length || !runId || !deps.sealKey || !deps.store.runs) return saved;
+  const carried = await openRunKeys({ runs: deps.store.runs, sealKey: deps.sealKey }, runId);
+  const own = decisionKeysFor(carried ?? {}, { providers, parallelWeb: false, jevWeb: false });
+  if (Object.keys(own).length) mustHold(deps.redact, "learned decision keys").carry(runId, Object.values(own));
+  return { ...saved, ...own };
 }
 
 /** The host's keys of the decision providers `providers` (bare ids), read as claimSecrets reads its keys and scoped by

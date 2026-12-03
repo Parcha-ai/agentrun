@@ -818,6 +818,8 @@ __all__ = [
     "ListMcpServersResponseServersItemComposioAccount",
     "ListMcpServersResponseServersItemOauth",
     "ListMcpServersResponseServersItemToolsItem",
+    "ListMonidEndpointsResponse",
+    "ListMonidEndpointsResponseItemsItem",
     "ListRemoteConnectorsResponse",
     "ListRemoteConnectorsResponseConnectorsItem",
     "ListRemoteConnectorsResponseConnectorsItemCapabilities",
@@ -1754,13 +1756,13 @@ class DefinitionToolSettingsAskPerson(TypedDict, total=False):
 
 
 class DefinitionToolSettingsWebFetch(TypedDict, total=False):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
 
 class DefinitionToolSettingsWebSearch(TypedDict, total=False):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
@@ -2275,13 +2277,13 @@ class DefinitionInputToolSettingsAskPerson(TypedDict, total=False):
 
 
 class DefinitionInputToolSettingsWebFetch(TypedDict, total=False):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
 
 class DefinitionInputToolSettingsWebSearch(TypedDict, total=False):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
     permission: Literal["allow", "ask", "deny"]
     jev: Literal["off"]
 
@@ -4159,6 +4161,23 @@ class GetLiveResponse(TypedDict):
 
 class GetLiveResponseChecks(TypedDict):
     event_loop: Literal["ok", "stalled"]
+
+
+class ListMonidEndpointsResponse(TypedDict):
+    items: list[ListMonidEndpointsResponseItemsItem]
+    next_cursor: str | None
+
+
+class _ListMonidEndpointsResponseItemsItemRequired(TypedDict):
+    provider: str
+    endpoint: str
+    categories: list[str]
+
+
+class ListMonidEndpointsResponseItemsItem(_ListMonidEndpointsResponseItemsItemRequired, total=False):
+    providerDisplayName: str
+    displayName: str
+    displayDescription: str
 
 
 class _CompleteCliLearningRunBodyRequired(TypedDict):
@@ -9531,7 +9550,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["parallel", "monid", "browserbase", "kernel", "typesafe", "anthropic", "openai", "particle", "openrouter"]
+    key: Literal["parallel", "firecrawl", "monid", "browserbase", "kernel", "typesafe", "anthropic", "openai", "particle", "openrouter"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -10476,7 +10495,7 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["parallel", "monid", "browserbase", "kernel", "typesafe", "anthropic", "openai", "particle", "openrouter"]
+    id: Literal["parallel", "firecrawl", "monid", "browserbase", "kernel", "typesafe", "anthropic", "openai", "particle", "openrouter"]
     kind: Literal["tool", "model"]
     label: str
     unlocks: list[str]
@@ -10541,7 +10560,7 @@ class GetToolSettingsResponse(TypedDict):
 
 
 class _GetToolSettingsResponseWebSearchRequired(TypedDict):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
 
 
 class GetToolSettingsResponseWebSearch(_GetToolSettingsResponseWebSearchRequired, total=False):
@@ -10549,7 +10568,7 @@ class GetToolSettingsResponseWebSearch(_GetToolSettingsResponseWebSearchRequired
 
 
 class _GetToolSettingsResponseWebFetchRequired(TypedDict):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"]
 
 
 class GetToolSettingsResponseWebFetch(_GetToolSettingsResponseWebFetchRequired, total=False):
@@ -10612,12 +10631,12 @@ class PutToolSettingsBodyAskPerson(TypedDict, total=False):
 
 
 class PutToolSettingsBodyWebFetch(TypedDict, total=False):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"]
     permission: Literal["allow", "ask", "deny"]
 
 
 class PutToolSettingsBodyWebSearch(TypedDict, total=False):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -10697,7 +10716,7 @@ class PutToolSettingsResponse(TypedDict):
 
 
 class _PutToolSettingsResponseWebSearchRequired(TypedDict):
-    provider: Literal["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
+    provider: Literal["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"]
 
 
 class PutToolSettingsResponseWebSearch(_PutToolSettingsResponseWebSearchRequired, total=False):
@@ -10705,7 +10724,7 @@ class PutToolSettingsResponseWebSearch(_PutToolSettingsResponseWebSearchRequired
 
 
 class _PutToolSettingsResponseWebFetchRequired(TypedDict):
-    provider: Literal["auto", "firecrawl-keyless", "kernel", "parallel"]
+    provider: Literal["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"]
 
 
 class PutToolSettingsResponseWebFetch(_PutToolSettingsResponseWebFetchRequired, total=False):
@@ -12801,6 +12820,7 @@ OPERATIONS: dict[str, Operation] = {
     "listApiKeys": Operation(method="GET", path="/settings/api-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getCapacity": Operation(method="GET", path="/capacity", path_params=(), multi_segment=(), query=("window",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLive": Operation(method="GET", path="/live", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listMonidEndpoints": Operation(method="GET", path="/monid/endpoints", path_params=(), multi_segment=(), query=("cursor",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "completeCliLearningRun": Operation(method="POST", path="/cli-learning/runs/{run_id}/complete", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollCliLearning": Operation(method="POST", path="/cli-learning/connections", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "cliLearningEvents": Operation(method="POST", path="/cli-learning/runs/{run_id}/events", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13116,6 +13136,10 @@ class CapabilitiesResource(Group):
     def get_live(self, *, timeout: float | None = None) -> GetLiveResponse:
         """Whether this server's process is up and its event loop turns (GET /live)."""
         return self._call("getLive", (), None, None, timeout=timeout)
+
+    def list_monid_endpoints(self, *, cursor: str | None = None, timeout: float | None = None) -> ListMonidEndpointsResponse:
+        """List the Monid endpoints this server can use (GET /monid/endpoints)."""
+        return self._call("listMonidEndpoints", (), None, {"cursor": cursor}, timeout=timeout)
 
 
 class CliLearningResource(Group):

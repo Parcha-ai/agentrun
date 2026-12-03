@@ -1008,11 +1008,11 @@ const AGENT_TOOL_SETTINGS = {
     [FAL_TOOL]: { ...TOOL_SETTINGS.properties[FAL_TOOL], properties: { ...TOOL_SETTINGS.properties[FAL_TOOL]!.properties, models: FAL_MODELS } },
   },
 };
-/** What a capability resolves to on each harness: `native`, `kernel`, `firecrawl-keyless`, `exa-keyless`, `parallel`, `browserbase`, or `unavailable: <reason>`. */
-const RESOLUTION = { type: "string", pattern: "^(native|kernel|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$" };
+/** What a capability resolves to on each harness: `native`, `kernel`, `firecrawl`, `firecrawl-keyless`, `exa-keyless`, `parallel`, `browserbase`, or `unavailable: <reason>`. */
+const RESOLUTION = { type: "string", pattern: "^(native|kernel|firecrawl|firecrawl-keyless|exa-keyless|parallel|browserbase|unavailable: .+)$" };
 const RESOLVES = {
   type: "object", additionalProperties: false, required: [...HARNESSES], properties: Object.fromEntries(HARNESSES.map((harness) => [harness, RESOLUTION])),
-  description: "What the tool resolves to on each harness: native (the harness's own tool, or on pi one request to the model provider's hosted search), kernel (the guarded direct fetch; on browser, Kernel's hosted browser), firecrawl-keyless (Firecrawl's keyless MCP endpoint: for web_search with keyless Exa behind it, for web_fetch with the guarded direct fetch behind it, sent each URL read), exa-keyless (Exa's keyless MCP search), parallel, browserbase (Browserbase's hosted browser), or unavailable: <reason>.",
+  description: "What the tool resolves to on each harness: native (the harness's own tool, or on pi one request to the model provider's hosted search), kernel (the guarded direct fetch; on browser, Kernel's hosted browser), firecrawl (Firecrawl with the run's key), firecrawl-keyless (Firecrawl's keyless MCP endpoint: for web_search with keyless Exa behind it, for web_fetch with the guarded direct fetch behind it, sent each URL read), exa-keyless (Exa's keyless MCP search), parallel, browserbase (Browserbase's hosted browser), or unavailable: <reason>.",
 };
 /** Why a capability resolves as it does on each harness: one plain sentence each, from the same resolution. */
 const WHY = {
@@ -2579,6 +2579,21 @@ const SHARE_BUNDLE = closed({
 });
 
 const EXTENSIONS: Record<string, Record<string, Json>> = {
+  "/monid/endpoints": {
+    get: {
+      operationId: "listMonidEndpoints", tags: ["capabilities"], summary: "List the Monid endpoints this server can use",
+      description: "One page of Monid endpoints using this server's Monid key. Follow next_cursor until it is null.",
+      security: [{ bearer: [] }],
+      parameters: [{ name: "cursor", in: "query", required: false, schema: { type: "string" } }],
+      responses: {
+        "200": json(closed({
+          items: { type: "array", items: closedWith({ provider: { type: "string" }, endpoint: { type: "string" }, categories: { type: "array", items: { type: "string" } } }, { providerDisplayName: { type: "string" }, displayName: { type: "string" }, displayDescription: { type: "string" } }) },
+          next_cursor: { type: ["string", "null"] },
+        }), "One page of Monid endpoints."),
+        ...errors(401, 403, 429, 503),
+      },
+    },
+  },
   "/agents/{agent_id}": {
     delete: {
       operationId: "deleteAgent", tags: ["agents"], summary: "Delete an agent another system owns, or purge an archived agent made here",

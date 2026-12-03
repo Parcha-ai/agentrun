@@ -814,6 +814,33 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "capabilities",
+      "list-monid-endpoints"
+    ],
+    "operationId": "listMonidEndpoints",
+    "method": "GET",
+    "path": "/monid/endpoints",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": ""
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "List the Monid endpoints this server can use"
+  },
+  {
+    "command": [
       "cli-learning",
       "complete"
     ],

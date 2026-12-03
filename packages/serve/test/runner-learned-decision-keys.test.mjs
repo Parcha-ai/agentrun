@@ -22,6 +22,8 @@ const { claimSecrets, learnedDecisionKeys } = await import("../dist/runner/claim
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
+const { sealRunLaunch } = await import("../dist/store/seal.js");
+const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 
 // Dummy key values, built so the source scan reads no literal credential.
 const JEV_DUMMY = `not-a-secret-${"typesafe-key"}`;
@@ -68,6 +70,20 @@ test("a provider the run's gate denies gets no key; the one it allows still does
   assert.deepEqual(await learnedDecisionKeys({ store, sealKey: KEY, env: {} }, [NAMES_BOTH], deniesJev), { PARALLEL_API_KEY: PARALLEL_DUMMY });
   assert.deepEqual(asked.sort(), ["jev", "parallel"], "the gate is asked of each provider the workflow names");
   assert.deepEqual(await learnedDecisionKeys({ store, sealKey: KEY, env: {} }, [NAMES_JEV], () => false), {}, "every provider denied: no key");
+});
+
+test("a learned Parallel decision uses the caller's key when web search resolves elsewhere", async (t) => {
+  const saved = await storeWith(t, ALL_KEYS);
+  const runId = "learned_decision_caller_key";
+  const caller = `not-a-secret-${"caller-parallel"}`;
+  const store = { sealedKeys: saved.sealedKeys, runs: { launch: async () => ({ sealed: sealRunLaunch(KEY, runId, { keys: { PARALLEL_API_KEY: caller } }) }) } };
+  const redact = heldRedactor(secretRedactor([]));
+  const claimed = await claimSecrets({ store, sealKey: KEY, env: {} }, { kind: "agentic", body: { tools: ["web_search"] } }, { plane: { web_search: "firecrawl-keyless" } }, runId);
+  assert.equal(claimed.PARALLEL_API_KEY, undefined, "the web run does not receive the unrelated key");
+  await assert.rejects(learnedDecisionKeys({ store, sealKey: KEY, env: {} }, [NAMES_PARALLEL], ALLOW_ALL, runId), /no redactor/);
+  assert.deepEqual(await learnedDecisionKeys({ store, sealKey: KEY, env: {}, redact }, [NAMES_PARALLEL], ALLOW_ALL, runId), { PARALLEL_API_KEY: caller });
+  assert.equal(redact.carried(runId)(`The key is ${caller}`), "The key is [redacted]", "the run journal removes the caller's key");
+  assert.deepEqual(await learnedDecisionKeys({ store, sealKey: KEY, env: {} }, [NAMES_JEV], ALLOW_ALL, runId), { TYPESAFE_API_KEY: JEV_DUMMY }, "a different decision provider cannot read the caller's Parallel key");
 });
 
 test("a run with no learned workflow gets no decision key, from neither read", async (t) => {

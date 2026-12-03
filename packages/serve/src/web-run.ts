@@ -36,6 +36,25 @@ export const FAUX_EXA_ENV = "AGENTRUN_SERVE_FAUX_EXA";
 /** Under `--faux` only: the URL of a fake MCP server asked in place of keyless Firecrawl. With none named, Firecrawl is
  *  never asked. */
 export const FAUX_FIRECRAWL_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL";
+/** A trusted Credential Proxy base for per-run Firecrawl route bearers. Without it, Firecrawl uses its API directly. */
+export const FIRECRAWL_PROXY_BASE_ENV = "FIRECRAWL_PROXY_BASE_URL";
+
+/** Send Firecrawl's two API operations through a route that injects the customer's credential. */
+export function firecrawlProxySend(base: string, bearer: string, send: typeof fetch = fetch): typeof fetch {
+  const route = /^cfr1\.(c-[a-z0-9-]{1,62})\.[1-9][0-9]{0,8}\.[A-Za-z0-9_-]{43}$/.exec(bearer)?.[1];
+  if (!route) throw new Error("Firecrawl proxy requires a customer route bearer");
+  const proxy = new URL(base);
+  if (proxy.username || proxy.password || proxy.search || proxy.hash || !["http:", "https:"].includes(proxy.protocol)) throw new Error("Firecrawl proxy base is invalid");
+  const prefix = proxy.href.replace(/\/$/, "");
+  return (input, init) => {
+    const target = new URL(input instanceof Request ? input.url : input.toString());
+    const operation = target.origin === "https://api.firecrawl.dev" && target.pathname === "/v2/search" ? "firecrawl_search"
+      : target.origin === "https://api.firecrawl.dev" && target.pathname === "/v2/scrape" ? "firecrawl_scrape" : undefined;
+    if (!operation || target.search || (init?.method ?? "POST").toUpperCase() !== "POST") throw new Error("Firecrawl proxy only accepts search and scrape");
+    const headers = new Headers(init?.headers);
+    return send(`${prefix}/r/${route}/op/${operation}`, { ...init, headers });
+  };
+}
 
 /** The fetch's resolver and transport: the faux module's under `--faux` with one named, else none. */
 export async function fetchOptions(env: NodeJS.ProcessEnv, fauxEnv: string): Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> {
@@ -182,6 +201,8 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     if (key !== undefined) keys[id as KeyedProvider] = key;
   }
   const fakeFirecrawl = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_ENV] : undefined;
+  const firecrawlProxy = env[FIRECRAWL_PROXY_BASE_ENV] && keys.firecrawl
+    ? firecrawlProxySend(env[FIRECRAWL_PROXY_BASE_ENV]!, keys.firecrawl, fetch) : undefined;
   const jev = jevWebOf(env);
   const robots = robotsOf(env);
   const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
@@ -195,6 +216,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     pay: paidRequest,
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
+      ...(firecrawlProxy ? { firecrawl: firecrawlProxy } : {}),
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
       ...(env[FAUX_ENV] && env[FAUX_EXA_ENV] ? { "exa-keyless": async (...args: Parameters<typeof fetch>) => (await fauxFetch(env, FAUX_EXA_ENV))!(...args) } : {}),
     },

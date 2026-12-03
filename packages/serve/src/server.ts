@@ -64,7 +64,7 @@ import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, ag
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import { DECISION_ADAPTER, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
-import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
+import { FAUX_MONID_ENV, MONID_KEY_ENV, monidClient, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
@@ -797,6 +797,7 @@ export const ROUTES: readonly Route[] = [
   {method:"POST",pattern:/^\/agents\/([^/]+)\/native\/verify$/,name:"verifyNative"},
   {method:"POST",pattern:/^\/agents\/([^/]+)\/native\/disconnect$/,name:"disconnectNative"},
   { method: "GET", pattern: /^\/capabilities$/, name: "getCapabilities" },
+  { method: "GET", pattern: /^\/monid\/endpoints$/, name: "listMonidEndpoints" },
   { method: "GET", pattern: /^\/openapi\.json$/, name: "getOpenapi" },
   // Answered here only with accounts off: with accounts on, the owner's routes answer it before any route (ownerRoute).
   { method: "GET", pattern: /^\/auth\/session$/, name: "getAuthSession" },
@@ -6194,6 +6195,25 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!bearer(req.headers.authorization, req)) {
       authFailed(`/v2${path}`, req.headers.authorization === undefined ? "no_credential" : "wrong_token");
       throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
+    }
+    if (found.name === "listMonidEndpoints") {
+      const key = env[MONID_KEY_ENV]?.trim();
+      if (!key) throw new ApiError("unavailable", "This server has no Monid key to read its endpoint catalog.");
+      const cursor = url.searchParams.get("cursor") || undefined;
+      const sendMonid = await checkFetch("monid");
+      const listing = await monidClient({ key, fetch: sendMonid ?? fetch }).endpoints(cursor, stopping.signal);
+      if (listing.error !== undefined) throw new ApiError("unavailable", `Monid's endpoint catalog could not be read: ${redacted(listing.error, serverSecrets())}`);
+      const items = (Array.isArray(listing.items) ? listing.items : [])
+        .filter((item): item is Record<string, unknown> & { provider: string; endpoint: string } => isObject(item) && typeof item.provider === "string" && typeof item.endpoint === "string")
+        .map((item) => ({
+          provider: item.provider,
+          endpoint: item.endpoint,
+          ...(typeof item.providerDisplayName === "string" ? { providerDisplayName: item.providerDisplayName } : {}),
+          ...(typeof item.displayName === "string" ? { displayName: item.displayName } : {}),
+          ...(typeof item.displayDescription === "string" ? { displayDescription: item.displayDescription } : {}),
+          categories: Array.isArray(item.categories) ? item.categories.filter((value): value is string => typeof value === "string") : [],
+        }));
+      return send(res, 200, { items, next_cursor: typeof listing.cursor === "string" ? listing.cursor : null });
     }
     if (found.capability) throw unsupported(found.capability, UNSUPPORTED[found.capability]!);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");

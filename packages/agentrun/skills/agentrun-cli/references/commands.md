@@ -237,6 +237,15 @@ Whether this server's process is up and its event loop turns.
 
 Route: `GET /live`.
 
+### `agentrun capabilities list-monid-endpoints`
+
+List the Monid endpoints this server can use.
+
+Route: `GET /monid/endpoints`.
+
+- `--cursor STRING` (string)
+- `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
+
 ## cli-learning
 
 ### `agentrun cli-learning complete RUN_ID`
