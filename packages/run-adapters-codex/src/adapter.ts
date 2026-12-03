@@ -20,6 +20,8 @@ import { codexSchemaProblems, describedDescription, needsArgumentCheck } from ".
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
+import { codexTarget } from "./binary.js";
+import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
@@ -101,6 +103,12 @@ export interface CodexAdapterOptions {
   /** The Codex binary to run, as the host installed it (its path, and its platform package's version): checked against
    *  the pins as one found here is. Default: found beside this package (findCodex). */
   binary?: { path: string; packageVersion?: string };
+  /** Codex's state databases as the host made them once for the binary it runs (makeStateSeed, in `root`), copied into
+   *  each session's CODEX_HOME so app-server starts on them instead of making its own: used only when the seed's folder
+   *  and files are `owner`'s (the host's uid) and no one else's to write, and its stamp names the checked binary
+   *  (state-seed.ts), and only in a process whose uid is not `owner`: a process of the owner's own uid could rewrite the
+   *  seed for every run after it, so it is given none (and `log` says so). Default none: Codex makes its own at each start. */
+  stateSeed?: { root: string; owner: number };
   /** For tests: the fetch the model proxy forwards with. */
   fetch?: typeof fetch;
 }
@@ -153,6 +161,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
   const checked = options.standIn ? undefined : verifyCodex(options.binary).path;
+  // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
+  const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
+  // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it
+  // can't write it. The owner's own uid (every run as the host's user), or one this process can't name, starts as without
+  // a seed, and the host is told once.
+  const runsAs = process.getuid?.();
+  const ownersOwn = options.stateSeed !== undefined && (runsAs === undefined || runsAs === options.stateSeed.owner);
+  if (ownersOwn) options.log?.(`codex: no state seed: this process runs as ${runsAs === undefined ? "a user it can't name" : `uid ${runsAs}, the seed's owner`}, so a run could rewrite it for the runs after it; Codex makes its own databases`, { root: options.stateSeed!.root });
+  const stateSeed = !ownersOwn && checked !== undefined && options.stateSeed && pinnedSha ? { ...options.stateSeed, version: CODEX_VERSION, sha256: pinnedSha, ...(options.log ? { log: options.log } : {}) } : undefined;
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;
@@ -259,6 +276,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             ...(io.cwd ? { cwd: io.cwd } : {}),
             ...(options.confine ? { confine: options.confine } : {}),
             ...(seed ? { seed } : {}),
+            ...(stateSeed ? { stateSeed } : {}),
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model
             // (catalog.ts). A stand-in runs no Codex, so it has no catalog to read.
             ...(checked !== undefined ? { catalog: { command: checked, ...(options.log ? { log: options.log } : {}) } } : {}),

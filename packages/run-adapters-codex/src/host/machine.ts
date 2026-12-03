@@ -29,6 +29,7 @@ import { codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
 import { UNWATCHED } from "../scripts.js";
 import { type CodexCommand, MODEL_CATALOG_FILE, patchlessCatalog } from "../catalog.js";
+import { readStateSeed } from "../state-seed.js";
 
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
@@ -102,6 +103,12 @@ export interface LocalMachineOptions {
    *  with the seed and named in Codex's config (`configure`, `model_catalog_json`); one that can't be read is logged, and the
    *  session runs on Codex's own. */
   catalog?: CodexCommand;
+  /** Codex's state databases as the host made them for this binary (../state-seed.ts, in `<root>/<version>`): read at
+   *  acquire, and written into codex-home with the seed, each a file of the session's own (mode 0600), so app-server
+   *  starts on them instead of making and migrating its own. Read only when the folder and its files are `owner`'s,
+   *  written by no one else, and stamped for `version` and `sha256` (the binary the session runs, as checked); else
+   *  Codex makes its own, as without one, and `log` says why. */
+  stateSeed?: { root: string; version: string; sha256: string; owner: number; log?: (message: string, fields?: Record<string, unknown>) => void };
 }
 
 /** A command and its arguments, as the machine starts it. */
@@ -256,9 +263,15 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     // Whatever else fails first, the read is waited for: nothing it started is left running.
     const settled = () => (reading ?? Promise.resolve()).then(() => {}, () => {});
     let catalog: Uint8Array | undefined;
+    // The state databases, read once for the session; never through a link, and only if they are the host's alone.
+    const state = options.stateSeed ? readStateSeed(options.stateSeed.root, options.stateSeed) : undefined;
+    if (state && "why" in state) options.stateSeed?.log?.(`codex: no state seed (${state.why}); Codex makes its own databases`, { root: options.stateSeed.root, version: options.stateSeed.version });
+    const stateFiles = state && "files" in state ? state.files : [];
     const seed = () => {
       if (options.seed) upload(options.seed.dir, seeded);
       if (catalog) upload("codex-home", [{ path: MODEL_CATALOG_FILE, bytes: catalog }]);
+      // Written, never linked or moved: each a file of this session's own, so what it writes stays in it.
+      if (stateFiles.length) upload("codex-home", stateFiles);
     };
     // Before the proxy starts: a seed that cannot be written is refused with nothing left running.
     try {
