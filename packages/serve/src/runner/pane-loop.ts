@@ -22,7 +22,7 @@ import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-dura
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { putAgentAttach } from "../agent-attach.js";
 import { loadArchilSettings, noExecRegionOf, serverIdOf } from "../archil-settings.js";
-import { CODEX_CLI, CODEX_WIRE } from "../attach-clis.js";
+import { CODEX_CLI, CODEX_WIRE, PANE_SANDBOX_ENV } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import type { ModelRef } from "../model.js";
 import { modelOn, providerFor } from "../provider.js";
@@ -48,8 +48,7 @@ import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
-/** EXPERIMENTAL: `archil` runs a Mode 2 pane's commands in the agent's own Archil sandbox (workspace/archil-sandbox.ts). */
-export const PANE_SANDBOX_ENV = "AGENTRUN_PANE_SANDBOX";
+export { PANE_SANDBOX_ENV };
 const MARK = "agentrun.pane";
 /** A piece of one of Codex's thread files, as it grew: its path under the home's sessions/, and the text appended. */
 export const ROLLOUT = `${MARK}.rollout`;

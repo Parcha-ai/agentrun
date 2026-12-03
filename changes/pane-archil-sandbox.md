@@ -13,6 +13,8 @@ The sandbox is found by its labels (the server, the agent and the disk). A pause
 
 When the pane is idle, the sandbox is suspended (paused) instead of let go. Codex's exec-server lives on through the pause, and so does Codex's connection to it. The next call that needs the sandbox resumes it and attaches each process again, from the byte after the last one received, so no output is lost. Before, an idle pane killed exec-server, and Codex showed "Reconnecting to server…" until its next command. A read never wakes the sandbox, and a pause waits for any call to the sandbox that is under way. A connection lost while the sandbox runs is attached again at once.
 
+A pane start is no longer refused for the place or computer the agent names, since the pane runs on neither: its agent loop is on the runner and its commands in the agent's sandbox. Before, an agent `agentrun codex` made with its default E2B sandbox could not start a pane on a server without an E2B key ("E2B needs its key E2B_API_KEY saved"). Every other run of the agent is still checked against its own computer.
+
 Before a sandbox is made or started, every delegation on the agent's disk held by a client that is no longer connected is revoked. Archil never lets one go on its own, and a mount it blocks fails at boot (for example, a disk left held by a sandbox that was killed). A resume never revokes anything. A new sandbox's mount waits up to 60 s for a live holder, such as a server command on the disk.
 
 The `disk` SDK moves from 1.12.0 to 1.17.0, the first version with sandboxes that clears the release-age gate. Its client is given `maxThrottleWait` (the SDK's own default, 10 s).
