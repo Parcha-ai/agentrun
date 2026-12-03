@@ -440,3 +440,16 @@ test("a run on its own model key leaves monid's spend and holds out of the key: 
   const on = await keyed(undefined);
   assert.ok(on && !("refuse" in on) && Math.abs(on.holdUsd - 0.2) < TOL, `every charge against the key: ${JSON.stringify(on)}`);
 });
+
+test("off-key charges summed by provider in another order than the run's total never make the key's spend negative: $0.30 monid, $0.20 daytona and $0.10 monid leave a run with no model spend its whole $1 key", async () => {
+  const store = memorySessionStore();
+  const rc = cap.runCap({ sessions: store, capUsd: () => 3, modelOf: () => PRICED("anthropic"), allowances: () => [allowance("anthropic", 1), allowance("monid", 1), allowance("daytona", 1)], modelKeyUsd: () => 1, offModelKey: (provider) => provider === "monid" || provider === "daytona" });
+  const paid = await rc.tools(await store.open(cap.TOOL_SESSION));
+  for (const [id, usd, by] of [["a", 0.3, "monid"], ["b", 0.2, "daytona"], ["c", 0.1, "monid"]]) {
+    await paid.admit({ id, name: by === "monid" ? "monid:apollo/people/match" : "computer time", holdUsd: usd, basis: "its price", chargedBy: by });
+    await paid.settle(id, usd);
+  }
+  const answer = await rc.before({ key: "main", label: "main", model: "m", turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 64_000 });
+  assert.ok(answer && !("refuse" in answer), JSON.stringify(answer));
+  assert.ok(Math.abs(answer.holdUsd - 1) < TOL, `the whole key: ${answer.holdUsd}`);
+});

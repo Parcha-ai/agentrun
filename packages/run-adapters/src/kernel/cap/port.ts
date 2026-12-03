@@ -169,7 +169,8 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const offKey = (by: string | undefined): boolean => by !== undefined && !absorbed(by) && options.offModelKey?.(by) === true;
     const offKeySpent = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (offKey(by) ? sum + usd : sum), 0);
     const keyHeld = flights.reduce((sum, flight) => (offKey(flight.chargedBy) ? sum : sum + flight.figure), 0);
-    const keySpent = isFigure(request.spentUsd) ? request.spentUsd - absorbedUsd - offKeySpent : null;
+    // Summed in another order than the run's total, the off-key part can pass it by a float's tail: never below $0.
+    const keySpent = isFigure(request.spentUsd) ? Math.max(0, request.spentUsd - absorbedUsd - offKeySpent) : null;
     const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: keySpent, heldUsd: keyHeld } : undefined;
     const unspent = Math.min(room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0), key ? key.capUsd - key.spentUsd : Infinity);
     const share = request.outputShare && spentUsd !== null ? sharedOutput(asked, request.outputShare, unspent) : undefined;
