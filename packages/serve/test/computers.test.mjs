@@ -348,11 +348,13 @@ test("each provider's folder is the one a run's claim holds for its computer, pe
   const EGRESS = "https://egress.not-a-secret.example";
   const SNAPSHOT = "not-a-secret-archil-snapshot";
   // The claim's own path (computer-for-claim.ts computerForClaim): the registry as this server has it (registryHere, with
-  // each provider's setting options), then the resolver, with every key saved so no refusal is for a key.
+  // each provider's setting options), then the resolver, with every key saved and Archil's region named, so no refusal
+  // is for a key or a setting.
   const claimed = async (env, mode, kind, provider) => {
-    const registry = await registryHere(KINDS, async (name) => env[name], (id) => settingOptions(id, {}, KEY_TABLE));
+    const settings = { archilRegion: "aws-us-east-1" };
+    const registry = await registryHere(KINDS, async (name) => env[name], (id) => settingOptions(id, settings, KEY_TABLE));
     const keysOf = async (id) => Object.fromEntries(KINDS.PROVIDERS.find((one) => one.id === id).keys.map((key) => [key.name, "fake-test-key"]));
-    const resolved = await resolveComputer({ kind, provider }, mode, registry, { keysOf, answers: async () => true, launch: async () => { throw new Error("nothing starts"); } });
+    const resolved = await resolveComputer({ kind, provider }, mode, registry, { keysOf, settings, answers: async () => true, launch: async () => { throw new Error("nothing starts"); } });
     return "refused" in resolved ? null : resolved.folder ?? null;
   };
   const seen = new Set();
@@ -368,11 +370,11 @@ test("each provider's folder is the one a run's claim holds for its computer, pe
             seen.add(row.folder);
           }
         }
-        const folders = Object.fromEntries([["sandbox", "docker"], ["desktop", "docker"], ["sandbox", "daytona"], ["sandbox", "modal"], ["desktop", "modal"], ["desktop", "e2b"], ["sandbox", "agent37"], ["sandbox", "morph"], ["desktop", "orgo"], ["phone", "phone-harness"], ["browser", "browserbase"]].map(([kind, id]) => [`${kind} ${id}`, providerOf(view, kind, id).folder]));
+        const folders = Object.fromEntries([["sandbox", "docker"], ["desktop", "docker"], ["sandbox", "daytona"], ["sandbox", "modal"], ["desktop", "modal"], ["desktop", "e2b"], ["sandbox", "agent37"], ["sandbox", "archil"], ["sandbox", "morph"], ["desktop", "orgo"], ["phone", "phone-harness"], ["browser", "browserbase"]].map(([kind, id]) => [`${kind} ${id}`, providerOf(view, kind, id).folder]));
         const archil = egress && snapshot ? "archil" : "sync";
         assert.deepEqual(folders, mode === "local"
-          ? { "sandbox docker": "bind", "desktop docker": "bind", "sandbox daytona": null, "sandbox modal": null, "desktop modal": null, "desktop e2b": null, "sandbox agent37": null, "sandbox morph": null, "desktop orgo": null, "phone phone-harness": null, "browser browserbase": null }
-          : { "sandbox docker": null, "desktop docker": null, "sandbox daytona": archil, "sandbox modal": "archil", "desktop modal": "sync", "desktop e2b": "archil", "sandbox agent37": "archil", "sandbox morph": "sync", "desktop orgo": null, "phone phone-harness": null, "browser browserbase": null }, settings);
+          ? { "sandbox docker": "bind", "desktop docker": "bind", "sandbox daytona": null, "sandbox modal": null, "desktop modal": null, "desktop e2b": null, "sandbox agent37": null, "sandbox archil": null, "sandbox morph": null, "desktop orgo": null, "phone phone-harness": null, "browser browserbase": null }
+          : { "sandbox docker": null, "desktop docker": null, "sandbox daytona": archil, "sandbox modal": "archil", "desktop modal": "sync", "desktop e2b": "archil", "sandbox agent37": "archil", "sandbox archil": "archil", "sandbox morph": "sync", "desktop orgo": null, "phone phone-harness": null, "browser browserbase": null }, settings);
         const text = JSON.stringify(view);
         assert.ok(!text.includes(EGRESS) && !text.includes(SNAPSHOT), `${settings}: no value in the view`);
       }
@@ -380,9 +382,6 @@ test("each provider's folder is the one a run's claim holds for its computer, pe
   }
   assert.deepEqual([...seen].sort(), ["archil", "bind", "sync", null].sort(), "every kind is reached");
 });
-
-/** Why Archil's sandbox holds no run's folder on this server, in either mode's words: its folder is a disk mount. */
-const ARCHIL_DISK_WHY = "Archil holds the run's folder on an Archil disk it mounts itself, and this server makes no such mount yet";
 
 test("a provider whose required setting this server names no value for is not ready, in words naming the setting, its key saved or not and in either mode (Archil's archilRegion); a save of its key answers so too", async (t) => {
   const UNSET = "Archil needs its archilRegion setting, and this server names none";
@@ -396,23 +395,24 @@ test("a provider whose required setting this server names no value for is not re
   }
 });
 
-test("Archil's sandbox never holds a synced folder: with its key saved and its region named, the view says no folder and not ready, and the claim refuses it, in words naming the disk mount", async (t) => {
+test("Archil's sandbox holds the run's folder as its own mount of the owner's disk in Mode 2: with its key saved and its region named, the view says an Archil folder, ready, with the computer's shell, and the claim takes it so; Mode 1 refuses it", async (t) => {
   const env = { ARCHIL_API_KEY: "fake-test-key" };
   const settings = { archilRegion: "aws-us-east-1" };
   const registry = await registryHere(KINDS, async (name) => env[name], (id) => settingOptions(id, settings, KEY_TABLE));
   const keysOf = async (id) => (id === "archil" ? env : {});
   const view = await (await setup(t, { mode: "disk", env, settings })).routes.view();
   const row = providerOf(view, "sandbox", "archil");
-  assert.deepEqual([row.folder, row.ready, row.why, row.shell], [null, false, `Archil can't mount the owner's disk this server keeps run folders on (${ARCHIL_DISK_WHY}): set this agent's computer to a sandbox that mounts it, or none (Settings → Computers)`, "none"]);
+  assert.deepEqual([row.folder, row.ready, row.why, row.shell], ["archil", true, undefined, "computer"]);
   const resolved = await resolveComputer({ kind: "sandbox", provider: "archil" }, 2, registry, { keysOf, settings, answers: async () => true, launch: async () => { throw new Error("nothing starts"); } });
-  assert.deepEqual(resolved, { refused: `An Archil sandbox can't hold the run's folder from Archil (${ARCHIL_DISK_WHY}): pick another sandbox for this agent's computer in Settings → Computers.` });
+  assert.ok(!("refused" in resolved), JSON.stringify(resolved));
+  assert.equal(resolved.folder, "archil");
   const local = providerOf(await (await setup(t, { mode: "local", env, settings })).routes.view(), "sandbox", "archil");
-  assert.deepEqual([local.folder, local.ready, local.why], [null, false, "Archil can't mount this server's run folders (they are on its own disk): set this agent's computer to sandbox on Docker, or none (Settings → Computers)"], "Mode 1: no Archil hint, as Archil on would not seat it either");
+  assert.deepEqual([local.folder, local.ready, local.why], [null, false, "Archil can't mount this server's run folders (they are on its own disk): keep run folders on an Archil disk instead (turn on Archil in Settings → Workspace), or set this agent's computer to sandbox on Docker, or none (Settings → Computers)"], "Mode 1: Archil on would seat it");
 });
 
 /** The words a person reads when no Docker daemon answers here, over the fixture registry: a Mode 1 sandbox (its vendors
  *  need Archil first) and a desktop in either mode. */
-const NO_DOCKER_SANDBOX = "No Docker on this server: Render and most hosted services run none. A vendor sandbox (Modal, E2B or Agent37) needs Archil turned on in Settings → Workspace.";
+const NO_DOCKER_SANDBOX = "No Docker on this server: Render and most hosted services run none. A vendor sandbox (Modal, E2B, Agent37 or Archil) needs Archil turned on in Settings → Workspace.";
 const NO_DOCKER_DESKTOP = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd or Groundbox for a desktop.";
 
 test("no Docker daemon here: Docker is not ready, in words that name the vendors of each kind", async (t) => {
