@@ -1129,6 +1129,7 @@ __all__ = [
     "RunPlace2",
     "RunRecordingsItem",
     "RunResult",
+    "RunResultCut",
     "RunReview",
     "RunSdk",
     "RunSdk2",
@@ -6106,6 +6107,13 @@ class _RunResultRequired(TypedDict):
 
 class RunResult(_RunResultRequired, total=False):
     output_error: str
+    cut: RunResultCut
+
+
+class RunResultCut(TypedDict):
+    reason: Literal["output_limit"]
+    output_tokens: int | None
+    message: str
 
 
 class RunSdk(TypedDict):

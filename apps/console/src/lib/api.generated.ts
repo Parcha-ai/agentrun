@@ -1322,6 +1322,11 @@ export interface components {
     output: unknown;
     final_answer: string | null;
     output_error?: string;
+    cut?: {
+      reason: "output_limit";
+      output_tokens: number | null;
+      message: string;
+    };
   };
   RunState: "working" | "waiting" | "idle";
   RunStatus: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
