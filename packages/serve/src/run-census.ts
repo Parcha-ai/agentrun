@@ -114,6 +114,10 @@ export async function censusOf(workspace: Workspace, values: readonly string[], 
   const counted: [string, CensusFile][] = [];
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   for (const file of files.slice(0, CENSUS_FILES_MAX)) {
+    // A turn of the event loop before each file: a read that answers at once (a cached or in-memory workspace) yields
+    // only to promises, and the count's CPU (its decode, cut and MACs, up to CENSUS_BYTES_MAX) would hold every timer
+    // (the claim's renew, the runner's ticks) until it ends.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     if (!cutsAsText(typeOf(file.path))) continue;
     if (file.size_bytes > RUN_FILE_CUT_MAX) {
       tally.capped = true;
