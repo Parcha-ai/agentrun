@@ -1653,7 +1653,8 @@ export class HostedProvider implements ComputerProvider {
 	 * asked for, the machine, the polls and the time waited. One that reads running and carries its labels is kept (create
 	 * reached its daemon and checked it from inside, so only the vendor's listing lags; list() and a retry read it by its
 	 * id), and so is one the read could not reach: a vendor's passing error never ends a computer in use. One the read
-	 * finds not running, or not there, is deleted, never signalled, and its request ends.
+	 * finds not running, or not there, is deleted, never signalled, and its request ends; one whose delete fails stays
+	 * kept by its id, so list() and a sweep still find it.
 	 */
 	async #unlisted(ref: ComputerRef, seen: { polls: number; shown: number; ms: number }, signal: AbortSignal): Promise<void> {
 		const what = `${listingWords(ref.name)} did not show ${ref.name} (machine ${ref.id}) on ${LISTED_ROUNDS} polls in a row within ${seconds(this.#timeouts.listedMs)} (${seen.polls} polls in ${seconds(seen.ms)}, ${seen.shown} of them showed it)`;
@@ -1663,9 +1664,12 @@ export class HostedProvider implements ComputerProvider {
 		if (!read.ok) return say(`a read by its id failed (${read.error.message}), so it is kept: list() and a retry read it by its id`);
 		const machine = read.value !== undefined && ours(read.value.labels, ref.name) ? read.value : undefined;
 		if (machine?.state === "running") return say("a read by its id finds it running with its labels, so it is kept: the vendor's listing trails its create, and list() and a retry read the computer by its id until the listing shows it");
-		this.#unkeep(ref);
+		// The check ends here; the entry stays until the delete is confirmed, so a delete that fails leaves the computer
+		// where list(), and so a sweep, read it by its id (until a read finds it gone, or release deletes it).
+		this.#listing.get(ref.id)?.abort();
 		this.#end(ref.name);
 		const { gone } = await this.#remove(ref, machine);
+		if (gone.ok) this.#unkeep(ref);
 		const found = machine === undefined ? (read.value === undefined ? "none" : "another machine, not this computer") : `it ${machine.state}`;
 		say(`a read by its id finds ${found}, so it ${gone.ok ? "was deleted" : `could not be deleted (${gone.error.message}); it ends at its deadline`}`);
 	}
