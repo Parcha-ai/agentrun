@@ -959,7 +959,7 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   proxy serves the spec's form. If any step fails after the machine exists, it
   deletes the machine and waits until `get` answers none, twice running.
 - **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot(id, name, ctx), find?(name, ctx),
-  forget(image, ctx) }`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
+  forget(image, ctx), images?(prefix, ctx) }`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
   that `create` takes as `MachineRequest.image`, and answers a `BakedImage`: its ref and, where your API drops it, when.
   `forget` deletes the image. The name is
   `<prefix>-<the scope, host and image, 8 hex>-<the daemon's sha256, 12>`, the same in every process, so where your
@@ -972,7 +972,11 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   (`verify` on `pid1`, `ready` on `child`) reads the daemon back and checks it against the create's sha256 before
   init starts. If the daemon reads another sha256, the create is refused, its machine deleted and the image dropped.
   Archil computers, GPU computers and dial machines always install. A failed bake is said once on `onNote` and tried
-  again after 10 minutes; until then, creates install.
+  again after 10 minutes; until then, creates install. Where your API keeps images until they are deleted, give
+  `images`: the scope's images whose names start with a prefix, each `{ image, name, lastUsedAt? }`, its id as your
+  listing gives it and its last use. After each bake AgentRun lists the bake's own prefix (the name less the daemon's
+  12 hex) and deletes with `forget`, by that id, every image of another daemon build last used more than 7 days ago;
+  never the current build's, never one with no last use, never another name.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.

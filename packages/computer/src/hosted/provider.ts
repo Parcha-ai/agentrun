@@ -78,7 +78,7 @@ import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, INSTALL_LINE, INSTALL_REFUSED, installerOf, START_REFUSED } from "./scripts.js";
-import { BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS } from "./bake.js";
+import { BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
 const SEED_MARGIN_MS = 20_000;
@@ -1080,11 +1080,15 @@ export class HostedProvider implements ComputerProvider {
 		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
 	}
 
-	/** bakeOnce of key, its failure said on onNote. */
+	/** bakeOnce of key, its failure said on onNote; once it has its image, the old builds' images go (#sweepBakes). */
 	#bake(key: string, image: string, daemon: Buffer, sha256: string) {
 		return bakeOnce(
 			key,
-			() => this.#seed(image, daemon, sha256),
+			async () => {
+				const baked = await this.#seed(image, daemon, sha256);
+				await this.#sweepBakes(image, this.#bakeName(image, sha256), baked.image);
+				return baked;
+			},
 			(error) => this.#onNote?.({ computer: image, note: `baking the daemon (sha256 ${sha256.slice(0, 12)}) into ${image} failed, so computers install it as before: ${error.message}` }),
 		);
 	}
@@ -1151,6 +1155,25 @@ export class HostedProvider implements ComputerProvider {
 			return snapshot.value;
 		} finally {
 			await this.#kill(ref.id);
+		}
+	}
+
+	/**
+	 * Where the host lists its images (MachineBake.images, a vendor that keeps them until they are deleted): this bake's
+	 * group's images of other daemon builds last used more than BAKE_KEEP_MS ago (staleBakes), each deleted by the id the
+	 * listing answered; never the current one. Best effort: a failure is said on onNote and the bake stands.
+	 */
+	async #sweepBakes(image: string, name: string, current: string): Promise<void> {
+		const bake = this.host.bake;
+		if (bake?.images === undefined) return;
+		const images = bake.images.bind(bake);
+		const group = `${name.slice(0, name.lastIndexOf("-"))}-`;
+		const note = (words: string) => this.#onNote?.({ computer: image, note: `the old baked images ${group}* were not swept: ${words}` });
+		const listed = await this.#call(`the listing of the baked images ${group}*`, (ctx) => images(group, ctx), this.#timeouts.listMs);
+		if (!listed.ok) return note(listed.error.message);
+		for (const old of staleBakes(listed.value, { name, image: current })) {
+			const gone = await this.#call(`the delete of the old baked image ${old}`, (ctx) => bake.forget(old, ctx), this.#timeouts.requestMs);
+			if (!gone.ok) note(gone.error.message);
 		}
 	}
 

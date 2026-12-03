@@ -12,7 +12,7 @@
 // that starts again asks the vendor for it first (MachineBake.find) and makes no other: one image per account, image and
 // daemon build at the vendor, whatever the restarts.
 import { createHash } from "node:crypto";
-import type { BakedImage } from "../host.js";
+import type { BakedImage, ListedBake } from "../host.js";
 import type { ComputerError } from "../result.js";
 
 /** The seed's one label: the bake's name, the image's where the vendor names images. */
@@ -79,6 +79,22 @@ export function bakeOnce(key: string, make: () => Promise<BakedImage>, failed: (
 /** The key's image dropped, when it is still image: no create starts from it again, and the next bakes anew. */
 export function evict(key: string, image: string): void {
 	if (BAKES.get(key)?.image === image) BAKES.delete(key);
+}
+
+/** How long an old daemon build's image is kept past its last use where the vendor keeps images until deleted. */
+export const BAKE_KEEP_MS = 7 * 86_400_000;
+
+/**
+ * The images of a listing (MachineBake.images) the adapter deletes: those of this bake's group alone (its prefix and
+ * its account, host and image's 8 hex, then another daemon build's 12 hex, nothing else), never the current name or
+ * image, and last used more than BAKE_KEEP_MS before now. One with no last use is kept. Answers their listed ids.
+ */
+export function staleBakes(listed: readonly ListedBake[], current: { name: string; image: string }, now = Date.now()): string[] {
+	const group = current.name.slice(0, current.name.lastIndexOf("-"));
+	const ours = new RegExp(`^${group.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9a-f]{12}$`);
+	return listed
+		.filter(({ image, name, lastUsedAt }) => ours.test(name) && name !== current.name && image !== current.image && lastUsedAt !== undefined && now - lastUsedAt.getTime() > BAKE_KEEP_MS)
+		.map(({ image }) => image);
 }
 
 /** A step of a bake that failed with a Result's error: thrown by make, kept as it is. */

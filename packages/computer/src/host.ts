@@ -162,12 +162,26 @@ export interface BakedImage {
  * this process or another, where the vendor keeps images past a process and finds them by name; none when it has none
  * whole (it may delete what a bake left half made, so the next bake of the name is made). forget deletes one. scope is
  * the account the images are of (a hash, never a key): one account's image is never named by another's create.
+ * images lists this account's images whose names start with a prefix, where the vendor keeps images until they are
+ * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes).
  */
 export interface MachineBake {
 	readonly scope: string;
 	snapshot(id: string, name: string, ctx: HostCall): Promise<BakedImage>;
 	find?(name: string, ctx: HostCall): Promise<BakedImage | undefined>;
 	forget(image: string, ctx: HostCall): Promise<void>;
+	images?(prefix: string, ctx: HostCall): Promise<ListedBake[]>;
+}
+
+/**
+ * One image in a vendor's listing (MachineBake.images): its id as the listing answered it, which forget takes; its name
+ * without the vendor's team or tag; and its last use as the vendor keeps it (its last start, else its creation), or none
+ * when the vendor gave none.
+ */
+export interface ListedBake {
+	image: string;
+	name: string;
+	lastUsedAt?: Date;
 }
 
 /**

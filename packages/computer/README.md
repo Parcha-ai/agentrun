@@ -2125,16 +2125,28 @@ The clouds whose docs say they speak E2B's API, and what each needs. None of the
 ### How the daemon gets in, and how it is reached
 
 The steps below are the first create of a template. After it, the provider bakes the template with the daemon
-installed into a filesystem snapshot (`Sandbox.createSnapshot`, `mode: "filesystem"`, named
+installed into a full snapshot, memory and disk (`Sandbox.createSnapshot`, `mode: "full"`, named
 `agentrun-seed-<account and template, 8 hex>-<daemon's sha256, 12>`) from a seed sandbox made for it alone, which is
 killed once the snapshot is made. The name is the same in every process: one that starts again finds it
 (`Sandbox.listSnapshots`) and bakes nothing, and a bake of a name E2B holds builds over that template, never beside it.
-Each later create is a new sandbox from that snapshot, which boots its own kernel. A full snapshot is never used: every
-sandbox made from one resumes the seed's memory, and three read one `boot_id` live on 12-03. A team without filesystem
-snapshots gets a 400, and the bake fails as below. Its one `ready` command reads the daemon back and checks it against the create's sha256, then
-closes the session buses and starts init: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image").
-A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on `onNote`, and installs
-as before.
+Each later create is a new sandbox resumed from that snapshot. Nothing of ours runs in the seed when it is taken: its
+env is E2B's alone, the upload and the install have exited, and init never started, so the only thing of ours in it is
+computerd at `/opt/agentrun/computerd` (0755, root's, its bytes read back to the daemon's sha256). Its one `ready`
+command reads the daemon back and checks it against the create's sha256, then closes the session buses and starts
+init: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). E2B keeps a snapshot until it is
+deleted, so after each bake the provider lists this key's snapshots of the same account and template
+(`Sandbox.listSnapshots`), reads each one's last use (`GET /templates/{id}`: `lastSpawnedAt`, else `updatedAt`, else
+`createdAt`) and deletes, by the id the listing gave, those of another daemon build unused for more than 7 days, never
+the current build's. A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on
+`onNote`, and installs as before.
+
+Sandboxes resumed from one snapshot share the seed's kernel memory, its `boot_id` too, as plain creates from one E2B
+template already do (three creates from E2B's base template read one `boot_id` live on 12-03). One thing in this repo
+keys off `boot_id`: serve's `processIdentity` (packages/serve/src/harness-install.ts), `<boot_id>:<process start>`,
+the owner of an install or CLI-learning hold (`takeHold`) on the server's own host, which tells a live owner from one a
+reboot ended. It never runs in a computer, and no hold is in a snapshot: the seed runs the daemon's upload and install
+alone, never serve, a harness install or a hook. A hold written in one sandbox is on that sandbox's disk, which no
+other reads, so sandboxes that share a `boot_id` never judge one hold.
 
 E2B's envd is the sandbox's first process, a systemd service with `Restart=always` (e2b-dev/infra
 `envd.service.tpl:26-30`), so computerd is a `child`, as on Daytona, and init's exit leaves the sandbox:
