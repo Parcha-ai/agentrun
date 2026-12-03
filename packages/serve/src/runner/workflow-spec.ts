@@ -206,6 +206,9 @@ interface Claimed {
   readonly hold: RunLaunch["hold"];
   /** The launch's tool quotas (run-launch.ts RunLaunch.toolQuotas): a node's call of a tool one covers is refused. */
   readonly toolQuotas?: RunLaunch["toolQuotas"];
+  /** The launch's raises (run-launch.ts RunLaunch.raises): "never", a node's paid tool call refused for room answers the
+   *  node and parks nothing. */
+  readonly raises?: RunLaunch["raises"];
 }
 
 /** The newest raise's cap on the run's root, else none: the effective cap after takeRaises wrote this claim's raise, read
@@ -424,7 +427,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     // echo a key the run holds.
     const nodeTools = new Map<string, NodeToolBinding>();
     for (const [name, binding] of nodeBindings) {
-      const booked = bookedNodeTools(binding, () => paidTools, parkAt);
+      const booked = bookedNodeTools(binding, () => paidTools, parkAt, claimed.raises);
       const tools = (booked.tools as ToolRegistration[]).map((tool) => answersCutInside(tool, redact));
       nodeTools.set(name, { tools, extensions: [defineExtension({ name: `node-tool-${name}`, tools: tools as unknown as ToolRegistration[] })] });
     }
@@ -1226,15 +1229,16 @@ export function gatedNodeCall(name: string, policy: CallPolicy, execute: GatedEx
 
 /** `binding`'s tools with each call's paid requests booked on the run's one ledger (Ledger.paid, the paid tool calls on
  *  the run's cap, as an agentic run's are), a refusal for room parking the run (Ledger.pause, as main's paidCall pauses):
- *  a node's tool call is the node's own turn, so the run parks and resumes it from its journal. */
-function bookedNodeTools(binding: ToolBinding, paid: () => RunTools | undefined, park: (refusal: CapRefusal) => void): NodeToolBinding {
+ *  a node's tool call is the node's own turn, so the run parks and resumes it from its journal. On a run no raise will
+ *  come to (`raises`, Ledger.raises), the refusal is the call's answer instead, and nothing parks. */
+function bookedNodeTools(binding: ToolBinding, paid: () => RunTools | undefined, park: (refusal: CapRefusal) => void, raises?: RunLaunch["raises"]): NodeToolBinding {
   return {
     extensions: binding.extensions,
     tools: binding.tools.map((tool) => ({
       ...tool,
       execute: (args: never, api: { callId: string }, context: never) => {
         const ledger = paid();
-        return bookedIn(ledger ? { call: api.callId, paid: ledger, pause: async (refusal) => park({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) }) } : undefined, () => (tool.execute as (a: never, b: never, c: never) => Promise<unknown>)(args, api as never, context));
+        return bookedIn(ledger ? { call: api.callId, paid: ledger, pause: async (refusal) => park({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) }), ...(raises ? { raises } : {}) } : undefined, () => (tool.execute as (a: never, b: never, c: never) => Promise<unknown>)(args, api as never, context));
       },
     })) as unknown as NodeToolBinding["tools"],
   };
@@ -1269,7 +1273,7 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const read = readLaunchBody(launchRow.body);
   // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
   if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}) };
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
 }
 
 export { BACKGROUND_CONTEXT };

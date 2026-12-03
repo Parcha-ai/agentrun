@@ -1078,6 +1078,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(effort !== undefined ? { effort } : {}),
     ...(cap !== undefined ? { maxCostUsd: cap } : {}),
     ...(limits ? { limits } : {}),
+    // Its host never raises it (RunCreate `raises`, checked with the body's fields): a paid tool call its cap refuses for
+    // room answers the agent, and the run goes on.
+    ...(body.raises === "never" ? { raises: "never" as const } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),

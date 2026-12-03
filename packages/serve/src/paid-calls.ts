@@ -20,6 +20,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import { type Fee, PaidRefused, unpricedRefusal } from "@parcha/agentrun-web";
+import { unraisedRefusal } from "@parcha/agentrun-kernel/kernel/cap";
 import { SPEND_CAP_REACHED } from "./cap.js";
 import { absorbedProviders } from "./absorbed.js";
 
@@ -34,6 +35,10 @@ export type Ledger = {
    *  pauses by default. A person's take-over books through no paid step (browser-cost.ts personTime) and never pauses.
    *  A refusal for good (stopRun) ends the run there instead. */
   pause?: (refusal: LedgerRefusal) => Promise<void>;
+  /** "never": the run's host never raises its budget (RunLaunch.raises), so a paid step of the agent's own that `paid`
+   *  refused for room answers the call in words that say so (unraisedRefusal) and pauses nothing: the run goes on without
+   *  it. A pause would park the run for a raise that never comes. Absent: it pauses, as above. */
+  raises?: "never";
 };
 /** A cap refusal as the run's pause reads it: its words, and for room its figures. */
 export type LedgerRefusal = Refusal;
@@ -50,6 +55,13 @@ const roomOf = (error: unknown): LedgerRefusal | undefined => {
 const pauseOn = async (error: unknown, pause: Ledger["pause"] = ledgers.getStore()?.pause): Promise<void> => {
   const room = roomOf(error);
   if (room && pause) await pause(room);
+};
+/** What a paid call's refusal for room answers on a run no raise will come to (Ledger.raises): unraisedRefusal's words,
+ *  read from the refusal's own figures; undefined for any other refusal (one for good, a hold not kept, a model request's,
+ *  which name no step), which is told and pauses as ever. */
+const unraisedOf = (error: unknown): string | undefined => {
+  const figures = roomOf(error)?.figures;
+  return figures?.step ? unraisedRefusal({ ...figures, step: figures.step }) : undefined;
 };
 /** The kernel cap's booking of a run's paid calls (RunTools), as a paid request uses it. */
 export type PaidBooking = {
@@ -81,7 +93,7 @@ export const unbookedRefusal = (name: string): string => `${name} was not sent: 
  *  sent and settled there; none outside one. */
 export const ledgerOf = (call: string): Ledger => {
   const outer = ledgers.getStore();
-  return { call, ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}) };
+  return { call, ...(outer?.paid ? { paid: outer.paid } : {}), ...(outer?.pause ? { pause: outer.pause } : {}), ...(outer?.raises ? { raises: outer.raises } : {}) };
 };
 
 /** `tool` with each call's paid requests booked under it: its execute runs with the call's ledger set. */
@@ -140,7 +152,7 @@ export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
 export const carriedLedger = (): Ledger | undefined => {
   const ledger = ledgers.getStore();
   if (!ledger) return undefined;
-  return { call: ledger.call, ...(ledger.paid ? { paid: { admit: (request) => ledger.paid!.admit(request), settle: (id, usd, options) => ledger.paid!.settle(id, usd, options) } } : {}), ...(ledger.pause ? { pause: ledger.pause } : {}) };
+  return { call: ledger.call, ...(ledger.paid ? { paid: { admit: (request) => ledger.paid!.admit(request), settle: (id, usd, options) => ledger.paid!.settle(id, usd, options) } } : {}), ...(ledger.pause ? { pause: ledger.pause } : {}), ...(ledger.raises ? { raises: ledger.raises } : {}) };
 };
 
 /** A runner's side of carriedLedger: `run` inside the ledger a run's process carried with its call (bookedIn), so a
@@ -150,11 +162,11 @@ export const carriedLedger = (): Ledger | undefined => {
  *  run's cap and what the runner itself has spent for the run; with no `own`, it is not used, and a paid request is
  *  refused unsent. What does not read as a carried ledger runs outside any ledger, where a paid request is refused. */
 export const withinCarried = (carried: unknown, run: () => unknown, own?: { over(child: PaidBooking): PaidBooking }): unknown => {
-  const given = carried as { call?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown } | null;
+  const given = carried as { call?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; raises?: unknown } | null;
   if (!given || typeof given !== "object" || typeof given.call !== "string") return run();
   const paid = own && given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? own.over(given.paid as PaidBooking) : undefined;
   const pause = typeof given.pause === "function" ? (given.pause as Ledger["pause"]) : undefined;
-  return ledgers.run({ call: given.call, ...(paid ? { paid } : {}), ...(pause ? { pause } : {}) }, run);
+  return ledgers.run({ call: given.call, ...(paid ? { paid } : {}), ...(pause ? { pause } : {}), ...(given.raises === "never" ? { raises: "never" as const } : {}) }, run);
 };
 
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */
@@ -181,14 +193,20 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  given back, nothing charged, as a hold-only step's: a request its provider refused unrun leaves no charge row;
  *  LEFT_OPEN, for a step admitted `pending`: not settled here, its id answered as `open` for its caller to settle). One refused
  *  for room pauses the run through `pause`, else through the ledger of the call it runs in (bookedIn's), as main's
- *  paidCall pauses: a step outside any host tool call (a pi-native tool's, the browser's) passes the run's own. A settle
- *  that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"]): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+ *  paidCall pauses: a step outside any host tool call (a pi-native tool's, the browser's) passes the run's own. On a run
+ *  no raise will come to (`raises` "never": the caller's, else the ledger's of the call it runs in, Ledger.raises), one of
+ *  the agent's own refused for room pauses nothing and answers in unraisedRefusal's words; an owed one pauses as ever. A
+ *  settle that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"], raises: Ledger["raises"] = ledgers.getStore()?.raises): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
     admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.onModelKey ? { onModelKey: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
   } catch (error) {
+    // On a run no raise will come to (Ledger.raises), a step of the agent's own refused for room answers in words that say
+    // so, and nothing pauses: the run goes on without it. An owed step (time already used) pauses as ever.
+    const unraised = raises === "never" && !fee.owed ? unraisedOf(error) : undefined;
+    if (unraised !== undefined) return { refused: unraised };
     await pauseOn(error, pause);
     return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };
   }
