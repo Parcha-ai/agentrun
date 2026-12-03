@@ -967,8 +967,12 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   by its id. The creates after that start a new machine from the image with no upload and no install. One command
   (`verify` on `pid1`, `ready` on `child`) reads the daemon back and checks it against the create's sha256 before
   init starts. If the daemon reads another sha256, the create is refused, its machine deleted and the image dropped.
-  Archil computers and dial machines always install. A failed bake is said once on `onNote` and tried again after
-  10 minutes; until then, creates install.
+  Archil computers, GPU computers and dial machines always install. A failed bake is said once on `onNote` and tried
+  again after 10 minutes; until then, creates install. If your images can carry an entrypoint of their own, set
+  `bake.boots`. The image's entrypoint is then `bakedEntrypoint` (`src/hosted/scripts.ts`), and `create` puts
+  `MachineRequest.ready` in the machine's environment as one shell line, `AGENTRUN_READY`. The machine runs `ready`
+  as it starts, and AgentRun runs no command before the daemon's bridge. If the daemon does not answer, AgentRun
+  reads `ready`'s log and refuses the create the same way.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.

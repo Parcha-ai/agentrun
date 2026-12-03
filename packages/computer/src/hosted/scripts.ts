@@ -314,6 +314,28 @@ const READY_SCRIPT = [
 	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
 ].join("\n");
 
+/** Where a booting bake's entrypoint leaves what ready said as the machine started: root's alone, beside init's log. */
+export const READY_LOG = `${SOCKET_DIR}-ready.log`;
+
+/**
+ * The entrypoint a bake hook that boots (MachineBake.boots: Daytona's) gives its images: [l]. A machine a create makes
+ * from one runs that create's ready (MachineRequest.ready, one shell line in the machine's AGENTRUN_READY) as root as it
+ * starts, under umask 077, its stdin none and its words to l: the daemon read back and held to the create's sha256, the
+ * session buses closed, then init, as the exec path's ready does them, and its exit is ready's. With no AGENTRUN_READY
+ * it does nothing: a machine made from the image by anything but this adapter's create starts nothing of ours.
+ */
+const BAKED_ENTRY_SCRIPT = [
+	"# agentrun-computer: baked entry",
+	"l=$1",
+	'[ -n "${AGENTRUN_READY-}" ] || exit 0',
+	ROOT,
+	'eval "set -- $AGENTRUN_READY"',
+	`exec $p sh -c ${quote('umask 077; l=$1; shift; exec "$@" > "$l" 2>&1 < /dev/null')} sh "$l" "$@"`,
+].join("\n");
+
+/** The baked entrypoint's argv, as a booting bake hook gives it to its images. */
+export const bakedEntrypoint: readonly string[] = argvOf(BAKED_ENTRY_SCRIPT, [READY_LOG]);
+
 /**
  * A pid1 machine's main process: waits, bounded, for the daemon this create installed to be moved into place executable
  * (the marker beside it, `<daemon>.installed`, holds this create's nonce: a daemon the image had at the path, or one an
@@ -372,6 +394,8 @@ export interface HostedCommands {
 	verify: string[];
 	/** child, from a baked image: rootOnly, the daemon read back (verify, no marker), the session buses, then init: one command. */
 	ready: string[];
+	/** The last words of ready where a booting bake's image ran it as the machine started (READY_LOG), as root. */
+	readyLog: string[];
 }
 
 /**
@@ -415,6 +439,7 @@ export function hostedCommands({
 		boot: argvOf(BOOT_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, "1", sha256, "", ...folder, ...startArgs]),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),
 		log: argvOf(LOG_SCRIPT, [INIT_LOG]),
+		readyLog: argvOf(LOG_SCRIPT, [READY_LOG]),
 		sockets: argvOf(SOCKETS_SCRIPT, sockets),
 		rootOnly: argvOf(ROOT_ONLY_SCRIPT, rootOnly),
 		entrypoint: argvOf(ENTRYPOINT_SCRIPT, [DAEMON_IN_COMPUTER, String(waitS), WORK, display, nonce, ...(gate === undefined ? [] : ["--gate", gate]), ...initArgs]),

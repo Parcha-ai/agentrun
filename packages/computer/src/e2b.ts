@@ -288,12 +288,14 @@ class E2BHost implements MachineHost {
 	readonly bake?: MachineBake;
 
 	/**
-	 * The seed as a snapshot (Sandbox.createSnapshot), which Sandbox.create takes as its template: full, memory and disk,
-	 * so a sandbox made from it resumes where the seed was (the daemon installed, nothing of ours running), where one from
-	 * a filesystem snapshot boots cold, seconds more. The name is the bake's own, so no other bake's build is replaced.
+	 * The seed as a snapshot (Sandbox.createSnapshot), which Sandbox.create takes as its template: its filesystem alone, so
+	 * a sandbox made from it boots its own kernel, with its own boot_id and entropy. Never full (memory too): every sandbox
+	 * made from one resumes the seed's memory, and three read one boot_id live (12-03). A team without filesystem
+	 * snapshots is refused (400), and the bake fails as any bake does. The name is the bake's own, so no other bake's
+	 * build is replaced.
 	 */
 	async #snapshot(id: string, name: string, ctx: HostCall): Promise<{ image: string }> {
-		const info = await this.#Sandbox.createSnapshot(id, { ...this.#api(ctx.timeoutMs, ctx.signal), name, mode: "full" });
+		const info = await this.#Sandbox.createSnapshot(id, { ...this.#api(ctx.timeoutMs, ctx.signal), name, mode: "filesystem" });
 		return { image: info.snapshotId };
 	}
 

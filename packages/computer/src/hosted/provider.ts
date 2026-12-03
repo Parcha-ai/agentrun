@@ -1000,6 +1000,8 @@ export class HostedProvider implements ComputerProvider {
 			egress: archil || throughProxy(spec.network) || boot !== undefined,
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
+			// A baked image that runs ready itself as it starts (MachineBake.boots): this create's.
+			...(image !== undefined && this.host.bake?.boots === true ? { ready: commands.ready } : {}),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
@@ -1037,11 +1039,13 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * The bake key of a computer of spec with this daemon (./bake.ts), where it may start from a baked image: the host's
 	 * account (bake.scope), the host, the image, the daemon's sha256 and the paths the seed makes root's alone. None for an
-	 * Archil computer, whose mount is its own step before init, or where the provider bakes nothing.
+	 * Archil computer, whose mount is its own step before init; a GPU computer, whose machine is not the seed's kind (the
+	 * seed has no GPU, and Daytona makes a GPU sandbox from its GPU snapshot whatever the image); or where the provider
+	 * bakes nothing.
 	 */
 	#bakeKeyOf(spec: ComputerSpec, sha256: string): string | undefined {
 		const bake = this.host.bake;
-		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil") return undefined;
+		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined) return undefined;
 		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? [])]);
 	}
 
@@ -1337,10 +1341,11 @@ export class HostedProvider implements ComputerProvider {
 	 * closes the session buses and starts init. A daemon that reads another sha256, or none, refuses the create (the
 	 * machine is deleted by #createOnce) and the image is forgotten: the next create installs the daemon and bakes anew.
 	 * Loud, never a quiet install: an image whose daemon changed under its id is the vendor's fault or another's hand,
-	 * and this create's name is spent on it.
+	 * and this create's name is spent on it. A child host whose images run ready themselves runs none (#fromBooted).
 	 */
 	async #fromBaked(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const pid1 = this.host.facts.daemon === "pid1";
+		if (!pid1 && this.host.bake?.boots === true) return this.#fromBooted(spec, ref, commands, sha256, baked, want, signal, mark);
 		const at = performance.now();
 		const ran = await runToExit(this.host, ref.id, pid1 ? commands.verify : commands.ready, {
 			ms: this.#timeouts.execMs,
@@ -1351,11 +1356,7 @@ export class HostedProvider implements ComputerProvider {
 		if (!ran.ok) return ran;
 		const printed = `${ran.value.stdout} ${ran.value.stderr}`.trim();
 		const read = /^sha256 ([0-9a-f]{64})$/m.exec(ran.value.stdout)?.[1];
-		if (read !== sha256) {
-			await this.#forgetBaked(baked);
-			const why = read === undefined ? `reads back no sha256 (exit ${ran.value.exitCode}: ${printed.slice(0, 300)})` : `reads sha256 ${read}, not ${sha256}`;
-			return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
-		}
+		if (read !== sha256) return this.#notBaked(baked, sha256, read, `exit ${ran.value.exitCode}: ${printed.slice(0, 300)}`);
 		if (pid1) {
 			if (ran.value.exitCode !== 0) return this.#fail("refused", `readying the daemon from the baked image ${baked.image} failed (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}`);
 			return this.#start(spec, ref, commands, want, signal, mark);
@@ -1365,6 +1366,40 @@ export class HostedProvider implements ComputerProvider {
 		if (!said.ok) return said;
 		const started = await this.#start(spec, ref, commands, want, signal, mark, undefined, true);
 		return started.ok ? ok([...said.value, ...started.value]) : started;
+	}
+
+	/**
+	 * #fromBaked where the image ran this create's ready itself as the machine started (MachineBake.boots, MachineRequest
+	 * .ready): no command before the daemon's bridge. The daemon's hello stands for ready's words: init starts only once
+	 * the daemon there read back to this create's sha256 and the session buses closed. A daemon that does not answer has
+	 * ready's log read (READY_LOG): one that read another sha256, or none (the image never ran ready), refuses the create
+	 * and forgets the image as #fromBaked does; a bus that would not close is refused in start's words. The buses ready
+	 * closed are not in the create's notes: reading them is a command, time before the computer answers.
+	 */
+	async #fromBooted(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+		const started = await this.#start(spec, ref, commands, want, signal, mark, undefined, true);
+		if (started.ok || started.error.code === "aborted") return started;
+		const log = await runToExit(this.host, ref.id, commands.readyLog, { ms: this.#timeouts.requestMs, what: `reading ready's log in ${ref.name}` });
+		if (!log.ok) return this.#fail(started.error.code, `${started.error.message}; ready's log was not read: ${log.error.message}`);
+		const said = log.value.stdout.trim();
+		const read = /^sha256 ([0-9a-f]{64})$/m.exec(said)?.[1];
+		if (read !== sha256) return this.#notBaked(baked, sha256, read, said === "" ? "ready wrote nothing" : `ready wrote: ${said.slice(-300)}`);
+		if (said.split("\n").includes(START_REFUSED)) {
+			const refused = this.#startSaid({ exitCode: 1, stdout: said, stderr: "" });
+			if (!refused.ok) return refused;
+		}
+		return this.#fail(started.error.code, `${started.error.message}; ready wrote: ${said.slice(-300)}`);
+	}
+
+	/**
+	 * A baked image whose daemon read another sha256 than this create's, or none (why, in words): the create is refused
+	 * (the machine is deleted by #createOnce) and the image forgotten, so the next create installs the daemon and bakes
+	 * anew.
+	 */
+	async #notBaked(baked: { key: string; image: string }, sha256: string, read: string | undefined, none: string): Promise<Result<never>> {
+		await this.#forgetBaked(baked);
+		const why = read === undefined ? `reads back no sha256 (${none})` : `reads sha256 ${read}, not ${sha256}`;
+		return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
 	}
 
 	/**

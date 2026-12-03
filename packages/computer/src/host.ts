@@ -154,10 +154,12 @@ export interface MachineHost {
  * A vendor's image of a machine. snapshot makes one of a running machine's whole state as it is (the daemon installed,
  * nothing started), named name where the vendor names them; it answers the image's ref, as create takes it, and when the
  * vendor drops it, if it does. forget deletes one. scope is the account the images are of (a hash, never a key): one
- * account's image is never named by another's create.
+ * account's image is never named by another's create. boots: a machine made from one of its images runs the create's
+ * ready itself as it starts (MachineRequest.ready), so the adapter runs no command before the daemon's bridge.
  */
 export interface MachineBake {
 	readonly scope: string;
+	readonly boots?: boolean;
 	snapshot(id: string, name: string, ctx: HostCall): Promise<{ image: string; expiresAt?: Date }>;
 	forget(image: string, ctx: HostCall): Promise<void>;
 }
@@ -224,6 +226,12 @@ export interface MachineRequest {
 	 * AGENTRUN_INIT_ARGS.
 	 */
 	boot?: { env: Record<string, string> };
+	/**
+	 * A machine made from an image of a bake hook that boots (MachineBake.boots) alone: ready's argv (scripts.ts), which
+	 * the image's entrypoint runs as root as the machine starts, its words to READY_LOG. No secret is in it: the daemon's
+	 * path and sha256, init's flags and the session buses' patterns.
+	 */
+	ready?: readonly string[];
 }
 
 /**

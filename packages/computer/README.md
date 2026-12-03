@@ -1588,6 +1588,17 @@ the sandbox from its default snapshot; the provider never guesses a snapshot's n
 `default` is reached by its id.) Create records the image it was asked for in the label `agentrun.computer.image`,
 beside the deadline's in the provider's own namespace, and attach reports that as `image`.
 
+After the first create of a snapshot on connect exec, the provider bakes it ([PROVIDERS.md](PROVIDERS.md), "A baked
+image") in two Daytona snapshots. First it commits the seed sandbox as a snapshot of its own,
+`<name>-fs` (`POST /sandbox/{id}/snapshot`). That copy keeps the seed image's entrypoint, so the image is a second
+snapshot, `<name>` (`POST /snapshots`), made from the first one's `ref` with its size and region and the baked
+entrypoint. Each later create of that snapshot makes a sandbox from `<name>` with `AGENTRUN_READY` in its env. As the
+sandbox starts, Daytona's daemon runs the entrypoint, which runs `ready` as root: the daemon read back and checked
+against the create's sha256, the session buses closed, then init. The provider runs no toolbox command before the
+daemon's bridge. If the daemon does not answer, the provider reads `ready`'s log (`/run/agentrun-ready.log`), and a
+daemon that read another sha256 refuses the create and drops the image. `forget` deletes both snapshots by id. A GPU
+computer is never baked: Daytona makes it from its GPU snapshot whatever the image.
+
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
 declares `capabilities().mount` `[]`, and `check()` refuses an Archil mount up front, code `refused`, in the
@@ -2119,9 +2130,11 @@ The clouds whose docs say they speak E2B's API, and what each needs. None of the
 ### How the daemon gets in, and how it is reached
 
 The steps below are the first create of a template. After it, the provider bakes the template with the daemon
-installed into a full snapshot (`Sandbox.createSnapshot`, `mode: "full"`, named `agentrun-seed-<sha256, 12>-<8 hex>`)
-from a seed sandbox made for it alone, which is killed once the snapshot is made. Each later create is a new sandbox
-from that snapshot. Its one `ready` command reads the daemon back and checks it against the create's sha256, then
+installed into a filesystem snapshot (`Sandbox.createSnapshot`, `mode: "filesystem"`, named
+`agentrun-seed-<sha256, 12>-<8 hex>`) from a seed sandbox made for it alone, which is killed once the snapshot is made.
+Each later create is a new sandbox from that snapshot, which boots its own kernel. A full snapshot is never used: every
+sandbox made from one resumes the seed's memory, and three read one `boot_id` live on 12-03. A team without filesystem
+snapshots gets a 400, and the bake fails as below. Its one `ready` command reads the daemon back and checks it against the create's sha256, then
 closes the session buses and starts init: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image").
 A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on `onNote`, and installs
 as before.

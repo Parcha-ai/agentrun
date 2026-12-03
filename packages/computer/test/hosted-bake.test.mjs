@@ -416,10 +416,10 @@ test("a booting bake's entrypoint, run by sh: with no AGENTRUN_READY it does not
 		const started = join(root, "started");
 		const entry = [...bakedEntrypoint.slice(0, 4), log];
 		const readyOf = (sha256) => {
-			const words = [...hostedCommands({ sha256 }).ready];
+			const words = [...hostedCommands({ sha256, sockets: [`${root}/dbus-*`] }).ready];
 			words[5] = daemon;
-			assert.equal(words[10], "0", "no session bus pattern");
-			return [...words.slice(0, 11), join(root, "init.log"), "touch", started];
+			assert.deepEqual(words.slice(10, 12), ["1", `${root}/dbus-*`], "one session bus pattern");
+			return [...words.slice(0, 12), join(root, "init.log"), "touch", started];
 		};
 		const none = sh(entry);
 		assert.equal(none.code, 0, none.out);
