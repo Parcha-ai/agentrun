@@ -172,3 +172,14 @@ test('a session that already has a thread starts its app-server at its send, as 
   assert.ok(resumed[0].at >= sentAt, 'started at the send');
   assert.ok(methods(resumed).includes('thread/resume'), methods(resumed).join(' '));
 });
+
+test("a second close before the first message waits, as the first does, for the session's app-server to be gone", async () => {
+  const { codex, received } = adapter();
+  const store = memorySessionStore();
+  const session = await codex.open(spec(), await io(store, 'step:early'));
+  const ready = await until(() => initialized(received()), 'the app-server is initialized at open');
+  const first = session.close();
+  await session.close();
+  assert.equal(processAlive(ready.pid), false, 'the app-server is gone when the second close returns');
+  await first;
+});
