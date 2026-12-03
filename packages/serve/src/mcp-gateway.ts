@@ -64,6 +64,10 @@ export type McpQuote = {
   holdUsd: number;
   basis: string;
   unpriceable?: string;
+  /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
+   *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
+   *  (McpKeys.out). None: they leave as the agent made them. */
+  args?: Record<string, unknown>;
   chargeOf(reply: Record<string, unknown> | undefined): number | null;
   /** The jobs its reply says the server accepted and left running (fal's submit_job and submit_jobs): none (undefined)
    *  when none is, and the call is settled at chargeOf its reply. Else each of the call's jobs, in order: one that ended
@@ -730,10 +734,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     let went = false;
     let raw: Record<string, unknown> | undefined;
     // The server's keys scoped to the run as the call leaves (fal's submission keys): its price is read from the call as
-    // the agent made it.
+    // the agent made it. A meter's quote can name the arguments that leave (McpQuote.args); the keys are scoped after.
+    let leaving = args;
     const call = async (mark: () => Promise<string | undefined> = sending ?? (async () => undefined)) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown> } = {};
-      const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, keys ? keys.out(tool, args) : args, signal, async () => {
+      const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, keys ? keys.out(tool, leaving) : leaving, signal, async () => {
         const refused = await mark();
         went = refused === undefined;
         return refused;
@@ -774,6 +779,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     };
     const quote = await meter!.quote(tool, args, ask, signal);
     if (quote.unpriceable && (options.capped ?? true)) return said(`${name} was not sent: ${quote.unpriceable}, so a run with a spend cap can't send it. Nothing was sent.`, true);
+    if (quote.args) leaving = quote.args;
     // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A
     // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
     // settled by the answers that say how its jobs ended (settleFrom), or at their holds when the claim ends (settleOpen).

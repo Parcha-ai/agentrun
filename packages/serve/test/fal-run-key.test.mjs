@@ -13,6 +13,7 @@ import { mcpGateway } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const cap = await import("../../run-adapters/dist/kernel/cap/index.js");
 const TOKEN = "mcp-token";
@@ -67,7 +68,7 @@ function falAccount() {
 
 /** A fake server serving `account`'s tools, and one run's gateway pinned to it at `url` (fal's own address by default,
  *  each request sent to the fake) with `entry` beside its URL and tools. */
-async function runOn(t, account, { run, url = FAL, entry = { meter: "fal" }, server = "fal" } = {}) {
+async function runOn(t, account, { run, url = FAL, entry = { meter: "fal" }, server = "fal", media } = {}) {
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   Object.assign(fake.tools, account.tools);
@@ -86,6 +87,7 @@ async function runOn(t, account, { run, url = FAL, entry = { meter: "fal" }, ser
     capped: true,
     now: () => T0,
     ...(run ? { run } : {}),
+    ...(media ? { media } : {}),
     ...(url && url !== fake.url ? { fetch: (input, init) => fetch(String(input instanceof Request ? input.url : input).replace(url, fake.url), init) } : {}),
   });
   let calls = 0;
@@ -211,4 +213,19 @@ test("a server that is not fal's, and an eval's fake fal on loopback, receive th
   await fake.call("run_model", job("y", "card-2"));
   await fake.call("get_submission", { submission_key: "card-2" });
   assert.deepEqual(account.keys, [{ tool: "submit_job", key: "card-1" }, { tool: "run_model", key: "card-2" }, { tool: "get_submission", key: "card-2" }]);
+});
+
+test("a job whose media the meter copied to fal's storage leaves naming the copy, its key scoped to the run as any other", async (t) => {
+  const account = falAccount();
+  const sent = [];
+  const runModel = account.tools.run_model.run;
+  account.tools.run_model.run = (args) => (sent.push(args), runModel(args));
+  account.tools.get_pricing.run = ({ endpoint_id }) => ({ content: [{ type: "text", text: JSON.stringify({ prices: [{ endpoint_id, unit_price: 0.03, unit: "minutes", currency: "USD" }] }) }] });
+  account.tools.upload_file = { description: "upload_file", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://v3.fal.media/files/up/input.wav" }) }] }) };
+  const a = await runOn(t, account, { run: RUN_A, media: async () => SAMPLES.wav.bytes });
+  const reply = await a.call("run_model", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/voice.wav", language_code: "en" }, submission_key: "stt-1" });
+  assert.equal(reply.isError, undefined, textOf(reply));
+  assert.equal(JSON.parse(textOf(reply)).submission_key, "stt-1", "the agent reads its own key back");
+  assert.deepEqual(sent.map((one) => [one.endpoint_id, one.input]), [["fal-ai/elevenlabs/speech-to-text", { audio_url: "https://v3.fal.media/files/up/input.wav", language_code: "en" }]], "the job leaves naming fal's copy");
+  assert.ok(KEY_SHAPE.test(sent[0].submission_key) && sent[0].submission_key !== "stt-1", `its key scoped to the run: ${sent[0].submission_key}`);
 });
