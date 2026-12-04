@@ -13,7 +13,7 @@ import { Picker } from "../ui/picker";
 import { Switch } from "../ui/switch";
 import { DraftText } from "./DraftText";
 import { SchemaEditor } from "./SchemaEditor";
-import { StateMapField } from "./StateMapField";
+import { StateMapField, useRowFocus } from "./StateMapField";
 import { usePlaceholders } from "./usePlaceholders";
 
 // A workflow node's property form: a field for each field its kind lets an edit write, drawn from the workflow's schema
@@ -66,6 +66,9 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   const [drafts, setDrafts] = React.useState<Record<string, string>>({});
   const [errors, setErrors] = React.useState<Record<string, string>>({});
   const [renamed, setRenamed] = React.useState<Renamed | null>(null);
+  // A route's branch rows are keyed by name, so a draft stays with its branch; a rename draws the row anew, and the
+  // keyboard follows it there.
+  const branchRows = useRowFocus<HTMLElement>(doc, "data-branch");
   // A node that writes under its label (an agent, decide, extract or code node with no `as`) takes no `as` here: one
   // would move what it writes and orphan the readers. Asked of the edits once per document, not on each key typed.
   const underLabel = React.useMemo(() => writesUnderLabel(doc, path), [doc, path]);
@@ -148,6 +151,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
       return false;
     }
     setErrors(without(`name/${branch}`));
+    branchRows.renamed(branch, text);
     onDoc(result.doc, result);
     return true;
   };
@@ -255,15 +259,15 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                   <Button type="button" size="xs" onClick={makeSchema}>{reads.asked ? "Add a question" : "Add a schema"}</Button>
                 </div>)}
               {field.name === branchesUnder && reads.named && (
-                <section data-branches="" {...(branches ? { "data-branch-criteria": "" } : {})} aria-label="Branches" className="space-y-4 border-l-2 border-border pl-3">
+                <section ref={branchRows.box} data-branches="" {...(branches ? { "data-branch-criteria": "" } : {})} aria-label="Branches" className="space-y-4 border-l-2 border-border pl-3">
                   {reads.named.map((branch) => (
-                    <div key={branch} data-branch={branch} className="space-y-3">
+                    <div key={branch} {...branchRows.row(branch)} className="space-y-3">
                       <Field label={`name · ${branch}`} note={byValue ? `The text at ${valuePath} that takes this branch, matched exactly.` : "One of the answers the question picks among."} error={errors[`name/${branch}`]}>
-                        <DraftText one code value={branch} onCommit={(text) => writeName(branch, text)} />
+                        <DraftText one code value={branch} onCommit={(text) => writeName(branch, text)} onRevert={() => setErrors(without(`name/${branch}`))} />
                       </Field>
                       {branches && (
                         <Field label={`criteria · ${branch}`} note="What makes this branch the answer." error={errors[`branches/${branch}`]}>
-                          <DraftText value={criteriaOf(branch)} onCommit={(text) => writeCriteria(branch, text)} />
+                          <DraftText value={criteriaOf(branch)} onCommit={(text) => writeCriteria(branch, text)} onRevert={() => setErrors(without(`branches/${branch}`))} />
                         </Field>
                       )}
                     </div>
@@ -324,7 +328,8 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
   }
 }
 
-/** The picker's value for the choice that lets a value off the list be typed: no tool is named so. */
+/** The picker's value for the choice that lets a value off the list be typed, where the field offers one: no tool is
+ *  named so. Elsewhere it is a listed value like any other (a route's branch may be named `*`). */
 const OTHER = "*";
 
 /** A field whose value is one of a known set: a picker of the set, with Not set first for a field the node may leave
@@ -354,7 +359,7 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
     <div className="space-y-2">
       <Picker label={field.label} value={typed !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
         options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
-        onChange={(next) => next === OTHER ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
+        onChange={(next) => next === OTHER && choices.other ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
       {typed !== undefined && (
         <Input aria-label={`${field.label}, typed`} value={typed} spellCheck={false} autoFocus onChange={(event) => setTyped(event.target.value)} onBlur={done}
           onKeyDown={(event) => {

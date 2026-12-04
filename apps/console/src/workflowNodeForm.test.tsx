@@ -937,6 +937,44 @@ describe("NodeForm, a route's branch names", () => {
     expect(at(renamed.doc, VALUE).otherwise).toBe("billing");
     expect(nameOf(host, "billing").value).toBe("billing");
   });
+  it("keeps the focus in a branch's name once Enter renames it", async () => {
+    const host = mount(allKinds, VALUE);
+    const name = nameOf(host, "other");
+    act(() => name.focus());
+    await type(name, "billing");
+    await enter(name);
+    expect(nameOf(host, "billing").value).toBe("billing");
+    expect(document.activeElement).toBe(nameOf(host, "billing"));
+  });
+  it("takes the keyboard to the renamed branch's criteria when Tab renames it, and leaves a focus that went elsewhere", async () => {
+    const host = mount(allKinds, ROUTE);
+    await act(async () => nameOf(host, "quick").focus());
+    await type(nameOf(host, "quick"), "fast");
+    await act(async () => criteriaOf(host, "quick").focus());
+    expect(document.activeElement).toBe(criteriaOf(host, "fast"));
+    await act(async () => nameOf(host, "fast").focus());
+    await type(nameOf(host, "fast"), "plain");
+    const elsewhere = textControl(host, "instructions");
+    await act(async () => elsewhere.focus());
+    expect(nameOf(host, "plain").value).toBe("plain");
+    expect(document.activeElement).toBe(elsewhere);
+  });
+  it("takes a refused name's reason away once the name is put back, by Escape or typed", async () => {
+    const host = mount(allKinds, VALUE);
+    const alertOf = () => host.querySelector('[data-branch="known"] [role="alert"]');
+    await type(nameOf(host, "known"), "other");
+    await leave(nameOf(host, "known"));
+    expect(alertOf()).not.toBeNull();
+    await act(async () => { nameOf(host, "known").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(nameOf(host, "known").value).toBe("known");
+    expect(alertOf()).toBeNull();
+    await type(nameOf(host, "known"), "other");
+    await leave(nameOf(host, "known"));
+    expect(alertOf()).not.toBeNull();
+    await type(nameOf(host, "known"), "known");
+    await leave(nameOf(host, "known"));
+    expect(alertOf()).toBeNull();
+  });
   it("refuses a branch name another branch has, inline, keeps what was typed, and writes nothing", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, VALUE, { onDoc });
@@ -956,6 +994,15 @@ describe("NodeForm, a route's branch names", () => {
     await pick(picker(fieldOf(host, "otherwise"), "Otherwise")!, "");
     const removed = setField(picked.doc, VALUE, "otherwise", undefined);
     expect(onDoc.mock.calls[1]).toEqual([removed.doc, removed]);
+  });
+  it("writes a branch named * picked as otherwise, with no box to type one: the picker takes no value off its list", async () => {
+    const onDoc = vi.fn<Edit>();
+    const starred = renameBranch(allKinds, VALUE, "known", "*").doc;
+    const host = mount(starred, VALUE, { onDoc });
+    await pick(picker(fieldOf(host, "otherwise"), "Otherwise")!, "*");
+    const picked = setField(starred, VALUE, "otherwise", "*");
+    expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
+    expect(labelled(host, "Otherwise, typed")).toBeNull();
   });
   it("renames a judged route's branch with its criteria, and still edits the criteria under each name", async () => {
     const onDoc = vi.fn<Edit>();
