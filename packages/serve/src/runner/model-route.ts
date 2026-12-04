@@ -16,7 +16,7 @@
 import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import type { ThinkingLevelMap } from "../port-models.js";
-import type { Wire } from "@parcha/agentrun-kernel";
+import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier } from "../model.js";
@@ -594,13 +594,20 @@ export function forMessagesClients(route: typeof fetch): typeof fetch {
  *  own Messages fetch (messagesFetch), as a Messages client asks it (forMessagesClients). OpenAI's Responses: that same
  *  fetch under a Responses edge (responsesFetch). provider.ts routedProvider reads it; a wire with no entry has no
  *  translation, whatever TRANSLATED says. */
-export const TRANSLATORS: Readonly<Partial<Record<Wire, (model: string, env: NodeJS.ProcessEnv) => Promise<typeof fetch>>>> = Object.freeze({
+export const TRANSLATORS: Readonly<Partial<Record<ProxyWire, (model: string, env: NodeJS.ProcessEnv) => Promise<typeof fetch>>>> = Object.freeze({
   "anthropic-messages": async (model: string, env: NodeJS.ProcessEnv) => forMessagesClients((await routeOf(model, env)).fetch!),
   // OpenAI's Responses: the same Messages fetch under a Responses edge (responses-fetch.ts), a model that reasons asked its
   // effort by name as on Messages.
   "openai-responses": async (model: string, env: NodeJS.ProcessEnv) => {
     const route = await routeOf(model, env);
     return responsesFetch(route.fetch!, { reasons: route.like?.reasoning === true });
+  },
+  // Gemini's API: an OpenRouter model (`openrouter/google/gemini-...`) through OpenRouter's chat completions on the
+  // server's own OpenRouter key (gemini-chat-fetch.ts), with AgentRun's attribution unless `env` turns it off.
+  "gemini-generate": async (model: string, env: NodeJS.ProcessEnv) => {
+    if (!model.startsWith("openrouter/")) throw new Error(`The model route translates only OpenRouter's models onto Gemini's API, not ${model}.`);
+    const { geminiChatFetch } = await import("./gemini-chat-fetch.js");
+    return geminiChatFetch({ model: model.slice("openrouter/".length), key: () => env.OPENROUTER_API_KEY, headers: openRouterAttribution(env), redact: secretRedactor(runnerSecrets(env)) });
   },
 });
 

@@ -1,0 +1,8 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+A Gemini model OpenRouter serves (`openrouter/google/gemini-4-neon` and the other models agy lists) can run on Gemini's API without a model gateway, on the server's `OPENROUTER_API_KEY`. The runner's model route translates OpenRouter models onto the `gemini-generate` wire, and only that wire: a request on Gemini's `streamGenerateContent` or `generateContent` is sent as an OpenRouter chat completion, and its answer comes back as Gemini's chunks. Text, images, function declarations, the function calling mode, generation settings, thinking, tool calls and usage all cross, and OpenRouter's reasoning details ride back to the model in each tool call's thought signature. A caller takes the route only when its model proxy forwards with the route's own fetch (`providerFor`'s new `forwardsRoute`). agy's own harness (its ACP adapter) does not, so it still runs on the model gateway alone, and `agyModel` offers the OpenRouter models only when its caller asks for the route.
+- Behind a model gateway (`AGENT_MODEL_BASE_URL`), nothing changes: Gemini's API goes to the gateway, and only its models are taken.
+- The routes of every other harness for OpenRouter models are unchanged: OpenRouter is never translated onto Anthropic's Messages or OpenAI's Responses.
+- Failure behavior: an OpenRouter refusal answers as Gemini's error at the same status, with the key and the server's secrets cut from its words. An error inside OpenRouter's stream ends the stream with a Gemini error. A server with no `OPENROUTER_API_KEY` refuses such a model by naming the key, and a model that is not a Gemini model OpenRouter serves is refused on this wire.
