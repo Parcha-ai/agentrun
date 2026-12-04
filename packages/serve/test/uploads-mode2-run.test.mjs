@@ -4,13 +4,15 @@
 // with file_ids has them copied into its folder on its agent's disk (work/inputs/<path>) by the server before its row is
 // written; its launch says so (files_placed) and names the disk, and the runner, claiming it, finds them there byte for
 // byte and reads no upload: it never opens the uploads disk, and its own data directory gets no files folder.
-// A copy that fails refuses the start in words, with no run made. A workflow agent's run never works in its folder there,
-// so its start with file_ids is refused before anything is placed. Over the Archil fakes (a control plane with no port,
+// A copy that fails refuses the start in words, with no run made. A workflow agent's run works in its folder there too:
+// its file_ids are placed the same way, and its pdf_pages reads them there and draws its pages beside them, the run's
+// files. Over the Archil fakes (a control plane with no port,
 // archil-control-fake.mjs archilControlFetch, and an in-memory disk per disk id, fixtures/archil-fake.mjs): nothing
 // leaves this process.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +25,7 @@ const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings, serverIdOf } = await import("../dist/archil-settings.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { runKey } = await import("../dist/workspace/paths.js");
+const { readOwnFolderMark } = await import("../dist/runner/own-folder-mark.js");
 const { uploadsDiskName } = await import("../dist/uploads-archil.js");
 
 const REGION = "aws-us-east-1";
@@ -31,8 +34,9 @@ const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARC
 
 /** A server apart from its runner, in Mode 2, and one runner on a data directory of its own. Each side gets its own maker
  *  of a disk's file API over one set of in-memory disks (by disk id), and the runner's records every disk and key it
- *  touches. */
-async function split(t) {
+ *  touches. `more`: the fake decisions both sides take (`fauxJev`), and the runner's `childRuns` (each run a process of
+ *  its own). */
+async function split(t, more = {}) {
   withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL }, ["ARCHIL_API_KEY", ...UNSET]);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "uploads-mode2-"));
   const data = join(dir, "server");
@@ -64,7 +68,8 @@ async function split(t) {
       },
     });
   };
-  const server = await startServe({ data, port: 0, faux: FAUX, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => diskOf(disk) } });
+  const fauxJev = more.fauxJev ? { fauxJev: more.fauxJev } : {};
+  const server = await startServe({ data, port: 0, faux: FAUX, runnerApart: true, mcpLoopback: true, drainTimeout: "5s", archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => diskOf(disk) }, ...fauxJev });
   const store = await openSqliteStore({ dataDir: data, role: "runner" });
   let runner;
   t.after(async () => {
@@ -74,7 +79,7 @@ async function split(t) {
     await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
   });
   await saveArchilSettings(store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-  runner = await startInProcessRunner(data, { faux: FAUX, mcpOwn: server.own, ownData: runnerData, archil: { makeDisk: runnerDisk, control: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  runner = await startInProcessRunner(data, { faux: FAUX, mcpOwn: server.own, ownData: runnerData, archil: { makeDisk: runnerDisk, control: { baseUrl: control.baseUrl, fetch: control.fetch } }, ...fauxJev, ...(more.childRuns ? { childRuns: more.childRuns } : {}) });
   const api = client(server.baseUrl, server.token);
   /** POST /v2/files?path=<path> with `bytes` as the body: the answer's file. */
   const upload = async (path, bytes) => {
@@ -297,28 +302,146 @@ test("Mode 2: an inline agent's first start whose copy fails keeps its agent id 
   await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 90_000 });
 });
 
-test("Mode 2: a workflow agent's run that names file_ids is refused at file_ids, from either start, before anything is placed; an agentic run's on the same server are placed", { timeout: 120_000 }, async (t) => {
-  const { api, disks, control, store, upload } = await split(t);
-  const file = await upload("docs/plan.md", Buffer.from("# Plan\n\nStep one.\n"));
-  assert.equal((await whenFree(() => api("POST", "/agents", flowAgent("mode2-flow")))).status, 201);
-  const made = () => control.requests.filter((one) => one.method === "POST" && one.path === "/api/disks").length;
-  const placed = () => [...disks.values()].flatMap((disk) => [...disk.files.keys()]).filter((key) => key.includes("/work/inputs/"));
-  const disksBefore = made();
-  const refusedAs = (answer) => {
-    assert.equal(answer.status, 422, JSON.stringify(answer.body));
-    assert.equal(answer.body.error?.code, "input_invalid");
-    assert.deepEqual(answer.body.error.fields.map((issue) => [issue.field, issue.reason]), [["file_ids", "not_allowed"]]);
-    assert.equal(answer.body.error.fields[0].message, "Attached files can't reach a workflow run on this server yet: they are placed in the run's folder on Archil, and a workflow run here reads files on this machine only.");
-  };
-  refusedAs(await api("POST", "/agents/mode2-flow/runs", { input: { question: "Six times seven?" }, file_ids: [file.file_id] }));
-  refusedAs(await api("POST", "/runs", { external: { source: "host", kind: "flow", id: "inline-flow", version: 1 }, definition: { name: "Flow", description: "Answers.", workflow: answerFlow() }, input: { question: "Six times seven?" }, file_ids: [file.file_id] }));
-  assert.deepEqual((await api("GET", "/agents/mode2-flow/runs")).body.runs, [], "no run");
-  assert.equal(made(), disksBefore, "no disk made for either start");
-  assert.deepEqual(placed(), [], "no file placed in any run's folder");
-  // The same server, the same file: an agentic run's start places it, as before.
-  assert.equal((await whenFree(() => api("POST", "/agents", agent("mode2-agentic", { tools: ["read"] })))).status, 201);
-  const started = await whenFree(() => api("POST", "/agents/mode2-agentic/runs", { input: { content: "Read your inputs." }, file_ids: [file.file_id] }));
+/** Fake decisions on a stand-in key (scripts/dwf-smoke/faux-decisions.mjs), each answered in 50 ms. */
+const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
+/** The decision key the fake answers on, a stand-in it never checks, held in a name so no key literal sits beside a key
+ *  variable. */
+const STAND_IN = "faux-test-placeholder";
+function fakeDecisions(t, dir) {
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_MS: "50", AGENTRUN_SMOKE_DECISION_CALLS: join(dir, "calls.jsonl") }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
+}
+
+/** A two-page PDF drawn with Ghostscript in `dir`: its bytes. */
+function pdf(dir, title) {
+  const file = join(dir, "doc.pdf");
+  execFileSync("sh", ["-c", `cat > '${file}.ps'`], { input: `%!PS\n/Helvetica findfont 20 scalefont setfont\n72 700 moveto (${title}) show\nshowpage\n72 700 moveto (Page two) show\nshowpage\n` });
+  execFileSync("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", `-sOutputFile=${file}`, `${file}.ps`]);
+  return readFileSync(file);
+}
+
+/** Each document's first page drawn, then judged by its text and that page's image, one document at a time. */
+const pagesFlow = {
+  v: 2, name: "pages",
+  schemas: {
+    In: { type: "object", required: ["documents"], properties: { documents: { type: "array", items: { type: "string" } } } },
+    Pages: { type: "object", required: ["pages", "text"], properties: { pages: { type: "array" }, text: { type: "string" } } },
+    Verdict: { type: "object", additionalProperties: false, required: ["valid"], properties: { valid: { type: "boolean", description: "Does `text` read as a whole document, judging by page_1?" } } },
+    Out: { type: "object", required: ["count"], properties: { count: { type: "integer" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Out", path: "result" },
+  root: {
+    node: "chain",
+    steps: [
+      {
+        node: "map", label: "each", itemsPath: "documents", as: "verdicts", resultPath: "verdict", maxConcurrency: 1,
+        body: { node: "chain", steps: [
+          { node: "call", label: "pages", via: "tool", tool: "pdf_pages", args: { path: "{item}", maxPages: 1, dpi: 40 }, out: "Pages", as: "pages", deadline_s: 120 },
+          { node: "judge", label: "check", state: { text: "{pages.text}", page: "page_1" }, images: { page_1: "{pages.pages.0.image}" }, out: "Verdict", as: "verdict" },
+        ] },
+      },
+      { node: "code", label: "result", code: "(s) => ({ result: { count: s.verdicts.length } })" },
+    ],
+  },
+};
+
+/**
+ * A workflow agent's run with a PDF attached, on the split's Mode 2 server: its file placed in its folder on its agent's
+ * disk at its start (the launch says so), read there by pdf_pages, its page drawn beside it, and the run completed. Its
+ * files as the server lists and serves them, the page its decision saw among them, and no mount credential asked of
+ * Archil's control plane. `more`: split's, and `parks`: the run's cap too small for its decision, so it parks there after
+ * drawing its page and is raised, its next claim going on in its folder on the disk, as its journal's mark says.
+ */
+async function workflowReadsItsFiles(t, { parks = false, ...more } = {}) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "mode2-flow-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  fakeDecisions(t, dir);
+  const { api, baseUrl, token, disks, control, store, upload } = await split(t, { fauxJev: FAUX_DECISIONS, ...more });
+  const file = await upload("docs/scan.pdf", pdf(dir, "Attached document"));
+  assert.equal((await whenFree(() => api("POST", "/agents", flowAgent("mode2-flow", pagesFlow, { tools: ["pdf_pages"] })))).status, 201);
+  const started = await whenFree(() => api("POST", "/agents/mode2-flow/runs", { input: { documents: ["inputs/docs/scan.pdf"] }, file_ids: [file.file_id], ...(parks ? { max_cost_usd: 1e-6 } : {}) }));
   assert.equal(started.status, 202, JSON.stringify(started.body));
-  assert.equal(readLaunchBody((await store.runs.launch(started.body.run_id)).body).filesPlaced, true, "the agentic run's file is placed");
-  assert.ok(placed().some((key) => key.endsWith(`/runs/${started.body.run_id}/work/inputs/docs/plan.md`)), `its file is in its folder: ${JSON.stringify(placed())}`);
+  const runId = started.body.run_id;
+  const launch = readLaunchBody((await store.runs.launch(runId)).body);
+  assert.equal(launch.filesPlaced, true, "its start placed the file in its folder");
+  const runDisk = disks.get(launch.archilDisk.diskId);
+  const key = runKey("mode2-flow", runId);
+  assert.ok(runDisk.files.has(`${key}/inputs/docs/scan.pdf`), "at work/inputs/<path> on its agent's disk");
+  if (parks) {
+    for (const end = Date.now() + 60_000; ; ) {
+      const view = (await api("GET", `/runs/${runId}`)).body;
+      if (view.status === "input_required" && view.pending?.kind === "budget") break;
+      assert.ok(!["completed", "failed", "cancelled"].includes(view.status) && Date.now() < end, `the run parks at its decision: ${JSON.stringify({ status: view.status, pending: view.pending, error: view.error })}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok([...runDisk.files.keys()].some((one) => one.startsWith(`${key}/pages/`)), "its page was drawn in its folder before the park");
+    const raised = await api("PATCH", `/runs/${runId}`, { max_cost_usd: 100 });
+    assert.equal(raised.status, 200, JSON.stringify(raised.body));
+  }
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
+  const run = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(run.status, "completed", JSON.stringify(run.error ?? run));
+  // Its page, drawn from the file in its inputs/, is in its folder on the disk beside it; and its journal says so.
+  const pages = [...runDisk.files.keys()].filter((one) => one.startsWith(`${key}/pages/`) && one.endsWith(".png")).map((one) => one.slice(key.length + 1));
+  assert.equal(pages.length, 1, `its page is in its folder on the disk: ${JSON.stringify([...runDisk.files.keys()].filter((one) => one.startsWith(key)))}`);
+  assert.deepEqual(await readOwnFolderMark(store, runId), { begun: true, marked: true, onDisk: true }, "its first claim marked it on its journal as working in its folder on the disk");
+  // The server lists its input and its page, and serves the page its decision saw as a PNG.
+  const listed = (await api("GET", `/runs/${runId}/files`)).body.files.map((one) => one.path).sort();
+  assert.deepEqual(listed, ["inputs/docs/scan.pdf", pages[0]].sort(), "GET /runs/{id}/files lists its input and its page");
+  const graph = (await api("GET", `/runs/${runId}/graph`)).body;
+  assert.deepEqual(graph.decisions.flatMap((decision) => decision.images.map((image) => image.ref)), pages, "its decision saw that page");
+  const read = await fetch(`${baseUrl}/runs/${runId}/files/${pages[0]}`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(read.status, 200);
+  assert.equal(Buffer.from(await read.arrayBuffer()).subarray(1, 4).toString(), "PNG", "the page is a PNG");
+  assert.deepEqual(control.requests.filter((one) => one.method === "POST" && /^\/api\/disks\/[^/]+\/users$/.test(one.path)), [], "no mount credential was minted: a workflow run has no computer");
+  return { api, upload, store, disks, runId };
+}
+
+test("Mode 2: a workflow agent's start again from what its run recorded (its input, its file_ids, its cap) is placed and completes, never refused 422", { timeout: 180_000 }, async (t) => {
+  const { api, store, disks, runId } = await workflowReadsItsFiles(t);
+  const recorded = (await api("GET", `/runs/${runId}`)).body;
+  assert.ok(recorded.file_ids?.length === 1, `the run's read serves the file_ids it was started with: ${JSON.stringify(recorded.file_ids)}`);
+  // A start from the run's read, shaped as the body the console's Run again builds from one (apps/console/src/lib/needs.ts
+  // rerunBody: the read's input whole, its files, its effort and its cap), which is also a start with attachments from the
+  // agent's page.
+  const cap = recorded.cost?.cap_usd;
+  const again = await api("POST", "/agents/mode2-flow/runs", { input: recorded.input, file_ids: recorded.file_ids, ...(recorded.effort ? { effort: recorded.effort } : {}), ...(typeof cap === "number" ? { max_cost_usd: cap } : {}) });
+  assert.equal(again.status, 202, `started again, not refused: ${JSON.stringify(again.body)}`);
+  const launch = readLaunchBody((await store.runs.launch(again.body.run_id)).body);
+  assert.equal(launch.filesPlaced, true, "its start placed the file in the new run's folder");
+  const disk = disks.get(launch.archilDisk.diskId);
+  const key = runKey("mode2-flow", again.body.run_id);
+  assert.ok(disk.files.has(`${key}/inputs/docs/scan.pdf`), "at work/inputs/<path> in the new run's folder");
+  await follow(api, again.body.run_id, ["completed", "failed"], { deadlineMs: 90_000 });
+  const run = (await api("GET", `/runs/${again.body.run_id}`)).body;
+  assert.equal(run.status, "completed", JSON.stringify(run.error ?? run));
+  // pdf_pages read the file placed for it: its page is in the new run's folder, and its decision saw it.
+  const pages = [...disk.files.keys()].filter((one) => one.startsWith(`${key}/pages/`) && one.endsWith(".png")).map((one) => one.slice(key.length + 1));
+  assert.equal(pages.length, 1, `the new run's page is in its folder: ${JSON.stringify([...disk.files.keys()].filter((one) => one.startsWith(key)))}`);
+  const graph = (await api("GET", `/runs/${again.body.run_id}/graph`)).body;
+  assert.deepEqual(graph.decisions.flatMap((decision) => decision.images.map((image) => image.ref)), pages, "its decision saw that page");
+});
+
+test("Mode 2: a workflow agent's run that names file_ids has them placed in its folder at its start and reads them there: its pages are its files, the page its decision saw answers 200, and nothing is minted", { timeout: 180_000 }, async (t) => {
+  const { api, upload, store, disks } = await workflowReadsItsFiles(t);
+  // From the other start too: an inline workflow agent's run with file_ids is placed, never refused.
+  const file = await upload("docs/plan.md", Buffer.from("# Plan\n\nStep one.\n"));
+  const inline = await api("POST", "/runs", { external: { source: "host", kind: "flow", id: "inline-flow", version: 1 }, definition: { name: "Flow", description: "Answers.", workflow: answerFlow() }, input: { question: "Six times seven?" }, file_ids: [file.file_id] });
+  assert.equal(inline.status, 202, JSON.stringify(inline.body));
+  const launch = readLaunchBody((await store.runs.launch(inline.body.run_id)).body);
+  assert.equal(launch.filesPlaced, true);
+  const row = await store.runs.get(inline.body.run_id);
+  assert.ok(disks.get(launch.archilDisk.diskId).files.has(`${runKey(row.agentId, inline.body.run_id)}/inputs/docs/plan.md`), "the inline run's file is in its folder");
+});
+
+test("Mode 2: a workflow run in a process of its own reads its files through its runner's Workspace of its folder, draws its pages there, and mints nothing", { timeout: 180_000 }, async (t) => {
+  const lines = [];
+  await workflowReadsItsFiles(t, { childRuns: { log: (line) => void lines.push(line) } });
+  assert.ok(lines.some((line) => /child\.spawn/.test(line)), `the run's claim ran in a process of its own: ${lines.slice(0, 20).join("\n")}`);
+});
+
+test("Mode 2: a workflow run in a process of its own, parked at its decision after drawing its page and raised, goes on in its folder on the disk and finds its page", { timeout: 180_000 }, async (t) => {
+  const lines = [];
+  await workflowReadsItsFiles(t, { parks: true, childRuns: { log: (line) => void lines.push(line) } });
+  assert.ok(lines.filter((line) => /child\.spawn/.test(line)).length >= 2, `each claim ran in a process of its own: ${lines.filter((line) => /child\./.test(line)).slice(0, 20).join("\n")}`);
 });
