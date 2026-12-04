@@ -1,5 +1,6 @@
 // workflowIssues and readWorkflowRun (workflow-run.ts): what a save of a workflow revision would refuse, each issue at its node's path, and
-// a call node whose tool the revision does not list. The cases read the issues it answers.
+// the warning for a call node whose tool the revision's tools do not list, which its run binds anyway. The cases read the issues and
+// warnings it answers.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -42,9 +43,23 @@ test("a malformed workflow is an issue at the node's path, and its message quote
   assert.deepEqual(await codes("not a workflow", TOOLS), [["", "NODE_FIELD_INVALID"]]);
 });
 
-test("a call node whose tool the revision does not list is TOOL_NOT_LISTED at its path; no tools listed is none", async () => {
-  assert.deepEqual(await codes(workflowDoc(), ["stock.check", "prices.quote"]), [["/root/steps/1/branches/slow/body", "TOOL_NOT_LISTED"]]);
-  assert.deepEqual((await codes(workflowDoc(), [])).map(([, code]) => code), ["TOOL_NOT_LISTED", "TOOL_NOT_LISTED", "TOOL_NOT_LISTED"]);
+test("a call node whose tool the revision's tools do not list is a TOOL_NOT_LISTED warning naming its path and tool, never an issue: its run binds it anyway", async () => {
+  assert.deepEqual(await workflowIssues(workflowDoc(), ["stock.check", "prices.quote"]), {
+    issues: [],
+    warnings: ['TOOL_NOT_LISTED: call node "quote slow" at /root/steps/1/branches/slow/body uses the tool prices.slow_quote, which the revision\'s tools do not list; its run binds it anyway'],
+  });
+  const none = await workflowIssues(workflowDoc(), []);
+  assert.deepEqual(none.issues, []);
+  assert.deepEqual(none.warnings.map((warning) => /^TOOL_NOT_LISTED: call node "([^"]+)" at (\S+) uses the tool (\S+),/.exec(warning)?.slice(1)), [
+    ["stock", "/root/steps/0", "stock.check"],
+    ["quote fast", "/root/steps/1/branches/fast/body", "prices.quote"],
+    ["quote slow", "/root/steps/1/branches/slow/body", "prices.slow_quote"],
+  ]);
+  // A workflow the DSL refuses answers its issues alone: no tool is checked against the list.
+  const malformed = workflowDoc();
+  malformed.root.steps[0].out = "PrivateSchema";
+  const refused = await workflowIssues(malformed, []);
+  assert.deepEqual([refused.issues.map(({ path, code }) => [path, code]), refused.warnings], [[["/root/steps/0", "SCHEMA_UNKNOWN"]], []]);
 });
 
 test("what the durable runner refuses before any step is an issue too: two nodes on one label", async () => {

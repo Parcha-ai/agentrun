@@ -614,7 +614,8 @@ const RUN_TRACE = {
     dropped: { type: "integer", description: "Spans left out past the 2,000 one read serves: the run's first 2,000 are served." },
   },
 };
-/** POST /workflows/validate's answer: the DSL's validateWorkflow (code not run), and what a save would refuse. */
+/** POST /workflows/validate's answer: as issues, what a save would refuse (the DSL's validateWorkflow, code not run); as
+ *  warnings, the DSL's and a call node's tool the revision's tools do not list, which a save takes. */
 const VALIDATED = {
   type: "object", additionalProperties: false, required: ["ok", "issues", "warnings"],
   properties: {
@@ -2962,7 +2963,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workflows/validate": {
     post: {
       operationId: "validateWorkflow", tags: ["agents"], summary: "Check a workflow definition without saving it",
-      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, a call node's tool the revision does not list, what the durable runner refuses before any step), each with its JSON Pointer path, and the DSL's warnings. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
+      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["workflow"], properties: { workflow: { type: "object" }, tools: { type: "array", items: { type: "string" } } } } } } },
       responses: { "200": json(VALIDATED, "The workflow's issues and warnings; ok when it has no issue."), ...errors(400, 401, 415, 422, 429, 500) },
     },
