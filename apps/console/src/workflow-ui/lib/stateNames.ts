@@ -1,7 +1,7 @@
 // The state names a node's fields read, asked of the DSL's edits: which of them nothing before the node sets, which
 // fields fill `{placeholders}` from the state, and the names an open placeholder can be completed with.
 
-import { EditError, namesInScope, readsOf, setField, type WorkflowDocument } from "@dsl/edit";
+import { EditError, namesInScope, readsOf, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { nodeAt } from "./nodeFields";
 
 /** Whether `pointer` is the field `field` of the node at `path`, or inside it. */
@@ -24,13 +24,14 @@ export function unsetReads(doc: WorkflowDocument, path: string, fields: readonly
 }
 
 const PROBE = "probe";
-/** Whether the run fills `{placeholders}` in `field` of the node at `path` from the state. Asked of the edits' own walk
- *  of what a node reads, so a field they add is followed: a placeholder written there, as text or in an object, is read
- *  (a node's instructions, read by the model as they are, never are). */
-export function fillsPlaceholders(doc: WorkflowDocument, path: string, field: string): boolean {
+/** Whether the run fills `{placeholders}` in `field` of `node` from the state. Asked of the edits' own walk of what a
+ *  node reads, so a field they add is followed: a placeholder written there, as text or in an object, is read (a
+ *  node's instructions, read by the model as they are, never are). What a node's own fields read is the node's alone,
+ *  so the walk runs on a document of that node by itself. */
+export function fillsPlaceholders(node: WorkflowNodeJson, field: string): boolean {
   return [`{${PROBE}}`, { [PROBE]: `{${PROBE}}` }].some((value) => {
     try {
-      return readsOf(setField(doc, path, field, value).doc, path).some((read) => read.name === PROBE && inField(path, field, read.pointer));
+      return readsOf({ v: 2, name: PROBE, schemas: {}, root: { ...node, [field]: value } }, "/root").some((read) => read.name === PROBE && inField("/root", field, read.pointer));
     } catch (error) {
       if (error instanceof EditError) return false;
       throw error;

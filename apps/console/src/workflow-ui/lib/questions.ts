@@ -16,12 +16,15 @@ const isText = (value: unknown): value is string => typeof value === "string";
 const said = (criteria: unknown, name: string): string => (isObject(criteria) && isText(criteria[name]) ? criteria[name] : "");
 const QUESTION_KEYS = new Set(["type", "enum", "criteria", "description"]);
 
-/** The questions of a schema, in its order; undefined for one that is not a flat object of questions (a reference, or a
- *  property that is none), which the form edits as JSON. */
+/** The questions of a schema, in its order (none for an object that has no properties yet); undefined for one that is
+ *  not a flat object of questions (a reference, another type, or a property that is no question), which the form edits
+ *  as JSON. */
 export function questionsOf(schema: unknown): Question[] | undefined {
-  if (!isObject(schema) || !isObject(schema.properties) || schema.$ref !== undefined) return undefined;
+  if (!isObject(schema) || schema.$ref !== undefined || (schema.type !== undefined && schema.type !== "object")) return undefined;
+  const properties = schema.properties ?? {};
+  if (!isObject(properties)) return undefined;
   const out: Question[] = [];
-  for (const [id, spec] of Object.entries(schema.properties)) {
+  for (const [id, spec] of Object.entries(properties)) {
     if (!isObject(spec) || spec.$ref !== undefined) return undefined;
     const instructions = isText(spec.description) ? spec.description : "";
     if (Array.isArray(spec.enum) && spec.enum.every(isText)) out.push({ id, kind: "choice", instructions, rows: spec.enum.map((name) => ({ name, criteria: said(spec.criteria, name) })) });

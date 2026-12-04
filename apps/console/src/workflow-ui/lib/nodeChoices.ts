@@ -35,6 +35,14 @@ const isTier = (value: string): value is typeof TIERS[number] => (TIERS as reado
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+// A document is never changed in place (each edit returns a new one), so its graph is read once.
+const graphs = new WeakMap<WorkflowDocument, ReturnType<typeof workflowGraph>>();
+const graphOf = (doc: WorkflowDocument) => {
+  let graph = graphs.get(doc);
+  if (!graph) graphs.set(doc, (graph = workflowGraph(doc)));
+  return graph;
+};
+
 /** The scope whose schemas the node at `path` names its out among, as setSchema and schemaUsers take it: "" for the
  *  document's, or the path of the workflow node whose child holds the node (a workflow node's own out is its
  *  parent's). */
@@ -116,7 +124,7 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
   if (!pick) return undefined;
   if (value !== undefined && !(isObject(value) && Object.keys(value).every((key) => key === pick || key === "gte")
     && (value[pick] === undefined || typeof value[pick] === "string") && (value.gte === undefined || typeof value.gte === "number"))) return undefined;
-  const questions = workflowGraph(doc).nodes.find((node) => node.path === path)?.questions ?? [];
+  const questions = graphOf(doc).nodes.find((node) => node.path === path)?.questions ?? [];
   const named = isObject(value) ? value[pick] : undefined;
   if (pick === "branch") {
     const branches = questions.find((question) => question.id === "branch")?.options ?? [];
@@ -134,13 +142,13 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
 /** The branches of the judged route at `path`, the options of the question it asks, in their order; undefined for any
  *  other node (a route by value asks none). */
 export function judgedBranches(doc: WorkflowDocument, path: string): string[] | undefined {
-  const node = workflowGraph(doc).nodes.find((entry) => entry.path === path);
+  const node = graphOf(doc).nodes.find((entry) => entry.path === path);
   return node?.kind === "route" ? node.questions?.find((question) => question.id === "branch")?.options : undefined;
 }
 
 /** Whether the node at `path` asks its out schema's properties as questions (a judge, a sift), as the DSL's graph reads
  *  its decision. */
 export function asksOutQuestions(doc: WorkflowDocument, path: string): boolean {
-  const node = workflowGraph(doc).nodes.find((entry) => entry.path === path);
+  const node = graphOf(doc).nodes.find((entry) => entry.path === path);
   return node?.questions !== undefined && typeof nodeAt(doc, path)?.out === "string";
 }

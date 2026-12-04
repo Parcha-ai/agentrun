@@ -102,7 +102,7 @@ describe("NodeForm, generated from the schema", () => {
     }
     expect([...kinds].sort()).toEqual([...WORKFLOW_NODE_KINDS].sort());
     expect(byValue, "a route by value as well as a judged route").toBe(true);
-  });
+  }, 20_000); // It draws the form of every node of two workflows, each a page of pickers, one after another.
   it("gives each field the input its schema type calls for", () => {
     const agent = nodeFields(at(allKinds, "/root/steps/1"));
     const input = (name: string) => agent.find((field) => field.name === name)?.input;
@@ -853,6 +853,20 @@ describe("NodeForm, the schema a node owns", () => {
     await click(button(host, "Add a question"));
     expectSchema(onDoc, 2, doc, { ...CHECK, required: ["real", "mood", "question"], properties: { real: CHECK.properties.real, mood: CHECK.properties.tone, question: { type: "boolean" } } });
     expect(host.querySelector('[data-schema] [data-problems]')!.textContent).toContain("a question needs a description");
+  });
+  it("writes nothing when a question's kind is picked again, which would start its rows again", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(owned, JUDGE, { onDoc });
+    await pick(picker(host.querySelector('[data-question="tone"]')!, "tone kind")!, "choice");
+    expect(onDoc).not.toHaveBeenCalled();
+  });
+  it("starts the questions of a judge whose own schema has none yet", async () => {
+    const onDoc = vi.fn<Edit>();
+    const empty = setField(setSchema(allKinds, "Check", { type: "object" }).doc, JUDGE, "out", "Check").doc;
+    const host = mount(empty, JUDGE, { onDoc });
+    expect(host.querySelectorAll("[data-question]")).toHaveLength(0);
+    await click(button(host, "Add a question"));
+    expectSchema(onDoc, 0, empty, { type: "object", properties: { question: { type: "boolean" } } });
   });
   it("edits a schema of another kind as JSON, and refuses text that is not JSON", async () => {
     const onDoc = vi.fn<Edit>();

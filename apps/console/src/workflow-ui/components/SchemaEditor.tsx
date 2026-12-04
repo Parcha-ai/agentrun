@@ -79,7 +79,7 @@ function QuestionEditor({ question, put, remove }: { question: Question; put: (q
     <div data-question={id} className="space-y-2 border border-border p-3">
       <div className="grid grid-cols-[minmax(0,1fr)_9rem_auto] gap-2">
         <DraftText one code label={`question ${id}`} value={id} onCommit={(next) => put({ ...question, id: next.trim() })} />
-        <Picker label={`${id} kind`} value={kind} options={KINDS} onChange={(next) => put(asKind(question, next as QuestionKind))} />
+        <Picker label={`${id} kind`} value={kind} options={KINDS} onChange={(next) => { if (next !== kind) put(asKind(question, next as QuestionKind)); }} />
         <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${id}`} onClick={remove}><X aria-hidden /></Button>
       </div>
       <DraftText label={`${id} instructions`} placeholder="What the question asks" value={question.instructions} onCommit={(text) => put({ ...question, instructions: text.trim() })} />

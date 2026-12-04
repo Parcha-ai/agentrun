@@ -65,9 +65,16 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   const node = nodeAt(doc, path);
   // What the node's fields read, asked of the edits once per document: the names in each that nothing before the node
   // is known to set, and the fields the run fills placeholders in, which complete one as it is typed.
+  // The graph's reading of its decision, once per document too: a judged route's branches, whether a judge or sift asks
+  // its out schema's properties.
   const reads = React.useMemo(() => {
-    const fields = node ? nodeFields(node).map((field) => field.name) : [];
-    return { unset: node ? unsetReads(doc, path, fields) : new Map<string, string[]>(), fills: new Set(fields.filter((field) => fillsPlaceholders(doc, path, field))) };
+    const fields = node ? nodeFields(node) : [];
+    return {
+      unset: node ? unsetReads(doc, path, fields.map((field) => field.name)) : new Map<string, string[]>(),
+      fills: new Set(node ? fields.filter((field) => field.input.kind === "text" || field.input.kind === "json").map((field) => field.name).filter((field) => fillsPlaceholders(node, field)) : []),
+      branches: node ? judgedBranches(doc, path) : undefined,
+      asked: node ? asksOutQuestions(doc, path) : false,
+    };
   }, [doc, path]);
   if (!node) return <p role="status" className={cn("text-body text-muted-foreground", className)}>No node at {path}.</p>;
 
@@ -80,7 +87,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   }
   const nodeIssues = placed.get("") ?? [];
   const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
-  const branches = judgedBranches(doc, path);
+  const branches = reads.branches;
   // The schema the node's out names, when its workflow has it: edited under the out field where the node owns it.
   const scope = schemaScope(doc, path);
   const outSchema = typeof node.out === "string" && Object.hasOwn(schemasOf(doc, scope), node.out) ? node.out : undefined;
@@ -195,7 +202,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                 </Field>
               </div>
               {field.name === "out" && outSchema !== undefined && (
-                <SchemaEditor key={outSchema} doc={doc} path={path} id={outSchema} scope={scope} asked={asksOutQuestions(doc, path)} onDoc={onDoc} />
+                <SchemaEditor key={outSchema} doc={doc} path={path} id={outSchema} scope={scope} asked={reads.asked} onDoc={onDoc} />
               )}
               {field.name === "instructions" && branches && (
                 <section data-branch-criteria="" aria-label="Branch criteria" className="space-y-4 border-l-2 border-border pl-3">
