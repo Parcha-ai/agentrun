@@ -2,7 +2,8 @@
 // session speak one protocol. The server pins the session's (serve's runner/codex-attach.ts, ATTACH_CODEX_VERSION and
 // each platform package's npm integrity); this pin is that one, and a test holds the two equal.
 //
-// Given no --codex and no CODEX_BIN, the codex on PATH is run when it is that version. Otherwise the pinned platform
+// Given no --codex and no CODEX_BIN, the pinned one runs when it is in the cache already, else the codex on PATH when it is
+// that version. Otherwise the pinned platform
 // package is fetched once from the npm registry (`@openai/codex@<version>-<platform>`, as the server's `npm pack` fetches
 // it) into this user's cache, checked against its pinned integrity before anything of it is unpacked, and run from there.
 // A tarball that is not the pinned one is refused and nothing of it is kept or run. The person's own codex is never
@@ -69,6 +70,9 @@ export function versionOf(file, env) {
 /** This user's cache for AgentRun, as `agentrun codex` keeps its TUI's folders there. */
 export const cacheOf = (env) => join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "agentrun");
 
+/** Where the pinned Codex for `platform` lives once fetched (pinnedCodex), or undefined for a platform with none. */
+const pinnedPath = (env, platform, version = CODEX_VERSION) => (CODEX_TRIPLES[platform] && CODEX_INTEGRITY[platform] ? join(cacheOf(env), "codex", version, "package", "vendor", CODEX_TRIPLES[platform], "bin", "codex") : undefined);
+
 /** The npm registry the package is read from: npm's own setting when npm set it (npx does), else npm's default. */
 const registryOf = (env) => (env.npm_config_registry || "https://registry.npmjs.org").replace(/\/+$/, "");
 
@@ -130,6 +134,11 @@ export async function codexToRun({ given, env, io, platform = `${process.platfor
   if (env.CODEX_BIN) return env.CODEX_BIN;
   // Windows has no pinned package and no execute bit to find one by: its codex is found as it was.
   if (platform.startsWith("win32-")) return "codex";
+  // The pinned one already in the cache (checked when it was fetched) runs first: found by a stat, where the codex on PATH
+  // costs a `--version` run before anything starts (an npm shim's Node, a launcher's), and the TUI's own start pays its
+  // shim again. Measured through a launcher and npm's shim: about 1 s each.
+  const cached = pinnedPath(env, platform);
+  if (cached && runnable(cached)) return cached;
   const own = onPath("codex", env);
   const version = own ? versionOf(own, env) : undefined;
   if (own && version === CODEX_VERSION) return own;

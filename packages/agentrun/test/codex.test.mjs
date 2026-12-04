@@ -5,7 +5,7 @@
 // exits.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { join } from "node:path";
@@ -399,6 +399,30 @@ test("with no --codex or CODEX_BIN, the person's own codex runs when it is the s
   const out = await cli(env, ["codex", "--agent", "coder", "--base-url", base], { cwd: dir });
   assert.equal(out.code, 0, out.err);
   assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(bin, "codex"), "the codex on PATH, run by its path");
+  assert.deepEqual(asked, []);
+  assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs"]);
+});
+
+test("the pinned Codex already in the cache runs before the codex on PATH, whose version is never asked", { timeout: 60_000 }, async (t) => {
+  const { CODEX_TRIPLES, CODEX_VERSION } = await import("../lib/codex-pin.mjs");
+  const platform = `${process.platform}-${process.arch}`;
+  if (!CODEX_TRIPLES[platform]) return t.skip(`no pinned Codex for ${platform}`);
+  const { dir, env: base0 } = scratch("codex-cached-first");
+  // A codex on PATH of the session's version that notes each run of it, --version included.
+  const bin = ownCodex(dir, CODEX_VERSION);
+  const ran = join(dir, "own-ran");
+  writeFileSync(join(bin, "codex"), readFileSync(join(bin, "codex"), "utf8").replace("const args = process.argv.slice(2);", `const args = process.argv.slice(2);\nwriteFileSync(${JSON.stringify(ran)}, "ran");`));
+  const pinned = join(dir, ".cache", "agentrun", "codex", CODEX_VERSION, "package", "vendor", CODEX_TRIPLES[platform], "bin");
+  mkdirSync(pinned, { recursive: true });
+  writeFileSync(join(pinned, "codex"), FAKE_CODEX);
+  chmodSync(join(pinned, "codex"), 0o755);
+  const { asked, url } = await fakeRegistry(t, "nothing");
+  const { seen, base } = await projectServer(t);
+  const env = { ...base0, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), PATH: `${bin}:${base0.PATH}`, npm_config_registry: url, XDG_CACHE_HOME: join(dir, ".cache") };
+  const out = await cli(env, ["codex", "--agent", "coder", "--base-url", base], { cwd: dir });
+  assert.equal(out.code, 0, out.err);
+  assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(pinned, "codex"), "the cached pinned Codex, run by its path");
+  assert.equal(existsSync(ran), false, "the codex on PATH never run, not even for its version");
   assert.deepEqual(asked, []);
   assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs"]);
 });
