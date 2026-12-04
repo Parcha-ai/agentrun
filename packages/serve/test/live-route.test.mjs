@@ -230,7 +230,7 @@ test("on Postgres, with every client of the store's pool held, GET /v2/health an
     for (let i = 0; i < 3; i++) {
       const health = await get(server, "/v2/health");
       assert.equal(health.status, 200, JSON.stringify(health.body));
-      assert.deepEqual(health.body, { status: "ok", checks: { store: "ok", disk: "ok" } }, "the same body as ever");
+      assert.deepEqual(health.body, { status: "ok", checks: { store: "ok", disk: "ok" }, read_ahead: { missed: 0, failed: 0 } }, "the same body as ever");
       assert.ok(health.ms < HEALTH_STORE_MS, `health answered in ${Math.round(health.ms)} ms, within its ${HEALTH_STORE_MS} ms`);
     }
     assert.equal(await backends(admin, `agentrun-store-ready:${schema}`), 1, "health read on the readiness connection");
