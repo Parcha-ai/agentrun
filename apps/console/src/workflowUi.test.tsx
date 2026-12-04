@@ -14,8 +14,11 @@ import manifest from "../package.json";
 
 const sources = import.meta.glob("./workflow-ui/**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
 const files = Object.entries(sources).map(([path, text]) => ({ path: path.slice("./workflow-ui/".length), text }));
-const IMPORT = /(?:^|\n)\s*(?:import|export)\s[^;]*?from\s+["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
-const imports = files.flatMap(({ path, text }) => [...text.matchAll(IMPORT)].map((match) => ({ path, spec: match[1] ?? match[2]! })));
+/** Every module a file names: `import … from`, `export … from`, a side-effect `import "…"`, and `import("…")`. */
+const IMPORT = /(?:^|\n)\s*(?:import|export)\s[^;]*?from\s+["']([^"']+)["']|(?:^|\n)\s*import\s*["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
+const importsOf = (sources: { path: string; text: string }[]) =>
+  sources.flatMap(({ path, text }) => [...text.matchAll(IMPORT)].map((match) => ({ path, spec: match[1] ?? match[2] ?? match[3]! })));
+const imports = importsOf(files);
 
 /** The npm packages the views may import: each one the console's own runtime dependency. */
 const NPM = ["react", "@headlessui/react", "class-variance-authority", "clsx", "lucide-react", "tailwind-merge"];
@@ -29,6 +32,10 @@ const staysInside = (from: string, spec: string) => {
   return true;
 };
 
+/** The imports that reach outside the folder, as "file: module". */
+const outsideOf = (found: { path: string; spec: string }[]) =>
+  found.filter(({ path, spec }) => (spec.startsWith(".") ? !staysInside(path, spec) : !spec.startsWith("@dsl/") && !NPM.includes(npmName(spec)))).map(({ path, spec }) => `${path}: ${spec}`);
+
 describe("the workflow views' folder", () => {
   it("holds the workflow graph, the run's graph, the node drawer and the editor", () => {
     const paths = files.map((file) => file.path);
@@ -37,9 +44,14 @@ describe("the workflow views' folder", () => {
     }
   });
   it("imports nothing from outside it but the DSL's sources and its npm packages", () => {
-    const outside = imports.filter(({ path, spec }) => (spec.startsWith(".") ? !staysInside(path, spec) : !spec.startsWith("@dsl/") && !NPM.includes(npmName(spec))));
     expect(files.length).toBeGreaterThan(0);
-    expect(outside.map(({ path, spec }) => `${path}: ${spec}`)).toEqual([]);
+    expect(outsideOf(imports)).toEqual([]);
+  });
+  it("finds every form of import from outside it, a side-effect import among them", () => {
+    const planted = [
+      { path: "ui/chip.tsx", text: 'import "@/lib/setup";\nimport { a } from "@/lib/a";\nexport { b } from "../../lib/b";\nconst c = import("@/lib/c");\nimport "./inside.css";' },
+    ];
+    expect(outsideOf(importsOf(planted))).toEqual(["ui/chip.tsx: @/lib/setup", "ui/chip.tsx: @/lib/a", "ui/chip.tsx: ../../lib/b", "ui/chip.tsx: @/lib/c"]);
   });
   it("takes only npm packages the console itself depends on", () => {
     const dependencies = Object.keys(manifest.dependencies);
