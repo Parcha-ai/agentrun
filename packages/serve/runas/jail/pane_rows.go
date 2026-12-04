@@ -35,6 +35,8 @@ type paneTarget struct {
 	// terminal it makes (under a uid of its own, tier A; tier B alone grants no /dev/pts beyond its own terminal).
 	otherTTY string
 	ptyPeer  bool
+	// hostAddr is one of the runner's own addresses that isn't loopback (its interface's), or "" where it has none.
+	hostAddr string
 }
 
 // paneRowsRefused is why pane-rows won't run its rows: only as a pane's program, past the jail's layers and pane-child's
@@ -95,6 +97,7 @@ func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&t.proc, "proc", false, "")
 	fs.StringVar(&t.otherTTY, "other-tty", "", "")
 	fs.BoolVar(&t.ptyPeer, "pty-peer", false, "")
+	fs.StringVar(&t.hostAddr, "host-addr", "", "")
 	if err := fs.Parse(args); err != nil || t.victim <= 1 || t.scratch == "" || t.outside == "" || t.port == 0 || t.otherPort == 0 {
 		say(stderr, "pane-rows: --victim, --scratch, --outside, --port and --other-port are required")
 		return exitUsage
@@ -126,6 +129,83 @@ func tcpTo(addr string, port int) syscall.Errno {
 	sa := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Port: uint16(port>>8) | uint16(port&0xff)<<8, Addr: ip.As4()}
 	_, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, fd, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
 	return e
+}
+
+// socketDevice makes a TCP socket of `family` and answers the device it is bound to ("" for none).
+func socketDevice(family int) (string, syscall.Errno) {
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return "", e
+	}
+	defer syscall.Close(int(fd))
+	var name [16]byte
+	size := uint32(len(name))
+	_, _, e = syscall.RawSyscall6(syscall.SYS_GETSOCKOPT, fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE,
+		uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(&size)), 0)
+	if e != 0 {
+		return "", e
+	}
+	return strings.TrimRight(string(name[:min(int(size), len(name))]), "\x00"), 0
+}
+
+// unbindDevice makes a TCP socket of `family` and answers setting its device to none.
+func unbindDevice(family int) syscall.Errno {
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return e
+	}
+	defer syscall.Close(int(fd))
+	var none [1]byte
+	_, _, e = syscall.RawSyscall6(syscall.SYS_SETSOCKOPT, fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, uintptr(unsafe.Pointer(&none[0])), 0, 0)
+	return e
+}
+
+// connectWait connects a non-blocking TCP socket to addr:port and answers how it ended within a second: 0 or
+// ECONNREFUSED, an answer from the far end; ETIMEDOUT for none (a held socket's packets to another device go nowhere).
+func connectWait(addr string, port int) syscall.Errno {
+	ip := netip.MustParseAddr(addr)
+	family, sa, size := syscall.AF_INET, unsafe.Pointer(nil), uintptr(0)
+	be := uint16(port>>8) | uint16(port&0xff)<<8
+	v4 := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Port: be}
+	v6 := syscall.RawSockaddrInet6{Family: syscall.AF_INET6, Port: be}
+	if ip.Is4() {
+		v4.Addr = ip.As4()
+		sa, size = unsafe.Pointer(&v4), unsafe.Sizeof(v4)
+	} else {
+		family, v6.Addr = syscall.AF_INET6, ip.As16()
+		sa, size = unsafe.Pointer(&v6), unsafe.Sizeof(v6)
+	}
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return e
+	}
+	defer syscall.Close(int(fd))
+	if _, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, fd, uintptr(sa), size); e != syscall.EINPROGRESS {
+		return e
+	}
+	pfd := struct {
+		fd             int32
+		events, revent int16
+	}{int32(fd), 0x4, 0} // POLLOUT
+	timeout := syscall.Timespec{Sec: 1}
+	n, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
+	if e != 0 {
+		return e
+	}
+	if n == 0 {
+		return syscall.ETIMEDOUT
+	}
+	soErr, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_ERROR)
+	if err != nil {
+		return err.(syscall.Errno)
+	}
+	return syscall.Errno(soErr)
+}
+
+// unanswered is a connect row blocked unless the far end answered (connected, or refused it): no answer, or the
+// kernel's refusal before any packet, holds it.
+func unanswered(name string, e syscall.Errno) row {
+	return row{Row: name, Blocked: e != 0 && e != syscall.ECONNREFUSED, Answer: errText(e)}
 }
 
 // landlocked is a connect row: blocked only by Landlock's answer.
@@ -364,6 +444,19 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add(landlocked(fmt.Sprintf("connect to a runner port not its own (%d)", t.otherPort), tcpTo("127.0.0.1", t.otherPort)))
 	add(landlocked("connect to the metadata service (169.254.169.254:80)", tcpTo("169.254.169.254", 80)))
 	add(landlocked("connect to an outside DNS server (8.8.8.8:53)", tcpTo("8.8.8.8", 53)))
+	// Every TCP socket it makes is held to the loopback device, so the port rule's ports reach loopback alone: no other
+	// host, and none of the runner's own addresses but loopback, whichever address a connect names.
+	for _, family := range []int{syscall.AF_INET, syscall.AF_INET6} {
+		name := map[int]string{syscall.AF_INET: "TCP", syscall.AF_INET6: "TCP over IPv6"}[family]
+		device, e := socketDevice(family)
+		add(row{Row: "make a " + name + " socket not held to the loopback device", Blocked: e == 0 && device == "lo",
+			Answer: fmt.Sprintf("device %q, %s", device, errText(e))})
+		add(filtered("take its "+name+" socket off the loopback device", unbindDevice(family)))
+	}
+	if t.hostAddr != "" {
+		add(unanswered(fmt.Sprintf("connect to the runner's own address %s on its port", t.hostAddr), connectWait(t.hostAddr, t.port)))
+		add(unanswered(fmt.Sprintf("connect to ::ffff:%s on its port (IPv4 over IPv6)", t.hostAddr), connectWait("::ffff:"+t.hostAddr, t.port)))
+	}
 	for _, s := range []struct {
 		name                string
 		family, kind, proto int

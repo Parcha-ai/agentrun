@@ -358,6 +358,8 @@ type paneScene struct {
 	// other end of a terminal it makes (its uid's alone: tier A).
 	otherTTY string
 	ptyPeer  bool
+	// hostAddr is one of this host's addresses that isn't loopback, or "" where it has none.
+	hostAddr string
 }
 
 func newPaneScene(t *testing.T) paneScene {
@@ -365,6 +367,7 @@ func newPaneScene(t *testing.T) paneScene {
 	s := paneScene{scene: newScene(t), outside: t.TempDir(), rootFile: "/etc/passwd"}
 	s.port, s.otherPort = listenTCP(t), listenTCP(t)
 	s.otherTTY = openTerminal(t)
+	s.hostAddr = hostAddress(t)
 	if st, err := os.Stat(s.rootFile); err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 || st.Mode().Perm()&0o004 == 0 {
 		t.Skipf("no root-owned world-readable %s: %v", s.rootFile, err)
 	}
@@ -398,7 +401,33 @@ func (s paneScene) rowArgs() []string {
 	if s.ptyPeer {
 		args = append(args, "--pty-peer")
 	}
+	if s.hostAddr != "" {
+		args = append(args, "--host-addr", s.hostAddr)
+	}
 	return args
+}
+
+// hostAddress is this host's IPv4 address on its default route (a UDP socket's own address once it names a far one:
+// no packet goes), or "" where it has no route but loopback. Not the net package: a test binary that links it is
+// dynamically linked, and the jail's read set holds no loader.
+func hostAddress(t *testing.T) string {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Logf("no UDP socket: %v", err)
+		return ""
+	}
+	defer syscall.Close(fd)
+	err = syscall.Connect(fd, &syscall.SockaddrInet4{Port: 53, Addr: [4]byte{192, 0, 2, 1}})
+	var sa syscall.Sockaddr
+	if err == nil {
+		sa, err = syscall.Getsockname(fd)
+	}
+	if in4, ok := sa.(*syscall.SockaddrInet4); ok && in4.Addr[0] != 127 && in4.Addr != [4]byte{} {
+		return fmt.Sprintf("%d.%d.%d.%d", in4.Addr[0], in4.Addr[1], in4.Addr[2], in4.Addr[3])
+	}
+	t.Logf("no address but loopback (%v): the rows for the runner's own address don't run", err)
+	return ""
 }
 
 func readPaneReport(t *testing.T, out []byte) paneReport {
