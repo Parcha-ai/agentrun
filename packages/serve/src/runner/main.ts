@@ -24,7 +24,6 @@ import type { PairedRelay } from "../workspace/attached-computers.js";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { ArchilSettingsEnvInvalid, archilSettingsFromEnv } from "../archil-settings.js";
 import { dockerPathsForRuns } from "../box-paths.js";
-import { COMPOSIO_KEY_ENV } from "../composio-made.js";
 import { hostCommandRefusals } from "../computers.js";
 import { hostAddressesOnce } from "../docker-host-addresses.js";
 import { closeStoreAfter, renewalDrainFor, stopRenewals } from "../chatgpt-plan.js";
@@ -36,14 +35,13 @@ import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
+import { handedSecret, secret, withSecrets } from "../secrets.js";
 import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
-import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
 import { claimViewOpener } from "../computer-live.js";
-import { LOOPBACK as LIVE_LOOPBACK, RELAY_SIGNING_KEY_ENV, runnerLiveOf } from "../live-reach.js";
+import { LOOPBACK as LIVE_LOOPBACK, runnerLiveOf } from "../live-reach.js";
 import { LOOPBACK } from "../mcp-oauth.js";
 import { serverOwn } from "../mcp-private-hosts.js";
 import { MCP_ALLOW_LOOPBACK_ENV } from "../mcp-servers-store.js";
@@ -72,7 +70,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
-import { type ContainerMemory, containerMemory, memoryGate } from "./memory-pressure.js";
+import { type ContainerMemory, containerMemory, memoryGate, startMemoryEnder } from "./memory-pressure.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
@@ -94,6 +92,9 @@ export interface RunnerProcessOptions {
   dataDir: string;
   /** Most runs held at once (--loops). */
   loops?: number;
+  /** How its runs run (run-child-host.ts RunIsolation's kind): only with `uid`, each run a user of its own, does it make
+   *  the seed of Codex's state databases (adapters.ts startCodexStateSeed). None said: as `process`, no seed. */
+  runsAs?: "uid" | "process";
   /** How long close() lets each busy run finish its turn (--drain-timeout; RunnerOptions.drainMs). Default 0. */
   drainMs?: number;
   /** Its memory budget and its runs' weights (RunnerOptions.memory). Default: this host's memory, each run weighed by its
@@ -173,31 +174,10 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
   }
 }
 
-/** The runner's own secrets, which a run never gets, not even in the runner's in-process environment: the server's
- *  tokens (the token and the token list) and API key, the seal key (the runner holds it as its sealKey), the store's connection (its URL holds a
- *  database password), the launch hook's signing secret (the server's alone), and the Composio account key, which the
- *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
- *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
- *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
- *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. And every Sentry
- *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
- *  operator's project. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
-
-/** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
- *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name
- *  but not enumerable, as secrets.ts withSecrets makes them: code that reads one by name (the model route) finds it, and
- *  a spread of the object or a spawn given it carries none. */
-export function runEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(env)) if (!RUNNER_ONLY(name)) out[name] = value;
-  for (const name of SECRET_NAMES) {
-    if (RUNNER_ONLY(name)) continue;
-    const value = secret(name);
-    if (value !== undefined) Object.defineProperty(out, name, { value, enumerable: false, writable: false, configurable: false });
-  }
-  return out;
-}
+// The run environment (runEnv, RUNNER_ONLY) lives in run-env.ts, so a run's own process reads it without loading this
+// module: re-exported here for the runner and its callers.
+import { runEnv } from "./run-env.js";
+export { runEnv };
 
 /** The run's computer at its claim, composed once for a runner (workspace/computer-deps.ts computerDepsFrom), the live view
  *  of a desktop or a phone (computer-live.ts openClaimView) with it: runnerLoop's, runnerBeside's and a test's in-process
@@ -350,6 +330,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   let janitor: ReturnType<typeof startJanitor> | undefined;
   let relay: RunnerRelay | undefined;
   let presence: Presence | undefined;
+  let seeding: { stop(): Promise<void> } | undefined;
   try {
     // The server's seal key, booted the one way the server boots it (seal-key.ts): the one handed over, else the one in
     // this data directory, checked against what the store records. A runner on a store whose secrets another key sealed
@@ -378,6 +359,10 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     if (options.janitor && typeof parts !== "function") janitor = startJanitor({ store, computers: parts.computers, env: parts.env, sealKey: seal.key, log: warn, self: { runner: name, incarnation } });
     // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts), said as warnings.
     await sweepEndedScratch(store, options.dataDir, { log: warn });
+    // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
+    // load, so each starts on a copy instead of making its own (adapters.ts startCodexStateSeed). A Codex run claimed
+    // before it is made starts without it, as without one.
+    seeding = (await import("../adapters.js")).startCodexStateSeed(options.dataDir, env, warn, { runsAs: options.runsAs ?? "process" });
     // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts),
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.
@@ -404,6 +389,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
     });
   } catch (error) {
+    await seeding?.stop();
     await janitor?.close();
     await relay?.close();
     await presence?.close();
@@ -415,6 +401,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const held = seal;
   const relayed = relay;
   const kept = presence;
+  const seeded = seeding;
   const floor = watchFloor(store, schema, options.floorEveryMs ?? RUNNER_RENEW_EVERY_MS);
   const close = () =>
     (closing ??= (async () => {
@@ -428,7 +415,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
       await closeStoreAfter(async () => {
         // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
-        await Promise.all([janitor?.close(), runner.close(stopRenewing)]);
+        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+        await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
         // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
         // there: it claims no more.
         await relayed?.close();
@@ -793,6 +781,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       env,
       loops: holds.loops,
       drainMs: holds.drainMs,
+      runsAs: isolation.kind,
       // Each run a process of its own (`isolation`); its computer, with this runner's relay's dial, held here in the
       // runner, which the run's process asks for it over its channel (run-child-host.ts, held.ts computer).
       createLoop: ofStore((store, sealKey, dial, paired) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired)),
@@ -830,7 +819,10 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory() });
+  // At 92% of its container's memory limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts
+  // memoryEnder): one run ended in words, before the OOM kill ends every run on it.
+  const ender = startMemoryEnder({ read: () => containerMemory(), runs: () => started.runner.endable(), write: (line) => outLine(line, null), runner: started.runner.name });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.
@@ -842,6 +834,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     // Past the floor: non-zero, so its platform starts a runner of the new release in its place.
     return outdated === undefined ? 0 : 3;
   } finally {
+    ender.stop();
     gauge.stop();
     // Its last lines out before the process exits, within LINES_FLUSH_MS; the rest are written as it exits (line-out.ts).
     await flushLines(LINES_FLUSH_MS);

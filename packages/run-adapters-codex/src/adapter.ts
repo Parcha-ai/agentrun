@@ -11,15 +11,18 @@
 // skills turned off. With no shell, the model reads a skill's files with `read_skill_file`.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolSchemaProblems, type HostSkill } from "@parcha/agentrun-kernel";
+import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { codexSchemaProblems, describedDescription } from "./schema.js";
+import { codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
+import { codexTarget } from "./binary.js";
+import { codexRunsCodeMode } from "./catalog.js";
+import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
@@ -101,6 +104,12 @@ export interface CodexAdapterOptions {
   /** The Codex binary to run, as the host installed it (its path, and its platform package's version): checked against
    *  the pins as one found here is. Default: found beside this package (findCodex). */
   binary?: { path: string; packageVersion?: string };
+  /** Codex's state databases as the host made them once for the binary it runs (makeStateSeed, in `root`), copied into
+   *  each session's CODEX_HOME so app-server starts on them instead of making its own: used only when the seed's folder
+   *  and files are `owner`'s (the host's uid) and no one else's to write, and its stamp names the checked binary
+   *  (state-seed.ts), and only in a process whose uid is not `owner`: a process of the owner's own uid could rewrite the
+   *  seed for every run after it, so it is given none (and `log` says so). Default none: Codex makes its own at each start. */
+  stateSeed?: { root: string; owner: number };
   /** For tests: the fetch the model proxy forwards with. */
   fetch?: typeof fetch;
 }
@@ -153,6 +162,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
   const checked = options.standIn ? undefined : verifyCodex(options.binary).path;
+  // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
+  const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
+  // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it
+  // can't write it. The owner's own uid (every run as the host's user), or one this process can't name, starts as without
+  // a seed, and the host is told once.
+  const runsAs = process.getuid?.();
+  const ownersOwn = options.stateSeed !== undefined && (runsAs === undefined || runsAs === options.stateSeed.owner);
+  if (ownersOwn) options.log?.(`codex: no state seed: this process runs as ${runsAs === undefined ? "a user it can't name" : `uid ${runsAs}, the seed's owner`}, so a run could rewrite it for the runs after it; Codex makes its own databases`, { root: options.stateSeed!.root });
+  const stateSeed = !ownersOwn && checked !== undefined && options.stateSeed && pinnedSha ? { ...options.stateSeed, version: CODEX_VERSION, sha256: pinnedSha, ...(options.log ? { log: options.log } : {}) } : undefined;
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;
@@ -160,6 +178,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
   return {
     id: "codex",
+    // Codex runs a session's scripts in its own code mode only on a model its catalog marks code-mode only (catalog.ts
+    // codexRunsCodeMode): on any other its model has no code mode, and the host offers its codemode instead.
+    ownCodemode: (spec) => codexRunsCodeMode(modelFor(spec)),
     check(spec) {
       const problems: string[] = [];
       if (spec.context === "fork") problems.push("Codex sessions cannot fork another session's transcript; declare context: \"fresh\"");
@@ -215,10 +236,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // call's failure. The call runs as a kernel effect, whose intent is durable before it is entered, so a crash inside
         // a `never` tool is always reported, never repeated (the copied harness's wait for Codex's own `function_call` line
         // before it runs such a tool is a second guard, not the one that protects it).
-        tools: tools.map((tool) => bridgeTool(tool, {
+        tools: tools.map((tool) => bridgeTool(argumentsChecked(tool), {
           name: codexToolName(tool.name),
           // Codex strips some keywords from the schema its model is given: they are said in plain words in the
-          // description (the schema itself is the host's, and every call is checked against it).
+          // description (the schema itself is the host's). A rule Codex drops whole is also checked on each call here
+          // (argumentsChecked); the others are the tool's own server's to check, as on any harness.
           description: describedDescription(tool.description, tool.inputSchema),
           // A tool that nests calls (tools_call) names them by the host's names: the bridge holds them by Codex's.
           nestedName: codexToolName,
@@ -258,6 +280,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             ...(io.cwd ? { cwd: io.cwd } : {}),
             ...(options.confine ? { confine: options.confine } : {}),
             ...(seed ? { seed } : {}),
+            ...(stateSeed ? { stateSeed } : {}),
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model
             // (catalog.ts). A stand-in runs no Codex, so it has no catalog to read.
             ...(checked !== undefined ? { catalog: { command: checked, ...(options.log ? { log: options.log } : {}) } } : {}),
@@ -298,6 +321,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
       let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
       let closed = false;
+      // The session's one close, which every caller waits for: a second close returns when the first is done.
+      let closing: Promise<void> | undefined;
       const run = () => {
         const before = turnsIn(drive).length;
         const current = drive;
@@ -354,13 +379,19 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.fetch ? { fetch: options.fetch } : {}),
       }, randomBytes(32).toString("base64url"));
       let hostClosed = false;
+      // Its listener on the host's signal goes with it: that signal can outlive the session, and the listener holds the port.
+      const onHostAbort = () => void closeHost();
       const closeHost = async () => {
         if (hostClosed) return;
         hostClosed = true;
+        io.signal.removeEventListener("abort", onHostAbort);
         await hostPort.close().catch(() => {});
       };
-      io.signal.addEventListener("abort", () => void closeHost(), { once: true });
+      io.signal.addEventListener("abort", onHostAbort, { once: true });
       if (io.signal.aborted) await closeHost();
+      // A new session's Codex starts now (its machine, its app-server, initialized), while the host writes its first
+      // message: the drive its send begins takes it. Let go with the session, or when that drive stops before.
+      const letGo = state === "new" && !io.signal.aborted ? harness.warm(drive) : undefined;
       return {
         get state() { return state; },
         async send(text) {
@@ -399,17 +430,35 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // the harness placed it is still pending): open_turn, so a host that is done with it settles it here.
           if (holdsTurn(drive.state())) state = "open_turn";
         },
-        async close() {
-          if (closed) return;
+        close() {
           closed = true;
-          drive.halt?.(new SessionHalt("closed"));
-          await running?.catch(() => {});
-          await closeHost();
+          closing ??= (async () => {
+            drive.halt?.(new SessionHalt("closed"));
+            await running?.catch(() => {});
+            await letGo?.();
+            await closeHost();
+          })();
+          return closing;
         },
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
         port: (label: string) => (closed || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
       };
+    },
+  };
+}
+
+/** `tool`, its calls checked against its own schema before they run when Codex drops part of that schema whole
+ *  (schema.ts needsArgumentCheck: `propertyNames`, `contains`, `dependentRequired`). The model is told those rules in
+ *  words only, so a call that breaks one is answered with an error naming the rule, and the tool never runs it. */
+export function argumentsChecked(tool: HostTool): HostTool {
+  if (!needsArgumentCheck(tool.inputSchema)) return tool;
+  return {
+    ...tool,
+    call: async (args, context) => {
+      const broken = toolArgumentProblems(tool.inputSchema, args);
+      if (!broken.length) return tool.call(args, context);
+      return { text: `${tool.name} was not run: its arguments break its schema (see the constraints in its description): ${broken.join("; ")}`, isError: true };
     },
   };
 }

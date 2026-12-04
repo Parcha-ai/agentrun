@@ -130,6 +130,10 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts).
   const { sweepEndedScratch } = await import("./scratch-sweep.js");
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
+  // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
+  // load (adapters.ts startCodexStateSeed). A Codex run claimed before it is made starts without it, as without one.
+  // Only for runs of a uid of their own: a run of this runner's own user could rewrite it for the runs after it.
+  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, { runsAs: isolation?.kind ?? "process" });
   // Its run start and end lines go where the server's lines do (print.ts runLine), the one stdout; `onLine` is where a
   // launcher in this process (a test) reads them instead. A claim it lost and an error (a renew or a stop that failed)
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
@@ -159,7 +163,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const runEnded = projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key }));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
   // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's.
-  const { containerMemory, memoryGate } = await import("./memory-pressure.js");
+  const { containerMemory, memoryGate, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
@@ -174,7 +178,9 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // The janitor's sweep is cut and waited for on a bound of its own, beside the runner's close, never before it.
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
-  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf });
+  // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder).
+  const ender = startMemoryEnder({ read: memoryOf, runs: () => runner.endable(), write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), runner: name });
+  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf, memoryEnds: ender.ends });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains
   // the ones out, within the window the close hands, before the store closes: a refresh token OpenAI spent leaves its
@@ -183,12 +189,14 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   return {
     runner,
     close: async () => {
+      ender.stop();
       gauge.stop();
       let renewalsStopped: Promise<void> | undefined;
       const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
       await closeStoreAfter(async () => {
-        await Promise.all([swept?.close(), runner.close(stopRenewing)]);
+        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+        await Promise.all([swept?.close(), runner.close(stopRenewing), seeding.stop()]);
         paired?.stop();
         await claimInstallsStopped();
       }, () => stopRenewing(), store);

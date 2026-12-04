@@ -40,10 +40,12 @@ describe("the browser's provider names and help", () => {
     expect(["auto", "firecrawl", "native", "firecrawl-keyless", "exa-keyless", "parallel"].map((p) => providerLabel(p, "web_search"))).toEqual(["auto", "Firecrawl", "native", "Firecrawl keyless", "Exa keyless", "Parallel"]);
     expect(["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"].map((p) => providerLabel(p, "web_fetch"))).toEqual(["auto", "Firecrawl", "Firecrawl keyless", "kernel fetch", "Parallel"]);
     expect(providerHelp("kernel", "web_fetch")).toBe("This server's own fetch, guarded against private addresses.");
-    // auto's order as the server resolves it (tool-plane.ts DEFAULT_WEB_ORDER): Firecrawl on the server's key, then Parallel
-    // on its key, then keyless Firecrawl with keyless Exa behind it, on every harness; the harness's or provider's own search
-    // only as native. Each keyed provider is named, so a person with its key knows auto uses it.
-    expect(providerHelp("auto", "web_search")).toBe("Firecrawl on its key where this server holds one; else Parallel where it holds that key; else keyless Firecrawl, with keyless Exa behind it. The harness's own search, or the model provider's hosted one, only as native.");
+    // auto is the built-in web_search, said first; its engines in the order the server resolves them (tool-plane.ts
+    // DEFAULT_WEB_ORDER): Firecrawl on the server's key, then Parallel on its key, then keyless Firecrawl with keyless Exa
+    // behind it, on every harness. Each keyed provider is named, so a person with its key knows auto uses it. The help
+    // never points at native.
+    expect(providerHelp("auto", "web_search")).toBe("Built in (our web_search). Its engine: Firecrawl on its key where this server holds one; else Parallel where it holds that key; else keyless Firecrawl, with keyless Exa behind it.");
+    expect(providerHelp("auto", "web_fetch")).toBe("Built in (our web_fetch). Its engine: Firecrawl on its key where this server holds one; else Parallel's extract where it holds that key; else keyless Firecrawl. Firecrawl is sent each URL read. The guarded direct fetch is behind each.");
     // A caller that names no tool reads the shared names, as before.
     expect(providerLabel("kernel")).toBe("kernel fetch");
   });

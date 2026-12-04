@@ -33,7 +33,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
 import { PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
+import { lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -558,6 +558,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       ...(o200kModel(options.model) ? { prepare: o200kLoad } : {}),
       // A later request of the session, bounded by the earlier one its provider billed and the items it appends.
       inputAfter: responsesInputAfter,
+      // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
+      cachedAfter: responsesCachedAfter,
     }),
     // The content a web search feeds the model is billed as input, and neither it nor the searches one response runs has a
     // stated bound: a body that offers web search has no input bound (undefined), so its input is unmeasured (and never

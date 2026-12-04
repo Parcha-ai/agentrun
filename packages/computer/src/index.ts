@@ -89,6 +89,7 @@ export {
 	recordedFolder,
 	recordedMount,
 	SYNC_LABELS,
+	type SyncAsked,
 	syncingClient,
 } from "./mount-archil.js";
 export {

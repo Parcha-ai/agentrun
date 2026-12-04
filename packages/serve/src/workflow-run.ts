@@ -39,11 +39,12 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 export type WorkflowIssue = { path: string; code: string; message: string };
 
 /**
- * Every issue POST /workflows/validate lists for `workflow` as a workflow revision listing `tools`, and the DSL's
- * warnings: the DSL's structural validation (code not run, no input), a call node `via: "tool"` whose tool is not in
- * `tools` (`TOOL_NOT_LISTED`; `tools` undefined lists every tool), and what the durable runner refuses before any step
- * (only once the DSL found nothing). A save asks with no `tools`: its run binds a call node's tool listed or not
- * (tools.ts grantedTools). It writes nothing.
+ * Every issue a save of `workflow` as a workflow revision refuses, as POST /workflows/validate lists them, and its
+ * warnings. The issues: the DSL's structural validation (code not run, no input), and what the durable runner refuses
+ * before any step (only once the DSL found nothing). The warnings: the DSL's, and, once the DSL found nothing, one
+ * `TOOL_NOT_LISTED` for each call node `via: "tool"` whose tool `tools` does not list (`tools` undefined lists every
+ * tool). That one is never an issue: the run binds a call node's tool listed or not (tools.ts grantedTools), so a save
+ * takes it. A save asks with no `tools`. It writes nothing.
  */
 export async function workflowIssues(workflow: unknown, tools?: readonly string[]): Promise<{ issues: WorkflowIssue[]; warnings: string[] }> {
   if (!isRecord(workflow)) return { issues: [{ path: "", code: "NODE_FIELD_INVALID", message: "the workflow must be an object" }], warnings: [] };
@@ -56,7 +57,7 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
       const node = entry.path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
-      if (node?.via === "tool" && !tools.includes(node.tool)) issues.push({ path: entry.path, code: "TOOL_NOT_LISTED", message: `call node "${node.label}" uses the tool ${node.tool}, which the revision does not list in its tools` });
+      if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(`TOOL_NOT_LISTED: call node "${node.label}" at ${entry.path} uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`);
     }
   }
   // What the durable runner refuses before any step (each label once), asked of the runner itself on a memory store.

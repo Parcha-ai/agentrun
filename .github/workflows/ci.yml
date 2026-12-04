@@ -606,10 +606,16 @@ jobs:
           AGENTRUN_IMAGE: agentrun-walk:ci
 
   runas:
-    # The run helper's own Go tests (packages/serve/runas), the unprivileged ones and, as root, the privileged ones, on
-    # real files. A job of its own beside image-custody, which they used to run before its image build: they need Go and
-    # sudo, not the image. It runs when image-custody does (.github/actions/changed-paths).
-    runs-on: ubuntu-latest
+    # The run helper's and the script jail's own Go tests (packages/serve/runas and its jail/), the unprivileged ones and,
+    # as root, the privileged ones, on real files. A job of its own beside image-custody, which they used to run before
+    # its image build: they need Go and sudo, not the image. On an x64 and an arm64 runner: the jail's seccomp filter has a
+    # table per architecture, and Node runs WebAssembly in the jail on each. It runs when image-custody does
+    # (.github/actions/changed-paths).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -627,6 +633,11 @@ jobs:
         with:
           go-version-file: packages/serve/runas/go.mod
           cache: false
+      # The Node the image runs: the jail's test runs it under every layer, WebAssembly and all.
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: '24.22.3'
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
@@ -670,6 +681,13 @@ jobs:
         id: image
         if: steps.paths.outputs.run == 'true'
         run: docker build -f packages/serve/docker/Dockerfile -t agentrun-custody:ci .
+      # The script jail in the image as built, as the server's user, under no_new_privs and Docker's default seccomp
+      # profile: every layer holds and every reach of its probe is blocked, aimed at a process of the same uid.
+      - name: The script jail holds in the image
+        if: steps.paths.outputs.run == 'true'
+        run: >-
+          docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci
+          -c 'sleep 600 & exec /usr/local/bin/agentrun-jail probe --victim $!'
       - name: Postgres for the two-process shape
         if: steps.paths.outputs.run == 'true'
         run: docker pull postgres:17-alpine
@@ -1017,85 +1035,3 @@ jobs:
           spec/lean/.lake/validator-corpus.json
       - name: The Lean validator accepts everything the TypeScript validator accepts
         run: lake exe validator-sweep .lake/validator-corpus.json
-
-  release-archives:
-    # The release's archives, made in the merge queue so the release need not make them after the merge. The queue's commit is
-    # the commit main moves to, and release-cut.yml cuts each release off it: this job cuts it the same way, in this checkout only
-    # (scripts/release-cut.mjs --local: the same files, so the same tree, for a cut on the same day with the same previous
-    # release), then builds and verifies the cut's archives as release.yml's verify job would (.github/actions/release-archives), and keeps
-    # .release/ as release-archives-<tree>. release.yml's verify job, once its own build is done, waits for this job and takes the artifact only when its tree is the
-    # tag's (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one since the last
-    # release has a fragment, the cut that releases it alone first is built and kept too (release-cut.mjs --alone). A commit with no
-    # fragment to release is not cut. Not in verify's needs nor a required check: a failure here costs a release the time to build, and stops no merge.
-    # Set up as release.yml's verify job is (npm and the repository's pnpm from npm, no dependency cache), since its archives are the
-    # ones npm gets.
-    if: github.event_name == 'merge_group'
-    runs-on: *own-runner
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Every tag, for the previous release and the version; main, for which of them are off it; the history, for the fold.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.3'
-      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
-      - name: Cut this commit as release-cut.yml will, tagged in this checkout only
-        id: cut
-        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-      - name: Check out the cut
-        if: steps.cut.outputs.skip != 'true'
-        env:
-          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
-        run: git checkout -q --detach "$RELEASE_TAG"
-      - name: Build and verify the cut's archives
-        if: steps.cut.outputs.skip != 'true'
-        uses: ./.github/actions/release-archives
-        with:
-          version: ${{ steps.cut.outputs.tag }}
-      - name: Keep the archives for the release
-        if: steps.cut.outputs.skip != 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-archives-${{ steps.cut.outputs.tree }}
-          path: .release
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 3
-          overwrite: true
-      # release-cut.yml cuts each push, and a pushed commit whose cut run had not started when the next push came is folded into that
-      # push's release, as are the commits of one push. So the commits before this one since the last release are released with it
-      # (the cut above) or alone, depending on when they were pushed: when one of them has a fragment, the cut that releases each of
-      # them alone first is built too, from a clean checkout, and kept under its own tree's name.
-      - name: Cut it again after each commit before it was released alone, tagged in this checkout only
-        id: alone
-        if: steps.cut.outputs.skip != 'true'
-        env:
-          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
-        run: |
-          git tag -d "$RELEASE_TAG" > /dev/null
-          node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-      - name: Check out that cut in a clean tree
-        if: steps.alone.outputs.tag != ''
-        env:
-          RELEASE_TAG: ${{ steps.alone.outputs.tag }}
-        run: |
-          git checkout -q --force --detach "$RELEASE_TAG"
-          git clean -ffdxq
-      - name: Build and verify that cut's archives
-        if: steps.alone.outputs.tag != ''
-        uses: ./.github/actions/release-archives
-        with:
-          version: ${{ steps.alone.outputs.tag }}
-      - name: Keep those archives for the release too
-        if: steps.alone.outputs.tag != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-archives-${{ steps.alone.outputs.tree }}
-          path: .release
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 3
-          overwrite: true

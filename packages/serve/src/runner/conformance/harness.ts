@@ -23,7 +23,7 @@ import { sendCommand } from "../commands.js";
 import { callsOf, journalRecords, messagesOf, type CallRecord, type MessageRecord } from "../journal-reader.js";
 import { type AnswerData, type EndData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
 import type { EndOfRunAnswer, EndOfRunTurn, LoopFactory } from "../loop-contract.js";
-import { CUT_AT_LIMIT, OUTPUT_LIMIT } from "../loop-contract.js";
+import { OUTPUT_LIMIT } from "../loop-contract.js";
 import { timelineReducer, type TimelineEvent } from "../../timeline/index.js";
 import { emptyState, translate } from "../../live/translate.js";
 import { servedTimelineRows } from "../../run-timeline-served.js";
@@ -1148,17 +1148,18 @@ const CASES: readonly Case[] = [
     },
   },
   {
-    // An answer the model's output limit cut (stopReason "length") is unfinished: a run that ends on it never reads ended.
-    id: "length-ends-failed",
-    title: "a final answer the model cut at its output limit ends the run failed, saying so",
+    // An answer the model's output limit cut (stopReason "length") is the run's answer, unfinished: the run ends on it,
+    // and its end keeps that it was cut, read from the answer's stop, so its read says so (result.cut).
+    id: "length-ends-completed",
+    title: "a final answer the model cut at its output limit ends the run on that answer, its end keeping the cut",
     async body(subject, t) {
       const w = await world(subject, t);
       const { tools } = suiteTools();
       await w.start("runner-a", { script: [{ say: "The answer is", cut: true }], tools, hooks: quiet });
       const row = await settledRun(w);
-      assert.equal(row.state, "failed", `the run ends failed, never ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
-      assert.match(row.summary ?? "", CUT_AT_LIMIT, "it says the model stopped at its output limit");
-      // Its end keeps why, typed, read from the answer's stop: the run's error names it (details.reason) without its words.
+      assert.equal(row.state, "ended", `the run ends on its cut answer: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+      assert.equal(row.summary ?? null, null, "with no failure's words");
+      // Its end keeps why, typed, read from the answer's stop: the run's read names it (result.cut) without its words.
       const { entries } = await journalRecords(w.server.journal({ runId: RUN, runner: "conformance-reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
       assert.equal((entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.stop, OUTPUT_LIMIT, "its end keeps the output limit as its stop");
       const { messages } = await w.read();
@@ -1309,7 +1310,7 @@ const STEER_TAKEN_WITH_PLACEMENT = "it takes a steer's row in the commit that pl
 const CLI_NEVER_RERUNS ="a CLI never reruns a call that started; only the model calls again (its adapter's facts: rerunsStarted false)";
 
 /** The cases a harness's declared facts rule out, each with why: what it does by design, not what it cannot model yet. */
-export function factsRuleOut(facts: ConformanceSubject["facts"]): Partial<Record<ConformanceCase, string>> {
+export function factsRuleOut(facts: ConformanceSubject["facts"], ownCodemode?: boolean): Partial<Record<ConformanceCase, string>> {
   if (!facts) return {};
   const noSteer = `${facts.id} takes no message mid-turn (its adapter's facts: steer false), so a message sent while it works is never placed in the turn in flight: it is the run's next turn (message-mid-turn-kept)`;
   return {
@@ -1319,18 +1320,20 @@ export function factsRuleOut(facts: ConformanceSubject["facts"]): Partial<Record
     // A harness that resumes a cut answer itself never ends a turn on the cut; one whose cut ends its turn never goes on
     // from it in the same turn.
     ...(facts.recoversCutAnswers !== undefined && facts.recoversCutAnswers > 0
-      ? { "length-ends-failed": `${facts.id} resumes an answer its output limit cut itself, up to ${facts.recoversCutAnswers} times in one turn (its adapter's facts: recoversCutAnswers ${facts.recoversCutAnswers})` }
+      ? { "length-ends-completed": `${facts.id} resumes an answer its output limit cut itself, up to ${facts.recoversCutAnswers} times in one turn (its adapter's facts: recoversCutAnswers ${facts.recoversCutAnswers})` }
       : {}),
     ...(facts.recoversCutAnswers === 0 ? { "length-mid-run": `a cut ends ${facts.id}'s turn, as pi's does (its adapter's facts: recoversCutAnswers 0)` } : {}),
     ...(facts.ownToolSearch ? { "meta-search": OWN_TOOL_SEARCH(facts.id), "meta-call-park": OWN_TOOL_SEARCH(facts.id), "meta-call-deny": OWN_TOOL_SEARCH(facts.id) } : {}),
-    ...(facts.ownCodemode ? { "meta-codemode-park": OWN_CODEMODE(facts.id), "meta-codemode-stop": OWN_CODEMODE(facts.id), "meta-codemode-crash": OWN_CODEMODE(facts.id) } : {}),
+    // A harness with a code mode of its own runs the subject's scripts there unless the subject says its sessions' model
+    // is one it runs no code mode for (ConformanceSubject.ownCodemode false): then the host's codemode is offered.
+    ...(facts.ownCodemode && ownCodemode !== false ? { "meta-codemode-park": OWN_CODEMODE(facts.id), "meta-codemode-stop": OWN_CODEMODE(facts.id), "meta-codemode-crash": OWN_CODEMODE(facts.id) } : {}),
   };
 }
 
 /** Why a harness that defers a run's MCP tools itself has no case of the host's tools_search or tools_call. */
 const OWN_TOOL_SEARCH = (id: string) => `${id} defers a run's MCP tools behind a tool search of its own (its adapter's facts: ownToolSearch), so the host offers no tools_search or tools_call beside it`;
 /** Why a harness that runs scripts itself has no case of the host's codemode. */
-const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own code mode (its adapter's facts: ownCodemode), so the host offers no codemode beside it`;
+const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own code mode on this model (its adapter's facts and ownCodemode), so the host offers no codemode beside it`;
 /** The cases of the host's tools over a session's tools (runner/meta-tools.ts), which only the adapter loop gives. */
 const META_CASES: ReadonlySet<ConformanceCase> = new Set(["meta-search", "meta-call-park", "meta-call-deny", "meta-codemode-park", "meta-codemode-stop", "meta-codemode-crash"]);
 
@@ -1351,7 +1354,7 @@ export function registerHarnessConformance(given: ConformanceSubject, { test, st
   // The subject object the cases are handed, which names the store their worlds open.
   const subject: ConformanceSubject = Object.create(given) as ConformanceSubject;
   if (storeUrl) STORE_URLS.set(subject, storeUrl);
-  const ruledOut = factsRuleOut(subject.facts);
+  const ruledOut = factsRuleOut(subject.facts, subject.ownCodemode);
   for (const entry of CASES) {
     const processCase = entry.id.endsWith("-process");
     // A harness that steers (any whose facts do not say steer false, as message-mid-turn-kept reads them) places a message

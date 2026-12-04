@@ -17,7 +17,9 @@
 //                                                a run's screen recordings (recordingsFolder): beside work/, never in
 //                                                its Workspace, so the agent neither reads nor changes them; on this
 //                                                machine in either mode, as the runner records them
-//                                                (computer-record.ts)
+//                                                (computer-record.ts). In Mode 2 each finished file then goes to the
+//                                                run's disk at the same key (recordingsKey) and leaves this machine
+//                                                (recordings-disk.ts), so a server apart from its runner reads it
 // <agent> is the id in lower case, a dash, and 16 hex digits of the id's SHA-256, so ids that differ only in case never
 // share a folder on a disk that folds case.
 //
@@ -59,6 +61,9 @@ export const RECORDINGS = "recordings";
 /** Run `runId`'s recordings on this machine, beside its folder: `<data>/disk/agents/<agent>/runs/<run>/recordings`. */
 export const recordingsFolder = (dataDir: string, agentId: string, runId: string): string => join(dirname(runFolder(dataDir, agentId, runId)), RECORDINGS);
 
+/** Run `runId`'s recordings as a key from a disk's root, beside its folder: `agents/<agent>/runs/<run>/recordings`. */
+export const recordingsKey = (agentId: string, runId: string): string => `${posix.dirname(runKey(agentId, runId))}/${RECORDINGS}`;
+
 /** Agent `agentId`'s home as a key from a disk's root: `agents/<agent>/home`. */
 export const homeKey = (agentId: string): string => `agents/${agentDirName(agentId)}/home`;
 
@@ -72,6 +77,10 @@ export const sourceSnapshotsFolder = (dataDir: string, agentId: string): string 
 /** A run's source placement receipt, beside work/ so its tools cannot rewrite the admission proof. */
 export const sourceRunControlKey = (agentId: string, runId: string): string => `agents/${agentDirName(agentId)}/runs/${checkId(runId, "run")}/source-control`;
 export const sourceRunControlFolder = (dataDir: string, agentId: string, runId: string): string => join(dataDir, DISK_DIR, sourceRunControlKey(agentId, runId));
+
+/** Run `runId`'s own folder under `root`, a machine's temporary folder: a workflow run's work folder where its server keeps
+ *  no run folder on this machine (runner/workflow-spec.ts tempWorkFolderOf). */
+export const runTempFolder = (root: string, runId: string): string => join(root, `agentrun-workflow-${checkId(runId, "run")}`);
 
 /** Run `runId`'s scratch folder on this machine: `<data>/scratch/<agent>/<run>`. Outside the disk, so no Workspace
  *  holds it, in either mode. */

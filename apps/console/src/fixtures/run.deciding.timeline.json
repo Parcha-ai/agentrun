@@ -1,0 +1,81 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/runs/01a23f70-6eea-7000-848f-a581adc1ffc6/timeline"
+  },
+  "status": 200,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": {
+    "run_id": "01a23f70-6eea-7000-848f-a581adc1ffc6",
+    "status": "working",
+    "state": "working",
+    "reset": true,
+    "rows": [
+      {
+        "id": "decision:0:0",
+        "timestamp": "2026-12-04T05:04:23.808Z",
+        "created_at": "2026-12-04T05:04:23.808Z",
+        "kind": "decision",
+        "summary": "check (jev): valid yes 0.55",
+        "agent_label": "check",
+        "tool_name": null,
+        "tool_use_id": null,
+        "tool_status": null,
+        "tool_input_preview": null,
+        "tool_result_preview": null,
+        "tool_result_size_bytes": null,
+        "text": null,
+        "usage": {
+          "usd": 2.4e-06,
+          "requests": 1
+        },
+        "seq": 0
+      },
+      {
+        "id": "decisions:usage",
+        "timestamp": "2026-12-04T05:04:23.808Z",
+        "created_at": "2026-12-04T05:04:23.808Z",
+        "kind": "usage",
+        "summary": "Cost so far: <$0.0001 over 0 model requests and 1 decision",
+        "agent_label": null,
+        "tool_name": null,
+        "tool_use_id": null,
+        "tool_status": null,
+        "tool_input_preview": null,
+        "tool_result_preview": null,
+        "tool_result_size_bytes": null,
+        "text": null,
+        "usage": {
+          "usd": 2.4e-06,
+          "requests": 1
+        },
+        "seq": 1
+      }
+    ],
+    "drop": [],
+    "next_after": 1796360657673004,
+    "unchanged": false,
+    "has_more": false,
+    "final": false,
+    "cost": {
+      "usd": null,
+      "basis": "estimate",
+      "charge_state": null,
+      "cap_usd": null,
+      "so_far_usd": 2.4e-06,
+      "unpriced": 1
+    },
+    "in_flight": [
+      {
+        "kind": "model",
+        "name": "decision",
+        "execution_path": "/root/steps/0/items/1/body",
+        "started_at": "2026-12-04T05:04:23.993Z",
+        "input_tokens_max": 122
+      }
+    ],
+    "poll_after_ms": 1000
+  }
+}

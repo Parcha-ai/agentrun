@@ -1,5 +1,6 @@
 import { ClientError } from "./clientError";
 import type { Permission, SecretMeta } from "./v2";
+import { mcpCallTool } from "@/workflow-ui/lib/mcpTool";
 
 /** A tool as a remote MCP server lists it (`tools/list`, through the server's preview). */
 /** A tool as a server lists it; on a saved server's read, with its permission as this server applies it to an agent that
@@ -33,16 +34,17 @@ const COMPOSIO_TOOLKIT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
  *  `readOnly`, an address that offers only its read tools. Preview and Save are the form's own: the server checks a
  *  preset's address as it checks any. */
 export type McpPreset = { id: string; label: string; name: string; url: string; auth: "none" | "bearer" | "oauth"; note: string; readOnly?: string };
-/** The one list of URL presets, in the add form's order. */
+/** The one list of URL presets, in the add form's order. Parallel's and Firecrawl's come last, for a template that names
+ *  them: web search and fetch are built in (web_search, web_fetch), so neither is pitched as search an agent lacks. */
 export const MCP_URL_PRESETS = [
-  { id: "parallel", label: "Parallel Search", name: "parallel", url: "https://mcp.parallel.ai/mcp", auth: "none", note: "Web search, free for light use: no key, no account." },
-  { id: "firecrawl", label: "Firecrawl", name: "firecrawl", url: "https://mcp.firecrawl.dev/v2/mcp", auth: "none", note: "Search, scrape and parse, free without a key and rate limited: add your Firecrawl key later as a bearer token for more." },
   { id: "github-token", label: "GitHub (token)", name: "github", url: GITHUB_MCP_URL, readOnly: `${GITHUB_MCP_URL}readonly`, auth: "bearer", note: "A fine-grained personal access token for the repositories it may use, with Contents, Issues and Pull requests (read-only, or read and write)." },
   { id: "linear", label: "Linear", name: "linear", url: "https://mcp.linear.app/mcp", auth: "oauth", note: "Sign in with your Linear account: this server keeps the tokens." },
   { id: "notion", label: "Notion", name: "notion", url: "https://mcp.notion.com/mcp", auth: "oauth", note: "Sign in with your Notion workspace: this server keeps the tokens." },
   // fal's image, video and audio models: the key first, so a template that needs fal links to it (setUpHref).
   { id: "fal", label: "fal (key)", name: "fal", url: "https://mcp.fal.ai/mcp", auth: "bearer", note: "Image, video and audio models. Your fal key, from fal.ai's API keys page: generations bill your fal account, and a run counts each one at fal's price, under its spend cap. This server keeps the key; the agent never sees it." },
   { id: "fal-sign-in", label: "fal (sign in)", name: "fal", url: "https://mcp.fal.ai/mcp-relay", auth: "oauth", note: "Image, video and audio models. Sign in with your fal account: generations bill it, and a run counts each one at fal's price, under its spend cap. This server keeps the tokens." },
+  { id: "parallel", label: "Parallel Search", name: "parallel", url: "https://mcp.parallel.ai/mcp", auth: "none", note: "Parallel's MCP server, for a template that names it: web search is already built in (web_search). Free for light use: no key, no account." },
+  { id: "firecrawl", label: "Firecrawl", name: "firecrawl", url: "https://mcp.firecrawl.dev/v2/mcp", auth: "none", note: "Firecrawl's MCP server (scrape, crawl and parse), for a template that names it: web search and fetch are already built in (web_search, web_fetch). Free without a key and rate limited: add your Firecrawl key later as a bearer token for more." },
 ] as const satisfies readonly McpPreset[];
 export type McpPresetId = (typeof MCP_URL_PRESETS)[number]["id"];
 /** The URL preset of `id`, or undefined for any other. */
@@ -123,10 +125,7 @@ export type ComposioTools = { toolkit: string; no_auth: boolean; tools: { slug: 
 export const PREVIEW_SCOPE_NOTE = "These are the tools the server offers, not what this credential allows: a read-only token still sees its write tools. A call the credential can't make is refused by the server when a run makes it.";
 
 export const mcpGrant = (server: string, tool: string) => `mcp:${server}/${tool}`;
-export function grantOf(name: string): { server: string; tool: string } | null {
-  const m = /^mcp:([^/]+)\/(.+)$/.exec(name);
-  return m ? { server: m[1]!, tool: m[2]! } : null;
-}
+export const grantOf = mcpCallTool;
 
 /** Why the server refuses a grant of `tool` on `harness`, in its words, as its read of the saved server serves them
  *  (`grantable`, `reason` and `grant_problems`: packages/serve/src/mcp-servers-store.ts, the same checks as the save's
@@ -218,8 +217,8 @@ export function signInOf(query: string | undefined): { server: string; ok: boole
 }
 
 /** An MCP server's tool as a workflow's call node names it (`tool: "mcp:<server>/<tool>"`, the tool settings' key): its
- *  server and its tool, or null for any other tool. */
-export const mcpCallTool = grantOf;
+ *  server and its tool, or null for any other tool. The workflow views' parse (workflow-ui/), which a grant shares. */
+export { mcpCallTool };
 
 /** A row's MCP tool, `mcp:<server>/<tool>` (the name the server's rows carry), read `<server> · <tool>`; null for any other name. */
 export function mcpToolLabel(name: string): string | null {

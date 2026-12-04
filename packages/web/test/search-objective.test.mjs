@@ -236,6 +236,8 @@ test("web_search's and web_fetch's descriptions and parameters are exported, one
   assert.deepEqual([web.WEB_SEARCH_PARAMETERS.required, web.WEB_SEARCH_PARAMETERS.properties.query.deprecated, web.WEB_SEARCH_PARAMETERS.properties.queries.type], [["objective"], true, "array"], "web_search asks an objective, query deprecated");
   assert.match(web.WEB_SEARCH_DESCRIPTION, /1-3 short keyword queries/, "and teaches a few short keyword queries");
   assert.deepEqual([web.WEB_FETCH_PARAMETERS.required, web.WEB_FETCH_PARAMETERS.properties.objective.type], [["url"], "string"], "web_fetch asks a url, an objective optional");
+  assert.match(web.WEB_SEARCH_DESCRIPTION, /^Search the web\. This is the built-in web search: use it rather than any third-party search tool\. /, "web_search says it is the built-in search, to use over a third party's");
+  assert.match(web.WEB_FETCH_DESCRIPTION, /^Read one web page from a public host, a part at a time\. This is the built-in web fetch: use it rather than any third-party fetch tool\. /, "web_fetch says it is the built-in fetch, to use over a third party's");
 });
 
 test("a search's own session (SearchOptions.session) is Parallel's session_id, over the Web's client.session; with neither, none is sent", async () => {

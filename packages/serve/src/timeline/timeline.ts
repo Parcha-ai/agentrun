@@ -126,7 +126,9 @@ export const CALLS_PAGE_ROWS = 100;
  *  end and no entry is in flight when it is the latest, unless the run is settled, and was cut by a crash when a later
  *  one followed it or the run settled without it. A cut request's cost is unknown. */
 export const REQUEST_STARTED = "agentrun.request_started";
-/** An end with `unsent: true` withdraws its start: the request was refused after its mark, and never left. */
+/** An end with `unsent: true` withdraws its start: the request was refused after its mark, and never left. One with
+ *  `atMostUsd` was booked at its hold, the most it can have cost; one with `usd` (a request our side stopped part way) at
+ *  that figure, its cost. Either prices the request's stopped answer, written before or after it. */
 export const REQUEST_ENDED = "agentrun.request_ended";
 /** What a request with no `pi.assistant` entry of its own cost (a side request, marked with a `request` label: pi's
  *  compaction summary, `"compaction"`, or a tool's own model request, such as a web search's): `usd`, or null when
@@ -463,6 +465,17 @@ function createMeter() {
   let atMostUnanswered = 0;
   let atMostKnown = 0;
   let atMostEnded: number | undefined;
+  // Marked requests our side stopped part way with no answer, booked at what streamed (their end mark's `usd`, runner.ts
+  // STOPPED_RULE): that figure is their cost, known; and the latest end's figure while its request is still the newest.
+  let stoppedUnanswered = 0;
+  let stoppedKnown = 0;
+  let stoppedEnded: number | undefined;
+  // Stopped answers (pi's `aborted` entry) priced by their request's end mark, before or after it: at its hold, how many
+  // and their sum, counted as holds are; a figure that is no hold joins the known cost.
+  let abortedHolds = 0;
+  let abortedHeld = 0;
+  // Ends with no answer yet still the newest request's: what an end mark or a summary may close.
+  const unanswered = () => marked - answered - freeUnanswered - atMostUnanswered - stoppedUnanswered;
   // Whether the latest answer's cost was counted unknown (a cut answer's): a free end mark written after it makes it $0.
   let lastUnknown = false;
   // Side requests (compactions, a tool's own requests), apart: one may run beside a generation. Each closes with its
@@ -508,7 +521,7 @@ function createMeter() {
       // answer pi stores beside it (what the session booked since the last one), so this entry is that request's answer,
       // at no cost of its own here, its tokens unknown to pi's entries. One a host marked as a side request is closed by
       // its own cost entry, never here. Shown as its phase row all the same.
-      if (summaryAnswered && marked - answered - freeUnanswered - atMostUnanswered - (freeEnded ? 1 : 0) - (atMostEnded !== undefined ? 1 : 0) > 0) {
+      if (summaryAnswered && unanswered() - (freeEnded ? 1 : 0) - (atMostEnded !== undefined ? 1 : 0) - (stoppedEnded !== undefined ? 1 : 0) > 0) {
         (requests += 1), (answered += 1);
         addTokens(undefined);
       }
@@ -565,6 +578,8 @@ function createMeter() {
       freeEnded = false;
       if (atMostEnded !== undefined) (atMostUnanswered += 1), (atMostKnown += atMostEnded);
       atMostEnded = undefined;
+      if (stoppedEnded !== undefined) (stoppedUnanswered += 1), (stoppedKnown += stoppedEnded);
+      stoppedEnded = undefined;
       lastUnknown = false;
       marked += 1;
       inFlight = true;
@@ -573,18 +588,29 @@ function createMeter() {
       if (unsent(entry)) marked -= 1;
       inFlight = false;
       // For a request still unanswered; one written after pi's entry for it (a cut answer's) makes that answer's cost $0.
-      freeEnded = data?.free === true && marked - answered - freeUnanswered - atMostUnanswered > 0;
+      freeEnded = data?.free === true && unanswered() > 0;
       if (data?.free === true && !freeEnded && lastUnknown) (unknown -= 1), (lastUnknown = false);
-      const atMost = data?.atMostUsd;
-      atMostEnded = typeof atMost === "number" && Number.isFinite(atMost) && atMost >= 0 && marked - answered - freeUnanswered - atMostUnanswered > 0 ? atMost : undefined;
+      const figureOf = (usd: unknown) => (typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : undefined);
+      const atMost = figureOf(data?.atMostUsd);
+      const stopped = atMost === undefined ? figureOf(data?.usd) : undefined;
+      atMostEnded = atMost !== undefined && unanswered() > 0 ? atMost : undefined;
+      stoppedEnded = stopped !== undefined && unanswered() > 0 ? stopped : undefined;
+      // Written after pi's entry for its request (a stopped answer, counted unknown): that answer costs the end's figure.
+      if (unanswered() <= 0 && lastUnknown && atMost !== undefined) (unknown -= 1), (lastUnknown = false), (abortedHolds += 1), (abortedHeld += atMost);
+      if (unanswered() <= 0 && lastUnknown && stopped !== undefined) (unknown -= 1), (lastUnknown = false), (known += stopped);
     } else if (entry.kind === "pi.assistant" && message) {
       requests += 1;
       if (marked > 0) answered += 1;
       // Its request's free end mark came first: whatever it answered costs nothing.
       const free = freeEnded;
       freeEnded = false;
-      // An answer is no cut: its own cost counts, never the hold a cut mark before it named.
+      // An answer is no cut: its own cost counts, never the hold a cut mark before it named. One our side stopped (pi's
+      // `aborted`) has no cost of its own: it costs what its end mark booked it at.
+      const aborted = message.stopReason === "aborted";
+      const endHeld = aborted ? atMostEnded : undefined;
+      const endFigure = aborted ? stoppedEnded : undefined;
       atMostEnded = undefined;
+      stoppedEnded = undefined;
       const name = str(message.model);
       if (name) {
         const key = metricName(str(message.provider) ? `${str(message.provider)}/${name}` : name);
@@ -592,9 +618,9 @@ function createMeter() {
       }
       // A request cut before its end has no final usage: its stream had reported none (the Responses API reports it at
       // the end) or only the start (Anthropic's input and first token), never what the provider charged. Unknown.
-      const aborted = message.stopReason === "aborted";
       const before = unknown;
-      addCost(free ? 0 : aborted ? undefined : obj(obj(message.usage)?.cost)?.total);
+      if (endHeld !== undefined) (abortedHolds += 1), (abortedHeld += endHeld);
+      else addCost(free ? 0 : aborted ? endFigure : obj(obj(message.usage)?.cost)?.total);
       lastUnknown = marked > 0 && unknown > before;
       const counted = aborted ? undefined : tokensOf(message.usage, message.stopReason === "error");
       lastUnmetered = !counted;
@@ -606,7 +632,7 @@ function createMeter() {
 
   /** The usage row's count and cost; undefined while there is nothing to count. `settled`: nothing is running. While the
    *  cost is unknown, `so_far_usd` is the sum of the charges whose cost is known and `unpriced` how many have none: each
-   *  cost no one knows (an answer or summary with none, a stopped request's, a paid tool charge), each still pending, each
+   *  cost no one knows (an answer or summary with none, a stopped request's with no figure on its end, a paid tool charge), each still pending, each
    *  request cut before any answer, and each paid tool call a settled run never settled. A request cut and booked at its
    *  hold (its end mark's `atMostUsd`) counts at that figure, the most it can have cost, kept apart from the exact
    *  charges by the kernel's rule (costOfParts): with every charge counted the cost is their sum, `upper_bound`, with the
@@ -622,18 +648,19 @@ function createMeter() {
     // Those on a free model ended at a known $0, and those cut and booked at their hold at that figure: counted, never cut.
     const free = freeUnanswered + (freeEnded ? 1 : 0);
     const atMost = atMostUnanswered + (atMostEnded !== undefined ? 1 : 0);
-    const cut = marked - open(inFlight) - free - atMost > answered || compacting - (settled ? 0 : sidesOpen) > compactions;
+    const stopped = stoppedUnanswered + (stoppedEnded !== undefined ? 1 : 0);
+    const cut = marked - open(inFlight) - free - atMost - stopped > answered || compacting - (settled ? 0 : sidesOpen) > compactions;
     // A paid tool call cut by a crash: its charge is unknown, so the cost is.
     const cutCalls = settled ? held.size : 0;
     const unmetered = notMetered ? { not_metered: notMetered } : {};
     const sides = beside?.requests ?? 0;
-    if (!requests && !free && !atMost && !compactions && !cut && !paidCalls.size && !cutCalls && !sides) return refusedAny || notMetered ? { usd: 0, requests: 0, charges: 0, ...unmetered } : undefined;
+    if (!requests && !free && !atMost && !stopped && !compactions && !cut && !paidCalls.size && !cutCalls && !sides) return refusedAny || notMetered ? { usd: 0, requests: 0, charges: 0, ...unmetered } : undefined;
     const count = requests + Math.max(0, marked - answered) + Math.max(compactions, compacting) + sides;
     // The parts: the exact charges, the holds of cut requests (and how many), and the charges of no known cost.
-    const exact = known + (beside?.known ?? 0);
-    const bounded = atMostKnown + (atMostEnded ?? 0) + (beside?.bounded ?? 0);
-    const holds = atMost + (beside?.atMost ?? 0);
-    const unpriced = unknown + pending.length + Math.max(0, marked - open(inFlight) - free - atMost - answered) + Math.max(0, compacting - (settled ? 0 : sidesOpen) - compactions) + cutCalls + (beside?.unpriced ?? 0);
+    const exact = known + stoppedKnown + (stoppedEnded ?? 0) + (beside?.known ?? 0);
+    const bounded = atMostKnown + (atMostEnded ?? 0) + abortedHeld + (beside?.bounded ?? 0);
+    const holds = atMost + abortedHolds + (beside?.atMost ?? 0);
+    const unpriced = unknown + pending.length + Math.max(0, marked - open(inFlight) - free - atMost - stopped - answered) + Math.max(0, compacting - (settled ? 0 : sidesOpen) - compactions) + cutCalls + (beside?.unpriced ?? 0);
     const round = (usd: number) => Math.round(usd * 1e6) / 1e6;
     const charges = paidCalls.size + cutCalls;
     // A reader that says no "at most" (TimelineOptions.holdsUnpriced) reads a hold as a cost no one knows.
@@ -1120,7 +1147,9 @@ function createProjector(options: TimelineOptions) {
         const thinking = scrubUrls(redactText(textOf(message, "thinking", "thinking")));
         if (thinking) add(make("thinking", conv, `${base}:${first("thinking")}`, { summary: `Thinking: ${cut(firstSentence(thinking), caps.thinking)}`, text: thinking }));
         const text = redactText(textOf(message));
-        const final = message.stopReason === "stop" && !blocks.some((block) => block.type === "toolCall");
+        // A text the model's output limit cut is the answer its run ends on, unfinished (the run's read says so, result.cut),
+        // so it is the turn's answer as a finished one is: what audits, learning and a workflow's hand-back read.
+        const final = (message.stopReason === "stop" || (message.stopReason === "length" && text !== "")) && !blocks.some((block) => block.type === "toolCall");
         // A final stop's text block is its answer even when empty: the model ended its turn on purpose, with nothing to
         // say. A message with no text block (a request the adapter bridge writes without content) shows none.
         // An answer its turn goes on from is a text_block (provisional, below), an empty one too.
@@ -1387,6 +1416,32 @@ export function endedUsage<T extends { kind: string; summary?: string | null }>(
 export function timelineOf(entries: readonly EntryLike[], options: TimelineOptions = {}): TimelineEvent[] {
   const projector = createProjector(options);
   for (const entry of entries) projector.push(entry);
+  if (options.settled) for (const [id, call] of projector.open()) projector.interrupt(call, id);
+  const usage = projector.usage(options.turnCut === true);
+  return usage ? [...projector.rows(), usage] : [...projector.rows()];
+}
+
+/** How many entries timelineOfYielding renders between yields to the event loop. */
+export const TIMELINE_YIELD_EVERY = 256;
+/** The longest timelineOfYielding renders before it yields to the event loop (ms), however few entries that took: a run
+ *  whose entries are long (pages of tool output, each cut and redacted) takes far more than this for TIMELINE_YIELD_EVERY. */
+export const TIMELINE_YIELD_MS = 20;
+
+/** timelineOf, the same rows, letting the event loop run every `every` entries, and sooner once it rendered for
+ *  TIMELINE_YIELD_MS: a long run's rows rendered outside a store snapshot cost its own request time, never every other
+ *  request's. */
+export async function timelineOfYielding(entries: readonly EntryLike[], options: TimelineOptions = {}, every = TIMELINE_YIELD_EVERY): Promise<TimelineEvent[]> {
+  const projector = createProjector(options);
+  let since = 0;
+  let from = performance.now();
+  for (const entry of entries) {
+    projector.push(entry);
+    if (++since >= every || performance.now() - from >= TIMELINE_YIELD_MS) {
+      since = 0;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      from = performance.now();
+    }
+  }
   if (options.settled) for (const [id, call] of projector.open()) projector.interrupt(call, id);
   const usage = projector.usage(options.turnCut === true);
   return usage ? [...projector.rows(), usage] : [...projector.rows()];

@@ -75,8 +75,9 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
 
 /** The gauge line: `active` runs held of `slots`, `rssBytes` as MiB, and the event loop's longest delay over the
  *  gauge's interval in whole ms (`loop_delay_ms`): a loop held that long held its runner's renews as long. With the
- *  container's `memory`, what it holds and its limit in MiB and its share of the limit in whole percent. */
-export const gaugeLine = (runner: string, active: number, slots: number, rssBytes: number, loopDelayMs: number, memory?: ContainerMemory): string =>
+ *  container's `memory`, what it holds and its limit in MiB and its share of the limit in whole percent. With `memEnds`,
+ *  how many runs the runner has ended for its memory since it started (`mem_ends`, memory-pressure.ts memoryEnder). */
+export const gaugeLine = (runner: string, active: number, slots: number, rssBytes: number, loopDelayMs: number, memory?: ContainerMemory, memEnds?: number): string =>
   logLine("runner_gauge", {
     runner,
     active,
@@ -84,6 +85,7 @@ export const gaugeLine = (runner: string, active: number, slots: number, rssByte
     rss_mib: Math.round(rssBytes / MIB),
     loop_delay_ms: Math.round(loopDelayMs),
     ...(memory ? { mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: Math.round(memoryPct(memory)) } : {}),
+    ...(memEnds !== undefined ? { mem_ends: memEnds } : {}),
   });
 
 /** How finely the gauge's monitor samples the event loop's delay (perf_hooks monitorEventLoopDelay), in ms. */
@@ -92,8 +94,9 @@ const LOOP_DELAY_RESOLUTION_MS = 20;
 /** Says runner `runner`'s gauge line through `write` every `everyMs` (its timer never holds the process up) until stop().
  *  `loopDelayMs`: the event loop's longest delay since the line before (a test's); by default a perf_hooks monitor's
  *  max over the interval, reset at each line. `memory`: the container's memory at each line (main.ts gives
- *  memory-pressure.ts containerMemory); none by default. */
-export function startRunnerGauge({ runner, held, slots, write, everyMs = RUNNER_GAUGE_EVERY_MS, rssBytes = () => process.memoryUsage.rss(), loopDelayMs, memory = () => undefined }: { runner: string; held: () => number; slots: number; write: (line: string) => void; everyMs?: number; rssBytes?: () => number; loopDelayMs?: () => number; memory?: () => ContainerMemory | undefined }): { stop(): void } {
+ *  memory-pressure.ts containerMemory); none by default. `memoryEnds`: the runs ended for memory so far (main.ts gives
+ *  its memoryEnder's count); none by default. */
+export function startRunnerGauge({ runner, held, slots, write, everyMs = RUNNER_GAUGE_EVERY_MS, rssBytes = () => process.memoryUsage.rss(), loopDelayMs, memory = () => undefined, memoryEnds }: { runner: string; held: () => number; slots: number; write: (line: string) => void; everyMs?: number; rssBytes?: () => number; loopDelayMs?: () => number; memory?: () => ContainerMemory | undefined; memoryEnds?: () => number }): { stop(): void } {
   const monitor = loopDelayMs ? undefined : monitorEventLoopDelay({ resolution: LOOP_DELAY_RESOLUTION_MS });
   monitor?.enable();
   // The histogram counts in ns, and its max is 0 until it has a sample.
@@ -104,7 +107,7 @@ export function startRunnerGauge({ runner, held, slots, write, everyMs = RUNNER_
   });
   const timer = setInterval(() => {
     try {
-      write(gaugeLine(runner, held(), slots, rssBytes(), delayMs(), memory()));
+      write(gaugeLine(runner, held(), slots, rssBytes(), delayMs(), memory(), memoryEnds?.()));
     } catch {
       // A gauge it could not read or write never stops the runner.
     }
