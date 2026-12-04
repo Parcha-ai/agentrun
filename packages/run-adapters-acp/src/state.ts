@@ -8,6 +8,11 @@
 //    pieces and its record go in one batch, so a kill leaves the previous whole set. The record shape is this file's own:
 //    a reader goes through stateFiles or restoreState.
 //  - SQLite's shared-memory index (`*-shm`) is never mirrored: SQLite builds it again from the WAL when it opens the store.
+//  - A SQLite store and its WAL (`X` and `X-wal`) are taken as one pair, while the agent writes them: the WAL is read
+//    first, then the store, and the pair is kept only when the WAL's header (its salts and checkpoint sequence) is the
+//    same after the store was read, so no WAL restart fell between the reads. A checkpoint in between writes the store
+//    only with pages the WAL read holds, so replaying it on open gives the store as of that WAL. A pair still moving
+//    after SQLITE_PAIR_TRIES reads is left as last recorded, said in the log, and taken again next time.
 //  - A file whose name says it holds a credential (a token, a key, an auth or credentials file) is never mirrored, and the
 //    recipe's own files (written fresh at every start) and the credentials it names (whatever their names) are not either.
 //  - A session's mirror holds at most STATE_BUDGET bytes of records. A take that would pass it writes one record saying
@@ -53,6 +58,26 @@ const isPiece = (record: unknown): record is PieceRecord => typeof (record as Pi
 const isDropped = (record: unknown): record is DroppedRecord => (record as DroppedRecord)?.dropped === true;
 /** SQLite's shared-memory index beside a WAL store: built again from the WAL at open, never mirrored. */
 const SHARED_MEMORY = /-shm$/;
+/** A SQLite store's WAL, beside its store (`X-wal` beside `X`). */
+const WAL = /-wal$/;
+/** The bytes of a WAL's header that a restart changes: its checkpoint sequence and both salts (SQLite's WAL format). */
+const WAL_HEADER = 32;
+/** How many times a store and its WAL are read again for a pair no restart fell between. */
+export const SQLITE_PAIR_TRIES = 5;
+
+/** A store and its WAL (`db`, `wal`: absolute paths) read as one pair (the module's head): the WAL first, then the store,
+ *  then the WAL's header again, which must be the bytes the WAL read began with. Undefined when it kept moving for
+ *  `tries` reads, or one of them is gone. `read`: how a file is read (readFileSync; a test's own). */
+export function readSqlitePair(db: string, wal: string, tries = SQLITE_PAIR_TRIES, read: (path: string) => Buffer = (path) => readFileSync(path)): { db: Buffer; wal: Buffer } | undefined {
+  for (let attempt = 0; attempt < tries; attempt++) {
+    const walBytes = unlessGone(() => read(wal));
+    const dbBytes = unlessGone(() => read(db));
+    if (walBytes === undefined || dbBytes === undefined) return undefined;
+    const header = unlessGone(() => read(wal).subarray(0, WAL_HEADER));
+    if (header !== undefined && header.equals(walBytes.subarray(0, WAL_HEADER))) return { db: dbBytes, wal: walBytes };
+  }
+  return undefined;
+}
 
 /** A file or directory the agent removed (or replaced with a file) while the walk read it: gone, never an error. */
 const gone = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException)?.code ?? "");
@@ -198,11 +223,26 @@ export class StateMirror {
   take(journal: Pick<NativeJournal, "append">, stream = STATE_STREAM): number {
     if (this.paths.length === 0 || this.dropped) return 0;
     const now = filesUnder(this.home, this.paths, this.skip, this.log);
+    // Each store with its WAL, read again as one pair; one that kept moving is left as last recorded (`held`).
+    const held = new Set<string>();
+    for (const walPath of [...now.keys()].filter((path) => WAL.test(path))) {
+      const dbPath = walPath.replace(WAL, "");
+      if (!now.has(dbPath)) continue;
+      const pair = readSqlitePair(join(this.home, ...dbPath.split("/")), join(this.home, ...walPath.split("/")));
+      if (pair) {
+        now.set(dbPath, pair.db);
+        now.set(walPath, pair.wal);
+      } else {
+        held.add(dbPath).add(walPath);
+        this.log("acp: a SQLite store kept changing while it was read; it is taken again next time", { path: dbPath });
+      }
+    }
     // The take's records, written only once all of them are known to fit: one batch, never part of a take.
     const records: (PieceRecord | FileRecord)[] = [];
     const known = new Map(this.known);
     const pieces = new Set<string>();
     for (const [path, bytes] of now) {
+      if (held.has(path)) continue;
       const digest = sha(bytes);
       if (known.get(path) === digest) continue;
       const list: string[] = [];
@@ -218,7 +258,7 @@ export class StateMirror {
       known.set(path, digest);
     }
     for (const path of [...known.keys()]) {
-      if (now.has(path)) continue;
+      if (now.has(path) || held.has(path)) continue;
       records.push({ path, deleted: true });
       known.delete(path);
     }
