@@ -21,6 +21,7 @@ import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
 import { codexTarget } from "./binary.js";
+import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
@@ -177,6 +178,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
   return {
     id: "codex",
+    // Codex runs a session's scripts in its own code mode only on a model its catalog marks code-mode only (catalog.ts
+    // codexRunsCodeMode): on any other its model has no code mode, and the host offers its codemode instead.
+    ownCodemode: (spec) => codexRunsCodeMode(modelFor(spec)),
     check(spec) {
       const problems: string[] = [];
       if (spec.context === "fork") problems.push("Codex sessions cannot fork another session's transcript; declare context: \"fresh\"");

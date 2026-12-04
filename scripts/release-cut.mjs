@@ -7,10 +7,11 @@
 //       The refusals, then the commit and a local tag. Prints tag=, commit= and parent= for $GITHUB_OUTPUT, and writes the diff
 //       and the folded changelog to $GITHUB_STEP_SUMMARY; with no fragment to release, prints skip=true and cuts nothing. Reads
 //       GitHub through GITHUB_REPOSITORY and GH_TOKEN.
-//   node scripts/release-cut.mjs --sha <sha> --local [--alone]
+//   node scripts/release-cut.mjs --sha <sha> --local [--alone] [--previous <tag>]
 //       The merge queue's cuts: no refusals and nothing read from GitHub. The cut release-cut.yml makes of <sha> when it releases every
 //       commit since the last release with it (cutHere), or, with --alone, when it has released each of them alone first (cutAlone);
-//       skip=true when there is nothing to release, or no such commit has a fragment of its own.
+//       skip=true when there is nothing to release, or no such commit has a fragment of its own. Prints previous= too, the release
+//       the cut is on. --previous <tag> cuts on that release again: the tags after it are deleted in this checkout first.
 //   node scripts/release-cut.mjs --wait-for-release
 //       Waits until every unfinished run of release.yml has started its uploads (publish, pypi and box in progress or done) or holds
 //       them at the npm-release approval, up to 40 minutes, then goes on with a warning; nothing is created. GITHUB_REPOSITORY, GH_TOKEN.
@@ -216,6 +217,25 @@ export async function releaseTagUnder(root, sha) {
 }
 
 /**
+ * Cuts `sha` again on the release a first cut of it was on, `previous`, though releases were tagged since: deletes, in this checkout
+ * only, each release tag (`v*`) after `previous` in releaseTagUnder's order, and returns them, newest first. Versions only go up, so
+ * those are the tags made after that cut. It throws when `previous` is not a tag here, or when the newest release under `sha` is then
+ * another tag, since then the cut would not be the first one again. release-archives.yml's release-smoke cuts what release-archives
+ * packed this way: with a release tagged between the two jobs, its cut on the newest tag had another tree, and it smoked neither cut.
+ */
+export async function forgetReleasesAfter({ root = defaultRoot, sha, previous }) {
+  const git = gitIn(root);
+  const tags = (await git(['-c', 'versionsort.suffix=-', 'tag', '--list', 'v*', '--sort=-v:refname'])).split('\n').filter(Boolean);
+  const at = tags.indexOf(previous);
+  if (at < 0) throw new Error(`${JSON.stringify(previous)} is not a release tag here: fetch the tags first`);
+  const after = tags.slice(0, at);
+  if (after.length) await git(['tag', '-d', ...after]);
+  const under = await releaseTagUnder(root, sha);
+  if (under?.tag !== previous) throw new Error(`the newest release under ${sha} is ${under?.tag ?? 'none'}, not ${previous}, with the tags after ${previous} deleted: its cut on ${previous} cannot be made again here`);
+  return after;
+}
+
+/**
  * The release commit's changed files at `sha`, `{ version, previous, files, folded }`: `files` maps each path to its new text, or null for
  * a fragment deleted. Every version is read from the newest release tag under `sha` (`releaseTagUnder`), so a cut does not need main to
  * have had the previous release: the workspace version moves from the one `sha` says to the beta after the tag's (or `version`), each
@@ -385,8 +405,11 @@ export async function prepareCut({ root = defaultRoot, sha, date, when, reposito
   });
 }
 
-/** The step outputs of a cut (GITHUB_OUTPUT lines): release-cut.yml's tag, and the tree release-archives.yml's release-archives job names its artifact for. */
-export const cutOutputs = cut => `tag=${cut.tag}\ncommit=${cut.commit}\nparent=${cut.parent}\ntree=${cut.tree}`;
+/**
+ * The step outputs of a cut (GITHUB_OUTPUT lines): release-cut.yml's tag, the tree release-archives.yml's release-archives job names its
+ * artifact for, and the release the cut is on (empty for none), which release-smoke cuts on again (forgetReleasesAfter).
+ */
+export const cutOutputs = cut => `tag=${cut.tag}\ncommit=${cut.commit}\nparent=${cut.parent}\ntree=${cut.tree}\nprevious=${cut.previous ?? ''}`;
 
 /** What the npm-release approver reads in the run's summary: the cut's parent, the diff, and each changelog's new section. */
 export async function summary({ root = defaultRoot, tag, parent, version }) {
@@ -758,12 +781,19 @@ if (isMain(import.meta)) {
       if (stepSummary) await appendFile(stepSummary, `\nCreated ${tag} at ${commit} and dispatched Publish verified beta at it; its npm-release approval is next.\n`);
     } else {
       const sha = flag('--sha');
-      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local [--alone]]');
+      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local [--alone] [--previous <tag>]]');
       const now = new Date();
       const when = `${now.toISOString().slice(0, 19)}Z`;
       const date = flag('--date') ?? when.slice(0, 10);
       // --local: no check of main or CI, for the merge queue's run of the commit, which is that check.
       // --alone: the cut after each commit before it since the last release has been released alone (cutAlone).
+      // --previous <tag>: on the release an earlier cut was on, the tags after it deleted here first (forgetReleasesAfter); empty: none.
+      const previous = flag('--previous');
+      if (previous !== undefined && !args.includes('--local')) throw new Error('--previous deletes tags in this checkout: it goes with --local only');
+      if (previous) {
+        const forgotten = await forgetReleasesAfter({ sha, previous });
+        console.error(`Cut on ${previous}, as before${forgotten.length ? `: deleted here the tags made since, ${forgotten.join(', ')}` : ''}.`);
+      }
       const local = () => args.includes('--alone') ? cutAlone({ sha, date, when }) : cutHere({ sha, date, when });
       const cut = args.includes('--local') ? await local() : await prepareCut({ sha, date, when, repository, token });
       if (cut.skip) {

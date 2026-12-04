@@ -302,6 +302,8 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
     return () => { live = false; };
   }, [v2, capAgent]);
   const { agentCap, connected } = capRead && capRead.agentId === capAgent ? capRead : { agentCap: undefined, connected: false };
+  // The agent read with no default: a trigger with no cap of its own starts its runs with none. Unread: said as its default.
+  const shownCap = capRead && capRead.agentId === capAgent ? (agentCap ?? null) : undefined;
   const appServer = trigger?.source.kind === "composio" ? trigger.source.server : null;
   useEffect(() => {
     if (!appServer) return;
@@ -437,7 +439,7 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
           <dt className="caps text-label text-muted-foreground">Each run's input</dt>
           <dd className="min-w-0 break-words"><ul className="space-y-1 font-mono text-small" data-input>{given.map(([k, v]) => <li key={k}>{k}: {typeof v === "string" ? v : Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : JSON.stringify(v)}</li>)}</ul></dd>
         </>}
-        <dt className="caps text-label text-muted-foreground">Cost cap</dt>{connected ? <dd data-no-cap className="min-w-0 break-words">{CONNECTED_NO_CAP}</dd> : <dd className="font-mono">{capOf(runs.target.max_cost_usd, agentCap)}</dd>}
+        <dt className="caps text-label text-muted-foreground">Cost cap</dt>{connected ? <dd data-no-cap className="min-w-0 break-words">{CONNECTED_NO_CAP}</dd> : <dd className="font-mono">{capOf(runs.target.max_cost_usd, shownCap)}</dd>}
         {hook ? <>
           <dt className="caps text-label text-muted-foreground">URL</dt><dd className="flex min-w-0 flex-wrap items-center gap-2"><code className="min-w-0 break-all font-mono text-small">{hookUrlOf(hook)}</code><CopyButton text={hookUrlOf(hook)} label="Copy URL" /><span className="basis-full text-small text-muted-foreground">{HOOK_URL_HINT}</span></dd>
           <dt className="caps text-label text-muted-foreground">Signature</dt><dd>{SIGNATURE_WORDS[hook.source.signature ?? "standard"]}</dd>
@@ -550,7 +552,7 @@ function RunTargetFields({ v2, draft, edit, issues, agents, input, agentCap, cap
       </UiField>
     ) : (
       <Field label="Cost cap, US dollars a run" field="target.max_cost_usd" issue={issues["target.max_cost_usd"]} required={capRule === "required"}
-        hint={agentCap !== undefined ? `Uses the agent's default (${dollars(agentCap)}) if empty.` : capRule === "optional" ? "Uses the agent's default if empty." : `Each run this ${what} starts stops at this spend.`}>
+        hint={agentCap !== undefined ? `Uses the agent's default (${dollars(agentCap)}) if empty.` : `Optional: each run this ${what} starts stops at this spend. Empty sets none.`}>
         <Input name="maxCost" inputMode="decimal" className="max-w-64" value={draft.maxCost} onChange={(e) => edit({ maxCost: e.target.value })} placeholder={capPlaceholder(agentCap)} />
       </Field>
     )}
@@ -651,15 +653,14 @@ function splitRefusal(found: ReturnType<typeof issuesOf>, shown: ReadonlySet<str
 }
 
 /** What each create-trigger form keeps beside its draft: every agent for the picker, the picked one's default cap and the
- *  form's rule for its own (`capRule`: none for a connected agent, else optional when the agent has a default cap or
- *  `capOptional` says so, an edited schedule that ran under it, else required; a cap issue said for another agent goes
- *  once a connected one is picked, as no field is left to fix it in); the Idempotency-Key keeper (a create sent again
+ *  form's rule for its own (`capRule`: none for a connected agent, else optional, as a trigger needs no cap; a cap issue
+ *  said for another agent goes once a connected one is picked, as no field is left to fix it in); the Idempotency-Key keeper (a create sent again
  *  unchanged, a lost answer or a second click, reuses its key and makes one trigger; an edited one gets a new key); whether
  *  the form is still open (a save that answers after the person left it opens nothing); and `refused`, which says a
  *  refusal's issues under the fields the form shows (`shown`), those at the agent's input fields (`input`, how the picked
  *  agent takes its input) at each, and the rest above it. `loadAgents`: false on a form with no agent picker (a feed's
  *  edit). */
-function useTriggerCreate(v2: Client, agentId: string, loadAgents = true, capOptional = false) {
+function useTriggerCreate(v2: Client, agentId: string, loadAgents = true) {
   const [agents, setAgents] = useState<Agent[] | null>(null);
   const [issues, setIssues] = useState<Record<string, string>>({});
   const [rest, setRest] = useState<string[]>([]);
@@ -669,7 +670,7 @@ function useTriggerCreate(v2: Client, agentId: string, loadAgents = true, capOpt
   useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   useEffect(() => { if (loadAgents) allAgents(v2).then(setAgents, () => setAgents([])); }, [v2, loadAgents]);
   const { agentCap, connected } = agentCapOf((agents ?? []).find((a) => a.agent_id === agentId));
-  const capRule: CapRule = connected ? "none" : agentCap !== undefined || capOptional ? "optional" : "required";
+  const capRule: CapRule = connected ? "none" : "optional";
   useEffect(() => { if (capRule === "none") setIssues((was) => { const { "target.max_cost_usd": said, ...kept } = was; return said === undefined ? was : kept; }); }, [capRule]);
   const shape = shapeOf((agents ?? []).find((a) => a.agent_id === agentId));
   const [fieldIssues, setFieldIssues] = useState<FieldIssue[]>([]);
@@ -686,11 +687,9 @@ function useTriggerCreate(v2: Client, agentId: string, loadAgents = true, capOpt
 /** A new schedule, or `trigger` to edit. A save the server refuses (422) says each issue under the field it names. */
 function ScheduleForm({ v2, go, trigger, minEvery, now = Date.now }: FormProps & { trigger?: Schedule }) {
   const [draft, setDraft] = useState<Draft>(() => (trigger ? draftOf(trigger) : emptyDraft()));
-  // The picked agent's default cap per run (definition.max_cost_usd): with one, the schedule's own cap may be left empty
-  // and each run takes the agent's. An edited schedule that already ran under its agent's default keeps it so too. A
+  // The schedule's own cap may be left empty: each run takes the agent's default (definition.max_cost_usd), else none. A
   // connected agent takes no cap at all, nor the effort an edited schedule carried for another agent.
-  const ranUnderDefault = !!trigger && typeof trigger.target.max_cost_usd !== "number" && draft.agentId === trigger.target.agent_id;
-  const { agents, agentCap, capRule, input, issues, setIssues, rest, setRest, saving, setSaving, keys, refused } = useTriggerCreate(v2, draft.agentId, true, ranUnderDefault);
+  const { agents, agentCap, capRule, input, issues, setIssues, rest, setRest, saving, setSaving, keys, refused } = useTriggerCreate(v2, draft.agentId, true);
   const set = <K extends keyof Draft>(key: K) => (value: Draft[K]) => setDraft((d) => ({ ...d, [key]: value }));
   // A one-time schedule's time: a refusal on it (a time already passed) goes once the time picked is ahead of now; one
   // still past keeps it, as the server would refuse it again.

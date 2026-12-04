@@ -1639,7 +1639,7 @@ Route: `PUT /settings/tools`.
 
 ### `agentrun triggers create`
 
-Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run.
+Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run.
 
 Route: `POST /triggers`.
 
@@ -1679,7 +1679,7 @@ Route: `GET /triggers/{trigger_id}`.
 
 ### `agentrun triggers list`
 
-The triggers: schedules and signed webhooks that start an agent's capped runs or message a run.
+The triggers: schedules and signed webhooks that start an agent's runs or message a run.
 
 Route: `GET /triggers`.
 
