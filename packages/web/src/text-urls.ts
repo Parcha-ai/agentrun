@@ -1,25 +1,20 @@
-// The one reading of an http(s) URL written in text, shared by a fetched page's links and serve's timeline scrub and link
-// check. It imports nothing (the console compiles it from source), and every reading is linear in its text.
+// Finds http(s) URLs written in text. It imports nothing because the console compiles it from source, and every
+// reading is linear in its text, since pages can be hostile.
 
-/** What ends a URL written in text, for every reader: whitespace, a quote, an angle bracket, a backtick or a backslash. */
+/** What ends a URL written in text. */
 const URL_ENDS = "\\s\"`<>\\\\";
-/** A URL written in text, as a link is read (a page's links, an answer's cited links): it also ends at "|", so a Slack
- *  mrkdwn link `<https://a/b|text>` is `https://a/b`. */
+/** A URL written in text, read as a link. It also ends at "|", so Slack's `<https://a/b|text>` is `https://a/b`. */
 export const TEXT_URL = new RegExp(`https?://[^${URL_ENDS}|]+`, "gi");
-/** A URL written in text, as the timeline scrubs one (scrubUrls): it runs on through a "|", so a query value holding one
- *  (`?ids=1|2`) is elided whole, never shown past the "|". The scrub's only difference from TEXT_URL. */
+/** A URL as the timeline scrubs it: unlike TEXT_URL it runs through "|", so `?ids=1|2` is elided whole. */
 export const SCRUBBED_URL = new RegExp(`https?://[^${URL_ENDS}]+`, "gi");
-/** What a URL found in text may end with that is not its own: a sentence's punctuation, a closing quote, an emphasis's
- *  "*", a closing bracket the URL did not open (trimmed). */
+/** Trailing characters that belong to the sentence, not the URL (see trimmed). */
 export const TRAILING = ".,;:!?*)]}'";
 const OPENER: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
 
-/** @internal The characters this module's readings have visited, each pass's span added once when it ends: the count a
- *  test bounds as linear in a text's length. Not in the package's types (stripInternal). */
+/** @internal Characters visited by this module's readings, which a test bounds as linear in the text's length. */
 export const scanned = { steps: 0 };
 
-/** A URL found in text less its tail (TRAILING): a closing bracket stays where the URL opened as many as it closes (a wiki
- *  title's `Foo_(bar)`). One count of the brackets, then one walk back, so a long run of them is linear. */
+/** A found URL less its TRAILING tail. A closing bracket the URL opened stays (a wiki title's `Foo_(bar)`). Linear. */
 export function trimmed(raw: string): string {
   const count: Record<string, number> = { "(": 0, ")": 0, "[": 0, "]": 0, "{": 0, "}": 0 };
   for (const char of raw) if (char in count) count[char]! += 1;
@@ -34,8 +29,8 @@ export function trimmed(raw: string): string {
   return raw.slice(0, end);
 }
 
-/** Where a markdown link's target (`text` from `from`, the character after its "](") ends: at the ")" that closes the link,
- *  so parentheses it holds in pairs (a wiki title's) stay, else at whitespace or `to`. `text[end] === ")"` says it closed. */
+/** Where a markdown link target starting at `from` ends: its closing ")" (paired parentheses inside stay), else
+ *  whitespace or `to`. */
 export function targetEnd(text: string, from = 0, to = text.length): number {
   let end = from;
   for (let depth = 0; end < to && !/\s/.test(text[end]!); end++) {
@@ -46,8 +41,7 @@ export function targetEnd(text: string, from = 0, to = text.length): number {
   return end;
 }
 
-/** Where a markdown target in angle brackets (`text` from `from`, the character after its "<") ends: the index of its ">",
- *  or -1 where whitespace, another "<" or `to` comes first (no such target: read it as targetEnd does). */
+/** The index of the ">" closing an angle-bracket target, or -1 when there is none. */
 function angledEnd(text: string, from: number, to: number): number {
   let end = from;
   for (; end < to && !/[\s<]/.test(text[end]!); end++) if (text[end] === ">") break;
@@ -55,29 +49,21 @@ function angledEnd(text: string, from: number, to: number): number {
   return end < to && text[end] === ">" ? end : -1;
 }
 
-/** A string that is one URL whole (a JSON field holding a link means all of it, its last character too), trimmed of the
- *  whitespace around it; else undefined. */
+/** The string as one whole URL, or undefined. A JSON field holding a link means all of it, so nothing is trimmed. */
 export function wholeUrl(text: string): string | undefined {
   const whole = text.trim();
   return /^https?:\/\//i.test(whole) && !/\s/.test(whole) ? whole : undefined;
 }
 
-/** Where a link starts: a markdown link's target (after its "]("), or a URL written out (TEXT_URL). */
 const LINK_AT = new RegExp(`\\]\\(|${TEXT_URL.source}`, "gi");
 
-/** A link as `text` writes it, and whether that is all of it (`exact`): a markdown link's target that its ")" closed is;
- *  a URL written out, or a target with no ")", may end in a tail that is not its own (TRAILING). */
+/** A link as written; `exact` when a closing ")" bounds it, so no TRAILING tail needs trimming. */
 export type WrittenLink = { raw: string; exact: boolean };
 
-/** Every link `text` holds, in order, as written (WrittenLink): a markdown link's target (`[text](url)`, targetEnd), and a
- *  URL written out (TEXT_URL). A URL written out that runs into a "](" is a link written as its own text
- *  (`[https://a](https://a)`): what follows each "](" in it is a target. A target ends where targetEnd says, never where
- *  TEXT_URL stopped, so one holding a "|" (`](https://a/?m=1|2)`) is whole. Each link is looked for from where the last
- *  one ended, a target read past the URL running into it scanned once more at most: linear, however many unclosed "](" a
- *  hostile page holds. A page's links (hrefsIn) and an answer's cited links (link-check.ts) both read it. */
+/** Every link `text` holds, in order: markdown targets and URLs written out. Each search starts where the last link
+ *  ended, so it stays linear however many unclosed "](" a hostile page holds. */
 export function* linksWritten(text: string): Generator<WrittenLink> {
   const at = new RegExp(LINK_AT.source, "gi");
-  // Each search runs from where the last left off (lastIndex) to its match's end, or the text's.
   const next = () => {
     const from = at.lastIndex;
     const found = at.exec(text);
@@ -102,28 +88,22 @@ export function* linksWritten(text: string): Generator<WrittenLink> {
   }
 }
 
-/** Every link `text` holds, in order (linksWritten): a target its ")" closed as it is, any other less its tail (trimmed). */
+/** Every link `text` holds, in order, with inexact ones trimmed. */
 export function* hrefsIn(text: string): Generator<string> {
   for (const { raw, exact } of linksWritten(text)) yield exact ? raw : trimmed(raw);
 }
 
-/** The entities XML names (`&apos;` HTML's `&#39;` too, a numeric reference), undone once in a text that is not JSON. */
 const ENTITY = /&(?:(quot|amp|lt|gt|apos)|#(\d{1,7})|#x([0-9a-f]{1,6}));/gi;
 const NAMED: Record<string, string> = { quot: '"', amp: "&", lt: "<", gt: ">", apos: "'" };
-/** An XML attribute: its name, and its value in double quotes (kept as it is, so an "='" in its query is never taken for
- *  an attribute) or in single quotes (the fourth group). */
+/** An XML attribute. A double-quoted value is matched whole, so an "='" in its query is never read as an attribute. */
 const ATTRIBUTE = /(\s)([^\s=<>"'/]+)(\s*=\s*)(?:"[^"]*"|'([^'<]*)')/g;
 
-/** @internal Every pattern this module scans a whole text with, for the test that compiles each on V8's linear engine (a
- *  pattern that backtracks is refused there). Not in the package's types (stripInternal). */
+/** @internal Every whole-text pattern here, which a test compiles on V8's linear engine to rule out backtracking. */
 export const scanPatterns: readonly RegExp[] = [TEXT_URL, SCRUBBED_URL, LINK_AT, ENTITY, ATTRIBUTE];
 
-/** `text` read for its links, where it is not JSON: its entities undone once, so an escaped `&lt;a href=&quot;…&quot;&gt;`
- *  (an Atom feed's content) ends its URL at the quote, never running on to the next space, and an attribute's
- *  `href="https://a/?x=1&amp;y=2"` is the URL `https://a/?x=1&y=2`. One pass, so `&amp;lt;` is `&lt;`. Where it is XML,
- *  first: a single-quoted attribute (`href='https://a/b'`) is requoted to end at its quote as a double-quoted one does (its
- *  value holds no "'" or "<" of its own), and a namespace's name (`xmlns="http://www.w3.org/2005/Atom"`), an identifier,
- *  never a link, is dropped. Attributes are read in order, each whole. */
+/** Non-JSON `text` prepared for link reading: entities undone once, so an escaped Atom `&lt;a href=&quot;…&quot;&gt;`
+ *  ends its URL at the quote. In XML, single-quoted attributes are requoted and `xmlns` names (identifiers, never
+ *  links) dropped. */
 function readable(text: string): string {
   scanned.steps += text.length;
   const xml = /^\s*<[?!A-Za-z]/.test(text)
@@ -140,11 +120,8 @@ function readable(text: string): string {
   });
 }
 
-/** A JSON body's links as written, in the body's order: each string value's (hrefsIn), one that is a URL whole taken as
- *  it is (wholeUrl); undefined for a text that is not JSON. Read from the parsed body, so an escape (`\/`) never hides or
- *  cuts one. */
+/** A JSON body's links, from the parsed body so an escape (`\/`) never hides one; undefined if not JSON. */
 function jsonHrefs(text: string): Iterable<string> | undefined {
-  // An object, an array or one string: the bodies that can hold a URL (a string body is one, or holds some).
   if (!/^\s*[[{"]/.test(text)) return undefined;
   let body: unknown;
   scanned.steps += text.length;
@@ -169,10 +146,8 @@ function jsonHrefs(text: string): Iterable<string> | undefined {
   })();
 }
 
-/** The absolute http(s) URLs a text holds, each once and without its fragment, in order: for JSON, those of its string
- *  values (jsonHrefs); for any other text (markdown, plain text, XML), its markdown link targets and the URLs it writes
- *  out (hrefsIn), read with its entities undone (readable). A fetched page's links (linksWithin keeps those within the
- *  caps and counts the rest), and the urls the link check takes from a call that is not a web call. */
+/** The absolute http(s) URLs a text holds, each once, without fragments, in order. Reads JSON, markdown, plain text
+ *  and XML. */
 export function* linksOf(text: string): Generator<string> {
   const seen = new Set<string>();
   for (const href of jsonHrefs(text) ?? hrefsIn(readable(text))) {
