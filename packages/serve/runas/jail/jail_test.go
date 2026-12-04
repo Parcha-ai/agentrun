@@ -53,6 +53,40 @@ func TestHelper(t *testing.T) {
 				f.Close()
 			}
 		}
+	case "lease":
+		// `-- lease DIR FILE`: takes a read lease on FILE (its uid's, in the read set) and watches DIR for changes
+		// (dnotify), each let go at once: "ok", or the kernel's answer, as JSON.
+		answer := func(e syscall.Errno) string {
+			if e != 0 {
+				return e.Error()
+			}
+			return "ok"
+		}
+		out := map[string]string{}
+		fd, err := syscall.Open(args[2], syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			out["lease"] = "open: " + err.Error()
+		} else {
+			_, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), fSetlease, syscall.F_RDLCK)
+			if e == 0 {
+				syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), fSetlease, syscall.F_UNLCK)
+			}
+			out["lease"] = answer(e)
+			syscall.Close(fd)
+		}
+		dir, err := syscall.Open(args[1], syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			out["notify"] = "open: " + err.Error()
+		} else {
+			_, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(dir), fNotify, dnModify)
+			if e == 0 {
+				syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(dir), fNotify, 0)
+			}
+			out["notify"] = answer(e)
+			syscall.Close(dir)
+		}
+		said, _ := json.Marshal(out)
+		fmt.Printf("%s\n", said)
 	case "limits":
 		// Its locked memory, real-time priority, nice ceiling and POSIX message queue limits, soft and hard, as JSON.
 		out := map[string][2]uint64{}
@@ -916,6 +950,31 @@ func TestTheProgramInheritsNoLockedMemoryOrPriority(t *testing.T) {
 	out, err = exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "mlock").Output()
 	if said := strings.TrimSpace(string(out)); err != nil || said != syscall.EPERM.Error() {
 		t.Errorf("mlock of 1 MiB in the jail: %q (%v), want %q", said, err, syscall.EPERM.Error())
+	}
+}
+
+// Inside its read set the program can open files and folders its uid owns, but takes no lease on a file (a read lease
+// holds back another process that opens the file to write it, for up to the kernel's lease-break time) and watches no
+// folder through dnotify (fcntl F_NOTIFY), as it watches none through inotify.
+func TestTheProgramTakesNoLeaseAndWatchesNoFolder(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "engine.js")
+	if err := os.WriteFile(file, []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", dir, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "lease", dir, file).Output()
+	var got map[string]string
+	if jerr := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil || jerr != nil {
+		t.Fatalf("lease in the jail: %v %v %q", err, jerr, out)
+	}
+	for _, what := range []string{"lease", "notify"} {
+		if got[what] != syscall.EPERM.Error() {
+			t.Errorf("%s in the jail, on its read set: %q, want %q", what, got[what], syscall.EPERM.Error())
+		}
 	}
 }
 
