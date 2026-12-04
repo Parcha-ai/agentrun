@@ -32,7 +32,8 @@
 //   the same record keys as its source: duplicating a code branch of a parallel gives two branches that write one key,
 //   which the run refuses. A copied code node with no `as` writes a result other than a record under its fresh label,
 //   and the copy's reads of the old label follow that label; when its code returns a record that names the old label,
-//   those reads find nothing, and duplicate lists no mentions.
+//   those reads find nothing. So duplicate returns `mentions` as rename does: the code and shell sources of the copy
+//   that mention a key the copy was given a fresh name for (or one of its `<key>$...` keys) by its old name.
 // - wrap takes one node, or consecutive steps or branches of one container, and fills the new container's fields
 //   with placeholders the validator flags:
 //   - map: `itemsPath: ""` and a fresh `as`;
@@ -107,6 +108,9 @@ export type EditResult = {
 };
 /** What rename returns: an EditResult, and the code and shell sources in scope that mention the old key. */
 export type RenameResult = EditResult & { mentions: string[] };
+/** What duplicate returns: an EditResult, and the paths, in the result, of the copy's code and shell sources that
+ *  mention a key the copy writes under a fresh name, by its old name. */
+export type DuplicateResult = EditResult & { mentions: string[] };
 
 /** Every code an EditError carries. */
 export const EDIT_ERROR_CODES = [
@@ -764,8 +768,8 @@ export function move(doc: WorkflowDocument, fromPath: string, toParentPath: stri
 
 /** Put a copy of the node at `path` right after it: the next step or branch, or, in a slot that holds one node, the
  *  second step of a new chain. Every node of the copy gets a fresh label, every key it writes a fresh name, and its own
- *  references follow its keys. */
-export function duplicate(doc: WorkflowDocument, path: string): EditResult {
+ *  references follow its keys; the copy's code and shell sources that mention an old key are listed in `mentions`. */
+export function duplicate(doc: WorkflowDocument, path: string): DuplicateResult {
   const before = documentOf(doc);
   const entries = entriesOf(before);
   const source = find(entries, path);
@@ -804,9 +808,16 @@ export function duplicate(doc: WorkflowDocument, path: string): EditResult {
     const writers = at.filter((entry) => entry.scope === scope && keysWritten(entry.node).includes(name));
     copy = carry(scratch, copy, at, writers, renameHead(old, name), old, "/root", name).doc;
   }
+  // Code is copied as it is, so the copy's code that names a key it writes afresh still names the old key. The copy's
+  // nodes are placed as they are, so they are found in the result by identity.
+  const named = new Set(entriesOf(copy).filter((entry) => {
+    const old = [...(renamed.get(entry.scope)?.keys() ?? [])];
+    return sourcesOf(entry.node).some((source) => old.some((key) => mentions(source, key)));
+  }).map((entry) => entry.node));
   const draft = new Draft();
   const target = slotAt(before, entries, source.parentPath, source.slot);
-  return finish(draft, before, place(draft, before, target, source.many ? source.index + 1 : 1, copy.root as Json));
+  const result = finish(draft, before, place(draft, before, target, source.many ? source.index + 1 : 1, copy.root as Json));
+  return { ...result, mentions: entriesOf(result.doc).filter((entry) => named.has(entry.node)).map((entry) => entry.path) };
 }
 
 /** The containers wrap makes. */

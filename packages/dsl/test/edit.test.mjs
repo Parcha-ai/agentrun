@@ -660,8 +660,10 @@ test('rename and renameKey carry the key a code node with no as writes under its
     assert.equal(await status(renamed.doc), 'escalated', `${op}: the guard still fires`);
   }
   const pair = deepFreeze({ ...counted, root: { node: 'chain', steps: [{ node: 'chain', steps: counted.root.steps.slice(0, 2) }, counted.root.steps[2]] } });
-  const copy = at(duplicate(pair, '/root/steps/0').doc, '/root/steps/1');
+  const copied = duplicate(pair, '/root/steps/0');
+  const copy = at(copied.doc, '/root/steps/1');
   assert.deepEqual([copy.steps[0].label, copy.steps[1].when.path], ['count_2', 'count_2']);
+  assert.deepEqual(copied.mentions, [], 'no code of the copy names count');
   assert.equal(await status({ ...pair, root: { node: 'chain', steps: [copy, counted.root.steps[2]] } }), 'escalated', 'the copy\'s guard reads the copy\'s count');
 });
 
@@ -671,8 +673,10 @@ test('rename of a code node with no as lists its own code when that names the ol
   assert.deepEqual(at(renamed.doc, '/root/steps/1').when, { predicate: 'gte', path: 'total', n: 3 });
   assert.deepEqual(renamed.mentions, ['/root/steps/0'], 'its record still writes count, which the caller must change');
   const pair = deepFreeze({ ...recorded, root: { node: 'chain', steps: [{ node: 'chain', steps: recorded.root.steps.slice(0, 2) }, recorded.root.steps[2]] } });
-  const copy = at(duplicate(pair, '/root/steps/0').doc, '/root/steps/1');
+  const copied = duplicate(pair, '/root/steps/0');
+  const copy = at(copied.doc, '/root/steps/1');
   assert.deepEqual([copy.steps[0].code, copy.steps[1].when.path], [recorded.root.steps[0].code, 'count_2'], 'the copy\'s record still writes count: the stated limit of duplicate');
+  assert.deepEqual(copied.mentions, ['/root/steps/1/steps/0'], 'so duplicate lists the copied code that names count');
   const shared = deepFreeze({ ...counted, root: { ...counted.root, steps: [
     counted.root.steps[0], { node: 'judge', label: 'recount', state: { text: '{topic}' }, out: 'Verdict', as: 'count' }, ...counted.root.steps.slice(1),
   ] } });
@@ -818,6 +822,7 @@ test('every operation on every node of the corpus keeps the structure, the untou
         }
         checkResult(doc, result, what, { outputMayChange: ['rename', 'renameKey', 'renameKey failedAs'].includes(op) });
         if (!MAY[op].remove) assert.deepEqual(result.removed, [], `${what}: removes nothing`);
+        if (op === 'duplicate') for (const path of result.mentions) assert.ok(result.added.includes(path), `${what}: mentions ${path}, a node of the copy`);
         if (MAY[op].add === 'none') assert.deepEqual(result.added, [], `${what}: adds nothing`);
         if (MAY[op].add === 'chain') for (const path of result.added) assert.equal(at(result.doc, path).node, 'chain', `${what}: adds only a chain (${path})`);
         for (const issue of validate(result.doc).issues ?? []) {
