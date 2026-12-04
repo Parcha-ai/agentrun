@@ -521,7 +521,7 @@ export class HostedProvider implements ComputerProvider {
 			daemon: facts.daemon,
 			groups: [...this.#configuration.groups],
 			maxLifetimeMs: this.#maxLifetimeMs,
-			release: ["delete"],
+			...(this.#parks ? { release: ["stop", "delete"] as Array<"stop" | "delete">, parks: "pause" as const } : { release: ["delete"] as Array<"stop" | "delete"> }),
 			// A synced folder is derived for this configuration alone (descriptor.ts syncs), whatever the descriptor's list
 			// says: a dial machine takes one too, its /workspace made by the box image's agentrun-dial.
 			mount: [...this.#mounts.mounts.filter((kind) => kind !== "sync"), ...(syncs(descriptor, this.#configuration) ? (["sync"] as const) : [])],
@@ -664,6 +664,11 @@ export class HostedProvider implements ComputerProvider {
 		} finally {
 			done.abort();
 		}
+	}
+
+	/** Whether the host parks by pause (facts.parks, with its pause and resume): release's stop parks, attach resumes. */
+	get #parks(): boolean {
+		return this.host.facts.parks === "pause" && typeof this.host.pause === "function" && typeof this.host.resume === "function";
 	}
 
 	/** Whether the host takes a spec's user (facts.user): then a computer's daemon runs as the one a spec names. */
@@ -2079,7 +2084,17 @@ export class HostedProvider implements ComputerProvider {
 	 * The read-back of a computer attach did not make: its spec read back from the vendor and held to what check()
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
-	async #attached(machine: Machine, signal?: AbortSignal): Promise<Result<AttachedComputer>> {
+	async #attached(read: Machine, signal?: AbortSignal): Promise<Result<AttachedComputer>> {
+		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
+		// its deadline, which is the janitor's to end.
+		let machine = read;
+		if (machine.state === "stopped" && machine.parked && this.#parks && ours(machine.labels)) {
+			const ends = deadlineOf(machine);
+			if (ends === undefined || ends.getTime() <= Date.now()) return this.#fail("refused", `the computer ${machine.labels[NAME_LABEL]} is paused past its deadline (${ends?.toISOString() ?? "none read"}), so attach does not resume it, and it is left as it is for the janitor`);
+			const resumed = await this.#resumed(machine, signal);
+			if (!resumed.ok) return resumed;
+			machine = resumed.value;
+		}
 		const name = machine.labels[NAME_LABEL] as string;
 		const ref = { id: machine.id, name };
 		const found: string[] = [];
@@ -2115,6 +2130,12 @@ export class HostedProvider implements ComputerProvider {
 				await opened.value.close();
 			}
 			kind = opened.value.hello.kind;
+		} else if (folder !== undefined && machine.state === "stopped" && this.#parks && found.length === 0) {
+			// On a host that parks by pause, a stopped machine that is not paused was stopped otherwise (its vendor's stop):
+			// the run's processes and its folder's mount ended with it, and attach never starts it again. Gone, so a run's
+			// claim takes it as lost and starts a new one, the folder kept on its disk. Elsewhere stopped can be paused or
+			// asleep, so it stays refused.
+			return this.#fail("gone", `the computer ${name} is stopped: its processes and its folder's mount ended with it, and attach does not start it again`);
 		} else if (folder !== undefined) found.push(`mount: ${name} is ${machine.state}, so its mount cannot be read back from inside`);
 		if (found.length > 0) return this.#fail("refused", `the computer ${name} does not match this provider, so attach refuses it and it is left as it is: ${found.join("; ")}`);
 		return ok({
@@ -2297,7 +2318,7 @@ export class HostedProvider implements ComputerProvider {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (how === "detach") return this.#fail("unsupported", `the ${this.#label} provider keeps no computer for an agent (it declares no persistence), so release detach is refused: release it with delete`);
-		if (how === "stop") return this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
+		if (how === "stop") return this.#parks ? this.#park(ref, signal) : this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
 		if (how !== "delete") return this.#fail("invalid", `release is "delete", not ${String(how)}`);
 		this.#unkeep(ref);
 		// Create's connection, where one is still kept for this computer, goes with it, whatever the read below answers.
@@ -2316,6 +2337,43 @@ export class HostedProvider implements ComputerProvider {
 		if (!done.ok) return this.#fail(done.error.code, `${done.error.message}; and ${letGo.error.message}`);
 		this.#onNote?.({ computer: ref.name, note: `${ref.name} was deleted, and ${letGo.error.message}` });
 		return done;
+	}
+
+	/**
+	 * A run's park on a host that parks by pause: the machine paused, its memory, processes and mount kept, its folder's
+	 * hold too, until attach resumes it or a delete ends it. Its connections close with the pause (the vendor's attached
+	 * ones). One parked already is ok; one not running is refused, and one not this provider's is not_found, each in words
+	 * and left as it is.
+	 */
+	async #park(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
+		const found = await this.#get(ref.id, signal);
+		if (!found.ok) return found;
+		const machine = found.value;
+		if (machine === undefined) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id})`);
+		if (!ours(machine.labels, ref.name)) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id}): the machine is not this provider's, so it is left as it is`);
+		if (machine.state === "stopped" && machine.parked) return ok(undefined);
+		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
+		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
+		return paused.ok ? ok(undefined) : paused;
+	}
+
+	/**
+	 * A parked machine run again (host.resume), then read until it runs, within createMs: the machine as read then. One
+	 * that does not come back is refused in words and left as it is.
+	 */
+	async #resumed(machine: Machine, signal?: AbortSignal): Promise<Result<Machine>> {
+		const name = machine.labels[NAME_LABEL] as string;
+		const resumed = await this.#call(`the resume of ${name}`, (ctx) => this.host.resume!(machine.id, ctx), this.#timeouts.requestMs, signal);
+		if (!resumed.ok) return resumed;
+		const until = Date.now() + this.#timeouts.createMs;
+		for (;;) {
+			const read = await this.#get(machine.id, signal);
+			if (!read.ok) return read;
+			if (read.value === undefined) return this.#fail("not_found", `${name} was gone after its resume`);
+			if (read.value.state === "running") return ok(read.value);
+			if (read.value.state === "gone" || Date.now() + this.#startPollMs() >= until) return this.#fail("refused", `${name} did not run again within ${seconds(this.#timeouts.createMs)} of its resume: it reads ${read.value.state}`);
+			await pause(this.#startPollMs(), signal);
+		}
 	}
 
 	/**

@@ -79,6 +79,8 @@ __all__ = [
     "CapabilitiesResource",
     "CapabilitiesSecrets",
     "CapabilitiesServer",
+    "CapabilitiesSignIn",
+    "CapabilitiesSignInDevice",
     "CapabilitiesStoreSchema",
     "CapabilitiesSwitchesValue",
     "CapabilitiesToolsItem",
@@ -608,6 +610,9 @@ __all__ = [
     "GetToolSettingsResponseBrowser",
     "GetToolSettingsResponseWebFetch",
     "GetToolSettingsResponseWebSearch",
+    "GetTriggerConversationResponse",
+    "GetTriggerFiringResponse",
+    "GetTriggerFiringResponseError",
     "GetTriggerResponse",
     "GetTriggerResponseDisabled1",
     "GetTriggerResponseDisabled2",
@@ -1689,7 +1694,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -2210,7 +2215,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -5741,6 +5746,38 @@ class GetSuggestionResponseGithub(TypedDict):
     installation_url: str | None
 
 
+class GetTriggerConversationResponse(TypedDict):
+    key: str
+    state: Literal["none", "opening", "open"]
+    run_id: str | None
+    last_at: str | None
+
+
+class _GetTriggerFiringResponseRequired(TypedDict):
+    key: str
+    by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio"]
+    nominal_at: str
+    status: Literal["due", "started", "sent", "skipped", "failed", "missed"]
+    at: str
+    run_id: str | None
+    reason: str | None
+    error: GetTriggerFiringResponseError | None
+
+
+class GetTriggerFiringResponse(_GetTriggerFiringResponseRequired, total=False):
+    conversation: str
+    count: int
+    attempts: int
+    retry_at: str
+    start_by: str
+    catch_up: Literal[True]
+
+
+class GetTriggerFiringResponseError(TypedDict):
+    code: str
+    message: str
+
+
 class _GetWorkspaceArchilResponseRequired(TypedDict):
     on: bool
     regions: dict[str, str]
@@ -6286,7 +6323,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -6691,6 +6728,7 @@ class _ReceiveHookComposioResponseObject11FiringsItem1Required(TypedDict):
 
 
 class ReceiveHookComposioResponseObject11FiringsItem1(_ReceiveHookComposioResponseObject11FiringsItem1Required, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -6727,6 +6765,7 @@ class _ReceiveHookComposioResponseObject2FiringsItem1Required(TypedDict):
 
 
 class ReceiveHookComposioResponseObject2FiringsItem1(_ReceiveHookComposioResponseObject2FiringsItem1Required, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -8585,6 +8624,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    revision: str
     limits: RunCreateLimits
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -9190,6 +9230,9 @@ class _CapabilitiesRequired(TypedDict):
 
 
 class Capabilities(_CapabilitiesRequired, total=False):
+    hosted: bool
+    deployments: bool
+    sign_in: CapabilitiesSignIn
     store_schema: CapabilitiesStoreSchema
     workflows: CapabilitiesWorkflows
     links: CapabilitiesLinks
@@ -9448,6 +9491,15 @@ class LimitsMaxCostUsd(TypedDict):
 Usd: TypeAlias = "float"
 
 
+class CapabilitiesSignIn(TypedDict):
+    device: CapabilitiesSignInDevice
+
+
+class CapabilitiesSignInDevice(TypedDict):
+    metadata: str
+    scope: str
+
+
 class _CapabilitiesBudgetsRequired(TypedDict):
     limits: bool
     allowances: bool
@@ -9499,7 +9551,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -9517,7 +9569,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):
@@ -10831,6 +10883,7 @@ class _CreateTriggerBodySource4Required(TypedDict):
 class CreateTriggerBodySource4(_CreateTriggerBodySource4Required, total=False):
     signature: Literal["standard", "github"]
     accept: list[CreateTriggerBodySource4AcceptItem]
+    conversation: bool
 
 
 class _CreateTriggerBodySource4AcceptItemRequired(TypedDict):
@@ -11075,6 +11128,7 @@ class _CreateTriggerResponseSource4Required(TypedDict):
 class CreateTriggerResponseSource4(_CreateTriggerResponseSource4Required, total=False):
     signature: Literal["standard", "github"]
     accept: list[CreateTriggerResponseSource4AcceptItem]
+    conversation: bool
 
 
 class _CreateTriggerResponseSource4AcceptItemRequired(TypedDict):
@@ -11310,6 +11364,7 @@ class _CreateTriggerResponseLastFiringRequired(TypedDict):
 
 
 class CreateTriggerResponseLastFiring(_CreateTriggerResponseLastFiringRequired, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -11350,6 +11405,7 @@ class _FireTriggerResponseRequired(TypedDict):
 
 
 class FireTriggerResponse(_FireTriggerResponseRequired, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -11378,6 +11434,7 @@ class _ListTriggerFiringsResponseFiringsItemRequired(TypedDict):
 
 
 class ListTriggerFiringsResponseFiringsItem(_ListTriggerFiringsResponseFiringsItemRequired, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -11438,6 +11495,7 @@ class _GetTriggerResponseSource4Required(TypedDict):
 class GetTriggerResponseSource4(_GetTriggerResponseSource4Required, total=False):
     signature: Literal["standard", "github"]
     accept: list[GetTriggerResponseSource4AcceptItem]
+    conversation: bool
 
 
 class _GetTriggerResponseSource4AcceptItemRequired(TypedDict):
@@ -11673,6 +11731,7 @@ class _GetTriggerResponseLastFiringRequired(TypedDict):
 
 
 class GetTriggerResponseLastFiring(_GetTriggerResponseLastFiringRequired, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -11743,6 +11802,7 @@ class _ListTriggersResponseTriggersItemSource4Required(TypedDict):
 class ListTriggersResponseTriggersItemSource4(_ListTriggersResponseTriggersItemSource4Required, total=False):
     signature: Literal["standard", "github"]
     accept: list[ListTriggersResponseTriggersItemSource4AcceptItem]
+    conversation: bool
 
 
 class _ListTriggersResponseTriggersItemSource4AcceptItemRequired(TypedDict):
@@ -11978,6 +12038,7 @@ class _ListTriggersResponseTriggersItemLastFiringRequired(TypedDict):
 
 
 class ListTriggersResponseTriggersItemLastFiring(_ListTriggersResponseTriggersItemLastFiringRequired, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -12012,6 +12073,7 @@ class _ReleaseTriggerFiringResponseRequired(TypedDict):
 
 
 class ReleaseTriggerFiringResponse(_ReleaseTriggerFiringResponseRequired, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -12071,6 +12133,7 @@ class _UpdateTriggerBodySource4Required(TypedDict):
 class UpdateTriggerBodySource4(_UpdateTriggerBodySource4Required, total=False):
     signature: Literal["standard", "github"]
     accept: list[UpdateTriggerBodySource4AcceptItem]
+    conversation: bool
 
 
 class _UpdateTriggerBodySource4AcceptItemRequired(TypedDict):
@@ -12314,6 +12377,7 @@ class _UpdateTriggerResponseSource4Required(TypedDict):
 class UpdateTriggerResponseSource4(_UpdateTriggerResponseSource4Required, total=False):
     signature: Literal["standard", "github"]
     accept: list[UpdateTriggerResponseSource4AcceptItem]
+    conversation: bool
 
 
 class _UpdateTriggerResponseSource4AcceptItemRequired(TypedDict):
@@ -12549,6 +12613,7 @@ class _UpdateTriggerResponseLastFiringRequired(TypedDict):
 
 
 class UpdateTriggerResponseLastFiring(_UpdateTriggerResponseLastFiringRequired, total=False):
+    conversation: str
     count: int
     attempts: int
     retry_at: str
@@ -12938,6 +13003,8 @@ OPERATIONS: dict[str, Operation] = {
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getTriggerFiring": Operation(method="GET", path="/triggers/{trigger_id}/firings/{firing_id}", path_params=("trigger_id", "firing_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceArchil": Operation(method="GET", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "gitHubCallback": Operation(method="GET", path="/integrations/github/callback", path_params=(), multi_segment=(), query=("code", "state"), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "gitHubInstalled": Operation(method="GET", path="/integrations/github/installed", path_params=(), multi_segment=(), query=("installation_id", "setup_action", "state"), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
@@ -13467,6 +13534,14 @@ class LocalResource(Group):
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""
         return self._call("getSuggestion", (suggestion_id,), None, {"name": name}, timeout=timeout)
+
+    def get_trigger_conversation(self, trigger_id: str, key: str, *, timeout: float | None = None) -> GetTriggerConversationResponse:
+        """One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key})."""
+        return self._call("getTriggerConversation", (trigger_id, key), None, None, timeout=timeout)
+
+    def get_trigger_firing(self, trigger_id: str, firing_id: str, *, timeout: float | None = None) -> GetTriggerFiringResponse:
+        """One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id})."""
+        return self._call("getTriggerFiring", (trigger_id, firing_id), None, None, timeout=timeout)
 
     def get_workspace_archil(self, *, timeout: float | None = None) -> GetWorkspaceArchilResponse:
         """Whether run folders are on Archil disks (Mode 2), the settings, and whether its keys are saved (GET /workspace/archil)."""

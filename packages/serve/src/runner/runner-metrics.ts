@@ -60,14 +60,14 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
     case "lost-too-often":
       return logLine("runner_run_lost_too_often", { runner, run: event.runId, epoch: event.epoch, lost: event.lost });
     case "census-failed":
-      return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes });
+      return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes, level: "warn" });
     case "step":
       // A run's step mark the runner says itself (step-marks.ts): the one step line every site says, no runner field.
       return stepLine(event.runId, event.step, event.ms, event.fields, event.at);
     case "census":
       return logLine("runner_census", { runner, run: event.runId, ms: event.ms, files: event.files, bytes: event.bytes, capped: event.capped ? 1 : 0, ...(event.retry ? { retry: 1 } : {}) });
     case "census-retry-failed":
-      return logLine("runner_census_retry_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes });
+      return logLine("runner_census_retry_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes, level: "warn" });
     default:
       return undefined;
   }
