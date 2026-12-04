@@ -105,6 +105,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const [picked, setPicked] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [rootPalette, setRootPalette] = useState(false);
+  const [moving, setMoving] = useState<string | null>(null);
   const paths = useMemo(() => graph.nodes.map((n) => n.path), [graph]);
   // A node picked on the canvas (or left selected by an edit) is the selection until the text's cursor is used again.
   const chosen = editable && picked && paths.includes(picked) ? picked : null;
@@ -228,6 +229,10 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             : <span className="font-mono text-label text-muted-foreground">Same as {baseLabel ?? "the current revision"}</span>)}
           <span className="flex-1" />
           {!parsed.ok && good.current && <span className="caps text-label text-warning-text">Showing the last JSON that parsed</span>}
+          {editable && moving && <span role="status" className="flex items-center gap-2 font-mono text-label">
+            Moving {graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.
+            <Button type="button" variant="ghost" size="xs" onClick={() => setMoving(null)}>Cancel</Button>
+          </span>}
           {!readOnly && <span className="flex gap-1">
             <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
             <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
@@ -250,7 +255,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
               if (s) jump(s.start, s.end);
             }} overlay={readOnly ? undefined : (layout, scale) => editable && (
               <CanvasLayer layout={layout} scale={scale} doc={parsed.value as WorkflowDocument} nodes={graph.nodes} selected={selectedPath}
-                onSelect={setPicked} onEdit={apply} issues={marksOnNodes} kinds={kinds} />
+                onSelect={setPicked} onEdit={apply} issues={marksOnNodes} kinds={kinds} moving={moving} onMoving={setMoving} />
             )} />
           ) : <div className="p-6 text-center">
             <p className="font-mono text-body text-muted-foreground">No root node to draw yet.</p>

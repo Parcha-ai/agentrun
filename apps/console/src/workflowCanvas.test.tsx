@@ -131,6 +131,8 @@ describe("the canvas: moving nodes", () => {
     expect(texts).toEqual([json(once)]);
     expect(selectedPath()).toBe("/root/steps/1");
     await menu("a", "Move to…");
+    // The keyboard is on the first place to go; Tab goes through the rest.
+    expect(document.activeElement?.getAttribute("aria-label")).toMatch(/^Move a /);
     expect(named("Insert after c")).toBeNull();
     await press(named("Move a after c"));
     expect(texts[1]).toBe(json(move(once, "/root/steps/1", "/root", "steps", 3).doc));
