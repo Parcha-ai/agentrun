@@ -68,7 +68,7 @@ import { ATTEMPTS_KEPT, MESSAGE_TYPES, WEBHOOK_EVENTS } from "./webhooks.js";
 import { SLACK_EVENTS, SLACK_HOST, SLACK_MESSAGE_TYPES } from "./slack.js";
 import { DEFAULT_SCHEME, SCHEME_NAMES, SIGNATURE_SCHEMES } from "./trigger-signatures.js";
 import { HOOK_BODY_MS } from "./push-handler.js";
-import { CATCHUP_WINDOW_S, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
+import { CATCHUP_WINDOW_S, CONVERSATION_KEPT_MS, CONVERSATIONS_KEPT, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
 import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
 import { UUIDV7 } from "./ids.js";
 import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
@@ -4090,6 +4090,23 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: `The firing as the trigger's firings list it, while the trigger keeps it: in its last ${HISTORY_KEPT}, or for its key's day after it left them. A sender reads the firing its request made (its key is in the hook's answer) until \`run_id\` is set, then follows that run. 404 for an unknown trigger or firing, a firing of another trigger, or a request the trigger ignored.`,
       parameters: [TRIGGER_ID, { ...FIRING_ID, description: "The firing's key: `key` in its view, as the hook's answer and the trigger's firings give it." }],
       responses: { "200": json(TRIGGER_FIRING, "The firing."), ...errors(401, 404, 409, 429, 500) },
+      ...TRIGGER_MARK,
+    },
+  },
+  "/triggers/{trigger_id}/conversations/{key}": {
+    get: {
+      operationId: "getTriggerConversation", tags: ["local"], summary: "One conversation of a webhook trigger with `conversation`, by its key: its state and its run",
+      description: `Where a sender's thread stands, as the trigger reads it for each event: \`none\` (no run to reach: never opened, forgotten ${CONVERSATION_KEPT_MS / 86_400_000} days after its last event or past its ${CONVERSATIONS_KEPT} latest, its run failed or cancelled, or the event that opened it ended with no run), \`opening\` (the event that opens it has not started its run yet: due, or handed to the launch hook's host), or \`open\` (its run, \`run_id\`, takes its events; a completed run is followed up). A client that keeps no state of its own reads the thread's run here, to stop it, say. A conversation the trigger does not keep answers \`none\`; 404 only for an unknown trigger.`,
+      parameters: [TRIGGER_ID, { name: "key", in: "path", required: true, description: "The conversation's key, as the hook's request named it (`conversation`).", schema: { type: "string" } }],
+      responses: {
+        "200": json(closed({
+          key: { type: "string", description: "The conversation's key, as asked." },
+          state: { enum: ["none", "opening", "open"], description: "Where it stands: `none`, `opening` or `open`." },
+          run_id: { type: ["string", "null"], description: "Its run while it is `open`, else null." },
+          last_at: { type: ["string", "null"], format: "date-time", description: "When its last event was written; null for one the trigger does not keep." },
+        }), "The conversation."),
+        ...errors(401, 404, 409, 429, 500),
+      },
       ...TRIGGER_MARK,
     },
   },

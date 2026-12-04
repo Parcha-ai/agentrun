@@ -3832,6 +3832,14 @@ export type GetSuggestionResponse = {
   };
 };
 
+/** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
+export type GetTriggerConversationResponse = {
+  key: string;
+  state: "none" | "opening" | "open";
+  run_id: string | null;
+  last_at: string | null;
+};
+
 /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
 export type GetTriggerFiringResponse = {
   key: string;
@@ -8177,6 +8185,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTriggerFiring: {"method":"GET","path":"/triggers/{trigger_id}/firings/{firing_id}","pathParams":["trigger_id","firing_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceArchil: {"method":"GET","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   gitHubCallback: {"method":"GET","path":"/integrations/github/callback","pathParams":[],"multiSegment":[],"query":["code","state"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
@@ -8513,6 +8522,8 @@ export function resources(call: Call) {
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
+      /** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
+      getTriggerConversation: (triggerId: string, key: string, options?: RequestOptions): Promise<GetTriggerConversationResponse> => call("getTriggerConversation", [triggerId, key], undefined, undefined, options),
       /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
       getTriggerFiring: (triggerId: string, firingId: string, options?: RequestOptions): Promise<GetTriggerFiringResponse> => call("getTriggerFiring", [triggerId, firingId], undefined, undefined, options),
       /** Whether run folders are on Archil disks (Mode 2), the settings, and whether its keys are saved (GET /workspace/archil). */

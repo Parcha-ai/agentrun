@@ -769,6 +769,12 @@ Route: `GET /suggestions/{suggestion_id}`.
 
 - `--name STRING` (string): The agent's name a create would be sent (`POST .../create` `name`): `files` are rendered with it, as the create pushes them. 422 when it is not 3 to 60 characters.
 
+### `agentrun local get-trigger-conversation TRIGGER_ID KEY`
+
+One conversation of a webhook trigger with `conversation`, by its key: its state and its run.
+
+Route: `GET /triggers/{trigger_id}/conversations/{key}`.
+
 ### `agentrun local get-trigger-firing TRIGGER_ID FIRING_ID`
 
 One firing of the trigger, by its key: its run once started.

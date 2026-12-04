@@ -3981,9 +3981,16 @@ for one that starts a run until that run has started. A client reads it then fro
 `GET /v2/triggers/{trigger_id}/firings/{firing_key}`, the one firing by its key, readable with a token and scoped to the
 workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active, and
 past it a thread's first event waits due, as does an event that would open a completed run again. A thread's later
-events received while its first still waits wait behind it and reach the run it starts. The trigger keeps a thread 30
-days after its last event, and its 1,000 latest threads: past either, the thread's next event that opens starts a new
-run. A trigger moved to another agent forgets its threads.
+events received while its first still waits (due, or handed to the launch hook's host, which has not started its run)
+wait behind it and reach the run it starts. If the first ends with no run (it failed, or its host released it), the
+next waiting event that opens starts the thread's run in its place, and one that does not is `skipped`. The trigger
+keeps a thread 30 days after its last event, and its 1,000 latest threads: past either, the thread's next event that
+opens starts a new run. A trigger moved to another agent forgets its threads.
+
+`GET /v2/triggers/{trigger_id}/conversations/{key}` reads a thread as the trigger does: `{key, state, run_id, last_at}`,
+`state` being `none` (no run to reach), `opening` (its first event has not started its run yet) or `open` (`run_id`
+takes its events). A thread the trigger does not keep reads `none`, so a client keeps no thread state of its own: it
+asks here for the run to stop, say. It is token-readable and scoped to the workspace as the firing read is.
 
 ### Composio triggers
 

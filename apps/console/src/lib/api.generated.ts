@@ -4614,6 +4614,15 @@ export interface operations {
       note?: string;
     };
   };
+  getTriggerConversation: {
+    body: never;
+    answer: {
+      key: string;
+      state: "none" | "opening" | "open";
+      run_id: string | null;
+      last_at: string | null;
+    };
+  };
   getTriggerFiring: {
     body: never;
     answer: {

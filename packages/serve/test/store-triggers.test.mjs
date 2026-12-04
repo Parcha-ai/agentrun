@@ -95,11 +95,11 @@ test("a trigger's conversations: kept with their run, last written only forward,
   const t0 = clock.now;
   assert.equal(await store.triggers.conversation("trg-1", "C1:1.1"), undefined, "none yet");
   await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", runId: "run-1", at: t0 });
-  assert.deepEqual(await store.triggers.conversation("trg-1", "C1:1.1"), { triggerId: "trg-1", key: "C1:1.1", runId: "run-1", createdAt: t0, lastAt: t0 });
+  assert.deepEqual(await store.triggers.conversation("trg-1", "C1:1.1"), { triggerId: "trg-1", key: "C1:1.1", runId: "run-1", opener: null, createdAt: t0, lastAt: t0 });
   // A later write moves last_at on and keeps the run; an earlier one moves nothing back; a run named replaces it.
   await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", at: t0 + 5_000 });
   await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", at: t0 + 1_000 });
-  assert.deepEqual(await store.triggers.conversation("trg-1", "C1:1.1"), { triggerId: "trg-1", key: "C1:1.1", runId: "run-1", createdAt: t0, lastAt: t0 + 5_000 });
+  assert.deepEqual(await store.triggers.conversation("trg-1", "C1:1.1"), { triggerId: "trg-1", key: "C1:1.1", runId: "run-1", opener: null, createdAt: t0, lastAt: t0 + 5_000 });
   await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", runId: "run-2", at: t0 + 6_000 });
   assert.equal((await store.triggers.conversation("trg-1", "C1:1.1")).runId, "run-2");
   // A trigger the store does not hold keeps nothing.
@@ -136,4 +136,47 @@ test("a conversation's firing keeps its run as the conversation's in the write t
   const next = await store.triggers.firing("trg-1", "k-next");
   assert.deepEqual([next.status, next.runId, (await store.runs.get("run-1")).state], ["sent", "run-1", "running"]);
   assert.equal((await store.commands("run-1", 0)).filter((row) => row.kind === "steer").length, 1);
+});
+
+test("a conversation's opener: recorded with its firing only on the row as read, else ConversationMoved and nothing written; taken over only on the row as read; cleared by the write that starts its run, whichever door starts it, never by another firing's start", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  const at = clock.now;
+  const due = (key, conversation) => ({ key, by: "webhook", nominalAt: at, status: "due", attrs: { conversation } });
+  // No row: the opener is recorded with its row naming it, in one write.
+  await store.triggers.record("trg-1", [due("k-a", "C1")], { conversation: { key: "C1", was: null, opener: "k-a", at } });
+  assert.deepEqual(await store.triggers.conversation("trg-1", "C1"), { triggerId: "trg-1", key: "C1", runId: null, opener: "k-a", createdAt: at, lastAt: at });
+  // A second event that read no row: refused whole, its firing not recorded.
+  await assert.rejects(store.triggers.record("trg-1", [due("k-b", "C1")], { conversation: { key: "C1", was: null, opener: "k-b", at } }), (error) => error instanceof stored.ConversationMoved && error.key === "C1");
+  assert.equal(await store.triggers.firing("trg-1", "k-b"), undefined, "nothing recorded");
+  assert.equal((await store.triggers.conversation("trg-1", "C1")).opener, "k-a");
+  // The same key again is its one firing: no claim is read, nothing moves.
+  assert.deepEqual(await store.triggers.record("trg-1", [due("k-a", "C1")], { conversation: { key: "C1", was: null, opener: "k-a", at } }), { created: [false] });
+  // A takeover holds only on the row as read.
+  assert.equal(await store.triggers.claimConversation("trg-1", { key: "C1", was: null, opener: "k-b", at: at + 1 }), false);
+  assert.equal(await store.triggers.claimConversation("trg-1", { key: "C1", was: { runId: null, opener: "k-a" }, opener: "k-c", at: at + 1 }), true);
+  assert.deepEqual([(await store.triggers.conversation("trg-1", "C1")).opener, (await store.triggers.conversation("trg-1", "C1")).lastAt], ["k-c", at + 1]);
+  // k-a's run starting (a late start of the firing it gave its place up for) leaves k-c the opener.
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-a", by: "webhook", nominalAt: at }, { id: "run-a", agentId: "agent-1", revisionId: "rev-1" });
+  assert.deepEqual([(await store.triggers.conversation("trg-1", "C1")).runId, (await store.triggers.conversation("trg-1", "C1")).opener], [null, "k-c"]);
+  // The opener's own start (here through settle, as a host's run found under its key is) sets the run and clears it.
+  await store.triggers.record("trg-1", [due("k-c", "C1")]);
+  await store.runs.create({ id: "run-c", agentId: "agent-1", revisionId: "rev-1" });
+  await store.triggers.settle("trg-1", "k-c", { status: "started", runId: "run-c", from: "due" });
+  assert.deepEqual([(await store.triggers.conversation("trg-1", "C1")).runId, (await store.triggers.conversation("trg-1", "C1")).opener], ["run-c", null]);
+  // Its run failed: the next opener reopens it on the row as read, the run gone from the row until its start.
+  await store.triggers.record("trg-1", [due("k-d", "C1")], { conversation: { key: "C1", was: { runId: "run-c", opener: null }, opener: "k-d", at: at + 2 } });
+  assert.deepEqual([(await store.triggers.conversation("trg-1", "C1")).runId, (await store.triggers.conversation("trg-1", "C1")).opener], [null, "k-d"]);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-d", by: "webhook", nominalAt: at }, { id: "run-d", agentId: "agent-1", revisionId: "rev-1" });
+  assert.deepEqual([(await store.triggers.conversation("trg-1", "C1")).runId, (await store.triggers.conversation("trg-1", "C1")).opener], ["run-d", null]);
+  // A claim with no opener checks the row and writes nothing: an event that may not open one, skipped on the row as read.
+  await assert.rejects(store.triggers.record("trg-1", [{ key: "k-e", by: "webhook", nominalAt: at, status: "skipped", reason: "no conversation" }], { conversation: { key: "C1", was: null, at } }), stored.ConversationMoved);
+  await store.triggers.record("trg-1", [{ key: "k-e", by: "webhook", nominalAt: at, status: "skipped", reason: "no conversation" }], { conversation: { key: "C2", was: null, at } });
+  assert.equal(await store.triggers.conversation("trg-1", "C2"), undefined);
+  // A kept run clears an opener; a keep with no run leaves it.
+  await store.triggers.claimConversation("trg-1", { key: "C3", was: null, opener: "k-f", at });
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "C3", at: at + 3 });
+  assert.equal((await store.triggers.conversation("trg-1", "C3")).opener, "k-f");
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "C3", runId: "run-d", at: at + 4 });
+  assert.deepEqual([(await store.triggers.conversation("trg-1", "C3")).runId, (await store.triggers.conversation("trg-1", "C3")).opener], ["run-d", null]);
 });

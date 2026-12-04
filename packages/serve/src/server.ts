@@ -1001,6 +1001,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/fire$/, name: "fireTrigger" },
   { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings$/, name: "listTriggerFirings" },
   { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)$/, name: "getTriggerFiring" },
+  { method: "GET", pattern: /^\/triggers\/([^/]+)\/conversations\/([^/]+)$/, name: "getTriggerConversation" },
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)\/release$/, name: "releaseTriggerFiring" },
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "rotateTriggerSecret" },
   { method: "GET", pattern: /^\/templates$/, name: "listTemplates" },
@@ -7874,6 +7875,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await triggers.firings(id));
       case "getTriggerFiring":
         return send(res, 200, await triggers.firing(id, decodeURIComponent(second!)));
+      case "getTriggerConversation":
+        return send(res, 200, await triggers.conversation(id, decodeURIComponent(second!)));
       case "releaseTriggerFiring":
         // The launch hook's host took the firing and will start no run for it: failed now, its trigger's room free. Its
         // words are kept and sent on (trigger.failed) as any stored string is, cut of every secret the server holds.
