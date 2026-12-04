@@ -116,6 +116,23 @@ function daemonAt(path: string): { daemon: Buffer; sha256: string } {
 	return read;
 }
 
+/**
+ * A pause that ends early when signal aborts, never rejects, and holds no process open (its timer unref'd): the
+ * listing's check after create answers (#untilListed), which no caller's signal stops, never keeps a script running.
+ */
+const idle = (ms: number, signal: AbortSignal) =>
+	new Promise<void>((done) => {
+		const timer = setTimeout(finish, ms);
+		timer.unref();
+		function finish() {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", finish);
+			done();
+		}
+		if (signal.aborted) finish();
+		else signal.addEventListener("abort", finish, { once: true });
+	});
+
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
 const SEED_MARGIN_MS = 20_000;
 
@@ -909,7 +926,7 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
-		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+		return this.#answer(spec, ref, made, prepared.value, given, wire);
 	}
 
 	/**
@@ -987,15 +1004,15 @@ export class HostedProvider implements ComputerProvider {
 			return this.#abandon(ref, prepared.error, signal);
 		}
 		if (!settled.ok) return this.#abandon(ref, settled.error, signal, true);
-		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+		return this.#answer(spec, ref, made, prepared.value, given, wire);
 	}
 
 	/**
 	 * A create's answer once its machine passed and no other of its request is kept: the listing's check started, the
 	 * tripwire read once its probe ends, and the image baked for the creates after it.
 	 */
-	#answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined, signal?: AbortSignal): Result<CreatedComputer> {
-		this.#checkListed(ref, made.labels, signal, nameAsk(this.host, spec));
+	#answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined): Result<CreatedComputer> {
+		this.#checkListed(ref, made.labels, nameAsk(this.host, spec));
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
 		// Once this computer answers, never in its way: the image baked for the creates after it.
 		// Nothing of the bake's is create's failure, which has answered: a throw ends the bake there.
@@ -2161,7 +2178,8 @@ export class HostedProvider implements ComputerProvider {
 	 * (and on every poll between): a listing that showed it once and then not starts over. The polls are 150 ms apart at
 	 * first, the pause doubling up to pollMs, so a vendor slow to list costs a few calls. One not settled by listedMs is
 	 * read by its id (#unlisted). The check stops, with nothing said, once release or a failed tripwire lets the computer
-	 * go (#unkeep), or create's signal aborts.
+	 * go (#unkeep). Create's signal never stops it: a caller that aborts as create answers must not end the one read that
+	 * settles a racing instance's machine listed after the last convergence. Its pauses hold no process open.
 	 *
 	 * create no longer waits for the listing, so two instances' creates of one request can each answer its own machine
 	 * before the listing shows either. The check holds convergence's rule in their place: a poll that lists another machine
@@ -2169,12 +2187,11 @@ export class HostedProvider implements ComputerProvider {
 	 * not the one kept, it was deleted, and its request ends as at listedMs (#lost). A poll whose settling failed never
 	 * counts as one that showed it, so the check does not end with two machines listed.
 	 */
-	#checkListed(ref: ComputerRef, labels: Record<string, string>, signal?: AbortSignal, also?: Record<string, string>): void {
+	#checkListed(ref: ComputerRef, labels: Record<string, string>, also?: Record<string, string>): void {
 		this.#keptUnlisted.set(ref.name, { id: ref.id, labels: { ...labels } });
 		const stop = new AbortController();
 		this.#listing.set(ref.id, stop);
-		const stopped = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
-		void this.#untilListed(ref, stopped, also)
+		void this.#untilListed(ref, stop.signal, also)
 			// Nothing of the check's is create's failure, which has answered: a throw ends the check there.
 			.catch(() => {})
 			.finally(() => {
@@ -2210,7 +2227,7 @@ export class HostedProvider implements ComputerProvider {
 				return;
 			}
 			if (Date.now() >= until) return this.#unlisted(ref, { ...seen, ms: Date.now() - began }, signal);
-			await pause(Math.min(delay, until - Date.now()), signal);
+			await idle(Math.min(delay, until - Date.now()), signal);
 			if (signal.aborted) return;
 		}
 	}
