@@ -10,6 +10,10 @@
 //    written out, and a call to a tool whose schema holds one that says anything is checked against the original schema
 //    by the adapter before it runs (needsArgumentCheck), so a call that breaks what the model was not shown is refused,
 //    unrun. A schema that check cannot compile is refused with the shapes above.
+//  - Two shapes Codex changes are OFFERED to it in a form of the same meaning that it carries (codexOffered): an array
+//    with no `items` (Codex makes it an array of strings) is given `items: {}`, and a position with no `type` (Codex
+//    forwards it `{}`, its description lost, or types it from its keywords: `maximum` a number, `format` a string,
+//    `properties` an object) is given every JSON type. The host's schema is unchanged; only Codex's copy is.
 
 import { toolArgumentCheckProblem } from "@parcha/agentrun-kernel";
 
@@ -168,27 +172,59 @@ export function describeDropped(schema: unknown): string[] {
   return lines.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, line]) => line);
 }
 
+/** Every JSON type, the `type` a position with none is given in Codex's copy (integer is in number). */
+const ANY_TYPE: readonly string[] = Object.freeze(["string", "number", "boolean", "object", "array", "null"]);
+/** Keywords that give a position with no `type` its type from their own schemas or values: Codex carries such a position
+ *  as it is (an enum or const it types itself, and the check refuses where that mistypes it). */
+const TYPED_BY: readonly string[] = Object.freeze(["anyOf", "oneOf", "allOf", "$ref", "enum", "const"]);
+
+/** `schema` as the adapter offers it to Codex, a copy of the same meaning in the form Codex 0.164.0 carries unchanged
+ *  (measured on the pinned binary, test/fixtures/schema-column.json):
+ *  - a position with no `type`, any keyword and none of TYPED_BY is given every JSON type (ANY_TYPE). Codex forwards
+ *    such a position `{}` and drops its description, or types it from its keywords (`maximum`, `multipleOf`,
+ *    `exclusiveMinimum`: number; `format`: string; `properties`, `required`, `additionalProperties`: object; `items`:
+ *    array), a narrower value than the schema allows. A list of types it carries whole, with the description.
+ *  - an array position (its `type` is or lists "array") with no `items` and no `prefixItems` is given `items: {}`. Codex
+ *    gives it `items: { "type": "string" }`, an array of strings; `items: {}` it carries as it is.
+ *  `{}` is left as it is: Codex carries it. The schema passed in is not changed, and is itself the answer when no position
+ *  needs either. */
+export function codexOffered<T>(schema: T): T {
+  if (!positions(schema).some(({ node }) => untyped(node) || itemless(node))) return schema;
+  const copy = structuredClone(schema);
+  for (const { node } of positions(copy)) {
+    if (untyped(node)) node.type = [...ANY_TYPE];
+    if (itemless(node)) node.items = {};
+  }
+  return copy;
+}
+
+/** The types a position's `type` names: one, a list, or none. */
+const typesOf = (node: Record<string, unknown>): unknown[] => (typeof node.type === "string" ? [node.type] : Array.isArray(node.type) ? node.type : []);
+/** A position with no `type`, a keyword, and none of TYPED_BY: codexOffered gives it every JSON type. */
+const untyped = (node: Record<string, unknown>): boolean => node.type === undefined && Object.keys(node).length > 0 && !TYPED_BY.some((key) => key in node);
+/** An array position with no `items` and no `prefixItems`: codexOffered gives it `items: {}`. */
+const itemless = (node: Record<string, unknown>): boolean => typesOf(node).includes("array") && node.items === undefined && node.prefixItems === undefined;
+
 /** The description Codex forwards for a tool: its own, then the described constraints under one heading. */
 export function describedDescription(description: string, schema: unknown): string {
   const lines = describeDropped(schema);
   return lines.length ? `${description}\n\n${DESCRIBED_HEADING}\n${lines.map((l) => `- ${l}`).join("\n")}` : description;
 }
 
-/** `schema` as Codex forwards it, once its strippable keywords are gone: the original less the described keywords, a position
- *  left empty typed `{ "type": "string" }` and an object position with no `properties` given `properties: {}`, as measured.
- *  For tests, and the recorded column. */
+/** `schema` as Codex forwards it, offered as codexOffered offers it: the copy less the described keywords, and a position
+ *  that may be an object (its `type` is or lists "object") with no `properties` given `properties: {}`, as measured. For
+ *  tests, and the recorded column. */
 export function stripDescribed(schema: unknown): unknown {
-  const copy = structuredClone(schema);
+  const offered = codexOffered(schema);
+  const copy = offered === schema ? structuredClone(schema) : offered;
   for (const { node } of positions(copy)) {
-    let stripped = false;
     // A keyword Codex drops whole leaves the node's type as it was (measured: an untyped node is forwarded `{}`).
     for (const key of DROPPED_WHOLE) delete node[key];
-    for (const key of [...CODEX_DESCRIBED_KEYWORDS, ...NOISE]) if (key in node) { delete node[key]; stripped = true; }
+    for (const key of [...CODEX_DESCRIBED_KEYWORDS, ...NOISE]) delete node[key];
     // A const is an enum of one; an enum or const with no type is typed string (strings only: the others are refused).
     if (node.const !== undefined) { node.enum = [node.const]; delete node.const; }
     if (Array.isArray(node.enum) && node.type === undefined) node.type = "string";
-    if (stripped && Object.keys(node).length === 0) node.type = "string";
-    if (node.type === "object" && node.properties === undefined) node.properties = {};
+    if (typesOf(node).includes("object") && node.properties === undefined) node.properties = {};
   }
   return copy;
 }
