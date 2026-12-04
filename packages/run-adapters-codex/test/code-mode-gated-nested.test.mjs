@@ -2,7 +2,7 @@
 // asked, as a `never` call is without one: the `exec` line is the call's origin in the log (a nested call, under Codex's
 // own `exec-<uuid>`, never has a line of its own), so a park finds it and a resume settles the call from its tie. The
 // call is never held waiting for a line of its own, which no nested call gets: the harness's barrier is for the model's
-// own calls. The stand-in app-server (fake-app-server.mjs) with its model the provider's, behind the real model proxy: no
+// own calls. The tie itself is written before the gate is asked, so a park keeps it. The stand-in app-server (fake-app-server.mjs) with its model the provider's, behind the real model proxy: no
 // binary, no key, no network.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -48,7 +48,8 @@ for (const replay of ['safe', 'never']) {
     const store = memorySessionStore();
     const gated = [];
     const gate = async (call) => {
-      gated.push({ callId: call.callId, execInLog: JSON.stringify(await store.read('s1')).includes('call_exec_1') });
+      const records = JSON.stringify(await store.read('s1'));
+      gated.push({ callId: call.callId, execInLog: records.includes('call_exec_1'), tieInLog: records.includes(call.callId) });
       return 'allow';
     };
     const models = { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} };
@@ -61,6 +62,9 @@ for (const replay of ['safe', 'never']) {
     for (const g of gated) {
       assert.match(g.callId, /^exec-/, "Codex's own id for the nested call");
       assert.equal(g.execInLog, true, "its script's line was in the session's records when the gate was asked");
+      // A park seals the log when the gate parks: the call's tie (its id, its script, its arguments) must be in it already,
+      // or a resume has the script's line and not the call to finish.
+      assert.equal(g.tieInLog, true, "the call's tie to its script was in the session's records when the gate was asked");
     }
     const waited = logs.filter((l) => /not in the log|untied/.test(l.message));
     assert.deepEqual(waited, [], `no call waited for a line of its own: ${JSON.stringify(waited)}`);

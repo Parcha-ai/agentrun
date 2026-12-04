@@ -388,6 +388,10 @@ export function codeMode(deps: CodeModeDeps) {
             }
             // Never the unwatched-answer marker: a call tied to no known exec is journaled with none.
             journal.append(NESTED_STREAM, { callId, exec: exec === undefined || exec === UNWATCHED ? null : exec, since: openTurn(ctx.state())?.since ?? -1, tool: String(p.tool), args: p.arguments ?? {} } satisfies Tie);
+            // The tie is in the log before the call goes on to the host's gate or runs: a park seals the log, and a resume
+            // finishes a parked call only from its tie (the harness's barrier, which flushes a call of the model's own, is
+            // not run for a nested call).
+            if (never || deps.gated) await journal.flush();
           }
           // The harness answers with the result's text; its images follow as `inputImage` items, which Codex 0.164's
           // dynamic tool output takes (DynamicToolCallResponse.contentItems, its app-server schema), each a data: URL.
