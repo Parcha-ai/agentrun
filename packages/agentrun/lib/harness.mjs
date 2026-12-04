@@ -1,6 +1,7 @@
-// `agentrun harness install goose|cursor|agy|antigravity` and `agentrun harness install --recipe FILE`: the harness its owner
-// installs, never a run (Goose; Cursor, on the owner's own Cursor API key; agy, Antigravity's CLI on the server's model
-// gateway; Google Antigravity, by the recipe AgentRun ships; or an ACP agent a recipe file names: HARNESS.md#a-recipe). The server installed with this command does it (agentrun-serve install-harness), as it runs
+// `agentrun harness install HARNESS` and `agentrun harness install --recipe FILE`: the harness its owner installs, never a
+// run (by a name the installed server installs, which it lists itself: Goose; Cursor, on the owner's own Cursor API key;
+// agy, Antigravity's CLI on the server's model gateway; Google Antigravity, by the recipe AgentRun ships; or an ACP agent
+// a recipe file names: HARNESS.md#a-recipe). The server installed with this command does it (agentrun-serve install-harness), as it runs
 // validate-template: the pinned archive downloaded, its sha256 checked, unpacked into DATA/harnesses/<id>, the binary's
 // sha256 checked (for Cursor, every file's too; for a recipe that pins none, the first one recorded), then put in place
 // read-only. DATA is this command's (~/.agentrun unless --data names one), the store `npx @parcha/agentrun` starts the
@@ -14,9 +15,6 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-
-/** The harnesses this command installs by name: antigravity by the recipe AgentRun ships (the ACP package's). */
-const INSTALLABLE = ["goose", "cursor", "agy", "antigravity"];
 
 /** A variable named like a credential (a KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL(S) segment). */
 const KEY_NAMED = /(?:^|_)(?:KEY|TOKEN|TOKENS|SECRET|PASSWORD|CREDENTIALS?)(?:_|$)/i;
@@ -37,9 +35,9 @@ export const HARNESS_INSTALL = {
   command: ["harness", "install"],
   pathParams: ["harness"],
   argsOptional: true,
-  summary: "Install a harness AgentRun runs only once its owner installs it (goose, cursor, agy, antigravity, or a recipe file's), then restart AgentRun",
+  summary: "Install a harness AgentRun runs only once its owner installs it (by a name its server installs, or a recipe file's), then restart AgentRun",
   help: [
-    ["HARNESS", `the harness: ${INSTALLABLE.join(", ")}. Its pinned release is downloaded and checked by sha256 into DATA/harnesses/HARNESS; run again, it downloads nothing`],
+    ["HARNESS", "the harness, by a name the installed server installs (with no HARNESS, this names them). Its pinned release is downloaded and checked by sha256 into DATA/harnesses/HARNESS; run again, it downloads nothing"],
     ["--recipe FILE", "in place of HARNESS: a recipe file (HARNESS.md#a-recipe), checked against its five rules before anything is downloaded; a recipe AgentRun ships by its name (antigravity), unless a file of that name is here (./NAME names it)"],
     ["--data DIR", "the data directory of the AgentRun it is for (default ~/.agentrun, where npx @parcha/agentrun keeps it)"],
   ],
@@ -47,14 +45,25 @@ export const HARNESS_INSTALL = {
   async run({ values, args, env, cli }) {
     const [name] = args;
     if (values.recipe !== undefined && name !== undefined) throw cli.fail(2, "agentrun harness install takes a harness's name or --recipe FILE, not both.");
-    if (values.recipe === undefined && !INSTALLABLE.includes(name)) throw cli.fail(2, `agentrun harness install installs ${INSTALLABLE.join(", ")} or a recipe file (--recipe FILE), not ${name ?? "nothing"}: claude-agent and codex install on first use, and pi and opencode come with AgentRun.`);
     const launcher = await launcherOf(cli, "installs a harness");
-    // No key reaches the install: every variable named like one is left out of its environment.
-    const keyless = Object.fromEntries(Object.entries(env).filter(([key]) => !KEY_NAMED.test(key)));
-    const which = values.recipe === undefined ? [name] : ["--recipe", values.recipe];
-    return spawnSync(launcher, ["install-harness", ...which, "--data", dataOf(values, env)], { stdio: "inherit", env: keyless }).status ?? 1;
+    return installHarness({ launcher, name, recipe: values.recipe, data: dataOf(values, env), env, fail: cli.fail });
   },
 };
+
+/** `agentrun harness install` on the installed server `launcher`: a name it does not install is refused here, by the
+ *  list the server prints (agentrun-serve install-harness --list), so this command keeps no list of its own and names
+ *  what its server installs. A server too old to list them is handed the name, and refuses it itself. No key reaches
+ *  either: every variable named like one is left out of their environment. The install's exit status. */
+export function installHarness({ launcher, name, recipe, data, env, fail }) {
+  const keyless = Object.fromEntries(Object.entries(env).filter(([key]) => !KEY_NAMED.test(key)));
+  if (recipe === undefined) {
+    const listed = spawnSync(launcher, ["install-harness", "--list"], { encoding: "utf8", env: keyless });
+    const installable = listed.status === 0 ? listed.stdout.split("\n").filter(Boolean) : undefined;
+    if (installable && !installable.includes(name)) throw fail(2, `agentrun harness install installs ${installable.join(", ")} or a recipe file (--recipe FILE), not ${name ?? "nothing"}: claude-agent and codex install on first use, and pi and opencode come with AgentRun.`);
+  }
+  const which = recipe !== undefined ? ["--recipe", recipe] : name === undefined ? [] : [name];
+  return spawnSync(launcher, ["install-harness", ...which, "--data", data], { stdio: "inherit", env: keyless }).status ?? 1;
+}
 
 export const HARNESS_SIGN_IN = {
   command: ["harness", "sign-in"],
