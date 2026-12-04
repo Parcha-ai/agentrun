@@ -35,15 +35,19 @@ const isTier = (value: string): value is typeof TIERS[number] => (TIERS as reado
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The schemas the node at `path` names its out among: its workflow's, the child's for a node inside a workflow node's
- *  child workflow (whose own out is its parent's). */
-function schemasAround(doc: WorkflowDocument, path: string): string[] {
-  let workflow: unknown = doc;
-  for (let where = locate(doc, path); where; where = locate(doc, where.parentPath)) {
-    if (where.slot === "workflow/root") { workflow = nodeAt(doc, where.parentPath)?.workflow; break; }
-  }
-  return isObject(workflow) && isObject(workflow.schemas) ? Object.keys(workflow.schemas) : [];
+/** The scope whose schemas the node at `path` names its out among, as setSchema and schemaUsers take it: "" for the
+ *  document's, or the path of the workflow node whose child holds the node (a workflow node's own out is its
+ *  parent's). */
+export function schemaScope(doc: WorkflowDocument, path: string): string {
+  for (let where = locate(doc, path); where; where = locate(doc, where.parentPath)) if (where.slot === "workflow/root") return where.parentPath;
+  return "";
 }
+/** The schemas of a scope, by id. */
+export function schemasOf(doc: WorkflowDocument, scope: string): Record<string, unknown> {
+  const workflow = scope === "" ? doc : nodeAt(doc, scope)?.workflow;
+  return isObject(workflow) && isObject(workflow.schemas) ? workflow.schemas : {};
+}
+const schemasAround = (doc: WorkflowDocument, path: string): string[] => Object.keys(schemasOf(doc, schemaScope(doc, path)));
 
 /** The choices of `field` of the node at `path`, valued `value`, or undefined for a field the form keeps plain, one with
  *  nothing to choose among. A value the document holds that the set lacks is kept among them, and so is one the server
@@ -132,4 +136,11 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
 export function judgedBranches(doc: WorkflowDocument, path: string): string[] | undefined {
   const node = workflowGraph(doc).nodes.find((entry) => entry.path === path);
   return node?.kind === "route" ? node.questions?.find((question) => question.id === "branch")?.options : undefined;
+}
+
+/** Whether the node at `path` asks its out schema's properties as questions (a judge, a sift), as the DSL's graph reads
+ *  its decision. */
+export function asksOutQuestions(doc: WorkflowDocument, path: string): boolean {
+  const node = workflowGraph(doc).nodes.find((entry) => entry.path === path);
+  return node?.questions !== undefined && typeof nodeAt(doc, path)?.out === "string";
 }

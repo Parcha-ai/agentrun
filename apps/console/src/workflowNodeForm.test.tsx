@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { EditError, editableFields, insert, rename, setBranchCriteria, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, insert, rename, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
   const edit = await actual<typeof import("@dsl/edit")>();
@@ -798,6 +798,82 @@ describe("NodeForm, a judged route's branches", () => {
     const host = mount(allKinds, ROUTE, { readOnly: true });
     expect(host.querySelector("[data-branch-criteria] textarea")).toBeNull();
     expect(host.querySelector('[data-branch="quick"]')!.textContent).toContain("It is plain.");
+  });
+});
+
+describe("NodeForm, the schema a node owns", () => {
+  const JUDGE = "/root/steps/4";
+  const CHECK = {
+    type: "object", additionalProperties: false, required: ["real", "tone", "grade"],
+    properties: {
+      real: { type: "boolean", description: "Is it real?" },
+      tone: { type: "string", enum: ["calm", "angry"], description: "What is its tone?", criteria: { angry: "It shouts." } },
+      grade: { type: "integer", description: "How good is it?", criteria: ["Poor.", "Good."] },
+    },
+  };
+  const owned = setField(setSchema(allKinds, "Check", CHECK).doc, JUDGE, "out", "Check").doc;
+  const schemaOf = (doc: WorkflowDocument, id: string) => (doc.schemas as Record<string, Record<string, unknown>>)[id]!;
+  const control = (host: Element, label: string) => host.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[data-schema] [aria-label="${label}"]`)!;
+  const button = (host: Element, label: string) => [...host.querySelectorAll<HTMLButtonElement>("[data-schema] button")].find((b) => b.textContent === label || b.getAttribute("aria-label") === label)!;
+  const click = async (target: HTMLElement) => { await act(async () => { target.click(); }); };
+  /** The edit each change makes: setSchema with the schema as it should then be. */
+  const expectSchema = (onDoc: ReturnType<typeof vi.fn<Edit>>, call: number, before: WorkflowDocument, schema: Record<string, unknown>) => {
+    const expected = setSchema(before, "Check", schema);
+    expect(onDoc.mock.calls[call]).toEqual([expected.doc, expected]);
+    return expected.doc;
+  };
+  it("edits a judge's own question schema as its questions: instructions, options and their criteria, levels", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(owned, JUDGE, { onDoc });
+    const section = host.querySelector('[data-schema="Check"]')!;
+    expect([...section.querySelectorAll("[data-question]")].map((q) => q.getAttribute("data-question"))).toEqual(["real", "tone", "grade"]);
+    await type(control(host, "real instructions"), "Does it name a real thing?");
+    await leave(control(host, "real instructions"));
+    let doc = expectSchema(onDoc, 0, owned, { ...CHECK, properties: { ...CHECK.properties, real: { type: "boolean", description: "Does it name a real thing?" } } });
+    await type(control(host, "real criteria · yes"), "A record of it exists.");
+    await leave(control(host, "real criteria · yes"));
+    doc = expectSchema(onDoc, 1, doc, { ...schemaOf(doc, "Check"), properties: { ...(schemaOf(doc, "Check").properties as object), real: { type: "boolean", description: "Does it name a real thing?", criteria: { true: "A record of it exists." } } } });
+    await click(button(host, "Add an option to tone"));
+    await type(control(host, "tone option 3"), "flat");
+    await leave(control(host, "tone option 3"));
+    const tone = { type: "string", enum: ["calm", "angry", "flat"], description: "What is its tone?", criteria: { angry: "It shouts." } };
+    doc = expectSchema(onDoc, 2, doc, { ...schemaOf(doc, "Check"), properties: { ...(schemaOf(doc, "Check").properties as object), tone } });
+    await type(control(host, "grade level 1"), "Good enough.");
+    await leave(control(host, "grade level 1"));
+    expectSchema(onDoc, 3, doc, { ...schemaOf(doc, "Check"), properties: { ...(schemaOf(doc, "Check").properties as object), grade: { type: "integer", description: "How good is it?", criteria: ["Poor.", "Good enough."] } } });
+  });
+  it("renames, adds and removes a question, its place among the required ones following", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(owned, JUDGE, { onDoc });
+    await type(control(host, "question tone"), "mood");
+    await enter(control(host, "question tone"));
+    let doc = expectSchema(onDoc, 0, owned, { ...CHECK, required: ["real", "mood", "grade"], properties: { real: CHECK.properties.real, mood: CHECK.properties.tone, grade: CHECK.properties.grade } });
+    await click(button(host, "Remove grade"));
+    doc = expectSchema(onDoc, 1, doc, { ...CHECK, required: ["real", "mood"], properties: { real: CHECK.properties.real, mood: CHECK.properties.tone } });
+    await click(button(host, "Add a question"));
+    expectSchema(onDoc, 2, doc, { ...CHECK, required: ["real", "mood", "question"], properties: { real: CHECK.properties.real, mood: CHECK.properties.tone, question: { type: "boolean" } } });
+    expect(host.querySelector('[data-schema] [data-problems]')!.textContent).toContain("a question needs a description");
+  });
+  it("edits a schema of another kind as JSON, and refuses text that is not JSON", async () => {
+    const onDoc = vi.fn<Edit>();
+    const path = "/root/steps/9/branches/0";
+    const host = mount(allKinds, path, { onDoc });
+    const json = control(host, "Schema Found");
+    expect(JSON.parse(json.value)).toEqual(schemaOf(allKinds, "Found"));
+    await type(json, '{ "type": "object" }');
+    await leave(json);
+    const expected = setSchema(allKinds, "Found", { type: "object" });
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+    await type(control(host, "Schema Found"), "{ type");
+    await leave(control(host, "Schema Found"));
+    expect(host.querySelector('[data-schema] [role="alert"]')!.textContent).toContain("Not JSON");
+    expect(onDoc).toHaveBeenCalledTimes(1);
+  });
+  it("edits no schema another node names too, and says which", () => {
+    const host = mount(allKinds, JUDGE);
+    const section = host.querySelector('[data-schema="Verdict"]')!;
+    expect(section.textContent).toContain("/root/steps/6/out");
+    expect(section.querySelectorAll("input, textarea, button")).toHaveLength(0);
   });
 });
 
