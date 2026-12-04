@@ -20,7 +20,7 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { CAP_CUT, cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -233,8 +233,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   const codeEnd = codeNodeEndOf(summary);
   if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
-  // An answer cut at the model's output limit, as the run's end kept it (EndData.stop): `details.reason` output_limit.
-  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT ? { details: { reason: OUTPUT_LIMIT } } : {}) };
+  // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
+  // `details.reason` output_limit or cap_cut.
+  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
