@@ -14,6 +14,7 @@ import { strictOptions } from "./strict-options.mjs";
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { resolveHarness } = await import("../dist/runner/adapters/index.js");
 const { facts } = await import("@parcha/agentrun-harness-codex/facts");
+const { codexRunsCodeMode } = await import("@parcha/agentrun-harness-codex");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 
 process.env.AGENTRUN_CODEX_STANDIN = "1";
@@ -132,6 +133,8 @@ export const codexSubject = {
   name: "codex through the adapter loop",
   createLoop: (setup) => createAdapterLoop(codexSpec(setup), { restartLimit: MAX_RESTARTS }),
   facts,
+  // Its model is one Codex runs no code mode for (a gateway's own id), so the host's codemode is offered and its cases run.
+  ownCodemode: codexRunsCodeMode(MODEL),
   unsupported: {
     "crash-before-intent-process": "the Codex stand-in runs only under a test runner, and the conformance runner process is none (the in-process crash case covers the point)",
     "crash-after-intent-process": "the Codex stand-in runs only under a test runner, and the conformance runner process is none (the in-process crash case covers the point)",

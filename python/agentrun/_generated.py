@@ -8073,6 +8073,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     quote_id: str
     limits: RunCreateInlineLimits
     cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -8519,6 +8520,7 @@ class PauseRunResponse(TypedDict):
 
 
 class RaiseRunCapBody(TypedDict, total=False):
+    ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
 
@@ -8582,6 +8584,7 @@ class RunCreate(_RunCreateRequired, total=False):
     quote_id: str
     limits: RunCreateLimits
     cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -9447,6 +9450,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    ceiling: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -13906,7 +13910,7 @@ class TriggersResource(Group):
     """client.triggers: one method per operation."""
 
     def create(self, body: CreateTriggerBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateTriggerResponse:
-        """Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers)."""
+        """Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers)."""
         return self._call("createTrigger", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def delete(self, trigger_id: str, *, timeout: float | None = None) -> DeleteTriggerResponse | None:
@@ -13926,7 +13930,7 @@ class TriggersResource(Group):
         return self._call("getTrigger", (trigger_id,), None, None, timeout=timeout)
 
     def list(self, *, timeout: float | None = None) -> ListTriggersResponse:
-        """The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers)."""
+        """The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers)."""
         return self._call("listTriggers", (), None, None, timeout=timeout)
 
     def release_firing(self, trigger_id: str, firing_id: str, body: ReleaseTriggerFiringBody, *, timeout: float | None = None) -> ReleaseTriggerFiringResponse:

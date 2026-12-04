@@ -1012,6 +1012,7 @@ export type RunCreateInline = {
     }>;
   };
   cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1100,6 +1101,7 @@ export type RunCreate = {
     }>;
   };
   cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1280,6 +1282,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    ceiling?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -5529,6 +5532,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;
@@ -6706,7 +6710,7 @@ export type PutToolSettingsResponse = {
   [key: string]: unknown;
 };
 
-/** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+/** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
 export type CreateTriggerBody = {
   name?: string;
   enabled?: boolean;
@@ -7281,7 +7285,7 @@ export type GetTriggerResponse = {
   note?: string;
 };
 
-/** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+/** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
 export type ListTriggersResponse = {
   triggers: Array<{
     id: string;
@@ -8702,7 +8706,7 @@ export function resources(call: Call) {
       save: (body: PutToolSettingsBody, options?: RequestOptions): Promise<PutToolSettingsResponse> => call("putToolSettings", [], body, undefined, options),
     },
     triggers: {
-      /** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+      /** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
       create: (body: CreateTriggerBody, params?: CreateTriggerParams, options?: RequestOptions): Promise<CreateTriggerResponse> => call("createTrigger", [], body, params, options),
       /** Delete a trigger and its firings; the runs it started stay (DELETE /triggers/{trigger_id}). */
       delete: (triggerId: string, options?: RequestOptions): Promise<DeleteTriggerResponse | undefined> => call("deleteTrigger", [triggerId], undefined, undefined, options),
@@ -8712,7 +8716,7 @@ export function resources(call: Call) {
       firings: (triggerId: string, options?: RequestOptions): Promise<ListTriggerFiringsResponse> => call("listTriggerFirings", [triggerId], undefined, undefined, options),
       /** One trigger (GET /triggers/{trigger_id}). */
       get: (triggerId: string, options?: RequestOptions): Promise<GetTriggerResponse> => call("getTrigger", [triggerId], undefined, undefined, options),
-      /** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+      /** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
       list: (options?: RequestOptions): Promise<ListTriggersResponse> => call("listTriggers", [], undefined, undefined, options),
       /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
       releaseFiring: (triggerId: string, firingId: string, body: ReleaseTriggerFiringBody, options?: RequestOptions): Promise<ReleaseTriggerFiringResponse> => call("releaseTriggerFiring", [triggerId, firingId], body, undefined, options),

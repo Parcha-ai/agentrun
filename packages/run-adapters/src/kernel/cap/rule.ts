@@ -5,7 +5,7 @@
 // can see that no path decides without it.
 import { CapRefused } from "./errors.js";
 import { cachedOf, FIT_TOLERANCE, inputBound, mostOutput, outputAsked, outputLeast, pricingOf, requestPrice, STOP_ALLOWANCE_TOKENS, thinkingWithin } from "./price.js";
-import { typicalCost, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
+import { capReachOf, typicalCost, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
 import { allowanceRefusal, noCeiling, noPrice, noToolPrice, paidRefusal, roomLeftUsd, roomRefusal, unknownHeld, unknownSpend, unmeasured } from "./words.js";
 import type { AllowanceRoom, ModelCapRequest, ToolCapRequest } from "./types.js";
 
@@ -135,8 +135,9 @@ export function requestFigures(request: ModelCapRequest): { leastUsd: number; st
 }
 
 /** What the wrap-up reads: the cap, spend and holds as admission counts them, the run's own priced answers on the
- *  request's model, and whether it was told. */
-export type NoteState = { capUsd: number | undefined; spentUsd: number | null; heldUsd: number; costs: readonly number[]; told: boolean };
+ *  request's model, and whether it was told; and its host's ceiling, where it has one (capReachOf: what is left is
+ *  counted against the higher of the two). */
+export type NoteState = { capUsd: number | undefined; spentUsd: number | null; heldUsd: number; costs: readonly number[]; told: boolean; ceilingUsd?: number | undefined };
 
 /** The wrap-up for `request`, the run's next main-model request measured before the note is placed: due under three times
  *  the typical cost (step 0: its input and a 4,096-token answer) or twice its least, not yet told, never for a side call,
@@ -148,7 +149,7 @@ export function noteFor(request: ModelCapRequest, state: NoteState): { words: st
   if (!p) return undefined;
   const least = p.cost(p.least);
   const typical = typicalCost(state.costs, p.cost(Math.min(p.asked ?? 0, WRAP_UP_STEP0_ANSWER_TOKENS)));
-  const due = wrapUpDue(state.capUsd, state.spentUsd, state.heldUsd, typical, least);
+  const due = wrapUpDue(capReachOf(state.capUsd, state.ceilingUsd)!, state.spentUsd, state.heldUsd, typical, least);
   if (!due) return undefined;
   const words = wrapUpWords(due.leftUsd, state.costs.length === 0);
   const noted = priced({ ...request, inputTokens: (request.inputTokens ?? 0) + Buffer.byteLength(words, "utf8") });
