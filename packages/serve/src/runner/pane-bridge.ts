@@ -1,0 +1,151 @@
+// EXPERIMENTAL (a pane, pane-loop.ts): a pane's tool bridge, on the runner's loopback, between a CLI's tools and the
+// agent's sandbox. Each operation is a POST of one JSON body behind the bridge's own token (32 random bytes, in a file of
+// the claim's private folder, 0600, which the CLI's tools read and the sandbox never sees): a file's probe, read or write,
+// a command, or (for pi) one of its output files kept in the sandbox. Each runs in the sandbox as one program over the
+// computer protocol's process calls (pi-box.ts), and its answer streams back as JSON lines: `{output}` (base64 bytes, as
+// they come), then `{done}` or `{failed, code?}` (a file's failure keeps Node's code). A client gone stops its program
+// (the sandbox's process killed).
+//
+// Its clients: a pi pane's extension (pi-pane-extension.ts, inside pi), the pane MCP server's file tools (pane-mcp.ts,
+// pi's same definitions, for a CLI that takes its tools from MCP), and Claude's shell prefix (pane-sh.ts).
+//
+// The sandbox is the session's (sharedBox): got when an operation first needs it, and each operation work on the
+// session's one clock while it runs, so the sandbox never goes under it.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { basename, dirname, join } from "node:path";
+import type { ActivityClock } from "./activity-clock.js";
+import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
+import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
+import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
+
+/** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
+const LOOPBACK = "127.0.0.1";
+
+/** Whether `header` is `Bearer <token>`, compared in constant time. */
+export function bearerIs(header: unknown, token: string): boolean {
+  const given = Buffer.from(typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : "");
+  const want = Buffer.from(token);
+  return given.length === want.length && timingSafeEqual(given, want);
+}
+
+/** A CLI's output files (pi's: the whole text of a result it cut) kept in the sandbox by `/keep`: the runner's folder
+ *  they are in (the CLI's TMPDIR), the names the CLI gives them, where in the sandbox they go, and the largest kept. */
+export type BridgeKeep = { readonly from: string; readonly name: RegExp; readonly to: string; readonly maxBytes: number };
+
+export type PaneBridgeOptions = {
+  readonly box: SharedBox<CodexBox>;
+  /** The claim's private folder: the token's file. */
+  readonly dir: string;
+  /** The session's one activity clock: each operation is work on it. */
+  readonly clock: ActivityClock;
+  /** A command's text as the sandbox runs it (a CLI's own working directory linked there first, pane-sh.ts). */
+  readonly command?: (command: string) => string;
+  /** `/keep`, for a CLI whose output files go in the sandbox; none, no such operation. */
+  readonly keep?: BridgeKeep;
+};
+
+/** The bridge, listening: where it answers, its token's file, the environment a client reads both from, and its close. */
+export type PaneBridge = { readonly url: string; readonly tokenFile: string; readonly env: Readonly<Record<string, string>>; close(): Promise<void> };
+
+type Operation = (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>;
+
+export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBridge> {
+  const { box, clock, keep } = opts;
+  /** `work` on the sandbox's client, work on the session's clock while it runs. */
+  const inBox = async <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => {
+    clock.work.start();
+    try {
+      return await work((await box.get(() => undefined)).client);
+    } finally {
+      clock.work.end(Date.now());
+    }
+  };
+  const token = randomBytes(32).toString("base64url");
+  const tokenFile = join(opts.dir, "bridge-token");
+  await writeFile(tokenFile, token, { mode: 0o600 });
+  // Each path's body names a path in the sandbox (absolute, as the tools resolve it in /workspace) or a command.
+  const pathOf = (body: Record<string, unknown>) => {
+    if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
+    return body.path;
+  };
+  const operations: Record<string, Operation> = {
+    "/probe": (body, _output, signal) => inBox(async (client) => {
+      const got = await boxProbe(client, pathOf(body), signal);
+      return { readable: got.readable, writable: got.writable, head: got.head.toString("base64") };
+    }),
+    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), output, signal)),
+    "/write": (body, _output, signal) => inBox(async (client) => {
+      if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
+      await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
+    }),
+    "/exec": (body, output, signal) => inBox(async (client) => {
+      if (typeof body.command !== "string") throw new Error("exec takes a command");
+      const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
+      return { exitCode: await boxExec(client, opts.command ? opts.command(body.command) : body.command, cwd, output, signal) };
+    }),
+  };
+  if (keep) {
+    // An output file of the CLI's (its TMPDIR's, by its name for one) copied into the sandbox's `keep.to`, then let go
+    // here: the path the model is told (pi-pane-extension.ts) is the sandbox's. Checked before any sandbox is got.
+    operations["/keep"] = async (body, _output, signal) => {
+      const from = pathOf(body);
+      if (dirname(from) !== keep.from || !keep.name.test(basename(from))) throw new Error("only an output file of this pi's is kept");
+      const info = await lstat(from);
+      if (!info.isFile()) throw new Error("only an output file of this pi's is kept");
+      if (info.size > keep.maxBytes) throw new Error(`the output is ${info.size} bytes, over the ${keep.maxBytes} kept`);
+      const bytes = await readFile(from);
+      const to = `${keep.to}/${basename(from)}`;
+      await inBox((client) => boxWrite(client, to, bytes, signal));
+      await rm(from, { force: true });
+      return { path: to };
+    };
+  }
+  const bridge = createServer((req, res) => {
+    if (req.method !== "POST" || !bearerIs(req.headers.authorization, token)) return void res.writeHead(req.method !== "POST" ? 405 : 401).end();
+    const operation = operations[req.url ?? ""];
+    if (!operation) return void res.writeHead(404).end();
+    return void bridgeRequest(req, res, operation);
+  });
+  await new Promise<void>((resolve, reject) => bridge.once("error", reject).listen(0, LOOPBACK, () => resolve()));
+  const url = `http://${LOOPBACK}:${(bridge.address() as AddressInfo).port}`;
+  return {
+    url,
+    tokenFile,
+    env: { [BRIDGE_ENV]: url, [BRIDGE_TOKEN_ENV]: tokenFile },
+    close: () => new Promise<void>((resolve) => {
+      bridge.closeAllConnections();
+      bridge.close(() => resolve());
+    }),
+  };
+}
+
+/** One call of the bridge's: the request's JSON body, its answer streamed back as JSON lines (`{output}`, base64 bytes as
+ *  they come, then `{done}` or `{failed, code?}`, a file's failure keeping Node's code), the sandbox busy and the pane in
+ *  use until it ends; a client gone aborts it. */
+async function bridgeRequest(req: IncomingMessage, res: ServerResponse, run: Operation): Promise<void> {
+  let text = "";
+  for await (const chunk of req) text += chunk;
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+    if (body === null || typeof body !== "object" || Array.isArray(body)) throw new Error("not an object");
+  } catch {
+    return void res.writeHead(400).end("a JSON object");
+  }
+  const aborted = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) aborted.abort(new Error("the tool call's client went")); });
+  res.writeHead(200, { "content-type": "application/x-ndjson" });
+  // Each piece of output sent as it comes: a command's output is read as it runs.
+  res.socket?.setNoDelay(true);
+  const send = (value: unknown) => { if (!res.destroyed) res.write(`${JSON.stringify(value)}\n`); };
+  try {
+    send({ done: (await run(body, (data) => send({ output: data.toString("base64") }), aborted.signal)) ?? {} });
+  } catch (error) {
+    const code = (error as { code?: unknown })?.code;
+    send({ failed: (error as Error)?.message ?? String(error), ...(typeof code === "string" ? { code } : {}) });
+  }
+  res.end();
+}

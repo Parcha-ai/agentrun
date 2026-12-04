@@ -198,7 +198,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             await rm(home, { recursive: true, force: true });
             const sessionHome = join(home, driver.home);
-            const sizes = await restoreThreads(sessionHome, previous, driver.sessions);
+            const sessions = driver.sessionsOf?.(host) ?? driver.sessions;
+            const sizes = await restoreThreads(sessionHome, previous, sessions);
             // Its real path, taken now, before the CLI starts: the mirror reads beneath it alone (mirrorThreads).
             const sessionHomeReal = await realpath(sessionHome);
             // What the CLI needs before its start (Codex's runner binary), made now, while the workspace is mounted and
@@ -500,7 +501,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // after it: `sizes` moves only past what was written, so the next one writes what it did not.
             let mirroring = Promise.resolve();
             mirror = () => {
-              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), driver.sessions));
+              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), sessions, driver.keep));
               mirroring = attempt;
               return attempt;
             };
@@ -617,7 +618,8 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
   return sizes;
 }
 
-/** Each conversation file under `home`'s `under` folder (sessions/) read past what was mirrored (`sizes`, by path), up to its last whole line,
+/** Each conversation file under `home`'s `under` folder (sessions/; those `keep` takes, when given) read past what was
+ *  mirrored (`sizes`, by path), up to its last whole line,
  *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again.
  *
  *  The runner reads here what the pane's CLI writes: everything beneath `home` is the CLI's to change, links and renames
@@ -625,12 +627,12 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
  *  not the CLI's to write, so it stays put); `under` must be a folder there, not a link; and each file is read from a
  *  handle opened without following a link, that is a regular file with one name, at the very path it was looked up at
  *  (no folder on the way swapped for a link). Anything else is skipped: nothing it names reaches the journal. */
-export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, under: string = SESSIONS): Promise<void> {
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, under: string = SESSIONS, keep?: (path: string) => boolean): Promise<void> {
   const root = join(home, under);
   if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
   for (const at of await filesUnder(root)) {
     const path = relative(root, at).split(sep).join("/");
-    if (!safePath(path)) continue;
+    if (!safePath(path) || (keep && !keep(path))) continue;
     const from = sizes.get(path) ?? 0;
     const grown = await ownGrowth(at, from);
     if (!grown) continue;

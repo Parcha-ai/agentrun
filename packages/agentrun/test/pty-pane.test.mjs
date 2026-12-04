@@ -133,7 +133,8 @@ test("a viewer let go (the socket closed under it) attaches again to its own ter
   const second = runPtyPane({ url: urlOf(h), token: h.token, terminal: other, hello: { pty: "new", resume: "conv-2" }, WebSocketImpl: WebSocket });
   await other.sees("who=conv-2");
   sockets[0].terminate();
-  await until(() => sockets.length === 2 && sockets[1].readyState === 1, "the attach again");
+  // Attached again once its screen came (after the host's ready): keys typed before it are not sent.
+  await until(() => sockets.length === 2 && term.written.split("\x1bc").length === 3, "the attach again and its screen");
   term.type("still-mine\r");
   await term.sees("still-mine");
   assert.ok(!term.written.includes("who=conv-2"));

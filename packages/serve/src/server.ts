@@ -1,6 +1,6 @@
 import { decidingNow, decisionPlaces, modelsInFlight } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
-import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
@@ -8119,10 +8119,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
-    // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's, or pi's: `agentrun pi`) attaching to a pane's live
-    // session (a launch's pane), on the server's token: the run's runner handed the session over in the store, its token
-    // sealed. The socket ends with the session's claim.
-    const agentAttach = /^\/v2\/runs\/([^/]+)\/attach\/(codex|pi)$/.exec(raw);
+    // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's; pi's, `agentrun pi`; a Claude Code pane's terminal,
+    // `agentrun claude`) attaching to a pane's live session (a launch's pane), on the server's token: the run's runner
+    // handed the session over in the store, its token sealed. The socket ends with the session's claim.
+    const agentAttach = attachRoute(raw);
     if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
       if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
       if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
@@ -8137,7 +8137,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const gone = new AbortController();
         socket.once("close", () => gone.abort());
         socket.once("end", () => gone.abort());
-        const handover = await paneAttach(store, sealKey, runId, agentAttach[2] as AttachCli, { signal: AbortSignal.any([gone.signal, stopping.signal]) });
+        const handover = await paneAttach(store, sealKey, runId, agentAttach[2], { signal: AbortSignal.any([gone.signal, stopping.signal]) });
         if (!handover) return deny("404 Not Found");
         if (socket.destroyed || closing) return void socket.destroy();
         viewers.watch(socket, async () => !(await runOver(store, runId)));

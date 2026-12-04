@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
-import { paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { attachRoute, paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
@@ -110,6 +110,13 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: "short" }), /token/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 70_000, token: token() }), /port/);
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
+});
+
+test("the attach route names a run and a CLI a run attaches: Codex's, pi's and a Claude Code pane's, nothing else", () => {
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/codex"), ["/v2/runs/r1/attach/codex", "r1", "codex"]);
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/pi")?.slice(1), ["r1", "pi"]);
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/claude")?.slice(1), ["r1", "claude"]);
+  for (const path of ["/v2/runs/r1/attach/claude", "/v2/runs/r1/attach/", "/v2/runs/r1/attach/pi/x", "/v2/runs/a/b/attach/pi", "/runs/r1/attach/pi"]) assert.equal(attachRoute(path), undefined, path);
 });
 
 test("the server's proxy sends the session's token in place of the owner's bearer, drops Origin, and pipes both ways", async (t) => {

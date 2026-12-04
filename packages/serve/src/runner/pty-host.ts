@@ -12,8 +12,9 @@
 // (32 random bytes), checked as a bearer on the upgrade as app-server checks Codex's:
 //   - binary frames are terminal bytes: the CLI's output to the viewer, the viewer's input to the CLI;
 //   - text frames are JSON control, `t` naming it. The viewer's first frame is `hello` {v, cols, rows, pty?, resume?}:
-//     `pty` "new" (a new conversation), "last" (the terminal used last, else a new one; the default) or a terminal's
-//     id; `resume` a conversation id of the CLI's own, for the program of a new terminal. The host answers `ready`
+//     `pty` "new" (a new conversation), "last" (the terminal used last, else a new one that goes on with the CLI's latest
+//     conversation; the default) or a terminal's id; `resume` a conversation id of the CLI's own, or `pick` (true) for
+//     its own picker, for the program of a new terminal. The host answers `ready`
 //     {pty, cols, rows, viewers}, then the screen as it is now (one binary frame), then the live stream. Later:
 //     `resize` {cols, rows} and `ping` {n} from the viewer; `pong` {n} and `exit` {code, signal} (the CLI ended) from the
 //     host.
@@ -52,8 +53,10 @@ const ECHO_WINDOW_MS = 1_000;
 
 /** What a terminal runs: the CLI, its arguments, where and with what environment (nothing of the runner's is added). */
 export type PtyProgram = { readonly file: string; readonly args: readonly string[]; readonly cwd: string; readonly env: Readonly<Record<string, string>> };
-/** What a viewer asks of a new terminal: a conversation of the CLI's own to resume. */
-export type PtyAsk = { readonly resume?: string };
+/** What a new terminal's program is asked: a conversation of the CLI's own to resume; the CLI's latest to go on with
+ *  (`continue`: a viewer asked for the pane's last terminal and none runs, as after a park); or the CLI's own picker of
+ *  its conversations (`pick`). None: a new conversation. */
+export type PtyAsk = { readonly resume?: string; readonly continue?: true; readonly pick?: true };
 
 /** A process under a pseudo-terminal, as node-pty's IPty is. */
 export interface PtyProcess {
@@ -255,7 +258,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
   const lastOrNew = (size: { cols: number; rows: number }): Promise<Terminal> => {
     const found = last();
     if (found) return Promise.resolve(found);
-    opening ??= open({}, size).finally(() => (opening = undefined));
+    opening ??= open({ continue: true }, size).finally(() => (opening = undefined));
     return opening;
   };
 
@@ -292,7 +295,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
         t.proc.write(text);
         return;
       }
-      let message: { t?: unknown; n?: unknown; pty?: unknown; resume?: unknown; cols?: unknown; rows?: unknown; v?: unknown };
+      let message: { t?: unknown; n?: unknown; pty?: unknown; resume?: unknown; pick?: unknown; cols?: unknown; rows?: unknown; v?: unknown };
       try {
         message = JSON.parse(bytes.toString("utf8"));
       } catch {
@@ -315,7 +318,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       void (async () => {
         if (stopping) return ws.close(1001, "the session is stopping");
         let chosen: Terminal | undefined;
-        if (resume || which === "new") chosen = await open(resume ? { resume } : {}, viewer.size);
+        if (resume || which === "new") chosen = await open(resume ? { resume } : message.pick === true ? { pick: true } : {}, viewer.size);
         else if (which === "last") chosen = await lastOrNew(viewer.size);
         else chosen = terms.get(which);
         if (!chosen) {

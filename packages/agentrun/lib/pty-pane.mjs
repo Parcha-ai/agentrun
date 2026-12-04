@@ -68,7 +68,7 @@ export function statsLine(stats) {
 }
 
 /** The pane's terminal at `url` (the attach route, ws or wss) with `token`, shown on `terminal` until the person leaves
- *  (Ctrl-]), the CLI ends, or `ended` resolves (the run's end). `hello` is the first attach's ask: `{ pty, resume }`
+ *  (Ctrl-]), the CLI ends, or `ended` resolves (the run's end). `hello` is the first attach's ask: `{ pty, resume | pick }`
  *  (pty-host.ts). `waitUp(say, signal)` waits until the pane answers (it wakes a parked pane) and throws when it never
  *  will; it is asked only when an open fails, so an attach to a pane that is up is one handshake. Resolves `{ left }`,
  *  `{ exited: { code, signal } }`, `{ ended }` or `{ failed }`, each with `stats`. */
@@ -79,7 +79,7 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   let socket;
   let leaving = false;
   // The first attach's ask; then the terminal the host named in its ready, which an attach after a drop asks for.
-  let ask = { pty: typeof hello.pty === "string" ? hello.pty : "last", ...(typeof hello.resume === "string" ? { resume: hello.resume } : {}) };
+  let ask = { pty: typeof hello.pty === "string" ? hello.pty : "last", ...(typeof hello.resume === "string" ? { resume: hello.resume } : hello.pick === true ? { pick: true } : {}) };
   // Keys typed before the first attach are sent at it (a person types as the command starts); after a drop they are not.
   let early = [];
   // Between a hello and its ready the host has no terminal for keys: they wait (first attach) or go (after a drop).

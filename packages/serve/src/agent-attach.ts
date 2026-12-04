@@ -22,6 +22,14 @@ import type { AttachCli, Claim, Store } from "./store/store.js";
 import { ATTACH_CLIS } from "./attach-clis.js";
 
 
+/** The run and CLI an attach's path names (`/v2/runs/<run>/attach/<cli>`, `[path, run, cli]` as a match is), or
+ *  undefined when it is no attach's or its CLI is none a run attaches. */
+export function attachRoute(path: string): readonly [string, string, AttachCli] | undefined {
+  const match = /^\/v2\/runs\/([^/]+)\/attach\/([a-z-]+)$/.exec(path);
+  const cli = ATTACH_CLIS.find((one) => one === match?.[2]);
+  return match && cli ? [match[0], match[1]!, cli] : undefined;
+}
+
 /** A session's token: 32 random bytes, base64url. */
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 
