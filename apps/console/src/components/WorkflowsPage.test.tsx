@@ -300,6 +300,29 @@ describe("Workflows, the editor", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it("says so in the conflict's place when Reload cannot read the current revision, and keeps the edits", async () => {
+    let reads = 0;
+    const { v2 } = server((c) => {
+      if (c.method === "GET" && c.path === "/v2/agents/kyb-check") return ++reads === 1 ? json(KYB, 200, { etag: "\"kyb-r1\"" }) : refusal(500, "internal", "The agent store could not be read.");
+      if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+      if (c.method === "PUT" && c.path === "/v2/agents/kyb-check/definition") return refusal(412, "precondition_failed", "The agent changed since it was read.");
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    const edited = JSON.stringify(withInstructions("First edit."), null, 2);
+    await page.type(box, edited);
+    await page.click(/^Save revision$/);
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("Another save landed first");
+    await page.click(/^Reload$/);
+    expect(reads).toBe(2);
+    const alerts = [...page.host.querySelectorAll('[role="alert"]')].map((a) => a.textContent ?? "");
+    expect(alerts.join(" | ")).not.toContain("Another save landed first");
+    expect(alerts.join(" | ")).toContain("The agent store could not be read.");
+    expect(page.button(/^Try again$/)).toBeTruthy();
+    expect(box.value).toBe(edited);
+  });
+
   it("takes the saved workflow reformatted or with its keys reordered as no change: Save stays off and Run on", async () => {
     const { v2 } = editorServer();
     const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });

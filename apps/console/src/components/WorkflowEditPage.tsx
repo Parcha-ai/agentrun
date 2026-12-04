@@ -111,7 +111,9 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
       </header>
       <div data-page-body className={cn(pageBodyClass, "space-y-4 p-5 md:p-6")}>
         {saved && <p className="font-mono text-small text-success-text" role="status">{saved}</p>}
-        {problem && !issues && (problem.kind === "conflict"
+        {/* A reload that could not read the current revision says so in place of the problem it was meant to clear. */}
+        {loadError ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Try again</Button>}>The current revision could not be read: <span className="font-mono">{loadError}</span> Your edits stay here, not saved.</Banner>
+          : problem && !issues && (problem.kind === "conflict"
           ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Reload</Button>}>Not saved: {problem.message} Another save landed first. Reload to edit the current revision; your edits here are dropped.</Banner>
           : <Banner tone="error" role="alert">Not saved: {problem.message}</Banner>)}
         <div className="flex min-h-0 flex-col gap-4 2xl:flex-row">
