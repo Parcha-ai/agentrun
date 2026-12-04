@@ -26,8 +26,8 @@
 // - move counts `index` in the document as given: the drop point a canvas shows between two steps.
 // - duplicate puts the copy right after the node, in a chain if the node sits alone in its slot. Every node of the
 //   copy gets a fresh label. Every key the copy writes (`as`, `failedAs`, or the label of an agent, decide or extract
-//   with no `as`) gets a fresh name, and the copy's own references to those keys follow them. Code is copied as it
-//   is.
+//   with no `as`) gets a fresh name, and the copy's own references to those keys follow them, a copied route's
+//   branches and a copied verifier's state included (both read the node's own `as`). Code is copied as it is.
 // - wrap takes one node, or consecutive steps or branches of one container, and fills the new container's fields
 //   with placeholders the validator flags:
 //   - map: `itemsPath: ""` and a fresh `as`;
@@ -38,7 +38,7 @@
 // - unwrap puts a container's children where it was: a chain's steps or a parallel's branches spliced into the
 //   enclosing chain, or the body of a map or a loop. A route needs the name of the branch to keep, and its other
 //   branches go. A child workflow is never unwrapped, since it runs on its own state, and neither is a map whose body
-//   reads `item` or `item_index`.
+//   reads `item` or `item_index`, nor a route whose kept branch reads the route's `as`.
 // - removeBranch keeps a branch that `otherwise` or `unsure` names. renameBranch carries `otherwise` and `unsure`, but
 //   not a value elsewhere that compares against the old name.
 // - setField writes exactly the field it names, as given. It refuses the kind, a child slot (use the tree
@@ -324,8 +324,11 @@ const terminals = (node: unknown): number => {
   }
 };
 
-/** The document's structural breaks, in document order and then the document's own: the rules the validator holds as
- *  STRUCTURE_INVALID, NODE_KIND_UNKNOWN, NODE_KEY_UNKNOWN and a schema's required field. */
+/** The document's structural breaks, in document order and then the document's own. They mirror the validator's rules
+ *  on where a node may sit and what it must hold: a known kind, only its kind's fields, the schema's required fields,
+ *  steps, branches and bodies present and enough of them, a report or artifact only as the root chain's last step.
+ *  The validator's other structural rules (a model node's `out` naming `report_markdown`, the depth bound) and every
+ *  value's type are its own to check. */
 function problemsOf(doc: Json): Problem[] {
   const out: Problem[] = [];
   const add = (at: string, rule: string, code: Problem["code"], message: string): void => { out.push({ at, rule, code, message }); };
@@ -514,7 +517,7 @@ const keysWritten = (node: Json): string[] => [
 ];
 /** The literal sources of a code node or a call: never interpolated, never rewritten. */
 const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node === "call" ? ["code", "command"] : []).flatMap((field) => typeof node[field] === "string" ? [node[field] as string] : []);
-const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[$]/g, "\\$")}($|[^A-Za-z0-9_$])`).test(text);
+const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_$])`).test(text);
 
 /** A rewrite of state paths: given a path's head (its first dotted segment), the head to write instead. */
 type Rename = (head: string) => string;
@@ -553,7 +556,7 @@ const renamePredicate = (value: unknown, rename: Rename): unknown => {
 
 /** How much of a node reads the state a write in scope leaves: all its own fields, or only the one field of an
  *  enclosing map, loop or child workflow that reads it. */
-type ReadMode = "own" | "resultPath" | "until" | "childOutput";
+type ReadMode = "own" | "resultPath" | "until" | "childOutput" | "verify";
 
 /** The node with each state reference of `mode` rewritten; the same node when none changes. */
 function renameReads(node: Json, mode: ReadMode, rename: Rename): Json {
@@ -562,6 +565,7 @@ function renameReads(node: Json, mode: ReadMode, rename: Rename): Json {
   const path = (value: unknown): unknown => typeof value === "string" ? renamePath(value, rename, false) : value;
   if (mode === "resultPath") field("resultPath", path);
   else if (mode === "until") field("until", (value) => renamePredicate(value, rename));
+  else if (mode === "verify") field("verify", (value) => isObject(value) ? renamePredicate({ ...value }, rename) : value);
   else if (mode === "childOutput") field("workflow", (child) => isObject(child) && isObject(child.output) && typeof child.output.path === "string" && path(child.output.path) !== child.output.path
     ? { ...child, output: { ...child.output, path: path(child.output.path) } } : child);
   else {
@@ -583,13 +587,16 @@ function headsRead(node: Json): Set<string> {
 }
 
 /** The nodes that read what the node at `writer` writes, each with how much of it reads, and whether the document's
- *  `output.path` does. */
-function readersOf(entries: Entry[], writer: Entry): { readers: { entry: Entry; mode: ReadMode }[]; output: boolean } {
+ *  `output.path` does. When the key is the writer's own `as` (`viaAs`), the writer reads it too: a route writes its
+ *  choice before its branches run, and a verifier sees the submission under the node's `as`. */
+function readersOf(entries: Entry[], writer: Entry, viaAs = false): { readers: { entry: Entry; mode: ReadMode }[]; output: boolean } {
   const byPath = new Map(entries.map((entry) => [entry.path, entry]));
   const readers: { entry: Entry; mode: ReadMode }[] = [];
   const subtree = (root: Entry): void => {
     for (const entry of entries) if (entry.scope === root.scope && (entry.path === root.path || entry.path.startsWith(`${root.path}/`))) readers.push({ entry, mode: "own" });
   };
+  if (viaAs && writer.node.node === "route") for (const body of entries) if (body.parentPath === writer.path) subtree(body);
+  if (viaAs && writer.node.verify !== undefined) readers.push({ entry: writer, mode: "verify" });
   for (let at = writer; ;) {
     const parent = byPath.get(at.parentPath);
     if (!parent) return { readers, output: true };
@@ -652,14 +659,14 @@ const fresh = (base: string, used: Set<string>): string => {
 
 /** Rewrite, in `doc`, the reads of `key` by the readers of each writer: in each reader's fields, and the document's
  *  `output.path` when it reads. Returns the next document and the readers whose code mentions the key. */
-function carry(draft: Draft, doc: Json, entries: Entry[], writers: Entry[], rename: Rename, key: string, within?: string): { doc: Json; mentions: string[] } {
+function carry(draft: Draft, doc: Json, entries: Entry[], writers: Entry[], rename: Rename, key: string, within?: string, asKey?: string): { doc: Json; mentions: string[] } {
   const seen = new Set<string>();
   const found: string[] = [];
   let next = doc;
   let output = false;
   const inside = (path: string): boolean => within === undefined || path === within || path.startsWith(`${within}/`);
   for (const writer of writers) {
-    const scope = readersOf(entries, writer);
+    const scope = readersOf(entries, writer, asKey !== undefined && writer.node.as === asKey);
     output ||= scope.output && within === undefined;
     for (const { entry, mode } of scope.readers) {
       if (!inside(entry.path) || seen.has(`${entry.path}|${mode}`)) continue;
@@ -750,7 +757,7 @@ export function duplicate(doc: WorkflowDocument, path: string): EditResult {
   for (const [scope, keys] of renamed) for (const [old, name] of keys) {
     const at = entriesOf(copy);
     const writers = at.filter((entry) => entry.scope === scope && keysWritten(entry.node).includes(name));
-    copy = carry(scratch, copy, at, writers, (head) => head === old ? name : head.startsWith(`${old}$`) ? name + head.slice(old.length) : head, old, "/root").doc;
+    copy = carry(scratch, copy, at, writers, (head) => head === old ? name : head.startsWith(`${old}$`) ? name + head.slice(old.length) : head, old, "/root", name).doc;
   }
   const draft = new Draft();
   const target = slotAt(before, entries, source.parentPath, source.slot);
@@ -790,14 +797,14 @@ export function wrap(doc: WorkflowDocument, paths: readonly string[], kind: Wrap
   return finish(draft, before, putInstead(draft, before, first, [container], picked.length));
 }
 
-/** Whether a map's body reads the map's `item` or `item_index`: a reference in its fields, or a word of its code, down
- *  to a nested map's body, where `item` is that map's. */
-const readsItem = (entries: Entry[], map: Entry): boolean => {
-  const body = `${map.path}/body`;
-  const nested = entries.filter((entry) => entry.node.node === "map" && entry.path.startsWith(`${body}/`)).map((entry) => `${entry.path}/body`);
-  return entries.some((entry) => entry.scope === map.scope && (entry.path === body || entry.path.startsWith(`${body}/`))
-    && !nested.some((inner) => entry.path === inner || entry.path.startsWith(`${inner}/`))
-    && (["item", "item_index"].some((key) => headsRead(entry.node).has(key) || sourcesOf(entry.node).some((source) => mentions(source, key)))));
+/** Whether the subtree at `body` reads one of `keys` (a key, or a key with a "$" suffix): a reference in its fields, or
+ *  a word of its code. With `maps`, a nested map's body is left out: its `item` is that map's own. */
+const bodyReads = (entries: Entry[], owner: Entry, body: string, keys: string[], maps: boolean): boolean => {
+  const under = (path: string, root: string): boolean => path === root || path.startsWith(`${root}/`);
+  const nested = maps ? entries.filter((entry) => entry.node.node === "map" && entry.path.startsWith(`${body}/`)).map((entry) => `${entry.path}/body`) : [];
+  const reads = (head: string): boolean => keys.some((key) => head === key || head.startsWith(`${key}$`));
+  return entries.some((entry) => entry.scope === owner.scope && under(entry.path, body) && !nested.some((inner) => under(entry.path, inner))
+    && ([...headsRead(entry.node)].some(reads) || sourcesOf(entry.node).some((source) => keys.some((key) => mentions(source, key)))));
 };
 
 /** Put the children of the container at `path` where it was: a chain's steps or a parallel's branches, the body of a
@@ -815,13 +822,14 @@ export function unwrap(doc: WorkflowDocument, path: string, branch?: string): Ed
     case "chain": children = Array.isArray(node.steps) ? node.steps : []; break;
     case "parallel": children = Array.isArray(node.branches) ? node.branches : []; break;
     case "map":
-      if (readsItem(entries, entry)) throw new EditError("UNWRAP_INVALID", path, `the body of ${path} reads the map's item; it cannot run outside the map`);
+      if (bodyReads(entries, entry, `${path}/body`, ["item", "item_index"], true)) throw new EditError("UNWRAP_INVALID", path, `the body of ${path} reads the map's item; it cannot run outside the map`);
       children = [node.body];
       break;
     case "loop": children = [node.body]; break;
     case "route":
       if (branch === undefined) throw new EditError("UNWRAP_INVALID", path, `name the branch of ${path} to keep`);
       if (!isObject(node.branches) || !Object.hasOwn(node.branches, branch) || !isObject(node.branches[branch])) throw new EditError("BRANCH_NOT_FOUND", path, `${path} has no branch "${branch}"`);
+      if (typeof node.as === "string" && bodyReads(entries, entry, `${path}/branches/${escape(branch)}/body`, [node.as], false)) throw new EditError("UNWRAP_INVALID", path, `branch "${branch}" of ${path} reads the route's choice ("${node.as}"); it cannot run outside the route`);
       children = [(node.branches[branch] as Json).body];
       break;
     default: throw new EditError("UNWRAP_INVALID", path, kind === "workflow" ? `${path} runs a child workflow on its own state; it is not unwrapped` : `a ${kind} node holds no nodes to unwrap`);

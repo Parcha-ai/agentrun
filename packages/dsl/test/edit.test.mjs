@@ -289,6 +289,36 @@ test('duplicate places a copy after the node with fresh labels and keys, its own
   refuses(() => duplicate(allKinds, '/root/steps/13'), 'STRUCTURE_INVALID', '/root');
 });
 
+test('a duplicate follows its own keys where the writer itself reads them: a route\'s branches, a verifier\'s state', () => {
+  const steps = allKinds.root.steps;
+  const doc = deepFreeze({ ...allKinds, root: { ...allKinds.root, steps: [
+    ...steps.slice(0, 1),
+    { ...steps[1], verify: { out: 'Verdict', state: { draft: '{notes.summary}' } } },
+    ...steps.slice(2, 7),
+    { ...steps[7], branches: { ...steps[7].branches, deep: { ...steps[7].branches.deep, body: { node: 'judge', label: 'deep_check', state: { way: '{triaged}', why: '{triaged$answers}' }, out: 'Verdict', as: 'deep_verdict' } } } },
+    ...steps.slice(8),
+  ] } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  const route = duplicate(doc, '/root/steps/7');
+  assert.equal(at(route.doc, '/root/steps/8').as, 'triaged_2');
+  assert.deepEqual(at(route.doc, '/root/steps/8/branches/deep/body').state, { way: '{triaged_2}', why: '{triaged_2$answers}' });
+  assert.deepEqual(validate(route.doc).issues ?? [], []);
+  const verified = duplicate(doc, '/root/steps/1');
+  const copy = at(verified.doc, '/root/steps/2');
+  assert.deepEqual([copy.label, copy.as, copy.instructions], ['research_2', 'notes_2', 'Research {topic}.']);
+  assert.deepEqual(copy.verify, { out: 'Verdict', state: { draft: '{notes_2.summary}' } }, 'the verifier reads the submission under the node\'s own as');
+  assert.deepEqual(validate(verified.doc).issues ?? [], []);
+});
+
+test('a key with characters a pattern treats specially is renamed and duplicated like any other', () => {
+  const doc = deepFreeze({ ...keyed, root: { ...keyed.root, steps: [{ ...keyed.root.steps[0], label: 'dr(a.ft' }, ...keyed.root.steps.slice(1)] } });
+  assert.equal(at(rename(doc, '/root/steps/0', 'note').doc, '/root/steps/0').label, 'note');
+  assert.equal(at(duplicate(doc, '/root/steps/0').doc, '/root/steps/1').label, 'dr(a.ft_2');
+  assert.deepEqual(rename(keyed, '/root/steps/0', 'note').mentions, ['/root/steps/2'], 'a mention is a whole word');
+  const dotted = { ...keyed, root: { ...keyed.root, steps: [{ ...keyed.root.steps[0], label: 'd.aft' }, { node: 'code', label: 'tally', code: 's => ({ n: s.draft.length })' }] } };
+  assert.deepEqual(rename(dotted, '/root/steps/0', 'note').mentions, [], 'a "." in the key matches a "." only');
+});
+
 test('wrap puts consecutive steps in a new container whose placeholders the validator flags on that container', () => {
   for (const kind of ['map', 'loop', 'route', 'chain']) {
     const wrapped = wrap(allKinds, ['/root/steps/2', '/root/steps/3'], kind);
@@ -332,6 +362,9 @@ test('unwrap puts a container\'s children where it was, and refuses unless the r
   assert.equal(json(unwrap(chained.doc, '/root/steps/11/body').doc), json(allKinds), 'a chain of one step gives its step back');
   const two = insert(allKinds, '/root/steps/11', 'body', 1, code('tock', '({ flag: true })')).doc;
   refuses(() => unwrap(two, '/root/steps/11/body'), 'UNWRAP_INVALID', '/root/steps/11/body');
+  const reads = { ...allKinds, root: { ...allKinds.root, steps: allKinds.root.steps.map((step, i) => i !== 7 ? step : { ...step, branches: { ...step.branches, quick: { body: { node: 'judge', label: 'quick_check', state: { way: '{triaged}' }, out: 'Verdict', as: 'quick_verdict' } } } }) } };
+  refuses(() => unwrap(reads, '/root/steps/7', 'quick'), 'UNWRAP_INVALID', '/root/steps/7');
+  assert.equal(at(unwrap(reads, '/root/steps/7', 'deep').doc, '/root/steps/7').label, 'deep_path', 'a branch that does not read the route\'s choice comes out');
   refuses(() => unwrap(allKinds, '/root/steps/8'), 'UNWRAP_INVALID', '/root/steps/8');
   refuses(() => unwrap(allKinds, '/root/steps/8', 'nope'), 'BRANCH_NOT_FOUND', '/root/steps/8');
   refuses(() => unwrap(allKinds, '/root/steps/0'), 'UNWRAP_INVALID', '/root/steps/0');
