@@ -309,14 +309,14 @@ async function workflowClaim(t, own, env) {
   const redact = heldRedactor(keepText);
   const hold = redact.hold;
   redact.hold = (values) => { held.push(...values); hold(values); };
-  // The run's journal, which a claim reads to tell a run begun in the shared temporary folder (workflow-spec.ts begun).
-  const runner = { ...counted(store, reads), readJournal: (runId) => store.readJournal(runId), agents: store.agents, settings: store.settings, sealedSecrets: { all: async () => [] }, flush: async () => store.flush?.() };
+  // Its journal too: a claim with no run folder reads it to tell a run that began in the shared temporary folder
+  // (workflow-spec.ts begun).
+  const runner = { ...counted(store, reads), agents: store.agents, settings: store.settings, sealedSecrets: { all: async () => [] }, readJournal: (runId) => store.readJournal(runId), flush: async () => store.flush?.() };
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"o"}`,
     policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: () => 0, capModel: { id: "faux-priced", api: "anthropic-messages", price: null, outputCeiling: null },
   });
-  // The run's own work folder under this test's folder, never one another test's run-1 left in the machine's.
-  const spec = await workflowSpecOf({ store: runner, sealKey: KEY, env: { AGENT_MODEL_BASE_URL: GATEWAY_BASE, ...env }, providerOf, oldWorkRoot: dir })({ runId: "run-1" }, { redact });
+  const spec = await workflowSpecOf({ store: runner, sealKey: KEY, env: { AGENT_MODEL_BASE_URL: GATEWAY_BASE, ...env }, providerOf })({ runId: "run-1" }, { redact });
   await spec.release();
   return { read: reads.filter((name) => MODEL_KEY_NAMES.includes(name)).sort(), runKeyHeld: held.includes(RUN_KEY) };
 }

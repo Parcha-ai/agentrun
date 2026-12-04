@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, commitsSinceRelease, earlierLauncherTag, forgetReleasesAfter, launcherTag, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, newerLaunchers, NEWER_READ_RETRY_MS, NEWER_READ_TRIES, prepareCut, publishCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, commitsSinceRelease, createCommitOnGitHub, earlierLauncherTag, forgetReleasesAfter, githubSaid, launcherTag, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, newerLaunchers, NEWER_READ_RETRY_MS, NEWER_READ_TRIES, post, prepareCut, publishCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -321,6 +321,41 @@ test('a tag POST that GitHub answered 5xx is tried again, and a tag that try mad
   await assert.rejects(publishCut({ ...quiet, fetchImpl: down.fetchImpl, wait: async () => {} }),
     /v0\.1\.0-beta\.14 is created at [0-9a-f]{40}, but dispatching Publish verified beta failed \(GitHub answered 503 for POST [^)]*\)\. If the Actions tab shows no release run of v0\.1\.0-beta\.14, dispatch Publish verified beta with the ref and the tag input set to v0\.1\.0-beta\.14\. Do not cut again/);
   assert.equal(down.calls.filter(call => call.path.endsWith('dispatches')).length, 1, 'a failed dispatch is never sent twice');
+});
+
+// A cut failed on 2026-12-04 at "GitHub answered 422 for POST repos/…/git/trees" and nothing more: the reason GitHub gave was dropped.
+test('a POST GitHub refuses names what GitHub said: its message and each of its errors', async () => {
+  const answers = list => { const calls = []; return { calls, fetchImpl: async (url, options) => { calls.push(url); return list.shift(); } }; };
+  const tree = answers([Response.json({ message: 'Invalid tree info', errors: ['tree.sha ' + 'b'.repeat(40) + ' is not a valid blob', { resource: 'Tree', field: 'path', code: 'invalid' }] }, { status: 422 })]);
+  const refused = await post('repos/o/r/git/trees', {}, { token: 't', fetchImpl: tree.fetchImpl, wait: async () => {} }).catch(error => error);
+  assert.equal(refused.message, `GitHub answered 422 for POST repos/o/r/git/trees: Invalid tree info (tree.sha ${'b'.repeat(40)} is not a valid blob; Tree path invalid)`);
+  assert.equal(refused.status, 422);
+  assert.equal(tree.calls.length, 1, 'a 422 is still not tried again');
+  // Three 5xx answers with no body, or with a page that is not JSON, read as before.
+  const waits = [];
+  const down = answers([new Response(null, { status: 502 }), new Response('<html>busy</html>', { status: 503 }), new Response(null, { status: 503 })]);
+  await assert.rejects(post('repos/o/r/git/blobs', {}, { fetchImpl: down.fetchImpl, wait: async ms => { waits.push(ms); } }), error => error.message === 'GitHub answered 503 for POST repos/o/r/git/blobs' && error.status === 503);
+  assert.deepEqual(waits, [10_000, 10_000]);
+  assert.equal(await githubSaid(Response.json({ message: 'Not Found', documentation_url: 'https://docs.github.com' }, { status: 404 })), ': Not Found');
+  assert.equal(await githubSaid(Response.json({ errors: [{ message: 'only a message' }] }, { status: 422 })), ': (only a message)');
+  assert.equal(await githubSaid({ ok: false, status: 'TimeoutError' }), '', 'no answer at all says nothing more');
+  assert.equal((await githubSaid(Response.json({ message: 'x'.repeat(5000) }, { status: 422 }))).length, 1000, 'a long answer is cut at 1000 characters');
+});
+
+test('a tree GitHub refuses stops the commit with GitHub\'s reason, before any commit is made', async t => {
+  const repo = repository(t);
+  const parent = repo.git('rev-parse', 'HEAD');
+  const tree = repo.git('rev-parse', `${repo.commit('child', { 'new.txt': 'new\n' })}^{tree}`);
+  const posted = [];
+  const fetchImpl = async (url, options) => {
+    posted.push(url.replace('https://api.github.com/repos/o/r/', ''));
+    if (url.endsWith('/git/blobs')) return Response.json({ sha: repo.git('hash-object', join(repo.dir, 'new.txt')) }, { status: 201 });
+    if (url.endsWith('/git/trees')) return Response.json({ message: 'GitRPC::BadObjectState' }, { status: 422 });
+    return Response.json({}, { status: 500 });
+  };
+  await assert.rejects(createCommitOnGitHub({ root: repo.dir, tree, parent, message: 'm', repository: 'o/r', token: 't', fetchImpl, wait: async () => {} }),
+    /^Error: GitHub answered 422 for POST repos\/o\/r\/git\/trees: GitRPC::BadObjectState$/);
+  assert.deepEqual(posted, ['git/blobs', 'git/trees'], 'no commit is posted after a refused tree');
 });
 
 // The golden test: cutting the commits beta.80 and beta.81 were released from gives, byte for byte, the trees of their release pull
