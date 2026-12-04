@@ -118,7 +118,7 @@ import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, messageFieldsKnown, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, modeOf, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
@@ -3014,7 +3014,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refuseHarness,
     // Read when a firing's message is sent (declared below, with the delete turn).
     runWrite: (agentId, runId, work) => runWrite(agentId, runId, work),
-    cutHeld: (runId, text) => cutHeld(runId, text),
+    cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
     completedOutput: async (runId: string) => {
       const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()));
@@ -6663,11 +6663,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
         await refuseHarness(run.harness ?? DEFAULT_HARNESS);
         const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+        // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
+        // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
+        const hostFiring = body.trigger_firing !== undefined;
+        if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
         const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
           const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
           const seal = await messageSeal(run, secrets);
-          const extra = unknownFields(body, MESSAGE_FIELDS);
+          const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
           if (extra.length) throw invalid(extra);
           const given = body.content;
           if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
@@ -6686,6 +6690,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const learn = body.learn;
           if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
           if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
+          if (hostFiring) {
+            // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
+            // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
+            // answers the same id, the firing's. Its launch secrets ride as a message's do.
+            const mode = modeOf(run);
+            const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
+              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
+            );
+            const { status, state } = await runStatusState(run.id);
+            return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
+          }
           // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
           // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
           // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).

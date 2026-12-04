@@ -4976,8 +4976,31 @@ sends `trigger.failed`. A host whose start lands while its firing waits on a ret
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
-A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`. A
-`message_run` target starts no run and is unchanged.
+A firing the server's stop cuts short stays due and is handed again at the next start, under the same `webhook-id`.
+
+A trigger message goes to the host too, and this server delivers none itself: a `message_run` target's firing, and
+each later event of a webhook conversation (the events after the one that started its run). The POST is signed the
+same way and carries `kind: "message"`, which a start never does:
+
+```json
+{ "kind": "message", "firing_id": "fir_...", "trigger_id": "trg_...", "agent_id": "support", "run_id": "019...",
+  "conversation": "T01:C02:1733300000.000100",
+  "input": { "content": "\n\n<trigger-payload source=\"webhook\" untrusted>\nAnd the rollback?\n</trigger-payload>..." },
+  "fired_at": "2026-06-01T00:10:00Z" }
+```
+
+`run_id` is the run the target or the conversation names, `conversation` the conversation's key (`null` for a
+`message_run` firing), and `input` what the run would be told. The host delivers it with
+`POST /v2/runs/{run_id}/messages`, its `content` the input's, and `"trigger_firing": { "trigger_id": ..., "firing_id": ... }`
+as it was sent. The message is the trigger's, as one this server would send: its origin is the trigger's, never the
+host's key, it waits within the trigger's bound, and a conversation's event steers the run, answers its question or
+opens a completed run again. The firing is the message's key: a second delivery writes nothing and answers the same
+`message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
+handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
+the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
+no answer is a failed try, as for a start. Any other answer is final: the firing is `skipped`, its `reason` the `code`
+of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
+`kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
 
 The start prints the hook's origin, never its path or the secret. The hook is `https`: a firing's input can carry a
 person's data, and the signature proves who sent it, not that no one else read it, so plain `http` is taken only for

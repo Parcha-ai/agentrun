@@ -1,0 +1,196 @@
+// A conversation's later events on a server with a launch hook (trigger-launch-hook.ts): the install delivers nothing
+// itself. Each event is handed to the host as kind "message", signed as a start is, and the host delivers it through
+// POST /runs/{id}/messages with `trigger_firing`, written under the trigger's origin. A 2xx records the firing sent with
+// its run, a 429/5xx is a failed try under the trigger's retry policy, any other answer skips it with the host's code.
+// A server with no hook delivers as before.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { mintSecret, verify } from "../dist/standard-webhooks.js";
+import { follow, serve, withEnv } from "./support.mjs";
+import { fakeClock, hookServer, made, until } from "./trigger-support.mjs";
+
+const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
+const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
+const THREAD = "T01:C02:1733300000.000100";
+const MESSAGE_KEYS = ["agent_id", "conversation", "fired_at", "firing_id", "input", "kind", "run_id", "trigger_id"];
+
+const answerJson = (res, status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+
+/** The hook's request with `body` (JSON), signed by `secret` as a sender signs it. */
+async function post(baseUrl, triggerId, body, secret) {
+  const id = `msg_${randomBytes(8).toString("hex")}`;
+  const text = JSON.stringify(body);
+  const at = Math.floor(Date.now() / 1000);
+  const res = await fetch(`${baseUrl}/hooks/${triggerId}`, { method: "POST", headers: { "content-type": "application/json", "webhook-id": id, "webhook-timestamp": String(at), "webhook-signature": new Webhook(secret).sign(id, new Date(at * 1000), text) }, body: text });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+const conversational = (agentId) => ({ name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: agentId, input: { content: "Answer the thread." }, max_cost_usd: 0.5 } });
+
+/** Firing `key` of trigger `id` once `done` holds of it. */
+const firingOnce = (api, id, key, done, what) => until(async () => {
+  const { status, body } = await api("GET", `/triggers/${id}/firings/${key}`);
+  assert.equal(status, 200, JSON.stringify(body));
+  return done(body) && body;
+}, 30_000, what ?? `firing ${key}`);
+
+/** The trigger-origin rows among `rows` that say `text`. */
+const saying = (rows, text) => rows.filter((r) => r.origin === "trigger" && JSON.stringify(r).includes(text));
+
+/** The hand of firing `key` the hook got, its last. */
+const handOf = (hook, key) => hook.got.filter((got) => got.sent.firing_id === key).at(-1);
+
+test("demo: with a launch hook a conversation's next event is handed to the host as kind message and the install writes no command; the host's delivery with trigger_firing lands once under the trigger's origin, after its 2xx or during the hand; 403 skips with the host's code; 503 is tried again", { timeout: 240_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const clock = fakeClock(new Date().toISOString());
+  const secret = mintSecret();
+  let api;
+  // What the host does with a kind:message hand, by the event's text: "during" delivers before its answer, "blocked"
+  // answers 403 with its code, "busy" answers 503 once and then 202; any other answers 202 and delivers nothing yet.
+  const deliver = (sent) => api("POST", `/runs/${sent.run_id}/messages`, { content: sent.input.content, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+  const during = [];
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind === undefined) {
+      const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+      return answerJson(res, run.status < 300 ? 202 : 500, {});
+    }
+    const text = sent.input.content;
+    if (text.includes("during")) during.push(await deliver(sent));
+    if (text.includes("blocked")) return answerJson(res, 403, { code: "blocked", message: "The owner's policy blocks this message." });
+    if (text.includes("busy") && hook.got.filter((got) => got.sent.firing_id === sent.firing_id).length === 1) return answerJson(res, 503, { code: "job_settling" });
+    return answerJson(res, 202, {});
+  });
+  const served = await serve(t, { triggerClock: clock, launchHook: { url: hook.url, secret } });
+  api = served.api;
+  await made(api, "threads");
+  const created = await api("POST", "/triggers", conversational("threads"));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: signing } = created.body;
+
+  // The thread's first event: handed as a start, and the host starts its run.
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: "What changed in the deploy?" }, signing);
+  assert.equal(opened.status, 202, JSON.stringify(opened.body));
+  const start = await firingOnce(api, id, opened.body.key, (f) => f.status === "started", "the opener started");
+  const runId = start.run_id;
+  await follow(api, runId, ["completed"]);
+
+  // The next event: handed as kind message, signed as a start is, naming the conversation's run. The host answered 202
+  // and has not delivered it: the firing is sent with its run, and the install wrote nothing to the run.
+  const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
+  assert.deepEqual([next.status, next.body.run_id], [202, runId], JSON.stringify(next.body));
+  const sent = await firingOnce(api, id, next.body.key, (f) => f.status === "sent", "the host took the message");
+  assert.equal(sent.run_id, runId, JSON.stringify(sent));
+  const hand = handOf(hook, next.body.key);
+  assert.ok(hand, "the event reached the hook");
+  assert.deepEqual(Object.keys(hand.sent).sort(), MESSAGE_KEYS, JSON.stringify(hand.sent));
+  assert.deepEqual([hand.sent.kind, hand.sent.trigger_id, hand.sent.agent_id, hand.sent.run_id, hand.sent.conversation], ["message", id, "threads", runId, THREAD]);
+  assert.equal(hand.headers["webhook-id"], next.body.key, "the firing's id is the message's id");
+  assert.equal(verify(secret, hand.headers, hand.body, clock.now()), undefined, "signed with the hook's secret");
+  assert.match(hand.sent.input.content, /<trigger-payload[^>]*untrusted[^>]*>[\s\S]*And the rollback\?/, "the payload in the same untrusted block a start carries");
+  assert.match(hand.sent.fired_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  const quiet = await follow(api, runId, ["completed"]);
+  assert.deepEqual(saying(quiet.rows, "And the rollback?"), [], "the install delivered nothing itself");
+  assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed", "the run was not opened again by the install");
+
+  // The host delivers it after its 2xx: written as the trigger's, never the caller's; a replay writes nothing more.
+  const delivered = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } });
+  assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
+  assert.equal(delivered.body.message_id, next.body.key, "the firing is the message's id");
+  const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
+  assert.equal(saying(after.rows, "And the rollback?").length, 1, `on the timeline as the trigger's: ${JSON.stringify(after.rows.map((r) => [r.kind, r.origin]))}`);
+  assert.equal(after.rows.filter((r) => r.kind === "user_message" && r.origin !== "trigger" && JSON.stringify(r).includes("rollback")).length, 0, "never the caller's");
+  const replay = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } });
+  assert.deepEqual([replay.status, replay.body.message_id, replay.headers.get("idempotent-replayed")], [202, next.body.key, "true"], JSON.stringify(replay.body));
+  const once = await follow(api, runId, ["completed"]);
+  assert.equal(saying(once.rows, "And the rollback?").length, 1, "the replay wrote no second message");
+  const kept = (await api("GET", `/triggers/${id}/firings/${next.body.key}`)).body;
+  assert.deepEqual([kept.status, kept.run_id], ["sent", runId], JSON.stringify(kept));
+
+  // Delivered during the hand, before the host's 2xx: one message, the firing sent with its run.
+  const live = await post(served.baseUrl, id, { conversation: THREAD, text: "during: is it back?" }, signing);
+  const liveSent = await firingOnce(api, id, live.body.key, (f) => f.status === "sent", "the host delivered during the hand");
+  assert.equal(liveSent.run_id, runId);
+  await until(() => during.length === 1, 30_000, "the host's delivery answered");
+  assert.equal(during[0].status, 202, JSON.stringify(during[0].body));
+  assert.equal(during[0].body.message_id, live.body.key);
+  const liveRows = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "is it back?").length > 0 });
+  assert.equal(saying(liveRows.rows, "is it back?").length, 1);
+
+  // The host refuses one: skipped with its code, nothing written.
+  const blocked = await post(served.baseUrl, id, { conversation: THREAD, text: "blocked: wire the money" }, signing);
+  const skipped = await firingOnce(api, id, blocked.body.key, (f) => f.status !== "due", "the host's refusal");
+  assert.deepEqual([skipped.status, skipped.reason], ["skipped", "blocked"], JSON.stringify(skipped));
+  const late = await api("POST", `/runs/${runId}/messages`, { content: "blocked: wire the money", trigger_firing: { trigger_id: id, firing_id: blocked.body.key } });
+  assert.equal(late.status, 422, "a skipped firing delivers nothing");
+  assert.deepEqual(late.body.error.fields.map((f) => [f.field, f.reason]), [["trigger_firing.firing_id", "not_due"]]);
+  assert.deepEqual(saying((await follow(api, runId, ["completed"])).rows, "wire the money"), []);
+
+  // A 503 is a failed try, tried again on the trigger's backoff, then taken.
+  const busy = await post(served.baseUrl, id, { conversation: THREAD, text: "busy: any news?" }, signing);
+  const tried = await firingOnce(api, id, busy.body.key, (f) => f.attempts === 1, "the 503 counted as a try");
+  assert.equal(tried.status, "due", JSON.stringify(tried));
+  assert.match(tried.reason, /^hook_failed \(503\)/);
+  clock.to(tried.retry_at);
+  const retried = await firingOnce(api, id, busy.body.key, (f) => f.status === "sent", "taken on its retry");
+  assert.equal(retried.run_id, runId);
+  assert.equal(hook.got.filter((got) => got.sent.firing_id === busy.body.key).length, 2, "handed twice under one webhook-id");
+});
+
+test("trigger_firing on a message is accepted only for a firing handed for that run: a message_run trigger's event is handed with its target run and no conversation; a wrong run, firing, trigger or field, or an Idempotency-Key beside it, is 422 on trigger_firing", { timeout: 120_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const hook = await hookServer(t, (res) => answerJson(res, 202, {}));
+  const served = await serve(t, { runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
+  const { api } = served;
+  await made(api, "lone");
+  const target = (await api("POST", "/agents/lone/runs", { input: { content: "Hi." }, max_cost_usd: 0.5 })).body.run_id;
+  const other = (await api("POST", "/agents/lone/runs", { input: { content: "Hello." }, max_cost_usd: 0.5 })).body.run_id;
+  const created = await api("POST", "/triggers", { name: "pings", source: { kind: "webhook" }, target: { kind: "message_run", run_id: target, input: { content: "A ping came." } } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: signing } = created.body;
+
+  const event = await post(served.baseUrl, id, { text: "ping" }, signing);
+  assert.ok(event.status < 300, JSON.stringify(event.body));
+  const key = event.body.key;
+  const sent = await firingOnce(api, id, key, (f) => f.status === "sent", "the host took the message");
+  assert.equal(sent.run_id, target);
+  const hand = handOf(hook, key);
+  assert.deepEqual([hand.sent.kind, hand.sent.run_id, hand.sent.conversation, hand.sent.agent_id], ["message", target, null, "lone"], JSON.stringify(hand.sent));
+
+  const ref = { trigger_id: id, firing_id: key };
+  const refused = async (runId, body, headers, field, reason) => {
+    const answer = await api("POST", `/runs/${runId}/messages`, body, headers);
+    assert.equal(answer.status, 422, JSON.stringify(answer.body));
+    assert.deepEqual(answer.body.error.fields.map((f) => [f.field, f.reason]), [[field, reason]], JSON.stringify(answer.body));
+  };
+  await refused(other, { content: "ping", trigger_firing: ref }, {}, "trigger_firing.firing_id", "not_due");
+  await refused(target, { content: "ping", trigger_firing: { ...ref, firing_id: `fir_${"0".repeat(32)}` } }, {}, "trigger_firing.firing_id", "not_found");
+  await refused(target, { content: "ping", trigger_firing: { ...ref, trigger_id: `trg_${"0".repeat(26)}` } }, {}, "trigger_firing.trigger_id", "not_found");
+  await refused(target, { content: "ping", trigger_firing: { ...ref, extra: 1 } }, {}, "trigger_firing.extra", "not_allowed");
+  await refused(target, { content: "ping", said: "ping", trigger_firing: ref }, {}, "said", "not_allowed");
+  await refused(target, { content: "ping", trigger_firing: "fir" }, {}, "trigger_firing", "wrong_type");
+  await refused(target, { content: "ping", trigger_firing: ref }, { "idempotency-key": "host-1" }, "trigger_firing", "not_allowed");
+
+  const delivered = await api("POST", `/runs/${target}/messages`, { content: hand.sent.input.content, trigger_firing: ref });
+  assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
+  const replay = await api("POST", `/runs/${target}/messages`, { content: hand.sent.input.content, trigger_firing: ref });
+  assert.deepEqual([replay.status, replay.headers.get("idempotent-replayed")], [202, "true"]);
+});
+
+test("a server with no launch hook delivers a message_run trigger's event itself, as before, and refuses trigger_firing on a message", { timeout: 120_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const served = await serve(t, { runner: false });
+  const { api } = served;
+  await made(api, "lone");
+  const target = (await api("POST", "/agents/lone/runs", { input: { content: "Hi." }, max_cost_usd: 0.5 })).body.run_id;
+  const created = await api("POST", "/triggers", { name: "pings", source: { kind: "webhook" }, target: { kind: "message_run", run_id: target, input: { content: "A ping came." } } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: signing } = created.body;
+  const event = await post(served.baseUrl, id, { text: "ping" }, signing);
+  const sent = await firingOnce(api, id, event.body.key, (f) => f.status !== "due", "delivered here");
+  assert.deepEqual([sent.status, sent.run_id], ["sent", target], JSON.stringify(sent));
+  const answer = await api("POST", `/runs/${target}/messages`, { content: "ping", trigger_firing: { trigger_id: id, firing_id: event.body.key } });
+  assert.equal(answer.status, 422, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.error.fields.map((f) => [f.field, f.reason]), [["trigger_firing", "not_allowed"]]);
+});

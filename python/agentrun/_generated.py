@@ -945,6 +945,7 @@ __all__ = [
     "McpServersResource",
     "MessageCreate",
     "MessageCreateMcpAuthValue",
+    "MessageCreateTriggerFiring",
     "MessageResult",
     "Meter",
     "MoveSourceAgentBody",
@@ -8662,11 +8663,17 @@ class MessageCreate(_MessageCreateRequired, total=False):
     learn: bool
     model_key: str
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
+    trigger_firing: MessageCreateTriggerFiring
     keys: dict[str, str]
 
 
 class MessageCreateMcpAuthValue(TypedDict):
     headers: dict[str, str]
+
+
+class MessageCreateTriggerFiring(TypedDict):
+    trigger_id: str
+    firing_id: str
 
 
 SendMessageResponse: TypeAlias = "MessageResult"

@@ -174,6 +174,10 @@ const FINAL = FINAL_STATES.map((state) => `'${state}'`).join(", ");
  *  retry_at, not passed at the `?` it binds (the triggers' clock). It holds its trigger's room as a run in progress
  *  (roomTaken, waiting's free, held) and stays in the history (prune). */
 const holdsRoom = (f: string): string => `(${f}.status = 'sent' AND ${f}.run_id IS NULL AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
+/** A trigger's firing whose message to the run the `?` binds is not written yet: due, or one the launch hook's host took
+ *  for that run (sent to it with a startBy: triggers.ts handMessage), which the host's delivery writes once. The write
+ *  clears retry_at, so a second delivery finds it written. */
+const undelivered = "(status = 'due' OR (status = 'sent' AND run_id = ? AND retry_at IS NOT NULL))";
 /** Run `r` (the alias) is one of trigger `t`'s runs in progress (`t` an expression naming its id, written twice): not
  *  final, and named by one of its firings, started with it or sent to it (a conversation's follow-up that opened it
  *  again), or by one of its conversations (which outlives its firings in the history while its run works:
@@ -1467,8 +1471,8 @@ class SqliteStore implements Store {
         const sent = await db.transaction(async (tx) => {
           const at = now();
           await d.lockRow(tx, "triggers", "id", triggerId);
-          const firing = await tx.get<{ status: string }>("SELECT status FROM trigger_firings WHERE trigger_id = ? AND key = ?", triggerId, key);
-          if (!firing || firing.status !== "due") return undefined;
+          const firing = await tx.get<{ n: number }>(`SELECT 1 AS n FROM trigger_firings WHERE trigger_id = ? AND key = ? AND ${undelivered}`, triggerId, key, runId);
+          if (!firing) return undefined;
           if (conversation !== undefined) await refuseConversationMoved(tx, triggerId, conversation, runId);
           const waiting = (await tx.get<{ n: number }>(
             `SELECT COUNT(*) AS n FROM commands WHERE run_id = ? AND taken_at IS NULL AND ${d.jsonText(readableJson(d, "body"), ["origin", "trigger_id"])} = ?`, runId, triggerId,
@@ -2089,8 +2093,8 @@ class SqliteStore implements Store {
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
           if (firing) {
             const sent = await tx.runCounted(
-              "UPDATE trigger_firings SET status = 'sent', run_id = ?, reason = NULL, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0 WHERE trigger_id = ? AND key = ? AND status = 'due'",
-              runId, firing.triggerId, firing.key,
+              `UPDATE trigger_firings SET status = 'sent', run_id = ?, reason = NULL, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0 WHERE trigger_id = ? AND key = ? AND ${undelivered}`,
+              runId, firing.triggerId, firing.key, runId,
             );
             if (sent === 0) throw new FiringMoved(firing.triggerId, firing.key);
             await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);

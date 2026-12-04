@@ -1183,7 +1183,8 @@ export interface Triggers {
   /** A message_run firing's message queued for run `runId` as a command row (its body's origin names the trigger), with
    *  the firing marked sent and the trigger's streak reset, in one transaction; unless the run already holds `bound.max`
    *  untaken command rows from this trigger, read in that same transaction: then the firing is skipped with
-   *  `bound.reason` and nothing is queued. Undefined when the firing is gone or no longer due. A run that has ended takes no
+   *  `bound.reason` and nothing is queued. Undefined when the firing is gone, or neither due nor one its launch hook's
+   *  host took for `runId` (sent to it with a startBy, which this write clears: triggers.ts handMessage). A run that has ended takes no
    *  message (RunFinal, as command()), and nothing is written; nor does one its `conversation` no longer reaches
    *  (ConversationMoved, MessageFiring). */
   message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
@@ -1399,8 +1400,9 @@ export interface Runs {
    *  the end it read, never a later one): any other is RunFinal too. With `firing` (a conversation's event, the follow-up
    *  it is: triggers.ts converse), that firing is marked sent with this run and its trigger's streak reset in the same
    *  transaction, its trigger's row locked after the run's agent and before the run (the order triggers.fire, a
-   *  trigger's update and store.triggers.message keep); a firing that is gone or
-   *  no longer due is FiringMoved, and nothing is written, so a firing driven again never opens the run twice. Its
+   *  trigger's update and store.triggers.message keep); a firing that is gone, or neither due nor taken by its launch
+   *  hook's host for this run (store.triggers.message's same rule), is FiringMoved, and nothing is written, so a firing driven
+   *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
   reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: MessageFiring }): Promise<Command>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the

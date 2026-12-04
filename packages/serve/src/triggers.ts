@@ -27,6 +27,8 @@
 // then is handed to the host instead: sent when the host takes it, a failed try (hook_failed and why) when it does not.
 // A host that took a firing and then starts no run for it (its own job failed at launch) releases it: failed at once,
 // host_released, so its trigger's room is free for the next firing without waiting out start_by.
+// A message firing (a message_run's, a conversation's later event) is handed to the host too, as kind "message", and is
+// never delivered here: the host delivers it through the API (handedMessage), and the firing is sent when it takes it.
 import { createHash, randomBytes } from "node:crypto";
 import { type MessageOrigin, TRIGGER_LABELS, type TriggerSource } from "./timeline/index.js";
 import { agentDeleting, purgedAgent } from "./agents.js";
@@ -36,7 +38,7 @@ import { EFFORTS } from "./model.js";
 import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
-import { type Handed, handToHost, HookFailed, type HookFiring, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
+import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -207,6 +209,10 @@ export type RunTrigger = { id: string; firing_key: string; name?: string; attrs?
  *  the host may lower it again. The start writes its run with the firing's start in the same write (store.runs.create `firing`), so a
  *  release of the firing meanwhile refuses it (FiringMoved) and leaves no run. */
 export type HandedStart = { key: string; trigger: RunTrigger; from: MessageOrigin; title: string; target: Extract<Target, { kind: "start_run" }>; told?: FiringHooked; previous: boolean };
+/** A host's delivery of a message firing the launch hook handed it (Triggers.handedMessage): the firing's key (the
+ *  message's id), the trigger's origin, the bound its trigger's messages wait within, and the conversation it is an event
+ *  of, all as send and converse would give TriggerDeps.message here. */
+export type HandedMessage = { key: string; from: MessageOrigin; bound: { max: number; reason: string }; conversation?: string };
 /** The engine's clock and its one timer: Date.now and setTimeout, or a test's. */
 export type TriggerClock = { now(): number; arm(fire: () => void, ms: number): { clear(): void } };
 export type TriggerDeps = {
@@ -258,7 +264,8 @@ export type TriggerDeps = {
   /** What source `kind`'s sender keeps of its triggers, when it is set up from here (TriggerUpstream); none for the rest. */
   upstream?(kind: string): TriggerUpstream | undefined;
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL): set, a firing that would start a run here is handed to the host
-   *  instead (trigger-launch-hook.ts); a message_run firing starts no run and is sent here as ever. */
+   *  instead (trigger-launch-hook.ts), and so is a message firing (a message_run's, a conversation's later event): the
+   *  host delivers it (handedMessage), never this server. */
   launchHook?: LaunchHook;
   /** The server serves the run API only (AGENTRUN_API_ONLY=1, api-only.ts): its runs are its backend's to start. With no
    *  launch hook, a firing that would start a run here fails in HOOKLESS words, never started: a trigger kept from before
@@ -388,6 +395,8 @@ const released = (firing: FiringRow): boolean => firing.status === "failed" && f
 /** A 422 not_due on `field` (a release's `firing_id`, a host start's `trigger_firing.firing_id`) in `message`'s words,
  *  with `details` for a host to match (RUN_STARTED, HOST_RELEASED) when given. */
 const notDue = (field: string, message: string, details?: Record<string, string>) => new ApiError("input_invalid", message, { fields: [{ field, reason: "not_due", message }], ...(details ? { details } : {}) });
+/** A 422 on a host's `trigger_firing` (a run's, a message's), on `field`, in `message`'s words. */
+const firingRefused = (reason: string, message: string, field = "trigger_firing") => invalid([{ field, reason, message }]);
 /** `work` once every work queued under `id` in `queue` before it has settled; the entry is removed once idle. */
 function inLine<T>(queue: Map<string, Promise<void>>, id: string, work: () => Promise<T>): Promise<T> {
   const done = (queue.get(id) ?? Promise.resolve()).then(work);
@@ -1348,10 +1357,10 @@ export class Triggers {
       await this.offThere([trigger]);
       return;
     }
-    const bound = adapterIn(this.adapters, firing.by)?.delivery === "clock" && !eventful(adapterIn(this.adapters, firing.by)) ? { max: 1, reason: "A message from this trigger is already waiting." } : { max: DUE_KEPT, reason: `${DUE_KEPT} messages from this trigger are already waiting for its run.` };
+    if (this.deps.launchHook) return this.handMessage(trigger, firing, target.run_id, null, this.deps.launchHook);
     let skipped: string | undefined;
     try {
-      skipped = (await this.deps.message(target, this.inputOf(trigger, firing), firing.key, this.originOf(trigger), bound))?.skipped;
+      skipped = (await this.deps.message(target, this.inputOf(trigger, firing), firing.key, this.originOf(trigger), this.boundOf(firing)))?.skipped;
     } catch (error) {
       if (this.closed) return;
       return this.answered(trigger.id, firing.key, error, target.run_id);
@@ -1364,10 +1373,10 @@ export class Triggers {
   /** An event of conversation `key`, its message to `runId`, the run the conversation reaches (send, `conversation`). The
    *  message's write reads the conversation again (store MessageFiring): one that no longer reaches the run writes nothing. */
   private async converse(trigger: Trigger, firing: FiringRow, { runId, key }: { runId: string; key: string }): Promise<void> {
-    const bound = { max: DUE_KEPT, reason: `${DUE_KEPT} messages from this trigger are already waiting for its run.` };
+    if (this.deps.launchHook) return this.handMessage(trigger, firing, runId, key, this.deps.launchHook);
     let skipped: string | undefined;
     try {
-      skipped = (await this.deps.message({ kind: "message_run", run_id: runId, input: {} }, this.inputOf(trigger, firing, true), firing.key, this.originOf(trigger), bound, { conversation: key }))?.skipped;
+      skipped = (await this.deps.message({ kind: "message_run", run_id: runId, input: {} }, this.inputOf(trigger, firing, true), firing.key, this.originOf(trigger), this.boundOf(firing, key), { conversation: key }))?.skipped;
     } catch (error) {
       if (this.closed) return;
       // The firing was settled meanwhile (another drive of it opened the run with it): nothing more is written.
@@ -1386,6 +1395,34 @@ export class Triggers {
     // writes nothing.
     await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId, from: "due" }, { reset: true });
     await this.keptConversation(trigger.id, key);
+  }
+
+  /** The most of a trigger's messages that wait untaken for its run, and the words a firing past it is skipped in: a
+   *  clock's firings coalesce to one, a pushed source's, a run now's or a conversation's (`conversation`) keep each, up
+   *  to DUE_KEPT. */
+  private boundOf(firing: Pick<FiringRow, "by">, conversation?: string): { max: number; reason: string } {
+    const adapter = adapterIn(this.adapters, firing.by);
+    return conversation === undefined && adapter?.delivery === "clock" && !eventful(adapter) ? { max: 1, reason: "A message from this trigger is already waiting." } : { max: DUE_KEPT, reason: `${DUE_KEPT} messages from this trigger are already waiting for its run.` };
+  }
+
+  /** A message firing on a server with the launch hook, to run `runId` (the trigger's target's, or conversation
+   *  `conversation`'s): handed to the host as kind "message", never delivered here; the host delivers it through the API
+   *  (handedMessage). A 2xx makes it sent to the run, keeping its attrs and with a startBy LAUNCH_HOOK_LATE_START_MS after
+   *  that answer, until which the host may still deliver it; a 429, a 5xx or no answer is a failed try (answered); any
+   *  other answer skips it with the host's code. Each write is only while it is due: a delivery during the hand sent it
+   *  already. The server's stop leaves it due, handed again under the same webhook-id at the next start. */
+  private async handMessage(trigger: Trigger, firing: FiringRow, runId: string, conversation: string | null, hook: LaunchHook): Promise<void> {
+    const sent: HookMessage = {
+      kind: "message", firing_id: firing.key, trigger_id: trigger.id, agent_id: trigger.agentId, run_id: runId, conversation,
+      input: this.inputOf(trigger, firing, conversation !== null), fired_at: second(firing.nominalAt),
+    };
+    const handed: Handed | HookFailed = await handToHost(hook, sent, this.stopping.signal, () => this.clock.now()).catch((error: unknown) => (error instanceof HookFailed ? error : Promise.reject(error)));
+    if (this.closed || "stopped" in handed) return;
+    if (handed instanceof HookFailed && handed.retryable) return this.answered(trigger.id, firing.key, handed);
+    if (handed instanceof HookFailed) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: handed.hostCode ?? handed.message, from: "due" }));
+    await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId, keepAttrs: true, startBy: this.clock.now() + LAUNCH_HOOK_LATE_START_MS, from: "due" }, { reset: true });
+    if (conversation !== null) await this.keptConversation(trigger.id, conversation);
+    this.deps.say({ condition: "trigger_handed", trigger: trigger.id, firing: firing.key, run: runId });
   }
 
   /** The firing kept due, waiting for its trigger's room (no try counted, no retry time): a tick drives it once the store
@@ -1514,21 +1551,14 @@ export class Triggers {
    *  starts the firing with it. Or the run already started under that key, `replayed`. Refused, in words, unless this
    *  server has the hook and the firing, of a start_run trigger on `agentId`, may start now (startRoom). */
   async handedStart(given: unknown, agentId: string, start: (firing: HandedStart) => Promise<{ run_id: string }>): Promise<{ run_id: string; replayed: boolean }> {
-    const refused = (reason: string, message: string, field = "trigger_firing") => invalid([{ field, reason, message }]);
-    if (!this.deps.launchHook) throw refused("not_allowed", "This server has no launch hook: a run starts as a trigger firing's only when the hook handed that firing to its host.");
-    if (!isObject(given)) throw refused("wrong_type", "trigger_firing is { trigger_id, firing_id }, as the launch hook sent them.");
-    const extra = unknownFields(given, ["trigger_id", "firing_id"]);
-    if (extra.length) throw invalid(extra.map((issue) => ({ ...issue, field: `trigger_firing.${issue.field}` })));
-    const { trigger_id: triggerId, firing_id: key } = given;
-    if (typeof triggerId !== "string" || !ID.test(triggerId)) throw refused("wrong_type", "trigger_id is the trigger's id, as the launch hook sent it.", "trigger_firing.trigger_id");
-    if (typeof key !== "string" || !/^fir_[0-9a-f]{32}$/.test(key)) throw refused("wrong_type", "firing_id is the firing's id, as the launch hook sent it.", "trigger_firing.firing_id");
+    const { triggerId, key } = this.firingRef(given, "a run starts as a trigger firing's only when the hook handed that firing to its host");
     // Read again from the top when its start_by moved under the check (its run started meanwhile, by another start of
     // it), or another start of it on this server it followed wrote no run.
     for (;;) {
       const trigger = await this.find(triggerId);
-      if (!trigger || trigger.target.kind !== "start_run" || trigger.target.agent_id !== agentId) throw refused("not_found", `This agent has no trigger ${triggerId} that starts its runs.`, "trigger_firing.trigger_id");
+      if (!trigger || trigger.target.kind !== "start_run" || trigger.target.agent_id !== agentId) throw firingRefused("not_found", `This agent has no trigger ${triggerId} that starts its runs.`, "trigger_firing.trigger_id");
       const firing = await this.store.triggers.firing(triggerId, key);
-      if (!firing) throw refused("not_found", `Trigger ${triggerId} has no firing ${key}.`, "trigger_firing.firing_id");
+      if (!firing) throw firingRefused("not_found", `Trigger ${triggerId} has no firing ${key}.`, "trigger_firing.firing_id");
       // The run already under its key is its run. A stop between that run's write and handedRan left the firing sent with
       // no run, so a repeated start starts the firing with it.
       const prior = await this.deps.runOf(key);
@@ -1586,6 +1616,71 @@ export class Triggers {
         room.release();
       }
     }
+  }
+
+  /** A host's `trigger_firing` { trigger_id, firing_id } (RunCreate's, MessageCreate's), read: refused in words (`why`
+   *  says when one is taken) unless this server has the launch hook and both are ids as the hook sends them. */
+  private firingRef(given: unknown, why: string): { triggerId: string; key: string } {
+    if (!this.deps.launchHook) throw firingRefused("not_allowed", `This server has no launch hook: ${why}.`);
+    if (!isObject(given)) throw firingRefused("wrong_type", "trigger_firing is { trigger_id, firing_id }, as the launch hook sent them.");
+    const extra = unknownFields(given, ["trigger_id", "firing_id"]);
+    if (extra.length) throw invalid(extra.map((issue) => ({ ...issue, field: `trigger_firing.${issue.field}` })));
+    const { trigger_id: triggerId, firing_id: key } = given;
+    if (typeof triggerId !== "string" || !ID.test(triggerId)) throw firingRefused("wrong_type", "trigger_id is the trigger's id, as the launch hook sent it.", "trigger_firing.trigger_id");
+    if (typeof key !== "string" || !/^fir_[0-9a-f]{32}$/.test(key)) throw firingRefused("wrong_type", "firing_id is the firing's id, as the launch hook sent it.", "trigger_firing.firing_id");
+    return { triggerId, key };
+  }
+
+  /** The message the host delivers through the API (POST /runs/{id}/messages `trigger_firing`) for a firing the launch
+   *  hook handed it as kind "message" (handMessage), written by `deliver` as send or converse writes one here: under the
+   *  firing's key, with the trigger's origin and bound and the firing's conversation, the firing marked sent in the same
+   *  write (store.triggers.message, runs.reopen `firing`). Refused, in words, unless this server has the hook and the
+   *  firing was handed for run `runId`: due (being handed, or waiting on its retry) with `runId` its target's run or its
+   *  conversation's, or sent to `runId` with its startBy not passed (its host took it and may still deliver it). One sent
+   *  to `runId` with no startBy was delivered: `replayed`, nothing written. A run that takes no message now ends the
+   *  firing as send and converse would (a conversation's event skipped in its words, a message_run's firing failed) and
+   *  the refusal is answered; a busy server's answer leaves it as it is, for the host to try again. `key`: the firing's,
+   *  the message's id. */
+  async handedMessage(given: unknown, runId: string, deliver: (firing: HandedMessage) => Promise<void | { skipped: string }>): Promise<{ key: string; replayed: boolean }> {
+    const { triggerId, key } = this.firingRef(given, "a message is a trigger's only when the hook handed its firing to the host");
+    const trigger = await this.find(triggerId);
+    if (!trigger) throw firingRefused("not_found", `There is no trigger ${triggerId}.`, "trigger_firing.trigger_id");
+    const firing = await this.store.triggers.firing(triggerId, key);
+    if (!firing) throw firingRefused("not_found", `Trigger ${triggerId} has no firing ${key}.`, "trigger_firing.firing_id");
+    const delivered = (f: FiringRow | undefined) => f?.status === "sent" && f.runId === runId && f.startBy === null;
+    if (delivered(firing)) return { key, replayed: true };
+    const conversation = trigger.target.kind === "start_run" && this.adapter(trigger.source).conversation?.(trigger.source) ? talkOf(firing.attrs)?.key : undefined;
+    const row = firing.status === "due" && conversation !== undefined ? await this.store.triggers.conversation(triggerId, conversation) : undefined;
+    const handedTo = firing.status === "sent"
+      ? firing.startBy !== null && this.clock.now() <= firing.startBy ? firing.runId : null
+      : firing.status !== "due" ? null : trigger.target.kind === "message_run" ? trigger.target.run_id : row?.opener === null ? row.runId : null;
+    const what = `Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}`;
+    if (handedTo !== runId) throw notDue("trigger_firing.firing_id", `${what}: a message is delivered for a firing only when the launch hook handed it for run ${runId}, and within ${LAUNCH_HOOK_LATE_START_MS / 60_000} minutes of its host's answer.`);
+    let skipped: string | undefined;
+    try {
+      skipped = (await deliver({ key, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}) }))?.skipped;
+    } catch (error) {
+      // Another delivery of the firing wrote first, or its conversation moved off the run: read again below.
+      if (!(error instanceof FiringMoved || error instanceof ConversationMoved)) {
+        if (error instanceof ApiError && !RETRYABLE.has(error.code)) await this.undelivered(trigger.id, firing, runId, conversation, error);
+        throw error;
+      }
+    }
+    if (skipped !== undefined) {
+      await this.undelivered(trigger.id, firing, runId, conversation, skipped);
+      throw new ApiError("not_continuable", `The run takes no message from this trigger now: ${skipped}`);
+    }
+    const now = await this.store.triggers.firing(triggerId, key);
+    if (!delivered(now)) throw notDue("trigger_firing.firing_id", `Firing ${key} moved while its message was written, and is ${now?.status ?? "gone"}: nothing was delivered for it.`);
+    return { key, replayed: false };
+  }
+
+  /** Firing `firing`, which run `runId` took no message of (handedMessage), ended as send and converse end one: a
+   *  conversation's event skipped in the words of `why`, a message_run's firing failed. Only while it is as it was read. */
+  private async undelivered(triggerId: string, firing: FiringRow, runId: string, conversation: string | undefined, why: string | Error): Promise<void> {
+    const from = { from: firing.status };
+    if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, ...from });
+    else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, from);
   }
 
   /** Firing `key`'s startBy, which a host start pushed out from `pushed.from` to `pushed.to` and then wrote no run, put
