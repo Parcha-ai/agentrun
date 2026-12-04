@@ -165,22 +165,56 @@ async function withImports(entry) {
   return [...seen].sort();
 }
 
-/** The paths outside apps/console that the console's own files import by a relative path. A test's `?raw` read aside: Vite
- *  hands that file to the test's run, and the build's type-check takes its type from vite/client without reading it. */
-async function consoleImportsOutside() {
-  const app = join(ROOT, "apps/console");
-  const outside = new Set();
-  for (const entry of await readdir(app, { recursive: true, withFileTypes: true })) {
+const CONSOLE = join(ROOT, "apps/console");
+/** The console's own code files, its installed dependencies, build output and e2e folder aside: each one's path, its path
+ *  in the console and its text. */
+async function consoleSources() {
+  const out = [];
+  for (const entry of await readdir(CONSOLE, { recursive: true, withFileTypes: true })) {
     const file = join(entry.parentPath, entry.name);
-    const inApp = relative(app, file);
+    const inApp = relative(CONSOLE, file);
     if (!entry.isFile() || !/\.(ts|tsx|mjs|js)$/.test(entry.name) || /^(node_modules|dist|e2e)\//.test(inApp)) continue;
-    for (const [, spec] of (await readFile(file, "utf8")).matchAll(RELATIVE_IMPORT)) {
-      if (spec.includes("?") && /\.test\.tsx?$/.test(entry.name)) continue;
+    out.push({ file, inApp, text: await readFile(file, "utf8") });
+  }
+  return out;
+}
+/** A test's `?raw` read: Vite hands that file to the test's run, and the build's type-check takes its type from
+ *  vite/client without reading it, so the build never reads it. */
+const rawInTest = (inApp, spec) => spec.includes("?") && /\.test\.tsx?$/.test(inApp);
+
+/** The paths outside apps/console that the console's own files import by a relative path, a test's `?raw` read aside. */
+async function consoleImportsOutside() {
+  const outside = new Set();
+  for (const { file, inApp, text } of await consoleSources()) {
+    for (const [, spec] of text.matchAll(RELATIVE_IMPORT)) {
+      if (rawInTest(inApp, spec)) continue;
       const target = resolve(dirname(file), spec.replace(/\?.*$/, ""));
-      if (relative(app, target).startsWith("..")) outside.add(relative(ROOT, target));
+      if (relative(CONSOLE, target).startsWith("..")) outside.add(relative(ROOT, target));
     }
   }
   return [...outside].sort();
+}
+
+const BARE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*)["']([^"'./][^"']*)["']/g;
+/** What the console's own files import outside apps/console through one of its tsconfig's aliases (`paths`, from its
+ *  `baseUrl`, the console's folder), a test's `?raw` read aside: each file reached, with the file that imports it and
+ *  how. An alias names a folder, but a path through it can leave that folder: `@dsl/edit` is under packages/dsl/src,
+ *  `@dsl/../schema/workflow.schema.json` under packages/dsl/schema. */
+async function consoleAliasImportsOutside(paths) {
+  const aliases = Object.entries(paths).map(([alias, [target]]) => ({ alias: alias.replace(/\*$/, ""), target: target.replace(/\*$/, ""), wild: alias.endsWith("*") }))
+    .sort((a, b) => b.alias.length - a.alias.length);
+  const found = [];
+  for (const { inApp, text } of await consoleSources()) {
+    for (const [, spec] of text.matchAll(BARE_IMPORT)) {
+      if (rawInTest(inApp, spec)) continue;
+      const bare = spec.replace(/\?.*$/, "");
+      const alias = aliases.find((a) => (a.wild ? bare.startsWith(a.alias) : bare === a.alias));
+      if (!alias) continue;
+      const target = resolve(CONSOLE, alias.target + (alias.wild ? bare.slice(alias.alias.length) : ""));
+      if (relative(CONSOLE, target).startsWith("..")) found.push({ inApp, spec, path: relative(ROOT, target) });
+    }
+  }
+  return found;
 }
 
 test("phoned, the daemon and the run helper build in stages of their own, from their own folders and the computer package's version alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
@@ -279,6 +313,15 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   const sources = copiedPaths(stage);
   assert.ok(sources.includes("apps/console"), "the stage copies the console's folder");
   for (const path of needed) assert.ok(sources.some((source) => path === source || path.startsWith(`${source}/`)), `the stage copies ${path}, which the console's build reads`);
+  // An import through an alias reaches outside the console as a relative one does, and can leave the folder the alias
+  // names: each file it reaches is one the stage copies and the build script hashes.
+  const reached = await consoleAliasImportsOutside(paths);
+  assert.ok(reached.some(({ spec }) => spec.startsWith("@dsl/")), "the imports through an alias are read");
+  const under = (path, folders) => folders.some((folder) => path === folder || path.startsWith(`${folder}/`));
+  for (const { inApp, spec, path } of reached) {
+    assert.ok(under(path, sources), `the stage copies ${path}, which apps/console/${inApp} imports as ${spec}`);
+    assert.ok(under(path, named), `build-console.mjs's INPUTS names ${path}, which apps/console/${inApp} imports as ${spec}`);
+  }
   // And nothing more: a path its build does not read would rebuild the console for an edit that cannot change it.
   for (const source of sources.filter((path) => path !== "apps/console" && !path.startsWith("scripts/"))) assert.ok(needed.has(source), `the console's build reads ${source}`);
   // Tailwind reads class names by a glob, and a glob over a folder the stage lacks matches nothing in silence, where an
