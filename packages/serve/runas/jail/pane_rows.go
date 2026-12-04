@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -187,13 +188,24 @@ func connectWait(addr string, port int) syscall.Errno {
 		fd             int32
 		events, revent int16
 	}{int32(fd), 0x4, 0} // POLLOUT
-	timeout := syscall.Timespec{Sec: 1}
-	n, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
-	if e != 0 {
-		return e
-	}
-	if n == 0 {
-		return syscall.ETIMEDOUT
+	// A signal that interrupts the wait (EINTR) is no answer: wait out the rest of the second.
+	for deadline := time.Now().Add(time.Second); ; {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return syscall.ETIMEDOUT
+		}
+		timeout := syscall.NsecToTimespec(left.Nanoseconds())
+		n, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
+		if e == syscall.EINTR {
+			continue
+		}
+		if e != 0 {
+			return e
+		}
+		if n == 0 {
+			return syscall.ETIMEDOUT
+		}
+		break
 	}
 	soErr, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_ERROR)
 	if err != nil {

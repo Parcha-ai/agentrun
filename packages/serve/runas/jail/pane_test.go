@@ -689,6 +689,7 @@ func privilegedPaneScene(t *testing.T) (paneScene, string) {
 	}
 	s.port, s.otherPort = listenTCP(t), listenTCP(t)
 	s.otherTTY = openTerminal(t)
+	s.hostAddr = hostAddress(t)
 	return s, jail
 }
 
