@@ -355,10 +355,14 @@ test("create's connection is closed when the computer is deleted another way: ne
 });
 
 test("a create that fails after its daemon answered leaves no connection kept: the computer deleted, its bridge killed", async () => {
+	let lists = 0;
 	const { fake, provider } = setup({
-		onStep: (method) => {
-			// The read of the name after the daemon answered (converge.last) fails: create gives the computer up.
-			if (method === "list" && fake.events.some(({ what }) => what === "daemon exec.run")) throw new Error("503: the listing is down");
+		onStep: async (method) => {
+			// The last read of the name (converge.last, the third listing: the request's, then the first read's) fails once
+			// the daemon answered: create gives the computer up.
+			if (method !== "list" || ++lists !== 3) return;
+			for (let i = 0; i < 500 && !fake.events.some(({ what }) => what === "daemon exec.run"); i++) await turn();
+			throw new Error("503: the listing is down");
 		},
 	});
 	const refused = await create(provider, OPEN);

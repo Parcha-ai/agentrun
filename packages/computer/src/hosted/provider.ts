@@ -470,8 +470,8 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	readonly #built: { script: string; sha256: string } | undefined;
 	/**
-	 * Each create's start of its last convergence, on a host whose names are unique (#createOnce), by machine id: called
-	 * once the bridge's hello is sent, so the listing runs beside the reads from inside.
+	 * Each create's start of its last convergence, where the reads run beside the start (#createBeside), by machine id:
+	 * called once the bridge's hello is sent, so the listing runs beside the reads from inside.
 	 */
 	readonly #bridged = new Map<string, () => void>();
 
@@ -956,7 +956,7 @@ export class HostedProvider implements ComputerProvider {
 			last ??= this.#converge(name, ref.id, signal).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
 			return last;
 		};
-		if (unique) this.#bridged.set(ref.id, () => void startLast());
+		this.#bridged.set(ref.id, () => void startLast());
 		let prepared: Result<string[]>;
 		try {
 			prepared = await this.#prepare(spec, ref, made, within, mark);
