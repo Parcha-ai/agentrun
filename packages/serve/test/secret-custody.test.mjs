@@ -195,8 +195,10 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
   const writers = [];
   let stopped;
   const stop = () => (stopped ??= (async () => {
-    // Each writer's end awaited, never let stop this one's: what a writer's teardown threw is thrown after this one's.
+    // Each writer's end awaited, never let stop this one's: what a writer's teardown threw is thrown after this one's
+    // kill, and its directory is kept then, for a writer that could not be stopped may still write there.
     const ended = await Promise.allSettled(writers.map((writer) => writer()));
+    const failed = ended.find((one) => one.status === "rejected");
     // Every process under the launcher, found before it goes (its children then belong to init), killed, and waited for.
     // Read and signalled in one turn of the event loop, so the launcher is not reaped between the check and the kill.
     const tree = new Set(alive ? treeOf(child.pid) : []);
@@ -217,9 +219,8 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
     for (const end = Date.now() + 10_000; [...tree].some((pid) => (pid === child.pid ? alive : processAlive(pid))); await sleep(50)) {
       if (Date.now() > end) throw new Error(`still running after the test: ${[...tree].filter((pid) => processAlive(pid)).map((pid) => `${pid} ${read(`/proc/${pid}/cmdline`)?.toString().replaceAll("\0", " ").slice(0, 80)}`).join("; ")}`);
     }
-    await rm(dir, { recursive: true, force: true });
-    const failed = ended.find((one) => one.status === "rejected");
     if (failed) throw failed.reason;
+    await rm(dir, { recursive: true, force: true });
   })());
   t.after(stop);
   into?.writers.push(stop);
