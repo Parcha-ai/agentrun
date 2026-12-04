@@ -50,7 +50,7 @@
       {
         "name": "read",
         "summary": "Read a file in the run's work/.",
-        "nodes": true,
+        "nodes": false,
         "calls": false,
         "available": true,
         "harnesses": [
@@ -62,7 +62,7 @@
       {
         "name": "write",
         "summary": "Write a file in the run's work/.",
-        "nodes": true,
+        "nodes": false,
         "calls": false,
         "available": true,
         "harnesses": [
@@ -74,7 +74,7 @@
       {
         "name": "edit",
         "summary": "Edit a file in the run's work/.",
-        "nodes": true,
+        "nodes": false,
         "calls": false,
         "available": true,
         "harnesses": [
@@ -120,7 +120,7 @@
       {
         "name": "browser",
         "summary": "Drive a Browserbase browser: open pages, read and screenshot them, and act on them.",
-        "nodes": true,
+        "nodes": false,
         "calls": false,
         "available": false,
         "missing": [
@@ -162,9 +162,8 @@
         "report"
       ],
       "node_tools": [
-        "read",
-        "write",
-        "edit"
+        "web_fetch",
+        "web_search"
       ],
       "adapters": [
         "runNode"

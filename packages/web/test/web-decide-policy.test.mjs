@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as web from "./fixtures/web-entries.mjs";
-import { createWeb } from "../dist/index.js";
-import { deciderFrom, searchText, siftSearch, webFetchText } from "../dist/server.js";
+import { createWeb, searchText, webFetchText } from "../dist/index.js";
+import { deciderFrom, siftSearch } from "../dist/server.js";
 import { A, B, decideSteps, decideWeb, LONG, pagesOf, PUBLIC, scoringProvider, SCORES, TASK } from "./fixtures/decide-runs.mjs";
 
 const golden = JSON.parse(readFileSync(new URL("./fixtures/decide-runs.golden.json", import.meta.url), "utf8"));

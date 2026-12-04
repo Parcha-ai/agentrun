@@ -78,7 +78,7 @@ const policy = {
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
  *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
  *  the test's. `answerMs`: how long the provider takes to answer. */
-async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0 } = {}) {
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
@@ -97,6 +97,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
       return Response.json({ ok: true, tokens: 1 });
     },
     ...(peers === null ? {} : { peers: peers ?? { mode, session } }),
+    ...(onRefused ? { onRefused } : {}),
   }, key);
   t.after(() => p.close());
   const peerLines = () => logs.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line));
@@ -743,4 +744,38 @@ test('a socket of this process reads as its inode as it is accepted', { skip }, 
   const { inode } = await server.next(1);
   assert.match(inode, /^\d+$/);
   assert.equal(socketInodeNow(undefined), undefined);
+});
+
+/** The test's policy, refusing every body before it is sent. */
+const refusing = { ...policy, apply: () => { throw new host.ProxyRefusal(403, 'refused by the test policy'); } };
+
+test("a refusal of the policy's is told the host (onRefused) only for the session's own request: another process with the key tells nothing", { skip: skipPy }, async (t) => {
+  const told = [];
+  const { p, port, sent } = await proxyFor(t, { policy: refusing, onRefused: (refusal) => told.push(refusal) });
+  const harness = await connected(t, port);
+  p.admitProcess(harness.pid);
+  const outsider = await connected(t, port);
+  assert.equal(await status(outsider), '403');
+  assert.deepEqual(told, [], 'an outsider that read the key ends nothing');
+  assert.equal(await status(harness), '403');
+  assert.deepEqual(told, [{ status: 403, message: 'refused by the test policy', body: {} }], "the session's own request is told, with its body as sent");
+  assert.equal(sent.length, 0);
+});
+
+test("a side key's refusal tells nothing; with no peer check the session's key is the session's", async (t) => {
+  const told = [];
+  const { p } = await proxyFor(t, { peers: null, policy: refusing, onRefused: (refusal) => told.push(refusal) });
+  const ask = (key, body) => fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` }, body }).then((r) => r.status);
+  assert.equal(await ask(p.sideKey('host-check'), '{"a":1}'), 403);
+  assert.deepEqual(told, [], "the host's own request");
+  assert.equal(await ask(KEY, '{"a":1}'), 403);
+  assert.deepEqual(told, [{ status: 403, message: 'refused by the test policy', body: { a: 1 } }]);
+});
+
+test("a hook that throws is logged, and the request is refused as before", async (t) => {
+  const { p, logs } = await proxyFor(t, { peers: null, policy: refusing, onRefused: () => { throw new Error('host broke'); } });
+  const r = await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: '{}' });
+  assert.equal(r.status, 403);
+  assert.match(await r.text(), /refused by the test policy/);
+  assert.ok(logs.some((line) => line.includes('onRefused threw')));
 });

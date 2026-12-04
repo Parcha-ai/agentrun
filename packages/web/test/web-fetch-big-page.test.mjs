@@ -7,8 +7,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { publicFetch } from "@parcha/pi-browser";
-import { createWeb } from "../dist/index.js";
-import { deciderFrom, PAGE_MAX_BYTES, PAGE_READ_MAX_CHARS, webFetchText } from "../dist/server.js";
+import { createWeb, webFetchText } from "../dist/index.js";
+import { deciderFrom, PAGE_MAX_BYTES, PAGE_READ_MAX_CHARS } from "../dist/server.js";
 import { scoringProvider } from "./fixtures/decide-runs.mjs";
 import { guard } from "./support.mjs";
 

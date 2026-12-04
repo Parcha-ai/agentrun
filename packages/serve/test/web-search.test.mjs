@@ -14,6 +14,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { parallelExtract, webFetch } from "./fixtures/serve-web.mjs";
 import * as kernel from "@parcha/agentrun-kernel";
 import * as web from "@parcha/agentrun-web/server";
+import { searchText } from "@parcha/agentrun-web";
 import { PARALLEL_EXTRACT_USD, PARALLEL_SEARCH_URL, PARALLEL_SEARCH_USD, parallelSearched } from "@parcha/agentrun-web/server";
 import * as keyless from "../dist/web-run.js";
 import { hostedSearch, hostedSearched } from "../dist/hosted-search.js";
@@ -29,7 +30,7 @@ import { forgetHolds } from "../dist/web-holds.js";
 // Each case starts as on a server just started: no keyless hold a case before it met (web-holds.ts).
 beforeEach(() => forgetHolds());
 
-const searches = { ...web, ...(await import("../dist/web-search.js")) };
+const searches = { ...web, searchText, ...(await import("../dist/web-search.js")) };
 /** Parallel's search as the model reads it: parallelSearched's answer, its limit left to the breaker. */
 const webSearch = async (args, parallel, signal) => (await parallelSearched(args, parallel, signal)).answer;
 /** Web's keyless Exa search in serve's words for its free limit (keyless.RATE_LIMITED), as serve's search asks it. */

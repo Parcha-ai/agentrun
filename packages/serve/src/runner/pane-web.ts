@@ -5,7 +5,7 @@
 //   - web_fetch: the page read through the run's Web (web-fetch.ts fetchFor: its public-host guard, its providers, a
 //     receipt on the server's log), as webFetchText words it.
 // Loaded at a pane's first search or page, so a pane that reaches no web loads no web code.
-import { searchText, webFetchText } from "@parcha/agentrun-web/server";
+import { searchText, webFetchText } from "@parcha/agentrun-web";
 import { FAUX_ENV } from "../model.js";
 import { fetchFor, WEB_FETCH_TOOL } from "../web-fetch.js";
 import { fetchOptions } from "../web-run.js";
