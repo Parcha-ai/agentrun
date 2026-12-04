@@ -4,7 +4,7 @@
 // nothing lands outside the run's folder, and the call says why it was refused. On a data folder laid as Mode 1 lays it,
 // a link aimed at the run's scratch, the data folder or a harness's config folders lands nothing there either.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -14,6 +14,7 @@ import test from "node:test";
 import { fetchDownloads } from "@parcha/pi-browser";
 import * as tools from "../dist/tools.js";
 import { localWorkspace, runFolder, scratchFolder } from "../dist/workspace/index.js";
+import { boxLoop as startBoxLoop } from "./fixtures/box-loop.mjs";
 
 /** The run's folder as browser_downloads takes it here. Before downloadsInto, fetchDownloads took the folder's path:
  *  the red run on the commit before it hands that. */
@@ -213,12 +214,7 @@ test("a download on a Mode 1 run's folder lands in downloads/ with its manifest 
 /** The box's own loop: `script` run by sh with `args`, in a process group of its own, killed whole when the test ends
  *  (and by the stop it answers). */
 function boxLoop(t, script, args) {
-  const box = spawn("/bin/sh", ["-c", script, ...args], { stdio: "ignore", detached: true });
-  const stop = () => {
-    try {
-      process.kill(-box.pid, "SIGKILL");
-    } catch {}
-  };
+  const { stop } = startBoxLoop(script, args);
   t.after(stop);
   return stop;
 }

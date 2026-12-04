@@ -1165,12 +1165,12 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 }
 
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
- *  `refused`, the provider's words, when it refuses to attach it; or undefined when its provider no longer has it or it
+ *  `refused`, the provider's words, when it refuses to attach it or reads it gone though there (a vendor's stop); or undefined when its provider no longer has it or it
  *  does not connect (one that does not is deleted). */
 async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: () => Promise<void>, attaches?: AttachMarks): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   const found = await provider.attach({ id: ref.id }, signal ? { signal } : {});
-  if (!found.ok) return found.error.code === "refused" ? { refused: found.error.message } : undefined;
+  if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" ? { refused: found.error.message } : undefined;
   const connected = await provider.connect(ref);
   if (!connected.ok) {
     const released = await provider.release(ref, "delete").catch(() => undefined);
@@ -1680,6 +1680,7 @@ export async function computerForClaim(
   };
   const side: ClaimSide = {
     keysOf: providerKeys(kinds, keyOf),
+    ...(deps.settings ? { settings: deps.settings } : {}),
     answers: deps.answers ?? (async () => false),
     ...(deps.daemon ? { daemon: deps.daemon } : {}),
     // The computer an earlier claim kept at the run's park, when it is this setting's (its provider and kind, holding the
@@ -2164,7 +2165,9 @@ export async function computerForClaim(
       const localUntil = kept.stamped + KEEP_MS;
       await writes.kept(keeps.entry, ref.id);
       // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
-      // kept, never that it ended; the hold with it; the machine and its mount stay.
+      // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
+      // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
+      // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
       released = (async () => {
         // The recording pauses: the claim that resumes the run goes on in a new file.
         await Promise.all(recordings.map((one) => one.stop("parked")));
@@ -2174,6 +2177,10 @@ export async function computerForClaim(
         await keeps.computer.close();
         // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
         await Promise.all(recordings.map((one) => one.kept()));
+        if (keeps.provider.capabilities().parks === "pause") {
+          const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
+          if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
+        }
       })();
       await released;
       // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock

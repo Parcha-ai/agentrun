@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PARALLEL_EXTRACT_USD, Pages } from "@parcha/agentrun-web";
+import { PARALLEL_EXTRACT_USD, Pages } from "@parcha/agentrun-web/server";
 import { fetchFor } from "../dist/web-fetch.js";
 import { parallelExtract, webFetch } from "./fixtures/serve-web.mjs";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -17,8 +17,8 @@ import { TOOLS } from "../dist/tools.js";
 import { follow, paidBookings, scratch, serve, toolLedger, withEnv } from "./support.mjs";
 import { TOOL_VALUE } from "../dist/result.js";
 
-const pages = { ...(await import("@parcha/agentrun-web")), ...(await import("../dist/web-run.js")) };
-const web = { ...(await import("@parcha/agentrun-web")), ...(await import("../dist/web-fetch.js")) };
+const pages = { ...(await import("@parcha/agentrun-web")), ...(await import("@parcha/agentrun-web/server")), ...(await import("../dist/web-run.js")) };
+const web = { ...(await import("@parcha/agentrun-web")), ...(await import("@parcha/agentrun-web/server")), ...(await import("../dist/web-fetch.js")) };
 
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
 const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname;
@@ -82,10 +82,10 @@ test("max_chars below its minimum (200) is refused before anything is fetched, s
   assert.equal(pages.WEB_FETCH_PARAMETERS.properties.max_chars.minimum, 200, "the tool's schema says it");
   for (const [part, said] of [[{ maxChars: 1 }, "max_chars must be at least 200 (it was 1)"], [{ maxChars: 199.5 }, "max_chars must be at least 200 (it was 199.5)"], [{ offset: -1 }, "offset must be a whole number, 0 or more (it was -1)"]]) {
     const net = network();
-    const page = await fetchFor({}, PUBLIC, { ...net, ...part });
+    const page = await fetchFor({}, PUBLIC, { ...net, part });
     assert.deepEqual([page.ok, page.error, net.dialled], [false, said, []], JSON.stringify(part));
   }
-  assert.equal((await fetchFor({}, PUBLIC, { ...network(), maxChars: 200 })).ok, true, "200 reads");
+  assert.equal((await fetchFor({}, PUBLIC, { ...network(), part: { maxChars: 200 } })).ok, true, "200 reads");
   // The finding: a part of one character whose next is a quote, a line break, a backslash or a pair came back empty, its
   // next_offset where it started, and a caller following it never moved on.
   for (const body of ['"rest', "\nrest", "\\rest", "😀rest"]) {
@@ -113,7 +113,7 @@ function paging(pages) {
 
 test("web_fetch reads a page's first 1,000,000 characters: an offset at or past them is refused before anything is fetched, and the part that reaches them says the page goes on", async () => {
   const net = network();
-  const past = await fetchFor({}, PUBLIC, { ...net, offset: 1_000_000 });
+  const past = await fetchFor({}, PUBLIC, { ...net, part: { offset: 1_000_000 } });
   assert.deepEqual([past.ok, past.error, net.dialled], [false, "offset must be under 1,000,000: web_fetch reads a page's first 1,000,000 characters (it was 1000000)", []]);
   const body = "x".repeat(1_000_050);
   const last = await webFetch(PUBLIC, { ...network(), fetchImpl: async () => new Response(body, { status: 200, headers: { "content-type": "text/plain" } }), offset: 980_000, maxChars: 50_000 });

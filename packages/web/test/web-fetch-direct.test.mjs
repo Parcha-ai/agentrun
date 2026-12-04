@@ -93,7 +93,7 @@ test("a page that is not HTML lists the absolute URLs its text holds: a JSON bod
   assert.deepEqual(json.links, ["https://www.githubstatus.com/", "https://stspg.io/abc", "https://www.githubstatus.com/incidents/x1"], "each once, in the body's order, without its fragment; no mailto or relative path");
   assert.equal(json.text, incidents, "the text is the body as it came");
   // A body that is one JSON string is read as JSON too: its escapes undone, and a URL whole kept whole.
-  const { linksOf } = await import("../dist/index.js");
+  const { linksOf } = await import("../dist/text-urls.js");
   assert.deepEqual([...linksOf(String.raw`"https:\/\/stspg.io\/abc"`)], ["https://stspg.io/abc"]);
   assert.deepEqual([...linksOf('"https://en.example/wiki/Yahoo!"')], ["https://en.example/wiki/Yahoo!"]);
   const notes = "Status: https://status.example/a, then (https://en.wikipedia.org/wiki/Foo_(bar)) and 'https://b.example/O'Reilly'.";
@@ -102,7 +102,7 @@ test("a page that is not HTML lists the absolute URLs its text holds: a JSON bod
 });
 
 test("the URLs a hostile text writes out are read in one pass: runs of schemes, closing brackets and nesting take work linear in their length", async () => {
-  const { linksOf } = await import("../dist/index.js");
+  const { linksOf } = await import("../dist/text-urls.js");
   const { scanned } = await import("../dist/text-urls.js");
   const hostile = (n) => ["https://".repeat(n / 8), `https://a.example/${")".repeat(n)}`, `https://a.example/${"(".repeat(n)}${".".repeat(n)}`, `${"[".repeat(n / 80)}"https://deep.example/"${"]".repeat(n / 80)}`, `${"](".repeat(n / 2)} https://after.example/`, `<f${" a='".repeat(n / 4)}`, `<f${" a=".repeat(n / 3)}`, `<f a="${"&amp;".repeat(n / 5)}`];
   const n = 40_000;
@@ -157,7 +157,7 @@ test("an Atom feed lists its entries' links: an attribute's URL, and its escaped
   const page = await fetchPage(url, serving(url, "application/atom+xml; charset=utf-8", RELEASES_ATOM));
   assert.equal(page.ok, true, JSON.stringify(page));
   // A single-quoted attribute ends at its quote too, and an entity in it is undone.
-  const { linksOf } = await import("../dist/index.js");
+  const { linksOf } = await import("../dist/text-urls.js");
   assert.deepEqual([...linksOf("<feed><link href='https://example.com/release'/><link href = 'https://example.com/a?x=1&amp;y=O&apos;Reilly'/></feed>")], ["https://example.com/release", "https://example.com/a?x=1&y=O%27Reilly"], "an apostrophe in a query, as the URL standard writes it");
   // An attribute named in any script is read so too.
   assert.deepEqual([...linksOf("<feed><link é:href='https://example.com/ns'/></feed>")], ["https://example.com/ns"]);

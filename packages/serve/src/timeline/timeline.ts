@@ -1419,17 +1419,23 @@ export function timelineOf(entries: readonly EntryLike[], options: TimelineOptio
 
 /** How many entries timelineOfYielding renders between yields to the event loop. */
 export const TIMELINE_YIELD_EVERY = 256;
+/** The longest timelineOfYielding renders before it yields to the event loop (ms), however few entries that took: a run
+ *  whose entries are long (pages of tool output, each cut and redacted) takes far more than this for TIMELINE_YIELD_EVERY. */
+export const TIMELINE_YIELD_MS = 20;
 
-/** timelineOf, the same rows, letting the event loop run every `every` entries: a long run's rows rendered outside a store
- *  snapshot cost its own request time, never every other request's. */
+/** timelineOf, the same rows, letting the event loop run every `every` entries, and sooner once it rendered for
+ *  TIMELINE_YIELD_MS: a long run's rows rendered outside a store snapshot cost its own request time, never every other
+ *  request's. */
 export async function timelineOfYielding(entries: readonly EntryLike[], options: TimelineOptions = {}, every = TIMELINE_YIELD_EVERY): Promise<TimelineEvent[]> {
   const projector = createProjector(options);
   let since = 0;
+  let from = performance.now();
   for (const entry of entries) {
     projector.push(entry);
-    if (++since >= every) {
+    if (++since >= every || performance.now() - from >= TIMELINE_YIELD_MS) {
       since = 0;
       await new Promise<void>((resolve) => setImmediate(resolve));
+      from = performance.now();
     }
   }
   if (options.settled) for (const [id, call] of projector.open()) projector.interrupt(call, id);

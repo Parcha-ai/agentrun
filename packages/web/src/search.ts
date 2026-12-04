@@ -31,8 +31,8 @@ const DEFAULT_WAIT_MS = 60_000;
  *  reset (keyless Exa's daily count answers a 429 naming the hours to midnight): the provider is off until then. */
 const MAX_WAIT_MS = 15 * 60_000;
 
-/** `relevance`, under the classifier's rerank+label policy only: how likely the result holds what the search asks
- *  for, 0 to 1. */
+/** `relevance`, where the judge ranks (not where it drops): how likely the result holds what the search asks for, 0
+ *  to 1. */
 export type Hit = { url: string; title: string; snippet: string; published?: string; relevance?: number };
 /** A search's answer: the provider that served it, the objective and the queries it was asked (searchArgs), and its
  *  results; or why there are none. */
@@ -98,13 +98,22 @@ export function offUntil(limit: Limit, nowMs: number): number | undefined {
   return ms !== undefined && ms > MAX_WAIT_MS ? nowMs + ms : undefined;
 }
 
-/** A breaker on one backend, read at `now`. `held`: what a call answers unsent while it holds (SEARCH_UNAVAILABLE once
- *  off, searchBusy for the seconds left of a wait). `read` takes a search and its limit: a quota answer, or a rate limit
- *  naming a wait past 15 minutes, turns it off (offUntil); a shorter rate limit opens a wait, never shrinking one
- *  already open; a repeatIsQuota limit after an earlier one whose wait has passed, with no success between, is a quota
- *  answer. The call that met a limit keeps any results it has; with none it answers `held`'s words, as the next call
- *  would, never the provider's for the limit. */
-export type Breaker = { held(): Search | undefined; read(searched: Searched): Search; off(): boolean; left(): number; holding(): Holding | undefined };
+/** A breaker on one backend, read at `now`. `read` takes a search and its limit: a quota answer, or a rate limit naming
+ *  a wait past 15 minutes, turns it off (offUntil); a shorter rate limit opens a wait, never shrinking one already open;
+ *  a repeatIsQuota limit after an earlier one whose wait has passed, with no success between, is a quota answer. The
+ *  call that met a limit keeps any results it has; with none it answers `heldWords`, as the next call would, never the
+ *  provider's words for the limit. `trip` takes a limit met with no search (a failed read's, a hold known at the start)
+ *  as `read` takes one, and `failure`, where given, says whether it covers the provider's key (withKeyBreaker).
+ *  `heldWords`: what web_search answers a call it holds, unsent (SEARCH_UNAVAILABLE once off, searchBusy for the
+ *  seconds left of a wait), none while open. `holding`: what holds it, for any tool's words. */
+export type Breaker = {
+  read(searched: Searched): Search;
+  trip(limit: Limit, failure?: Failure): void;
+  heldWords(): string | undefined;
+  off(): boolean;
+  left(): number;
+  holding(): Holding | undefined;
+};
 /** What holds a breaker now: the kind of the limit that last held it, and when it may be asked again (Infinity: not in
  *  the breaker's life). */
 export type Holding = { kind: Limit["kind"]; until: number };
@@ -177,7 +186,13 @@ export function searchBreaker(now: () => number = Date.now): Breaker {
   let state = BREAKER_OPEN;
   return {
     holding: () => holdingOf(state, now()),
-    held: () => searchWords(state, now()),
+    heldWords: () => {
+      const held = searchWords(state, now());
+      return held && "error" in held ? held.error : undefined;
+    },
+    trip(limit) {
+      state = next(state, limit, now());
+    },
     off: () => settled(state, now()).state === "off",
     left: () => Math.max(0, waitLeft(state, now())),
     read({ answer, limit, worded }) {
@@ -242,19 +257,18 @@ export function searchArgs(args: Record<string, unknown>): SearchAsk {
   return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))) };
 }
 
-/** A backend a call of web_search asks: its name (its breaker's), and its one search. The keyless backends end at
- *  `deadline`, the call's one deadline for every backend it asks (searchInTurn); Parallel and a native search keep the
- *  caller's signal and their own bounds. */
+/** A backend a call of web_search asks: its name (its breaker's), and its one search, ended by `deadline`: the call's
+ *  one deadline for every backend it asks (searchInTurn). */
 export type Backend = { name: string; ask(deadline: AbortSignal): Promise<Searched> };
 /** One backend's turn in a call: answered (`ok`), answered no results (`empty`: a search passed on to the next
  *  backend), failed (`error`: its message, the failure typed where the provider typed it, the limit it met), or held by
  *  its breaker. */
 export type Try = { provider: string; outcome: "ok" | "empty" | "error" | "held"; error?: string; failure?: Failure; limit?: Limit; ms?: number };
-/** The most one call of web_search spends across its keyless backends together: Firecrawl's failing or timing out
- *  leaves Exa what is left of it, never a fresh bound. Firecrawl's own bound inside it (FIRECRAWL_MS, 30 s) leaves Exa
+/** The most one call of web_search spends across its backends together (the call's one deadline): one failing or timing
+ *  out leaves the next what is left of it, never a fresh bound. Firecrawl's own bound inside it (FIRECRAWL_MS, 30 s) leaves Exa
  *  at least the rest. */
-export const KEYLESS_SEARCH_MS = 60_000;
-/** A call's bounds, a test's: `searchMs`, its one deadline (KEYLESS_SEARCH_MS); `firecrawlMs`, Firecrawl's own inside it
+export const SEARCH_MS = 60_000;
+/** A call's bounds, a test's: `searchMs`, its one deadline (SEARCH_MS); `firecrawlMs`, Firecrawl's own inside it
  *  (FIRECRAWL_MS). */
 export type SearchBounds = { searchMs?: number; firecrawlMs?: number };
 
@@ -275,17 +289,17 @@ const emptyAnswer = (answer: Search): boolean => !("error" in answer) && !answer
  *  asked answers SEARCH_STOPPED, a stopped turn of the first not held. None left: SEARCH_UNAVAILABLE
  *  where every backend is off (a lone backend's own answer where it was asked), else the last failure (one that met a
  *  limit in its breaker's words), else searchBusy for the shortest wait. */
-export async function searchInTurn(backends: readonly Backend[], breakerOf: (name: string) => Breaker, signal?: AbortSignal, boundMs: number = KEYLESS_SEARCH_MS, tries?: Try[]): Promise<Search> {
+export async function searchInTurn(backends: readonly Backend[], breakerOf: (name: string) => Breaker, signal?: AbortSignal, boundMs: number = SEARCH_MS, tries?: Try[]): Promise<Search> {
   const deadline = AbortSignal.any([AbortSignal.timeout(boundMs), ...(signal ? [signal] : [])]);
   let last: Search | undefined;
   // The first answer with no results: the call's, if no backend after it has any.
   let empty: Search | undefined;
   for (const backend of backends) {
     const breaker = breakerOf(backend.name);
-    const held = breaker.held();
+    const held = breaker.heldWords();
     if (held) {
       const holding = breaker.holding();
-      tries?.push({ provider: backend.name, outcome: "held", ...(holding && "error" in held ? { failure: failure(holding.kind, "HELD", held.error) } : {}), ms: 0 });
+      tries?.push({ provider: backend.name, outcome: "held", ...(holding ? { failure: failure(holding.kind, "HELD", held) } : {}), ms: 0 });
       continue;
     }
     if (deadline.aborted) {
@@ -334,10 +348,14 @@ export async function searchInTurn(backends: readonly Backend[], breakerOf: (nam
  *  either holds; a limit whose failure covers the key (Failure.covers) trips both, any other `own` alone. */
 export function withKeyBreaker(own: Breaker, key: Breaker): Breaker {
   return {
-    held: () => own.held() ?? key.held(),
+    heldWords: () => own.heldWords() ?? key.heldWords(),
     read(searched) {
       if (searched.limit && searched.failure?.covers === "key") key.read(searched);
       return own.read(searched);
+    },
+    trip(limit, failure) {
+      if (failure?.covers === "key") key.trip(limit, failure);
+      own.trip(limit, failure);
     },
     off: () => own.off() || key.off(),
     left: () => Math.max(own.left(), key.left()),

@@ -728,3 +728,14 @@ test("LVI: an env command a person approved: its outcome row's text is one env-d
     assertNoPlanted(body, { pw: CTX_PW });
   }
 });
+
+test("a runner's name is in no row of the bundle: the claim and takeover rows say a runner ran the run, and its build, never which runner", async () => {
+  // runner.ts runnerName: the machine's hostname, the process id and a nonce. A laptop's hostname often names its owner.
+  const runner = `qa-laptop-${hex("runner", 8)}:4242:${hex("nonce", 8)}`;
+  const phase = (n, summary) => ({ id: `1:${n}`, kind: "phase", seq: n, summary, text: null, timestamp: "2026-11-23T10:00:00.000Z" });
+  const rows = [phase(0, `Run by runner ${runner} (agentrun 9.9.9-test)`), phase(1, `Resumed after its runner (${runner}) was lost`), phase(2, "Resumed after its runner was lost"), phase(3, "Resumed after a crash"), ...rowsOf()];
+  const { body, doc } = await build({ rows });
+  assert.ok(!body.includes(hex("runner", 8)) && !body.includes(hex("nonce", 8)) && !body.includes(":4242:"), "no part of the runner's name is in the bundle");
+  assert.deepEqual(doc.rows.slice(0, 4).map((row) => row.summary), ["Run by a runner (agentrun 9.9.9-test)", "Resumed after its runner was lost", "Resumed after its runner was lost", "Resumed after a crash"]);
+  assert.deepEqual(doc.rows.slice(4).map((row) => row.kind), rowsOf().map((row) => row.kind), "the run's other rows are carried, in order");
+});

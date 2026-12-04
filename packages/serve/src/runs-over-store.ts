@@ -19,7 +19,7 @@ import type { Revision } from "./agent-rows.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
-import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { heldRefused, holdOf } from "./computer-held.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
@@ -40,7 +40,7 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { refuseLearnWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -48,8 +48,9 @@ import { toolingOf } from "./tools.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
 import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
+import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
-import { clip } from "@parcha/agentrun-web";
+import { clip } from "@parcha/agentrun-web/server";
 import { isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
@@ -62,6 +63,9 @@ export type { ApprovalDecision, RunMoment };
 
 /** Why a message that may not answer a person's question is not sent (runs.ts WAITS_ON_A_PERSON). */
 export const WAITS_ON_A_PERSON = "The run is waiting on a person.";
+/** `details.reason` of a start refused because the run's budget for model requests cannot pay for one request at the
+ *  least output its harness sends (cap-short.ts shareShortOf), beside `model_budget_usd` and `least_usd`. */
+export const MODEL_BUDGET_SHORT = "model_budget_short";
 
 /** A run that may not take this act because it waits on a person (runs.ts waitingRefusal). */
 const waitingRefusal = (): ApiError => new ApiError("not_continuable", WAITS_ON_A_PERSON, { details: { reason: "waiting" } });
@@ -186,24 +190,32 @@ export type MessageMode = "steer" | "answer" | "follow_up";
  *  call waiting for approval is a deny with the person's words as the reason (as runs.ts declineBy did); every other message
  *  is a steer, which the runner places into the turn in flight, answers a question with, or runs as a follow-up turn, by the
  *  run's state. `answers: false` is a trigger's message, which never answers a person: refused while the run waits on one,
- *  and never a deny of an approval. The mode is the label the v2 answer reports, from the run's moment. `queue`: the steer's
+ *  and never a deny of an approval. `answers: "question"` is a conversation's message (a trigger's, triggers.ts converse):
+ *  it steers and answers the run's question as a person's message does, and is refused while the run waits on anything
+ *  else (an approval, its cap), never a deny of an approval. The mode is the label the v2 answer reports, from the run's moment. `queue`: the steer's
  *  write when it is not this run's own (a trigger's: its firing marked with it, within its bound, store.triggers.message),
  *  which may skip it, in words. A runner applies every message, so while every runner here refused to claim, any message
  *  (a person's or a trigger's) is refused in their words first, as a start is (prepareLaunch, runner/presence.ts).
  *  `said`: the person's own words, when `content` is a host's text around them (POST /runs/{id}/messages `said`): kept on
  *  the row beside its text, for the run's learning alone (runner/learning-end.ts messagesOf); the run takes `content`.
+ *  Refused, nothing written, while a runner that does not know it is there (runner/presence.ts
+ *  refuseSaidWhileEarlierRunner): it would keep the whole `content`.
  *  `learn: false` (POST /runs/{id}/messages `learn`): kept on the row in its place, so the run's learning keeps nothing of
  *  the message; the run takes `content` all the same. Refused, nothing written, while a runner of an earlier build is
- *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. */
+ *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. `firing`: a
+ *  conversation's follow-up to a run that ended (trigger-targets.ts conversationMessage, no `queue`): the firing is marked
+ *  sent in the write that opens the run again (store.runs.reopen `firing`), so a firing driven again never opens it twice. */
 export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit }: { requestId?: string; answers?: boolean; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: { triggerId: string; key: string } } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
   if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
+  // And a runner that does not know said would keep the whole content in its place.
+  if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   const launchBody = await controlLaunchBody(store, moment.id);
   if (isObject(launchBody) && launchBody.cli_learning) throw new ApiError("not_continuable", "Continue in the original CLI session.");
@@ -222,13 +234,15 @@ export async function message(
   if (moment.cancelled) throw finished(moment);
   // A message that may not answer a person (a trigger's) is refused while the run waits on one, before anything else, as the
   // old door refused it (WAITING): it never declines a parked approval, nor answers a question or a cap's pause.
-  if (!answers && moment.waitsOnPerson) throw waitingRefusal();
+  if (answers === false && moment.waitsOnPerson) throw waitingRefusal();
+  // A conversation's message answers a question alone: refused while the run waits on an approval or its cap.
+  if (answers === "question" && moment.waitsOnPerson && !(moment.awaitingAnswer && moment.waitingApprovalId === undefined && !moment.paused)) throw waitingRefusal();
   // A person's message while a tool call waits for approval declines it, with the message as the reason: a deny the run's
   // gate acts on as any deny, resuming the session with the refusal and the person's words in one turn. A trigger's never
   // does (answers false, refused above). Marked as the person's message (`by`), so its approval reads "Declined by your
   // message", as main's declineBy kept it. A person's answer to that call written first (not taken yet) stands, and the store refuses this deny (one answer per
   // approval): the message is then a message like any other, below.
-  if (answers && moment.kind === "agentic" && moment.waitingApprovalId !== undefined) {
+  if (answers === true && moment.kind === "agentic" && moment.waitingApprovalId !== undefined) {
     const messageId = newMessageId();
     const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, launchSealed ? { launchSealed } : undefined).then(
       () => true,
@@ -248,16 +262,16 @@ export async function message(
   }
   const mode: MessageMode = moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up";
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
-  if (mode === "answer" && !answers) throw waitingRefusal();
+  if (mode === "answer" && answers === false) throw waitingRefusal();
   const messageId = requestId ?? newMessageId();
-  const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers ? {} : { answers: false }), ...(origin !== undefined ? { origin } : {}) };
+  const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   if (queue) {
     const queued = await queue({ kind: "steer", body });
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
-  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed);
+  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing);
   return { mode, messageId };
 }
 
@@ -267,8 +281,9 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
 /** The message's steer row: one door. A run the store holds final takes no new row (RunFinal); the message then goes
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
  *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both).
- *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written. */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed): Promise<void> {
+ *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
+ *  `firing`: marked sent in the reopen's own write (message `firing`). */
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: { triggerId: string; key: string }): Promise<void> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const sealed = launchSealed ? { launchSealed } : undefined;
   try {
@@ -276,7 +291,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
     try {
-      await store.runs.reopen(moment.id, command, sealed);
+      await store.runs.reopen(moment.id, command, { ...sealed, ...(firing ? { firing } : {}) });
     } catch (again) {
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
@@ -475,9 +490,6 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  cannot run), the uploads check, the place fallback, the title's redaction, the plane's settings and key environment, and
  *  the per-server run choices (approvers, documents, box reach). The switch wires the server's own to each; a start calls
  *  them in the old order, with the old words. */
-/** Why a workflow run's start with file_ids is refused on a server that keeps runs' folders on Archil. */
-export const WORKFLOW_FILES_ON_ARCHIL = "A workflow run on this server can't read attached files yet: this server keeps runs' folders on Archil, and a workflow run doesn't work in its folder there.";
-
 export interface StartDeps {
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
@@ -505,8 +517,10 @@ export interface StartDeps {
   /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
    *  brings one) with `input`: its
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
-   *  shareShortOf); undefined when it can, or when that cannot be said. */
-  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json): Promise<string | undefined>;
+   *  shareShortOf, its words and its figures); undefined when it can, or when that cannot be said. `rateOf`: on a run with
+   *  rates (its limits' rateOfLimits), whether or not it brings a key, its budget is the host's dollars and the request is
+   *  priced at its provider's rate. */
+  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json, rateOf?: (provider: string | undefined) => number): Promise<ShareShort | undefined>;
   /** The revision a run starts on, its MCP tools pinned: one that grants an MCP tool and was saved with no pin (before
    *  pins were made at save, or an inline agent's version stored then) is pinned once, at its first run (server.ts
    *  pinFirst), from the servers its agent's (`agent`) workspace reaches; any other as it is. */
@@ -514,9 +528,6 @@ export interface StartDeps {
   /** The uploaded files named by file_ids, ready to copy; throws when one is not ready (server.ts uploads.readyFiles). The
    *  copy into the run's work/ is the runner's at its claim; this only checks they are ready before the run starts. */
   readyFiles(ids: readonly unknown[]): Promise<unknown>;
-  /** Whether this server keeps runs' folders on Archil (Mode 2): `loadArchilSettings(store, env) !== undefined`, the test a
-   *  workflow run's claim chooses its work folder by (runner/workflow-spec.ts workFolderOf). Absent: it does not. */
-  runFoldersOnArchil?(): Promise<boolean>;
   /** Holds the run's files for it (uploads.ts Uploads.hold) before its row is written, so a file deleted after the start
    *  is still the run's at its claim; `release` lets go of a hold whose run was never written (or was another's). */
   readonly files?: {
@@ -1014,9 +1025,6 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);
   // A native job's tool calls are its source's own, past this server's gate: its quotas could be kept by nothing.
   if (native && body.tool_quotas !== undefined) throw invalid([{ field: "tool_quotas", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_quotas.", fix: "Remove tool_quotas." }]);
-  // A workflow run never works in its folder on Archil (runner/workflow-spec.ts workFolderOf), so files placed there would
-  // never reach it: refused before anything is held or placed (withHeldFiles).
-  if (fileIds.length && revision.kind === "workflow" && (await deps.runFoldersOnArchil?.())) throw invalid([{ field: "file_ids", reason: "not_allowed", message: WORKFLOW_FILES_ON_ARCHIL, fix: "Start the run without file_ids." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
@@ -1048,8 +1056,14 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // is not refused: those words ride its hold, for its start to answer (computer-held.ts).
   // A run whose model budget (its cap, and no more than its own model key holds under its limits) cannot pay for one of its
   // harness's requests at the least output it is sent with: refused at its start, never at its first step.
-  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input) : undefined;
-  if (short !== undefined) throw invalid([{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short }]);
+  // On a run with rates, at its provider's rate, on the server's keys as on its own.
+  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input, rateOfLimits(limits)) : undefined;
+  // Its details name the refusal (MODEL_BUDGET_SHORT) and its figures as numbers, so a caller says what to change in
+  // its own words without reading these.
+  if (short !== undefined) {
+    const details = { reason: MODEL_BUDGET_SHORT, model_budget_usd: short.modelUsd, least_usd: short.leastUsd };
+    throw new ApiError("input_invalid", short.message, { fields: [{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short.message }], details });
+  }
   const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input

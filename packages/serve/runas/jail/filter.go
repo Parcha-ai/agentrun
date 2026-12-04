@@ -22,7 +22,7 @@ type arch struct {
 
 var amd64 = &arch{name: "amd64", audit: 0xc000003e, x32: true, max: 462, nums: map[string]uint32{
 	"read": 0, "write": 1, "futex": 202, "execve": 59, "exit_group": 231,
-	"socket": 41, "socketpair": 53, "connect": 42, "accept": 43, "accept4": 288, "bind": 49, "listen": 50,
+	"socket": 41, "socketpair": 53, "connect": 42, "sendto": 44, "sendmsg": 46, "sendmmsg": 307, "accept": 43, "accept4": 288, "bind": 49, "listen": 50,
 	"io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
 	"ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311, "pidfd_open": 434, "pidfd_getfd": 438,
 	"pidfd_send_signal": 424, "kcmp": 312, "process_madvise": 440, "process_mrelease": 448,
@@ -48,7 +48,7 @@ var amd64 = &arch{name: "amd64", audit: 0xc000003e, x32: true, max: 462, nums: m
 
 var arm64 = &arch{name: "arm64", audit: 0xc00000b7, max: 462, nums: map[string]uint32{
 	"read": 63, "write": 64, "futex": 98, "execve": 221, "exit_group": 94,
-	"socket": 198, "socketpair": 199, "connect": 203, "accept": 202, "accept4": 242, "bind": 200, "listen": 201,
+	"socket": 198, "socketpair": 199, "connect": 203, "sendto": 206, "sendmsg": 211, "sendmmsg": 269, "accept": 202, "accept4": 242, "bind": 200, "listen": 201,
 	"io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
 	"ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271, "pidfd_open": 434, "pidfd_getfd": 438,
 	"pidfd_send_signal": 424, "kcmp": 272, "process_madvise": 440, "process_mrelease": 448,
@@ -104,11 +104,19 @@ var (
 )
 
 // A descriptor's owner is who the kernel signals when it is ready (SIGIO, SIGURG or F_SETSIG's), checked only by uid at
-// delivery: fcntl's F_SETOWN, F_SETOWN_EX and F_SETSIG and a socket's FIOSETOWN and SIOCSPGRP are refused, every other
-// fcntl and ioctl runs.
+// delivery: fcntl's F_SETOWN, F_SETOWN_EX and F_SETSIG and a socket's FIOSETOWN and SIOCSPGRP are refused. So are a
+// lease on a file the uid owns (F_SETLEASE: a read lease holds back another process that opens the file to write, for
+// up to the kernel's lease-break time) and watching a folder through dnotify (F_NOTIFY, as inotify is refused above).
+// Every other fcntl and ioctl runs.
 var (
-	fcntlRefused = []uint32{8, 15, 10}      // F_SETOWN, F_SETOWN_EX, F_SETSIG
-	ioctlRefused = []uint32{0x8901, 0x8902} // FIOSETOWN, SIOCSPGRP
+	fcntlRefused = []uint32{8, 15, 10, fSetlease, fNotify} // F_SETOWN, F_SETOWN_EX, F_SETSIG, F_SETLEASE, F_NOTIFY
+	ioctlRefused = []uint32{0x8901, 0x8902}                // FIOSETOWN, SIOCSPGRP
+)
+
+const (
+	fSetlease = 1024 // F_SETLEASE
+	fNotify   = 1026 // F_NOTIFY
+	dnModify  = 0x2  // DN_MODIFY
 )
 
 // prctl's PR_SET_PDEATHSIG is refused: the jail sets the parent-death signal (layers.go), and a program that cleared it
