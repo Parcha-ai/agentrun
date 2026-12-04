@@ -442,69 +442,16 @@ export function dialLaunch({ rootOnly = [], attach }: { rootOnly?: readonly stri
 /** Where a built bake's image holds its entrypoint (bakedStart): beside the daemon, in the directory that is root's alone. */
 export const BAKED_START = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.lastIndexOf("/"))}/baked-start`;
 
-/** The last line bakedStart writes to init's log when it started nothing: create then refuses, in the log's words. */
-export const BAKED_REFUSED = "agentrun-computer: the baked daemon was not started";
-
 /**
- * The environment a machine of a built bake starts with (MachineRequest.env), all bakedStart reads: the daemon's sha256
- * and init's flags (initFlags' words), and for a synced folder its path. Nothing secret: each is a label's, an
- * operator setting's or a public build's.
+ * A built bake's entrypoint (MachineBake.build): it idles, and starts nothing. A machine of the image waits as it is,
+ * in the vendor's warm pool or not, with no env (a pool serves no create that has one), until a create runs ready in
+ * it: the daemon held root's alone and its sha256 compared with the create's, inside, before init starts (the same
+ * start as any baked image's). A sleep, exec'd, so the vendor's first process is the one that holds the machine up;
+ * 2147483647 s, not `infinity`, which BusyBox's sleep does not take. Its sha256 is a part of the bake's name, so
+ * another entrypoint is another image.
  */
-export function bakedStartEnv({ sha256, flags, workspace = false }: { sha256: string; flags: readonly string[]; workspace?: boolean }): Record<string, string> {
-	return { AGENTRUN_DAEMON_SHA256: sha256, AGENTRUN_INIT_ARGS: flags.join(" "), ...(workspace ? { AGENTRUN_WORKSPACE: WORKSPACE } : {}) };
-}
-
-/**
- * A built bake's entrypoint (MachineBake.build): a child host's whole start, run by the vendor as root as the machine
- * boots, from the create's env (bakedStartEnv), with no command from the adapter. ready's steps in ready's order, each
- * only once the one before it passed: the host's root-only paths made root's alone; the daemon's path held root's alone
- * (`held`) and the binary's sha256 read and compared with AGENTRUN_DAEMON_SHA256 before anything runs it; init's home
- * and socket directory made, and a synced folder made the computer user's (0700); the session buses closed (shut);
- * then init started detached (setsid, umask 077, its stdin none), from its home in a clean environment, with
- * AGENTRUN_INIT_ARGS as its flags. Every word goes to init's log (INIT_LOG), root's alone, and a step that fails ends
- * it with BAKED_REFUSED there, nothing started. With no sha256 given (a machine of the image no create started),
- * nothing starts. Then it holds (`hold`), so the vendor's first process keeps its child. POSIX sh, BusyBox and
- * coreutils alike. The paths are parameters for the test alone: the image holds the defaults.
- */
-export function bakedStart({
-	daemon = DAEMON_IN_COMPUTER,
-	work = WORK,
-	socketDir = SOCKET_DIR,
-	log = INIT_LOG,
-	sockets = SESSION_BUSES,
-	rootOnly = [],
-	hold = "exec sleep 2147483647",
-}: { daemon?: string; work?: string; socketDir?: string; log?: string; sockets?: readonly string[]; rootOnly?: readonly string[]; hold?: string } = {}): string {
-	return [
-		"#!/bin/sh",
-		"# agentrun-computer: baked-start",
-		// Not x: held() assigns x. u is the computer's user, read from init's flags.
-		`d=${quote(daemon)}; h=${quote(work)}; r=${quote(socketDir)}; l=${quote(log)}`,
-		"e=${AGENTRUN_DAEMON_SHA256-}; a=${AGENTRUN_INIT_ARGS-}; k=${AGENTRUN_WORKSPACE-}",
-		`[ -n "$e" ] || ${hold}`,
-		"umask 077",
-		ROOT,
-		HELD,
-		"failed=0",
-		...SHUT,
-		"begin() {",
-		...(rootOnly.length > 0 ? [`\tsh -c ${quote(ROOT_ONLY_SCRIPT)} sh ${rootOnly.map(quote).join(" ")} || return $?`] : []),
-		'\theld "$d" || return 6',
-		'\tw=$($p sha256sum "$d" | cut -c1-64)',
-		'\techo "sha256 $w"',
-		'\t[ "$w" = "$e" ] || { echo "the daemon at $d reads sha256 $w, not $e, so it is not started"; return 7; }',
-		'\t$p mkdir -p "$h" "$r" || { echo "making $h and $r failed"; return 5; }',
-		"\tu=; set -f; set -- $a; set +f",
-		'\twhile [ $# -gt 0 ]; do [ "$1" = --user ] && u=${2-}; shift; done',
-		'\t[ -z "$k" ] || { [ -n "$u" ] && [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; return 8; }',
-		...sockets.map((pattern) => `\tshut ${quote(pattern)}`),
-		`\t[ "$failed" = 0 ] || { echo "${START_REFUSED}"; return 1; }`,
-		"\tset -f",
-		`\tsetsid $p env -i PATH=${PATH} HOME="$h" AGENTRUN_COMPUTERD_SOCKET="$r/computerd.sock" sh -c 'cd "$HOME" && exec "$@"' sh "$d" init $a &`,
-		"}",
-		`begin >"$l" 2>&1 </dev/null || echo "${BAKED_REFUSED}" >>"$l"`,
-		hold,
-	].join("\n");
+export function bakedStart(): string {
+	return ["#!/bin/sh", "# agentrun-computer: baked-start", "exec sleep 2147483647"].join("\n");
 }
 
 export interface ChildCommandOptions {

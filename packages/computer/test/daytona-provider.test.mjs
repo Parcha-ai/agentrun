@@ -41,7 +41,8 @@ const EGRESS = "192.0.2.40:18100:42050";
  */
 function fakeHostFor(provider, options = {}) {
 	const fake = fakeHost({ descriptor: provider.host.descriptor, facts: { ...provider.host.facts }, box: { reached: [] }, ...options });
-	for (const call of ["create", "get", "list", "delete", "exec", "upload", "errorCode"]) provider.host[call] = fake.host[call].bind(fake.host);
+	// run too: the fake's (oneShot) or none, so every command is the fake's and none reaches Daytona's process/execute.
+	for (const call of ["create", "get", "list", "delete", "exec", "upload", "run", "errorCode"]) provider.host[call] = fake.host[call]?.bind(fake.host);
 	return { host: provider.host, rootRuns: fake.rootRuns, fake };
 }
 
@@ -810,6 +811,9 @@ function liveCommand({ sessionRead, deleteAnswer, pause, onNote, timeouts = TIME
 		};
 	};
 	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, webSocket, timeouts, ...(pause ? { pause } : {}), ...(onNote ? { onNote } : {}) });
+	// These are exec's session commands (the bridge's, and any command with input): runToExit takes them only on a host
+	// with no one-shot run, so the host here has none (run's own test: daytona-baked-start.test.mjs).
+	provider.host.run = undefined;
 	return {
 		provider,
 		seen,

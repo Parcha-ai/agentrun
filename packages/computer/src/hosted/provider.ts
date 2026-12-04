@@ -79,10 +79,8 @@ import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./v
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import {
 	ARCHIL_GATE,
-	BAKED_REFUSED,
 	BAKED_START,
 	bakedStart,
-	bakedStartEnv,
 	closedSocketsOf,
 	type DaemonExpected,
 	type DaemonReads,
@@ -90,7 +88,6 @@ import {
 	daemonReads,
 	type HostedCommands,
 	hostedCommands,
-	INIT_LOG,
 	initFlags,
 	INSTALL_LINE,
 	INSTALL_REFUSED,
@@ -391,11 +388,8 @@ interface Made {
 	commands: HostedCommands;
 	/** Who the daemon runs as, uid:gid: the provider's daemon user, or the spec's where the host takes one. */
 	user: string;
-	/**
-	 * The baked image the machine was made from (./bake.ts), with its key; none: the spec's image, the daemon installed.
-	 * built: an image the vendor built (MachineBake.build), whose entrypoint started init from the request's env.
-	 */
-	baked?: { key: string; image: string; built?: true };
+	/** The baked image the machine was made from (./bake.ts), with its key; none: the spec's image, the daemon installed. */
+	baked?: { key: string; image: string };
 	/** The key to bake once this create answers, where its image is bakeable and none was there to start from. */
 	bake?: string;
 	/** The machine as the vendor's create answered it, where it did (MachineHost.create): read with no get. */
@@ -468,7 +462,7 @@ export class HostedProvider implements ComputerProvider {
 	readonly #sweepAfterMs: number;
 	/**
 	 * Where the host builds its bakes (MachineBake.build) for a child daemon: the entrypoint each build holds
-	 * (scripts.ts bakedStart, with the host's root-only paths) and its sha256, a part of the bake's key and name.
+	 * (scripts.ts bakedStart, which idles) and its sha256, a part of the bake's key and name.
 	 */
 	readonly #built: { script: string; sha256: string } | undefined;
 	/**
@@ -552,8 +546,9 @@ export class HostedProvider implements ComputerProvider {
 		const sweepAfterMs = bake === false || bake.sweepAfterMs === undefined ? BAKE_KEEP_MS : bake.sweepAfterMs;
 		if (!Number.isSafeInteger(sweepAfterMs) || sweepAfterMs <= 0) throw new Error(`bake.sweepAfterMs must be a whole number of ms above 0, not ${String(sweepAfterMs)}`);
 		this.#sweepAfterMs = sweepAfterMs;
-		// A built image's entrypoint is a child's start (bakedStart): a pid1 host's bake is its seed's snapshot alone.
-		const script = host.bake?.build !== undefined && host.facts.daemon === "child" ? bakedStart({ rootOnly: host.facts.rootOnly ?? [] }) : undefined;
+		// A built image is a child's (its entrypoint idles, and ready starts init): a pid1 host's bake is its seed's snapshot
+		// alone, whose entrypoint is init's.
+		const script = host.bake?.build !== undefined && host.facts.daemon === "child" ? bakedStart() : undefined;
 		this.#built = script === undefined ? undefined : { script, sha256: createHash("sha256").update(script).digest("hex") };
 		const makes = this.#built !== undefined || host.bake?.snapshot !== undefined;
 		// A dial machine fetches the daemon itself, and a host with no exec runs nothing to read it back.
@@ -1146,12 +1141,6 @@ export class HostedProvider implements ComputerProvider {
 		const run = spec.labels?.[RUN_LABEL];
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
-		// A built image's entrypoint starts init as the machine boots, from this env alone (scripts.ts bakedStart): the
-		// daemon's sha256 and init's flags as start gives them, and a synced folder's path. No token, no key.
-		const built = image !== undefined && this.#built !== undefined;
-		const env = built
-			? bakedStartEnv({ sha256, flags: initFlags({ deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }), workspace: spec.mount?.kind === "sync" })
-			: undefined;
 		const request: MachineRequest = {
 			name,
 			image: image ?? spec.image,
@@ -1164,7 +1153,6 @@ export class HostedProvider implements ComputerProvider {
 			egress: archil || throughProxy(spec.network) || boot !== undefined,
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
-			...(env === undefined ? {} : { env }),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
@@ -1195,7 +1183,7 @@ export class HostedProvider implements ComputerProvider {
 			return this.#fail(code, `${this.#label} did not create the machine: ${message}${swept}`);
 		}
 		this.#requests.made(name);
-		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image, ...(built ? { built: true as const } : {}) } };
+		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
 		const { machine } = created.value;
 		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon, sha256, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
 	}
@@ -1204,13 +1192,12 @@ export class HostedProvider implements ComputerProvider {
 	 * The bake key of a computer of spec with this daemon (./bake.ts), where it may start from a baked image: the host's
 	 * account (bake.scope), the host, the image, the daemon's sha256 and the paths the seed makes root's alone. None for an
 	 * Archil computer, whose mount is its own step before init; a GPU computer, whose machine is not the seed's kind (the
-	 * seed has no GPU); a desktop where the host builds its bakes (its entrypoint starts no display); or where the provider
-	 * bakes nothing. A build's key holds its entrypoint's sha256 too: another baked-start is another image.
+	 * seed has no GPU); or where the provider bakes nothing. A build's key holds its entrypoint's sha256 too: another
+	 * baked-start is another image.
 	 */
 	#bakeKeyOf(spec: ComputerSpec, sha256: string): string | undefined {
 		const bake = this.host.bake;
 		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined) return undefined;
-		if (this.#built !== undefined && this.#desktop !== undefined) return undefined;
 		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? []), ...(this.#built === undefined ? [] : [`built ${this.#built.sha256}`])]);
 	}
 
@@ -1497,7 +1484,6 @@ export class HostedProvider implements ComputerProvider {
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
-		if (baked?.built) return this.#fromBuilt(spec, ref, commands, sha256, baked, want, signal, mark);
 		if (baked !== undefined) return this.#fromBaked(spec, ref, commands, sha256, baked, want, signal, mark);
 		const uploaded = await this.#upload(ref, commands, daemon, signal, mark);
 		if (!uploaded.ok) return uploaded;
@@ -1604,50 +1590,6 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #prepare on a machine of a built image (MachineBake.build): its entrypoint (scripts.ts bakedStart) held the daemon
-	 * to the request's AGENTRUN_DAEMON_SHA256, closed the session buses and started init as the machine booted, so no
-	 * command runs before the bridge (#start, ready). While no daemon listens, init's log is read: an entrypoint that
-	 * started nothing (BAKED_REFUSED) refuses the create at once, in the log's words, never by waiting out helloMs. A
-	 * daemon there that read another sha256, or none, forgets the image as #fromBaked does; a bus that would not close
-	 * keeps it (its daemon was this create's).
-	 */
-	async #fromBuilt(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
-		const waiting = async (): Promise<Result<never> | undefined> => {
-			const log = await this.#initLog(ref, signal);
-			if (log === undefined || !log.split("\n").includes(BAKED_REFUSED)) return undefined;
-			const read = /^sha256 ([0-9a-f]{64})$/m.exec(log)?.[1];
-			const said = log
-				.split("\n")
-				.filter((line) => line !== BAKED_REFUSED && !/^sha256 /.test(line))
-				.join("\n")
-				.trim()
-				.slice(0, 500);
-			if (read !== sha256) {
-				await this.#forgetBaked(baked);
-				const why = read === undefined ? `reads back no sha256 (${said})` : `reads sha256 ${read}, not ${sha256}`;
-				return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
-			}
-			return this.#fail("refused", `the entrypoint of the baked image ${baked.image} did not start the daemon: ${said}`);
-		};
-		return this.#start(spec, ref, commands, want, signal, mark, undefined, true, waiting);
-	}
-
-	/**
-	 * Init's log (INIT_LOG, root's alone): through the host's download where it has one, else the log command; undefined
-	 * where it could not be read (none yet).
-	 */
-	async #initLog(ref: ComputerRef, signal?: AbortSignal): Promise<string | undefined> {
-		const { requestMs } = this.#timeouts;
-		const download = this.host.download?.bind(this.host);
-		if (download !== undefined) {
-			const read = await this.#call(`reading init's log in ${ref.name}`, (ctx) => download(ref.id, INIT_LOG, ctx, 65_536), requestMs, signal);
-			return read.ok ? Buffer.from(read.value).toString("utf8") : undefined;
-		}
-		const log = await runToExit(this.host, ref.id, hostedCommands().log, { ms: requestMs, ...(signal ? { signal } : {}), what: `reading init's log in ${ref.name}` });
-		return log.ok ? log.value.stdout : undefined;
-	}
-
-	/**
 	 * What start printed (a child's start, boot or ready), read: the session buses it closed, for the create's notes; or a
 	 * refusal in its words: a bus that would not close (START_REFUSED), or another failure. Install's lines (who
 	 * installed it, what it reads) are not its words.
@@ -1682,12 +1624,11 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * The rest of #prepare from the daemon's upload on (sha256 given: boot installs it) or its install on: init started,
-	 * its first connection checked. ready: init was started already (a child's ready, #fromBaked; a built image's
-	 * entrypoint, #fromBuilt). waiting: read while no daemon listens yet (#openWhenListening). Over a bridge, the reads
+	 * its first connection checked. ready: init was started already (a child's ready, #fromBaked). Over a bridge, the reads
 	 * from inside are sent with its hello (openBridge early) but for a desktop, whose display starts first; and the
 	 * create's last convergence starts then (#bridged).
 	 */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string, ready = false, waiting?: () => Promise<Result<never> | undefined>): Promise<Result<string[]>> {
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string, ready = false): Promise<Result<string[]>> {
 		/** What the start said, for the create's notes: who installed the daemon (boot), the session buses closed. */
 		const started: string[] = [];
 		let at = performance.now();
@@ -1724,10 +1665,10 @@ export class HostedProvider implements ComputerProvider {
 			this.#bridged.get(ref.id)?.();
 		};
 		// To the daemon's hello: its first connection open (or its dial in), from init's start where it is not started here.
-		const opened = this.#dialing ? await this.#whenDialed(ref, dialNotes, signal) : await this.#openWhenListening(ref, signal, early, waiting);
+		const opened = this.#dialing ? await this.#whenDialed(ref, dialNotes, signal) : await this.#openWhenListening(ref, signal, early);
 		marked(mark, "hello", at);
 		if (!opened.ok) {
-			if (opened.error.code === "aborted" || this.#dialing || "waited" in opened) return opened;
+			if (opened.error.code === "aborted" || this.#dialing) return opened;
 			const why = await this.#initWords(ref);
 			return this.#fail(opened.error.code, `the daemon did not answer: ${opened.error.message}${why ? `; init wrote: ${why}` : ""}`);
 		}
@@ -1890,17 +1831,13 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all. waiting, read after
-	 * each try that found none: a failure it answers ends the wait as the answer (waited).
+	 * #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all.
 	 */
-	async #openWhenListening(ref: ComputerRef, signal?: AbortSignal, early?: (client: ComputerConnection["client"]) => void, waiting?: () => Promise<Result<never> | undefined>): Promise<Opened & { waited?: true }> {
+	async #openWhenListening(ref: ComputerRef, signal?: AbortSignal, early?: (client: ComputerConnection["client"]) => void): Promise<Opened> {
 		const until = Date.now() + this.#timeouts.helloMs;
 		for (;;) {
 			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early);
-			if (opened.ok || !opened.notListening || signal?.aborted) return opened;
-			const stop = await waiting?.();
-			if (stop !== undefined) return { ...stop, waited: true };
-			if (Date.now() + LISTEN_RETRY_MS >= until) return opened;
+			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return opened;
 			await pause(LISTEN_RETRY_MS, signal);
 		}
 	}

@@ -183,7 +183,7 @@ test("a built image whose ready read our daemon but closed no session bus: refus
 	assert.equal(fake.images.has(image), true);
 });
 
-test("a host whose names are unique and whose create answers the machine: nothing is listed or read before the create, and nothing read of the machine before its bridge", async () => {
+test("a host whose names are unique and whose create answers the machine: nothing is listed or read before the create, and nothing read of the machine before its first command (ready)", async () => {
 	const { fake, provider } = setup({ answersMachine: true, facts: { uniqueNames: true } });
 	made(await provider.bakeImage("img"));
 	fake.calls.length = 0;
@@ -192,12 +192,14 @@ test("a host whose names are unique and whose create answers the machine: nothin
 	const names = fake.calls.map(([name]) => name);
 	const created = names.indexOf("create");
 	assert.deepEqual(names.slice(0, created), [], `nothing before the create: ${names.slice(0, created).join(", ")}`);
-	const bridge = names.indexOf("exec stdio");
-	assert.ok(bridge > created, names.join(", "));
+	// The convergence's listing (and the reads of what it lists) runs beside the start, so it may come between ready and
+	// the bridge; the start itself reads nothing of the machine before its first command.
+	const ready = names.indexOf("exec ready");
+	assert.ok(ready > created && names.indexOf("exec stdio") > ready, names.join(", "));
 	assert.deepEqual(
-		names.slice(created + 1, bridge).filter((name) => name === "get"),
+		names.slice(created + 1, ready).filter((name) => name === "get"),
 		[],
-		`no read of the machine before its bridge: ${names.join(", ")}`,
+		`no read of the machine before its first command: ${names.join(", ")}`,
 	);
 	assert.equal(marks.includes("running"), false, marks.join(", "));
 	await provider.release(ref, "delete");

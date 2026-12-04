@@ -88,6 +88,15 @@ export interface MachineHost {
 	 */
 	exec?(id: string, argv: readonly string[], ctx: HostCall): Promise<MachineProcess>;
 	/**
+	 * argv run to its end as root in one call, as exec would run it with no input: its exit code and its output whole.
+	 * Optional, beside exec, where the vendor has such a call and it is cheaper than exec's pieces (Daytona's
+	 * process/execute, one request where a session command is four). The adapter runs every command that takes no input
+	 * through it (./hosted/process.ts runToExit); stdin it never has. Never retried by the host: a command may start
+	 * something (init), and a second run is not the first's. A vendor that gives its output as one text gives it as
+	 * stdout, stderr empty.
+	 */
+	run?(id: string, argv: readonly string[], ctx: HostCall): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+	/**
 	 * Puts bytes at path in the machine, as root. Optional: a vendor with no file API leaves it out, and the adapter
 	 * streams the file through exec's stdin as base64 text, which root decodes (`base64 -d`, in coreutils and busybox).
 	 */
@@ -154,7 +163,7 @@ export interface MachineHost {
 /**
  * An image the vendor builds (MachineBake.build), named name: FROM image, the spec's, pinned to what it is now; the
  * daemon's bytes at its path in the computer (root's, 0755), held to sha256 as the build copies it; and the entrypoint,
- * whose script runs as root as each machine of it boots (./hosted/scripts.ts bakedStart), at entrypoint.path.
+ * whose script each machine of it runs as it boots (./hosted/scripts.ts bakedStart: it idles), at entrypoint.path.
  */
 export interface BakeBuild {
 	name: string;
@@ -178,7 +187,9 @@ export interface BakedImage {
  * the account the images are of (a hash, never a key): one account's image is never named by another's create.
  * images lists this account's images whose names start with a prefix, where the vendor keeps images until they are
  * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes). build, in snapshot's place, has
- * the vendor build the image itself (BakeBuild): no seed machine; a create of it starts with MachineRequest.env.
+ * the vendor build the image itself (BakeBuild): no seed machine; a create of it starts as one of a snapshot does, with
+ * ready. A host may keep more of the vendor's on a bake's image (Daytona's warm pool) in build and find, and let it go in
+ * forget: only ever on the image of the name it was given.
  */
 export interface MachineBake {
 	readonly scope: string;
@@ -262,12 +273,6 @@ export interface MachineRequest {
 	 * AGENTRUN_INIT_ARGS.
 	 */
 	boot?: { env: Record<string, string> };
-	/**
-	 * A machine of an image MachineBake.build made alone: its environment, as given, which the image's entrypoint
-	 * (./hosted/scripts.ts bakedStart) reads as the machine boots: AGENTRUN_DAEMON_SHA256, AGENTRUN_INIT_ARGS and, for a
-	 * synced folder, AGENTRUN_WORKSPACE. Never a secret.
-	 */
-	env?: Record<string, string>;
 }
 
 /**
