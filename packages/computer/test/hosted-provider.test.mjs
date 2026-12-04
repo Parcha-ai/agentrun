@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import { checkLifetime, computerNameFor as nameOf, pullTar, readFile, sweep } from "../dist/index.js";
 import { TREE_COPY_BYTES } from "../dist/hosted/download.js";
 import { HostError } from "../dist/host.js";
@@ -442,7 +443,6 @@ test("a child's boot, run by sh: one command installs the daemon (moved into pla
 		stub("id", 'case "$1" in -u) echo 0 ;; -un) echo root ;; *) echo "uid=0(root)" ;; esac');
 		stub("ls", 'for x; do :; done; echo "drwxr-xr-x 2 0 0 4096 Jan 1 00:00 $x"');
 		stub("chown", "exit 0");
-		stub("install", '[ -e "$BOOT_INSTALL_FAILS" ] && exit 1; for x; do s=$t; t=$x; done; cp "$s" "$t"');
 		stub("chmod", `[ "$1" = o-rwx ] && [ -e "$BOOT_BUS_FAILS" ] && exit 1; exec ${quote(chmod)} "$@"`);
 		const bus = join(root, "dbus-Y8OW6E3FDx");
 		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", bus]);
@@ -452,14 +452,14 @@ test("a child's boot, run by sh: one command installs the daemon (moved into pla
 		const daemon = join(root, "opt", "agentrun", "computerd");
 		const log = join(root, "init.log");
 		const right = createHash("sha256").update(DAEMON_BYTES).digest("hex");
-		const installFails = join(root, "install-fails");
 		const busFails = join(root, "bus-fails");
-		const run = (sha256, { install = true, chmodBus = true } = {}) => {
+		// The upload is the daemon's gzip: boot's install unpacks it.
+		const packed = gzipSync(DAEMON_BYTES);
+		const run = (sha256, { chmodBus = true, staged = packed } = {}) => {
 			const staging = join(root, "staged");
-			writeFileSync(staging, DAEMON_BYTES);
+			writeFileSync(staging, staged);
 			chmodSync(bus, 0o777);
-			for (const path of [started, log, daemon, installFails, busFails]) rmSync(path, { force: true });
-			if (!install) writeFileSync(installFails, "");
+			for (const path of [started, log, daemon, busFails]) rmSync(path, { force: true });
 			if (!chmodBus) writeFileSync(busFails, "");
 			const words = [...hostedCommands({ staging, sha256, sockets: [`${root}/dbus-*`] }).boot];
 			// The daemon's path, its home and socket directory, here; then start's: one pattern, the log, init.
@@ -468,7 +468,7 @@ test("a child's boot, run by sh: one command installs the daemon (moved into pla
 			words[7] = join(root, "run");
 			assert.deepEqual(words.slice(8, 13), ["1", sha256, "", "", ""], "atomic, the sha256 to read, no marker, no synced folder");
 			const argv = [...words.slice(0, 13), "1", `${root}/dbus-*`, log, init, "--deadline", "t"];
-			const ran = spawnSync(argv[0], argv.slice(1), { env: { PATH: `${bin}:${process.env.PATH}`, BOOT_INSTALL_FAILS: installFails, BOOT_BUS_FAILS: busFails }, encoding: "utf8" });
+			const ran = spawnSync(argv[0], argv.slice(1), { env: { PATH: `${bin}:${process.env.PATH}`, BOOT_BUS_FAILS: busFails }, encoding: "utf8" });
 			return { code: ran.status, out: ran.stdout };
 		};
 		const waitFor = (path) => {
@@ -497,10 +497,19 @@ test("a child's boot, run by sh: one command installs the daemon (moved into pla
 		assert.equal(statSync(bus).mode & 0o777, 0o777, "the buses not reached");
 		never("a checksum that does not match");
 
-		const failed = run(right, { install: false });
-		assert.equal(failed.code, 5, failed.out);
-		assert.equal(failed.out, `installing the daemon at ${daemon} failed\nthe daemon was not installed, so init was not started\n`);
-		never("an install that fails");
+		// A gzip cut short (its trailer gone), or bytes that are no gzip: the unpack fails, in an install's words, and
+		// nothing is left at the daemon's path or beside it.
+		for (const [what, staged] of [
+			["a truncated gzip", packed.subarray(0, packed.length - 8)],
+			["bytes that are no gzip", DAEMON_BYTES],
+		]) {
+			const failed = run(right, { staged });
+			assert.equal(failed.code, 5, `${what}: ${failed.out}`);
+			assert.equal(failed.out, `installing the daemon at ${daemon} failed\nthe daemon was not installed, so init was not started\n`, what);
+			assert.throws(() => readFileSync(daemon), /ENOENT/, `${what}: nothing at the daemon's path`);
+			assert.throws(() => readFileSync(`${daemon}.part`), /ENOENT/, `${what}: nothing half unpacked beside it`);
+			never(what);
+		}
 
 		const shut = run(right, { chmodBus: false });
 		assert.equal(shut.code, 1, shut.out);
@@ -2845,12 +2854,12 @@ test("the pid1 install, run by sh, moves the daemon into place only once it read
 		stub("id", 'case "$1" in -u) echo 0 ;; -un) echo root ;; *) echo "uid=0(root)" ;; esac');
 		stub("ls", 'for x; do :; done; echo "drwxr-xr-x 2 0 0 4096 Jan 1 00:00 $x"');
 		stub("chown", "exit 0");
-		stub("install", 'for x; do s=$t; t=$x; done; cp "$s" "$t"');
 		const env = { PATH: `${bin}:${process.env.PATH}` };
 		const daemon = join(root, "opt", "agentrun", "computerd");
 		const run = (sha256) => {
 			const staging = join(root, "staged");
-			writeFileSync(staging, DAEMON_BYTES);
+			// The upload is the daemon's gzip: install unpacks it, then holds what it unpacked to the sha256.
+			writeFileSync(staging, gzipSync(DAEMON_BYTES));
 			const words = [...hostedCommands({ staging, atomic: true, sha256, nonce: "this-create" }).install];
 			// The daemon's path, its home and socket directory, here instead of /opt/agentrun, /work and /run/agentrun.
 			words[5] = daemon;
