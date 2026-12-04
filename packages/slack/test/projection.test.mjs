@@ -1,6 +1,6 @@
 // A run's timeline read as what its thread shows (projection.ts): text streamed as it grows, never twice (a live row
-// replaced by its committed row, a reconnect, a reset); tool calls as tasks; a wait and an end once each; a follow-up's
-// stretch as a new one; and a run picked up after a restart showing only what came after the message that reached it.
+// replaced by its committed row, a reconnect, a reset); tool calls as tasks; a wait and an end once each, an end only
+// once every page is in; a reply's or a follow-up's stretch as a new one, even when no page between said working; and a run picked up after a restart showing only what came after the message that reached it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Projection, rest } from "../dist/index.js";
@@ -8,7 +8,7 @@ import { Projection, rest } from "../dist/index.js";
 const at = (s) => new Date(Date.UTC(2026, 11, 4, 12, 0, s)).toISOString();
 const row = (id, seq, kind, extra = {}) => ({ id, seq, kind, created_at: at(seq), text: null, summary: null, tool_name: null, tool_use_id: null, tool_status: null, ...extra });
 const text = (id, seq, words, kind = "text_block") => row(id, seq, kind, { text: words });
-const page = (status, rows, extra = {}) => ({ status, reset: false, rows, drop: [], final: false, next_after: 0, ...extra });
+const page = (status, rows, extra = {}) => ({ status, reset: false, rows, drop: [], final: false, has_more: false, next_after: 0, ...extra });
 
 test("text streams as its rows grow, a live row's committed copy adds nothing, and the end comes once, at final", () => {
   const p = new Projection();
@@ -50,18 +50,43 @@ test("a wait closes the stretch; the reply's stretch streams anew; a follow-up a
   assert.deepEqual(p.apply(page("completed", [], { final: true })), [{ kind: "end", status: "completed", streamed: "Again.", answer: "Again." }]);
 });
 
+test("a final page with more rows behind it ends nothing until the last page is in", () => {
+  const p = new Projection();
+  assert.deepEqual(p.apply(page("completed", [text("t1", 1, "Step one.")], { reset: true, final: true, has_more: true })), [{ kind: "text", text: "Step one." }]);
+  assert.deepEqual(p.apply(page("completed", [text("a1", 2, "All done.", "final_answer"), row("cost", 3, "usage")], { final: true })), [
+    { kind: "text", text: "\n\nAll done." },
+    { kind: "end", status: "completed", streamed: "Step one.\n\nAll done.", answer: "All done." },
+  ]);
+  // The cost row rewritten after the end is bookkeeping, not a new stretch.
+  assert.deepEqual(p.apply(page("completed", [row("cost", 4, "usage")], { final: true })), []);
+});
+
+test("a reply that meets the next question, or a follow-up done, between two reads still shows its wait or its end", () => {
+  const p = new Projection();
+  assert.deepEqual(p.apply(page("input_required", [text("q1", 1, "Which region?")], { reset: true })), [{ kind: "text", text: "Which region?" }, { kind: "wait" }]);
+  // No page said working: the answer and the next question came between the two reads.
+  assert.deepEqual(p.apply(page("input_required", [row("u1", 2, "user_message", { text: "eu" }), text("q2", 3, "Which city?")])), [{ kind: "text", text: "Which city?" }, { kind: "wait" }]);
+  assert.deepEqual(p.apply(page("input_required", [])), [], "the same wait once");
+  const done = new Projection();
+  assert.equal(done.apply(page("completed", [text("a1", 1, "First.", "final_answer")], { reset: true, final: true })).at(-1).kind, "end");
+  assert.deepEqual(done.apply(page("completed", [row("u2", 2, "user_message", { text: "and?" }), text("a2", 3, "Second.", "final_answer")], { final: true })), [
+    { kind: "text", text: "Second." },
+    { kind: "end", status: "completed", streamed: "Second.", answer: "Second." },
+  ]);
+});
+
 test("a run picked up after a restart shows only rows after the message, and takes its first status as shown", () => {
   const since = Date.parse(at(10));
   const old = [text("t1", 1, "Old answer.", "final_answer")];
-  const p = new Projection({ since, quiet: true });
+  const p = new Projection({ since });
   assert.deepEqual(p.apply(page("completed", old, { reset: true, final: true })), [], "the old end is not said again");
   assert.deepEqual(p.apply(page("working", [row("u2", 11, "user_message", { text: "more" }), text("t2", 12, "New answer.", "final_answer")])), [{ kind: "text", text: "New answer." }]);
   assert.deepEqual(p.apply(page("completed", [], { final: true })), [{ kind: "end", status: "completed", streamed: "New answer.", answer: "New answer." }]);
   // Its question, asked before the restart, is not asked again.
-  const q = new Projection({ since, quiet: true });
+  const q = new Projection({ since });
   assert.deepEqual(q.apply(page("input_required", [text("t1", 1, "Which one?")], { reset: true })), []);
   // A stretch that already wrote after the message by the first page is shown, end and all.
-  const r = new Projection({ since, quiet: true });
+  const r = new Projection({ since });
   assert.deepEqual(r.apply(page("completed", [...old, text("t9", 12, "Quick.", "final_answer")], { reset: true, final: true })), [{ kind: "text", text: "Quick." }, { kind: "end", status: "completed", streamed: "Quick.", answer: "Quick." }]);
 });
 

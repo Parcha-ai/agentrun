@@ -33,6 +33,19 @@ test("a continuation named its run at once, but is read until it settles: sent, 
   assert.deepEqual([refused.firing.status, refused.firing.reason], ["skipped", "The run is waiting on a person."]);
 });
 
+test("a firing waiting for room is read until its run starts, however long; a timeout answers it as it stands", async () => {
+  const waiting = firing({ reason: "1 of this trigger's runs have not ended (max_active_runs 1)." });
+  const queued = linkReading([waiting, waiting, waiting, waiting, firing({ status: "started", run_id: "run_2" })]);
+  assert.deepEqual(await queued.link.runOf(waiting).then((r) => [r.runId, r.firing.status]), ["run_2", "started"]);
+  assert.equal(queued.urls.length, 5);
+  const still = linkReading([waiting]);
+  const asItStands = await still.link.runOf(waiting, { timeoutMs: 300 });
+  assert.deepEqual([asItStands.runId, asItStands.firing.status, asItStands.firing.reason], [undefined, "due", waiting.reason]);
+  const stopping = new AbortController();
+  stopping.abort();
+  assert.equal((await still.link.runOf(waiting, { signal: stopping.signal })).firing.status, "due", "a bridge that closes stops waiting");
+});
+
 test("a firing that settled in its answer is not read again", async () => {
   const { link, urls } = linkReading([]);
   const reached = await link.runOf(firing({ status: "skipped", reason: "no conversation" }));

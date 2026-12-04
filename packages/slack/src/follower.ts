@@ -86,18 +86,18 @@ export class Followers {
     this.#log = log;
   }
 
-  /** Whether this bridge follows (or followed) `runId`. */
+  /** Whether this bridge follows `runId` now. */
   knows(runId: string): boolean {
     return this.#runs.has(runId);
   }
 
-  /** Follow `runId` in `thread`, a message having just reached it. A run seen for the first time that is older than
-   *  that message (one this bridge followed before it restarted) shows only what comes after `since`, the firing's
-   *  time, and takes its current status as already shown. */
+  /** Follow `runId` in `thread`, a message having just reached it. A run not followed now that is older than that
+   *  message (one whose follower ended, or that this bridge followed before it restarted) shows only what comes after
+   *  `since`, the firing's time. */
   follow(runId: string, thread: Thread, { since, picked }: { since?: number; picked?: boolean } = {}): void {
     let run = this.#runs.get(runId);
     if (!run) {
-      run = { runId, thread, projection: new Projection(picked ? { since, quiet: true } : {}) };
+      run = { runId, thread, projection: new Projection(picked ? { since } : {}) };
       this.#runs.set(runId, run);
     }
     run.thread = thread;
@@ -125,8 +125,11 @@ export class Followers {
         for await (const page of this.#link.client.runs.follow(run.runId, { ...(run.cursor !== undefined ? { after: run.cursor } : {}), signal })) {
           failures = 0;
           run.cursor = page.next_after;
-          if (!TERMINAL.has(page.status)) run.awaitUntil = undefined;
-          for (const action of run.projection.apply(page as unknown as Page)) {
+          const actions = run.projection.apply(page as unknown as Page);
+          // The message's stretch is under way once the run works again, or once its rows show (a follow-up done
+          // between two reads).
+          if (!TERMINAL.has(page.status) || actions.length) run.awaitUntil = undefined;
+          for (const action of actions) {
             try {
               await this.#show(run, action);
             } catch (error) {
@@ -139,6 +142,7 @@ export class Followers {
         failures++;
         this.#log(`run ${run.runId}: reading its timeline failed: ${(error as Error).message}`);
         if (failures >= 3) {
+          this.#forget(run);
           await this.#close(run);
           await this.#post(run, `I lost this run's timeline (${slackSafe(oneLine((error as Error).message))}). <${this.#link.consoleUrl(run.runId)}|Open it in the console>.`);
           return;
@@ -151,7 +155,14 @@ export class Followers {
       if (run.awaitUntil === undefined || Date.now() >= run.awaitUntil) break;
       await sleep(300, signal);
     }
+    this.#forget(run);
     await this.#close(run);
+  }
+
+  /** A follower that ends lets its run go (no await before it, so a message that comes after it starts a new one): the
+   *  next message to the run picks it up as a restarted bridge does, from the firing that reached it. */
+  #forget(run: Followed): void {
+    if (this.#runs.get(run.runId) === run) this.#runs.delete(run.runId);
   }
 
   async #show(run: Followed, action: Action): Promise<void> {

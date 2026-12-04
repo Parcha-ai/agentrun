@@ -33,6 +33,8 @@ export interface Bridge {
 
 /** The longest Slack event body read. */
 const MAX_BODY = 1 << 20;
+/** How long a message's firing may wait to reach its run before the thread is told it is queued. */
+const QUEUED_AFTER_MS = 60_000;
 
 const bodyOf = (req: IncomingMessage): Promise<Buffer | undefined> =>
   new Promise((resolve, reject) => {
@@ -79,6 +81,8 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
     logger: options.sdkLog ?? "warn",
   });
   const followers = new Followers(link, log);
+  /** Aborted at close: a message still waiting to reach its run stops waiting. */
+  const closing = new AbortController();
   /** Each thread's run, as far as this bridge has seen: for !stop. */
   const runs = new Map<string, string>();
 
@@ -105,7 +109,15 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
     }
     // Taken before (Slack sent it again): its run is already followed.
     if (!firing) return;
-    const reached = await link.runOf(firing);
+    let reached = await link.runOf(firing, { timeoutMs: QUEUED_AFTER_MS, signal: closing.signal });
+    if (reached.firing.status === "due") {
+      // Still waiting: for room under the trigger's max_active_runs, or a try again after a busy server. Said once, and
+      // read until AgentRun settles it, for as long as that takes.
+      const why = oneLine(reached.firing.reason ?? "AgentRun has not started it yet", 300).replace(/\.+$/, "");
+      await thread.post(`Queued: ${slackSafe(why)}. It goes on once AgentRun has room, and shows here.`);
+      reached = await link.runOf(reached.firing, { signal: closing.signal });
+      if (reached.firing.status === "due") return;
+    }
     if (reached.runId) runs.set(sent.conversation, reached.runId);
     // Skipped: a reply in a thread with no run ("no conversation") is no one's business; any other skip (the run waits on
     // an approval, or takes no messages now) is said, since the message did not reach the run.
@@ -187,6 +199,7 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
     scope,
     ...(eventsUrl ? { eventsUrl } : {}),
     async close() {
+      closing.abort();
       if (server) await new Promise<void>((resolve) => (server!.close(() => resolve()), server!.closeAllConnections()));
       await followers.close();
       await chat.shutdown();

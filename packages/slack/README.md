@@ -53,6 +53,8 @@ It needs Node.js 24.22.3 or newer.
 
 - **A mention starts a run.** The bot's text streams into the thread as the agent writes it; each tool call shows as a
   step with its status; the final answer ends the message. A run that fails says why, with a link to it in the console.
+  A mention that waits more than a minute to start (the trigger's `max_active_runs` runs are all open) gets a "Queued"
+  line, and its run shows in the thread once it starts.
 - **A reply in the thread goes to the run**, with or without a mention: a steer while it works, the answer to its
   question, or a follow-up after it is done. A reply the run cannot take (it waits on an approval or its cap, or it was
   archived) is answered with a "Not delivered" line saying why, with a link to the run. A reply in a thread no mention

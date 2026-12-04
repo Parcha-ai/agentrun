@@ -5,9 +5,12 @@
 //   - task: a tool call started or finished, for the stream's task list and the status line;
 //   - wait: the run waits on a person (a question, an approval, its spend cap, a stopped turn);
 //   - end: the run completed, failed or was cancelled, every row in (`final`).
-// A stretch of work ends at a wait or an end; the next one (a reply, a follow-up) streams as a new message. Rows from
-// before `since` (a run the bridge picks up after a restart, from the firing that reached it) and rows of a stretch
-// already shown are never shown again, so a reconnect or a server restart's `reset` repeats nothing.
+// A stretch of work is the rows since the last wait or end shown; it ends at a wait or an end, read off a page that holds
+// every row (`has_more` false), and the next one (a reply, a follow-up) streams as a new message. A wait or an end is
+// shown only for a stretch that has rows: read again, a shown one has none left, while a reply or a follow-up brings its
+// own, so its wait or end shows even when no page between said the run was working. Rows from before `since` (a run the
+// bridge picks up after a restart, from the firing that reached it) and rows of a stretch already shown are never shown
+// again, so a reconnect or a server restart's `reset` repeats nothing.
 
 /** The fields of a timeline row this reads (TimelineRow). */
 export interface Row {
@@ -29,6 +32,8 @@ export interface Page {
   rows: readonly Row[];
   drop: readonly string[];
   final: boolean;
+  /** More rows wait past this page (the server sends at most 500 a page). */
+  has_more: boolean;
   next_after: number;
 }
 
@@ -41,7 +46,9 @@ export type Action =
 
 const TEXT = new Set(["text_block", "final_answer"]);
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-const WORKING = new Set(["queued", "working"]);
+/** The server's bookkeeping rows, not the run's work: the cost row, rewritten and moved last as the run goes and once it
+ *  ends, and the learning row, written when its learning ends. Neither starts a stretch. */
+const BOOKKEEPING = new Set(["usage", "learning"]);
 
 export class Projection {
   /** The timeline's rows as the server holds them now. */
@@ -54,16 +61,11 @@ export class Projection {
   #streamed = "";
   /** The tool calls shown, by id, with what was said of each. */
   readonly #tasks = new Map<string, "in_progress" | "complete" | "error">();
-  #status: string | undefined;
-  #ended = false;
-  /** The first page's status is taken as already shown, when it brings nothing new to show. */
-  #quiet: boolean;
 
-  /** `since`: rows created before it (ms) are not shown. `quiet`: a run picked up partway (after a restart), whose
-   *  first page's wait or end, if that page has nothing after `since`, was shown before. */
-  constructor(options: { since?: number; quiet?: boolean } = {}) {
+  /** `since`: rows created before it (ms) are not shown (a run picked up partway, after a restart: what it showed before
+   *  that is not shown again). */
+  constructor(options: { since?: number } = {}) {
     this.#since = options.since;
-    this.#quiet = options.quiet ?? false;
   }
 
   apply(page: Page): Action[] {
@@ -71,19 +73,10 @@ export class Projection {
     for (const id of page.drop) this.#rows.delete(id);
     for (const row of page.rows) this.#rows.set(row.id, row);
     const actions: Action[] = [];
+    // This stretch's rows, in order.
     const rows = [...this.#rows.values()]
-      .filter((row) => row.seq > this.#shownSeq && (this.#since === undefined || !(Date.parse(row.created_at) < this.#since)))
+      .filter((row) => !BOOKKEEPING.has(row.kind) && row.seq > this.#shownSeq && (this.#since === undefined || !(Date.parse(row.created_at) < this.#since)))
       .sort((a, b) => a.seq - b.seq);
-    if (this.#quiet) {
-      this.#quiet = false;
-      if (rows.length === 0) {
-        this.#status = page.status;
-        this.#ended = TERMINAL.has(page.status) && page.final;
-        return actions;
-      }
-    }
-    // A follow-up reopens a completed run: its new stretch may end again.
-    if (WORKING.has(page.status)) this.#ended = false;
     for (const row of rows) {
       const id = row.tool_use_id;
       if (!id) continue;
@@ -104,16 +97,15 @@ export class Projection {
       actions.push({ kind: "text", text: text.slice(this.#streamed.length) });
       this.#streamed = text;
     }
-    const answer = rows.filter((row) => row.kind === "final_answer").at(-1)?.text ?? undefined;
-    if (page.status === "input_required" && this.#status !== "input_required") {
+    if (rows.length === 0 || page.has_more) return actions;
+    if (page.status === "input_required") {
       actions.push({ kind: "wait" });
       this.#close(rows);
-    } else if (TERMINAL.has(page.status) && page.final && !this.#ended) {
-      this.#ended = true;
+    } else if (TERMINAL.has(page.status) && page.final) {
+      const answer = rows.filter((row) => row.kind === "final_answer").at(-1)?.text ?? undefined;
       actions.push({ kind: "end", status: page.status as "completed" | "failed" | "cancelled", streamed: this.#streamed, answer });
       this.#close(rows);
     }
-    this.#status = page.status;
     return actions;
   }
 
