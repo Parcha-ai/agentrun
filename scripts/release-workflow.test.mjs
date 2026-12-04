@@ -729,6 +729,9 @@ test('Discord reads the published URL and can fail without failing the release',
   assert.ok(announced > published);
   assert.equal(steps[announced].env.RELEASE_URL, `\${{ steps.${steps[published].id}.outputs.url }}`);
   assert.equal(steps[announced].env.DISCORD_WEBHOOK_URL, '${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}');
+  assert.equal(steps[announced].env.DISCORD_RELEASE_EDITOR_API_KEY, '${{ secrets.DISCORD_RELEASE_EDITOR_API_KEY }}');
+  assert.equal(steps[announced].env.DISCORD_RELEASE_EDITOR_AGENT_ID, '${{ vars.DISCORD_RELEASE_EDITOR_AGENT_ID }}');
+  assert.match(steps[announced].run, /\$RUNNER_TEMP\/changelog/);
   assert.equal(steps[announced]['continue-on-error'], true);
 });
 
