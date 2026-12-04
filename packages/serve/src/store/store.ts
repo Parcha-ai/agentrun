@@ -1236,9 +1236,12 @@ export interface Runs {
    *  started with the run in the same transaction, its trigger's last run and failure streak as a started firing's
    *  are, only while it has no run and is still due or sent with a start_by: any other (released, failed, settled) is
    *  refused (FiringMoved), and nothing is written. `workspace`: the run's own, written only when given. The server's
-   *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it. */
+   *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it.
+   *  With `pane` (EXPERIMENTAL, runner/pane-loop.ts), the run is its agent's pane: at most one of an agent's runs is a pane
+   *  that has not ended, so with one there this is refused (PaneLive, naming it), nothing written. Checked and written
+   *  under the agent's pane lock in the run's own transaction, so two starts at once make one pane. */
   create(run:{ id: string; agentId: string; revisionId: string; origin?: RunOrigin; labels?: RunLabels;
-    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string }, launch?: RunLaunchInput): Promise<RunRow>;
+    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string; pane?: true }, launch?: RunLaunchInput): Promise<RunRow>;
   /** A run whose agent is given inline and mapped to a source system by `agent.ref` and `revision.version`. In one
    *  transaction: the agent (one per `ref`, written on its first run, its name and description brought up to the version
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
@@ -1681,7 +1684,7 @@ export interface SealedKeyRow {
 }
 
 /** The tables the store keeps a sealed value in: each a plane of the server's secrets. */
-export type SealedPlane = "sealed_keys" | "mcp_servers" | "mcp_oauth_pending" | "trigger_settings" | "sign_ins" | "sign_in_tombstones" | "computer_viewers" | "run_launch";
+export type SealedPlane = "sealed_keys" | "mcp_servers" | "mcp_oauth_pending" | "trigger_settings" | "sign_ins" | "sign_in_tombstones" | "computer_viewers" | "agent_attaches" | "run_launch";
 
 /** One sealed value the store keeps: its plane, where in it (its row's key, by column), the AAD it was sealed under (the
  *  store's documented one for that table: store/seal.ts aadOf, or trigger_settings|<adapter>|<scope>|<field>), and its
@@ -2173,6 +2176,25 @@ export interface LiveViewers {
   of(runId: string): Promise<LiveViewerRow[]>;
 }
 
+/** The agent CLIs whose own TUI may attach to a pane's live session (EXPERIMENTAL, agent-attach.ts). */
+export type AttachCli = "codex";
+
+/** A pane's live agent session as the store keeps it: one row per (run, CLI), its token sealed
+ *  (sealedAt.agentAttach), `host` where it answers on a runner on another host than the server (none: the server's own
+ *  machine), `at` the store's clock when it was put, `runner` the claim's holder. */
+export type AgentAttachRow = { cli: AttachCli; host?: string; port: number; sealed: Uint8Array; at: number; runner: string };
+
+/** The live agent sessions' hand-overs (agent-attach.ts): the runner puts and drops them under its claim, the server
+ *  reads them. Fenced as LiveViewers are: gone with the run's end, a take or reclaim, and the run's delete. */
+export interface AgentAttaches {
+  /** The runner's put under its claim, upsert on (run_id, cli): false when the claim is stale, nothing written. */
+  put(claim: Claim, row: { cli: AttachCli; host?: string; port: number; sealed: Uint8Array }): Promise<boolean>;
+  /** The runner's drop of `cli`'s row (every row with none), fenced by its claim's epoch. */
+  drop(claim: Claim, cli?: AttachCli): Promise<void>;
+  /** The server's read: the run's rows of its epoch, under a live claim, by its runner. */
+  of(runId: string): Promise<AgentAttachRow[]>;
+}
+
 /** Who opens the store. The server sets the schema up at its start and holds the store's owner lock (one server per
  *  store); a runner never sets anything up, and refuses a schema version it does not know. */
 export type StoreRole = "server" | "runner";
@@ -2204,6 +2226,7 @@ export interface Store {
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
+  readonly agentAttaches: AgentAttaches;
   readonly learning: Learning;
   /** The server's tool settings and any other server setting it keeps (design 2.1): one JSON value per key. */
   readonly settings: Settings;
@@ -2587,6 +2610,14 @@ export class ConversationMoved extends Error {
 
 /** A run made from a purged run (its launch's `replay.of` or `audit.of` names it): refused, nothing written. Its source's
  *  input is gone, and a copy of it is never made again (Runs.create). `runId`: the purged run. */
+/** Runs.create with `pane`: agent `agentId` already has a pane that has not ended, run `runId`. Nothing was written. */
+export class PaneLive extends Error {
+  constructor(readonly agentId: string, readonly runId: string) {
+    super(`agent ${agentId} has a pane that has not ended, run ${runId}: no second is started`);
+    this.name = "PaneLive";
+  }
+}
+
 export class RunPurged extends Error {
   constructor(readonly runId: string, readonly made: string) {
     super(`run ${made} is made from run ${runId}, which is purged: it is not started`);

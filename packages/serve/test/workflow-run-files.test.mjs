@@ -277,7 +277,7 @@ test("a workflow run whose workflow begins in a process of its own is marked the
   assert.ok(lines.filter((line) => /child\.spawn/.test(line)).length >= 2, `each claim ran in a process of its own: ${lines.filter((line) => /step=/.test(line)).join("\n")}`);
 });
 
-test("an image in the documents folder passed straight to a decision loads from there, read-only, and the run completes", async (t) => {
+test("an image in the documents folder passed straight to a decision loads from there, read-only, and opens from the run's files by the ref its receipt names", async (t) => {
   const dir = await scratch(t);
   const docs = join(dir, "docs");
   await mkdir(join(docs, "scans"), { recursive: true });
@@ -292,6 +292,13 @@ test("an image in the documents folder passed straight to a decision loads from 
   assert.equal(graph.decisions.length, 1, "one decision");
   assert.deepEqual(graph.decisions[0].images.map((image) => image.ref), ["scans/scan.png"], "its receipt names the image it saw");
   assert.deepEqual((await readdir(docs, { recursive: true })).sort(), before, "the documents folder gains nothing");
+  // The graph links the image as one of the run's files, which hold what the decision saw: the run's folder keeps a copy.
+  assert.equal(graph.decisions[0].images[0].url, `/v2/runs/${id}/files/scans/scan.png`);
+  const served = await runFile(server, id, "scans/scan.png");
+  assert.equal(served.status, 200, "the image the decision saw opens from the run's files");
+  assert.deepEqual(served.bytes, await readFile(join(docs, "scans", "scan.png")), "its bytes are the ones the decision saw");
+  const listed = (await server.api("GET", `/runs/${id}/files`)).body;
+  assert.ok(JSON.stringify(listed).includes("scans/scan.png"), `the run's files list it: ${JSON.stringify(listed).slice(0, 300)}`);
 });
 
 test("a decision's image loads from the run's folder first, then the documents folder, and never from outside either", async (t) => {
@@ -313,8 +320,46 @@ test("a decision's image loads from the run's folder first, then the documents f
   await assert.rejects(load("../outside.png"), /not a path under the run's work directory or the documents directory/, "a .. never leaves either root");
   await assert.rejects(load("link.png"), /has no file link\.png, nor has the documents directory/, "a link out of the documents folder is not followed out");
   await assert.rejects(imageLoader(work)("inside.png"), /the run's work directory has no file inside\.png$/, "with no documents folder, only the run's folder");
+  // `keep`: an image read from the documents folder is kept in the run's folder at its ref, byte for byte; one the run's
+  // folder holds is read there and left as it is. Without it, the run's folder gains nothing.
+  assert.equal(existsSync(join(work, "inside.png")), false, "a loader without keep writes nothing into the run's folder");
+  const keeping = imageLoader(work, docs, { keep: true });
+  assert.deepEqual(Buffer.from((await keeping("inside.png")).bytes), await readFile(join(docs, "inside.png")));
+  assert.deepEqual(await readFile(join(work, "inside.png")), await readFile(join(docs, "inside.png")), "kept in the run's folder at its ref");
+  assert.equal(Buffer.from((await keeping("pages/both.png")).bytes).toString(), "the run's own");
+  assert.equal((await readFile(join(work, "pages", "both.png"))).toString(), "the run's own", "the run's own is left as it is");
   await writeFile(join(docs, "big.png"), Buffer.alloc((16 << 20) + 1));
   await assert.rejects(load("big.png"), /the image big\.png is over 16 MiB/, "an image in the documents folder is read no further than the cap");
+});
+
+test("keep, on a run's folder that misses the image: something already at its ref is never replaced, and a disk that fails fails the load", async (t) => {
+  const { imageLoader } = await import("../dist/pdf-pages.js");
+  const { WorkspaceError } = await import("../dist/workspace/index.js");
+  const dir = await scratch(t);
+  png(join(dir, "inside.png"), "Inside");
+  const bytes = await readFile(join(dir, "inside.png"));
+  /** A run's folder whose read misses every ref and whose writeNew answers `created()`: it records each write. */
+  const folder = (created) => {
+    const calls = { writeNew: [], write: [] };
+    const work = {
+      read: async (path) => { throw new WorkspaceError("NOT_FOUND", `no ${path}`, { path }); },
+      writeNew: async (path, data) => { calls.writeNew.push([path, Buffer.from(data)]); return created(); },
+      write: async (path) => { calls.write.push(path); },
+    };
+    return { work, calls };
+  };
+  // writeNew answers false: something is already at the ref. It stays: write is never called, and the decision still
+  // gets the documents folder's bytes.
+  const taken = folder(() => false);
+  assert.deepEqual(Buffer.from((await imageLoader(taken.work, dir, { keep: true })("inside.png")).bytes), bytes, "the decision gets the documents' bytes");
+  assert.deepEqual(taken.calls.writeNew, [["inside.png", bytes]], "one create, at the image's ref, of its bytes");
+  assert.deepEqual(taken.calls.write, [], "never a write over what is there");
+  // A disk that fails (UNAVAILABLE, TIMEOUT) fails the load, as a read from it does.
+  for (const code of ["UNAVAILABLE", "TIMEOUT"]) {
+    const failing = folder(() => { throw new WorkspaceError(code, `the disk answered ${code}`); });
+    await assert.rejects(imageLoader(failing.work, dir, { keep: true })("inside.png"), (error) => error instanceof WorkspaceError && error.code === code, `${code} fails the load`);
+    assert.deepEqual([failing.calls.writeNew.length, failing.calls.write], [1, []], `${code}: one create tried, no write after it`);
+  }
 });
 
 /** A steady lease (these cases are about where a run works, not leases), commands handed over within 30 ms. */

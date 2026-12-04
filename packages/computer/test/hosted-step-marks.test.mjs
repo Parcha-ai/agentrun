@@ -22,11 +22,14 @@ writeFileSync(DAEMON_PATH, Buffer.from("a stand-in for computerd, linux/amd64\n"
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
 /** The steps a hosted create on a host whose daemon the adapter installs and starts says, in order: the request's list,
- *  the vendor's create, the list that converges on it, then the machine made ready (its daemon uploaded, then installed
- *  and started in one command, init; its hello, the probe inside) and the last converge. An Archil computer's install
- *  is a command of its own, and marked install (hosted-provider.test.mjs). The listing's check runs after create
- *  answers: no step. */
-const STEPS = ["list", "daemon_read", "create", "converge", "running", "upload", "init", "hello", "inside", "converge.last"];
+ *  the vendor's create, then the machine made ready (its daemon uploaded, then installed and started in one command,
+ *  init; its hello, the probe inside). An Archil computer's install is a command of its own, and marked install
+ *  (hosted-provider.test.mjs). The listing's check runs after create answers: no step. */
+const SERIAL = ["list", "daemon_read", "create", "running", "upload", "init", "hello", "inside"];
+/** The reads of the request's name that converge on it, which run beside the start (#createBeside): each told once, when
+ *  it ends, after the vendor's create. A dial host, a named host and an Archil computer read them before and after. */
+const BESIDE = ["converge", "converge.last"];
+const STEPS = [...SERIAL, ...BESIDE];
 
 test("a hosted create tells its mark hook each awaited step, in order, each with a length", async () => {
   const fake = fakeHost();
@@ -34,7 +37,13 @@ test("a hosted create tells its mark hook each awaited step, in order, each with
   const marks = [];
   const made = await provider.create(SPEC, { requestId: "req-marks-1", mark: (step, ms) => marks.push([step, ms]) });
   assert.equal(made.ok, true, made.ok ? "" : made.error.message);
-  assert.deepEqual(marks.map(([step]) => step), STEPS, JSON.stringify(marks));
+  const steps = marks.map(([step]) => step);
+  assert.deepEqual(steps.filter((step) => !BESIDE.includes(step)), SERIAL, JSON.stringify(marks));
+  for (const step of BESIDE) {
+    assert.equal(steps.filter((one) => one === step).length, 1, `${step} once: ${JSON.stringify(marks)}`);
+    assert.ok(steps.indexOf(step) > steps.indexOf("create"), `${step} after the vendor's create: ${JSON.stringify(marks)}`);
+  }
+  assert.equal(steps.length, STEPS.length, JSON.stringify(marks));
   assert.ok(marks.every(([, ms]) => Number.isFinite(ms) && ms >= 0), JSON.stringify(marks));
   await provider.release(made.value, "delete");
 });
