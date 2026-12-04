@@ -87,6 +87,9 @@
 //   It refuses to remove a schema something names (schemaUsers lists them: the workflow's `input.schemaId` and
 //   `output.schemaId`, a node's `out` and `verify.out`, and a `$ref` to `#/definitions/<id>` in another schema), and it
 //   never renames one.
+// - setWorkflowField writes the document's own `input` or `output` as given, and removes the input but never the
+//   output. outputNames lists what the output's `path` may read: the input keys and the keys written outside any map
+//   body or child workflow.
 // - namesInScope runs rename's scope rules backwards: a node may read its workflow's input keys, a map body's `item`
 //   and `item_index`, and every key whose readers include it, with that key's `<key>$answers` and `<key>$verify`. A
 //   map's `resultPath`, a loop's `until`, a `verify` (the node's own `as` and `submission`), a pick's or sift's
@@ -1195,6 +1198,22 @@ export function setSchema(doc: WorkflowDocument, id: string, schema: Record<stri
   return finish(draft, before, draft.update(before, [...keys, "schemas", id], () => clone(schema)));
 }
 
+/** Write the document's own `input` or `output` (copied): `{ schemaId }`, naming one of its schemas, and for the output
+ *  an optional `path`, the state path its value is read from when the run ends. `undefined` removes the input; a workflow
+ *  always has its output. Whether the schema exists and something sets the path is the validator's call. */
+export function setWorkflowField(doc: WorkflowDocument, field: "input" | "output", value: Record<string, unknown> | undefined): EditResult {
+  const before = documentOf(doc);
+  if (field !== "input" && field !== "output") throw new EditError("FIELD_INVALID", "", `a workflow's own field edited here is input or output: ${JSON.stringify(field)}`);
+  const draft = new Draft();
+  if (value === undefined) {
+    if (field === "output") throw new EditError("FIELD_INVALID", "/output", "a workflow needs its output");
+    return finish(draft, before, draft.update(before, ["input"], () => DELETE));
+  }
+  if (!isObject(value) || typeof value.schemaId !== "string" || !value.schemaId.trim()) throw new EditError("FIELD_INVALID", `/${field}`, `a workflow's ${field} names a schema: ${JSON.stringify(value)}`);
+  if (field === "output" && value.path !== undefined && typeof value.path !== "string") throw new EditError("FIELD_INVALID", "/output", `the output's path is a state path: ${JSON.stringify(value.path)}`);
+  return finish(draft, before, draft.update(before, [field], () => clone(value)));
+}
+
 /** A name a node may read, and what gives it: the path of the node that writes it, "input" (the workflow's input, or a
  *  child's), or "engine" (a map body's `item` and `item_index`). */
 export type NameInScope = { name: string; from: string };
@@ -1246,6 +1265,20 @@ export function namesInScope(doc: WorkflowDocument, path: string, field?: string
     if (reads(readersOf(entries, writer).readers)) { for (const key of keys) for (const name of [key, ...sidecarsOf(writer.node, key)]) add(name, writer.path); }
     else if (typeof writer.node.as === "string" && reads(readersOf(entries, writer, true).readers)) for (const name of [writer.node.as, ...(writer.node.node === "route" ? sidecarsOf(writer.node, writer.node.as) : [])]) add(name, writer.path);
   }
+  return out;
+}
+
+/** The names the document's `output.path` may read, each with what gives it, as namesInScope gives a node's: its input
+ *  keys, and the keys (with their `<key>$answers` and `<key>$verify`) of each node whose write is in the state when the
+ *  run ends, which no key written in a map's body or a child workflow is. */
+export function outputNames(doc: WorkflowDocument): NameInScope[] {
+  const before = documentOf(doc);
+  const entries = entriesOf(before);
+  const out: NameInScope[] = [];
+  const seen = new Set<string>();
+  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
+  for (const key of inputKeys(before, entries, "")) add(key, "input");
+  for (const writer of entries) if (keysWritten(writer.node).length && readersOf(entries, writer).output) for (const key of keysWritten(writer.node)) for (const name of [key, ...sidecarsOf(writer.node, key)]) add(name, writer.path);
   return out;
 }
 
