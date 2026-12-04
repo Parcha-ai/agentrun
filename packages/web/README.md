@@ -8,8 +8,7 @@ you pass in. AgentRun's server answers `web_search` and `web_fetch` with one `cr
 npm install @parcha/agentrun-web @parcha/pi-browser    # add @parcha/agentrun-jev to rank results with Jev
 ```
 
-`@parcha/pi-browser` (0.1.0-beta.118 or later) provides the guard. It is an optional peer: any guard of the same shape
-works.
+`@parcha/pi-browser` (0.1.0-beta.118 or later) provides the guard. Any guard of the same shape works.
 
 ## Search and fetch, no keys
 
@@ -82,7 +81,7 @@ Every call returns its `answer` (what the model reads) and a `receipt` (what hap
 ## Everything else
 
 - Keyed providers (`parallel`, `exa`, `firecrawl`), their settings, what each sends and what it costs:
-  [docs/providers.md](docs/providers.md). Pass keys as `keys: { parallel, exa, firecrawl }`.
+  [docs/providers.md](https://github.com/Parcha-ai/agentrun/blob/main/packages/web/docs/providers.md). Pass keys as `keys: { parallel, exa, firecrawl }`.
 - A spending cap: `pay(fee, send)` sends a request when its fee fits and throws `PaidRefused` when it does not.
 - A per-host budget or robots.txt check: `admit(host, url)` returns words to refuse a read. A redirect to another
   host is admitted before it is followed, so the guard's fetch must honour `beforeRedirect`, as pi-browser's does from

@@ -70,7 +70,7 @@ export function hostOf(url: unknown): string | undefined {
 const ADMIT_FAILED = "web_fetch could not check its limit on new pages from this host, so it did not fetch the page; try again";
 
 /** What a page says that the direct fetch reached on a host never admitted: its guard followed a redirect without asking
- *  beforeRedirect, which @parcha/pi-browser's publicFetch asks from 0.1.0-beta.118 (the peer this package names). */
+ *  beforeRedirect, which @parcha/pi-browser's publicFetch asks from 0.1.0-beta.118. */
 const ADMIT_SKIPPED = "refused: the public-host guard followed a redirect to a host this run's limit on new pages was never checked for, because its fetch ignores beforeRedirect; use @parcha/pi-browser 0.1.0-beta.118 or later";
 
 /** How long a read waits for its admission (Admit) by default: a count its process or its runner keeps, and at most one
