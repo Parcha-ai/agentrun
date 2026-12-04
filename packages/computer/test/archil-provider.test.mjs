@@ -6,11 +6,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gunzipSync } from "node:zlib";
 import { ARCHIL_LABEL_VALUE, DISK, fakeArchil, KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { fakeObjects } from "./fake-archil.mjs";
 
@@ -114,11 +115,13 @@ test("create with an Archil mount: the image's root helper mounts the folder wit
 	assert.equal(request.name, computer.name, "the sandbox's name is the computer's");
 	assert.equal(request.baseImage, IMAGE);
 	noToken(request, "create's request");
-	// The daemon goes in compressed (ArchilHost.upload: gzip, then base64 through exec), and lands as uploaded: the fake
-	// host decodes and decompresses it, and install reads its sha256 back (create would have refused another).
+	// The daemon goes in as the adapter's one gzip of it, base64 through exec and compressed by nothing else (a gzip of
+	// that gzip saves nothing and costs a compression): install unpacks it and reads its sha256 back (create would
+	// have refused another).
 	const upload = vendor.fake.uploads.at(-1);
 	assert.equal(upload?.through, "exec", JSON.stringify(upload));
-	assert.ok(upload.gzipped > 0, `the daemon went compressed: ${JSON.stringify(upload)}`);
+	assert.equal(upload.gzipped, undefined, `the upload compressed nothing again: ${JSON.stringify(upload)}`);
+	assert.deepEqual(gunzipSync(upload.bytes), readFileSync(DAEMON_PATH), "the bytes sent are the daemon's gzip");
 	noToken(computer, "the create's answer");
 	// The helper's verbs, as root, in order, before init starts.
 	const m = vendor.machineOf(computer.id);

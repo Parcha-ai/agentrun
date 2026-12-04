@@ -11,6 +11,7 @@ import { type BigIntStats, closeSync, fstatSync, openSync, readFileSync, statSyn
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { mountsOf, syncs } from "../descriptor.js";
@@ -103,7 +104,36 @@ import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, ev
  * The file is known by its device, inode, size, mtime and ctime: a writer may put the size and mtime back (npm's fixed
  * mtime, rsync -t, cp -p, a reused inode), but no writer sets the ctime, and every write moves it.
  */
-const DAEMONS = new Map<string, { key: string; daemon: Buffer; sha256: string }>();
+const DAEMONS = new Map<string, DaemonRead & { key: string }>();
+
+/**
+ * The daemon as read (daemonAt): its bytes, their sha256, and gz(), their gzip for the upload, made on the first ask in
+ * zlib's own threads and the same promise on every ask after it, as long as the read is kept. The machine is sent the
+ * gzip and unpacks it as root (./scripts.ts install); the sha256 read back is the daemon's, unpacked in place.
+ */
+export interface DaemonRead {
+	daemon: Buffer;
+	sha256: string;
+	gz(): Promise<Buffer>;
+}
+
+const gzipOf = (daemon: Buffer) => new Promise<Buffer>((done, failed) => gzip(daemon, { level: 6 }, (error, packed) => (error ? failed(error) : done(packed))));
+
+/**
+ * The daemon's gzip as one caller waits for it: gz()'s shared promise raced against the caller's signal, and never
+ * cancelled (another create may be waiting on it). undefined once signal aborts, so a start cut while the gzip is still
+ * being made sends nothing to its machine; a gzip that failed answers its error. No bound of its own: the gzip is this
+ * process's CPU, with no I/O to hang on.
+ */
+export function gzWithin(gz: DaemonRead["gz"], signal?: AbortSignal): Promise<{ packed: Buffer } | { error: unknown } | undefined> {
+	return untilAborted(
+		gz().then(
+			(packed) => ({ packed }),
+			(error: unknown) => ({ error }),
+		),
+		[signal],
+	);
+}
 
 /**
  * How old a file's ctime is before a read of it is kept: a write in the same tick of the filesystem's clock as the
@@ -115,10 +145,10 @@ const daemonKey = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) => `${dev}
 
 /**
  * The daemon at path, from DAEMONS where the file is the one read; else read through one descriptor, statted before and
- * after its bytes, and kept only where both stats agree and its ctime is DAEMON_SETTLED_NS old. Throws where there is
- * no file to read.
+ * after its bytes, and kept only where both stats agree and its ctime is DAEMON_SETTLED_NS old. A gzip that fails lets
+ * its read go, so the next create reads and gzips it again. Throws where there is no file to read.
  */
-function daemonAt(path: string): { daemon: Buffer; sha256: string } {
+export function daemonAt(path: string): DaemonRead {
 	const known = DAEMONS.get(path);
 	if (known !== undefined && known.key === daemonKey(statSync(path, { bigint: true }))) return known;
 	const fd = openSync(path, "r");
@@ -127,7 +157,21 @@ function daemonAt(path: string): { daemon: Buffer; sha256: string } {
 		const daemon = readFileSync(fd);
 		const after = fstatSync(fd, { bigint: true });
 		const key = daemonKey(after);
-		const read = { key, daemon, sha256: createHash("sha256").update(daemon).digest("hex") };
+		let packed: Promise<Buffer> | undefined;
+		const read: DaemonRead & { key: string } = {
+			key,
+			daemon,
+			sha256: createHash("sha256").update(daemon).digest("hex"),
+			gz: () => {
+				if (packed === undefined) {
+					packed = gzipOf(daemon);
+					packed.catch(() => {
+						if (DAEMONS.get(path) === read) DAEMONS.delete(path);
+					});
+				}
+				return packed;
+			},
+		};
 		if (key === daemonKey(before) && BigInt(Date.now()) * 1_000_000n - after.ctimeNs >= DAEMON_SETTLED_NS) DAEMONS.set(path, read);
 		else DAEMONS.delete(path);
 		return read;
@@ -425,13 +469,11 @@ function gpuOf(written: string | undefined): { gpu?: { type: string; count: numb
 /** The caller's labels of a machine: every one but the adapter's own namespace and the mount's. */
 const callerLabels = (labels: Record<string, string>) => Object.fromEntries(Object.entries(labels).filter(([key]) => key !== COMPUTER_LABEL && !key.startsWith(`${COMPUTER_LABEL}.`) && key !== MOUNT_LABEL));
 
-/** What create made before the machine: its deadlines, its labels, the daemon with its sha256, and its scripts. */
-interface Made {
+/** What create made before the machine: its deadlines, its labels, the daemon as read (with its sha256 and gzip), and its scripts. */
+interface Made extends DaemonRead {
 	deadline: string;
 	maxDeadline: string;
 	labels: Record<string, string>;
-	daemon: Buffer;
-	sha256: string;
 	commands: HostedCommands;
 	/** Who the daemon runs as, uid:gid: the provider's daemon user, or the spec's where the host takes one. */
 	user: string;
@@ -1009,11 +1051,11 @@ export class HostedProvider implements ComputerProvider {
 		};
 		// The machines the reads deleted: this one, where a read listed it (or read it by get) beside the older.
 		const deleted = new Set<string>();
-		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec), deleted).then((read) => (marked(mark, "converge", began), cutOn(read)));
+		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec), deleted, cut).then((read) => (marked(mark, "converge", began), cutOn(read)));
 		let last: Promise<Result<Machine | undefined>> | undefined;
 		const startLast = (): Promise<Result<Machine | undefined>> => {
 			const at = performance.now();
-			last ??= this.#converge(name, ref.id, signal, undefined, deleted).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
+			last ??= this.#converge(name, ref.id, signal, undefined, deleted, cut).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
 			return last;
 		};
 		// Another instance's machine of this request, older, is answered: this one goes, by its own delete where no read
@@ -1059,7 +1101,7 @@ export class HostedProvider implements ComputerProvider {
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
 		// Once this computer answers, never in its way: the image baked for the creates after it.
 		// Nothing of the bake's is create's failure, which has answered: a throw ends the bake there.
-		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made.daemon, made.sha256).catch(() => {});
+		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made).catch(() => {});
 		return ok({ ...ref, ...(notes.length > 0 ? { notes } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
 	}
 
@@ -1110,9 +1152,10 @@ export class HostedProvider implements ComputerProvider {
 	 * Across processes this settles the vendor's machines alone. A dial machine's token and hub socket go by the name,
 	 * not the machine, so a delete here revokes the name's token and drops the name's socket in this process's hub, and
 	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn). `deleted` is
-	 * given each machine it deleted and read back gone.
+	 * given each machine it deleted and read back gone. `cut` is aborted once another machine is kept, before any delete:
+	 * a start still running in mine stops before it reaches a machine this read is about to delete.
 	 */
-	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>, deleted?: Set<string>): Promise<Result<Machine | undefined>> {
+	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>, deleted?: Set<string>, cut?: AbortController): Promise<Result<Machine | undefined>> {
 		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal, also);
 		if (!listed.ok) return listed;
 		const holders = listed.value.filter((machine) => ours(machine.labels, name) && alive(machine.state));
@@ -1122,6 +1165,7 @@ export class HostedProvider implements ComputerProvider {
 			if (read.ok && read.value !== undefined && alive(read.value.state)) holders.push(read.value);
 		}
 		const [kept, ...others] = holders.sort(oldestFirst(holders));
+		if (kept !== undefined && kept.id !== mine) cut?.abort();
 		for (const other of others) {
 			const { letGo, gone } = await this.#remove({ id: other.id, name }, other, signal);
 			if (!letGo.ok) this.#onNote?.({ computer: name, note: `${other.id}, a second machine of one request, was deleted, and ${letGo.error.message}` });
@@ -1196,15 +1240,15 @@ export class HostedProvider implements ComputerProvider {
 
 	/** Everything create does up to the vendor's answer: the daemon read, the machine made, by its request. */
 	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<{ ref: ComputerRef; made: Made }>> {
-		const read = performance.now();
-		let daemon: Buffer;
-		let sha256: string;
+		const at = performance.now();
+		let read: DaemonRead;
 		try {
-			({ daemon, sha256 } = daemonAt(this.#daemonPath));
+			read = daemonAt(this.#daemonPath);
 		} catch {
 			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
-		marked(mark, "daemon_read", read);
+		const { sha256 } = read;
+		marked(mark, "daemon_read", at);
 		if (signal?.aborted) return this.#fail("aborted", `create was aborted before ${this.#label} was called`);
 		const now = Date.now();
 		const lifetimeMs = runLifetimeMs(spec);
@@ -1243,6 +1287,9 @@ export class HostedProvider implements ComputerProvider {
 		const image = key === undefined ? undefined : bakedOf(key);
 		// Not waited for: a pool of this provider's size serves the creates after this one.
 		if (image !== undefined) void this.#warm(image).catch(() => {});
+		// The daemon's gzip, for the upload after the vendor's answer, made beside the create and waited for only there. A
+		// dial machine fetches the daemon itself, and a baked one has it: neither gzips it.
+		if (!this.#dialing && image === undefined) void read.gz();
 		const run = spec.labels?.[RUN_LABEL];
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
@@ -1290,7 +1337,7 @@ export class HostedProvider implements ComputerProvider {
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
 		const { machine } = created.value;
-		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon, sha256, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
+		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon: read.daemon, sha256, gz: read.gz, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
 	}
 
 	/**
@@ -1313,26 +1360,26 @@ export class HostedProvider implements ComputerProvider {
 	 * BAKE_RETRY_MS has passed. unsupported where the provider bakes nothing (HostedOptions.bake).
 	 */
 	async bakeImage(image: string): Promise<Result<string>> {
-		let daemon: Buffer;
-		let sha256: string;
+		let read: DaemonRead;
 		try {
-			({ daemon, sha256 } = daemonAt(this.#daemonPath));
+			read = daemonAt(this.#daemonPath);
 		} catch {
 			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
-		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, sha256);
+		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, read.sha256);
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
-		const baked = await this.#bake(key, image, daemon, sha256);
+		const baked = await this.#bake(key, image, read);
 		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
 	}
 
 	/** bakeOnce of key, its failure said on onNote; once it has its image, the old builds' images go (#sweepBakes). */
-	async #bake(key: string, image: string, daemon: Buffer, sha256: string) {
+	async #bake(key: string, image: string, read: DaemonRead) {
+		const { sha256 } = read;
 		let made: string | undefined;
 		const baked = await bakeOnce(
 			key,
 			async () => {
-				const baked = await this.#seed(key, image, daemon, sha256);
+				const baked = await this.#seed(key, image, read);
 				made = baked.image;
 				await this.#sweepBakes(image, this.#bakeName(image, sha256), baked.image);
 				return baked;
@@ -1383,7 +1430,7 @@ export class HostedProvider implements ComputerProvider {
 	 * answer, though its delete failed: a new build is made under the same name, which E2B, whose image id is the name's,
 	 * makes over it. Throws a step's failure (BakeFailed).
 	 */
-	async #seed(key: string, image: string, daemon: Buffer, sha256: string): Promise<BakedImage> {
+	async #seed(key: string, image: string, { daemon, sha256, gz }: DaemonRead): Promise<BakedImage> {
 		const bake = this.host.bake as NonNullable<MachineHost["bake"]>;
 		const name = this.#bakeName(image, sha256);
 		if (bake.find !== undefined) {
@@ -1427,7 +1474,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!running.ok) throw new BakeFailed(running.error);
 			// Atomic on every host: the daemon is moved into place only once it reads sha256, so an image never holds another.
 			const commands = hostedCommands({ staging: `${STAGING}${randomBytes(8).toString("hex")}`, atomic: true, sha256, rootOnly: this.host.facts.rootOnly ?? [] });
-			const uploaded = await this.#upload(ref, commands, daemon);
+			const uploaded = await this.#upload(ref, commands, gz);
 			if (!uploaded.ok) throw new BakeFailed(uploaded.error);
 			const installed = await this.#install(ref, commands, sha256);
 			if (!installed.ok) throw new BakeFailed(installed.error);
@@ -1592,7 +1639,7 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes).
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user, baked, machine }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, gz, sha256, commands, user, baked, machine }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const { execMs } = this.#timeouts;
 		let at = performance.now();
 		// The machine as the vendor's create answered it, where it reads as declared (running, its labels): no get. Else read
@@ -1611,7 +1658,7 @@ export class HostedProvider implements ComputerProvider {
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
 		if (baked !== undefined) return this.#fromBaked(spec, ref, commands, sha256, baked, want, signal, mark);
-		const uploaded = await this.#upload(ref, commands, daemon, signal, mark);
+		const uploaded = await this.#upload(ref, commands, gz, signal, mark);
 		if (!uploaded.ok) return uploaded;
 		// A child with no Archil folder to mount between them installs the daemon and starts init in one command (boot).
 		if (this.host.facts.daemon === "child" && spec.mount?.kind !== "archil") return this.#start(spec, ref, commands, want, signal, mark, sha256);
@@ -1646,9 +1693,10 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * The daemon's bytes put in a machine made from the spec's image, as root: the host's root-only paths made root's
 	 * alone first (before anything of this create's is in the machine: what root runs is root's alone; the Archil helper's
-	 * sha256, read at the mount's preflight, is read after this), then the upload to install's staging path.
+	 * sha256, read at the mount's preflight, is read after this), then the daemon's gzip, waited for here alone (it was
+	 * started at the daemon's read), uploaded to install's staging path, where install unpacks it.
 	 */
-	async #upload(ref: ComputerRef, commands: HostedCommands, daemon: Buffer, signal?: AbortSignal, mark?: CreateMark): Promise<Result<void>> {
+	async #upload(ref: ComputerRef, commands: HostedCommands, gz: DaemonRead["gz"], signal?: AbortSignal, mark?: CreateMark): Promise<Result<void>> {
 		const { uploadMs, execMs } = this.#timeouts;
 		let at = performance.now();
 		if ((this.host.facts.rootOnly ?? []).length > 0) {
@@ -1658,9 +1706,18 @@ export class HostedProvider implements ComputerProvider {
 			if (closed.value.exitCode !== 0) return this.#fail("refused", `making system paths root's alone failed (exit ${closed.value.exitCode}): ${`${closed.value.stdout} ${closed.value.stderr}`.trim().slice(0, 300)}`);
 		}
 		const staging = commands.install[4] as string;
-		const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
 		const upload = this.host.upload?.bind(this.host);
 		at = performance.now();
+		// This start's own wait on the shared gzip: a start cut meanwhile (a read deleted its machine) sends nothing.
+		const waited = await gzWithin(gz, signal);
+		if (waited === undefined || "error" in waited) {
+			marked(mark, "upload", at);
+			return waited === undefined
+				? this.#fail("aborted", `the daemon's upload into ${ref.name} was aborted before it began`)
+				: this.#fail("invalid", `the daemon binary at ${this.#daemonPath} could not be gzipped for its upload: ${words(waited.error)}`);
+		}
+		const { packed } = waited;
+		const bytes = new Uint8Array(packed.buffer, packed.byteOffset, packed.byteLength);
 		const uploaded = upload
 			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
