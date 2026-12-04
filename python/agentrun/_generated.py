@@ -9796,6 +9796,7 @@ class CapabilitiesWorkflowsDecisionsProvidersItem(_CapabilitiesWorkflowsDecision
     reason: str
     note: str
     route: Literal["parallel", "openrouter"]
+    models: list[str]
 
 
 class CapabilitiesLinks(TypedDict):
