@@ -1909,7 +1909,7 @@ export class HostedProvider implements ComputerProvider {
 			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
 			at = performance.now();
-			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads);
+			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads, mark);
 			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
 			notes = inside.value;
@@ -1956,7 +1956,9 @@ export class HostedProvider implements ComputerProvider {
 	 * outside addresses, refused on an answer, a silent accept recorded in the notes it returns; and, for an Archil computer or a synced
 	 * folder, the mount read back from inside, held to the one expected. want.user is the uid:gid the daemon runs as (undefined: read back,
 	 * never root), want.runtime the kernel the probe must report. Its value says what was read back of the mount (mount)
-	 * and, through the probe, the user the computer's programs run as (user).
+	 * and, through the probe, the user the computer's programs run as (user). mark, a create's: told each part as it ends
+	 * (inside.display, inside.reads, inside.outside, inside.mount), one after another, so together they are no longer
+	 * than the create's inside step.
 	 */
 	async #checkInside(
 		connection: ComputerConnection,
@@ -1967,12 +1969,19 @@ export class HostedProvider implements ComputerProvider {
 		signal?: AbortSignal,
 		folder?: RecordedFolder,
 		reads?: DaemonReads,
+		mark?: CreateMark,
 	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string; hello?: ComputerConnection["hello"] }> {
+		let at = performance.now();
+		const ended = (part: string) => {
+			marked(mark, part, at);
+			at = performance.now();
+		};
 		let current = connection;
 		if (starting && this.#desktop) {
 			const shown = await startDisplay(connection.client, this.#desktop, { version: VERSION, vendor: this.id, signal });
-			if (!shown.ok) return shown;
+			if (!shown.ok) return (ended("inside.display"), shown);
 			const hello = await connection.client.call("hello", { client: `@parcha/agentrun-computer ${VERSION}` }, { signal: bounded(this.#timeouts.helloMs, signal) });
+			ended("inside.display");
 			if (!hello.ok) return hello.error.code === "aborted" && !signal?.aborted ? this.#fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(this.#timeouts.helloMs)}`) : hello;
 			current = { ...connection, hello: hello.value };
 		}
@@ -1984,6 +1993,7 @@ export class HostedProvider implements ComputerProvider {
 		const gate = starting ? asked : undefined;
 		// Reads sent with the bridge's hello (#start) are of this connection where no display was started on it first.
 		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal, gate, current === connection ? reads : undefined);
+		ended("inside.reads");
 		if (!found.ok) return found;
 		const drift = [...found.value];
 		const notes: string[] = [];
@@ -1996,6 +2006,7 @@ export class HostedProvider implements ComputerProvider {
 		}
 		if (asked !== undefined && gate !== "none") {
 			const read = await this.#networkDrift(current, name, asked, signal);
+			ended("inside.outside");
 			if (!read.ok) return read;
 			drift.push(...read.value.drift);
 			notes.push(...probeNotes(read.value.probe, asked));
@@ -2011,6 +2022,7 @@ export class HostedProvider implements ComputerProvider {
 		const said = { ...(user === undefined ? {} : { user }), hello: current.hello };
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
+		ended("inside.mount");
 		if (!mount.ok) return mount;
 		drift.push(...mountDrift(folder.expected, mount.value));
 		const read = mount.value === undefined ? {} : { mount: mount.value };
