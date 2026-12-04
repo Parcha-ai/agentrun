@@ -153,21 +153,22 @@ export interface WorkflowSpecRun {
   readonly handBack?: () => Promise<void>;
 }
 
-/** Loops for workflow runs: `spec(claim)` gives each claim's run what it runs (its workflow, input, models and host).
- *  `options.tracing`: the runs' GenAI tracing (loop-trace.ts), each claim's trace of its run ended with the claim. */
-/** How long a person's pause keeps asking a workflow task that is not live in this process to take it, before the claim
- *  parks the run without the engine (requestPause). */
-export const PAUSE_HANDOVER_MS = 60_000;
-/** The longest wait between two asks of the hand-over (it starts at 10 ms and doubles). */
-const PAUSE_ASK_GAP_MS = 250;
+/** How long a person's pause or cancel keeps asking a workflow task that is not live in this process to take it, before
+ *  the claim lets the run go without the engine (requestPause, requestCancel). */
+export const STOP_HANDOVER_MS = 60_000;
+/** The longest wait between two asks of a hand-over (it starts at 10 ms and doubles). */
+const STOP_ASK_GAP_MS = 250;
 
 /** What a workflow loop takes beside its specs: its claims' tracing, the workflow extension each claim runs its revision
- *  on (createWorkflowExtension over the spec's host; a test may wrap it), and the pause's hand-over bound
- *  (PAUSE_HANDOVER_MS). */
+ *  on (createWorkflowExtension over the spec's host; a test may wrap it), and the hand-over bound of a person's pause or
+ *  cancel (STOP_HANDOVER_MS). */
 export interface WorkflowLoopOptions extends LoopTracing {
   readonly workflowsOf?: (host: WorkflowTaskHost) => ReturnType<typeof createWorkflowExtension>;
-  readonly pauseHandOverMs?: number;
+  readonly stopHandOverMs?: number;
 }
+
+/** Loops for workflow runs: `spec(claim)` gives each claim's run what it runs (its workflow, input, models and host).
+ *  `options.tracing`: the runs' GenAI tracing (loop-trace.ts), each claim's trace of its run ended with the claim. */
 
 export function createWorkflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRunSpec | Promise<WorkflowRunSpec>, options: WorkflowLoopOptions = {}): LoopFactory {
   return (deps) => workflowLoop(specOf, deps, options);
@@ -219,16 +220,31 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     await closing;
   };
 
-  /** A person's cancel: the workflow's task is aborted, and the run ends stopped with the stop row taken in its end
-   *  commit (startWorkflowRevision's wait resolves with the cancelled outcome). A stop may arrive before the task is
-   *  created, so this retries briefly until it is live. */
-  const requestCancel = async (): Promise<void> => {
-    for (let tries = 0; tries < 200 && !harnessClosed; tries += 1) {
-      if (workflows && harness && runId) {
-        const stopped = await workflows.stop(harness, runId, "cancel", BACKGROUND_CONTEXT, "a person").catch(() => "not-live" as const);
-        if (stopped !== "not-live") return;
+  /** A person's cancel, handed to the workflow's task once its Harness is open (its stop, "cancel"): pi marks the task and
+   *  ends its invocation, a paused one too, then commits the cancelled outcome, so startWorkflowRevision's wait resolves
+   *  and the run ends stopped with the stop row taken in its end commit. A stop that came before the Harness opened is
+   *  handed over once it has (run). A task not made yet is asked again, less often each time, until it answers or the
+   *  Harness closes. One still not made past the bound (stopHandOverMs) closes the Harness: the claim lets the run go as
+   *  a lost claim does, and the next claim is given the stop row again. A pause the engine took while a stop is on
+   *  record does not park the claim (pausedHere), so the stop's outcome or the Harness's close is what ends it. */
+  let cancelling = false;
+  const requestCancel = (): void => {
+    if (cancelling || harnessClosed || !(workflows && harness && runId)) return;
+    cancelling = true;
+    void handCancelOver(workflows, harness, runId);
+  };
+  const handCancelOver = async (on: NonNullable<typeof workflows>, opened: Harness, key: string): Promise<void> => {
+    const bound = options.stopHandOverMs ?? STOP_HANDOVER_MS;
+    const from = Date.now();
+    for (let gap = 10; !harnessClosed; gap = Math.min(gap * 2, STOP_ASK_GAP_MS)) {
+      const stopped = await on.stop(opened, key, "cancel", BACKGROUND_CONTEXT, "a person").catch(() => "not-live" as const);
+      if (stopped !== "not-live") return;
+      if (Date.now() - from >= bound) {
+        console.warn(`[runner] ${key}: its workflow's task was not made here to take a person's stop within ${bound / 1000} s; the claim lets the run go, and the next claim takes the stop`);
+        await closeHarness();
+        return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, gap));
     }
   };
 
@@ -237,7 +253,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
    *  invocation with the task still pending, and the loop parks the run (parkPaused). A run that ended first ("ended") is
    *  written as it ended. The stop's first call reaches the engine synchronously when its task is live here, so a step
    *  that asked waits at the engine's seam for the pause it asked for. A task not live here yet is asked again, less
-   *  often each time, until it answers or the Harness closes; one still not live past the bound (pauseHandOverMs) parks
+   *  often each time, until it answers or the Harness closes; one still not live past the bound (stopHandOverMs) parks
    *  the run without the engine, as a claim's abort does, so the run parks instead of waiting on a pause nobody takes.
    *  Every way out of it ends in the Harness closing, which is what the steps that asked wait for (`closed`). */
   let pauseAsked = false;
@@ -249,9 +265,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     return closed;
   };
   const handPauseOver = async (): Promise<void> => {
-    const bound = options.pauseHandOverMs ?? PAUSE_HANDOVER_MS;
+    const bound = options.stopHandOverMs ?? STOP_HANDOVER_MS;
     const from = Date.now();
-    for (let gap = 10; !harnessClosed; gap = Math.min(gap * 2, PAUSE_ASK_GAP_MS)) {
+    for (let gap = 10; !harnessClosed; gap = Math.min(gap * 2, STOP_ASK_GAP_MS)) {
       if (workflows && harness && runId) {
         const stopped = await workflows.stop(harness, runId, "pause", BACKGROUND_CONTEXT, "a person").catch(() => "not-live" as const);
         if (stopped === "paused") { pauseTaken?.(); return; }
@@ -456,7 +472,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     await spec.harnessReady?.(harness, context);
 
     // A cancel the runner handed over before the Harness opened: take it now the workflow is about to run.
-    if (stopReason?.kind === "command") void requestCancel();
+    if (stopReason?.kind === "command") requestCancel();
 
     // The engine took this claim's pause: the task stays pending, so its wait never answers; the claim closes its Harness
     // and parks paused. A person's stop that came meanwhile ends the run instead, through the task's outcome.
@@ -607,9 +623,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     async stop(reason: StopReason): Promise<void> {
       stopReason ??= reason;
       if (reason.kind === "command") {
-        // The run ends stopped when the cancel lands; requestCancel retries until the task is live, so a stop that beat
-        // the task's creation still takes.
-        void requestCancel();
+        // The run ends stopped when the cancel lands; requestCancel asks until the task is made, so a stop that beat the
+        // task's creation still takes. One that beat the Harness's open is handed over once it has (run).
+        requestCancel();
       } else {
         // A lost claim or a shutdown: wind the run down where it can resume. The claim's signal aborts the in-flight work;
         // closing the Harness ends the task invocation, which stays pending for the next claim.

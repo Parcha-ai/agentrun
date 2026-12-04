@@ -380,17 +380,18 @@ test("a run parked by a pause entry while its workflow's journal says it is runn
   assert.ok(origin.counts["second.1"] >= 2, `the cut request was sent again: ${JSON.stringify(origin.counts)}`);
 });
 
-/** The workflow extension with its task's stop answering a pause "not-live", as a task not yet live in this process
- *  does, for `ms` from the claim's first ask; each ask's time since the first is kept in `asks`. */
-const notLiveFor = (ms, asks) => (host) => {
+/** The workflow extension with its task's stop answering `actions` (a pause, by default) "not-live", as a task not yet
+ *  live in this process does, for `ms` from the claim's first such ask; each ask's action and time since the first is
+ *  kept in `asks` (a pause's time alone, for the pause tests). */
+const notLiveFor = (ms, asks, actions = ["pause"]) => (host) => {
   const real = createWorkflowExtension(host);
   let first;
   return {
     ...real,
     stop: async (harness, key, action, context, source) => {
-      if (action === "pause") {
+      if (actions.includes(action)) {
         first ??= Date.now();
-        asks.push(Date.now() - first);
+        asks.push(actions.length === 1 ? Date.now() - first : [action, Date.now() - first]);
         if (Date.now() - first < ms) return "not-live";
       }
       return real.stop(harness, key, action, context, source);
@@ -424,7 +425,7 @@ test("a pause its workflow task never takes here still parks the run, past the h
   origin.hold("first.2");
   const arrived = origin.arrived("first.2");
   const asks = [];
-  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(Infinity, asks), pauseHandOverMs: 1_500 });
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(Infinity, asks), stopHandOverMs: 1_500 });
   await arrived;
   await send(server, "pause");
   await sleep(DELIVERED_MS);
@@ -439,4 +440,66 @@ test("a pause its workflow task never takes here still parks the run, past the h
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
   assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+// A pause, then a person's stop, while the workflow's task is not live here to take either for three seconds (a slow
+// claim). The engine takes the pause once its task is live, but a stop is on record, so the claim does not park: it
+// waits for the stop's outcome. The stop is asked again until the task takes it, so the run ends stopped instead of
+// waiting on a close nobody makes, and the second node's request, held at the pause, is never sent.
+test("a pause, then a stop, whose workflow task is not live here for longer than two seconds: the stop still lands, the run ends stopped, and nothing more is sent", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(3_000, asks, ["pause", "cancel"]) });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const row = await rowWhen(server, endedRow, "the stopped run ends", 15_000);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  const cancels = asks.filter(([action]) => action === "cancel").map(([, at]) => at);
+  assert.ok(cancels.at(-1) >= 3_000, `the stop was asked again past the task's first 3 s: ${JSON.stringify(cancels)}`);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "the second node's request was never sent");
+});
+
+/** The workflow extension with its task's stop answering a cancel "not-live" in the first claim that asks one, as a task
+ *  that claim never made would (a claim lost before the stop, on the tests' short lease, asks none); each of that
+ *  claim's asks' time since its first is kept in `asks`. */
+const cancelNotLiveInOneClaim = (asks) => {
+  let claims = 0;
+  let notLiveIn;
+  return (host) => {
+    const real = createWorkflowExtension(host);
+    const claim = ++claims;
+    let first;
+    return {
+      ...real,
+      stop: async (harness, key, action, context, source) => {
+        if (action === "cancel" && (notLiveIn ??= claim) === claim) {
+          first ??= Date.now();
+          asks.push(Date.now() - first);
+          return "not-live";
+        }
+        return real.stop(harness, key, action, context, source);
+      },
+    };
+  };
+};
+
+test("a stop whose workflow task is not made here within the hand-over's bound: the claim lets the run go, the next claim takes the stop, and the run ends stopped with nothing more sent", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: cancelNotLiveInOneClaim(asks), stopHandOverMs: 1_500 });
+  await arrived;
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  const row = await rowWhen(server, endedRow, "the stopped run ends", 20_000);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok(asks.at(-1) >= 1_500, `the claim asked until the bound: ${JSON.stringify(asks)}`);
+  // The first node's held request may be sent again by the next claim before the stop lands there; it is never answered.
+  assert.equal(origin.counts["second.1"], 0, `the second node's request was never sent: ${JSON.stringify(origin.counts)}`);
 });
