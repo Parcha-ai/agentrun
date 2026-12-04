@@ -434,14 +434,53 @@ export const AGY_RETRIED_STATUSES: ReadonlySet<number> = new Set([408, 429, 502,
 /** How many requests agy sends for a turn's request that keeps failing with a status it retries. */
 export const AGY_TRIES = 9;
 
-/** The words and code the run ends in where agy gives up on its turn's request: at once on a status it does not retry,
- *  on the AGY_TRIES-th failure in a row on one it does (`failedInARow`, this one counted). The status alone: the
- *  provider's words (a gateway's, which can name its user) stay out of the run's. */
-export function agyGivesUp(status: number, failedInARow: number): { message: string; code: string } | undefined {
+/** The words the run ends in where agy gives up on its turn's request: at once on a status it does not retry, on the
+ *  AGY_TRIES-th failure in a row on one it does (`failedInARow`, this one counted). The status alone: the provider's
+ *  words (a gateway's, which can name its user) stay out of the run's. */
+export function agyGivesUp(status: number, failedInARow: number): string | undefined {
   if (status < 400) return undefined;
-  if (!AGY_RETRIED_STATUSES.has(status)) return { message: `The model gateway failed the turn's request (${status}), and agy does not ask it again.`, code: "model_request_failed" };
+  if (!AGY_RETRIED_STATUSES.has(status)) return `model_request_failed: the model gateway failed the turn's request (${status}), and agy does not ask it again.`;
   if (failedInARow < AGY_TRIES) return undefined;
-  return { message: `The model gateway failed the turn's request ${AGY_TRIES} times in a row (${status}), where agy stops asking.`, code: "model_request_failed" };
+  return `model_request_failed: the model gateway failed the turn's request ${AGY_TRIES} times in a row (${status}), where agy stops asking.`;
+}
+
+/** The status the proxy answers agy with when the gateway sent no answer (a refused or reset connection): agy asks it
+ *  again, as any 502. */
+const NO_ANSWER_STATUS = 502;
+
+/** The proxy's fetch, watched for where agy gives up on its turn's request (agyGivesUp): `halt` is told then, in those
+ *  words, and the run fails instead of completing on the error agy writes up as its answer. Each answer goes to agy
+ *  as it came and is booked as it came (a gateway's timeout at an unknown cost). Only the turn's own requests count
+ *  (answersTurn): a side call neither fails the turn nor starts its count again; the turn's next answer does. A fetch
+ *  that throws counts as the proxy's 502, unless the proxy aborted it (a stall, which ends the turn itself, or agy gone).
+ *  A refusal of the spent budget is the policy's (gatewayFinal) and is left to it. */
+export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fetch = fetch): typeof fetch {
+  let failedInARow = 0;
+  const failed = (status: number) => {
+    failedInARow += 1;
+    const words = agyGivesUp(status, failedInARow);
+    if (words) halt(new Error(words));
+  };
+  return async (input, init) => {
+    let turn = false;
+    try {
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      turn = isPlain(body) && answersTurn(body);
+    } catch {
+      turn = false;
+    }
+    let response: Response;
+    try {
+      response = await base(input, init);
+    } catch (error) {
+      if (turn && !init?.signal?.aborted) failed(NO_ANSWER_STATUS);
+      throw error;
+    }
+    if (!turn) return response;
+    if (response.status < 400) failedInARow = 0;
+    else if (!gatewayFinal(response.status, await response.clone().text().catch(() => ""))) failed(response.status);
+    return response;
+  };
 }
 
 /** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
@@ -461,29 +500,19 @@ export function gatewayFinal(status: number, text: string, request: { answering:
   return { message: "The model gateway refused the run's request: the run's model budget there is spent.", code: "model_budget_spent" };
 }
 
-/** agy's provider policy for one session. Behind a gateway, an error answer to the turn's request that agy would write up
- *  as its answer ends the run instead (gatewayFinal, agyGivesUp): the failures in a row are counted here, and an answer
- *  the provider gave (`answered`, the proxy's onResponse) starts the count again. */
-export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy & { answered(status: number): void } {
-  let failedInARow = 0;
-  const finalError = (status: number, text: string, request: { answering: boolean } = { answering: true }) => {
-    const spent = gatewayFinal(status, text, request);
-    if (spent || !request.answering) return spent;
-    failedInARow += 1;
-    return agyGivesUp(status, failedInARow);
-  };
+/** Whether a request body is the turn's own (ProviderPolicy.answers): it offers tools (ours, after apply; with none of ours
+ *  left, function calling turned off). A side call (its command rating) offers none and sets no toolConfig. */
+const answersTurn = (body: Record<string, unknown>): boolean => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined;
+
+/** agy's provider policy for one session. */
+export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
-    answered: (status) => {
-      if (status < 400) failedInARow = 0;
-    },
     id: "agy-gemini",
     routes: geminiRoutes(options.model),
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
     apply: (body) => applyGemini(body, options),
-    // The turn's own request offers tools (ours, after apply; with none of ours left, function calling turned off); a
-    // side call (its command rating) offers none and sets no toolConfig.
-    answers: (body) => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined,
+    answers: answersTurn,
     // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
     // (Gemini documents none of its own).
     serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
@@ -496,7 +525,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy & { a
     filtered,
     cut,
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
-    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError }),
+    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
   };
 }
 
@@ -540,10 +569,10 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.price ? { price: options.price } : {}),
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.log ? { log: options.log } : {}),
-      ...(options.fetch ? { fetch: options.fetch } : {}),
+      // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
+      ...(options.provider.auth === "x-goog-api-key" ? (options.fetch ? { fetch: options.fetch } : {}) : { fetch: watchTurnFailures((reason) => session.halt(reason), options.fetch) }),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
-      onResponse: ({ status }) => policy.answered(status),
       // The key is in agy's environment, which every process of its user can read: the proxy checks that it comes from
       // the agy process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
