@@ -29,6 +29,12 @@ const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { runReadState } = await import("../dist/store-reads/runs.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { agentWorkspaceFolder } = await import("../dist/workspace/paths.js");
+const { paneSearch } = await import("../dist/runner/pane-web.js");
+const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { FAUX_FIRECRAWL_ENV } = await import("../dist/web-run.js");
+const { FAUX_ENV } = await import("../dist/model.js");
+const { firecrawlServer } = await import("./fixtures/fake-firecrawl.mjs");
+const { FAUX } = await import("./support.mjs");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -165,7 +171,9 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
     await server.close().catch(() => {});
   });
   await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" } } });
-  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi" };
+  // The run's resolved tool plane, as the server lays it at launch: its web tools on keyless Firecrawl (a fake of it here).
+  const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
+  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
 
   const gateway = api === "anthropic-messages" ? await messagesGateway(t) : await responsesGateway(t);
@@ -173,8 +181,10 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
   const sandbox = sandboxForClaim();
   const logged = [];
   const fetched = [];
+  const webEnvs = [];
+  const firecrawl = await firecrawlServer(t);
   const host = {
-    env: { PATH: process.env.PATH },
+    env: { PATH: process.env.PATH, [FAUX_ENV]: FAUX, [FAUX_FIRECRAWL_ENV]: firecrawl.url },
     data: dir,
     journal: (claim) => store.journal(claim),
     store,
@@ -184,8 +194,12 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
     computerDeps: {},
     log: (line) => logged.push(line),
     paneTimes: { idleMs, mirrorMs: 50 },
-    // The server's web tools, stood in: the page it was asked for, read; no search answered.
-    paneWeb: () => ({ web_fetch: async (args) => (fetched.push(args), { ok: true, text: `the page at ${args.url}` }), web_search: async () => ({ ok: true, text: "" }) }),
+    // The server's web tools on the claim's env: its own web_search (pane-web.ts, the plane's Firecrawl, faked), and its
+    // web_fetch stood in, the page it was asked for read.
+    paneWeb: (env) => (webEnvs.push(env), {
+      web_search: (args, signal) => paneSearch(env, args, signal),
+      web_fetch: async (args) => (fetched.push(args), { ok: true, text: `the page at ${args.url}` }),
+    }),
   };
   const runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
@@ -193,7 +207,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { data: dir, server, sandbox, logged, fetched, requests: gateway.requests, plan: gateway.plan, headers: gateway.headers, entries, folder: agentWorkspaceFolder(dir, "agent-1") };
+  return { data: dir, server, sandbox, logged, fetched, webEnvs, firecrawl, plane, requests: gateway.requests, plan: gateway.plan, headers: gateway.headers, entries, folder: agentWorkspaceFolder(dir, "agent-1") };
 }
 
 /** A client of the handed-over session, as the server's attach proxies one: its token as a bearer. Each line pi sent,
@@ -214,8 +228,8 @@ async function rpcClient(t, handover, token = handover.token) {
   return { ws, seen, send, close: () => new Promise((resolve) => (ws.once("close", resolve), ws.close())) };
 }
 
-test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on the agent's workspace and is booked; a person's !command too; pi's file tools and the agentrun MCP server's web_fetch work; idle, it parks; an attach wakes it with its session restored; a stop ends it", { timeout: 180_000 }, async (t) => {
-  const { server, sandbox, logged, fetched, requests, plan, entries, folder } = await piPaneRun(t, { idleMs: 3_000 });
+test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on the agent's workspace and is booked; a person's !command too; pi's file tools and the agentrun MCP server's web_fetch and web_search work, the search on the run's plane; idle, it parks; an attach wakes it with its session restored; a stop ends it", { timeout: 180_000 }, async (t) => {
+  const { server, sandbox, logged, fetched, webEnvs, firecrawl, plane: launched, requests, plan, entries, folder } = await piPaneRun(t, { idleMs: 3_000 });
   const said = () => logged.join("\n");
   const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
   assert.equal(handover.cli, "pi");
@@ -292,6 +306,17 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.equal(fetchEnd?.isError, false, JSON.stringify(fetchEnd));
   assert.match(JSON.stringify(fetchEnd.result), /the page at https:\/\/example.com\/page/);
   assert.deepEqual(fetched.map((args) => args.url), ["https://example.com/page"]);
+
+  // Its web_search, the server's own search on the run's resolved plane (keyless Firecrawl, its fake answering).
+  plan.push({ name: "mcp__agentrun__web_search", arguments: { objective: "what widgets are", queries: ["widgets"] } });
+  const searchFrom = client.seen.length;
+  await client.send({ type: "prompt", message: "search" });
+  await until(() => client.seen.slice(searchFrom).some((m) => m.type === "agent_end"), `the search turn's end: ${said()}`);
+  const searchEnd = client.seen.slice(searchFrom).find((m) => m.type === "tool_execution_end");
+  assert.equal(searchEnd?.isError, false, JSON.stringify(searchEnd));
+  assert.match(JSON.stringify(searchEnd.result), /first\.example\/widgets/, "the search's answer came back to pi");
+  assert.equal(firecrawl.calls("firecrawl_search"), 1, "asked of the plane's provider");
+  assert.deepEqual(JSON.parse(webEnvs[0][TOOL_PLANE_ENV]), launched, "the web tools' env holds the run's plane");
 
   // Gone, nothing uses it: it parks, the sandbox let go, the session file whole in the journal.
   await client.close();
