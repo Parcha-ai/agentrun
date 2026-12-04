@@ -42,7 +42,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
@@ -205,13 +205,15 @@ export type MessageMode = "steer" | "answer" | "follow_up";
  *  `learn: false` (POST /runs/{id}/messages `learn`): kept on the row in its place, so the run's learning keeps nothing of
  *  the message; the run takes `content` all the same. Refused, nothing written, while a runner of an earlier build is
  *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. `firing`: a
- *  conversation's follow-up to a run that ended (trigger-targets.ts conversationMessage, no `queue`): the firing is marked
- *  sent in the write that opens the run again (store.runs.reopen `firing`), so a firing driven again never opens it twice. */
+ *  conversation's follow-up to a run that ended (trigger-targets.ts conversationMessage): the firing is marked sent in the
+ *  write that opens the run again (store.runs.reopen `firing`), so a firing driven again never opens it twice; with
+ *  `queue` beside it, a steer to the run running (one opened again meanwhile) goes through `queue` too, so every write of
+ *  it reads its conversation again (MessageFiring). */
 export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: { triggerId: string; key: string } } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -260,7 +262,7 @@ export async function message(
   }
   // A person's message puts no check of the run's end in front of its steer: the store's reopen alone says whether an ended
   // run opens again with it (steerOrReopen). A trigger's message to an ended run is refused here, as before.
-  if (queue && moment.terminal) throw finished(moment);
+  if (queue && moment.terminal && !firing) throw finished(moment);
   // Paused at its cap: a message would be refused for the same room, so the cap is raised first.
   if (moment.pausedWords !== undefined) {
     throw new ApiError("budget_reached", `The run is paused at its ${money(moment.maxCostUsd ?? 0)} cap: raise the cap first. ${moment.pausedWords}`, { details: { cap_usd: moment.maxCostUsd ?? null } });
@@ -272,12 +274,12 @@ export async function message(
   const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
-  if (queue) {
+  if (queue && !firing) {
     const queued = await queue({ kind: "steer", body });
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
-  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing);
-  return { mode, messageId };
+  const skipped = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue);
+  return { mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
 /** A steer command row, as message() writes it. */
@@ -287,22 +289,25 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
  *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both).
  *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
- *  `firing`: marked sent in the reopen's own write (message `firing`). */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: { triggerId: string; key: string }): Promise<void> {
+ *  `firing`: marked sent in the reopen's own write (message `firing`). `queue`: the steer's write to a run that has not
+ *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered). */
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>): Promise<string | undefined> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const sealed = launchSealed ? { launchSealed } : undefined;
+  const send = async (): Promise<string | undefined> => (queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, sealed)));
   try {
-    await sendCommand(store, moment.id, command, sealed);
+    return await send();
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
     try {
       await store.runs.reopen(moment.id, command, { ...sealed, ...(firing ? { firing } : {}) });
+      return undefined;
     } catch (again) {
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
       // running. Refused that too, the run takes no message.
       try {
-        await sendCommand(store, moment.id, command, sealed);
+        return await send();
       } catch (last) {
         if (!(last instanceof RunFinal)) throw last;
         // Worded by the run's end as the store holds it now: the moment may have been read before that end (a race).

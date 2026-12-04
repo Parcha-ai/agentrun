@@ -132,10 +132,85 @@ test("a conversation's firing keeps its run as the conversation's in the write t
   assert.equal((await store.runs.get("run-1")).state, "ended", "not opened");
   assert.equal((await store.commands("run-1", 0)).filter((row) => row.kind === "steer").length, 0, "no steer written");
   await store.triggers.record("trg-1", [{ key: "k-next", by: "webhook", nominalAt: clock.now, status: "due", attrs: { conversation: "C1:1.1" } }]);
-  await store.runs.reopen("run-1", { kind: "steer", body: { text: "More." } }, { firing: { triggerId: "trg-1", key: "k-next" } });
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "More." } }, { firing: { triggerId: "trg-1", key: "k-next", conversation: "C1:1.1" } });
   const next = await store.triggers.firing("trg-1", "k-next");
   assert.deepEqual([next.status, next.runId, (await store.runs.get("run-1")).state], ["sent", "run-1", "running"]);
   assert.equal((await store.commands("run-1", 0)).filter((row) => row.kind === "steer").length, 1);
+});
+
+test("a trigger moved to another agent forgets its conversations in the move's own write; a conversation's message or reopen read before the move is refused (ConversationMoved), nothing written; a run of the agent it left is never linked again", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  await store.agents.create({ id: "agent-2", name: "Two" }, { id: "rev-2", kind: "agentic", body: {} });
+  const due = (key, conversation) => ({ key, by: "webhook", nominalAt: clock.now, status: "due", attrs: { conversation } });
+  await store.triggers.record("trg-1", [due("k-1", "C1"), due("k-2", "C2")]);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-1", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-2", by: "webhook", nominalAt: clock.now }, { id: "run-2", agentId: "agent-1", revisionId: "rev-1" });
+  // run-1 completed (a follow-up opens it again), run-2 still running (a follow-up is a message to it).
+  await store.runs.update(await store.claim("run-1", "runner-a", { leaseMs: 30_000 }), { state: "ended" });
+  await store.triggers.record("trg-1", [due("k-next", "C1"), due("k-msg", "C2"), due("k-late", "C3")]);
+  const runs = async () => [(await store.triggers.conversation("trg-1", "C1"))?.runId, (await store.triggers.conversation("trg-1", "C2"))?.runId];
+  // An update that keeps its agent (renamed, or the same agent named) keeps its conversations.
+  await store.triggers.update("trg-1", { name: "renamed" });
+  await store.triggers.update("trg-1", { agentId: "agent-1" });
+  assert.deepEqual(await runs(), ["run-1", "run-2"]);
+  // Moved: its conversations go in the same write as its agent.
+  assert.equal((await store.triggers.update("trg-1", { agentId: "agent-2" })).agentId, "agent-2");
+  assert.deepEqual(await runs(), [undefined, undefined], "forgotten with the move");
+  // A follow-up read before the move: its reopen and its message are refused, the runs and firings as they were.
+  const steer = { kind: "steer", body: { text: "More." } };
+  await assert.rejects(store.runs.reopen("run-1", steer, { firing: { triggerId: "trg-1", key: "k-next", conversation: "C1" } }), (error) => error instanceof stored.ConversationMoved && error.key === "C1");
+  await assert.rejects(store.triggers.message({ triggerId: "trg-1", key: "k-msg", conversation: "C2" }, "run-2", steer, { max: 5, reason: "full" }), (error) => error instanceof stored.ConversationMoved && error.key === "C2");
+  assert.deepEqual([(await store.runs.get("run-1")).state, (await store.triggers.firing("trg-1", "k-next")).status, (await store.triggers.firing("trg-1", "k-msg")).status], ["ended", "due", "due"]);
+  assert.equal((await store.commands("run-1", 0)).length + (await store.commands("run-2", 0)).length, 0, "no message written to either run");
+  // A run of the agent it left, started for one of its firings after the move: never the conversation's run.
+  await store.runs.create({ id: "run-old", agentId: "agent-1", revisionId: "rev-1" });
+  await store.triggers.settle("trg-1", "k-late", { status: "started", runId: "run-old", from: "due" });
+  assert.equal(await store.triggers.conversation("trg-1", "C3"), undefined, "a run of another agent is never linked");
+});
+
+test("max_active_runs counts runs, not firings: a conversation's run opened again by its follow-up holds the room after its opener left the history, each run once however it is reached", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  await store.triggers.update("trg-1", { maxActiveRuns: 1 });
+  const due = (key, conversation) => ({ key, by: "webhook", nominalAt: clock.now, status: "due", attrs: { conversation } });
+  await store.triggers.record("trg-1", [due("k-a", "CA")]);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-a", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  await store.runs.update(await store.claim("run-1", "runner-a", { leaseMs: 30_000 }), { state: "ended" });
+  // The opener leaves the history (kept to none), its run ended.
+  await store.triggers.prune("trg-1", { history: 0, dayMs: 0, keepByKey: () => false, now: clock.now });
+  assert.equal(await store.triggers.firing("trg-1", "k-a"), undefined, "the opener left the history");
+  // The conversation's follow-up opens run-1 again: its firing is sent, not started.
+  await store.triggers.record("trg-1", [due("k-a2", "CA")]);
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "More." } }, { firing: { triggerId: "trg-1", key: "k-a2", conversation: "CA" } });
+  assert.equal((await store.runs.get("run-1")).state, "running");
+  // Another conversation's opener, waiting for room: there is none while run-1 runs.
+  await store.triggers.record("trg-1", [due("k-b", "CB")]);
+  await store.triggers.settle("trg-1", "k-b", { waitsOn: "run-1", reason: "waiting", from: "due" });
+  const free = async () => (await store.triggers.waiting(clock.now)).find((f) => f.key === "k-b")?.free;
+  assert.equal(await free(), false, "run-1, opened again, holds the one place");
+  assert.deepEqual(await store.triggers.roomTaken("trg-1", clock.now), [{ id: "run-1", keys: ["k-a2"] }], "the run, with the firing that reached it");
+  // While run-1 works its conversation outlives every keep; moved to another agent, run-1 still counts by its follow-up.
+  assert.equal(await store.triggers.pruneConversations("trg-1", { keptMs: 0, kept: 0, now: clock.now + 1 }), 0, "a conversation whose run works is kept");
+  await store.agents.create({ id: "agent-2", name: "Two" }, { id: "rev-2", kind: "agentic", body: {} });
+  await store.triggers.update("trg-1", { agentId: "agent-2" });
+  assert.equal(await store.triggers.conversation("trg-1", "CA"), undefined, "forgotten with the move");
+  assert.equal(await free(), false, "run-1 still holds the one place by the firing that opened it again");
+  // That follow-up's firing past every keep of the history (shown, its key's day, the day's keys): kept while run-1 works,
+  // since nothing else counts run-1 now.
+  await store.triggers.prune("trg-1", { history: 0, dayMs: 0, keepByKey: () => true, kept: 0, now: clock.now + 1 });
+  await store.triggers.prune("trg-1", { history: 0, dayMs: 0, keepByKey: () => false, now: clock.now + 1 });
+  assert.equal((await store.triggers.firing("trg-1", "k-a2"))?.runId, "run-1", "the follow-up's firing outlives the history while its run works");
+  assert.equal(await free(), false, "run-1 still holds the one place after the history was pruned");
+  // A run reached by its started firing and by its conversation's row is counted once.
+  await store.triggers.update("trg-1", { maxActiveRuns: 3 });
+  await store.triggers.record("trg-1", [due("k-c", "CC")]);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-c", by: "webhook", nominalAt: clock.now }, { id: "run-2", agentId: "agent-2", revisionId: "rev-2" });
+  assert.equal((await store.triggers.conversation("trg-1", "CC")).runId, "run-2");
+  const taken = await store.triggers.roomTaken("trg-1", clock.now);
+  assert.deepEqual(taken.map((one) => one.id).sort(), ["run-1", "run-2"]);
+  assert.deepEqual(taken.find((one) => one.id === "run-2").keys, ["k-c"]);
+  assert.equal(await free(), true, "two of three places taken");
 });
 
 test("a conversation's opener: recorded with its firing only on the row as read, else ConversationMoved and nothing written; taken over only on the row as read; cleared by the write that starts its run, whichever door starts it, never by another firing's start", async (t) => {
