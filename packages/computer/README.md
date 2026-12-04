@@ -267,7 +267,11 @@ provider.
   through the proxy there, so this is its tripwire, run before the answer; it gets no `CreatedComputer.tripwire`.
 - **The tripwire, beside the first call (network none).** The outside-address probe (the targets below) no longer runs
   before `create` answers: it starts once the gate passed and runs beside the run's first calls, as
-  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The claim sends each call at once and holds its answer until the tripwire settles. On
+  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The probe runs on create's own
+  connection, which the first connect shares; a probe that gets no answer there within its bound (`probeMs` and 5 s of
+  slack: a big answer can hold the stream behind it) is tried once more on a bridge of its own before anything is
+  read of it, so a tripwire that fails for no answer takes up to twice that bound (70 s at the defaults). A probe the
+  daemon answers, whatever it says, is never tried again. The claim sends each call at once and holds its answer until the tripwire settles. On
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
   deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
   is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
