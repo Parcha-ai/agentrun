@@ -85,8 +85,8 @@ export function heldReads(frame: number, options: { readonly max?: number; reado
           if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 1 || length > piece || offset + length > size) {
             throw new RangeError(`a piece of a read is within its ${size} bytes and at most ${piece} long, not ${length} at ${offset}`);
           }
-          // A copy: a view would carry its whole buffer across.
-          const out = whole.slice(offset, offset + length);
+          // A copy: a view would carry its whole buffer across (a Buffer's own slice is a view).
+          const out = Uint8Array.prototype.slice.call(whole, offset, offset + length);
           if (offset + length === size) letGo(entry);
           else arm();
           return out;

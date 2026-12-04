@@ -94,11 +94,12 @@ import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
 import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
-import { Channel, ChannelClosed, FrameTooLarge } from "./run-channel.js";
+import { Channel, ChannelClosed } from "./run-channel.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
 import { type RunBigWrites, runBigWrites } from "./big-writes.js";
+import { type HeldReads, heldReads } from "./big-reads.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
 import { runnerAdmit } from "../fetch-budget.js";
@@ -652,15 +653,24 @@ export interface PageCap {
   /** Told when a page was read with fewer records than asked to fit: its read, the records asked, those given, and the
    *  bytes the page asked for held. */
   readonly shrunk: (read: string, asked: number, given: number, bytes: number) => void;
+  /** An answer past `bytes` (one record larger than a page may hold, or an unpaged read of one), held for the run's
+   *  process to pull in pieces (big-reads.ts). */
+  readonly held: HeldReads;
+  /** The run's channel ended: every answer held for it is let go. */
+  close(): void;
 }
 
-/** The page cap of a claim's reads over a channel whose frame is `frame` bytes: a page cut to fit is logged once a run. */
-export function pageCapOf(frame: number, runId: string, log: (line: string) => void): PageCap {
+/** The page cap of a claim's reads over a channel whose frame is `frame` bytes: a page cut to fit is logged once a run.
+ *  `held`: the bounds of its answers pulled in pieces (big-reads.ts heldReads; a test's). */
+export function pageCapOf(frame: number, runId: string, log: (line: string) => void, held: Parameters<typeof heldReads>[1] = {}): PageCap {
   let told = false;
+  const answers = heldReads(frame, held);
   return {
     bytes: Math.floor(frame / 2),
     frame,
     fitted: new Map(),
+    held: answers,
+    close: () => answers.close(),
     shrunk(read, asked, given, bytes) {
       if (told) return;
       told = true;
@@ -675,26 +685,36 @@ export function pageCapOf(frame: number, runId: string, log: (line: string) => v
  *  What a page holds grows with its records' sizes, never with how many the journal holds. A read whose last page was
  *  cut starts its next at what that one held (cap.fitted), or at twice that when it held under half a page's bytes, so
  *  it grows back to the caller's limit as its records shrink.
- *  One record larger than the channel's frame cannot cross at all: that fails in words naming its size. A read with no
- *  cap, or a limit that is not a count, is answered as it is. */
+ *  A page of one record still past `cap.bytes` crosses in pieces (crossing). A read with no cap, or a limit that is not
+ *  a count, is answered as it is. */
 async function pagedWithin(cap: PageCap | undefined, method: string, limit: unknown, read: (limit: unknown) => Promise<unknown>): Promise<unknown> {
   if (!cap || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return dataOnly(await read(limit));
   const fitted = cap.fitted.get(method);
   let given = fitted === undefined ? limit : Math.min(limit, fitted.bytes * 2 <= cap.bytes ? fitted.given * 2 : fitted.given);
   let answer = dataOnly(await read(given));
-  let bytes = serialize(answer).length;
+  let body = serialize(answer);
+  let bytes = body.length;
   const whole = given === limit ? bytes : undefined;
   while (bytes > cap.bytes && given > 1) {
     given = Math.max(1, Math.floor(given / 2));
     answer = dataOnly(await read(given));
-    bytes = serialize(answer).length;
+    body = serialize(answer);
+    bytes = body.length;
   }
-  if (bytes > cap.frame) throw new FrameTooLarge(`one record of ${bytes} bytes is larger than the channel's ${cap.frame}`);
   // Where the next page of this read starts from: a page of fewer records than asked, or one that held more than the
   // last such page. Once that is twice any limit asked, a page starts at its caller's limit again.
   if (given < limit || (fitted !== undefined && given > fitted.given)) cap.fitted.set(method, { given, bytes });
   if (given < limit && whole !== undefined) cap.shrunk(method, limit, given, whole);
-  return answer;
+  return crossing(cap, answer, body);
+}
+
+/** How `answer` (data alone) crosses to the run's process: as itself, or, past what one page may hold (`cap.bytes`, half
+ *  the frame), as a stand-in its process pulls in pieces (big-reads.ts). One past what a read may carry fails in words
+ *  naming its size. `body`: its serialized bytes, when already made. */
+function crossing(cap: PageCap | undefined, answer: unknown, body?: Uint8Array): unknown {
+  if (!cap) return answer;
+  const bytes = body ?? serialize(answer);
+  return bytes.length <= cap.bytes ? answer : cap.held.hold(bytes);
 }
 
 /** One of a journal's reads, `method` with the arguments the run's process passed (it passes no context: the read is made
@@ -705,11 +725,11 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
     case "conversation":
     case "task":
     case "submission":
-      return dataOnly(await (reads[method] as (id: unknown, context: unknown) => Promise<unknown>)(args[0], BACKGROUND_CONTEXT));
+      return crossing(cap, dataOnly(await (reads[method] as (id: unknown, context: unknown) => Promise<unknown>)(args[0], BACKGROUND_CONTEXT)));
     case "entry":
-      return dataOnly(args.length >= 2 ? await reads.entry(args[0] as never, args[1] as never, BACKGROUND_CONTEXT) : await reads.entry(args[0] as never, BACKGROUND_CONTEXT));
+      return crossing(cap, dataOnly(args.length >= 2 ? await reads.entry(args[0] as never, args[1] as never, BACKGROUND_CONTEXT) : await reads.entry(args[0] as never, BACKGROUND_CONTEXT)));
     case "findLatestHeadMarker":
-      return dataOnly(await reads.findLatestHeadMarker(args[0] as never, args[1] as never, BACKGROUND_CONTEXT));
+      return crossing(cap, dataOnly(await reads.findLatestHeadMarker(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
     case "scanConversations":
     case "scanEntries":
     case "scanTasks":
@@ -717,10 +737,10 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
     case "scanDocuments":
       return pagedWithin(cap, method, args[1], (limit) => (reads[method] as (q: unknown, l: unknown, c: unknown, x: unknown) => Promise<unknown>)(args[0], limit, args[2], BACKGROUND_CONTEXT));
     case "submissionByRequest":
-      return dataOnly(await reads.submissionByRequest(args[0] as never, args[1] as never, BACKGROUND_CONTEXT));
+      return crossing(cap, dataOnly(await reads.submissionByRequest(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
     case "findDocument":
     case "document":
-      return dataOnly(await (reads[method] as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(args[0], args[1], BACKGROUND_CONTEXT));
+      return crossing(cap, dataOnly(await (reads[method] as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(args[0], args[1], BACKGROUND_CONTEXT)));
     case "commitsAfter":
       return pagedWithin(cap, method, args[1], (limit) => reads.commitsAfter(args[0] as never, limit as never, BACKGROUND_CONTEXT));
     default:
@@ -1847,10 +1867,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           keyPipe.end(keys);
           const socket = child.stdio[4] as Socket;
           let broke: Error | undefined;
-          channel = runChannel(socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
+          let pages: PageCap | undefined;
+          channel = runChannel(socket, (why) => { broke ??= why; pages?.close(); }, SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
           const bound: Bound = { claim, agentId: runRow.agentId, revisionId: runRow.revisionId };
-          // Each page the run's process reads of its journal fits the channel, however long the run: a resume reads all of it.
-          const pages = pageCapOf(channel.maxFrame, claim.runId, log);
+          // Each page the run's process reads of its journal fits the channel, however long the run: a resume reads all of
+          // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
+          pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
           channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, pages));
           const posts = traced;

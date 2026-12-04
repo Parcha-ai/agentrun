@@ -137,8 +137,8 @@ test("a resume reads back a record larger than the channel's frame, in pieces: e
   assert.equal(page.items[0].data.mark, 17);
   assert.equal(page.items[0].data.pad, big, "the big record's whole body");
   // An unpaged read of it crosses the same way.
-  const entry = await reads.entry(ids[17]);
-  assert.equal(entry?.data.pad, big, "entry() of the big record, whole");
+  const stored = await reads.entry(ids[17]);
+  assert.equal(stored?.entry.data.pad, big, "entry() of the big record, whole");
   assert.equal(runner.closed, false);
   const first = await reads.scanEntries({ conversationId: ROOT, order: "ascending" }, 1);
   assert.deepEqual(first.items.map((e) => e.data.mark), [0], "a read after it is answered");
