@@ -8,10 +8,10 @@ import {readFile,writeFile,access} from 'node:fs/promises';
 import {nativeFixture} from './native-fixtures/setup.mjs';
 import {claudeSession,codexSession,sessionId} from './fixtures/import-sessions.mjs';
 
-function bridge(t, env, idleTimeoutMs, pauseOpen=false) {
+function bridge(t, env, idleTimeoutMs, pauseOpen=false, preload=[]) {
  const url=new URL('../dist/native/remote-worker-bridge.js',import.meta.url);
  const args=idleTimeoutMs===undefined?[fileURLToPath(url)]:['--input-type=module','--eval',`const {runRemoteWorkerBridge}=await import(${JSON.stringify(url.href)});await runRemoteWorkerBridge({idleTimeoutMs:${idleTimeoutMs}});`];
- const child=spawn(process.execPath,pauseOpen?['--experimental-test-module-mocks',fileURLToPath(new URL('./fixtures/remote-open-paused.mjs',import.meta.url))]:args,{env,stdio:['pipe','pipe','pipe']});
+ const child=spawn(process.execPath,pauseOpen?['--experimental-test-module-mocks',fileURLToPath(new URL('./fixtures/remote-open-paused.mjs',import.meta.url))]:[...preload,...args],{env,stdio:['pipe','pipe','pipe']});
  const waiting=new Map(),events=[];let next=0,diagnostics='';
  child.stderr.on('data',chunk=>diagnostics+=chunk);
  const lines=createInterface({input:child.stdout});
@@ -110,6 +110,28 @@ test('cancellation while native open completes closes the late session and relea
  await remote.call('open',{target,session_key:'replacement-open',payload:{expected_fingerprint:prepared.target.fingerprint}});
  await remote.call('close',{target,session_key:'replacement-open'});
  assert.equal((await f.calls()).filter(c=>c.args.includes('exec')).length,0,'neither cancelled nor replacement open sends a task');
+});
+
+// The history importer brings the server's store, seal key and trigger adapters with it: about 0.8 s of CPU on every start
+// of a bridge that most often only discovers, snapshots or runs a session. It is loaded the first time history is asked for.
+test('the bridge loads the history importer only when history is asked for',async t=>{
+ const f=await nativeFixture(t),loaded=join(f.root,'loaded.log'),preload=join(f.root,'record-loads.mjs');
+ const importer=new URL('../dist/import.js',import.meta.url).href;
+ await f.put(preload,`import {registerHooks} from 'node:module';import {appendFileSync} from 'node:fs';
+registerHooks({load(url,context,nextLoad){if(url===${JSON.stringify(importer)})appendFileSync(${JSON.stringify(loaded)},url+'\\n');return nextLoad(url,context);}});
+`);
+ claudeSession(f.home,f.project,73,{prompt:'Loaded on demand'});
+ const read=async()=>{try{return (await readFile(loaded,'utf8')).trim().split('\n').filter(Boolean);}catch{return [];}};
+ const remote=bridge(t,{...f.env,NATIVE_TEST_AUTH:'no'},undefined,false,['--import',preload]);
+ const target=(await remote.call('discover',{payload:{project:f.project,runtime:'claude-code'}})).targets.find(item=>item.selector.kind==='project');
+ const snapshot=await remote.call('source-snapshot',{target,payload:{authorized_roots:[f.project,f.home]}});
+ assert.equal(typeof snapshot.digest,'string');
+ assert.deepEqual(await read(),[],'discover and a source snapshot load no importer');
+ const preview=await remote.call('history-preview',{target});
+ assert.equal(preview.total,1);
+ assert.deepEqual(await read(),[importer],'the first history request loads it');
+ await remote.call('history-preview',{target});
+ assert.deepEqual(await read(),[importer],'once');
 });
 
 for(const runtime of ['claude-code','codex'])test(`remote ${runtime} history exports the selected project without authentication or model execution`,async t=>{
