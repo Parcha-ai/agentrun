@@ -386,7 +386,9 @@ export function rebooked<K>(seen: Set<K>, key: K | undefined): boolean {
 export const CUT_AT_HOLD = "cut";
 
 /** The rule (runner.turn `rule`) of a request our side stopped part way (bookRequest's `stopped`): booked at what streamed,
- *  priced, or at its hold (`atMost`), and that figure is its cost (turnCostOf). */
+ *  priced (`streamed`), or at its hold (`atMost`), and that figure is its cost (turnCostOf). A stopped booking with
+ *  neither mark was written before either was: its figure may be its hold with no mark saying so, so its cost stays
+ *  unknown, as it read then. */
 export const STOPPED_RULE = "stopped";
 
 /** The rule (runner.turn `rule`) of a pending paid step (ModelRequest.paid.pending: one that settles after its call
@@ -408,10 +410,12 @@ export const billedToPlan = (data: unknown): boolean => (data as { plan?: unknow
  *  request cut with no answer, or stopped, booked at its hold (CUT_AT_HOLD; a stop's `atMost`), so the figure is the most
  *  it can have cost, never less. One billed to a person's plan (`billing: "plan"`) is $0 to the run however it ended: the
  *  plan pays for it, never the run. */
-export function turnCostOf(data: { usd?: unknown; bookedUsd?: unknown; cut?: unknown; rule?: unknown; atMost?: unknown; billing?: unknown }): { usd: number | null; atMost: boolean } {
+export function turnCostOf(data: { usd?: unknown; bookedUsd?: unknown; cut?: unknown; rule?: unknown; atMost?: unknown; streamed?: unknown; billing?: unknown }): { usd: number | null; atMost: boolean } {
   // Billed to a person's plan (Admitted.plan): no dollars to the run however it ended, answered, stopped or cut.
   if (data.billing === "plan") return { usd: 0, atMost: false };
   if (answeredUnpriced(data)) return { usd: null, atMost: false };
+  // A stop booked before its figure was marked (`streamed` or `atMost`): it may be its hold, so it reads unknown, as then.
+  if (data.rule === STOPPED_RULE && data.usd === null && data.streamed !== true && data.atMost !== true) return { usd: null, atMost: false };
   const booked = data.bookedUsd === null ? null : heldFigure(data.bookedUsd);
   if (booked !== undefined) return { usd: booked, atMost: booked !== null && (data.rule === CUT_AT_HOLD || data.rule === STOPPED_RULE) && data.atMost === true };
   if (data.cut === true || data.usd === null) return { usd: null, atMost: false };
@@ -680,7 +684,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const settle = settles.get(turn);
       // `at`: when it was booked, as the request's record says when it left: a trace's model span for a CLI harness's request
       // runs from one to the other (serve run-trace.ts).
-      const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? {} : { heldUsd: Math.min(hold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : {}) } : {}), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
+      const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? {} : { heldUsd: Math.min(hold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
       // Billed past the bound its hold was priced on: told with its end, for the host's warn line, here or, its write

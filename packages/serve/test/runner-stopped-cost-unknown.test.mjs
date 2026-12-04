@@ -32,7 +32,7 @@ test("a request that never left (rule nothing, $0) is a known zero", () => {
 });
 
 test("a request our side stopped part way costs its booked figure, what streamed at its price: a known charge, the run's cost known", () => {
-  const entries = [...root, ...answered, e(7, 4, "runner.request", { turn: 2, model: "m" }), e(7, 5, "runner.turn", { turn: 2, usd: null, bookedUsd: 0.03, rule: "stopped", stopped: true, heldUsd: 0.03, estimated: true })];
+  const entries = [...root, ...answered, e(7, 4, "runner.request", { turn: 2, model: "m" }), e(7, 5, "runner.turn", { turn: 2, usd: null, bookedUsd: 0.03, rule: "stopped", streamed: true, stopped: true, heldUsd: 0.03, estimated: true })];
   const read = bookedSpend(entries, "model");
   assert.deepEqual({ usd: read.usd, known: read.known, unpriced: read.unpriced, atMost: read.atMost }, { usd: 0.04, known: 0.04, unpriced: 0, atMost: 0 });
   assert.equal(read.priced.estimated, 1, "its figure is an estimate");
@@ -49,6 +49,14 @@ test("a request stopped part way and booked at its hold is that figure, the most
 test("a request stopped part way with nothing held and no figure stays a cost unknown: no one priced it", () => {
   const entries = [...root, ...answered, e(7, 4, "runner.request", { turn: 2, model: "m" }), e(7, 5, "runner.turn", { turn: 2, usd: null, bookedUsd: null, rule: "stopped" })];
   assert.equal(bookedSpend(entries, "model").usd, null);
+});
+
+test("a stop booked before its figure was marked (no `streamed`, no `atMost`) stays a cost unknown, as it read when written: its figure may be its hold, never known spend", () => {
+  const entries = [...root, ...answered, e(7, 4, "runner.request", { turn: 2, model: "m", heldUsd: 0.05 }), e(7, 5, "runner.turn", { turn: 2, usd: null, bookedUsd: 0.05, rule: "stopped" })];
+  const read = bookedSpend(entries, "model");
+  assert.deepEqual([read.usd, read.known, read.unpriced, read.stopped], [null, 0.01, 1, undefined], JSON.stringify(read));
+  const spend = sessionSpendOf(entries.filter((r) => r.conversationId === 7).map((r) => ({ kind: r.kind, data: r.data })));
+  assert.deepEqual(spend.cost, { usd: null, soFarUsd: 0.01, unpriced: 1 });
 });
 
 // The usage row from a pi run's entries alone (timelineOf): a stopped request's end mark names what it was booked at
