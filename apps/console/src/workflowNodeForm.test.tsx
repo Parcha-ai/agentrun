@@ -1036,26 +1036,32 @@ describe("NodeForm, the schema a node owns", () => {
     const doc = setField(setSchema(allKinds, "Check", { ...CHECK, properties: { ...CHECK.properties, tone } }).doc, JUDGE, "out", "Check").doc;
     const onDoc = vi.fn<Edit>();
     const host = mount(doc, JUDGE, { onDoc });
-    const enumOf = (call: number) => (schemaOf(onDoc.mock.calls[call]![0], "Check").properties as Record<string, { enum?: string[]; description?: string }>).tone!;
+    const enumOf = (call: number) => (schemaOf(onDoc.mock.calls[call]![0], "Check").properties as Record<string, { enum?: string[]; description?: string; criteria?: Record<string, string> }>).tone!;
     // Its instructions change as any question's do.
     await type(control(host, "tone instructions"), "Which tone?");
     await leave(control(host, "tone instructions"));
     expect(onDoc).toHaveBeenCalledTimes(1);
     expect(enumOf(0)).toMatchObject({ enum: ["calm", "angry", "calm", "angry"], description: "Which tone?" });
+    // Copies are one option in the schema, with one criteria: an edit to the first copy's is the edit of both, not lost
+    // to the last copy's.
+    await type(control(host, "tone criteria · angry"), "It yells.");
+    await leave(control(host, "tone criteria · angry"));
+    expect(onDoc).toHaveBeenCalledTimes(2);
+    expect(enumOf(1)).toMatchObject({ enum: ["calm", "angry", "calm", "angry"], criteria: { angry: "It yells." } });
     // A copy renamed away: one pair left.
     await type(control(host, "tone option 3"), "flat");
     await enter(control(host, "tone option 3"));
-    expect(onDoc).toHaveBeenCalledTimes(2);
-    expect(enumOf(1).enum).toEqual(["calm", "angry", "flat", "angry"]);
+    expect(onDoc).toHaveBeenCalledTimes(3);
+    expect(enumOf(2).enum).toEqual(["calm", "angry", "flat", "angry"]);
     // A name made a copy of another is still refused.
     await type(control(host, "tone option 4"), "calm");
     await enter(control(host, "tone option 4"));
-    expect(onDoc).toHaveBeenCalledTimes(2);
-    expect(host.querySelector('[data-schema] [role="alert"]')?.textContent).toBe("“tone” has an option named “calm” already.");
-    // The last copy removed: no name twice.
-    await click(button(host, "Remove option angry from tone"));
     expect(onDoc).toHaveBeenCalledTimes(3);
-    expect(enumOf(2).enum).toEqual(["calm", "flat", "angry"]);
+    expect(host.querySelector('[data-schema] [role="alert"]')?.textContent).toBe("“tone” has an option named “calm” already.");
+    // The last copy removed: no name twice, and the criteria kept.
+    await click(button(host, "Remove option angry from tone"));
+    expect(onDoc).toHaveBeenCalledTimes(4);
+    expect(enumOf(3)).toMatchObject({ enum: ["calm", "flat", "angry"], criteria: { angry: "It yells." } });
     // Three copies: one renamed away is written; renamed back, it adds a copy and is refused.
     drop(host);
     const triple = setField(setSchema(allKinds, "Check", { ...CHECK, properties: { ...CHECK.properties, tone: { type: "string", enum: ["a", "a", "a"], description: "What is its tone?" } } }).doc, JUDGE, "out", "Check").doc;

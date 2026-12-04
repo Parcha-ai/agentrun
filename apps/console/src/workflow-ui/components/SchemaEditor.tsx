@@ -95,7 +95,10 @@ export function SchemaEditor({ doc, path, id, scope, asked, onDoc }: {
 function QuestionEditor({ question, put, remove }: { question: Question; put: (question: Question) => boolean; remove: () => void }) {
   const [adding, setAdding] = React.useState(false);
   const { id, kind, rows } = question;
-  const row = (i: number, change: Partial<Question["rows"][number]>) => put({ ...question, rows: rows.map((one, j) => (j === i ? { ...one, ...change } : one)) });
+  // A choice's copies of one name are one option in the schema, with one criteria: a copy's criteria edited are every
+  // copy's, or the schema would keep the last copy's and drop the edit.
+  const row = (i: number, change: Partial<Question["rows"][number]>) => put({ ...question, rows: rows.map((one, j) => (j === i ? { ...one, ...change }
+    : kind === "choice" && change.criteria !== undefined && one.name === rows[i]!.name ? { ...one, criteria: change.criteria } : one)) });
   // A refused option keeps its box open, with what was typed, to be named again.
   const added = (name: string) => {
     if (!name.trim()) return true;
