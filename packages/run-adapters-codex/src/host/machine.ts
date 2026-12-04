@@ -92,6 +92,8 @@ export interface LocalMachineOptions {
     /** On a person's ChatGPT plan: its rules (CodexPolicyOptions.plan). */
     plan?: boolean;
     credentialRefused?: ModelProxyOptions["credentialRefused"];
+    /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
+    headers?: ModelProxyOptions["headers"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
     /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
@@ -452,6 +454,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         origin: route.target,
         credential: async () => (await route.credential()) ?? "",
         ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
+        ...(options.proxy.headers ? { headers: options.proxy.headers } : {}),
         ...(price ? { price } : {}),
         ...(options.proxy.log ? { log: options.proxy.log } : {}),
         ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
