@@ -54,7 +54,9 @@ It needs Node.js 24.22.3 or newer.
 - **A mention starts a run.** The bot's text streams into the thread as the agent writes it; each tool call shows as a
   step with its status; the final answer ends the message. A run that fails says why, with a link to it in the console.
 - **A reply in the thread goes to the run**, with or without a mention: a steer while it works, the answer to its
-  question, or a follow-up after it is done. A reply in a thread no mention started is ignored.
+  question, or a follow-up after it is done. A reply the run cannot take (it waits on an approval or its cap, or it was
+  archived) is answered with a "Not delivered" line saying why, with a link to the run. A reply in a thread no mention
+  started is ignored.
 - **A question** the run asks is posted in the thread; reply to answer it.
 - **An approval** the run waits on (a tool its agent's approvals ask about) is posted as a card with an **Open in
   console** button; approve or deny it there and the run goes on.
