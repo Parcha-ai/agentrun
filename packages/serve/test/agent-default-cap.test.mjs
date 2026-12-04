@@ -60,15 +60,15 @@ test("a definition's max_cost_usd is the agent's default cap: kept with its revi
 
 // Its firings start runs: the store's firing row names each run, which the server's start inserts into the store (run_id's foreign
 // key). Until then this case is todo, never skipped: it still runs.
-test("a trigger with no max_cost_usd of its own caps each run with the agent's default as it stands when the firing starts; with neither it is refused, and a firing that finds none fails", { timeout: 180_000 }, async (t) => {
+test("a trigger with no max_cost_usd of its own caps each run with the agent's default as it stands when the firing starts; with neither it is taken, and its run starts with no cap, as a run started directly does", { timeout: 180_000 }, async (t) => {
   const clock = fakeClock("2026-06-01T00:00:00Z");
   const { api } = await serve(t, { triggerClock: clock });
   await made(api, "nightly", { max_cost_usd: 0.5 });
   await made(api, "bare");
   const { max_cost_usd: _, ...target } = schedule("nightly", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }).target;
   const bare = await api("POST", "/triggers", { ...schedule("bare", { every_s: 600 }), target: { ...target, agent_id: "bare" } });
-  assert.deepEqual([bare.status, ...fields(bare)], [422, ["target.max_cost_usd", "missing"]]);
-  assert.match(bare.body.error.fields[0].message, /the agent's/);
+  assert.equal(bare.status, 201, JSON.stringify(bare.body));
+  assert.equal(bare.body.target.max_cost_usd, undefined, "no cap of its own, none made up");
   const created = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }), target });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const id = created.body.id;
@@ -87,18 +87,18 @@ test("a trigger with no max_cost_usd of its own caps each run with the agent's d
   assert.equal((await api("GET", `/runs/${second.run_id}`)).body.cost.cap_usd, 0.7, "the default as it stands");
   await follow(api, second.run_id, ["completed"]);
   // An edit that leaves it out keeps it; one that clears it (0) leaves the trigger with no cap: a new one with no cap of
-  // its own is refused, and the next firing starts no uncapped run: it fails, saying why.
+  // its own is taken, and the next firing starts its run with no cap, as a run started directly with none does.
   const { max_cost_usd: ___, version: ____, ...plain } = (await api("GET", "/agents/nightly")).body.definition;
   assert.equal((await api("PUT", "/agents/nightly/definition", { definition: { ...plain, instructions: "Answer, kept." } })).status, 200);
   assert.equal((await api("GET", "/agents/nightly")).body.definition.max_cost_usd, 0.7, "kept");
   assert.equal((await edit({ max_cost_usd: 0 })).status, 200);
-  const late = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600, start_at: "2026-06-01T01:00:00Z" }), target });
-  assert.deepEqual([late.status, ...fields(late)], [422, ["target.max_cost_usd", "missing"]]);
+  const late = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600, start_at: "2026-06-01T01:00:00Z" }), name: "late", target });
+  assert.equal(late.status, 201, JSON.stringify(late.body));
   clock.to("2026-06-01T00:30:00Z");
   const [third] = await firings(api, id, 3);
-  assert.deepEqual([third.status, third.run_id, third.error?.code], ["failed", null, "input_invalid"]);
-  assert.match(third.error.message, /max_cost_usd/);
-  assert.equal((await api("GET", "/agents/nightly/runs")).body.runs.length, 2, "no uncapped run");
+  assert.equal(third.status, "started", JSON.stringify(third));
+  assert.equal((await api("GET", `/runs/${third.run_id}`)).body.cost.cap_usd, null, "no cap: none of its own, none on the agent");
+  await follow(api, third.run_id, ["completed"]);
 });
 
 test("a definition whose default cap would keep every default run from running is refused at save, with the reason a run would get: claude-agent's or codex's own search, picked, under a cap", { timeout: 120_000 }, async (t) => {

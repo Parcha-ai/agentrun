@@ -96,12 +96,14 @@ describe("HostedSharePage: a stored bundle the page can't draw", () => {
 describe("VerdictCard shared: a public page loads no image from elsewhere", () => {
   const decision = { id: "d1", node: "judge", status: "answered", provider: "parallel", answers: {}, questions: {}, images: [{ token: "img1", ref: "", url: "https://images.example/page.png" }] } as unknown as Decision;
   it("falls back to the provider's http URL on the owner's console, and never on a shared page", async () => {
-    const online = await mount(createElement(VerdictCard, { d: decision, fileUrl: () => "", zoom: () => {} }));
+    const readFile = vi.fn(async () => new Blob([]));
+    const online = await mount(createElement(VerdictCard, { d: decision, readFile, zoom: () => {} }));
     expect(online.querySelector("img")?.getAttribute("src")).toBe("https://images.example/page.png");
     act(() => root?.unmount());
     document.body.innerHTML = "";
-    const shared = await mount(createElement(VerdictCard, { d: decision, fileUrl: () => "", zoom: () => {}, shared: true }));
+    const shared = await mount(createElement(VerdictCard, { d: decision, readFile, zoom: () => {}, shared: true }));
     expect(shared.querySelector("img")).toBeNull();
     expect(shared.innerHTML).not.toContain("images.example");
+    expect(readFile).not.toHaveBeenCalled();
   });
 });

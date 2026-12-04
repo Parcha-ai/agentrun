@@ -24,6 +24,7 @@ import { cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
+import { forgetGraphReceipts } from "./graph-view.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
   momentOf,
@@ -163,15 +164,17 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   served.set(slot, { input, key, out });
   return out;
 }
-/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's)
- *  and its whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no
- *  memory of this process (agent-delete.ts). What it dropped, by slot and key. */
+/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
+ *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts) and its whole answer rows
+ *  (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of this process
+ *  (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
-  return [...dropped, ...person, ...forgetServedAnswers(store, runId)];
+  const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
+  return [...dropped, ...person, ...receipts, ...forgetServedAnswers(store, runId)];
 }
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
@@ -1060,6 +1063,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
     // absent when it did not.
     ...(launch?.raises ? { raises: launch.raises } : {}),
+    // Whether its start priced its model requests at what their cache is expected to make them cost (RunCreate
+    // `cap_pricing`); absent when it did not.
+    ...(launch?.capPricing ? { cap_pricing: launch.capPricing } : {}),
     // Cut by the run's one cut (the pointers it was handed among them), and none for a withheld run, as its words.
     learning: unshown ? null : learningViewOf(run.learningEnd, secretsShown(values)),
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a

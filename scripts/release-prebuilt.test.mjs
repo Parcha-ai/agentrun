@@ -26,15 +26,19 @@ const kept = { id: 11, name: artifactName(TREE), expired: false, created_at: '20
 const receipts = { id: 12, name: receiptName(TREE), expired: false, created_at: '2026-12-02T07:26:00Z' };
 const FOUND = { found: true, run: 1, ref: `refs/heads/${QUEUE_BRANCH}`, artifact: { name: `release-archives-${TREE}`, id: 11 }, receipt: { name: `release-receipt-${TREE}`, id: 12 } };
 
-/** An API over fixed answers: `jobs` and `smoke` are lists of release-archives' and release-smoke's states read in turn (the last
- *  one repeats), null for a run without that job. `others` jobs of the run come first, listed `perPage` to a page. Records every
- *  path read. */
-function fake({ runs = [queueRun(1)], jobs = [passed], sign = [passed], smoke = [{ ...passed, completed_at: SMOKED }], artifacts = [kept, receipts], others = 1, perPage = 100 } = {}) {
+/** An API over fixed answers: `jobs`, `sign` and `smoke` are lists of release-archives', release-sign's and release-smoke's states
+ *  read in turn (the last one repeats), null while the run lists no such job; `status` the run's own status, read in turn the same
+ *  way. `others` jobs of the run come first, listed `perPage` to a page. A receipt artifact is listed only from the `receiptFrom`th
+ *  read of the jobs on. Records every path read. */
+function fake({ runs = [queueRun(1)], jobs = [passed], sign = [passed], smoke = [{ ...passed, completed_at: SMOKED }], status = ['completed'], artifacts = [kept, receipts], receiptFrom = 0, others = 1, perPage = 100 } = {}) {
   const read = [];
   let turn = 0;
+  let statusTurn = 0;
   const api = async path => {
     read.push(path);
     if (path.startsWith('actions/workflows/release-archives.yml/runs?')) return { workflow_runs: runs };
+    const run = path.match(/^actions\/runs\/(\d+)$/);
+    if (run) return { id: Number(run[1]), status: status[Math.min(statusTurn++, status.length - 1)] };
     const paged = path.match(/^actions\/runs\/\d+\/jobs\?per_page=100&page=(\d+)$/);
     if (paged) {
       const page = Number(paged[1]);
@@ -43,7 +47,7 @@ function fake({ runs = [queueRun(1)], jobs = [passed], sign = [passed], smoke = 
       const all = [...Array.from({ length: others }, (_, at) => ({ name: `other ${at}`, status: 'completed', conclusion: 'success' })), ...(job ? [{ name: JOB, ...job }] : []), ...(signed ? [{ name: SIGN_JOB, ...signed }] : []), ...(smoked ? [{ name: SMOKE_JOB, ...smoked }] : [])];
       return { total_count: all.length, jobs: all.slice((page - 1) * perPage, page * perPage) };
     }
-    if (/^actions\/runs\/\d+\/artifacts\?/.test(path)) return { artifacts };
+    if (/^actions\/runs\/\d+\/artifacts\?/.test(path)) return { artifacts: artifacts.filter(each => turn >= receiptFrom || !String(each?.name).startsWith('release-receipt-')) };
     throw new Error(`unexpected read ${path}`);
   };
   return { api, read };
@@ -114,8 +118,55 @@ test('a job still running at the deadline, one that did not pass, or none at all
     }
   }
   for (const [states, name] of [[{ jobs: [null] }, JOB], [{ sign: [null] }, SIGN_JOB], [{ smoke: [null] }, SMOKE_JOB]]) {
-    assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake(states).api, ...clock() }), { found: false, reason: `the merge queue run 1 of ${PARENT} has no ${name} job` });
+    const { api, read } = fake(states);
+    assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api, ...clock() }), { found: false, reason: `the merge queue run 1 of ${PARENT} has no ${name} job` }, 'the run ended without it');
+    assert.ok(read.includes('actions/runs/1'), 'the run\'s own status is read before a missing job is taken as none');
   }
+});
+
+// beta.227: the verify job looked while release-archives was still packing, and the run listed neither release-sign nor
+// release-smoke (GitHub lists a job that needs another only once that one ends): that was taken as no job, and it built. Its tree
+// was the first cut's, whose receipts the smoke kept 3 minutes later, before it went on to smoke the run's two other cuts.
+const SMOKING = { status: 'in_progress', started_at: '2026-12-02T07:21:00Z' };
+test('release-sign and release-smoke not listed yet are waited for, and this tree\'s receipts taken once the running smoke kept them', async () => {
+  const { api, read } = fake({
+    jobs: [{ status: 'in_progress' }, passed],
+    sign: [null, { status: 'in_progress' }, passed],
+    smoke: [null, SMOKING],
+    status: ['in_progress'],
+    artifacts: [kept, { ...receipts, created_at: '2026-12-02T07:23:20Z' }, { ...receipts, id: 15, name: receiptName('f'.repeat(40)), created_at: '2026-12-02T07:25:40Z' }],
+    receiptFrom: 4,
+  });
+  const time = clock();
+  const said = await findPrebuilt({ tree: TREE, parents: [PARENT], api, ...time, deadline: 6 * 60_000, every: 15_000 });
+  assert.deepEqual(said, FOUND, 'while the smoke goes on to the other cuts');
+  assert.equal(time.now(), 45_000, 'three waits of 15 s: the receipts are kept on the fourth read');
+  assert.equal(read.filter(path => path === 'actions/runs/1').length, 1, 'the run is read only while a job is not listed');
+  assert.deepEqual(read.filter(path => path.includes('/artifacts?')), [
+    `actions/runs/1/artifacts?name=release-receipt-${TREE}&per_page=10`, `actions/runs/1/artifacts?name=release-receipt-${TREE}&per_page=10`,
+    `actions/runs/1/artifacts?name=release-archives-${TREE}&per_page=10`,
+  ], 'no receipt is looked for until release-archives and release-sign passed');
+});
+
+test('while the smoke runs, a receipt made before it started, or two of one name, is refused; none by the deadline builds', async () => {
+  const early = artifacts => findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ smoke: [SMOKING], artifacts }).api, ...clock(), deadline: 60_000, every: 15_000 });
+  assert.deepEqual(await early([kept, { ...receipts, created_at: '2026-12-02T07:20:59Z' }]), { found: false, reason: `release-receipt-${TREE} in the merge queue run 1 of ${PARENT} was made at 2026-12-02T07:20:59Z, not by ${SMOKE_JOB} (it started at ${SMOKING.started_at})` });
+  assert.deepEqual(await early([kept, receipts, { ...receipts, id: 14 }]), { found: false, reason: `the merge queue run 1 of ${PARENT} kept 2 artifacts named release-receipt-${TREE}` });
+  assert.deepEqual(await early([kept, { ...receipts, name: receiptName('f'.repeat(40)) }]), { found: false, reason: `${SMOKE_JOB} in the merge queue run 1 of ${PARENT} had kept no release-receipt-${TREE} yet at the deadline` }, 'another cut\'s receipts are not this tree\'s');
+  const unstarted = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ smoke: [{ status: 'in_progress' }] }).api, ...clock(), deadline: 60_000, every: 15_000 });
+  assert.equal(unstarted.reason, `${SMOKE_JOB} in the merge queue run 1 of ${PARENT} was still in_progress at the deadline`, 'a smoke with no start is waited for to its end');
+});
+
+test('a job still not listed at the deadline while the run goes on leaves the verify job to build, saying so', async () => {
+  for (const [states, name] of [[{ sign: [null] }, SIGN_JOB], [{ smoke: [null] }, SMOKE_JOB], [{ jobs: [null], sign: [null], smoke: [null] }, JOB]]) {
+    const time = clock();
+    const late = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ ...states, status: ['in_progress'] }).api, ...time, deadline: 60_000, every: 15_000 });
+    assert.deepEqual(late, { found: false, reason: `${name} in the merge queue run 1 of ${PARENT} was not listed yet at the deadline (the run was in_progress)` });
+    assert.ok(time.now() <= 60_000, 'it does not wait past the deadline');
+  }
+  // A job that is still running names itself first: the one it is waiting on.
+  const late = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ jobs: [{ status: 'in_progress' }], sign: [null], smoke: [null], status: ['in_progress'] }).api, ...clock(), deadline: 60_000, every: 15_000 });
+  assert.equal(late.reason, `${JOB} in the merge queue run 1 of ${PARENT} was still in_progress at the deadline`);
 });
 
 test('the archives are taken only as release-archives kept them: an artifact of that name made after it ended is refused', async () => {

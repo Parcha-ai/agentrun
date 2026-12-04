@@ -67,7 +67,11 @@ const QUEUE_BRANCH = 'gh-readonly-queue/main/';
  * Only a release-archives.yml merge_group run on main's queue of exactly the tag's one parent counts: that run ran that commit's
  * code, the code the tag carries. The newest such run is read. The queue merges on the jobs main requires, and neither
  * release-archives, release-sign nor release-smoke is one, so they may still be running: they are waited for until `deadline` (ms
- * since the epoch), read every `every` ms, and the artifacts taken only when all three passed. Each artifact is taken only as its job kept it,
+ * since the epoch), read every `every` ms, and the artifacts taken only when release-archives and release-sign passed and
+ * release-smoke kept this tree's receipts: when it passed, or while it still smokes the run's other cuts (each in turn, keeping
+ * each one's receipts as it passes), as soon as it kept them, made since it started. A job not listed yet is waited for
+ * too while the run goes on (GitHub lists release-sign and release-smoke only once release-archives, which they need, has ended);
+ * a run that ended without one has none. Each artifact is taken only as its job kept it,
  * by id: one of that name made after the job ended (a later job uploading over it), or two of one name, is refused.
  */
 export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000 }) {
@@ -80,7 +84,21 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
     .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
   if (!runs.length) return { found: false, reason: `no merge queue run of ${parent}` };
   const { id: run, head_branch: branch } = runs[0];
-  let ended;
+  // The artifact `name` as `job` kept it: made no later than `to` (the job's end) and, when `from` is given, no earlier than `from`
+  // (its start). `{ artifact }`, `{ reason }`, or `{}` when there is none and `missing` is not given.
+  const keptBy = async (name, job, missing, { from, to }) => {
+    const read = await api(`actions/runs/${run}/artifacts?name=${name}&per_page=10`);
+    const named = (Array.isArray(read?.artifacts) ? read.artifacts : []).filter(each => each?.name === name && each.expired === false);
+    if (!named.length) return missing === undefined ? {} : { reason: missing };
+    if (named.length > 1) return { reason: `the merge queue run ${run} of ${parent} kept ${named.length} artifacts named ${name}` };
+    const [artifact] = named;
+    if (to !== undefined && !(Date.parse(artifact.created_at) <= Date.parse(to))) return { reason: `${name} in the merge queue run ${run} of ${parent} was made at ${artifact.created_at}, not by ${job} (it ended at ${to})` };
+    if (from !== undefined && !(Date.parse(artifact.created_at) >= Date.parse(from))) return { reason: `${name} in the merge queue run ${run} of ${parent} was made at ${artifact.created_at}, not by ${job} (it started at ${from})` };
+    return { artifact: { name, id: artifact.id } };
+  };
+  let archives;
+  let receipt;
+  let smoked;
   for (;;) {
     const listedJobs = [];
     for (let page = 1; ; page += 1) {
@@ -89,33 +107,40 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
       listedJobs.push(...some);
       if (!some.length || listedJobs.length >= Number(read?.total_count ?? 0)) break;
     }
-    const [archives, sign, smoke] = [JOB, SIGN_JOB, SMOKE_JOB].map(job => listedJobs.find(each => each?.name === job));
+    const [pack, sign, smoke] = [JOB, SIGN_JOB, SMOKE_JOB].map(job => listedJobs.find(each => each?.name === job));
     let waiting;
-    for (const [job, name] of [[archives, JOB], [sign, SIGN_JOB], [smoke, SMOKE_JOB]]) {
-      if (!job) return { found: false, reason: `the merge queue run ${run} of ${parent} has no ${name} job` };
+    let unlisted;
+    for (const [job, name] of [[pack, JOB], [sign, SIGN_JOB], [smoke, SMOKE_JOB]]) {
+      if (!job) { unlisted ??= name; continue; }
       if (job.status !== 'completed') { waiting ??= `${name} in the merge queue run ${run} of ${parent} was still ${job.status} at the deadline`; continue; }
       if (job.conclusion !== 'success') return { found: false, reason: `${name} in the merge queue run ${run} of ${parent} concluded ${job.conclusion}` };
     }
-    if (!waiting) { ended = { [JOB]: archives.completed_at, [SMOKE_JOB]: smoke.completed_at }; break; }
+    if (unlisted) {
+      // A job that needs another is listed only once that one ends (release-sign and release-smoke need release-archives): while
+      // the run goes on, it is still to come. Only a run that ended without it has none.
+      const { status } = (await api(`actions/runs/${run}`)) ?? {};
+      if (status === 'completed') return { found: false, reason: `the merge queue run ${run} of ${parent} has no ${unlisted} job` };
+      waiting ??= `${unlisted} in the merge queue run ${run} of ${parent} was not listed yet at the deadline (the run was ${status})`;
+    }
+    if (!waiting) { archives = pack; smoked = smoke.completed_at; break; }
+    // release-smoke smokes each cut in turn, the first cut first, and keeps each one's receipts as it passes: with release-archives
+    // and release-sign passed, this tree's receipts are taken as soon as the running smoke has kept them (made since it started),
+    // while it goes on to the run's other cuts.
+    if (!unlisted && pack.status === 'completed' && sign.status === 'completed' && smoke.status === 'in_progress' && smoke.started_at) {
+      const early = await keptBy(receiptName(tree), SMOKE_JOB, undefined, { from: smoke.started_at });
+      if (early.reason) return { found: false, reason: early.reason };
+      if (early.artifact) { receipt = early; archives = pack; break; }
+      waiting = `${SMOKE_JOB} in the merge queue run ${run} of ${parent} had kept no ${receiptName(tree)} yet at the deadline`;
+    }
     if (now() + every > deadline) return { found: false, reason: waiting };
     await wait(every);
   }
-  // The artifact `name` as `job` kept it: `{ artifact }`, or `{ reason }`.
-  const keptBy = async (name, job, missing) => {
-    const read = await api(`actions/runs/${run}/artifacts?name=${name}&per_page=10`);
-    const named = (Array.isArray(read?.artifacts) ? read.artifacts : []).filter(each => each?.name === name && each.expired === false);
-    if (!named.length) return { reason: missing };
-    if (named.length > 1) return { reason: `the merge queue run ${run} of ${parent} kept ${named.length} artifacts named ${name}` };
-    const [artifact] = named;
-    if (!(Date.parse(artifact.created_at) <= Date.parse(ended[job]))) return { reason: `${name} in the merge queue run ${run} of ${parent} was made at ${artifact.created_at}, not by ${job} (it ended at ${ended[job]})` };
-    return { artifact: { name, id: artifact.id } };
-  };
   // A run whose cut had another tree (a release tagged between the queue's cut and this one, or a cut on another day) kept another name.
-  const archives = await keptBy(artifactName(tree), JOB, `the merge queue run ${run} of ${parent} kept no ${artifactName(tree)}: its cut was another tree`);
-  if (!archives.artifact) return { found: false, reason: archives.reason };
-  const receipt = await keptBy(receiptName(tree), SMOKE_JOB, `the merge queue run ${run} of ${parent} kept no ${receiptName(tree)}`);
+  const packed = await keptBy(artifactName(tree), JOB, `the merge queue run ${run} of ${parent} kept no ${artifactName(tree)}: its cut was another tree`, { to: archives.completed_at });
+  if (!packed.artifact) return { found: false, reason: packed.reason };
+  receipt ??= await keptBy(receiptName(tree), SMOKE_JOB, `the merge queue run ${run} of ${parent} kept no ${receiptName(tree)}`, { to: smoked });
   if (!receipt.artifact) return { found: false, reason: receipt.reason };
-  return { found: true, run, ref: `refs/heads/${branch}`, artifact: archives.artifact, receipt: receipt.artifact };
+  return { found: true, run, ref: `refs/heads/${branch}`, artifact: packed.artifact, receipt: receipt.artifact };
 }
 
 /**

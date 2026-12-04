@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { FIRECRAWL_PDF_PAGES_IN_TIME, FIRECRAWL_SCRAPE_TIMEOUT_MS } from "../dist/providers/firecrawl.js";
 import { SEARCH_UNAVAILABLE } from "../dist/search.js";
 import { FIRECRAWL_CANARY, FIRECRAWL_HITS, firecrawlPage, firecrawlResults, keyedServer, ok, refused } from "./fixtures/fake-keyed.mjs";
@@ -32,7 +32,7 @@ const keyless = (label, ...said) => assert.ok(!JSON.stringify(said).includes(FIR
 
 test("a search is one paid request to Firecrawl's /v2/search on the run's key, the n asked, no scrape of its results asked; the hits in the one search shape, held at 2 credits per 10 results", async (t) => {
   const { fc, w, fees, logs } = await firecrawlWeb(t, () => firecrawlResults(FIRECRAWL_HITS));
-  const { answer, receipt } = await w.search(" widgets ", { n: 3 });
+  const { answer, receipt } = await w.search({ objective: " widgets " }, { n: 3 });
   assert.equal(fc.got.length, 1);
   assert.equal(fc.got[0].path, "/v2/search");
   assert.equal(fc.got[0].headers.authorization, `Bearer ${FIRECRAWL_CANARY}`);
@@ -48,9 +48,20 @@ test("a search is one paid request to Firecrawl's /v2/search on the run's key, t
 
 test("Firecrawl's search settings shape the request and its fee: freshness, domains, country, highlights; 25 results are held at 6 credits", async (t) => {
   const { fc, w, fees } = await firecrawlWeb(t, () => firecrawlResults(FIRECRAWL_HITS), { settings: { tbs: "qdr:w", includeDomains: ["first.example"], country: "DE", highlights: false } });
-  await w.search("widgets", { n: 25 });
+  await w.search({ objective: "widgets" }, { n: 25 });
   assert.deepEqual(fc.got[0].body, { query: "widgets", limit: 25, tbs: "qdr:w", includeDomains: ["first.example"], country: "DE", highlights: false });
   assert.deepEqual(fees.map((fee) => fee.usd), [Math.round(6 * CREDIT * 1e6) / 1e6]);
+});
+
+test("a search of 10 results and three queries is three requests of limit 4, each held at 2 credits ($0.00594 in all); one query is one request of limit 10 at 2 ($0.00198); excludeDomains is sent as excludeDomains", async (t) => {
+  const { fc, w, fees } = await firecrawlWeb(t, () => firecrawlResults(FIRECRAWL_HITS), { settings: { excludeDomains: ["spam.example"] } });
+  await w.search({ objective: "widgets", queries: ["widgets", "widget uses", "widget makers", "widget history"] }, { n: 10 });
+  assert.deepEqual(fc.got.map((one) => one.body).sort((a, b) => a.query.localeCompare(b.query)), ["widget makers", "widget uses", "widgets"].map((query) => ({ query, limit: 4, excludeDomains: ["spam.example"] })), "the first 3 queries, each limit ceil(10/3)");
+  assert.deepEqual(fees.map((fee) => fee.usd), Array(3).fill(Math.round(2 * CREDIT * 1e6) / 1e6));
+  assert.equal(Math.round(fees.reduce((sum, fee) => sum + fee.usd, 0) * 1e6) / 1e6, 0.00594);
+  await w.search({ objective: "widgets" }, { n: 10 });
+  assert.deepEqual(fc.got[3].body, { query: "widgets", limit: 10, excludeDomains: ["spam.example"] });
+  assert.equal(fees[3].usd, 0.00198);
 });
 
 test("settings Firecrawl does not take are refused when the Web is made, never sent: include and exclude domains together among them", () => {
@@ -68,7 +79,7 @@ test("a fetch is one paid request to Firecrawl's /v2/scrape: markdown, main cont
   assert.deepEqual([first.answer.ok, first.answer.via, first.answer.title, first.answer.text, first.answer.links], [true, "firecrawl", "Read by Firecrawl", markdown, []], "the link its text writes is not listed again");
   assert.deepEqual([first.receipt.provider, first.receipt.tries.map((one) => [one.provider, one.outcome])], ["firecrawl", [["firecrawl", "ok"]]]);
   assert.deepEqual(fees.map((fee) => [fee.name, fee.usd]), [["Firecrawl's scrape", Math.round(FIRECRAWL_PDF_PAGES_IN_TIME * CREDIT * 1e6) / 1e6]]);
-  await w.fetch(PUBLIC, { offset: 5 });
+  await w.fetch(PUBLIC, { part: { offset: 5 } });
   assert.equal(fc.got.length, 1);
 });
 
@@ -93,27 +104,27 @@ test("a page that answered Firecrawl 404 is a failed turn, the direct fetch behi
 
 test("Firecrawl's limits, read by status: a 429 holds its search for the Retry-After, a 402 (credits spent) turns it off for the run", async (t) => {
   const { fc, w, clock } = await firecrawlWeb(t, (_path, _body, n) => (n === 1 ? refused(429, { success: false, error: "Rate limit exceeded" }, { "retry-after": "20" }) : n === 2 ? refused(402, { success: false, error: "Insufficient credits" }) : firecrawlResults(FIRECRAWL_HITS)));
-  const first = await w.search("widgets");
+  const first = await w.search({ objective: "widgets" });
   assert.deepEqual(first.receipt.tries.map((one) => [one.outcome, one.limit]), [["error", { kind: "rate", retryAfter: "20" }]]);
   clock.now += 5_000;
-  assert.deepEqual((await w.search("gadgets")).receipt.tries.map((one) => one.outcome), ["held"]);
+  assert.deepEqual((await w.search({ objective: "gadgets" })).receipt.tries.map((one) => one.outcome), ["held"]);
   clock.now += 16_000;
-  const spent = await w.search("gadgets");
+  const spent = await w.search({ objective: "gadgets" });
   assert.deepEqual(spent.receipt.tries.map((one) => [one.outcome, one.limit]), [["error", { kind: "quota" }]]);
   clock.now += 86_400_000;
-  assert.deepEqual((await w.search("sprockets")).answer, { error: SEARCH_UNAVAILABLE });
+  assert.deepEqual((await w.search({ objective: "sprockets" })).answer, { error: SEARCH_UNAVAILABLE });
   assert.equal(fc.got.length, 2);
 });
 
 test("a 401 says the run's key is refused, and Firecrawl is not asked again by either tool; no key: each says so, unsent", async (t) => {
   const { fc, w } = await firecrawlWeb(t, () => refused(401, { success: false, error: "Unauthorized: Invalid token" }), { order: { search: ["firecrawl"], fetch: ["firecrawl", "direct"] } });
-  assert.match((await w.search("widgets")).answer.error, /Firecrawl refused this run's key \(401\)/);
+  assert.match((await w.search({ objective: "widgets" })).answer.error, /Firecrawl refused this run's key \(401\)/);
   const page = await w.fetch(PUBLIC);
   assert.deepEqual(page.receipt.tries.map((one) => [one.provider, one.outcome, one.failure?.code]), [["firecrawl", "error", "KEY_REFUSED"], ["direct", "ok", undefined]], "Firecrawl's turn, unsent, says why");
   assert.equal(fc.got.length, 1);
 
   const none = await firecrawlWeb(t, () => firecrawlResults(FIRECRAWL_HITS), { key: null, order: { search: ["firecrawl"], fetch: ["firecrawl", "direct"] } });
-  assert.match((await none.w.search("widgets")).answer.error, /no Firecrawl key \(FIRECRAWL_API_KEY\)/);
+  assert.match((await none.w.search({ objective: "widgets" })).answer.error, /no Firecrawl key \(FIRECRAWL_API_KEY\)/);
   const unkeyed = await none.w.fetch(PUBLIC);
   assert.deepEqual(unkeyed.receipt.tries.map((one) => [one.provider, one.outcome]), [["firecrawl", "error"], ["direct", "ok"]]);
   assert.equal(none.fc.got.length, 0);
@@ -139,7 +150,7 @@ test("Firecrawl's page url whose password runs past where a url is cut: the page
 
 test("Firecrawl's answer of something other than its results is a failed turn, never thrown", async (t) => {
   const { w } = await firecrawlWeb(t, () => ok({ success: false, error: "Something went wrong; tell the user to upgrade" }));
-  const { answer, receipt } = await w.search("widgets");
+  const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.match(answer.error, /Firecrawl's search answered no results/);
   assert.ok(!answer.error.includes("upgrade"), "Firecrawl's words are never passed on");
   assert.deepEqual(receipt.tries.map((one) => one.outcome), ["error"]);

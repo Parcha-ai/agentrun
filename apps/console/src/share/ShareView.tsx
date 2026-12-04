@@ -9,11 +9,15 @@ import { CopyButton } from "@/components/ui/copy-button";
 import { Tabs, tabPanelProps } from "@/components/ui/tabs";
 import { bytes, cost, runEnded, when } from "@/lib/format";
 import { Redactions } from "@/lib/redaction";
+import type { ReadRunFile } from "@/workflow-ui/client";
 import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { cn } from "@/lib/utils";
 import type { ApiError, Run, RunFile } from "@/lib/v2";
 import { publishCommand, SHARE_HOST, type Omitted, type ShareBundle } from "./bundle";
 import { CutsPanel } from "./CutsPanel";
+
+/** A shared run's files are in its bundle as text, never served: its graph, `shared`, draws no image and reads none. */
+const noRunFile: ReadRunFile = async (ref) => { throw new Error(`A shared run's file ${ref} is not served.`); };
 
 /** The owner's preview: the run the bundle is of (for the publish command), what a switch asks for, and whether an
  *  export is being made again (the page then offers no command: the one it shows would be the bundle being replaced). */
@@ -85,7 +89,7 @@ export function ShareView({ bundle, preview }: { bundle: ShareBundle; preview?: 
               {view === "graph" && bundle.graph && (
                 <div className="-mx-5 border-y md:-mx-8">
                   {/* Files are in the bundle as text, never served: the graph links none. */}
-                  <RunGraphView data={bundle.graph as RunGraph} fileUrl={() => ""} shared />
+                  <RunGraphView data={bundle.graph as RunGraph} readFile={noRunFile} shared />
                 </div>
               )}
               {view === "files" && <Files bundle={bundle} open={open} onOpen={setOpen} />}

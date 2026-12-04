@@ -54,7 +54,7 @@ test('a gate job checks the tag and its CI run before anything else starts', () 
 // Every job a job waits for, and every job those wait for.
 const upstream = (name, seen = new Set()) => { for (const dep of needs(name)) if (!seen.has(dep)) { seen.add(dep); upstream(dep, seen); } return seen; };
 
-test('every job but the verify job starts after the gate, and the jobs npm-release holds all wait for both at the same moment, so one approval covers them', () => {
+test('every job but the verify job starts after the gate; publish and box wait for both at the same moment, so one approval covers them; pypi asks once its build and smoke pass', () => {
   for (const name of Object.keys(jobs).filter(name => !['gate', 'verify'].includes(name))) assert.ok(upstream(name).has('gate'), `${name} runs after the gate`);
   const held = Object.keys(jobs).filter(name => jobs[name].environment === 'npm-release').sort();
   assert.deepEqual(held, ['box', 'publish', 'pypi'], 'the jobs that publish or read the release environment\'s secret');
@@ -63,8 +63,36 @@ test('every job but the verify job starts after the gate, and the jobs npm-relea
   assert.equal(jobs.verify.environment, undefined);
   assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read' }, 'it reads; nothing it runs before the gate passes can write');
   assert.ok(!JSON.stringify(jobs.verify).includes('secrets.'), 'and it reads no secret');
-  for (const name of held) assert.deepEqual(needs(name).sort(), ['gate', 'verify'], `${name} waits for the gate and the verify job, and nothing else, so it asks for approval with the others`);
+  for (const name of ['box', 'publish']) assert.deepEqual(needs(name).sort(), ['gate', 'verify'], `${name} waits for the gate and the verify job, and nothing else, so it asks for approval with the other`);
   for (const name of Object.keys(jobs)) if (upstream(name).has('verify')) assert.ok(upstream(name).has('gate'), `${name}, after the verify job, is after the gate too`);
+  assert.deepEqual(needs('pypi').sort(), ['pypi-build', 'pypi-smoke'], 'pypi asks once the archives are built, checked and smoked');
+  assert.deepEqual(needs('pypi-build').sort(), ['gate', 'verify'], 'its probes come after the verify job\'s wait for every older release\'s pypi');
+  assert.deepEqual(needs('pypi-smoke'), ['pypi-build']);
+});
+
+// The Python release in three jobs (python-release.test.mjs runs their steps): nothing from PyPI runs beside an OIDC token,
+// which the npm trusted publishers would take as well as PyPI's (they name the same repository, workflow and environment).
+test('only publish and pypi hold id-token; pypi runs no Python, no pip and no checkout; every pip install is hash-checked; pypi keeps the watchdog\'s name', () => {
+  const minting = Object.keys(jobs).filter(name => jobs[name].permissions?.['id-token'] === 'write').sort();
+  assert.deepEqual(minting, ['publish', 'pypi'], 'the two jobs that publish by trusted publishing, and no other');
+  assert.equal(workflow.permissions?.['id-token'], undefined, 'not granted to every job from the top');
+  const { pypi } = jobs;
+  assert.deepEqual(pypi.permissions, { 'id-token': 'write' }, 'the token and nothing else, not even contents');
+  for (const step of pypi.steps) {
+    assert.doesNotMatch(step.uses ?? '', /^actions\/(checkout|setup-python|setup-node)@/, `${step.name ?? step.uses}: pypi checks nothing out and sets up no Python or Node`);
+    assert.doesNotMatch(step.run ?? '', /(?<![\w-])(pip3?|python3?|node|npm|npx|pnpm|uv|uvx)(?![\w-])/, `${step.name ?? step.uses}: pypi runs no Python, pip or Node`);
+  }
+  assert.deepEqual(pypi.steps.filter(step => step.uses).map(step => step.uses.split('@')[0]), ['actions/download-artifact', 'pypa/gh-action-pypi-publish', 'pypa/gh-action-pypi-publish'], 'the build\'s archives, and the publish action alone beside the token');
+  pinned(pypi.steps);
+  const installs = Object.entries(jobs).flatMap(([name, job]) => (job.steps ?? []).flatMap(step => (step.run ?? '').split('\n').filter(line => /\bpip3? install\b/.test(line)).map(line => `${name}: ${line.trim()}`)));
+  assert.ok(installs.length > 0, 'pypi-build installs its tools');
+  assert.deepEqual(installs.filter(line => !/ --require-hashes\b/.test(line)), [], 'every pip install checks each file by its hash');
+  assert.deepEqual(jobs['pypi-smoke'].permissions, {}, 'the smoke holds no permission');
+  assert.ok(!jobs['pypi-smoke'].steps.some(step => /^actions\/checkout@/.test(step.uses ?? '')), 'and checks nothing out: it runs the script pypi-build kept');
+  assert.deepEqual(jobs['pypi-build'].permissions, { contents: 'read' });
+  const watch = jobs['pypi-watchdog'].steps.find(step => step.id === 'watch');
+  assert.match(watch.run, /select\(\.name == "pypi"\)/, 'the watchdog watches the job named pypi');
+  assert.equal(pypi.environment, 'npm-release', 'and that is the job the approval holds');
 });
 
 // The jobs a workflow's OIDC token is in: each can publish as the release (npm's and PyPI's trusted publishers).
@@ -106,7 +134,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 // beside the other packages under a holding tag nobody installs from, and the next step moves its own tag to it.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
-  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
   assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
   assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
@@ -152,7 +180,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(launcher, /^ *echo "The launcher \$1 went out under \$tag\."$/m);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
-  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install box image image-release chart chart-public');
+  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke box image image-release chart chart-public');
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {
@@ -337,7 +365,7 @@ test('the archives are built, checked and verified by one composite action, its 
   for (const step of archives.runs.steps.filter(step => step.run)) assert.equal(step.shell, 'bash', 'a composite step names its shell');
   const order = [
     /^node scripts\/changes\.mjs --fold "\$\{RELEASE_VERSION#v\}"$/,
-    /^node scripts\/release-prebuilt\.mjs --wait-minutes 3$/,
+    /^node scripts\/release-prebuilt\.mjs --wait-minutes 6$/,
     /^actions\/download-artifact@[0-9a-f]{40}$/,
     /^node scripts\/release-prebuilt\.mjs --trust "\$RUNNER_TEMP\/queue-receipts"$/,
     /^rm -rf \.release$/,
@@ -374,7 +402,7 @@ test('before anything is built, the action looks for the queue\'s archives and r
   assert.deepEqual(archives.inputs['find-prebuilt'], { description: archives.inputs['find-prebuilt'].description, required: false, default: 'false' });
   assert.deepEqual(archives.inputs['github-token'], { description: archives.inputs['github-token'].description, required: false, default: '' });
   assert.equal(archives.outputs['queue-verified'].value, "${{ steps.trust.outputs.trusted == 'true' }}", 'the caller\'s preflight knows there is no build to repack');
-  const find = archives.runs.steps[archiveStep(/--wait-minutes 3$/)];
+  const find = archives.runs.steps[archiveStep(/--wait-minutes 6$/)];
   assert.equal(find.id, 'find');
   assert.equal(find.if, "inputs.find-prebuilt == 'true'", 'only where the caller asks: the merge queue\'s own jobs never look');
   assert.equal(find.env.GH_TOKEN, '${{ inputs.github-token }}');
@@ -499,17 +527,17 @@ test('release-sign signs every archive, packed.json and the tree of each cut, as
   assert.equal(job.if, "needs.release-archives.outputs.tree != ''", 'no cut, nothing to sign');
   assert.equal(job['runs-on'], 'ubuntu-latest', '--deny-self-hosted-runners: a GitHub-hosted runner');
   // No checkout, no setup, no run step: nothing of the repository's or the registry's runs beside the OIDC token.
-  assert.deepEqual(job.steps.map(step => step.uses?.replace(/@.*$/, '') ?? `run ${step.run}`), ['actions/download-artifact', 'actions/attest-build-provenance', 'actions/download-artifact', 'actions/attest-build-provenance']);
+  assert.deepEqual(job.steps.map(step => step.uses?.replace(/@.*$/, '') ?? `run ${step.run}`), ['actions/download-artifact', 'actions/attest-build-provenance', 'actions/download-artifact', 'actions/attest-build-provenance', 'actions/download-artifact', 'actions/attest-build-provenance']);
   pinned(job.steps);
   assert.equal(job.steps[1].uses, 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8', 'v4.2.2');
-  for (const [at, id, dir, when] of [[0, 'archives-id', 'archives', undefined], [2, 'alone-archives-id', 'alone-archives', "needs.release-archives.outputs.alone-tree != ''"]]) {
+  for (const [at, id, dir, when] of [[0, 'archives-id', 'archives', undefined], [2, 'alone-archives-id', 'alone-archives', "needs.release-archives.outputs.alone-tree != ''"], [4, 'after-archives-id', 'after-archives', "needs.release-archives.outputs.after-tree != ''"]]) {
     assert.deepEqual(job.steps[at].with, { 'artifact-ids': `\${{ needs.release-archives.outputs.${id} }}`, 'merge-multiple': true, path: dir }, 'by id: an upload over it after release-archives ended is another artifact, and the download fails');
     assert.deepEqual(job.steps[at + 1].with, { 'subject-path': `${dir}/packages/*.tgz\n${dir}/packed.json\n${dir}/tree\n` }, 'what release-prebuilt.mjs checks the signature of');
     for (const step of [job.steps[at], job.steps[at + 1]]) assert.equal(step.if, when);
   }
   const keeps = queue.jobs[JOB].steps.filter(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
-  assert.deepEqual(keeps.map(step => step.id), ['keep', 'keep-alone']);
-  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}' });
+  assert.deepEqual(keeps.map(step => step.id), ['keep', 'keep-alone', 'keep-after']);
+  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', previous: '${{ steps.cut.outputs.previous }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'after-tree': '${{ steps.after.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}', 'after-archives-id': '${{ steps.keep-after.outputs.artifact-id }}' });
 });
 const what = step => step.uses ? `uses ${step.uses.replace(/@.*$/, '')}${step.with?.stage ? ` ${step.with.stage}` : ''}` : `run ${step.run.trim().split('\n').at(-1)}`;
 
@@ -531,6 +559,10 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
     'uses ./.github/actions/release-archives pack',
     'uses actions/upload-artifact',
     'run node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run git clean -ffdxq',
+    'uses ./.github/actions/release-archives pack',
+    'uses actions/upload-artifact',
+    'run node scripts/release-cut.mjs --local --after --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
     'run git clean -ffdxq',
     'uses ./.github/actions/release-archives pack',
     'uses actions/upload-artifact',
@@ -572,6 +604,26 @@ test('the merge queue also packs the cut that releases each commit before its ow
   assert.deepEqual(steps[uploads[1]].with, { ...steps[uploads[0]].with, name: 'release-archives-${{ steps.alone.outputs.tree }}' });
 });
 
+// beta.177: the commits before it were on main, unreleased, when the queue cut it, and release-cut.yml released them together first.
+test('the merge queue also packs the cut that releases the commits before it together first, on the first cut\'s release, from a clean tree', () => {
+  const { steps } = queue.jobs['release-archives'];
+  const builds = steps.flatMap((step, index) => (step.uses === './.github/actions/release-archives' ? [index] : []));
+  const uploads = steps.flatMap((step, index) => (/^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') ? [index] : []));
+  const after = steps.findIndex(step => step.id === 'after');
+  assert.equal(steps[after].run, 'node scripts/release-cut.mjs --local --after --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"');
+  assert.equal(steps[after].if, "steps.cut.outputs.skip != 'true'", 'nothing to release, nothing to cut again');
+  assert.deepEqual(steps[after].env, { CUT_DATE: '${{ steps.date.outputs.date }}', PREVIOUS: '${{ steps.cut.outputs.previous }}' }, 'the tags the alone cut made go first: on the first cut\'s release');
+  assert.ok(after > uploads[1], 'after the alone cut is kept');
+  const checkout = after + 1;
+  assert.equal(steps[checkout].run, 'git checkout -q --force --detach "$RELEASE_TAG"\ngit clean -ffdxq\n');
+  assert.equal(steps[checkout].env.RELEASE_TAG, '${{ steps.after.outputs.tag }}');
+  assert.deepEqual([builds[2], uploads[2]], [after + 2, after + 3]);
+  for (const index of [checkout, builds[2], uploads[2]]) assert.equal(steps[index].if, "steps.after.outputs.tag != ''", 'only when the third cut cut something');
+  assert.deepEqual(steps[builds[2]].with, { version: '${{ steps.after.outputs.tag }}', stage: 'pack' });
+  assert.equal(steps[uploads[2]].id, 'keep-after');
+  assert.deepEqual(steps[uploads[2]].with, { ...steps[uploads[0]].with, name: 'release-archives-${{ steps.after.outputs.tree }}' });
+});
+
 test('the merge queue smokes those archives in a job of its own, after they are kept, and keeps its receipts alone', () => {
   const job = queue.jobs[SMOKE_JOB];
   assert.equal(SMOKE_JOB, 'release-smoke');
@@ -583,22 +635,28 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     'uses actions/checkout',
     'uses actions/setup-node',
     `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
-    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
     'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
     'uses actions/download-artifact',
     'uses ./.github/actions/release-archives smoke',
     'uses actions/upload-artifact',
-    'run node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
+    'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
+    'uses actions/download-artifact',
+    'uses ./.github/actions/release-archives smoke',
+    'uses actions/upload-artifact',
+    'run node scripts/release-cut.mjs --local --after --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
     'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
     'uses actions/download-artifact',
     'uses ./.github/actions/release-archives smoke',
     'uses actions/upload-artifact',
   ]);
   pinned(steps.filter(step => /^actions\/(?:download|upload)-artifact@/.test(step.uses ?? '')));
-  for (const [first, tree, tag, cut, id] of [[0, 'tree', 'steps.cut.outputs.tag', 3, 'archives-id'], [8, 'alone-tree', 'steps.alone.outputs.tag', 8, 'alone-archives-id']]) {
-    const at = index => steps[first === 0 ? index : index + 5];
-    const when = first === 0 ? undefined : "needs.release-archives.outputs.alone-tree != ''";
+  for (const [first, tree, tag, cut, id] of [[0, 'tree', 'steps.cut.outputs.tag', 3, 'archives-id'], [8, 'alone-tree', 'steps.alone.outputs.tag', 8, 'alone-archives-id'], [13, 'after-tree', 'steps.after.outputs.tag', 13, 'after-archives-id']]) {
+    const at = index => steps[first === 0 ? index : index + first - 3];
+    const when = first === 0 ? undefined : `needs.release-archives.outputs.${tree} != ''`;
     assert.equal(steps[cut].env.CUT_DATE, '${{ needs.release-archives.outputs.date }}', 'cut on the day release-archives cut it');
+    assert.equal(steps[cut].env.PREVIOUS, '${{ needs.release-archives.outputs.previous }}', 'and on the release it cut it on, though one was tagged since');
     assert.equal(at(4).env.PACKED_TREE, `\${{ needs.release-archives.outputs.${tree} }}`, 'the tree release-archives packed, or the job stops');
     assert.equal(at(4).env.RELEASE_TAG, `\${{ ${tag} }}`);
     assert.deepEqual(at(5).with, { 'artifact-ids': `\${{ needs.release-archives.outputs.${id} }}`, 'merge-multiple': true, path: '.release' }, 'the archives as release-archives kept them: by id');
@@ -608,6 +666,9 @@ test('the merge queue smokes those archives in a job of its own, after they are 
   }
   assert.equal(steps[8].if, "needs.release-archives.outputs.alone-tree != ''");
   assert.match(steps[9].run, /^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n/, 'a clean tree for the second cut');
+  assert.equal(steps[13].if, "needs.release-archives.outputs.after-tree != ''");
+  assert.equal(steps[13].id, 'after');
+  assert.match(steps[14].run, /^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n/, 'a clean tree for the third cut');
 });
 
 test('the GitHub release is published once every publish job passed, from the folded changelog, by the only job that may write the repository', () => {
@@ -733,7 +794,7 @@ test('the release artifacts leave out the unpacked source export: after the expo
     workflow.jobs.verify.steps.find(step => step.with?.name === 'release-verified'),
     ...queue.jobs['release-archives'].steps.filter(step => /^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '')),
   ];
-  assert.equal(uploads.length, 3, 'the verified archives, and the queue\'s archives of each cut');
+  assert.equal(uploads.length, 4, 'the verified archives, and the queue\'s archives of each cut');
   for (const step of uploads) assert.equal(step.with.path, KEPT_RELEASE, step.name);
   const source = file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
   const verifySource = source('scripts/verify-source.mjs');

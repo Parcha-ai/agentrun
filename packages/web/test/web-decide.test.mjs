@@ -1,12 +1,14 @@
-// The classifier step between a provider's answer and the model (decide/): a decider given to createWeb sifts a
-// search's results and judges a fetched part in passages, and every call's receipt carries the decision's record. The
+// The classifier step between a provider's answer and the model (decide/): a decider given to createWeb (judge.decider)
+// sifts a search's results and finds what a fetch's objective asks for, and every call's receipt carries the
+// decision's record. The
 // decider here is deciderFrom over a fake DecisionProvider that records each request and answers as a test says; the
 // search and fetch are Parallel's fake and the network a table (fixtures/web-runs.mjs). No socket leaves the machine.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { deciderFrom, judgePart, judgeRequest, LEFT_OUT, passagesOf, PaidRefused, QUESTIONS_PER_REQUEST, REQUESTS_AT_ONCE, searchText, siftRequest, siftSearch, STATE_BUDGET_BYTES, TEXT_CAP, THRESHOLD, webFetchText } from "../dist/index.js";
+import { PaidRefused, searchText, webFetchText } from "../dist/index.js";
+import { deciderFrom, judgeRequest, passagesOf, QUESTIONS_PER_REQUEST, REQUESTS_AT_ONCE, siftRequest, siftSearch, STATE_BUDGET_BYTES, TEXT_CAP, THRESHOLD } from "../dist/server.js";
 import fakeParallel from "./fixtures/faux-parallel.mjs";
 import { fakeWeb, PUBLIC } from "./fixtures/web-runs.mjs";
 
@@ -66,12 +68,12 @@ test("the sift and judge requests are pinned: one noul per result or passage in 
 
 test("deciderFrom asks one request a search: the sift request, the step's deadline and signal, and an id the same request always has", async () => {
   const { asked, provider } = fakeProvider();
-  const web = fakeWeb({ decider: priced(provider), bounds: { decideMs: 4_000 } });
-  await web.search("widgets delaware", { n: 4, task: TASK });
-  await web.search("widgets delaware", { n: 4, task: TASK });
+  const web = fakeWeb({ judge: { decider: priced(provider) }, bounds: { decideMs: 4_000 } });
+  await web.search({ objective: "widgets delaware" }, { n: 4, task: TASK });
+  await web.search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.equal(asked.length, 2);
   const [{ request, ctx }, again] = asked;
-  const { answer } = await fakeWeb().search("widgets delaware", { n: 4 });
+  const { answer } = await fakeWeb().search({ objective: "widgets delaware" }, { n: 4 });
   assert.deepEqual(request, siftRequest("widgets delaware", answer.results, TASK), "the provider's results, as the model would read them");
   assert.equal(ctx.deadlineMs, 4_000);
   assert.ok(ctx.signal instanceof AbortSignal && !ctx.signal.aborted);
@@ -82,7 +84,7 @@ test("deciderFrom asks one request a search: the sift request, the step's deadli
 test("a sift keeps what the decider scores as needed and drops at the threshold: the kept results in order, a line saying so, and the record naming each dropped URL", async () => {
   assert.equal(THRESHOLD, 0.8);
   const { provider } = fakeProvider({ r1: 0.9, r2: 0.05, r3: 0.2, r4: 0.21 });
-  const { answer, receipt } = await fakeWeb({ decider: priced(provider) }).search("widgets delaware", { n: 4, task: TASK });
+  const { answer, receipt } = await fakeWeb({ judge: { drop: true, decider: priced(provider)  }}).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.deepEqual(answer.results.map((hit) => hit.url), [URLS[0], URLS[3]]);
   assert.equal(answer.sift, "fake kept 2 of 4 results");
   assert.ok(searchText(answer).includes(`"sift":"fake kept 2 of 4 results"`), "the model reads it");
@@ -112,59 +114,17 @@ test("the decider gives scores, not decisions: each verdict is the provider's p,
   assert.deepEqual(got.verdicts, [0.9, null]);
 });
 
-test("a fetched part is judged in passages: the kept passages in order, LEFT_OUT where any were dropped, the part's place in the page unchanged", async () => {
-  const { asked, provider } = fakeProvider({ p1: 0.9, p2: 0.01, p3: 0.7 });
-  const web = fakeWeb({ decider: priced(provider), send: { parallel: longPages } });
-  const { answer, receipt } = await web.fetch(PUBLIC, { task: TASK });
-  assert.deepEqual(asked[0].request, judgeRequest(PUBLIC, TASK, [A, B, C]));
-  assert.equal(answer.text, `${A}${LEFT_OUT}${C}`);
-  assert.equal(answer.chars, LONG.length, "chars, offset and next_offset name the part read");
-  assert.equal(answer.sift, "fake kept 2 of 3 passages of this part; … marks a passage left out");
-  assert.ok(webFetchText(answer).includes(answer.sift));
-  assert.deepEqual({ ...receipt.classifier, latency_ms: 0 }, {
-    provider: "fake", op: "fetch", ran: true, items: { in: 3, kept: 2 },
-    dropped: [{ id: "p2", score: 0.01, reason: "needed p=0.01 <= 0.2", at: [A.length, A.length + B.length] }],
-    model: "fake-1", temperature_sent: null, temperature_applied: false, tokens: { in: 100, out: 4, basis: "reported" }, latency_ms: 0, cost: { usd: 0.0001, basis: "estimate" },
-    requests: 1, questions_sha256: [sha256(JSON.stringify(judgeRequest(PUBLIC, TASK, [A, B, C]).questions))],
-    scored: [{ id: "p1", score: 0.9, at: [0, A.length] }, { id: "p2", score: 0.01, at: [A.length, A.length + B.length] }, { id: "p3", score: 0.7, at: [A.length + B.length, LONG.length] }],
-  });
-  await web.fetch(PUBLIC, { task: TASK });
-  assert.equal(asked.length, 2, "each call is judged, one the run's pages answer too");
-});
-
-test("a markdown part judged in passages lists again the links only its left-out passages wrote: none is lost from both text and links", async () => {
-  // Three passages, each writing its own link; the middle one is left out.
-  const linked = (letter, n) => `${letter.repeat(560)} [${letter}](https://${letter}.example/${n})\n\n`;
-  const content = `${linked("a", 1)}${linked("b", 2)}${linked("c", 3).trimEnd()}`;
-  const { provider } = fakeProvider({ p1: 0.9, p2: 0.01, p3: 0.7 });
-  const web = fakeWeb({ decider: priced(provider), send: { parallel: pagesOf(content) } });
-  const { answer } = await web.fetch(PUBLIC, { task: TASK });
-  assert.ok(answer.text.includes(LEFT_OUT) && !answer.text.includes("https://b.example/2"), "the middle passage is left out");
-  assert.deepEqual(answer.links, ["https://b.example/2"], "its link is listed; the kept passages' links are in the text");
-  const unjudged = await fakeWeb({ send: { parallel: pagesOf(content) } }).fetch(PUBLIC, {});
-  assert.deepEqual(unjudged.answer.links, [], "with no passage left out, every link is in the text");
-});
-
 test("a markdown page longer than a read keeps: a link written past the read's cut is still listed with its first part", async () => {
   const content = `[e](https://early.example/0)\n\n${"word ".repeat(210_000)}\n\n[late](https://late.example/z)`;
   assert.ok(content.length > 1_000_000, "past the read's 1,000,000 characters");
-  const { answer } = await fakeWeb({ send: { parallel: pagesOf(content) } }).fetch(PUBLIC, { maxChars: 1_000 });
+  const { answer } = await fakeWeb({ send: { parallel: pagesOf(content) } }).fetch(PUBLIC, { part: { maxChars: 1_000 } });
   assert.ok(answer.text.includes("https://early.example/0"), "the first part writes the early link");
   assert.deepEqual(answer.links, ["https://late.example/z"], "the link past the cut is listed, as the read held it");
 });
 
-test("a dropped passage's place counts from the page's start, not the part's", async () => {
-  const { provider } = fakeProvider({ p1: 0.01 });
-  const web = fakeWeb({ decider: priced(provider), send: { parallel: longPages } });
-  const { answer, receipt } = await web.fetch(PUBLIC, { task: TASK, offset: A.length, maxChars: 600 });
-  assert.equal(answer.text, "");
-  assert.equal(answer.sift, `fake kept 0 of 1 passages of this part; … marks a passage left out`);
-  assert.deepEqual(receipt.classifier.dropped.map((d) => d.at), [[A.length, A.length + answer.chars]]);
-});
-
-test("a fetch with no task is not judged: the part whole, no sift field, and a record that says why", async () => {
+test("a fetch that asks for a part is not judged: the part whole, no sift field, and a record that says why", async () => {
   const { asked, provider } = fakeProvider();
-  const { answer, receipt } = await fakeWeb({ decider: priced(provider), send: { parallel: longPages } }).fetch(PUBLIC);
+  const { answer, receipt } = await fakeWeb({ judge: { decider: priced(provider) }, send: { parallel: longPages } }).fetch(PUBLIC);
   assert.equal(asked.length, 0);
   assert.equal(answer.text, LONG);
   assert.equal(Object.hasOwn(answer, "sift"), false, `no sift field; got ${JSON.stringify(answer.sift)}`);
@@ -180,30 +140,30 @@ test("a search is sifted before it is fitted: the fit sees only the kept results
     const results = Array.from({ length: 25 }, (_, i) => ({ url: `https://wide.example/${i + 1}`, title: `Result ${i + 1}`, publish_date: null, excerpts: [quoted] }));
     return new Response(JSON.stringify({ search_id: "s", results, warnings: null, usage: [], session_id: "s" }), { status: 200, headers: { "content-type": "application/json" } });
   };
-  const unsifted = await fakeWeb({ send: { parallel: wide } }).search("widgets", { n: 25 });
+  const unsifted = await fakeWeb({ send: { parallel: wide } }).search({ objective: "widgets" }, { n: 25 });
   assert.ok(unsifted.answer.omitted > 0, "too wide to fit unsifted");
   const { provider } = fakeProvider(Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`r${i + 1}`, i % 2 ? 0.01 : 0.9])));
-  const { answer, receipt } = await fakeWeb({ decider: priced(provider), send: { parallel: wide } }).search("widgets", { n: 25, task: TASK });
+  const { answer, receipt } = await fakeWeb({ judge: { drop: true, decider: priced(provider) }, send: { parallel: wide } }).search({ objective: "widgets" }, { n: 25, task: TASK });
   assert.deepEqual([answer.results.length, answer.omitted, receipt.classifier.items], [13, undefined, { in: 25, kept: 13 }]);
   assert.equal(answer.sift, "fake kept 13 of 25 results");
 });
 
 test("nothing to sift is not sifted: an error, a failed page, a refused part; the record says it was skipped", async () => {
   const { asked, provider } = fakeProvider();
-  const web = fakeWeb({ decider: priced(provider) });
-  const empty = await web.search("   ", { task: TASK });
+  const web = fakeWeb({ judge: { decider: priced(provider)  }});
+  const empty = await web.search({ objective: "   " }, { task: TASK });
   assert.deepEqual(empty.answer, { error: "web_search needs an objective" });
   assert.deepEqual([empty.receipt.classifier.ran, empty.receipt.classifier.skipped], [false, "no results"]);
-  const refused = await web.fetch("http://evil.example/", { task: TASK });
+  const refused = await web.fetch("http://evil.example/", { find: TASK });
   assert.equal(refused.answer.sift, undefined);
   assert.deepEqual([refused.receipt.classifier.ran, refused.receipt.classifier.skipped], [false, "no page"]);
-  const bad = await web.fetch(PUBLIC, { task: TASK, maxChars: 10 });
+  const bad = await web.fetch(PUBLIC, { find: TASK, fallback: { maxChars: 10 } });
   assert.deepEqual([bad.receipt.classifier.ran, bad.receipt.classifier.skipped], [false, "no page"]);
   assert.equal(asked.length, 0);
 });
 
 test("a decider that fails never passes the results through silently: they come unsifted, the model reads that the sift did not run, the record names the error and its cost", async () => {
-  const plain = await fakeWeb().search("widgets delaware", { n: 4 });
+  const plain = await fakeWeb().search({ objective: "widgets delaware" }, { n: 4 });
   const cases = [
     [Object.assign(new Error("Jev returned HTTP 503 after the request was sent"), { code: "outcome_unknown", costUsd: null }), "outcome_unknown", { usd: null, basis: "unknown" }],
     [Object.assign(new Error("Parallel answered late"), { code: "outcome_unknown", costUsd: 0.001, costBasis: "estimate" }), "outcome_unknown", { usd: 0.001, basis: "estimate" }],
@@ -212,7 +172,7 @@ test("a decider that fails never passes the results through silently: they come 
   ];
   for (const [error, code, cost] of cases) {
     const { provider } = fakeProvider({}, { fail: async () => { throw error; } });
-    const { answer, receipt } = await fakeWeb({ decider: priced(provider) }).search("widgets delaware", { n: 4, task: TASK });
+    const { answer, receipt } = await fakeWeb({ judge: { decider: priced(provider)  }}).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
     assert.deepEqual(answer, { ...plain.answer, sift: `not run (${code}); these results are unsifted` });
     const record = receipt.classifier;
     assert.deepEqual([record.ran, record.items, record.dropped, record.error, record.cost], [false, { in: 4, kept: 4 }, [], { code, message: error.message }, cost], code);
@@ -223,7 +183,7 @@ test("a decider past the step's deadline is cut there: the results unsifted, the
   let seen;
   const { provider } = fakeProvider({}, { fail: (ctx) => { seen = ctx; return new Promise(() => {}); } });
   const started = performance.now();
-  const { answer, receipt } = await fakeWeb({ decider: priced(provider), bounds: { decideMs: 60 } }).search("widgets delaware", { n: 4 });
+  const { answer, receipt } = await fakeWeb({ judge: { decider: priced(provider) }, bounds: { decideMs: 60 } }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.ok(performance.now() - started < 2_000, "cut at its deadline, though the decider never answers");
   assert.equal(seen.signal.aborted, true, "the decider's signal ends at the deadline");
   assert.equal(answer.results.length, 4);
@@ -234,26 +194,26 @@ test("a decider past the step's deadline is cut there: the results unsifted, the
 test("the caller's stop ends the decider too: aborted, unsifted", async () => {
   const stop = new AbortController();
   const { provider } = fakeProvider({}, { fail: () => (stop.abort(), new Promise(() => {})) });
-  const { answer, receipt } = await fakeWeb({ decider: priced(provider) }).search("widgets delaware", { n: 4, signal: stop.signal });
+  const { answer, receipt } = await fakeWeb({ judge: { decider: priced(provider)  }}).search({ objective: "widgets delaware" }, { n: 4, signal: stop.signal });
   assert.equal(answer.results.length, 4);
   assert.equal(receipt.classifier.error.code, "aborted");
 });
 
 test("a refused question keeps its item unjudged; every question refused, or an answer that is no noul, and the sift did not run, at the cost the provider gave", async () => {
   const some = fakeProvider({ r1: { type: "refusal" }, r2: 0.01 });
-  const partly = await fakeWeb({ decider: priced(some.provider) }).search("widgets delaware", { n: 2 });
+  const partly = await fakeWeb({ judge: { drop: true, decider: priced(some.provider)  }}).search({ objective: "widgets delaware" }, { n: 2 });
   assert.deepEqual(partly.answer.results.map((hit) => hit.url), [URLS[0]]);
   assert.equal(partly.receipt.classifier.ran, true);
 
   const all = fakeProvider({ r1: { type: "refusal" }, r2: { type: "refusal" } });
-  const refused = await fakeWeb({ decider: priced(all.provider) }).search("widgets delaware", { n: 2 });
+  const refused = await fakeWeb({ judge: { drop: true, decider: priced(all.provider)  }}).search({ objective: "widgets delaware" }, { n: 2 });
   assert.equal(refused.answer.sift, "not run (refused); these results are unsifted");
   assert.deepEqual(refused.receipt.classifier.cost, { usd: 0.0001, basis: "estimate" });
 
   for (const odd of [{ type: "noul", noul: 1.5 }, { type: "choice", choice: "yes" }, undefined]) {
     const { provider } = fakeProvider({ r1: 0.9 });
     const wrong = { ...provider, decide: async (request, ctx) => { const out = await provider.decide(request, ctx); return { ...out, answers: { ...out.answers, r2: odd } }; } };
-    const { answer, receipt } = await fakeWeb({ decider: priced(wrong) }).search("widgets delaware", { n: 2 });
+    const { answer, receipt } = await fakeWeb({ judge: { drop: true, decider: priced(wrong)  }}).search({ objective: "widgets delaware" }, { n: 2 });
     assert.equal(answer.results.length, 2);
     assert.deepEqual([receipt.classifier.error.code, receipt.classifier.cost], ["invalid_response", { usd: 0.0001, basis: "estimate" }], JSON.stringify(odd));
   }
@@ -261,30 +221,30 @@ test("a refused question keeps its item unjudged; every question refused, or an 
 
 test("tokens are the provider's when it reports them, else counted on the request when a counter is given, else none", async () => {
   const unreported = fakeProvider({}, { usage: null });
-  const counted = await fakeWeb({ decider: priced(unreported.provider, { count: (text) => text.length }) }).search("widgets delaware", { n: 2 });
+  const counted = await fakeWeb({ judge: { decider: priced(unreported.provider, { count: (text) => text.length })  }}).search({ objective: "widgets delaware" }, { n: 2 });
   const { request } = unreported.asked[0];
   assert.deepEqual(counted.receipt.classifier.tokens, { in: JSON.stringify({ state: request.state, questions: request.questions }).length, out: null, basis: "counted" });
-  const none = await fakeWeb({ decider: priced(fakeProvider({}, { usage: null }).provider) }).search("widgets delaware", { n: 2 });
+  const none = await fakeWeb({ judge: { decider: priced(fakeProvider({}, { usage: null }).provider)  }}).search({ objective: "widgets delaware" }, { n: 2 });
   assert.equal(none.receipt.classifier.tokens, null);
 });
 
 test("the temperature a provider sent, and whether it was applied, are the record's: none said is none sent; a failure leaves it unknown, a skip unsent", async () => {
   const { provider } = fakeProvider();
   const said = { ...provider, decide: async (request, ctx) => ({ ...(await provider.decide(request, ctx)), temperature_sent: 0, temperature_applied: "unknown" }) };
-  const sent = await fakeWeb({ decider: priced(said) }).search("widgets delaware", { n: 2, task: TASK });
+  const sent = await fakeWeb({ judge: { decider: priced(said)  }}).search({ objective: "widgets delaware" }, { n: 2, task: TASK });
   assert.deepEqual([sent.receipt.classifier.temperature_sent, sent.receipt.classifier.temperature_applied], [0, "unknown"]);
-  const quiet = await fakeWeb({ decider: priced(provider) }).search("widgets delaware", { n: 2, task: TASK });
+  const quiet = await fakeWeb({ judge: { decider: priced(provider)  }}).search({ objective: "widgets delaware" }, { n: 2, task: TASK });
   assert.deepEqual([quiet.receipt.classifier.temperature_sent, quiet.receipt.classifier.temperature_applied], [null, false]);
   const broken = fakeProvider({}, { fail: async () => { throw new Error("down"); } });
-  const failed = await fakeWeb({ decider: priced(broken.provider) }).search("widgets delaware", { n: 2, task: TASK });
+  const failed = await fakeWeb({ judge: { decider: priced(broken.provider)  }}).search({ objective: "widgets delaware" }, { n: 2, task: TASK });
   assert.deepEqual([failed.receipt.classifier.temperature_sent, failed.receipt.classifier.temperature_applied], [null, "unknown"]);
-  const skipped = await fakeWeb({ decider: priced(provider) }).search("   ", { task: TASK });
+  const skipped = await fakeWeb({ judge: { decider: priced(provider)  }}).search({ objective: "   " }, { task: TASK });
   assert.deepEqual([skipped.receipt.classifier.temperature_sent, skipped.receipt.classifier.temperature_applied], [null, false]);
 });
 
 test("a pinned model goes on the request", async () => {
   const { asked, provider } = fakeProvider();
-  await fakeWeb({ decider: priced(provider, { model: "jev-1.14" }) }).search("widgets delaware", { n: 2 });
+  await fakeWeb({ judge: { decider: priced(provider, { model: "jev-1.14" })  }}).search({ objective: "widgets delaware" }, { n: 2 });
   assert.equal(asked[0].request.model, "jev-1.14");
 });
 
@@ -297,7 +257,7 @@ test("a decider needs a price: each request goes through the run's Pay at its ho
   ]) {
     const fees = [];
     const { asked, provider } = fakeProvider();
-    await fakeWeb({ decider: deciderFrom(provider, { price }), pay: async (fee, send) => (fees.push(fee), send()) }).search("widgets delaware", { n: 2, task: TASK });
+    await fakeWeb({ judge: { decider: deciderFrom(provider, { price }) }, pay: async (fee, send) => (fees.push(fee), send()) }).search({ objective: "widgets delaware" }, { n: 2, task: TASK });
     const { request } = asked[0];
     const decided = fees.filter((fee) => fee.by === "fake");
     assert.equal(decided.length, 1);
@@ -311,7 +271,7 @@ test("a request the run's cap refuses is never sent: the step does not run, the 
     if (fee.by === "fake") throw new PaidRefused("the run's cap has no room for fake's decision");
     return send();
   };
-  const { answer, receipt } = await fakeWeb({ decider: priced(provider), pay }).search("widgets delaware", { n: 4, task: TASK });
+  const { answer, receipt } = await fakeWeb({ judge: { decider: priced(provider) }, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.equal(asked.length, 0);
   assert.equal(answer.results.length, 4);
   assert.equal(answer.sift, "not run (pay_refused); these results are unsifted");
@@ -334,7 +294,7 @@ test("a request refused unbilled (configuration, auth, a connection never made) 
       }
     };
     const { provider } = fakeProvider({}, { fail: async () => { throw Object.assign(new Error(code), { code }); } });
-    const { receipt } = await fakeWeb({ decider: priced(provider), pay }).search("widgets delaware", { n: 4, task: TASK });
+    const { receipt } = await fakeWeb({ judge: { decider: priced(provider) }, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
     const line = receipt.cost.lines.find((fee) => fee.by === "fake");
     assert.deepEqual([settled.find(([by]) => by === "fake")[1], line.usd, receipt.classifier.requests], billed ? ["thrown", 0.0002, 1] : [400, 0, 1], code);
   }
@@ -353,7 +313,7 @@ test("a search over the state budget is trimmed: every snippet cut to the longes
   assert.ok(bytesOf(longer.state) > STATE_BUDGET_BYTES, "the longest that fits");
   assert.deepEqual(asked[0].request, siftRequest("widgets", hits.map((hit) => ({ ...hit, snippet: hit.snippet.slice(0, cut[0]) })), TASK));
   assert.deepEqual(got.trimmed, { snippets: 10, to_chars: cut[0] });
-  const { answer, classifier } = await siftSearch(priced(fakeProvider().provider), { provider: "parallel", objective: "widgets", queries: ["widgets"], results: hits }, { task: TASK });
+  const { answer, classifier } = await siftSearch(priced(fakeProvider().provider), { provider: "parallel", objective: "widgets", queries: ["widgets"], results: hits }, { task: TASK, drop: true });
   assert.deepEqual([classifier.trimmed, classifier.requests], [{ snippets: 10, to_chars: cut[0] }, 1]);
   assert.deepEqual(answer.results, hits, "the model reads every snippet whole");
   const small = await priced(fakeProvider().provider).sift("widgets", hits.slice(0, 1), TASK, CTX());
@@ -403,7 +363,7 @@ test("an ask's requests go at most REQUESTS_AT_ONCE at a time, at most PASSAGES_
 });
 
 test("a request after the first that fails keeps the step from running, at what every request sent cost", async () => {
-  // 50 passages of 6 paragraphs, about 16 KB of state each: 5 a request, so 10 requests, more than REQUESTS_AT_ONCE.
+  // 300 paragraphs of 2,700 bytes each: about 810 KB of chunks, so ten or more requests, more than REQUESTS_AT_ONCE.
   const passages = Array(300).fill(`${"汉".repeat(900)}\n\n`);
   for (const [failure, cost] of [
     [Object.assign(new Error("upstream 500"), { code: "provider_error" }), { usd: null, basis: "unknown" }],
@@ -422,20 +382,20 @@ test("a request after the first that fails keeps the step from running, at what 
       await new Promise((resolve) => setTimeout(resolve, 5));
       return answered;
     };
-    const { classifier } = await judgePart(priced(provider), PUBLIC, { ok: true, url: PUBLIC, text: passages.join("") }, { task: TASK });
+    const { receipt: { classifier } } = await fakeWeb({ judge: { decider: priced(provider) }, send: { parallel: pagesOf(passages.join("")) } }).fetch(PUBLIC, { find: TASK });
     assert.ok(Number(/^request 2 of (\d+): /.exec(classifier.error.message)?.[1]) > REQUESTS_AT_ONCE, `the page makes more requests than go at once: ${classifier.error.message}`);
     // The first REQUESTS_AT_ONCE go out together: request 1 answers, 2 to 4 fail, and no more are sent.
     assert.deepEqual([classifier.ran, classifier.requests, classifier.error.code, classifier.cost, classifier.questions_sha256], [false, REQUESTS_AT_ONCE, failure.code, cost, []]);
   }
 });
 
-test("a fetched part over the budget is judged in several requests: the record counts them with a hash each, and the cap books each", async () => {
+test("a page over the budget is judged for an objective in several requests: the record counts them with a hash each, and the cap books each", async () => {
   const wide = `${"汉".repeat(900)}\n\n`.repeat(40);
   const { asked, provider } = fakeProvider();
-  const { answer, receipt } = await fakeWeb({ decider: priced(provider), send: { parallel: pagesOf(wide) } }).fetch(PUBLIC, { task: TASK, maxChars: 50_000 });
-  assert.equal(answer.text, wide, "nothing dropped at p=0.5");
+  const { answer, receipt } = await fakeWeb({ judge: { decider: priced(provider) }, send: { parallel: pagesOf(wide) } }).fetch(PUBLIC, { find: TASK });
+  assert.equal(answer.found.length, 8, "FOUND_CHUNKS of the 40 chunks shown");
   assert.equal(asked.length, 2);
-  assert.deepEqual([receipt.classifier.requests, receipt.classifier.questions_sha256.length, receipt.classifier.items], [2, 2, { in: 40, kept: 40 }]);
+  assert.deepEqual([receipt.classifier.requests, receipt.classifier.questions_sha256.length, receipt.classifier.items], [2, 2, { in: 40, kept: 8 }]);
   assert.deepEqual(receipt.cost.lines.filter((fee) => fee.by === "fake").map((fee) => fee.usd), [0.0001, 0.0001], "each request's line is the cost it gave, under its hold");
 });
 

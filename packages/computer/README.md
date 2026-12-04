@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -267,7 +267,11 @@ provider.
   through the proxy there, so this is its tripwire, run before the answer; it gets no `CreatedComputer.tripwire`.
 - **The tripwire, beside the first call (network none).** The outside-address probe (the targets below) no longer runs
   before `create` answers: it starts once the gate passed and runs beside the run's first calls, as
-  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The claim sends each call at once and holds its answer until the tripwire settles. On
+  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The probe runs on create's own
+  connection, which the first connect shares; a probe that gets no answer there within its bound (`probeMs` and 5 s of
+  slack: a big answer can hold the stream behind it) is tried once more on a bridge of its own before anything is
+  read of it, so a tripwire that fails for no answer takes up to twice that bound (70 s at the defaults). A probe the
+  daemon answers, whatever it says, is never tried again. The claim sends each call at once and holds its answer until the tripwire settles. On
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
   deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
   is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
@@ -761,6 +765,7 @@ live under:
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
+  | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -3809,6 +3814,55 @@ ping; output trailing the `completion` message, and the socket closing after it;
 name answering 409; a service's id being its name; the annotations read back on `get` as given; the quickstart's scale
 call after create being needed or harmless; a deleted service answering 404; amd64, with no vendor agent on TCP; and
 root making a network namespace.
+
+## Archil
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key and the region are the caller's to pass (serve's ARCHIL_API_KEY and its archilRegion setting).
+const archil = await providerFor("archil", { apiKey, region: "aws-us-east-1" });
+const image = await archil.prepareImage();
+const made = await archil.create(
+	{ image: image.value, lifetimeMs: 600_000, network: "none", mount: { kind: "archil", disk, region: "aws-us-east-1", folder, token } },
+	{ requestId: "r1#3" },
+);
+```
+
+An Archil computer is one of Archil's persistent sandboxes, a microVM from the box image's public tag (`prepareImage()`,
+no call) or the spec's image, in the region the provider is made for (`aws-us-east-1`, `aws-us-west-2`,
+`aws-eu-west-1` or `gcp-us-central1`; no default, since a key and a disk are each one region's). It is a sandbox alone.
+Archil runs on the shared machine-host adapter ([PROVIDERS.md](PROVIDERS.md)): `src/archil.ts` is its `MachineHost`,
+over the `disk` SDK (1.15.1, an optional dependency loaded on first use).
+
+| MachineHost | Archil |
+| --- | --- |
+| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels (packed: Archil takes a value of 1 to 63 letters, digits and `._-`), the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours) with `onTimeout` delete, `idleTtlSeconds` 0 (off), and Archil's egress deny for a request with no way out (network `none` and no Archil mount); it answers without waiting for the boot |
+| `get` | `sandboxes.get`: Archil's status as `starting`, `running`, `stopped` (paused ones marked `parked`) or `gone`, with the vCPUs and memory it runs at; a 404 or a deleted sandbox is none |
+| `list` | `sandboxes.list()`, every page, kept by the `computer-` name prefix and every asked label |
+| `delete` | a stop, unless the sandbox is stopping, stopped or ended already, then a delete; a 404 is done |
+| `exec` | `sandbox.run` with `collectOutput: false`: the argv as `AGENTRUN_ARGV_<n>` environment variables, which the shell command execs, so nothing is quoted into it; stdout and stderr apart, stdin and its end, the exit code, and the SDK's kill. Archil ends what an exec started when the exec exits attached, so the command marks its exit and the host detaches first: a daemon it started outlives it |
+| `upload` | gzip, then base64 through exec's stdin, decoded and unpacked by root: about a third of the daemon's bytes |
+| `pause`, `resume` | the sandbox's own: `facts.parks` is `"pause"`, so release `stop` (a run's park) pauses it and attach resumes it |
+
+The run's folder is the shared `archil` mount kind: the box image's root helper mounts the run's folder with the run's
+own minted token, given on its stdin. Archil's native mount is never used: its client's token, readable by root in the
+box, reaches the disk's other folders. A sandbox Archil stopped (not paused) is gone to attach, so a run's claim starts
+a new one; its folder is on the disk. No `extend` (the janitor moves the deadline label). Archil's errors map by
+status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invalid`, 429 and 503 `limit`.
+
+serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
+([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).
+
+The conformance module, `dist/conformance/archil-sandbox.js`, checks `AGENTRUN_COMPUTER_LIVE_ARCHIL=1` first, then
+reads `COMPUTER_ARCHIL_API_KEY` and `COMPUTER_ARCHIL_REGION`, both required, and `COMPUTER_ARCHIL_DAEMON` and
+`COMPUTER_ARCHIL_MAX_LIFETIME_MS`, never `ARCHIL_API_KEY`. The mount cases run where `COMPUTER_ARCHIL_DISK`,
+`COMPUTER_ARCHIL_TOKEN` and `COMPUTER_ARCHIL_S3_URL` name a disk in that region; they skip otherwise. Its own cases are
+`archil.pause-resume` (a process kept across a pause) and `archil.leftovers` (the sweep finds and deletes a run's
+sandbox). Every computer of a run lives at most 30 minutes.
+
+Live in aws-us-east-1 (2026-12-03): processes run as root; a paused sandbox keeps its processes and comes back in
+about 0.3 s; Archil's GCP region has no sandboxes.
 
 ## Conformance
 

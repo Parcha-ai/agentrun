@@ -50,6 +50,23 @@ export const CODE_MODE_HOST_SHA256: Readonly<Record<string, string>> = Object.fr
   "aarch64-apple-darwin": "416721e33af8822041dc650793512b3e58d43e0be4f3a5c6187eb4dfaad3148a",
 });
 
+/** The pinned Codex's bundled model catalog (`codex debug models --bundled`): each model id, and whether its `tool_mode` is
+ *  `code_mode_only`, a model Codex runs its own code mode for (catalog.ts codexRunsCodeMode). test/own-codemode.test.mjs
+ *  reads it from the pinned binary, so a pin bump that changes the catalog fails there until this is its copy. */
+export const CODE_MODE_CATALOG: Readonly<Record<string, boolean>> = Object.freeze({
+  "gpt-6-astra": true,
+  "gpt-6.1-sol": true,
+  "gpt-6-sol": true,
+  "gpt-6-luna": true,
+  "gpt-5.6-sol": true,
+  "gpt-5.6-terra": true,
+  "gpt-5.6-luna": true,
+  "gpt-daybreak-blue-latest": true,
+  "gpt-daybreak-red-latest": true,
+  "gpt-5.5": false,
+  "codex-auto-review": true,
+});
+
 /** Which pin a mismatch is about: the binary's sha256, the version it reports, the platform package's version, or the
  *  code-mode host's sha256. */
 export type CodexPin = "binary_sha256" | "version" | "package_version" | "code_mode_host_sha256";

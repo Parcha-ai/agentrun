@@ -1,0 +1,437 @@
+{
+ "web_search, Jev ranking": {
+  "answer": {
+   "provider": "parallel",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://registry.example/widgets",
+     "title": "",
+     "snippet": "2999 chars, sha256 7fb5de7d392339a80b1b381f4598f286ec69c6d072bd5f852b474c82a7435125",
+     "published": "2026-10-01",
+     "relevance": 0.92
+    },
+    {
+     "url": "https://result.example/2",
+     "title": "Result 2 for widgets delaware",
+     "snippet": "Excerpt 2.",
+     "relevance": 0.92
+    },
+    {
+     "url": "https://result.example/3",
+     "title": "Result 3 for widgets delaware",
+     "snippet": "Excerpt 3.",
+     "relevance": 0.92
+    },
+    {
+     "url": "https://result.example/4",
+     "title": "Result 4 for widgets delaware",
+     "snippet": "Excerpt 4.",
+     "relevance": 0.92
+    }
+   ],
+   "sift": "jev ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)"
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=parallel tries=parallel:ok classifier=ran classifier_in=4 classifier_kept=4 classifier_model=jev-1.14.0 cost_usd=0.001005"
+  ]
+ },
+ "web_search, Jev failing": {
+  "answer": {
+   "provider": "parallel",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://registry.example/widgets",
+     "title": "",
+     "snippet": "2999 chars, sha256 7fb5de7d392339a80b1b381f4598f286ec69c6d072bd5f852b474c82a7435125",
+     "published": "2026-10-01"
+    },
+    {
+     "url": "https://result.example/2",
+     "title": "Result 2 for widgets delaware",
+     "snippet": "Excerpt 2."
+    },
+    {
+     "url": "https://result.example/3",
+     "title": "Result 3 for widgets delaware",
+     "snippet": "Excerpt 3."
+    },
+    {
+     "url": "https://result.example/4",
+     "title": "Result 4 for widgets delaware",
+     "snippet": "Excerpt 4."
+    }
+   ],
+   "sift": "not run (outcome_unknown); these results are unsifted"
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=parallel tries=parallel:ok classifier=not_run classifier_in=4 classifier_kept=4 classifier_error=outcome_unknown cost_usd=0.001202"
+  ]
+ },
+ "web_search, no Jev": {
+  "answer": {
+   "provider": "parallel",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://registry.example/widgets",
+     "title": "",
+     "snippet": "2999 chars, sha256 7fb5de7d392339a80b1b381f4598f286ec69c6d072bd5f852b474c82a7435125",
+     "published": "2026-10-01"
+    },
+    {
+     "url": "https://result.example/2",
+     "title": "Result 2 for widgets delaware",
+     "snippet": "Excerpt 2."
+    },
+    {
+     "url": "https://result.example/3",
+     "title": "Result 3 for widgets delaware",
+     "snippet": "Excerpt 3."
+    },
+    {
+     "url": "https://result.example/4",
+     "title": "Result 4 for widgets delaware",
+     "snippet": "Excerpt 4."
+    }
+   ]
+  },
+  "receipts": [
+   "event=web_receipt op=search provider=parallel tries=parallel:ok classifier=off cost_usd=0.001"
+  ]
+ },
+ "web_fetch, a part, Jev on": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "text": "graph 4 of the long notes.\n\nParagraph 5 of the long notes.\n\nParagraph 6 of the long notes.\n\nParagraph 7 of the long notes.\n\nParagraph 8 of the long notes.\n\nParagraph 9 of the long notes.\n\nParagraph 10 of the long notes.\n\nParagraph 11 of the long notes.\n\nParagraph 12 of the long notes",
+   "chars": 284,
+   "truncated": true,
+   "original_chars": 40891,
+   "offset": 100,
+   "next_offset": 384,
+   "links": [],
+   "via": "direct"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=not_run classifier_in=1 classifier_kept=1 classifier_skipped=\"no task\" cost_usd=0"
+  ]
+ },
+ "web_fetch, the first part, Jev on": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "text": "18884 chars, sha256 6467a29cdf86cc27cdaef55ecfc725908005c75b48415b0c5d256ff99f00f722",
+   "chars": 18884,
+   "truncated": true,
+   "original_chars": 40891,
+   "next_offset": 18884,
+   "links": [],
+   "via": "direct"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=not_run classifier_in=20 classifier_kept=20 classifier_skipped=\"no task\" cost_usd=0"
+  ]
+ },
+ "web_fetch, an objective, Jev on": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "original_chars": 40891,
+   "found": [
+    {
+     "offset": 0,
+     "relevance": 0.92,
+     "text": "981 chars, sha256 429b926a0c83a57640eadbb2b6380e5d68e70523ced711879a3eb3836200ce17"
+    },
+    {
+     "offset": 981,
+     "relevance": 0.92,
+     "text": "990 chars, sha256 9c87adde027fcbef90506a07c4eba5a1db352e3901c9d1f8b77d9a8425035f5f"
+    },
+    {
+     "offset": 1971,
+     "relevance": 0.92,
+     "text": "990 chars, sha256 cfc9087257e5bfbe4ef7b50bf211df7bffa465eb4dfe54fbdb9cd17517635364"
+    },
+    {
+     "offset": 2961,
+     "relevance": 0.92,
+     "text": "977 chars, sha256 40d09b2fdf6ed51506f236401208e3dff2f9796e0c273ec1daaac9cf49ba9f2e"
+    },
+    {
+     "offset": 3938,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 301b6b7a979809209ab58b3e7bfd1b20f1929cb13d32099312b7119b91caa0e3"
+    },
+    {
+     "offset": 4924,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 5a1b7f9208a3001196313953cec063663809665593068d54bf49dcf5040b67a0"
+    },
+    {
+     "offset": 5910,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 7ca4e4b3ffcd0bdb1571fe5b0d8b8c6cadf88f087077dbac4c931d501d50faaf"
+    },
+    {
+     "offset": 6896,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 9616263dc24660d1f4a29f196a73aeb6e8406749fd88dca8ff209e26f5f18396"
+    }
+   ],
+   "via": "direct",
+   "sift": "jev showed the 8 of 42 chunks of the page most likely to hold what your objective asks for (relevance 0 to 1), in page order; to read on from one, call web_fetch with its offset and no objective"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=ran classifier_in=42 classifier_kept=8 classifier_model=jev-1.14.0 cost_usd=0.000005"
+  ]
+ },
+ "web_fetch, an objective beside offset and max_chars, Jev on": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "original_chars": 40891,
+   "found": [
+    {
+     "offset": 0,
+     "relevance": 0.92,
+     "text": "981 chars, sha256 429b926a0c83a57640eadbb2b6380e5d68e70523ced711879a3eb3836200ce17"
+    },
+    {
+     "offset": 981,
+     "relevance": 0.92,
+     "text": "990 chars, sha256 9c87adde027fcbef90506a07c4eba5a1db352e3901c9d1f8b77d9a8425035f5f"
+    },
+    {
+     "offset": 1971,
+     "relevance": 0.92,
+     "text": "990 chars, sha256 cfc9087257e5bfbe4ef7b50bf211df7bffa465eb4dfe54fbdb9cd17517635364"
+    },
+    {
+     "offset": 2961,
+     "relevance": 0.92,
+     "text": "977 chars, sha256 40d09b2fdf6ed51506f236401208e3dff2f9796e0c273ec1daaac9cf49ba9f2e"
+    },
+    {
+     "offset": 3938,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 301b6b7a979809209ab58b3e7bfd1b20f1929cb13d32099312b7119b91caa0e3"
+    },
+    {
+     "offset": 4924,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 5a1b7f9208a3001196313953cec063663809665593068d54bf49dcf5040b67a0"
+    },
+    {
+     "offset": 5910,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 7ca4e4b3ffcd0bdb1571fe5b0d8b8c6cadf88f087077dbac4c931d501d50faaf"
+    },
+    {
+     "offset": 6896,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 9616263dc24660d1f4a29f196a73aeb6e8406749fd88dca8ff209e26f5f18396"
+    }
+   ],
+   "via": "direct",
+   "sift": "jev showed the 8 of 42 chunks of the page most likely to hold what your objective asks for (relevance 0 to 1), in page order; to read on from one, call web_fetch with its offset and no objective; offset and max_chars ignored: found chunks come from the whole page, each with its offset"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=ran classifier_in=42 classifier_kept=8 classifier_model=jev-1.14.0 cost_usd=0.000005"
+  ]
+ },
+ "web_fetch, a blank objective, Jev on": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "text": "Paragraph 1 of the long notes.\n\nParagraph 2 of the long notes.\n\nParagraph 3 of the long notes.\n\nParagraph 4 of the long notes.\n\nParagraph 5 of the long notes.\n\nParagraph 6 of the long notes.\n\nParagraph 7 of the long notes.\n\nParagraph 8 of the long notes.\n\nParagraph 9 of the long note",
+   "chars": 284,
+   "truncated": true,
+   "original_chars": 40891,
+   "next_offset": 284,
+   "links": [],
+   "via": "direct"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=not_run classifier_in=1 classifier_kept=1 classifier_skipped=\"no task\" cost_usd=0"
+  ]
+ },
+ "web_fetch, an objective beside max_chars, Jev failing": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "text": "Paragraph 1 of the long notes.\n\nParagraph 2 of the long notes.\n\nParagraph 3 of the long notes.\n\nParagraph 4 of the long notes.\n\nParagraph 5 of the long notes.\n\nParagraph 6 of the long notes.\n\nParagraph 7 of the long notes.\n\nParagraph 8 of the long notes.\n\nParagraph 9 of the long note",
+   "chars": 284,
+   "truncated": true,
+   "original_chars": 40891,
+   "next_offset": 284,
+   "links": [],
+   "via": "direct",
+   "sift": "objective not applied (outcome_unknown); this part is in page order"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=not_run classifier_in=42 classifier_kept=42 classifier_error=outcome_unknown cost_usd=0.002338"
+  ]
+ },
+ "web_fetch, an objective beside offset and max_chars, no Jev": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "text": "graph 4 of the long notes.\n\nParagraph 5 of the long notes.\n\nParagraph 6 of the long notes.\n\nParagraph 7 of the long notes.\n\nParagraph 8 of the long notes.\n\nParagraph 9 of the long notes.\n\nParagraph 10 of the long notes.\n\nParagraph 11 of the long notes.\n\nParagraph 12 of the long notes",
+   "chars": 284,
+   "truncated": true,
+   "original_chars": 40891,
+   "offset": 100,
+   "next_offset": 384,
+   "links": [],
+   "via": "direct",
+   "sift": "objective not applied (no classifier in this run); this part is in page order"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=off cost_usd=0"
+  ]
+ },
+ "web_fetch, a refused URL, Jev on": {
+  "answer": {
+   "ok": false,
+   "url": "http://evil.example/",
+   "status": 0,
+   "title": "",
+   "text": "",
+   "links": [],
+   "refused": "refused: evil.example is not a public host",
+   "via": "direct"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=none tries=direct:error/GUARD classifier=not_run classifier_in=0 classifier_kept=0 classifier_skipped=\"no page\" cost_usd=0"
+  ]
+ },
+ "call node, an objective, Jev on": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "original_chars": 40891,
+   "found": [
+    {
+     "offset": 0,
+     "relevance": 0.92,
+     "text": "981 chars, sha256 429b926a0c83a57640eadbb2b6380e5d68e70523ced711879a3eb3836200ce17"
+    },
+    {
+     "offset": 981,
+     "relevance": 0.92,
+     "text": "990 chars, sha256 9c87adde027fcbef90506a07c4eba5a1db352e3901c9d1f8b77d9a8425035f5f"
+    },
+    {
+     "offset": 1971,
+     "relevance": 0.92,
+     "text": "990 chars, sha256 cfc9087257e5bfbe4ef7b50bf211df7bffa465eb4dfe54fbdb9cd17517635364"
+    },
+    {
+     "offset": 2961,
+     "relevance": 0.92,
+     "text": "977 chars, sha256 40d09b2fdf6ed51506f236401208e3dff2f9796e0c273ec1daaac9cf49ba9f2e"
+    },
+    {
+     "offset": 3938,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 301b6b7a979809209ab58b3e7bfd1b20f1929cb13d32099312b7119b91caa0e3"
+    },
+    {
+     "offset": 4924,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 5a1b7f9208a3001196313953cec063663809665593068d54bf49dcf5040b67a0"
+    },
+    {
+     "offset": 5910,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 7ca4e4b3ffcd0bdb1571fe5b0d8b8c6cadf88f087077dbac4c931d501d50faaf"
+    },
+    {
+     "offset": 6896,
+     "relevance": 0.92,
+     "text": "986 chars, sha256 9616263dc24660d1f4a29f196a73aeb6e8406749fd88dca8ff209e26f5f18396"
+    }
+   ],
+   "via": "direct",
+   "sift": "jev showed the 8 of 42 chunks of the page most likely to hold what your objective asks for (relevance 0 to 1), in page order; to read on from one, call web_fetch with its offset and no objective; max_chars ignored: found chunks come from the whole page, each with its offset"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=ran classifier_in=42 classifier_kept=8 classifier_model=jev-1.14.0 cost_usd=0.000005"
+  ]
+ },
+ "call node, an objective, no Jev": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "text": "40891 chars, sha256 fca842f7492cc09428544cda9c17531d8fe5b8693b9573c75a85ea672ad7ce24",
+   "chars": 40891,
+   "links": [],
+   "via": "direct",
+   "sift": "objective not applied (no classifier in this run); this part is in page order"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=off cost_usd=0"
+  ]
+ },
+ "call node, a part, Jev on": {
+  "answer": {
+   "ok": true,
+   "url": "http://public.example/long.txt",
+   "status": 200,
+   "title": "",
+   "text": "891 chars, sha256 f90d5849da32d8e072c2a93f418e4f3a8d3911c6545beaf1832b8a77a95870f6",
+   "chars": 891,
+   "original_chars": 40891,
+   "offset": 40000,
+   "links": [],
+   "via": "direct"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=direct tries=direct:ok classifier=not_run classifier_in=1 classifier_kept=1 classifier_skipped=\"no task\" cost_usd=0"
+  ]
+ },
+ "call node, an objective beside an offset it may not read, Jev on": {
+  "answer": {
+   "ok": false,
+   "url": "http://public.example/long.txt",
+   "status": 0,
+   "title": "",
+   "text": "",
+   "links": [],
+   "error": "offset must be a whole number, 0 or more (it was -1)"
+  },
+  "receipts": [
+   "event=web_receipt op=fetch provider=none tries=none classifier=not_run classifier_in=0 classifier_kept=0 classifier_skipped=\"no page\" cost_usd=0"
+  ]
+ }
+}
