@@ -2,7 +2,8 @@
 // same bin and Node as the server, its secrets over the launcher's pipe. Each case spawns the launcher as a real child
 // (no test runner context in its environment) and drives it by its own lines, never a sleep:
 //   - one ready line once it can claim: `Runner <name> ready: store sqlite schema v<N>, <N> loops`, then its memory
-//     budget on a line of its own: `Runner <name> memory: <N> MiB for runs, each weighed by its harness`;
+//     budget on a line of its own: `Runner <name> memory: <N> MiB for runs, each weighed by its harness`; before them,
+//     what its cgroup allows (an `event=runner_cgroup` line, runner/cgroup-report.ts);
 //   - exit 2 on bad arguments (runnerArgs' words), 3 on a store the server has not set up or has yet to upgrade, 0 on
 //     SIGTERM after closing;
 //   - each option also as `--option=value` (the bin hands a data directory that starts with "-" as `--data=<dir>`), an
@@ -41,6 +42,7 @@ const { fakeAnthropic } = await import("@parcha/agentrun-harness-claude/testing"
 const main = await import("../dist/runner/main.js");
 const { SCHEMA_VERSION } = await import("../dist/store/schema.js");
 const { hostMemory, runsMemoryMib } = await import("../dist/host.js");
+const { cgroupFields, cgroupReport } = await import("../dist/runner/cgroup-report.js");
 
 const LAUNCHER = fileURLToPath(new URL("../launcher/agentrun-serve", import.meta.url));
 const MODEL = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
@@ -240,7 +242,7 @@ test("a store a later server moved past this runner while it ran: it stops claim
   assert.match(child.err.join("\n"), new RegExp(`Runner runner-floor stops claiming and hands its runs back: the store is at schema version ${SCHEMA_VERSION + 1}, and its runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner \\(agentrun [^)]+\\) knows \\(${SCHEMA_VERSION}\\)`));
 });
 
-test("on the server's store the runner says it is ready in one line, then its memory budget in another, claims nothing with nothing queued, and SIGTERM closes it with exit 0", async (t) => {
+test("on the server's store the runner says what its cgroup allows, that it is ready in one line, then its memory budget in another, claims nothing with nothing queued, and SIGTERM closes it with exit 0", async (t) => {
   const dir = await serverData(t);
   const child = runnerChild(t, ["--data", dir, "--loops", "3"], { AGENTRUN_RUNNER_NAME: "runner-solo" });
   const ready = (await child.line(READY)).match(READY);
@@ -250,6 +252,12 @@ test("on the server's store the runner says it is ready in one line, then its me
   const memory = await child.line(/^Runner runner-solo memory: /);
   assert.equal(memory, `Runner runner-solo memory: ${runsMemoryMib(hostMemory())} MiB for runs, each weighed by its harness`);
   assert.equal(child.out.indexOf(memory), child.out.findIndex((line) => READY.test(line)) + 1, "right after the ready line");
+  // What its cgroup allows, said once before the ready line: the child shares this process's cgroup, so the same facts.
+  const said = child.out.filter((line) => / event=runner_cgroup /.test(line));
+  assert.equal(said.length, 1, child.out.join("\n"));
+  const fields = Object.entries({ runner: "runner-solo", ...cgroupFields(cgroupReport()) }).map(([key, value]) => `${key}=${value}`).join(" ");
+  assert.ok(said[0].endsWith(` event=runner_cgroup ${fields}`), `${said[0]} ends with ${fields}`);
+  assert.ok(child.out.indexOf(said[0]) < child.out.indexOf(memory) - 1, "before the ready line");
   child.child.kill("SIGTERM");
   assert.deepEqual(await child.exited, { code: 0, signal: null });
 });
