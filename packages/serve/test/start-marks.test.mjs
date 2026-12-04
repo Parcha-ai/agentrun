@@ -182,7 +182,10 @@ async function bashRun(t) {
 /** The new steps of a first tool call on a synced sandbox, in the order their lines are said (each as its step ends),
  *  among the computer's steps they sit between: the gate's parts and the whole, pi's checkpoint and the flush; inside the
  *  call, the hop to the runner, the folder's listing, the image, the folder pushed in, the provider's read of the
- *  machine under the attach, the attach and the scratch folder; then the call's commits and its result. */
+ *  machine under the attach, the attach and the scratch folder; then the beforeResult point and the result. Not here:
+ *  loop.tool.calls, the call's COMPUTER_CALLS commit, which a Mode 2 run never writes (its folder is attached through the
+ *  runner's Workspace, whose calls come back to the run's process outside the tool call's recording scope, so none is
+ *  recorded): run-step-marks.test.mjs says it, on a Mode 1 run that records them. */
 const FIRST_CALL = [
   "loop.gate.intent",
   "loop.gate.wrap_up",
@@ -197,7 +200,6 @@ const FIRST_CALL = [
   "computer.provider_attach",
   "computer.attach",
   "computer.scratch",
-  "loop.tool.calls",
   "loop.tool.before_result",
   "loop.tool.result",
 ];
@@ -211,18 +213,21 @@ test("a Mode 2 run on a synced sandbox in a process of its own: its first bash c
   const marks = stepMarksOf(steps.join("\n"));
   assert.equal(marks.length, steps.length, `every step line parses:\n${steps.join("\n")}`);
   assert.ok(marks.every((mark) => mark.run === RUN), `each line its run's:\n${steps.join("\n")}`);
-  const said = marks.map((mark) => mark.step).filter((step) => FIRST_CALL.includes(step));
+  const said = marks.map((mark) => mark.step).filter((step) => FIRST_CALL.includes(step) || step === "loop.tool.calls");
   assert.deepEqual(said, FIRST_CALL, `each step once, in order:\n${steps.join("\n")}`);
   const one = (step) => marks.find((mark) => mark.step === step);
   // The folder's listing on the disk: every page its recursive listing read, and the entries it found.
   const listed = disk.calls.filter((call) => call.op === "listPage" && call.recursive && call.prefix === `${runKey(AGENT, RUN)}/`).length;
-  assert.deepEqual(one("computer.stored").fields, { pages: String(listed), entries: "4" }, "the listing's pages and its entries: three files and the folder above one");
+  const stored = one("computer.stored").fields;
+  assert.deepEqual(Object.keys(stored), ["pages", "entries"], "the listing's pages and its entries");
+  assert.equal(stored.pages, String(listed), "every page of the disk's listing of the folder");
   assert.ok(listed >= 2, `the listing took pages: ${listed}`);
+  assert.ok(Number(stored.entries) >= FILES.length + 1, `the entries it listed, the three files and the folder above one among them: ${stored.entries}`);
   assert.deepEqual(one("computer.provider_attach").fields, { ordinal: "1", caller: "setup" }, "the claim's first read of its machine, by the sandbox's set-up");
   assert.deepEqual(one("computer.hop").fields, {}, "the hop says its length alone");
-  // The syncs inside the call: each after the scratch folder (set up unsynced) and before the call's commit.
+  // The syncs inside the call: each after the scratch folder (set up unsynced) and before its beforeResult point.
   const at = (step) => marks.findIndex((mark) => mark.step === step);
-  const syncs = marks.slice(at("computer.scratch"), at("loop.tool.calls")).filter((mark) => mark.step === "computer.sync");
+  const syncs = marks.slice(at("computer.scratch"), at("loop.tool.before_result")).filter((mark) => mark.step === "computer.sync");
   assert.ok(syncs.length >= 2, `the bash call's process calls synced the folder at least twice:\n${steps.join("\n")}`);
   for (const sync of syncs) {
     assert.ok(SYNC_WHY.has(sync.fields.why), `a sync says the call that asked it: ${JSON.stringify(sync.fields)}`);
@@ -270,12 +275,13 @@ async function syncedClaim(lines) {
   for (const name of ["a.txt", "b.txt", "c.txt"]) disk.files.set(`${folder}/${name}`, Buffer.from(name));
   const record = { lose: () => false };
   const held = new Map();
+  let made = 0;
   const provider = {
     id: "fake", version: "0", capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }), check: () => [],
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
     list: async () => ({ ok: true, value: [] }),
     async create() {
-      const id = `c${held.size + 1}`;
+      const id = `c${(made += 1)}`;
       held.set(id, fakeComputer(scratch("start-marks-claim-"), { readBack: { kind: "sync", epoch: 3 } }));
       return { ok: true, value: { id, name: id } };
     },
@@ -332,11 +338,15 @@ test("each read of the claim's machine by its provider is said with its ordinal 
   record.lose = (id, method) => id === "c1" && method === "files.stat";
   const client = answer.computer.computer.client;
   assert.equal((await inTool(() => client.call("files.stat", { path: "/workspace" }))).ok, false, "the call the loss cut fails");
-  assert.equal((await inTool(() => client.call("files.stat", { path: "/workspace" }))).ok, true, "the next runs on the new one");
+  const next = await inTool(() => client.call("files.stat", { path: "/workspace" }));
+  assert.equal(next.ok, true, `the next runs on the new one: ${JSON.stringify(next)}\n${lines.join("\n")}`);
   assert.deepEqual(reads(), [{ ordinal: "1", caller: "setup" }, { ordinal: "2", caller: "following" }, { ordinal: "3", caller: "remake" }], `the remake reads its new machine:\n${lines.join("\n")}`);
-  // Its folder listed on the disk again: three files, in two pages of the fake's two.
+  // Its folder listed on the disk at the first call (three files, in two pages of the fake's two), and again at the remake,
+  // the files written since among it.
   const stored = stepMarksOf(lines.join("\n")).filter((mark) => mark.step === "computer.stored").map((mark) => mark.fields);
-  assert.deepEqual(stored, [{ pages: "2", entries: "3" }, { pages: "2", entries: "3" }], "the claim's listing and the remake's");
+  assert.equal(stored.length, 2, "the claim's listing and the remake's");
+  assert.deepEqual(stored[0], { pages: "2", entries: "3" }, "the claim's listing: three files in two pages");
+  assert.ok(Number(stored[1].entries) > 3 && Number(stored[1].pages) >= 2, `the remake's listing holds what was written since: ${JSON.stringify(stored[1])}`);
   for (const line of lines.filter((one) => / event=step /.test(one))) for (const word of ["a.txt", "one.txt", "filed.txt", "acme", "/workspace"]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
 });
 

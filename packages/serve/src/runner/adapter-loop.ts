@@ -1189,6 +1189,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   };
   /** When the session's first model request left (stepNow()), its token's and answer's marks measured from it. */
   let firstRequestAt: number | undefined;
+  /** The claim's first call the gate before the intent asks about (its id, a nested one never), whose way from the gate to
+   *  its result is marked once: the gate whole (loop.gate) and its parts, from its allow (`gateAllowedAt`) to the host's
+   *  call (loop.tool.checkpoint), the flush, its computer calls' commit, the beforeResult point, and from the host's answer
+   *  (`resultAt`) to the next model request of the session's own (loop.tool.result). */
+  let gateCall: string | undefined;
+  let gateAllowedAt: number | undefined;
+  let resultAt: number | undefined;
   /** The turns of the session's own model requests in flight, as the counted port admits them: never a side call, the
    *  host's, a paid step or one no answer of the turn's (a title on the session's model): whose first token and answer
    *  the marks read. */
@@ -2811,7 +2818,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const keepCalls = async (call: string, calls: readonly ComputerCallRecord[], dropped: number): Promise<void> => {
           const [journalOf, rootOf] = [harness, root];
           if (!journalOf || !rootOf || gate?.sealed) return;
+          const at = stepNow();
           await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind: COMPUTER_CALLS, data: { call, calls, ...(dropped > 0 ? { dropped } : {}) } as unknown as JsonValue }), context);
+          if (call === gateCall) markOnce("loop.tool.calls", at);
         };
         const hosted = (tool: HostTool): HostTool => ({
           ...tool,
@@ -2822,6 +2831,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // bridge asks first; one refused is on the record from the gate, bridgeGate), so its record's start is written
           // here, before the flush and the call, and its end after.
           call: async (args, toolContext) => {
+            // The claim's first gated call: from its gate's allow to here (pi's execute checkpoint commit among it).
+            const marking = toolContext.callId === gateCall;
+            if (marking && gateAllowedAt !== undefined) markOnce("loop.tool.checkpoint", gateAllowedAt);
             // A tool that only nests calls (tools_call, codemode) has its row on a CLI's record as pi's does, its start marked
             // `nests`; each call it makes is on the record after it as its own tool's (its id `<callId>/<key>`). It runs again
             // whole after a crash, its recorded calls answered from their records, so its own end never answers it.
@@ -2869,7 +2881,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             try {
               const answer = await sideEffect({
                 replaySafe: tool.replay === "safe",
-                flush: () => deps.flush(),
+                flush: marking
+                  ? async () => {
+                      const at = stepNow();
+                      await deps.flush();
+                      markOnce("loop.tool.flush", at);
+                    }
+                  : () => deps.flush(),
                 // Its paid requests booked under this call, on the run's one ledger (paid-calls.ts bookedIn, Ledger.paid); one
                 // refused for room pauses the run (Ledger.pause, the run's pause), as main's paidCall does, or on a run no raise
                 // will come to answers the call (Ledger.raises, the cap's `raises`).
@@ -2882,7 +2900,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 beforeResult: async (answer) => {
                   const call: ToolCall = { callId: toolContext.callId, tool: tool.name as never, args: (args ?? {}) as Record<string, unknown> };
                   try {
+                    const at = stepNow();
                     await hooks.beforeResult(call, answer.text);
+                    if (marking) markOnce("loop.tool.before_result", at);
                   } catch (error) {
                     fault = new KernelFault(call, error);
                     gate!.seal(fault);
@@ -2897,6 +2917,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // as pi's ends here (TurnCut). Any other call's end after it lets the turn go on.
               if (record && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
               else if (record) askCut.disarm();
+              if (marking && !marked.has("loop.tool.result")) resultAt = stepNow();
               return answer;
             } catch (error) {
               // A call its stop or its signal cut off ends interrupted; a fault leaves its end to the next open (the
@@ -3004,6 +3025,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (firstRequestAt === undefined) {
                 firstRequestAt = stepNow();
                 markOnce("loop.model.request", firstRequestAt);
+              }
+              if (resultAt !== undefined) {
+                markOnce("loop.tool.result", resultAt);
+                resultAt = undefined;
               }
             }
             // The main model's request as the cap prices it: what the run keeps back to answer is priced on it (wrapUp).
@@ -3907,21 +3932,28 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  `beforeAsk`: what goes on the record of a call the gate asks about, before its ask is written or read (a CLI's call
    *  through its tool bridge: its start, marked parked, so its row shows while it waits and reads before its approval). */
   function preIntentGate(spec: AdapterRunSpec, hooks: KernelHooks, wrapUp: (callId: string) => Promise<string | undefined>, beforeAsk?: (call: PreIntentCall) => Promise<void>) {
-    return async (call: PreIntentCall, _hookContext: Context): Promise<PreIntentAnswer> => {
+    // The claim's first call it asks about (gateCall): its gate marked whole (loop.gate), and each of its parts by `part`.
+    const gated = async (call: PreIntentCall, part: (step: string, startedAt: number) => void): Promise<PreIntentAnswer> => {
       if (projectWork.closed) return { deny: "The project is finishing its checkpoint; no new call can start." };
       // An MCP tool is asked about by its catalog name (`mcp:<server>/<tool>`), as its settings and its card name it.
       const tool = mcp?.catalogOf(call.tool) ?? call.tool;
       const kernelCall: ToolCall = { callId: call.callId, tool: tool as never, args: call.args };
+      const intentAt = stepNow();
       await hooks.beforeIntent(kernelCall);
+      part("loop.gate.intent", intentAt);
       // The cap's wrap-up, the same way: once the run has taken its share of the cap, every call the model makes is refused
       // in its fixed words, and the model answers from what it has. A call a running tool makes is that tool's, let through.
+      const wrapUpFrom = stepNow();
       const wrapUpDeny = call.nested !== true ? await wrapUp(call.callId) : undefined;
+      part("loop.gate.wrap_up", wrapUpFrom);
       if (wrapUpDeny !== undefined) return { deny: wrapUpDeny };
       // A CLI bridge's call run again after an attempt that may have been sent: its refusals say so (RAN_UNKNOWN).
       const replayed = call.replayed === true;
       // A nested call the approved card over it named runs on that approval (below): the gate counts it among those that
       // run now (cardedOf), so a tool quota keeps its slot before it runs.
+      const specAt = stepNow();
       const given = (await spec.gate?.(kernelCall, { ...(replayed ? { replayed } : {}), ran: ranOf, approved: call.nested === true ? cardedOf(spec, tool) : approvedOf })) ?? "allow";
+      part("loop.gate.spec", specAt);
       // An ask with its card's own fields (a learned workflow's MCP actions set to ask, each with its arguments' shape), or
       // with the reason a call its setting allows asks anyway (`because`).
       const shown = typeof given === "object" && "ask" in given ? given.ask : undefined;
@@ -3970,6 +4002,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (answer === "park") return { park: true };
       if (answer.approved) return "allow";
       return { deny: replayed ? refusedText(asked, answer.note?.trim() ? answer.note : undefined, "unknown") : deniedText(asked, answer.note) };
+    };
+    return async (call: PreIntentCall, _hookContext: Context): Promise<PreIntentAnswer> => {
+      if (call.nested !== true) gateCall ??= call.callId;
+      const marking = call.callId === gateCall && !marked.has("loop.gate");
+      const at = stepNow();
+      const answer = await gated(call, marking ? markOnce : () => {});
+      if (marking) {
+        markOnce("loop.gate", at);
+        if (answer === "allow") gateAllowedAt = stepNow();
+      }
+      return answer;
     };
   }
 
