@@ -12,9 +12,10 @@
 // and streams; one that streams its output or takes input (a terminal) is refused, said so.
 //
 // A resume app-server refuses because the thread has no rollout yet (no message was sent in it) is answered with a
-// thread started in its place, with the params the TUI started that one with. The TUI resumes its thread each time its
-// connection comes back, after a network drop or a server restart, and without this it pauses an empty conversation as
-// unavailable until it is relaunched.
+// thread started in its place, with the params the TUI started that one with, and a list of such a thread's turns, which
+// app-server refuses too, with none. The TUI resumes its thread, then lists its turns, each time its connection comes
+// back (after a network drop or a server restart), and without these it pauses an empty conversation as unavailable
+// until it is relaunched.
 //
 // One answer is narrowed: the model list (`model/list`, /model's picker) names the session's model alone, with no
 // upgrade to offer. The run's model proxy sends every request on the run's model, so another one picked there would be
@@ -146,6 +147,8 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
     /** The TUI's thread/start and thread/resume requests still unanswered: a start's params, a resume's thread. */
     const starting = new Map<unknown, Record<string, unknown>>();
     const resuming = new Map<unknown, string>();
+    /** The TUI's thread/turns/list requests still unanswered. */
+    const turnLists = new Set<unknown>();
     /** The front's own requests to app-server whose answers it waits for. */
     const mine = new Map<string, (message: Record<string, unknown>) => void>();
     let own = 0;
@@ -198,6 +201,12 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
           // TUI goes on in a fresh one, started as that one was.
           if (typeof error?.message === "string" && /^no rollout found for thread id /.test(error.message)) return void fresh(message.id, threadId, message);
         }
+        // The turns of a thread with no message yet, which app-server refuses to list (the TUI asks right after a
+        // resume, and pauses the conversation on the refusal): none.
+        if (message && message.id !== undefined && turnLists.delete(message.id)) {
+          const error = message.error as { message?: unknown } | undefined;
+          if (typeof error?.message === "string" && / is not materialized yet; thread\/turns\/list is unavailable before first user message$/.test(error.message)) return void toClient({ id: message.id, result: { data: [], nextCursor: null, backwardsCursor: null } });
+        }
         // A thread's folder, from whichever of app-server's messages names the thread (thread/started, a start's or a
         // resume's answer).
         const thread = ((message?.params as { thread?: unknown } | undefined)?.thread ?? (message?.result as { thread?: unknown } | undefined)?.thread) as { id?: unknown; cwd?: unknown; environments?: { cwd?: unknown }[] } | undefined;
@@ -222,6 +231,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       if (message?.method === "thread/start" && message.id !== undefined) starting.set(message.id, (message.params ?? {}) as Record<string, unknown>);
       const resumed = (message?.params as { threadId?: unknown } | undefined)?.threadId;
       if (message?.method === "thread/resume" && message.id !== undefined && typeof resumed === "string") resuming.set(message.id, resumed);
+      if (message?.method === "thread/turns/list" && message.id !== undefined) turnLists.add(message.id);
       if (message?.method === "command/exec" && message.id !== undefined) {
         void viewCommand(message.id, (message.params ?? {}) as ExecParams);
         return;
