@@ -109,9 +109,13 @@ test("the gzip starts when the daemon is read and only the upload waits for it: 
 		const fake = fakeHost();
 		const provider = new HostedProvider(fake.host, { daemonPath: path, timeouts: TIMEOUTS });
 		const marks = [];
-		const creating = provider.create(SPEC, { requestId: `gzip-${++requests}`, mark: (step) => marks.push(step) });
+		// Each step with the gzips started when it was marked.
+		const started = new Map();
+		const creating = provider.create(SPEC, { requestId: `gzip-${++requests}`, mark: (step) => (marks.push(step), started.set(step, calls.length)) });
 		assert.ok(await until(() => marks.includes("create")), `the vendor's create answered while the gzip was held: ${marks.join(", ")}`);
-		assert.equal(calls.length, 1, "the gzip was started at the daemon's read");
+		assert.equal(started.get("daemon_read"), 0, "the daemon's read is its read alone");
+		assert.equal(started.get("create"), 1, "the gzip was started before the vendor's create, not at the upload");
+		assert.equal(calls.length, 1);
 		assert.ok(marks.indexOf("daemon_read") < marks.indexOf("create"), marks.join(", "));
 		await pause(50);
 		assert.deepEqual(fake.uploads, [], "no upload before the gzip is done");
