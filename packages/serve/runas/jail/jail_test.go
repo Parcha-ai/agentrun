@@ -53,6 +53,27 @@ func TestHelper(t *testing.T) {
 				f.Close()
 			}
 		}
+	case "limits":
+		// Its locked memory, real-time priority, nice ceiling and POSIX message queue limits, soft and hard, as JSON.
+		out := map[string][2]uint64{}
+		for name, resource := range map[string]int{"MEMLOCK": rlimitMemlock, "MSGQUEUE": rlimitMsgqueue, "NICE": rlimitNice, "RTPRIO": rlimitRtprio} {
+			var lim syscall.Rlimit
+			if err := syscall.Getrlimit(resource, &lim); err != nil {
+				fmt.Fprintf(os.Stderr, "limits: RLIMIT_%s: %v\n", name, err)
+				os.Exit(3)
+			}
+			out[name] = [2]uint64{lim.Cur, lim.Max}
+		}
+		said, _ := json.Marshal(out)
+		fmt.Printf("%s\n", said)
+	case "mlock":
+		// Locks 1 MiB of its memory in RAM: "locked", or the kernel's answer.
+		buf := make([]byte, 1<<20)
+		if err := syscall.Mlock(buf); err != nil {
+			fmt.Println(err)
+			break
+		}
+		fmt.Println("locked")
 	case "fds":
 		// Each descriptor above 2 it holds, as a JSON array.
 		fds := []int{}
@@ -861,6 +882,31 @@ func TestAnEscapedLoopEndsAtItsCPULimit(t *testing.T) {
 	var cpu float64
 	if _, serr := fmt.Sscanf(got, "signal 9 after %f s of CPU", &cpu); err != nil || serr != nil || cpu < 0.9 {
 		t.Errorf("a looping program that exec'd from a thread, its caller gone: %q (%v), want killed at its CPU limit (signal 9 after 1 s of CPU)", got, err)
+	}
+}
+
+// The program inherits none of its caller's room to lock memory, run at real-time priority, raise its priority or
+// queue POSIX messages: each limit is 0, soft and hard alike. A caller's RLIMIT_MEMLOCK is often far above the
+// program's RLIMIT_AS (64 GiB on a large host), and the filter lets mlock through, so an inherited one would let a
+// script pin its whole address space in RAM; an inherited RLIMIT_RTPRIO would let it take SCHED_FIFO on itself.
+func TestTheProgramInheritsNoLockedMemoryOrPriority(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "limits").Output()
+	var got map[string][2]uint64
+	if jerr := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil || jerr != nil {
+		t.Fatalf("limits in the jail: %v %v %q", err, jerr, out)
+	}
+	for _, name := range []string{"MEMLOCK", "MSGQUEUE", "NICE", "RTPRIO"} {
+		if l, ok := got[name]; !ok || l != [2]uint64{0, 0} {
+			t.Errorf("RLIMIT_%s in the jail: %v (soft, hard), want 0 0", name, got[name])
+		}
+	}
+	out, err = exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "mlock").Output()
+	if said := strings.TrimSpace(string(out)); err != nil || said != syscall.EPERM.Error() {
+		t.Errorf("mlock of 1 MiB in the jail: %q (%v), want %q", said, err, syscall.EPERM.Error())
 	}
 }
 
