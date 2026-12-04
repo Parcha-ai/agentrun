@@ -152,17 +152,18 @@ function openAttempts(entries: readonly EntryLike[], callId: string): { open: bo
 }
 
 /** The agent's learned_workflow calls its gate let go (LEARNED_ALLOWED) with no record of the call kept at all (no
- *  LEARNED_NODES entry, a refusal included), each once, by its first mark: `failed`, its $ unknown. Only a mark that
- *  names the workflow and its digest (adapter-loop.ts learnedEntry) is one. */
-function cutBeforeRecord(entries: readonly EntryLike[]): WorkflowCall[] {
+ *  LEARNED_NODES entry, a refusal included), each once, by its first mark: `failed`, its $ unknown, with that mark's index
+ *  in `entries` (`at`), where it sits among the recorded calls. Only a mark that names the workflow and its digest
+ *  (adapter-loop.ts learnedEntry) is one. */
+function cutBeforeRecord(entries: readonly EntryLike[]): { at: number; call: WorkflowCall }[] {
   const recorded = new Set(entries.flatMap((entry) => (entry.kind === LEARNED_NODES && typeof dataOf(entry).call === "string" ? [dataOf(entry).call as string] : [])));
-  const cut = new Map<string, WorkflowCall>();
-  for (const entry of entries) {
-    if (entry.kind !== LEARNED_ALLOWED) continue;
+  const cut = new Map<string, { at: number; call: WorkflowCall }>();
+  entries.forEach((entry, at) => {
+    if (entry.kind !== LEARNED_ALLOWED) return;
     const { call, workflow, digest } = dataOf(entry);
-    if (typeof call !== "string" || recorded.has(call) || cut.has(call) || typeof workflow !== "string" || typeof digest !== "string") continue;
-    cut.set(call, { workflow, digest, caller: "agent", outcome: "failed", usd: null });
-  }
+    if (typeof call !== "string" || recorded.has(call) || cut.has(call) || typeof workflow !== "string" || typeof digest !== "string") return;
+    cut.set(call, { at, call: { workflow, digest, caller: "agent", outcome: "failed", usd: null } });
+  });
   return [...cut.values()];
 }
 
@@ -176,7 +177,8 @@ function cutBeforeRecord(entries: readonly EntryLike[]): WorkflowCall[] {
  *  ran or spent under (a crash cut it, and its rerun was refused: at its gate, at runLearned's check of its call nodes'
  *  tools, or the platform's at serveFirst) is `failed`, at what it booked (callUsdOf: null on a shared or unpriced
  *  window, and null for an attempt cut past its record). A record that names no digest or caller is left out. An agent's
- *  call let go and cut before it kept any record (cutBeforeRecord) follows the recorded ones: `failed`, its $ unknown. */
+ *  call let go and cut before it kept any record (cutBeforeRecord) is one too, by its mark's place among them: `failed`,
+ *  its $ unknown. */
 export function workflowCallsOf(entries: readonly EntryLike[]): WorkflowCall[] {
   // The record that counts for each call (learned-nodes.ts learnedCallEntries): a rerun refused before any node ran leaves
   // the attempt that ran standing, as the call's timeline row does.
@@ -185,7 +187,13 @@ export function workflowCallsOf(entries: readonly EntryLike[]): WorkflowCall[] {
     return typeof data.workflow === "string" && typeof data.digest === "string" && WORKFLOW_CALLERS.includes(data.caller as WorkflowCaller);
   }));
   const served = entries.findLast((entry) => entry.kind === WORKFLOW_FIRST && ["answered", "handed_back"].includes(String((entry.data as { outcome?: unknown } | undefined)?.outcome)))?.data as { workflow?: unknown; digest?: unknown; outcome: "answered" | "handed_back" } | undefined;
-  const calls = [...newest].map(([call, at]): WorkflowCall => {
+  // Where each recorded call sits in the journal: its first record (learnedCallEntries lists the calls in that order).
+  const firstRecord = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    const call = dataOf(entry).call;
+    if (entry.kind === LEARNED_NODES && typeof call === "string" && !firstRecord.has(call)) firstRecord.set(call, index);
+  });
+  const recorded = [...newest].map(([call, at]): { at: number; call: WorkflowCall } => {
     const data = dataOf(entries[at]!);
     // Refused before any node ran (its record's `refused`) with nothing booked under its id and every attempt its gate let
     // go closed by a refusal: it ran nothing, whatever the run did after. Refused with something booked, or with an
@@ -196,12 +204,13 @@ export function workflowCallsOf(entries: readonly EntryLike[]): WorkflowCall[] {
     // A refused call ran nothing: its $ is 0, never a shared window's unknown (two denied calls in one pi answer). One an
     // attempt cut past its record failed at a cost its record's window can't hold: unknown.
     const usd = refused ? 0 : attempts.cut ? null : callUsdOf(entries, call, at);
-    return { workflow: data.workflow as string, digest: data.digest as string, caller: data.caller as WorkflowCaller, outcome, usd };
+    return { at: firstRecord.get(call) ?? at, call: { workflow: data.workflow as string, digest: data.digest as string, caller: data.caller as WorkflowCaller, outcome, usd } };
   });
   // An agent's call its gate let go (its allow mark) that a crash cut before it kept any record, and that was never issued
   // again: it may have run nodes and spent, so it is no call the run can leave out. It failed, at a cost no record's
   // window holds: unknown. A mark from before marks named their workflow (only `call`) can't name it, and is left out.
-  calls.push(...cutBeforeRecord(entries));
+  // In journal order with the recorded calls, so a reader of the run's last call (runPathOverStore) reads the one made last.
+  const calls = [...recorded, ...cutBeforeRecord(entries)].sort((a, b) => a.at - b.at).map(({ call }) => call);
   if (served && !newest.has(WORKFLOW_FIRST_CALL) && typeof served.workflow === "string" && typeof served.digest === "string") {
     calls.unshift({ workflow: served.workflow, digest: served.digest, caller: "platform", outcome: served.outcome, usd: null });
   }

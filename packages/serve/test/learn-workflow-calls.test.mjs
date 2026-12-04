@@ -198,6 +198,11 @@ test("an agent's call its gate let go that a crash cut before it kept any record
   assert.equal(workflowCallsOf([named("c2"), start("c2"), named("c2"), start("c2")]).length, 1);
   // A call with any record of its own is that record's, as before: the mark adds nothing.
   assert.deepEqual(workflowCallsOf([named("c2"), start("c2"), kept("c2", { workflow: "b", ended: "complete" }), end("c2")]).map((call) => call.outcome), ["answered"]);
+  // In journal order with the recorded calls: a call to b cut before its record, then a call to a the agent made after
+  // it and completed, reads b then a, so the run's last call (runPathOverStore) is a's.
+  assert.deepEqual(workflowCallsOf([named("c2"), start("c2"), ...node(2, 0.25), start("c3"), kept("c3", { ended: "complete" }), end("c3")]).map(({ workflow, outcome }) => [workflow, outcome]), [["b", "failed"], ["a", "answered"]]);
+  // And after one recorded before it.
+  assert.deepEqual(workflowCallsOf([start("c3"), kept("c3", { ended: "complete" }), end("c3"), named("c2"), start("c2")]).map(({ workflow }) => workflow), ["a", "b"]);
   // A mark kept before marks named their workflow (only `call`) can't name it: left out, as before.
   assert.deepEqual(workflowCallsOf([allowed("c2"), start("c2"), ...node(2, 0.25)]), []);
 });
