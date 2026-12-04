@@ -484,42 +484,59 @@ describe("NodeForm, choices from the server", () => {
     expect(options.find((option) => option.value === "strong")!.text).toContain("acme/large-3");
   });
   /** A tools field's boxes: each one's tool, whether it is ticked or shut, and its words. */
-  const boxesOf = (host: Element) => [...fieldOf(host, "tools").querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+  const boxesOf = (host: Element) => [...fieldOf(host, "tools").querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not([data-unset])')]
     .map((box) => ({ value: box.value, checked: box.checked, disabled: box.disabled, text: box.closest("label")?.textContent ?? "" }));
-  const tick = async (host: Element, tool: string) => { await act(async () => { fieldOf(host, "tools").querySelector<HTMLInputElement>(`input[value="${tool}"]`)!.click(); }); };
+  /** The box ticked while the field is not set, which gives the node every tool its host gives a node. */
+  const everyTool = (host: Element) => fieldOf(host, "tools").querySelector<HTMLInputElement>("input[data-unset]");
+  const tick = async (host: Element, tool: string) => { await act(async () => { fieldOf(host, "tools").querySelector<HTMLInputElement>(`input[value="${tool}"]:not([data-unset])`)!.click(); }); };
+  const tickEvery = async (host: Element) => { await act(async () => { everyTool(host)!.click(); }); };
   it("offers a model node's tools among those the server lets a node name, one that does not run here shut with its reason", () => {
     for (const path of ["/root/steps/1", "/root/steps/2", "/root/steps/3", "/root/steps/13"]) {
       const host = mount(allKinds, path, { options: { capabilities } });
       expect(fieldOf(host, "tools").getAttribute("data-choice"), path).toBe("many");
+      // Not set: the node gets every tool its host gives a node, each one here that runs, which the boxes show, shut.
+      expect(everyTool(host)?.checked, path).toBe(true);
+      expect(everyTool(host)!.closest("label")?.textContent).toContain("Every tool this host gives a node");
       const boxes = boxesOf(host);
-      expect(boxes.map((box) => [box.value, box.checked, box.disabled]), path).toEqual([["read", false, false], ["web_fetch", false, false], ["browser", false, true]]);
+      expect(boxes.map((box) => [box.value, box.checked, box.disabled]), path).toEqual([["read", true, true], ["web_fetch", true, true], ["browser", false, true]]);
       expect(boxes[1]!.text).toContain("Reads a web page.");
       expect(boxes[0]!.text).toContain("Read a file.");
       expect(boxes[2]!.text).toContain("Needs BROWSERBASE_API_KEY.");
       drop(host);
     }
   });
-  it("writes the tools ticked through setField, in the order they were ticked, and none ticked removes the field", async () => {
+  it("names only the tools ticked once every tool is unticked, none ticked being no tools, and every tool ticked again removing the field", async () => {
     const onDoc = vi.fn<Edit>();
     const path = "/root/steps/1";
     const host = mount(allKinds, path, { onDoc, options: { capabilities } });
-    await tick(host, "web_fetch");
-    const one = setField(allKinds, path, "tools", ["web_fetch"]);
-    expect(onDoc.mock.calls[0]).toEqual([one.doc, one]);
+    await tickEvery(host);
+    const given = setField(allKinds, path, "tools", ["read", "web_fetch"]);
+    expect(onDoc.mock.calls[0]).toEqual([given.doc, given]);
+    expect(boxesOf(host).map((box) => [box.value, box.checked, box.disabled])).toEqual([["read", true, false], ["web_fetch", true, false], ["browser", false, true]]);
     await tick(host, "read");
-    const two = setField(one.doc, path, "tools", ["web_fetch", "read"]);
-    expect(onDoc.mock.calls[1]).toEqual([two.doc, two]);
+    const one = setField(given.doc, path, "tools", ["web_fetch"]);
+    expect(onDoc.mock.calls[1]).toEqual([one.doc, one]);
     await tick(host, "web_fetch");
+    // An empty list gives the node no tools; leaving the field out would give it every one.
+    const none = setField(one.doc, path, "tools", []);
+    expect(onDoc.mock.calls[2]).toEqual([none.doc, none]);
+    expect(at(none.doc, path).tools).toEqual([]);
+    expect(everyTool(host)!.checked).toBe(false);
+    expect(fieldOf(host, "tools").textContent).toContain("None ticked: the node runs without tools.");
     await tick(host, "read");
-    const none = setField(setField(two.doc, path, "tools", ["read"]).doc, path, "tools", undefined);
-    expect(onDoc.mock.calls[3]).toEqual([none.doc, none]);
-    expect(at(none.doc, path).tools).toBeUndefined();
+    const back = setField(none.doc, path, "tools", ["read"]);
+    expect(onDoc.mock.calls[3]).toEqual([back.doc, back]);
+    await tickEvery(host);
+    const every = setField(back.doc, path, "tools", undefined);
+    expect(onDoc.mock.calls[4]).toEqual([every.doc, every]);
+    expect(at(every.doc, path).tools).toBeUndefined();
   });
   it("keeps a tool the node names that the server does not list, or does not run, ticked and open", async () => {
     const onDoc = vi.fn<Edit>();
     const path = "/root/steps/1";
     const doc = setField(allKinds, path, "tools", ["browser", "mystery"]).doc;
     const host = mount(doc, path, { onDoc, options: { capabilities } });
+    expect(everyTool(host)!.checked).toBe(false);
     expect(boxesOf(host).map((box) => [box.value, box.checked, box.disabled])).toEqual([["read", false, false], ["web_fetch", false, false], ["browser", true, false], ["mystery", true, false]]);
     await tick(host, "mystery");
     const expected = setField(doc, path, "tools", ["browser"]);
@@ -794,6 +811,56 @@ describe("NodeForm, the names a node reads", () => {
     await key(textControl(host, "describe"), "Tab");
     expect(textControl(host, "describe").value).toBe("{item}");
   });
+  it("scrolls the list to keep the suggestion the arrow keys are on in view", async () => {
+    // Rows 32 px tall, the list showing two of them.
+    const top = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) { return this.getAttribute("role") === "option" ? [...this.parentElement!.children].indexOf(this) * 32 : 0; });
+    const tall = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) { return this.getAttribute("role") === "option" ? 32 : 0; });
+    const shows = vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) { return this.getAttribute("role") === "listbox" ? 64 : 0; });
+    try {
+      const host = mount(allKinds, "/root/steps/5");
+      const describe = textControl(host, "describe");
+      await type(describe, "{");
+      const count = options().length;
+      expect(count).toBeGreaterThan(3);
+      const list = document.querySelector<HTMLElement>('[role="listbox"]')!;
+      const scrolled = [];
+      for (const name of ["ArrowDown", "ArrowDown", "ArrowDown", "ArrowUp", "ArrowUp", "ArrowUp", "ArrowUp"]) {
+        await key(describe, name);
+        scrolled.push(list.scrollTop);
+      }
+      // Down to row 1, shown already; to 2 and 3, a row further each. Up to 2, shown already; to 1 and 0, a row back each.
+      // Up again wraps to the last row, at the list's end.
+      expect(scrolled).toEqual([0, 32, 64, 64, 32, 0, (count - 2) * 32]);
+    } finally {
+      top.mockRestore();
+      tall.mockRestore();
+      shows.mockRestore();
+    }
+  });
+  it("takes a name in place of the whole name the cursor is in, keeping a path or a ? after it, and leaves the cursor after the placeholder", async () => {
+    const host = mount(allKinds, "/root/steps/5");
+    const describe = textControl(host, "describe");
+    /** Types `value` with the cursor after its first `{no` or `{to`, as when it is moved back into a name and typed in. */
+    const typeAt = async (value: string, at: string) => {
+      const proto = describe instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(describe, value);
+      const caret = value.indexOf(at) + at.length;
+      describe.setSelectionRange(caret, caret);
+      await act(async () => { describe.dispatchEvent(new Event("input", { bubbles: true })); });
+    };
+    for (const [typed, at, taken] of [
+      ["for {notes} now", "{no", "for {notes} now"],
+      ["for {nothere.summary} now", "{no", "for {notes.summary} now"],
+      ["{toxx?}", "{to", "{topic?}"],
+      ["for {no now", "{no", "for {notes} now"],
+      ["see {nofile.txt", "{no", "see {notes}file.txt"],
+    ] as const) {
+      await typeAt(typed, at);
+      expect(options()).toEqual([at === "{no" ? "notes" : "topic"]);
+      await key(describe, "Enter");
+      expect([describe.value, describe.selectionStart]).toEqual([taken, taken.lastIndexOf("}") + 1]);
+    }
+  });
   it("completes inside a JSON field's strings", async () => {
     const host = mount(allKinds, "/root/steps/4");
     await type(textControl(host, "state"), '{ "text": "{fa');
@@ -919,6 +986,33 @@ describe("NodeForm, the schema a node owns", () => {
     expect(host.querySelectorAll("[data-question]")).toHaveLength(0);
     await click(button(host, "Add a question"));
     expectSchema(onDoc, 0, empty, { type: "object", properties: { question: { type: "boolean" } } });
+  });
+  it("carries a sift question's new name into the keep that names it, in the same edit", async () => {
+    const SIFT = "/root/steps/6";
+    const QS = { type: "object", additionalProperties: false, required: ["valid"], properties: { valid: { type: "boolean", description: "Is it real?" } } };
+    for (const kept of ["valid", "valid.confidence"]) {
+      const doc = setField(setField(setSchema(allKinds, "Kept", QS).doc, SIFT, "out", "Kept").doc, SIFT, "keep", { path: kept, gte: 0.5 }).doc;
+      const onDoc = vi.fn<Edit>();
+      const host = mount(doc, SIFT, { onDoc });
+      await type(control(host, "question valid"), "real");
+      await enter(control(host, "question valid"));
+      expect(onDoc, kept).toHaveBeenCalledTimes(1);
+      const renamed = setSchema(doc, "Kept", { ...QS, required: ["real"], properties: { real: QS.properties.valid } }).doc;
+      expect(onDoc.mock.calls[0]![0], kept).toEqual(setField(renamed, SIFT, "keep", { path: kept.replace("valid", "real"), gte: 0.5 }).doc);
+      drop(host);
+    }
+  });
+  it("refuses to remove the question a sift's keep names, and says to keep on another first", async () => {
+    const SIFT = "/root/steps/6";
+    const QS = { type: "object", required: ["valid", "tone"], properties: { valid: { type: "boolean", description: "Is it real?" }, tone: { type: "boolean", description: "Is it calm?" } } };
+    const doc = setField(setField(setSchema(allKinds, "Kept", QS).doc, SIFT, "out", "Kept").doc, SIFT, "keep", { path: "valid.confidence", gte: 0.5 }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, SIFT, { onDoc });
+    await click(button(host, "Remove valid"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-schema] [role="alert"]')!.textContent).toBe("Keep is on “valid”: put Keep on another question first.");
+    await click(button(host, "Remove tone"));
+    expect(onDoc).toHaveBeenCalledTimes(1);
   });
   it("edits a schema of another kind as JSON, and refuses text that is not JSON", async () => {
     const onDoc = vi.fn<Edit>();

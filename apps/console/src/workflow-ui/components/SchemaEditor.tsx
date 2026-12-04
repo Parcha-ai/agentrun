@@ -1,8 +1,9 @@
-import { EditError, type EditResult, schemaUsers, setSchema, type WorkflowDocument } from "@dsl/edit";
+import { EditError, type EditResult, schemaUsers, setField, setSchema, type WorkflowDocument } from "@dsl/edit";
 import { compileQuestions } from "@dsl/system-one";
 import { X } from "lucide-react";
 import * as React from "react";
 import { schemasOf } from "../lib/nodeChoices";
+import { nodeAt } from "../lib/nodeFields";
 import { addQuestion, asKind, putQuestion, type Question, type QuestionKind, questionsOf, removeQuestion } from "../lib/questions";
 import { Button } from "../ui/button";
 import { Picker } from "../ui/picker";
@@ -14,6 +15,13 @@ import { DraftText } from "./DraftText";
 
 const KINDS: { value: QuestionKind; label: string }[] = [{ value: "noul", label: "yes or no" }, { value: "choice", label: "choice" }, { value: "score", label: "score" }];
 
+/** The question a sift's keep is on (its path: a question's id, or `<id>.confidence`), or undefined for none. */
+function keptOn(keep: unknown): { question: string; confidence: boolean } | undefined {
+  const path = typeof keep === "object" && keep !== null ? (keep as { path?: unknown }).path : undefined;
+  if (typeof path !== "string" || path === "") return undefined;
+  return path.endsWith(".confidence") ? { question: path.slice(0, -".confidence".length), confidence: true } : { question: path, confidence: false };
+}
+
 /** `id`: the schema the node at `path` names; `scope`: whose schemas they are (schemaScope); `asked`: whether the node
  *  asks its schema's properties as questions (a judge or a sift). */
 export function SchemaEditor({ doc, path, id, scope, asked, onDoc }: {
@@ -23,10 +31,18 @@ export function SchemaEditor({ doc, path, id, scope, asked, onDoc }: {
   const schemas = schemasOf(doc, scope);
   const schema = schemas[id] as Record<string, unknown>;
   const others = schemaUsers(doc, id, scope).filter((user) => user !== `${path}/out`);
-  const write = (next: Record<string, unknown>): boolean => {
+  const keep = nodeAt(doc, path)?.keep;
+  const kept = keptOn(keep);
+  /** Write the schema as `next`; with `renamed`, a question's old and new id, a keep that keeps on it follows, in the
+   *  same result, so the host takes one document and one undo step. */
+  const write = (next: Record<string, unknown>, renamed?: { from: string; to: string }): boolean => {
     let result: EditResult;
     try {
       result = setSchema(doc, id, next, scope);
+      if (renamed && kept?.question === renamed.from) {
+        const moved = setField(result.doc, path, "keep", { ...(keep as object), path: kept.confidence ? `${renamed.to}.confidence` : renamed.to });
+        result = { ...moved, changed: [...new Set([...result.changed, ...moved.changed])] };
+      }
     } catch (refused) {
       if (!(refused instanceof EditError)) throw refused;
       setError(refused.message);
@@ -46,10 +62,13 @@ export function SchemaEditor({ doc, path, id, scope, asked, onDoc }: {
         : questions
           ? <>
             {questions.map((question) => (
-              <QuestionEditor key={question.id} question={question} remove={() => write(removeQuestion(schema, question.id))} put={(next) => {
+              <QuestionEditor key={question.id} question={question} remove={() => {
+                if (kept?.question === question.id) { setError(`Keep is on “${question.id}”: put Keep on another question first.`); return; }
+                write(removeQuestion(schema, question.id));
+              }} put={(next) => {
                 if (!next.id) { setError("A question needs an id."); return false; }
                 if (next.id !== question.id && questions.some((other) => other.id === next.id)) { setError(`A question is named “${next.id}” already.`); return false; }
-                return write(putQuestion(schema, question.id, next));
+                return write(putQuestion(schema, question.id, next), next.id !== question.id ? { from: question.id, to: next.id } : undefined);
               }} />
             ))}
             <Button type="button" size="xs" onClick={() => write(addQuestion(schema))}>Add a question</Button>

@@ -5,8 +5,9 @@ import { Suggestions } from "../ui/suggestions";
 
 // Completing a `{placeholder}` in a text field as it is typed: once the cursor is in a placeholder's name (the DSL's
 // openPlaceholderAt), a list of the names it may read that begin with what is typed opens under the field. Taking one
-// puts in the name, closes the placeholder, and leaves the cursor after it; the field's text is still a draft, written
-// when the field is left.
+// puts it in, in a closed placeholder in place of the whole name the cursor is in (a path, `.summary`, or `?` after
+// that name staying), in an open one before what follows, closing it; it leaves the cursor after the placeholder. The
+// field's text is still a draft, written when the field is left.
 
 /** `text`: the field's text; `onText`: what takes a new one. `complete`: the names for a prefix, or undefined for a
  *  field the run fills no placeholder in, which then completes nothing. */
@@ -33,10 +34,14 @@ export function usePlaceholders(text: string, onText: (text: string) => void, co
   };
   const take = (name: string) => {
     if (!open) return;
+    // In a placeholder closed after the cursor, the taken name replaces the rest of the name the cursor is in, and a path
+    // or `?` after it stays. In one left open, what follows the cursor is other text, kept as it is.
     const after = text.slice(open.caret);
-    caret.current = open.start + 1 + name.length + 1;
+    const closed = /^[A-Za-z0-9_$]*((?:\.[A-Za-z0-9_.$]*)?\??\})/.exec(after);
+    const tail = closed ? closed[1] : "}";
+    caret.current = open.start + 1 + name.length + tail.length;
     setOpen(undefined);
-    onText(`${text.slice(0, open.start + 1)}${name}${after.startsWith("}") ? "" : "}"}${after}`);
+    onText(`${text.slice(0, open.start + 1)}${name}${tail}${closed ? after.slice(closed[0].length) : after}`);
   };
   const shown = options.length > 0;
   return {
