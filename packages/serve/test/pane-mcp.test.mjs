@@ -54,7 +54,8 @@ async function paneServer(t, { where = "copy", disk, pushFrom } = {}) {
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", () => {
-      pulls.push({ url: req.url, authorization: req.headers.authorization, body: JSON.parse(body || "null") });
+      // Only the API's calls (POSTs): a host's probe of a new loopback listener (GET /) is no call of the server's.
+      if (req.method === "POST") pulls.push({ url: req.url, authorization: req.headers.authorization, body: JSON.parse(body || "null") });
       res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ number: 3, html_url: "https://github.com/acme/private/pull/3" }));
     });
   });
@@ -70,7 +71,7 @@ async function paneServer(t, { where = "copy", disk, pushFrom } = {}) {
   const cloned = await cloneAgentRepo(access);
   assert.equal(cloned.cloned, true, cloned.note);
   const journal = [];
-  const mcp = await startPaneMcp({ repo: { ...access, ...(disk ? { workspace: disk(workspace) } : {}), where }, ...(pushFrom ? { pushFrom: () => pushFrom(workspace) } : {}), api: `http://127.0.0.1:${api.address().port}`, journal: async (kind, data) => void journal.push({ kind, data }), redact, hold });
+  const mcp = await startPaneMcp({ repo: { ...access, ...(disk ? { workspace: disk(workspace) } : {}), where }, ...(pushFrom ? { pushFrom: (push) => pushFrom(workspace, push) } : {}), api: `http://127.0.0.1:${api.address().port}`, journal: async (kind, data) => void journal.push({ kind, data }), redact, hold });
   t.after(() => mcp.close());
   return { dir, folder, pull, token, mcp, journal, pulls, held };
 }
@@ -180,11 +181,12 @@ test("web_search and web_fetch: the server searches and reads for the pane (offe
 
 test("a pane's web_fetch is the run's own, its public-host guard included: a loopback page is refused on the server, never fetched", async () => {
   const { paneFetch } = await import("../dist/runner/pane-web.js");
+  // Its own path: a host's probe of a new loopback listener (GET /) is no fetch.
   let hit = false;
-  const local = createServer((_req, res) => ((hit = true), res.end("secret")));
+  const local = createServer((req, res) => ((hit ||= req.url === "/secret-page"), res.end("secret")));
   await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve));
   try {
-    const page = await paneFetch({}, { url: `http://127.0.0.1:${local.address().port}/` }, new AbortController().signal);
+    const page = await paneFetch({}, { url: `http://127.0.0.1:${local.address().port}/secret-page` }, new AbortController().signal);
     assert.equal(page.ok, false);
     assert.match(page.text, /private|local|refused/i, page.text);
     assert.equal(hit, false);
@@ -193,13 +195,20 @@ test("a pane's web_fetch is the run's own, its public-host guard included: a loo
   }
 });
 
-test("a push asks where to read the workspace at each push: through the session's live sandbox (a copy), never over a disk its mount holds; with none live, the repository's own way", { timeout: 120_000 }, async (t) => {
+test("a push runs inside pushFrom, told where to read the workspace at each push: through the session's live sandbox (a copy), never over a disk its mount holds; with none live, the repository's own way", { timeout: 120_000 }, async (t) => {
   // The disk, held by the sandbox's mount: a command on it never comes back in a push's time.
   const execs = [];
   const disk = (workspace) => new Proxy(workspace, { get: (target, key) => (key === "exec" ? async (argv) => (execs.push(argv[0]), Promise.reject(new Error("the disk is held by the sandbox's mount"))) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   let live = true;
   const asked = [];
-  const pushFrom = async (workspace) => (asked.push(live), live ? { workspace, where: "copy" } : undefined);
+  // The push runs inside it (pane-loop.ts keeps the sandbox until it ends): the branch is on the remote before it returns.
+  const landed = [];
+  const pushFrom = async (workspace, push) => {
+    asked.push(live);
+    const answer = await push(live ? { workspace, where: "copy" } : undefined);
+    if (answer.ok) landed.push(git(pull.bare, "rev-parse", `refs/heads/${answer.branch}`));
+    return answer;
+  };
   const { folder, pull, mcp } = await paneServer(t, { where: "disk", disk, pushFrom });
   const client = await connect(t, mcp.url, `Bearer ${mcp.token}`);
   git(folder, "switch", "-q", "-c", "fix-live");
@@ -210,6 +219,7 @@ test("a push asks where to read the workspace at each push: through the session'
   assert.notEqual(pushed.isError, true, pushed.content[0].text);
   assert.equal(git(pull.bare, "rev-parse", "refs/heads/fix-live"), git(folder, "rev-parse", "HEAD"), "pushed from the copy read through the live sandbox");
   assert.deepEqual(execs, [], "nothing ran on the disk");
+  assert.deepEqual(landed, [git(folder, "rev-parse", "HEAD")], "the push ran inside pushFrom, done before it returned");
   live = false;
   const held = await client.callTool({ name: "push_branch", arguments: { branch: "fix-later" } });
   assert.equal(held.isError, true, "with no sandbox live, the push runs on the disk, as the repository says");

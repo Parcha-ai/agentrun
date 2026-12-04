@@ -34,9 +34,9 @@ import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { adapterRunGate, capModelOf, claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
-import { cloneAgentRepo } from "./agent-repo.js";
+import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
-import { activityClock } from "./activity-clock.js";
+import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
@@ -272,8 +272,10 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               }
               return { box, fresh: computer.fresh === true, release: () => computer.release("ended") };
             };
-            // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom).
+            // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom). The last one's
+            // release while it runs: its mount holds the disk till it ends.
             let liveBox: Awaited<ReturnType<typeof claimBox>>["box"] | undefined;
+            let boxGoing: Promise<unknown> | undefined;
             // A sandbox its provider lost is let go (the session's sharedBox), and the next need makes a new one: its commands
             // come from outside the run's tool calls, where the claim starts none in place of a lost one (lostAware).
             const makeBox = async (lost: (words: string) => void): Promise<CodexBox> => {
@@ -283,7 +285,9 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 client: box.computer.client,
                 release: () => {
                   if (liveBox === box) liveBox = undefined;
-                  return release();
+                  const going = release();
+                  boxGoing = going.catch(() => undefined);
+                  return going;
                 },
               };
             };
@@ -350,12 +354,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               // wrote. So a push while it lives copies the git folder out through the sandbox itself, and pushes from the copy
               // here; with none live, the disk is free and the push runs as before.
               ...(launch.repo !== undefined && mode === 2
-                ? {
-                    pushFrom: async () => {
-                      const live = liveBox;
-                      return live ? { workspace: await ws.workspace.attach(live.computer, live.check), where: "copy" as const } : undefined;
-                    },
-                  }
+                ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, live.check), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
               web: (host.paneWeb ?? serverWeb)(webEnv),
@@ -531,6 +530,24 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
 
 /** Codex's thread files written into `home`'s sessions/ from the journal's rollout pieces, in order; answers each file's
  *  size, where its mirror starts. */
+/** pane-mcp's `pushFrom` for a session whose sandbox mounts the agent's disk (Mode 2). The push is work on the session's
+ *  clock from before it picks where to read until it ends, so the sandbox's idle time never lets it go under the copy
+ *  (codex-attach.ts sharedBox). A release already under way is waited out first: its mount holds the disk till it ends,
+ *  and a push on the disk would wait behind it. Then a live sandbox is read through (`read`); with none, the disk. */
+export function pushThroughBox<B>(clock: () => ActivityClock, live: () => B | undefined, going: () => Promise<unknown> | undefined, read: (box: B) => Promise<Pick<PushOptions, "workspace" | "where">>): NonNullable<PaneMcpOptions["pushFrom"]> {
+  return async (push) => {
+    const work = clock().work;
+    work.start();
+    try {
+      await going();
+      const box = live();
+      return await push(box === undefined ? undefined : await read(box));
+    } finally {
+      work.end(Date.now());
+    }
+  };
+}
+
 export async function restoreThreads(home: string, entries: readonly { kind: string; data?: unknown }[]): Promise<Map<string, number>> {
   const files = new Map<string, string>();
   for (const entry of entries) {
