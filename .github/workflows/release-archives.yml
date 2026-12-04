@@ -35,7 +35,8 @@ jobs:
     # and takes the archives only when their tree is the tag's, the artifact is the one this job kept (by id, made before it ended,
     # each file signed by release-sign), and the smoke passed on them (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one
     # since the last release has a fragment, the cut that releases it alone first is packed and kept too (release-cut.mjs --alone), and
-    # when two or more have, the cut that releases them together first (release-cut.mjs --after).
+    # when that is another tree (two or more have, or a commit after the one that has changed a Python project with no fragment), the
+    # cut that releases them together first (release-cut.mjs --after).
     # A commit with no fragment to release is not cut. Not a required check: a failure here costs a release the time to build, and
     # stops no merge. On a GitHub-hosted runner, as release.yml's verify job is, set up as it is (npm and the repository's pnpm from
     # npm, no dependency cache), since its archives are the ones npm gets.
@@ -139,7 +140,8 @@ jobs:
           retention-days: 3
           overwrite: true
       # Or the commits before it were on main, or pushed together, before its own push, and were released together first (beta.177): when
-      # two or more of them have a fragment, that cut is packed too, on the release the first cut is on (the tags the alone cut made are
+      # that is a tree of its own (two or more of them have a fragment, or one has and a commit after it moved a Python project's version
+      # with none), that cut is packed too, on the release the first cut is on (the tags the alone cut made are
       # deleted here first, --previous), from a clean checkout, and kept under its own tree's name.
       - name: Cut it again after the commits before it were released together, tagged in this checkout only
         id: after

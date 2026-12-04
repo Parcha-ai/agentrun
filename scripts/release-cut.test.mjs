@@ -829,6 +829,28 @@ test('the third cut is skipped when fewer than two commits before it carry a fra
   assert.equal((await cutHere({ root: repo.dir, sha: next, ...day })).tree, alone.tree, 'the skipped cut is the alone cut\'s tree');
 });
 
+test('with one commit before it carrying a fragment, the third cut is still built when a commit after that one changes the Python client with no fragment: released together, the client moves once', async t => {
+  const repo = repository(t);
+  const day = { date: '2026-12-02', when: '2026-12-02T09:00:00Z' };
+  // repo.sha: fragments and a client change; then a client change with no fragment; then this one.
+  const client = repo.commit('fix: the client again, nothing to release', { 'python/agentrun/_client.py': 'START = 3\n' });
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  // release-cut.yml with the two before it pushed together, then this one: the client moves once, in beta.14.
+  assert.equal((await prepareCut({ root: repo.dir, sha: client, ...day, ...fake() })).tag, 'v0.1.0-beta.14');
+  const real = await prepareCut({ root: repo.dir, sha: next, ...day, ...fake() });
+  assert.match(repo.git('show', `${real.commit}:python/pyproject.toml`), /version = "0\.3\.5"/);
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  // The alone cut releases repo.sha alone: the client's change after it moves the client again in this one's cut.
+  const alone = await cutAlone({ root: repo.dir, sha: next, ...day });
+  for (const tag of [...alone.before, alone.tag]) repo.git('tag', '-d', tag);
+  assert.match(repo.git('show', `${alone.commit}:python/pyproject.toml`), /version = "0\.3\.6"/);
+  assert.notEqual(alone.tree, real.tree, 'one commit carries a fragment, and still the alone cut is not the release');
+  const after = await cutAfter({ root: repo.dir, sha: next, ...day });
+  assert.equal(after.skip, undefined, JSON.stringify(after));
+  assert.deepEqual([after.before, after.tag, after.tree], [['v0.1.0-beta.14'], real.tag, real.tree], 'the third cut is the release');
+  assert.deepEqual(repo.git('tag', '--list').split('\n'), ['v0.1.0-beta.13', 'v0.1.0-beta.14', 'v0.1.0-beta.15'], 'the alone cut\'s tags are gone, the third cut\'s kept');
+});
+
 test('the command takes --after for the third cut, and one of --alone and --after only', async t => {
   const repo = repository(t);
   const third = repo.commit('feat: a third (#4)', { 'changes/c-feature.md': '---\npackages: repo\nkind: feature\n---\nA third.\n' });

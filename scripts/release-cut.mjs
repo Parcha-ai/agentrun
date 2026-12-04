@@ -394,8 +394,10 @@ export async function cutAlone({ root = defaultRoot, sha, date, when }) {
  * first (cutHere of the one before it), then `sha` on that tag. That is the release when they were on main, or pushed together, before
  * `sha`'s own push: beta.177, where the queue built #4737's commit on main with #4741 and the commit before it unreleased, and
  * release-cut.yml released those two as beta.176 and #4737 as beta.177. Returns `sha`'s cut with `before`, the tag cut first, or
- * `{ skip: true, reason }` when fewer than two commits before it have a fragment to release: with none it is cutHere's cut, with one
- * cutAlone's.
+ * `{ skip: true, reason }` when it is another cut's tree: with no commit before it that has a fragment to release, cutHere's; with
+ * one, cutAlone's, unless a commit after that one moves a version line of its own (a Python project's client changed with no
+ * fragment): released together, it moves once, in the first release; alone, it moves again in `sha`'s. So with one, the trees are
+ * compared, cutAlone's tags deleted here before this cut's are made.
  */
 export async function cutAfter({ root = defaultRoot, sha, date, when }) {
   const commits = await commitsSinceRelease({ root, sha });
@@ -408,9 +410,18 @@ export async function cutAfter({ root = defaultRoot, sha, date, when }) {
     if (fresh.length) carrying += 1;
     for (const path of fresh) seen.add(path);
   }
-  if (carrying < 2) return { skip: true, reason: `${carrying ? 'one commit' : 'no commit'} before ${commits.at(-1)} since the last release has a fragment to release: released together first, they are ${carrying ? "cutAlone's" : "cutHere's"} cut` };
+  const same = { skip: true, reason: `${carrying ? 'one commit' : 'no commit'} before ${commits.at(-1)} since the last release has a fragment to release: released together first, they are ${carrying ? "cutAlone's" : "cutHere's"} cut` };
+  if (!carrying) return same;
+  const forget = async tags => { if (tags.length) await gitIn(root)(['tag', '-d', ...tags]); };
+  const alone = carrying === 1 ? await cutAlone({ root, sha, date, when }) : undefined;
+  if (alone && !alone.skip) await forget([...alone.before, alone.tag]);
   const first = await cutHere({ root, sha: earlier.at(-1), date, when });
-  return { ...await cutHere({ root, sha: commits.at(-1), date, when }), before: [first.tag] };
+  const cut = await cutHere({ root, sha: commits.at(-1), date, when });
+  if (cut.skip || (alone && !alone.skip && alone.tree === cut.tree)) {
+    await forget([first.tag, ...(cut.skip ? [] : [cut.tag])]);
+    return cut.skip ? cut : same;
+  }
+  return { ...cut, before: [first.tag] };
 }
 
 /**
