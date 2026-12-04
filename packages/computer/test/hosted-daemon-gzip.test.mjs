@@ -13,6 +13,8 @@ import { DAEMON, fakeHost } from "./fake-host.mjs";
 import { API, fakeOrgoApi, fakeOrgoChannel, KEY, WORKSPACE } from "./fake-orgo.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
+const { computerNameFor } = await import("../dist/index.js");
+const NAME = "agentrun.computer.name";
 const { create: orgoProvider } = await import("../dist/orgo.js");
 
 const SPEC = { image: "img", lifetimeMs: 600_000, network: "none" };
@@ -127,6 +129,51 @@ test("the gzip starts when the daemon is read and only the upload waits for it: 
 	});
 });
 
+test("a start cut short while its gzip is still being made (a read that lists another instance's older machine of the request) sends nothing to the machine it deleted: no upload and no exec, through a file API or through exec", async () => {
+	for (const fileApi of [true, false]) {
+		const { path } = daemonFile();
+		const requestId = `gzip-cut-${++requests}`;
+		const name = computerNameFor(requestId);
+		const hook = { onStep: async () => {} };
+		const fake = fakeHost({ fileApi, onStep: (step, machine) => hook.onStep(step, machine) });
+		const provider = new HostedProvider(fake.host, { daemonPath: path, timeouts: TIMEOUTS });
+		// A computer made first and let go: its daemon and init give the racing machine an up computer's answers.
+		const donorRef = made(await provider.create(SPEC, { requestId: `gzip-donor-${++requests}` }));
+		const donor = fake.machines.get(donorRef.id);
+		const up = { daemon: { ...donor.daemon }, init: { ...donor.init } };
+		made(await provider.release(donorRef, "delete"));
+		await withGzip({ hold: true }, async ({ calls, release }) => {
+			let other;
+			let lists = 0;
+			hook.onStep = async (step) => {
+				// The read after the vendor's answer (the request's second listing) lists another instance's older machine.
+				if (step !== "list" || ++lists !== 2) return;
+				const ours = [...fake.machines.values()].find((m) => m.labels?.[NAME] === name && !m.deleted);
+				other = fake.add({ labels: ours.request.labels, image: ours.image });
+				other.createdAt = new Date(0);
+				other.daemon = { ...up.daemon };
+				other.init = { ...up.init };
+			};
+			const creating = provider.create(SPEC, { requestId });
+			const mine = () => [...fake.machines.values()].find((m) => m.labels?.[NAME] === name && m !== other);
+			assert.ok(await until(() => mine()?.deleted === true), `the read deleted this create's machine while its gzip was held (fileApi ${fileApi})`);
+			assert.equal(calls.length, 1, "its gzip was started, and is still held");
+			// The gzip ends only after the delete: a start still waiting on it would upload into the deleted machine now.
+			release();
+			const answer = made(await creating);
+			assert.equal(answer.id, other.id, "the older machine is the request's computer");
+			await pause(100);
+			const id = mine().id;
+			const gone = fake.calls.findIndex(([what, of]) => what === "delete" && of === id);
+			assert.ok(gone >= 0, "this create's machine was deleted");
+			const after = fake.calls.slice(gone).filter(([what, of]) => of === id && (what === "upload" || what.startsWith("exec ") || what.startsWith("once ")));
+			assert.deepEqual(after, [], `nothing reaches the deleted machine (fileApi ${fileApi})`);
+			assert.ok(!fake.uploads.some(({ machine }) => machine === id), "no upload into it at all");
+			made(await provider.release(answer, "delete"));
+		});
+	}
+});
+
 test("an unchanged, settled daemon is gzipped once for every create; a gzip that fails is never kept, and the next create makes it again", async () => {
 	const { path, bytes } = daemonFile();
 	// The file settles before it is first read, so its read (and its gzip) may be kept.
@@ -159,6 +206,28 @@ test("an unchanged, settled daemon is gzipped once for every create; a gzip that
 		await provider.release(ref, "delete");
 	});
 	assert.ok(bytes.length > 0);
+});
+
+test("an Orgo create aborted while its gzip is still being made answers aborted and sends nothing to the computer: no upload, no command", async () => {
+	const { path } = daemonFile();
+	await withGzip({ hold: true }, async ({ calls, release }) => {
+		const api = fakeOrgoApi();
+		const channel = fakeOrgoChannel();
+		const provider = orgoProvider({ apiKey: KEY, workspaceId: WORKSPACE, apiUrl: API, fetch: api.fetch, channel, daemonPath: path, timeouts: ORGO_TIMEOUTS });
+		const stop = new AbortController();
+		const creating = provider.create({ image: "linux", lifetimeMs: 30 * 60_000, network: "none", labels: { "agentrun.run": "run-1", "agentrun.epoch": "1" } }, { requestId: `gzip-orgo-cut-${++requests}`, signal: stop.signal });
+		assert.ok(await until(() => api.computers.size === 1), "Orgo made the computer while the gzip was held");
+		await pause(50);
+		assert.equal(calls.length, 1, "its gzip was started, and is still held");
+		stop.abort();
+		await pause(20);
+		release();
+		const result = await creating;
+		assert.equal(result.ok, false);
+		assert.equal(result.error.code, "aborted", result.error.message);
+		await pause(100);
+		assert.deepEqual(channel.calls.map(({ op }) => op).filter((op) => op === "upload" || op === "run" || op === "start"), [], "nothing was sent to the computer");
+	});
 });
 
 test("an Orgo create uploads the daemon's gzip too: its install is the same script", async () => {
