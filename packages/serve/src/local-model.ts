@@ -169,7 +169,7 @@ export function localPulls({ pull, finished, log, signal }: { pull: (tag: string
         })
         .catch((error: unknown) => {
           Object.assign(mine, { state: "failed", error: (error instanceof Error ? error.message : String(error)).slice(0, 500) });
-          log?.(logLine("local_model_pull_failed", { tag, bytes: mine.completed_bytes, ms: Math.round(performance.now() - started) }));
+          log?.(logLine("local_model_pull_failed", { tag, bytes: mine.completed_bytes, ms: Math.round(performance.now() - started), level: "warn" }));
         });
       return { ...mine };
     },

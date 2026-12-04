@@ -349,7 +349,7 @@ export class GitHubConnect {
     // GitHub out of reach (no answer, 429, 5xx) decides nothing: 503, so GitHub shows the delivery failed and it can be
     // sent again; the next read of the connection repairs the list from GitHub's own meanwhile (reconcile).
     const unavailable = (why: string) => {
-      this.options.say({ condition: "github_unavailable", action, installation: String(id), reason: why });
+      this.options.say({ condition: "github_unavailable", action, installation: String(id), reason: why, level: "warn" });
       return new ApiError("unavailable", "GitHub could not be asked about this installation; send the delivery again.", { retry_after_ms: 60_000 }, { "retry-after": "60" });
     };
     let answer: { status: number; json: unknown };
@@ -434,7 +434,7 @@ export class GitHubConnect {
   reconcile(turnOff: (detail: string) => number | Promise<number>, { force = false }: { force?: boolean } = {}): Promise<void> {
     if (this.stopping.signal.aborted) return Promise.resolve();
     const repair = this.repair(turnOff, force).catch((error: unknown) => {
-      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_installations_unrepaired", reason: (error as Error).message });
+      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_installations_unrepaired", reason: (error as Error).message, level: "error" });
     });
     this.track(repair);
     return repair;
@@ -480,7 +480,7 @@ export class GitHubConnect {
       for (let page = 1; page <= 20; page++) {
         const answer = await githubCall(this.options.api, `/app/installations?per_page=100&page=${page}`, { jwt: appJwt(credentials.appId, credentials.pem, this.options.now?.() ?? Date.now()), signal: this.stopping.signal });
         if (answer.status !== 200 || !Array.isArray(answer.json)) {
-          this.options.say({ condition: "github_unavailable", reason: `the App's installations: HTTP ${answer.status}` });
+          this.options.say({ condition: "github_unavailable", reason: `the App's installations: HTTP ${answer.status}`, level: "warn" });
           return undefined;
         }
         for (const item of answer.json) {
@@ -490,7 +490,7 @@ export class GitHubConnect {
         if (answer.json.length < 100) break;
       }
     } catch (error) {
-      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_unavailable", reason: `the App's installations: ${(error as Error).message}` });
+      if (!this.stopping.signal.aborted) this.options.say({ condition: "github_unavailable", reason: `the App's installations: ${(error as Error).message}`, level: "warn" });
       return undefined;
     }
     return found;

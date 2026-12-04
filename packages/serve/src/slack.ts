@@ -179,10 +179,10 @@ export class SlackPosts extends Webhooks {
       // durable does the new URL go: the store never names a URL that is gone. If it can't go back, the new URL stays,
       // and the next start removes whichever URL the setting does not name (load).
       const restored = await (was ? this.write(was) : this.unwrite()).then(() => true, () => false);
-      if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message }));
+      if (restored) await this.secrets.remove(scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message, level: "error" }));
       throw error;
     }
-    if (was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message }));
+    if (was && was.secret_scope !== scope) await this.secrets.remove(was.secret_scope).catch((removal: Error) => this.say({ condition: "url_unremoved", error: removal.message, level: "error" }));
     return { created: !was, view: this.slackView() };
   }
 

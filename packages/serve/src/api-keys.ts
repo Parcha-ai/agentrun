@@ -107,7 +107,7 @@ export class ApiKeys {
       if (!isKept(kept) || row.key !== API_KEY_SETTING + kept.id) {
         const id = row.key.slice(API_KEY_SETTING.length);
         this.#unreadable.add(id);
-        this.#say({ condition: "api_key_unreadable", key: row.key, effect: `ignored: it opens nothing, and counts toward the limit until DELETE /v2/settings/api-keys/${encodeURIComponent(id)} removes it` });
+        this.#say({ condition: "api_key_unreadable", key: row.key, effect: `ignored: it opens nothing, and counts toward the limit until DELETE /v2/settings/api-keys/${encodeURIComponent(id)} removes it`, level: "warn" });
         continue;
       }
       const used = kept.last_used_at === null ? null : Date.parse(kept.last_used_at);
@@ -230,7 +230,7 @@ export class ApiKeys {
       .then((replaced) => {
         if (replaced) held.row = next;
       })
-      .catch((error: unknown) => this.#say({ condition: "api_key_use_not_saved", id: held.row.id, error: error instanceof Error ? error.message : String(error) }))
+      .catch((error: unknown) => this.#say({ condition: "api_key_use_not_saved", id: held.row.id, error: error instanceof Error ? error.message : String(error), level: "error" }))
       .finally(() => {
         held.saving = false;
         this.#writes.delete(write);
