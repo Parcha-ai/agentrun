@@ -3358,7 +3358,10 @@ preset: you give your Composio API key, a toolkit (`github`, `slack`...), the ac
 toolkit's list) and a server name, and the server has Composio make a managed MCP server for them, then saves it as an
 ordinary MCP server with the key sealed as an `x-api-key` header. `POST /v2/settings/mcp-servers/composio/tools`
 `{api_key, toolkit}` lists the actions, and `POST /v2/settings/mcp-servers/composio/toolkits` `{api_key}` lists the
-toolkits Composio offers (`{toolkits: [{slug, name}]}`, by name) for the console's toolkit picker;
+toolkits Composio offers (`{toolkits: [{slug, name}]}`, by name) for the console's toolkit picker, and, to the
+console's page alone (never an API token), the ACTIVE accounts the key's project has connected already
+(`connected: [{toolkit, user_id, auth_config_id, account_id, label?}]`), which a save stands on by naming its toolkit,
+`user_id` and `auth_config_id`;
 `PUT /v2/settings/mcp-servers/{name}/composio` `{api_key, toolkit, tools, user_id?, auth_config_id?, price_usd?}` makes
 and saves the server. In place of `api_key`, `"api_key_env":
 "COMPOSIO_API_KEY"` or `"AGENTRUN_COMPOSIO_API_KEY"` (in the save and both listings) reads the key from that variable, as the server and each runner were started with it, at each use and keeps no copy: the
