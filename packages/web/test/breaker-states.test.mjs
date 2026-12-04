@@ -141,6 +141,27 @@ test("a marked limit inside its own wait only lengthens it; an unmarked longer w
   assert.deepEqual(breaker.read({ answer: FAIL, limit: EXA_RATE() }), { error: UNAVAILABLE });
 });
 
+test("only a rate limit ever opens a wait: a quota in every shape of reset, and a failure meeting no limit (a refused key, an outage), never waits", () => {
+  // Limit's kinds are "quota" and "rate"; a refusal (auth, payment) or an outage is a failure with no limit.
+  const resets = [undefined, 0, 30, "30", 900, 3_600, "soon", new Date(NOW + 90_000).toUTCString(), new Date(NOW - 5_000).toUTCString()];
+  for (const retryAfter of resets) {
+    const { clock, breaker, says } = clocked();
+    breaker.read({ answer: FAIL, limit: { kind: "quota", ...(retryAfter === undefined ? {} : { retryAfter }) } });
+    const now = says();
+    assert.equal(now.left, 0, `quota ${String(retryAfter)}: no wait left`);
+    assert.ok(now.holding === undefined || now.holding.kind === "quota", `quota ${String(retryAfter)}: held as a quota or not at all`);
+    assert.ok(now.held === undefined || now.held.error === UNAVAILABLE, `quota ${String(retryAfter)}: never busy`);
+    // Past any off it set: open, no wait behind it.
+    if (now.holding && Number.isFinite(now.holding.until)) clock.now = now.holding.until;
+    if (!now.holding || Number.isFinite(now.holding.until)) assert.deepEqual(says(), { held: undefined, holding: undefined, off: false, left: 0 }, `quota ${String(retryAfter)}: past its reset`);
+  }
+  for (const failure of [{ class: "refused", code: "auth", message: "key refused" }, { class: "refused", code: "payment_required", message: "no credit" }, { class: "infra", code: "HTTP_503", message: "down" }]) {
+    const { breaker, says } = clocked();
+    assert.equal(breaker.read({ answer: FAIL, failure }), FAIL);
+    assert.deepEqual(says(), { held: undefined, holding: undefined, off: false, left: 0 }, failure.code);
+  }
+});
+
 test("a key breaker joined with a tool's: a limit covering the key trips both, any other the tool's alone; held, off, left and holding read both", () => {
   const clock = { now: NOW };
   const own = searchBreaker(() => clock.now);
