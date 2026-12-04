@@ -246,10 +246,11 @@ export class PaidRefused extends Error {
 
 /** What a paid request's send says of it, for its Pay to settle it on: answered, with `billed` whether its provider
  *  may bill the answer (a keyed provider's status, billedStatus; every decision answered) and, where its provider said
- *  what it cost, `cost`, that figure and the receipt's words for it; or `unbilled`, never billed, and why: it never left
+ *  what it cost, `cost`, that figure and the receipt's words for it; for an answer its provider does not bill, `why`,
+ *  the receipt's words for that (keyed.ts: the status it answered); or `unbilled`, never billed, and why: it never left
  *  this process (keyed.ts unsentWhy, or a hold that buys none of it), or its decision provider refused it unbilled. A
  *  send that failed after its request may have left throws. */
-export type Sent = { billed: boolean; cost?: { usd: number; basis: string } } | { unbilled: string };
+export type Sent = { billed: boolean; cost?: { usd: number; basis: string }; why?: string } | { unbilled: string };
 
 /** What the cap did with a paid request it sent: `unsent`, settled at $0, never billed, and why (Sent's `unbilled`);
  *  `billed`, settled at `usd`, what it may have charged ($0 for an answer its provider bills nothing), with `basis`, the
@@ -330,12 +331,16 @@ function heldLine(fee: Fee, heldUsd: number): Fee {
 }
 
 /** The line of a request held at `held`, once its Pay says what the cap did (`charge`) with what its send said (`sent`):
- *  never billed, $0, saying why; billed at what its provider said it cost, in its words, never above the hold; billed
- *  with no words of its provider's, the held line as it is (an answer billed nothing keeps it too: the line is the
- *  fee, the cap's booking $0); a settle that failed, the hold, saying so and what the charge would have been. */
+ *  never billed, $0, saying why; an answer its provider does not bill, what the cap booked ($0), saying so and why;
+ *  billed at what its provider said it cost, in its words, never above the hold; billed with no words of its
+ *  provider's, the held line as it is; a settle that failed, the hold, saying so and what the charge would have been. */
 function lineOf(held: Fee, sent: Sent, charge: Charge, voice: FeeVoice): Fee {
   const unbilled = (why: string) => `not billed (${voice === "decision" ? why : `not sent: ${why}`})`;
   if (charge.kind === "unsent") return { ...held, usd: 0, basis: unbilled(charge.why) };
+  if (charge.kind === "billed" && "billed" in sent && !sent.billed) {
+    const usd = Math.min(charge.usd, held.usd);
+    return usd === 0 ? { ...held, usd, basis: `not billed (${sent.why ?? "its provider does not bill this answer"})` } : { ...held, usd };
+  }
   if (charge.kind === "billed") return charge.basis === undefined ? held : { ...held, usd: Math.min(charge.usd, held.usd), basis: charge.basis };
   const stands = `${held.basis}; its settle failed, so the hold stands`;
   if (voice === "decision") {

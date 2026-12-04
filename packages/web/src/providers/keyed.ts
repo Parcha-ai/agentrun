@@ -33,17 +33,18 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
       // A request with no price here goes to its Pay at $0 under its provider, marked unpriced: the Pay sends it only
       // when the host pays that provider itself (serve's absorbedProviders) and refuses it unsent otherwise.
       const fee: Fee = feeOf(path, body) ?? { name: `${who}'s ${path}`, by: who.toLowerCase(), usd: 0, basis: `${who}'s ${path} has no price here; its provider's charge is the host's`, unpriced: true };
-      // The answer handed to the caller: the provider's, or, for a hold that buys none of it, a 400 of our own.
+      // The answer handed to the caller: the provider's. A hold that buys none of it hands none: `tooLittle` says why.
       let answer: Response | undefined;
+      let tooLittle: string | undefined;
       await paidSend(pay, fee, signal, async (heldUsd): Promise<Sent> => {
         // What was sent and its fee: the body as asked, or, when the cap held less than its fee (Fee.least), the body
         // fitted to that hold (fitOf), whose fee is never above it.
         let sent: { body: unknown; fee: Fee } = { body, fee };
         if (heldUsd < fee.usd) {
           const fitted = fitOf?.(path, body, heldUsd);
-          // A hold that buys none of it: not sent, never billed; the caller reads a 400.
+          // A hold that buys none of it: not sent, never billed; the caller reads the cap's shortfall (PaidRefused).
           if (!fitted) {
-            answer = new Response(null, { status: 400 });
+            tooLittle = `the run's cap had too little left for one ${who} request: it held $${heldUsd}, and ${fee.name} costs at least $${fee.least?.usd ?? fee.usd}`;
             return { unbilled: `its hold, $${heldUsd}, buys none of it` };
           }
           sent = fitted;
@@ -60,7 +61,7 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
         const billed = billedStatus(response.status);
         if (!chargeOf || !billed) {
           answer = response;
-          return { billed };
+          return billed ? { billed } : { billed, why: `${who} answered ${response.status}, which it does not bill` };
         }
         // The answer read once, to KEYED_MAX_BYTES at most (bytesOf), and handed on as read: keyedCall takes its parse
         // (readAhead), and one past the bound goes on with no body, unreadable as before; its charge is the hold. A 2xx
@@ -74,7 +75,7 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
         readAhead.set(answer, json);
         return { billed, cost: { usd: Math.min(charge.usd, sent.fee.usd), basis: charge.basis } };
       }, fees);
-      if (!answer) throw new PaidRefused(`${fee.name} was not sent`);
+      if (!answer) throw new PaidRefused(tooLittle ?? `${fee.name} was not sent`);
       return answer;
     },
     on,

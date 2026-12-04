@@ -51,8 +51,10 @@ const page = await web.fetch("https://example.org/", { offset: 0, maxChars: 20_0
   sends its paid requests. A request on a call already stopped is never handed to `pay`. One whose send failed before
   it left (stopped as the send began, or a fetch that failed connecting: a name not resolved, a connection refused or
   not made, a TLS certificate or handshake refused) tells `pay` it was never billed, its receipt line says
-  `not billed (not sent: <code>)`, and the call then fails as it would have. A cap books a 4xx at nothing; any other
-  failure stays at the fee.
+  `not billed (not sent: <code>)`, and the call then fails as it would have. A cap books a 4xx other than a 408 at
+  nothing, and its line says so: `not billed (<provider> answered <status>, which it does not bill)`; any other
+  failure stays at the fee. A Firecrawl scrape whose hold buys not one page is not sent, and the call says the run's
+  cap had too little left for one Firecrawl request.
 - `words.rateLimited` is what a keyless provider's rate limit says to the model. A keyed provider's limit (Parallel's,
   keyed Exa's or Firecrawl's 402 or 429, a hosted search's) says, on the call that met it as on every call it holds,
   what its breaker says: that search is busy for the seconds left of its wait, or unavailable for the rest of the run;
