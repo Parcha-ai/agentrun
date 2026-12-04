@@ -30,8 +30,11 @@ export function webSection(web: readonly string[]): string | undefined {
   const what = search && fetch ? "web_search and web_fetch are this platform's own web tools" : search ? "web_search is this platform's own web search" : "web_fetch is this platform's own web page reader";
   const use = [search && "web_search for every web search", fetch && "web_fetch to read a public page"].filter(Boolean).join(" and ");
   const other = search && fetch ? "searches the web or reads a public page" : search ? "searches the web" : "reads a public page";
+  // A tool granted for data web_search does not return (dataforseo's serp/google-organic: a place's rankings) stays the
+  // one for that data; MONID_WEB does not list it, so it is offered beside web_search.
+  const data = search ? " A tool you were given for data web_search does not return, such as a search engine's rankings for a place, is still the one to use for that data." : "";
   const session = fetch ? " web_fetch keeps no session: a page behind a sign-in, or one that needs an earlier page, goes through the browser where you have one." : "";
-  return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.${session}`;
+  return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.${data}${session}`;
 }
 
 /** The run's system prompt, one entry per section, in order (see the file's head). */
