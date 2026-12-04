@@ -1,7 +1,8 @@
 // A monid endpoint that searches the web or reads its pages (tool-names.ts MONID_WEB), granted
-// beside the built-in tool that does its work: the save warns that the tool is built in, and saves. A data endpoint is
-// never warned of, nor a web endpoint granted with neither built-in tool. Faux monid with exa's endpoints
-// (fixtures/faux-monid-web.mjs), no network.
+// beside the built-in tool that does its work: the save warns that the tool is built in, and saves, once per grant: a
+// provider's wildcard in the console card's words (builtInWebWords), whatever it pinned. A data endpoint is never warned
+// of, nor a web endpoint granted with neither built-in tool. Faux monid with exa's endpoints (fixtures/faux-monid-web.mjs),
+// no network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { KEY } from "./fixtures/faux-monid.mjs";
