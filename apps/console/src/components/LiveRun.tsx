@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useResumed } from "@/components/Connection";
 import { NotHere, ProblemCard } from "@/components/Problem";
 import { RunDetail } from "@/components/RunDetail";
-import type { InFlightItem } from "@/components/InFlight";
+import { decisionIn, type InFlightItem } from "@/components/InFlight";
 import { RunError } from "@/components/RunError";
 import { type GraphActions, GraphUnavailable, isPermanent, RunGraphView, useRunGraph } from "@/workflow-ui/components/RunGraphView";
 import { RunSkeleton } from "@/components/Skeleton";
@@ -182,7 +182,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {error && <div className="border-b p-3"><RunError title={error.title} error={error.api} /></div>}
-      <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={FINAL_RUN.has(run.status) ? [] : inFlight} messages={offer.messages} harnessSteers={offer.steers}
+      <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={FINAL_RUN.has(run.status) ? [] : inFlight} decisionAt={decisionIn(graph.data)} messages={offer.messages} harnessSteers={offer.steers}
         graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} onMoved={rereadAndTell} /> : undefined}
         costText={run.kind === "workflow" && !FINAL_RUN.has(run.status) && graph.data ? graphCostText(graph.data) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
