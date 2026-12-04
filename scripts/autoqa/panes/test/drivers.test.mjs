@@ -312,7 +312,7 @@ test("pi: a prompt's timings, tools and end come from its RPC events", async () 
     const ok = (extra = {}) => w.emit({ type: "response", id: cmd.id, command: cmd.type, success: true, ...extra });
     if (cmd.type === "get_state") return ok({ data: { sessionId: "s1", messageCount: 4, model: { id: "m1" } } });
     if (cmd.type === "bash") return setTimeout(() => { w.emit({ type: "bash_execution_update" }); ok({ data: { output: "hi\n", exitCode: 0 } }); }, 10);
-    if (cmd.type === "abort") return ok();
+    if (cmd.type === "abort" || cmd.type === "new_session") return ok();
     if (cmd.type !== "prompt") return;
     ok();
     (async () => {
@@ -335,6 +335,12 @@ test("pi: a prompt's timings, tools and end come from its RPC events", async () 
   assert.deepEqual(await s.conversation(), { id: "s1", messages: 4, file: undefined, model: "m1" });
   const sh = await s.shell("echo hi");
   assert.deepEqual([sh.ok, sh.exitCode, sh.output, sh.updates], [true, 0, "hi\n", 1]);
+  // The pane's front takes only what `agentrun pi` sends (PI_CLIENT_COMMANDS); the driver's own commands stay inside it.
+  const front = new Set(["prompt", "steer", "follow_up", "abort", "bash", "abort_bash", "compact", "new_session", "set_session_name", "get_state", "get_messages", "get_session_stats", "get_available_models", "set_model", "get_available_thinking_levels", "set_thinking_level", "cycle_thinking_level", "extension_ui_response"]);
+  await s.abort();
+  await s.newConversation();
+  const sent = [...new Set(ws.sent.map((d) => JSON.parse(d).type))];
+  assert.deepEqual(sent.filter((t) => !front.has(t)), [], `sent: ${sent.join(", ")}`);
   assert.ok((await s.abort()).ackMs >= 0);
 });
 

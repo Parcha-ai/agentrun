@@ -446,7 +446,8 @@ What it checks for each kind, on the kind's own wire:
   - **stop**.
   - **tui**: the real CLI in tmux. Cold draw, a prompt, Esc, a resize, a second terminal, leave, `--run`.
 - Rows only some kinds support:
-  - **sessions**: the kind's own session switching.
+  - **sessions**: the kind's own session switching. On pi, also that the pane's front refuses the RPC commands that
+    name a runner path (switch_session, export_html) and that get_state carries no session file path.
   - **park/wake**: with `--park-run`.
 
 A check a kind cannot be driven through is a SKIP with the reason (`kinds/<kind>.mjs` `caps`). So is a kind the server

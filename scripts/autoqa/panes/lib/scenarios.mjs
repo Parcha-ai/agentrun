@@ -425,10 +425,16 @@ export const SCENARIOS = {
     const n = await s.newConversation();
     const b = await s.conversation();
     x.R.check(sc, "new_conversation", n.ok && b.id && b.id !== a.id, `${n.ms} ms, ${a.id} -> ${b.id}`, K);
-    if (x.k.name === "pi" && a.file) {
-      const t = now();
-      const sw = await s.ask({ type: "switch_session", sessionPath: a.file });
-      x.R.check(sc, "switch_back", sw.success === true, `${Math.round(now() - t)} ms`, K);
+    if (x.k.name === "pi") {
+      // pi runs as the runner's user: the pane's front takes only what `agentrun pi` sends (PI_CLIENT_COMMANDS), so a
+      // command that names a runner path (switch_session, export_html, fork, clone) is refused before pi sees it, and
+      // get_state's answer carries no session file path. The probe names a path that doesn't exist, so a front that
+      // let it through still changes nothing.
+      x.R.check(sc, "runner_paths_hidden", a.file === undefined && b.file === undefined, a.file || b.file ? "get_state carries the session file's runner path" : "no sessionFile in get_state", K);
+      for (const probe of [{ type: "switch_session", sessionPath: "/nonexistent/autoqa-session.jsonl" }, { type: "export_html", outputPath: "/nonexistent/autoqa.html" }]) {
+        const r = await s.ask(probe, 10_000).catch((e) => ({ success: undefined, error: e.message }));
+        x.R.check(sc, `front_refuses_${probe.type}`, r.success === false && /not taken from a pane's client/.test(r.error ?? ""), `success=${r.success} ${String(r.error ?? "").slice(0, 160)}`, K);
+      }
     }
   },
 

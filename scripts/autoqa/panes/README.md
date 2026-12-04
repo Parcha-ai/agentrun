@@ -137,7 +137,7 @@ AUTOQA_PTY_HOST=packages/serve/dist/runner/pty-host.js AUTOQA_XTERM=... node scr
 `drivers.test.mjs` runs pi and Codex against scripted sockets, packs and unpacks Archil labels and matches provider
 sandboxes by run id, and checks every kind's caps. It runs cleanup against a scripted API and clock: cancels come
 before any delete, an unrecorded run is found and cancelled, and the server-cleanup wait counts from the last cancel. It
-also maps the pane refusals to SKIPs. It reads Claude Code's and agy's live screens (`test/fixtures/*.screens.json`)
+also maps the pane refusals to SKIPs, and holds the pi driver to the commands a pi pane's front takes from its client. It reads Claude Code's and agy's live screens (`test/fixtures/*.screens.json`)
 by their markers and their sessions' events as turns, and drives a pty session from scripted events with a text
 stand-in for the terminal. It runs the pty driver against a real headless terminal twice: once on a recorded host
 transcript and once on the fake CLI over pipes. Those two skip without `@xterm/headless`, which is the case in CI for
