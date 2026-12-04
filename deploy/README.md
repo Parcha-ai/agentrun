@@ -78,11 +78,7 @@ Hobby plan is $5 a month and includes $5 of usage. Use Hobby or above, because t
 Claude Code and Codex (about 1 GB, installed onto the volume on first use).
 
 <!-- railway-button: publish-and-walk.sh prints this line's replacement once the template is published -->
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/agentrun-1?utm_medium=integration&utm_source=button&utm_campaign=agentrun)
-
-The published template is being republished: it is older than `template.json` and deploys without
-`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`. Once the deploy is active, set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `45` in the
-service's Variables and redeploy (why: the end of this section).
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/agentrun-2?utm_medium=integration&utm_source=button&utm_campaign=agentrun)
 
 Once you click, Railway shows the service's variables, all filled in: the token and the seal key are made for you, and
 there's nothing to type. Railway pulls the image, mounts a volume at `/data` and gives the service an `up.railway.app` domain.
@@ -372,7 +368,8 @@ What each takes, from its environment alone:
 | `AGENTRUN_SEAL_KEY` | required | required | The key saved model keys, tool keys and MCP credentials are sealed under. Set it explicitly, the same in every process (`openssl rand -base64 32`), and keep it. Without it the server keeps one in the data directory beside the store, made at the first start. A store whose secrets were sealed with another key refuses to start, in words: hand the server the original key. |
 | `AGENTRUN_STORE_URL` | optional | optional | A `postgres://` URL for a Postgres store. Unset, the store is SQLite in `/data`, and every process must share that one volume. It holds the database's password, so it is a secret: give it from an env file or a secret store, never written into a compose file or a command line. The launcher hands it to the process over a pipe and keeps it out of the process environment, so no run sees it. |
 | `AGENTRUN_STORE_SCHEMA` | optional | optional | The Postgres schema the store is in (default `agentrun`). One server holds a schema at a time (its owner lock). A server started while another holds it waits up to 2 minutes for it to let go, then serves; past that it exits 1. Deploy the server with recreate (stop the old one, start the new one): the new one takes the schema as soon as the old one lets it go. API calls fail for the few seconds the new server takes to start, so a launcher should retry them. A deploy that waits for the new server to be healthy before stopping the old one can't hand a schema over, since the new one isn't healthy until it holds the schema. A server whose owner-lock connection is lost (a failover, a restarted database) refuses calls while it takes the lock back, and exits 1 if another server has taken it, so its platform restarts it. |
-| `AGENTRUN_STORE_POOL_SIZE` | optional | optional | The most connections this process's Postgres store holds at once (default `10`): a whole number from 1 to 1000; any other value stops the process at start, in words. Each process holds its own pool, plus one connection for renewing claims, and the server one more for its owner lock, so a server with a runner beside it holds up to twice the size plus three. Keep the sum over every server and runner below the database's `max_connections`. With the SQLite store the size has no effect, but a value that is no size still stops the start. |
+| `AGENTRUN_STORE_POOL_SIZE` | optional | optional | The most connections this process's Postgres store holds at once (default `10`): a whole number from 1 to 1000; any other value stops the process at start, in words. Each process holds its own pool, plus one connection for renewing claims, and the server two more, for its owner lock and for its readiness check (`GET /v2/health`), so a server with a runner beside it holds up to twice the size plus four. Keep the sum over every server and runner below the database's `max_connections`. With the SQLite store the size has no effect, but a value that is no size still stops the start. |
+| `AGENTRUN_LIVE_STALL_MS` | optional | | How long the server's event loop may be held, in ms, before `GET /v2/live` answers `503` (default `2000`); a value that is not a number of 1 or more reads as the default. |
 | `AGENTRUN_MAX_RUNS` | optional | optional | The most runs at once: the server's `--max-runs` and a runner's `--loops` when not given. Unset, as many pi runs as the host's memory holds. |
 | `AGENTRUN_RUN_USER` | optional | optional | Unset, each run runs as a user of its own (slot `s`: uid `1001 + s`) where the image's helper can switch, and the runner refuses to claim, in words, where the platform stripped its file capabilities or set `no-new-privileges`. `same`: every run as the runner's own user, each still a process of its own, said on the runner's log. The Render and Railway templates set `same`, since neither platform has been shown to keep the helper's file capabilities. |
 | `AGENTRUN_RUN_SLOT_FIRST` | | optional | The first slot (0 to 255, default 0) of this runner's runs. Runners in containers of their own on one `/data` volume each take a range of their own, as `deploy/compose.yaml`'s do (0 and 128): two runs on one slot would be one user on the volume. |
@@ -383,7 +380,7 @@ What each takes, from its environment alone:
 | `AGENTRUN_TOKENS` | optional | | More API tokens, as `id:secret` entries separated by commas ([Rotating the API token](#rotating-the-api-token)). Any of them opens what the token opens; the log names the id used. A secret, like the token. |
 | Model keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AGENT_MODEL`, ...) | optional | optional | The runner makes a run's model requests; the server checks a run's model can run before it starts it. Give the same ones to both. With none, Continue with ChatGPT in the console, or save a key there. |
 | `COMPOSIO_API_KEY`, `AGENTRUN_COMPOSIO_API_KEY` | optional | optional | The Composio account key a Composio MCP server saved with `api_key_env` reads (server: the save's calls to Composio, a refresh and the delete's; runner: each run's MCP connection to Composio). A secret: the launcher hands it to each process over a pipe, so neither process's environment holds it, and no run is handed it: the runner sends it only as the MCP header of a Composio server the run is granted a tool of. Give the same to both; a new value takes effect when they start again. |
-| `AGENTRUN_LAUNCH_HOOK_URL` | optional | | The host's https address (plain http only to this machine): each trigger firing that would start a run is POSTed there, signed, and the host starts the run through the API ([Launch hook](../packages/serve/README.md#launch-hook)). Set with the secret below, or neither. |
+| `AGENTRUN_LAUNCH_HOOK_URL` | optional | | The host's https address (plain http only to this machine): each trigger firing that would start a run is POSTed there, signed, and the host starts the run through the API ([Launch hook](../packages/serve/README.md#launch-hook)). Set with the secret below, or neither. On an API-only server the host also judges what an agent learns before it is kept ([What an agent learns](../packages/serve/README.md#what-an-agent-learns-on-an-api-only-server)), and with no hook nothing learned is kept: the server's `launch_hook_off` start line names `learning` and `GET /capabilities` answers `learning.kept: false`. |
 | `AGENTRUN_LAUNCH_HOOK_SECRET` | optional | | The `whsec_` secret the launch hook signs with. A secret: the server's alone, never a runner's or a run's. |
 | `AGENTRUN_API_ONLY` | optional | | `1` serves the run routes, a deploy's routes (a template's apply, an agent's read, revisions, rollback, archive and delete), a trigger's reads and its turn on or off (`PATCH /triggers/{id}` with `enabled` alone), the MCP servers' names, a Composio server's save (its key named by `api_key_env`, never in the request; a new name, or over a server the token saved) and the delete of a server the token saved alone, for a server behind its caller's backend: the console, sign-in, setup, other settings, the MCP endpoint, the other trigger routes and hooks are `404`, and there are no accounts ([API only](../packages/serve/README.md#api-only)). Unset or `0`, the whole server. |
 | `AGENTRUN_API_ONLY_MCP_ORIGINS` | optional | | With `AGENTRUN_API_ONLY=1`: the MCP origins the token may save a per_run MCP server at. Unset, a per_run server the token saved with API-only off is refused until its origin is listed: list it before upgrading, or re-save it from the owner's session with API-only off. Plain `http://` is taken only for a loopback host (127.0.0.0/8, ::1, localhost); any other entry over http stops the start ([API only](../packages/serve/README.md#api-only)). |
@@ -534,8 +531,22 @@ one Docker host. To spread runners over machines, use a Postgres store.
 **Live views on a runner apart from the server.** A run's browser, desktop or phone is watched and taken over through
 the server, which reaches the runner's viewer. Each runner names the host the server reaches it at
 (`AGENTRUN_RUNNER_LIVE_HOST`; its viewers listen there, or on `AGENTRUN_RUNNER_LIVE_BIND`), and the server dials only
-the hosts in its `AGENTRUN_RUNNER_HOSTS`. Every request the server makes of a runner's viewer is signed with a key
-derived from the seal key, and a runner takes no other. The hop is plain HTTP: keep the server and its runners on a
+the hosts in its `AGENTRUN_RUNNER_HOSTS`. Every request the server makes of a runner's viewer carries the server's
+proof for that run's viewer, and a runner takes no other. Give the server an Ed25519 key to sign it with and each runner
+the public key alone, so that a runner can make no proof another runner takes:
+
+```sh
+openssl genpkey -algorithm ed25519 -out relay-signing.pem
+openssl pkey -in relay-signing.pem -pubout -out relay-public.pem
+# server:  AGENTRUN_RELAY_SIGNING_KEY="$(cat relay-signing.pem)"   (a secret: the server's alone)
+# runners: AGENTRUN_RELAY_PUBLIC_KEY="$(cat relay-public.pem)"     (not a secret)
+```
+
+A runner with `AGENTRUN_RELAY_PUBLIC_KEY` takes the signed proof alone. A runner without it takes the older proof, an
+HMAC under a key derived from the seal key, which the server always sends too. To move a deployment over, give the
+server its signing key first, then each runner the public key; old and new runners work side by side meanwhile.
+`runner --check` says whether the public key parses, and warns where a runner holds the signing key. The hop is plain
+HTTP: keep the server and its runners on a
 private network of their own, as this stack does. The attach relay's `ws://` hop, from the server to the runner that
 made a dial computer, carries that machine's bearer token over the same private network, so the same rule covers it.
 With neither setting, viewers stay on loopback, which is right when

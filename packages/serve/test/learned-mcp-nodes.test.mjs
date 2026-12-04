@@ -120,7 +120,7 @@ test("on a server with accounts off no one can approve: a workflow whose MCP nod
   const { last, rows } = await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 90_000 });
   assert.equal(last.status, "completed", `refused at once, never parked on an approval no one can give: ${last.status}`);
   const result = learnedResult(rows);
-  assert.match(`${result?.text ?? ""} ${result?.tool_result_preview ?? ""}`, /The learned workflow add-two was not run: .*accounts off/s, JSON.stringify(result));
+  assert.match(`${result?.text ?? ""} ${result?.tool_result_preview ?? ""}`, /The learned workflow add-two was not run: .*no owner sign-in/s, JSON.stringify(result));
   assert.equal(calls(fake).length, 0, "nothing was sent");
 });
 
@@ -391,6 +391,29 @@ test("an MCP action the approved card did not name asks on its own: the run park
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
   assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed");
   assert.deepEqual([calls(fake, "add").length, calls(fake, "slow_write").length], [1, 1], "each sent once: the earlier one answered from its record");
+});
+
+// A run's tool quota with `ask` puts each call of its tools to a person, with its reason on the card. The workflow's
+// card names an action set to ask but never shows the quota's reason, so its allow does not answer the quota's ask.
+test("an MCP action a run's tool quota asks about asks on its own card, in the quota's words, even when the approved workflow card named it; its allow runs it once", { timeout: 200_000 }, async (t) => {
+  const server = await serve(t);
+  const { api } = server;
+  const answer = await owner(server);
+  const fake = await addFake(t, api);
+  assert.equal((await api("PUT", "/settings/tools", { [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
+  const quota = { tools: ["mcp:fake/paid"], ask: true, reason: "a person reads every lookup first" };
+  const runId = await learnedRun(server, "quota-asks", ["mcp:fake/add", "mcp:fake/paid"], [ADD_THEN_PAID], runOf("add-then-look", { a: 2, b: 3, q: "ada" }), { tool_quotas: [quota] });
+  const card = await pendingOf(api, runId, LEARNED_WORKFLOW_TOOL);
+  assert.ok((card.args_preview ?? "").includes("mcp:fake/paid"), `the workflow's card names the action: ${card.args_preview}`);
+  assert.ok(!(card.asks_because ?? "").includes(quota.reason), `the workflow's card never says the quota's reason: ${JSON.stringify(card)}`);
+  assert.equal(await answer(runId, card.id, { decision: "allow" }), 204);
+  const own = await pendingOf(api, runId, "mcp:fake/paid", card);
+  assert.equal(own.asks_because, quota.reason, `the action's own card says the quota's reason: ${JSON.stringify(own)}`);
+  assert.deepEqual([calls(fake, "add").length, calls(fake, "paid").length], [1, 0], "the quota's action waits unsent");
+  assert.equal(await answer(runId, own.id, { decision: "allow" }), 204);
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
+  assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed");
+  assert.deepEqual([calls(fake, "add").length, calls(fake, "paid").length], [1, 1], "each sent once");
 });
 
 test("a deny of any of its MCP actions refuses the workflow before any node runs, an allowed node before it included", { timeout: 120_000 }, async (t) => {

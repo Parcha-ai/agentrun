@@ -32,6 +32,9 @@ const END = "agentrun.end";
 /** An entry the spec's onConversation writes in each conversation it is handed (a tool host's, as the browser's config). */
 const MARK = "test.root-mark";
 
+/** The phase row each claim writes naming its runner and build (adapter-loop noteClaimedBy, runner-cli-spec's test):
+ *  not a phase of the spec's, so these tests leave it out. */
+const claimedBy = (entry) => entry.kind === HOST_PHASE && typeof entry.data?.runner === "string";
 /** run-1's root entries of `kinds`, in order (none when it has no root). Read without making anything. */
 async function rootEntries(store, kinds) {
   const row = await store.runs.get("run-1");
@@ -42,7 +45,7 @@ async function rootEntries(store, kinds) {
     const out = [];
     for (let cursor; ; ) {
       const page = await root.entries({ order: "ascending" }, 500, cursor, BACKGROUND_CONTEXT);
-      for (const entry of page.items) if (kinds.includes(entry.kind)) out.push(entry);
+      for (const entry of page.items) if (kinds.includes(entry.kind) && !claimedBy(entry)) out.push(entry);
       if (page.next === undefined) break;
       cursor = page.next;
     }

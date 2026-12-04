@@ -117,6 +117,56 @@ test("on the machine: a binary that gives its catalog has no note, and Codex's c
   }
 });
 
+test("on the machine: the session's model proxy starts while the catalog is read, not after it", async () => {
+  const dir = scratch();
+  const catalog = join(dir, 'bundled.json');
+  writeFileSync(catalog, JSON.stringify({ models: [entry('luna-test')] }, null, 2));
+  const reading = join(dir, 'reading');
+  const go = join(dir, 'go');
+  // The dump says it started, then holds until the test lets it go (at most 20 s): on a loaded host the proxy may take
+  // seconds to listen, and it is given all of them.
+  const command = binaryIn(dir, `touch '${reading}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; cat '${catalog}'`);
+  const listening = () => process.getActiveResourcesInfo().filter((kind) => kind === 'TCPServerWrap').length;
+  // An earlier test's proxy may still be closing: a count taken beside it would see that one go as this one comes.
+  for (const end = Date.now() + 10_000; listening() > 0; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "no earlier test's server is left");
+  const before = listening();
+  const acquired = localMachine({ dir: join(dir, 'session'), env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r3' }, model: gatewayHandler(route) });
+  let started = false;
+  try {
+    for (const end = Date.now() + 10_000; !existsSync(reading); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'the catalog read starts');
+    for (const end = Date.now() + 15_000; !started && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20))) started = listening() > before;
+  } finally {
+    writeFileSync(go, '');
+  }
+  const machine = await acquired;
+  try {
+    assert.ok(started, 'the model proxy listened while the catalog was read');
+    assert.deepEqual(machine.notes, []);
+    assert.deepEqual(JSON.parse(readFileSync(join(machine.dirs['codex-home'], MODEL_CATALOG_FILE), 'utf8')).models.map((m) => m.apply_patch_tool_type), [null]);
+  } finally {
+    await machine.close();
+  }
+});
+
+test("on the machine: a catalog that can't be written into codex-home fails the acquire with the model proxy closed", async () => {
+  const dir = scratch();
+  const session = join(dir, 'session');
+  const catalog = join(dir, 'bundled.json');
+  writeFileSync(catalog, JSON.stringify({ models: [entry('luna-test')] }, null, 2));
+  // The dump makes a directory where the machine writes the catalog, so the write fails after the proxy started.
+  const command = binaryIn(dir, `mkdir -p '${join(session, 'codex-home', MODEL_CATALOG_FILE)}'; cat '${catalog}'`);
+  const listening = () => process.getActiveResourcesInfo().filter((kind) => kind === 'TCPServerWrap').length;
+  for (const end = Date.now() + 10_000; listening() > 0; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "no earlier test's server is left");
+  const acquired = localMachine({ dir: session, env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r4' }, model: gatewayHandler(route) });
+  const machine = await acquired.then((m) => m, (err) => err);
+  if (!(machine instanceof Error)) await machine.close();
+  assert.ok(machine instanceof Error, 'the acquire fails');
+  assert.match(machine.message, /EISDIR|illegal operation on a directory/);
+  // The server's handle goes a moment after its close returns: a proxy left open never goes.
+  for (const end = Date.now() + 5_000; listening() > 0 && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(listening(), 0, 'the model proxy is closed when the acquire fails');
+});
+
 test("a catalog that can't be read is said with the binary's name only: no host path, and no CODEX_HOME of its own", async () => {
   const bin = { command: '/opt/secret-place/bin/codex-b' };
   // It doesn't start: the spawn's error names the binary by its full path.

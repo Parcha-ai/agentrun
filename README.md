@@ -325,8 +325,8 @@ step is never run again; a write a crash cut off mid-call is marked interrupted 
 
 - **Approvals.** Each tool is allowed, asks you first, or is denied. A call that asks waits on the run's page until you
   answer. "Never ask" lets an agent run unattended, and a deny set on the server still holds over it.
-- **Spend caps.** Give a run a cap and it pauses there instead of failing, and tells you the least it needs to go on.
-  A cost AgentRun can't price reads "unknown", never $0.
+- **Spend caps, when you want one.** Give a run a cap and it pauses there instead of failing, and tells you the least it
+  needs to go on. A cost AgentRun can't price reads "unknown", never $0.
 - **Questions.** An agent can stop and ask you, and the run waits until you answer.
 - **One console.** Each run has a live Timeline, its files and, for a browser, a screen you can take over.
 
@@ -478,7 +478,7 @@ flowchart LR
 ## From the terminal and from code
 
 `npx @parcha/agentrun` is also the server's CLI. Run these in a second terminal while the server is up; the CLI finds
-it and its token by itself. The script makes an agent, starts a run capped at $1, lets the agent ask you a question,
+it and its token by itself. The script makes an agent, starts a run, lets the agent ask you a question,
 answers it, and reads the file the agent wrote. With Docker on, the first run waits for the sandbox image.
 
 ```sh
@@ -490,8 +490,8 @@ cat > agent.json <<'EOF'
 EOF
 npx @parcha/agentrun agents create --body @agent.json
 
-# 2. Start a capped run and wait. It stops to ask you which region (exit code 8: it waits on you).
-npx @parcha/agentrun runs start notes --max-cost-usd 1 --wait \
+# 2. Start a run and wait. It stops to ask you which region (exit code 8: it waits on you).
+npx @parcha/agentrun runs start notes --wait \
   --body '{"input": {"content": "Ask me which region to cover, then write region.md about it."}}' > out.json
 
 # 3. Answer, wait for it to finish, and read what it wrote.
@@ -521,7 +521,7 @@ export AGENTRUN_API_KEY=$(cat ~/.agentrun/.token)
 import { AgentRun } from "@parcha/agentrun-client";
 
 const client = new AgentRun(); // AGENTRUN_BASE_URL and AGENTRUN_API_KEY
-const started = await client.runs.start("notes", { input: { content: "Ask me which region to cover, then write region.md about it." }, max_cost_usd: 1 });
+const started = await client.runs.start("notes", { input: { content: "Ask me which region to cover, then write region.md about it." } });
 let run = await client.runs.wait(started.run_id);
 if (run.pending?.kind === "question") await client.runs.message(run.run_id, { content: "Europe" });
 run = await client.runs.wait(run.run_id);
@@ -546,17 +546,13 @@ into the console.
 
 **Self-host on Railway.**
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/agentrun-1)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/agentrun-2)
 
 The button deploys the published template: the image, a volume at `/data`, a domain, and the token and seal key made
 for you. About $5 a month on Railway's Hobby plan, which includes $5 of usage; agents get no shell. When it's live, open
 its domain and paste `AGENTRUN_TOKEN` from the service's Variables tab as the setup code. Then Continue with ChatGPT or
 add a model key, and run your first agent. Walked from click to a finished first run in 46 seconds. Details:
 [deploy/README.md](deploy/README.md).
-
-The published template is being republished: today it deploys without one variable. Once the service is live, open its
-Variables tab, set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` to `45`, and redeploy. Without it, a redeploy stops the server
-at once, which cuts short the end of a run and can lose a ChatGPT sign-in that is renewing.
 
 **Self-host on Render.**
 
@@ -687,7 +683,7 @@ The server counts itself anonymously (a random id, its version, its platform): n
 
 ## License and thanks
 
-Apache-2.0. Copyright 2026 Parcha Labs, Inc. Built by [Grep.ai](https://grep.ai).
+Apache-2.0. Copyright 2026 Parcha Labs, Inc. Built by the AgentRun team.
 
 AgentRun builds on [pi](https://github.com/earendil-works/pi) by Earendil Works (MIT), the agent loop and durable
 runtime under it; [Stagehand](https://github.com/browserbase/stagehand) and the

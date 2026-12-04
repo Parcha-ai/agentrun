@@ -47,7 +47,7 @@ export function writeRecord(dist, version, source) {
  * from this source; otherwise an error that says why and what to do instead.
  */
 export function adoptPublished({ packageDir, version, source, dist }) {
-	const instead = "install Go 1.24 or newer (https://go.dev/dl/) and run npm run build:daemon again to build them from this checkout";
+	const instead = "install Go 1.26.11 or newer (https://go.dev/dl/) and run npm run build:daemon again to build them from this checkout";
 	const recordPath = join(packageDir, "dist", RECORD);
 	if (!existsSync(recordPath)) throw new Error(`${PACKAGE}@${version} on npm carries no ${RECORD}, so which daemon source it was built from is unknown: ${instead}`);
 	const record = JSON.parse(readFileSync(recordPath, "utf8"));
@@ -79,7 +79,7 @@ export function fetchPublished(version, { npm = "npm" } = {}) {
 			packed = JSON.parse(execFileSync(npm, ["pack", `${PACKAGE}@${version}`, "--json", "--pack-destination", dir], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
 		} catch (error) {
 			const why = String(error.stderr ?? error.message).trim().split("\n").slice(-3).join(" ");
-			throw new Error(`${PACKAGE}@${version} could not be fetched from npm (${why}): install Go 1.24 or newer (https://go.dev/dl/) to build the daemon instead`);
+			throw new Error(`${PACKAGE}@${version} could not be fetched from npm (${why}): install Go 1.26.11 or newer (https://go.dev/dl/) to build the daemon instead`);
 		}
 		execFileSync("tar", ["-xzf", join(dir, packed[0].filename), "-C", dir]);
 		return { packageDir: join(dir, "package"), cleanup };

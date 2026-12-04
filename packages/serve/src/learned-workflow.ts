@@ -227,6 +227,10 @@ export type LearnedWorkflowRun = {
    *  RunGate.filedRefused: a path in the folder an MCP tool's file setting files its answers in), asked as each call node
    *  runs, after `policy`; undefined when it is not. None: no folder is filed for the run (main's process). */
   filed?: (tool: string, args: unknown) => string | undefined;
+  /** Why a call node of `tool` with the arguments the workflow resolved is refused for a tool quota of the run's that
+   *  covers it (adapter-run-spec.ts RunPermissions.quota: a node neither counts calls nor waits for a person), asked as
+   *  each call node runs, after a deny; undefined when none covers it. None: the run keeps no tool quotas. */
+  quota?: (tool: string, args: unknown) => string | undefined;
   /** The run's own Workspace (on the runner: its local folder in Mode 1, its folder on the run's disk in Mode 2), which
    *  a decision node's images are read through. Absent: the local folder at `work`. */
   workspace?: Workspace;
@@ -399,6 +403,13 @@ export function learnedWorkflowTool(run: LearnedWorkflowRun): ToolRegistration {
  *  fixed (`memo`), so a rerun of the call (after a park, a crash) goes on from what its model, decision and call nodes
  *  answered then, its MCP calls with the arguments they were asked and approved with, each recorded one answered from its
  *  record, never sent twice. `loops`: where each loop's exit is added (LoopRow), never capped. */
+/** A learned workflow's runCode: it runs no code node. Its draft check (draftProblems, executable_node) refuses a workflow
+ *  with one before any node runs; this is the wall behind it, so a code node that got past that check fails at its step,
+ *  its code never compiled or called (with runCode present, the DSL validates with executeCode false). */
+const learnedRunsNoCode = async (node: { readonly label: string }): Promise<never> => {
+  throw new Error(`a learned workflow runs no code node, so its step "${node.label}" did not run`);
+};
+
 export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow, input: unknown, signal?: AbortSignal, ledger?: Ledger, nodes: LearnedNode[] = [], nested?: NestedCalls, loops: LoopRow[] = []): Promise<{ text: string; isError: boolean; nodes: LearnedNode[]; ended: LearnedEnded; refused?: true }> {
   const refuse = (why: string) => ({ text: `The learned workflow ${flow.name} was not run: ${why}`, isError: true, nodes, ended: "failed" as const, refused: true as const });
   if (!input || typeof input !== "object" || Array.isArray(input)) return refuse("its input must be a JSON object");
@@ -520,6 +531,9 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     await run.refresh?.();
     const permission = run.policy(tool!);
     if (permission === "deny") throw new Error(deniedText(tool!, undefined, run.denyFrom(tool!)));
+    // A tool a run's tool quota covers: refused in the quota's words, after a deny, as a workflow run's node is.
+    const quota = run.quota?.(tool!, given);
+    if (quota) throw new Error(quota);
     if (permission === "ask") throw new Error(`This ${tool} call needs a person's approval, which a workflow's call node cannot wait for; it was not run.`);
     // Its arguments as the agent's own call's are held: a path in a filed folder is refused in the gate's words.
     const filed = run.filed?.(tool!, given);
@@ -557,7 +571,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   };
   try {
     const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers } : {};
-    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
+    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
     const skipped = skippedWords();
     if (skipped) return skipped;
     if (result.status === "escalated") return { text: learnedText(handedBackText(flow.name, result.escalation, result.state, nodes)), isError: true, nodes, ended: "escalated" };

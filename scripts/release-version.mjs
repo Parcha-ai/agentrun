@@ -7,7 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ownVersionPackages } from './changes.mjs';
-import { getJson } from './release-ci-gate.mjs';
+import { BURST, getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
 
 /** The package whose npm `latest` says which release is out: the server, which every release publishes. */
@@ -85,10 +85,10 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** What is out: `{ npmLatest, githubLatest }`, npm's `latest` dist-tag of NPM_PACKAGE (null when npm has no such package) and `newestRelease` over every page of the repository's releases. */
 export async function readPublished({ repository, token, fetchImpl = fetch, wait = sleep }) {
-  const tags = await getJson(`https://registry.npmjs.org/-/package/${NPM_PACKAGE.replace('/', '%2f')}/dist-tags`, { fetchImpl, wait, absent: null, accept: 'application/json' });
+  const tags = await getJson(`https://registry.npmjs.org/-/package/${NPM_PACKAGE.replace('/', '%2f')}/dist-tags`, { fetchImpl, wait, waits: BURST, absent: null, accept: 'application/json' });
   const releases = [];
   for (let page = 1; page <= 20; page += 1) {
-    const listed = await getJson(`https://api.github.com/repos/${repository}/releases?per_page=100&page=${page}`, { token, fetchImpl, wait });
+    const listed = await getJson(`https://api.github.com/repos/${repository}/releases?per_page=100&page=${page}`, { token, fetchImpl, wait, waits: BURST });
     if (!Array.isArray(listed)) throw new Error('the GitHub releases could not be read');
     releases.push(...listed);
     if (listed.length < 100) break;

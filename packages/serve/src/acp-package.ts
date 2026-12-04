@@ -21,6 +21,14 @@ export type AcpPackage = {
   readonly GOOSE_NOT_INSTALLED: string;
   readonly cursorFacts: AdapterFacts;
   readonly CURSOR_PIN: AcpPin;
+  /** Antigravity's agy: its facts, pin, install line, not-installed code, the gateway's Gemini models it runs (the first
+   *  its default) and its adapter. Absent from a package older than it. */
+  readonly agyFacts?: AdapterFacts;
+  readonly AGY_PIN?: AcpPin;
+  readonly AGY_INSTALL?: string;
+  readonly AGY_NOT_INSTALLED?: string;
+  readonly AGY_MODELS?: readonly string[];
+  agyAdapter?(options: Record<string, unknown>): AgentAdapter;
   readonly CURSOR_INSTALL: string;
   readonly CURSOR_CODES: { readonly headlessDisabled: string; readonly notInstalled: string };
   readonly CURSOR_LIMITS: { readonly maxTurns: number; readonly maxToolCalls: number };
@@ -50,7 +58,7 @@ export type AcpPackage = {
   /** Any ACP agent's adapter, from its recipe (a harness module's, harness-table.ts acpEntry). */
   acpAdapter(options: Record<string, unknown>): AgentAdapter;
   /** The model proxy on Anthropic's Messages, Goose's policy (a recipe's under harness-check). */
-  gooseProxy(options: Record<string, unknown>): (session: unknown) => Promise<{ env: Record<string, string>; close(): Promise<void> }>;
+  gooseProxy(options: Record<string, unknown>): (session: unknown) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
   verifyPinnedBinary(path: string, sha256: string): void;
   verifyPinnedBinaryAsync(path: string, sha256: string): Promise<void>;
   treeDigest(root: string): Promise<string>;

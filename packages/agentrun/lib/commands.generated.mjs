@@ -794,6 +794,26 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "capabilities",
+      "get-live"
+    ],
+    "operationId": "getLive",
+    "method": "GET",
+    "path": "/live",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Whether this server's process is up and its event loop turns"
+  },
+  {
+    "command": [
       "cli-learning",
       "complete"
     ],
@@ -3136,6 +3156,30 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "cap_pricing",
+        "type": "string",
+        "enum": [
+          "expected"
+        ],
+        "required": false,
+        "description": "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422)."
+      },
+      {
+        "name": "ceiling_usd",
+        "type": "number",
+        "required": false,
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+      },
+      {
+        "name": "raises",
+        "type": "string",
+        "enum": [
+          "never"
+        ],
+        "required": false,
+        "description": "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422)."
+      },
+      {
         "name": "model_key",
         "type": "string",
         "required": false,
@@ -3189,8 +3233,8 @@ export const COMMANDS = [
     "secretBody": false,
     "example": {
       "external": {
-        "source": "grep",
-        "kind": "expert",
+        "source": "acme",
+        "kind": "agent",
         "id": "due-diligence",
         "version": 3
       },
@@ -3204,8 +3248,7 @@ export const COMMANDS = [
       },
       "input": {
         "content": "Research https://stripe.com and write the brief."
-      },
-      "max_cost_usd": 1
+      }
     },
     "raw": false,
     "summary": "Start a run of an agent another system owns, given inline"
@@ -3687,10 +3730,16 @@ export const COMMANDS = [
     "headers": [],
     "bodyFlags": [
       {
+        "name": "ceiling_usd",
+        "type": "number",
+        "required": false,
+        "description": "The ceiling the run stands under from this raise (RunCreate `ceiling_usd`), at or above the raised cap (422 `invalid` below it); it may be lower than the last one. Left out: none, the raised cap alone. Sent with a raise only: a ceiling alone raises nothing (422)."
+      },
+      {
         "name": "max_cost_usd",
         "type": "number",
-        "required": true,
-        "description": "The new cap, above the run's current cap."
+        "required": false,
+        "description": "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)."
       }
     ],
     "hasBody": true,
@@ -3827,6 +3876,30 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "cap_pricing",
+        "type": "string",
+        "enum": [
+          "expected"
+        ],
+        "required": false,
+        "description": "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422)."
+      },
+      {
+        "name": "ceiling_usd",
+        "type": "number",
+        "required": false,
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+      },
+      {
+        "name": "raises",
+        "type": "string",
+        "enum": [
+          "never"
+        ],
+        "required": false,
+        "description": "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422)."
+      },
+      {
         "name": "model_key",
         "type": "string",
         "required": false,
@@ -3881,8 +3954,7 @@ export const COMMANDS = [
     "example": {
       "input": {
         "content": "Research https://stripe.com and write the brief."
-      },
-      "max_cost_usd": 1
+      }
     },
     "raw": false,
     "summary": "Start a run"
@@ -4798,12 +4870,11 @@ export const COMMANDS = [
         "agent_id": "due-diligence",
         "input": {
           "content": "Research https://stripe.com again and say what changed this week."
-        },
-        "max_cost_usd": 1
+        }
       }
     },
     "raw": false,
-    "summary": "Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run"
+    "summary": "Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run"
   },
   {
     "command": [
@@ -4918,7 +4989,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The triggers: schedules and signed webhooks that start an agent's capped runs or message a run"
+    "summary": "The triggers: schedules and signed webhooks that start an agent's runs or message a run"
   },
   {
     "command": [

@@ -18,30 +18,34 @@ import type { GitHubConnectionView } from "./github-connection.js";
 import { HARNESSES } from "./harness.js";
 import { TOOL_KEY_ROWS } from "./key-words.js";
 import { harnessOf } from "./harness-table.js";
-import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, MODEL_PROVIDER, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { gatewayLists } from "./model-gateway.js";
 import { harnessModel } from "./runnable.js";
 import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-gate.js";
 import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
 import { pinIssues, sortedPin } from "./tool-plane.js";
 import { BASH_POLICIES, type BashPolicy } from "./bash-read-only.js";
+import { FAL_TOOL, falModelsIssues } from "./fal-gateway-models.js";
 import { type FileSetting, fileIssues } from "./filed-tool.js";
 import { BOUND_TOOLS, toolOf } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
 import { sampleFiredInput, triggerBodyIssues } from "./triggers.js";
+import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
 import { schemaCheck } from "./answer-json.js";
 import { webFixtureOf } from "./web-fake.js";
 import { workspaceNow } from "./workspace-scope.js";
 import { APPROVALS, type Approvals } from "./approvals.js";
 import { agreeOnOf, type LearningSetting, learningSettingIssue, learningSettingOf, pathSegments } from "./learning-setting.js";
+import { serveFile } from "./serve-file.js";
 
 /** The packages this server ships. */
 /** What applying a template reads of the server beyond its package (server.ts wires it): the GitHub connection, the
  *  App's id, slug and installations (github-connection.ts), never a secret; undefined when GitHub is not connected. */
 export type TemplatesDeps = { githubConnection: () => GitHubConnectionView | undefined };
 
-export const TEMPLATES_DIR = fileURLToPath(new URL("../templates/", import.meta.url));
+export const TEMPLATES_DIR = fileURLToPath(serveFile("templates/"));
 export const MANIFEST = "agent.md";
 
 /** A package's model tier, mapped to the server's own (model.ts Tier: AGENT_MODEL_FAST, AGENT_MODEL, AGENT_MODEL_STRONG). */
@@ -209,9 +213,10 @@ export type Package = {
    *  the sandbox it picks as the agent's `computer.needs`, which each run checks in its box before any model request
    *  (computer-needs.ts); it names no image, which stays the server's (AGENTRUN_DOCKER_IMAGE). */
   needs?: string[];
-  /** A policy by tool (bash only: `read-only`, bash-read-only.ts), which apply writes as the tool's `policy` in the
-   *  agent's tool settings, so the gate holds its runs to it whatever the tool's permission. */
-  toolPolicy?: { bash: BashPolicy };
+  /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
+   *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
+   *  job of each (fal-gateway.ts) as fal's `models`, the only models its fal tool makes jobs on. */
+  toolPolicy?: { bash?: BashPolicy; fal?: { models: Record<string, number> } };
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
    *  run names. */
@@ -622,14 +627,14 @@ function fieldsSchema(value: unknown, of: "inputs" | "parameters", bad: (message
 /** A spend cap a run can hold: a number above 0 and finite (0, a negative, NaN and Infinity are none). */
 const isCap = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
 
-/** Each of a package's triggers (POST /v2/triggers bodies, as its manifest or an export writes them) with no spend cap of
- *  its own (target.max_cost_usd, read by isCap here, not left to the trigger's schema), by its index and name. A package
- *  with triggers and no budget.per_run_usd is taken only when this is empty, so every run a trigger starts is capped by
- *  the budget or by its trigger. readPackage refuses by it, and an export blocks by it (agent-package.ts). */
-export function uncappedTriggers(triggers: readonly unknown[]): { index: number; name: string }[] {
+/** Each of a package's triggers (POST /v2/triggers bodies, as its manifest or an export writes them) that names a spend
+ *  cap of its own (target.max_cost_usd) that is none (read by isCap here, not left to the trigger's schema: 0, below 0,
+ *  NaN, Infinity), by its index and name. A trigger needs no cap: one with none of its own and no package budget starts
+ *  its runs with none, as a run started directly with none does. readPackage refuses by it. */
+export function badTriggerCaps(triggers: readonly unknown[]): { index: number; name: string }[] {
   return triggers.flatMap((trigger, index) => {
     const target = isObject(trigger) ? trigger.target : undefined;
-    if (isObject(target) && isCap(target.max_cost_usd)) return [];
+    if (!isObject(target) || !Object.hasOwn(target, "max_cost_usd") || isCap(target.max_cost_usd)) return [];
     return [{ index, name: isObject(trigger) && typeof trigger.name === "string" ? trigger.name.trim() : "" }];
   });
 }
@@ -778,14 +783,34 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
       mcp.push({ source: need.source as McpSource, toolkit: need.toolkit as string, tools: names as string[], required: need.required === true, ...(typeof reason === "string" ? { reason } : {}), allow: allow as string[], pin: pinned, ...(filed && Object.keys(filed).length ? { file: filed } : {}) });
     }
   }
-  // A policy by tool: bash's alone (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's
-  // tools, the box's shell among them where there is one).
-  let toolPolicy: { bash: BashPolicy } | undefined;
+  // A policy by tool: bash's (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's tools,
+  // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal.
+  let toolPolicy: { bash?: BashPolicy; fal?: { models: Record<string, number> } } | undefined;
   if (f.tool_policy !== undefined) {
     const given = f.tool_policy;
-    if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash"]).length || !(BASH_POLICIES as readonly unknown[]).includes(given.bash)) bad(MANIFEST, `tool_policy is {bash: ${BASH_POLICIES.join(" | ")}}: read-only refuses, before it runs, any command that could write, run code or read outside the run's folder`);
-    else if (tools && !tools.includes("bash")) bad(MANIFEST, "tool_policy.bash: the package's tools grant no bash, so its policy would hold nothing: add bash to tools, or leave tool_policy out");
-    else toolPolicy = { bash: given.bash as BashPolicy };
+    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: {<fal model id>: <USD for one job>}}}, at least one`;
+    if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL]).length) bad(MANIFEST, shape);
+    else {
+      const policy: { bash?: BashPolicy; fal?: { models: Record<string, number> } } = {};
+      const refusals: string[] = [];
+      if (given.bash !== undefined) {
+        if (!(BASH_POLICIES as readonly unknown[]).includes(given.bash)) refusals.push(`tool_policy.bash is ${BASH_POLICIES.join(" | ")}: read-only refuses, before it runs, any command that could write, run code or read outside the run's folder`);
+        else if (tools && !tools.includes("bash")) refusals.push("tool_policy.bash: the package's tools grant no bash, so its policy would hold nothing: add bash to tools, or leave tool_policy out");
+        else policy.bash = given.bash as BashPolicy;
+      }
+      const fal = given[FAL_TOOL];
+      if (fal !== undefined) {
+        // The fal tool makes jobs on these models alone, holding each job's price on the run's cap. Where a caller that
+        // owns the model gateway applies the package, it may write its routes' prices over them (the agent's own tool
+        // settings); elsewhere they hold as written, and fal bills the server's own account.
+        const issues = isObject(fal) && !unknownFields(fal, ["models"]).length ? falModelsIssues(fal.models, "tool_policy.fal.models") : [{ message: "tool_policy.fal is {models: {<fal model id>: <USD for one job>}}" }];
+        if (issues.length) refusals.push(issues[0]!.message);
+        else if (!tools?.includes(FAL_TOOL)) refusals.push("tool_policy.fal: the package's tools grant no fal, so its models would hold nothing: add fal to tools, or leave tool_policy.fal out");
+        else policy.fal = { models: { ...(fal as { models: Record<string, number> }).models } };
+      }
+      for (const refusal of refusals) bad(MANIFEST, refusal);
+      if (!refusals.length) toolPolicy = policy;
+    }
   }
   // The computer: default (where this server puts a new agent), or a preference list apply takes the first it meets of
   // (pickComputer). none is always met, so an entry after it is never picked; a list without shell never gives a shell,
@@ -854,10 +879,9 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
       else if (!need.required) bad(MANIFEST, `triggers[${i}].source.server ${need.toolkit}: the trigger's server is the mcp need of the toolkit ${need.toolkit}, so that need is required: true. An optional one may have no saved server here, and the trigger would have none`);
     }
   });
-  // Every run a trigger starts is capped: by the package's budget, else by each trigger's own max_cost_usd.
-  if (triggers.length && !(isObject(f.budget) && f.budget.per_run_usd !== undefined)) {
-    for (const { index, name } of uncappedTriggers(triggers)) bad(MANIFEST, `triggers[${index}]${name ? ` (${name})` : ""} has no max_cost_usd of its own, and the package has no budget: every run a trigger starts is capped, so give the trigger's target a max_cost_usd above 0, or the package a budget: {per_run_usd}, each run's cap`);
-  }
+  // A trigger's own cap, when it names one, is a number above 0. It needs none: with none and no package budget, its
+  // runs start with no cap, as a run started directly with none does.
+  for (const { index, name } of badTriggerCaps(triggers)) bad(MANIFEST, `triggers[${index}]${name ? ` (${name})` : ""} has a max_cost_usd that is no cap: give its target a max_cost_usd above 0, or leave it out`);
   let outputSchema: unknown;
   if (f.output !== undefined) {
     const at = isObject(f.output) ? f.output.schema : undefined;
@@ -1097,7 +1121,8 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
 export function madeTriggerIssues(made: Json[], now: number, inputSchema?: Json, workflow = false): InputIssue[] {
   const schema = inputSchemaOf(inputSchema);
   return made.flatMap((trigger, i) => {
-    const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now);
+    // A target's allowance names a provider as this process prices it; the apply's POST /triggers checks it again.
+    const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now, () => budgetProviders(process.env));
     const input = isObject(trigger.target) ? trigger.target.input : undefined;
     if (isObject(input) && !workflow) issues.push(...inputIssues(input, schema, "target.input"));
     return issues.map((issue) => ({ ...issue, field: `triggers.${i}.${issue.field}` }));
@@ -1285,32 +1310,55 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
 
 /** The model a package's agent gets here, as `{model?, warning?}`: its `prefer` when this server runs it on `harness`
  *  with a key for its provider, else `refused` (preferUnrunnable): apply makes nothing, never the tier's model in its
- *  place. Through a gateway (AGENT_MODEL_BASE_URL), which never said it serves `prefer`, it is not used and a warning says
- *  so. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
+ *  place. Through a gateway (AGENT_MODEL_BASE_URL), `prefer` when the gateway lists it as `harness` sends it there
+ *  (gatewayUnserved), else it is not used and a warning says why. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
  *  or AGENT_MODEL_STRONG, else the default of a model key it holds), unless that is a gateway's own id with no provider,
- *  which no definition can name: then no model, and the agent runs on the server's default (a warning when the tier's
- *  model is not that default). No model either when the package names none or the server has none. */
+ *  which no definition can name: then no model, and the agent runs on its harness's default (hostModel with no tier:
+ *  AGENT_MODEL_PI for pi, AGENT_MODEL_CODEX for codex, else AGENT_MODEL), with a warning only when the tier's model is not that default. No model
+ *  either when the package names none or the server has none. */
 export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model"], harness: string): Promise<{ model?: string; warning?: string; refused?: { why: string; fix: string } }> {
   if (!model) return {};
-  // Through a gateway, only the gateway knows what it serves: a preferred model it never named is not picked, and the
+  // Through a gateway, only the gateway knows what it serves: a preferred model it does not list is not picked, and the
   // owner is told (overrides.model picks one it serves).
   const gateway = Boolean(env.AGENT_MODEL_BASE_URL);
-  const skipped = model.prefer && gateway ? `model.prefer ${model.prefer} is not used: this server reaches its models through a gateway, which has not said it serves that model.` : undefined;
+  const unserved = model.prefer && gateway ? await gatewayUnserved(env, model.prefer, harness) : undefined;
+  if (model.prefer && gateway && unserved === undefined) return { model: model.prefer };
+  const skipped = unserved ? `model.prefer ${model.prefer} is not used: this server reaches its models through a gateway, and ${unserved}.` : undefined;
   if (model.prefer && !gateway) {
     const refused = await preferUnrunnable(env, model.prefer, harness, Boolean(model.choices?.length));
     return refused ? { refused } : { model: model.prefer };
   }
   const tier = MODEL_TIERS[model.tier]!;
   const id = hostModel(env, tier, harness);
-  // A gateway's own id (no provider) is no "provider/model-id" a definition can name: the agent is left to the server's
-  // default, which is the gateway's model, and a tier model other than the default is said. The warning says the one
-  // model the agent runs on, never the tier's when it is left out.
+  // A gateway's own id (no provider) is no "provider/model-id" a definition can name: the agent is left to the model an
+  // agent naming none runs on with this harness (its own default, else the server's), and a tier model other than that
+  // one is said. The warning says the one model the agent runs on, never the tier's when it is left out.
   const bare = Boolean(id && !MODEL_REF.test(id));
-  const runsOn = bare && id !== env.AGENT_MODEL ? `The ${model.tier} tier's model ${id} is this gateway's own id, which an agent's definition can't name, so the agent runs on this server's default model.`
+  const fallback = hostModel(env, "default", harness);
+  const runsOn = bare && id !== fallback ? `The template's ${model.tier} model, ${id}, can't be set on an agent here, so the agent runs on ${fallback ?? "this server's default model"}.`
     : skipped ? (bare || !id ? "The agent runs on this server's default model." : `The agent runs on this server's model for the ${model.tier} tier.`)
     : undefined;
   const warning = [skipped, runsOn, skipped ? "overrides.model picks another the gateway serves." : undefined].filter(Boolean).join(" ");
   return { ...(id && !bare ? { model: id } : {}), ...(warning ? { warning } : {}) };
+}
+
+/** Why serve's gateway does not run `model` on `harness`, in words; undefined when it does. The harness's own rule comes
+ *  first (harnessRuns): a model the harness does not run is never taken because the gateway lists it. Then the model as a
+ *  save and a run take it on the harness's route (harnessModel): one it sends to the gateway is served when the gateway
+ *  lists the id it is sent as (gatewayLists, GET <base>/v1/models; with AGENT_MODEL_GATEWAY_IDS=bare, the part after the
+ *  provider); one the harness reaches on a key of its own is asked as without a gateway (modelHere). */
+async function gatewayUnserved(env: NodeJS.ProcessEnv, model: string, harness: string): Promise<string | undefined> {
+  if (!harnessRuns(env, model, harness)) return `${harness} does not run that model`;
+  const chosen = await harnessModel(env, harness, model, true);
+  if (chosen === undefined) return `${harness} does not run here`;
+  if ("refused" in chosen) return chosen.refused.replace(/\.$/, "");
+  if ("why" in chosen) return chosen.why.replace(/\.$/, "");
+  if (chosen.model.provider !== MODEL_PROVIDER) {
+    const here = await modelHere(env, harness, model);
+    return here && "model" in here ? undefined : here === undefined ? `${harness} does not run here` : ("refused" in here ? here.refused : here.why).replace(/\.$/, "");
+  }
+  const listed = await gatewayLists(env, chosen.model.modelId);
+  return listed.listed ? undefined : listed.why;
 }
 
 /** `model` on `harness` as a save and a run take it (runnable.ts harnessModel, on the harness's own route), and where it
@@ -1345,11 +1393,15 @@ async function preferUnrunnable(env: NodeJS.ProcessEnv, prefer: string, harness:
 /** Why this server can't run a model choice's model on its harness, in words; undefined when it can. As with `prefer`
  *  (packageModel), a choice is never swapped for the tier's model: the owner who picked it gets it, or apply refuses. The
  *  harness is the server's offer of it (`offer`, capabilities' harnesses): one not available here runs nothing. The model
- *  is asked of the harness's own route, as a save and a run ask it (runnable.ts harnessModel). A gateway
- *  (AGENT_MODEL_BASE_URL) never said it serves the model, so a choice is refused there, as `prefer` is skipped. */
+ *  is asked of the harness's own route, as a save and a run ask it (runnable.ts harnessModel). Through a gateway
+ *  (AGENT_MODEL_BASE_URL), a choice runs where the gateway lists its model as its harness sends it (gatewayUnserved), and
+ *  is refused otherwise, as `prefer` is then skipped. */
 export async function choiceUnrunnable(env: NodeJS.ProcessEnv, choice: ModelChoice, offer: { available: boolean; reason?: string } | undefined): Promise<string | undefined> {
   if (!offer?.available) return `${choice.harness} is not available here${offer?.reason ? `: ${offer.reason.replace(/\.$/, "")}` : ""}`;
-  if (env.AGENT_MODEL_BASE_URL) return "this server reaches its models through a gateway, which has not said it serves that model; overrides.model picks one it serves";
+  if (env.AGENT_MODEL_BASE_URL) {
+    const unserved = await gatewayUnserved(env, choice.model, choice.harness);
+    return unserved && `this server reaches its models through a gateway, and ${unserved}; overrides.model picks one it serves`;
+  }
   if (!harnessRuns(env, choice.model, choice.harness)) return `${choice.harness} does not run that model here`;
   const chosen = await modelHere(env, choice.harness, choice.model);
   return chosen === undefined ? `${choice.harness} does not run here` : "refused" in chosen ? chosen.refused : "why" in chosen ? chosen.why : undefined;
@@ -1372,6 +1424,13 @@ export const NOT_GRANTED = "not_granted";
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;
+
+/** The words an apply says of a package that takes a sandbox none of its tools runs in: each run would start it unused.
+ *  Archil's serverless exec starts nothing until a command asks, so a package on it is told nothing. */
+function idleShell(name: string, tools: readonly string[], words: string): string {
+  const named = new Intl.ListFormat("en", { type: "conjunction" }).format(tools);
+  return `The ${name} template takes a shell, but none of its tools (${named}) runs in one, so each run starts ${words} and leaves it unused. Add bash to tools to use it, or set computer to [none].`;
+}
 
 /** The first entry of a package's computer list (`[shell, none]`) this server meets now, given the shell it has
  *  (`here`): shell, where it has one; none, always (kind none, and no shell tool: a run on the runner in Mode 2 has bash,
@@ -1402,7 +1461,9 @@ export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "n
   const without = new Intl.ListFormat("en", { type: "conjunction" }).format(dropped);
   const note = entry === "none" && p.computer[0] === "shell" && !shell
     ? `${lack.charAt(0).toUpperCase()}${lack.slice(1)}, so the agent was made with the template's next choice, no computer${dropped.length ? `, and without ${without}` : ""}. ${fix}`
-    : dropped.length && shell ? `The shell here is ${shell.words}, which runs ${runs.join(", ")} alone, so the agent was made without ${without}.` : null;
+    : dropped.length && shell ? `The shell here is ${shell.words}, which runs ${runs.join(", ")} alone, so the agent was made without ${without}.`
+    : entry === "shell" && shell?.computer.kind === "sandbox" && p.tools && !p.tools.some((tool) => runs.includes(tool)) ? idleShell(p.name, p.tools, shell.words)
+    : null;
   return entry === "shell" && shell
     ? { entry, computer: { ...shell.computer, ...(p.needs ? { needs: [...p.needs] } : {}) }, shell: shell.words, dropped, defaults: [...shell.tools], note }
     : { entry, computer: { kind: "none" }, shell: null, dropped, defaults: [], note };
@@ -1410,7 +1471,7 @@ export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "n
 
 /** The model of each tier a package's subagents run on here (the definition's model_tiers), as `{modelTiers?, warning?}`:
  *  a tier's model the package names (`model.fast`, `model.strong`) when this server runs it on `harness` with a key for its
- *  provider, never through a gateway, as packageModel keeps `prefer`; else none, the tier then this server's own
+ *  provider, or through a gateway one it lists (gatewayUnserved), as packageModel keeps `prefer`; else none, the tier then this server's own
  *  (AGENT_MODEL_FAST, AGENT_MODEL_STRONG), and a warning says so. The agent's own tier, named nowhere else, is the model
  *  the agent itself got (`own`), so a subagent on the agent's tier runs on the agent's model. */
 export async function packageTiers(env: NodeJS.ProcessEnv, model: Package["model"], harness: string, own?: string): Promise<{ modelTiers?: Record<string, string>; warning?: string }> {
@@ -1421,8 +1482,9 @@ export async function packageTiers(env: NodeJS.ProcessEnv, model: Package["model
   for (const tier of MODEL_TIER_NAMES) {
     const named = model[tier];
     if (!named) continue;
-    if (!gateway && harnessRuns(env, named, harness) && !("why" in (await chooseModel(env, named, tier, harness)))) tiers[tier] = named;
-    else skipped.push(`model.${tier} ${named} is not used: ${gateway ? "this server reaches its models through a gateway, which has not said it serves that model" : "this server cannot run it"}, so the agent's ${tier} subagents run on this server's model for the tier.`);
+    const unserved = gateway ? await gatewayUnserved(env, named, harness) : undefined;
+    if (gateway ? unserved === undefined : harnessRuns(env, named, harness) && !("why" in (await chooseModel(env, named, tier, harness)))) tiers[tier] = named;
+    else skipped.push(`model.${tier} ${named} is not used: ${gateway ? `this server reaches its models through a gateway, and ${unserved}` : "this server cannot run it"}, so the agent's ${tier} subagents run on this server's model for the tier.`);
   }
   const mine = (MODEL_TIER_NAMES as readonly string[]).includes(model.tier) ? (model.tier as (typeof MODEL_TIER_NAMES)[number]) : undefined;
   if (mine && !model[mine] && own) tiers[mine] = own;
@@ -1454,10 +1516,12 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   const tools = granted.length ? [...(named ?? (pick ? [] : chosen.defaultTools)), ...granted] : named;
   // No permission for a tick: a grant is no allow (this server's tool settings decide). Only a pin, or a pin's empty fill's
   // deny; and, where no one can approve, the tick's allow (below).
-  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting }> = {};
+  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting; models?: Record<string, number> }> = {};
   // A tool's policy (bash's read-only), written as its setting, whatever its permission: never one an apply grants. With
   // a picked computer, only where the agent's tools hold bash: none for a bash the computer dropped, or never gave.
-  if (p.toolPolicy && (!pick || tools?.includes("bash"))) settings.bash = { ...settings.bash, policy: p.toolPolicy.bash };
+  if (p.toolPolicy?.bash && (!pick || tools?.includes("bash"))) settings.bash = { ...settings.bash, policy: p.toolPolicy.bash };
+  // fal's models, where the agent's tools hold fal: the only models its fal tool makes jobs on.
+  if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: { ...p.toolPolicy.fal.models } };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {
     if (empty.length) {

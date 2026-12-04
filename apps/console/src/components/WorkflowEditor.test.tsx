@@ -1,7 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WorkflowEditor } from "@/components/WorkflowEditor";
+import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { ClientError } from "@/lib/client";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

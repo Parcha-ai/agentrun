@@ -5,6 +5,9 @@ import { codexPolicy } from "./host/policy.js";
 import { codexSchemaProblems } from "./schema.js";
 import { CODEX_BASE_INPUT_TOKENS, CODEX_INSTALL, CODEX_VERSION } from "./versions.js";
 
+/** The Codex version this adapter pins: what a host names its state seed's folder by, read without loading the adapter. */
+export { CODEX_VERSION };
+
 export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",
@@ -15,8 +18,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   rerunsStarted: false,
   // An answer its output limit cut ends the turn: the harness ends it there, before Codex asks for the answer again.
   recoversCutAnswers: 0,
-  // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process.
-  runMib: 192,
+  // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process, which
+  // grows with the thread up to where Codex compacts it (serve's harness-table.ts says how it was measured).
+  runMib: 256,
   // OpenAI's reasoning efforts stop at xhigh.
   thinking: Object.freeze(["low", "medium", "high", "xhigh"] as const),
   // Codex's own live search, booked per call.

@@ -1127,7 +1127,7 @@ describe("applying a template", () => {
   });
 });
 
-describe("the Templates page's marketplace (GRE-4834)", () => {
+describe("the Templates page's marketplace", () => {
   const section = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-marketplace]");
 
   it("lists the marketplace's templates that are not here after this server's own: one with its source installs through the install page, one with none from its marketplace page", async () => {

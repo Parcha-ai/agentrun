@@ -15,9 +15,9 @@
 // under a CSP whose frame-ancestors is 'self' (the console's own origin). The token is never in a record, a timeline row, a run's view, its files (work/ alone is served), the model's
 // context, a home, an export or an archive: only its sealed row and the owner's answer hold it.
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
-import { connect } from "node:net";
+import { type AddressInfo, connect, createServer as createListener } from "node:net";
 import type { Duplex } from "node:stream";
-import { dialHost, isLiveHost, LIVE_PROOF_HEADER, liveProof, type LiveReach } from "./live-reach.js";
+import { dialHost, isLiveHost, liveProofHeaders, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
 import type { Claim, LiveViewerRow, Store, ViewerKind } from "./store/store.js";
 
@@ -29,6 +29,8 @@ const VIEWER_KINDS: readonly string[] = ["browser", "desktop", "phone"] satisfie
 
 /** Where the run's own viewer listens: its process's loopback address alone. */
 const LOOPBACK = "127.0.0.1"; // key-gate: loopback-rule the one address the run process viewer listens on
+/** The host a viewer on loopback names in its link (LOOPBACK). */
+export const VIEWER_LOOPBACK = LOOPBACK;
 /** pi-browser's viewer path id and token. */
 const VIEWER_ID = /^[A-Za-z0-9_-]{22}$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -50,6 +52,62 @@ export function handoverOf(fullscreen: string, tag: string, liveHost?: string): 
   const remote = liveHost !== undefined && url.hostname === liveHost;
   if (url.protocol !== "http:" || (url.hostname !== LOOPBACK && !remote) || !Number.isInteger(port) || port < 1 || port > 65_535 || !id || !VIEWER_ID.test(id) || !TOKEN.test(token) || !TAG.test(tag)) return undefined;
   return { port, id, token, tag, ...(remote ? { host: liveHost } : {}) };
+}
+
+/** The variable that tells a run's own process which descriptor holds its viewer's listening socket: its runner made the
+ *  socket, on loopback or on its live address, and handed it down at the process's start (run-child-host.ts). */
+export const VIEWER_FD_ENV = "AGENTRUN_VIEWER_FD";
+
+/** The descriptor `env` names (VIEWER_FD_ENV) for the viewer's listening socket, in a run's own process; else undefined. */
+export function handedViewerFd(env: NodeJS.ProcessEnv): number | undefined {
+  const said = env[VIEWER_FD_ENV];
+  return said !== undefined && /^[1-9]\d{0,3}$/.test(said) ? Number(said) : undefined;
+}
+
+/** Where a runner's own listener for a run's viewer answers: its port, and its live host when it is on another host than
+ *  its server (none: loopback). */
+export type ViewerListener = { readonly port: number; readonly host?: string };
+
+/** A listening socket on `bind`, on a port the system picks, for a run's own process to serve its viewer on: its
+ *  descriptor `fd` (handed to the process at its start), its `port`, and `close()`, which lets go of this process's own
+ *  copy (once the run's process holds it, so only the viewer takes its connections; one this process took first is
+ *  closed). Undefined where the platform names no descriptor for it. */
+export async function openViewerListener(bind: string): Promise<{ readonly fd: number; readonly port: number; close(): void } | undefined> {
+  const server = createListener((socket) => socket.destroy());
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, bind, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  server.unref();
+  // Node names no public accessor for a listening socket's descriptor; its handle's is the one spawn's stdio takes.
+  const fd = (server as unknown as { _handle?: { fd?: unknown } })._handle?.fd;
+  if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0) {
+    server.close();
+    return undefined;
+  }
+  let closed = false;
+  return {
+    fd,
+    port: (server.address() as AddressInfo).port,
+    close: () => {
+      if (closed) return;
+      closed = true;
+      server.close();
+    },
+  };
+}
+
+/** A run's process's hand-over as its runner writes it: the session's tag, the viewer's path id and its token are all the
+ *  process says ("this session's viewer is ready"). The port and host are `at`'s, the listener the runner made and handed
+ *  the process, whatever the process named: a run's process never chooses where the server connects. Undefined for a
+ *  hand-over whose tag, id or token is not one. */
+export function handoverAt(said: unknown, at: ViewerListener): LiveHandover | undefined {
+  const { tag, id, token } = (said ?? {}) as { tag?: unknown; id?: unknown; token?: unknown };
+  if (typeof tag !== "string" || !TAG.test(tag) || typeof id !== "string" || !VIEWER_ID.test(id) || typeof token !== "string" || !TOKEN.test(token)) return undefined;
+  return { tag, id, token, port: at.port, ...(at.host !== undefined ? { host: at.host } : {}) };
 }
 
 /** The store's live viewers (store.liveViewers: put and drop under the runner's claim, of() for the server) carry the
@@ -120,7 +178,7 @@ export function viewerAnswers(handover: LiveHandover, reach?: LiveReach, ms = 1_
   const host = dialHost(handover.host, reach);
   if (host === undefined) return Promise.resolve(false);
   return new Promise((resolve) => {
-    const headers = reach ? { [LIVE_PROOF_HEADER]: liveProof(reach, handover.id) } : {};
+    const headers = reach ? liveProofHeaders(reach, handover.id) : {};
     const req = httpRequest({ host, port: handover.port, method: "HEAD", path: `/v/${handover.id}`, timeout: ms, headers }, (res) => {
       res.resume();
       resolve(res.statusCode === 200);
@@ -269,7 +327,7 @@ export function proxyLiveUpgrade(req: IncomingMessage, socket: Duplex, head: Buf
   if (!/^[A-Za-z0-9+/]{22}==$/.test(key) || version !== "13") return void socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   const host = dialHost(handover.host, reach);
   if (host === undefined) return void socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-  const proof = reach ? `${LIVE_PROOF_HEADER}: ${liveProof(reach, handover.id)}\r\n` : "";
+  const proof = reach ? Object.entries(liveProofHeaders(reach, handover.id)).map(([name, value]) => `${name}: ${value}\r\n`).join("") : "";
   const upstream = connect({ host, port: handover.port });
   let piping = false;
   const end = () => {

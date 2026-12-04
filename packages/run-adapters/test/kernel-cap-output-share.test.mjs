@@ -1,0 +1,121 @@
+// A harness that sends a turn's requests together (ProviderPolicy.outputShare: agy, two at once) asks each for its share
+// of what the run has left, priced at its model's output rate: a gateway holds each request's output priced in full before
+// it sends it, so two requests that each ask for all the run has left are refused there mid-run. Each is sent with at most
+// the share's own ceiling (past a lower one the host lists for its model), at least its floor so a turn's answer fits, and
+// what the run cannot pay for at the floor is the cap's to refuse, as ever. Where the run's model key holds less than the
+// cap (modelKeyUsd: limits that keep part of the cap for computer and browser time), a request is sized to what the key
+// has left after the run's model requests and judged against it too, so the gateway never holds more than the key has.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { beforeRequestOf, pricingOf } from "../dist/kernel/cap/index.js";
+
+/** Gemini 4 Neon as a gateway host lists it: $3.30 in, $16.50 out, its output ceiling the host's 32,000 placeholder. */
+const NEON = Object.freeze({ id: "gemini-4-neon", api: "gemini-generate", price: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 }, outputCeiling: 32_000 });
+const SHARE = Object.freeze({ inFlight: 2, least: 32_768, most: 65_535 });
+const INPUT = 20_000;
+const worst = (output) => pricingOf(NEON.price)(INPUT, output);
+const judge = (capUsd, request = {}, options = {}) =>
+  beforeRequestOf({ capUsd: () => capUsd, modelOf: () => NEON, ...options })({
+    model: NEON.id, key: "s", label: "s", turn: 1, maxTurns: null, inFlight: [], inputTokensMax: INPUT, outputTokensAsked: 65_536, outputTokensLeast: 1_024, spentUsd: 0, outputShare: SHARE, ...request,
+  });
+/** The most output `usd` pays for beside the request's input. */
+const fits = (usd) => Math.floor((usd - worst(0)) / (NEON.price.output / 1e6));
+
+test("with room, a request is sent with the share's ceiling, 65,535, past the 32,000 the host lists", async () => {
+  const verdict = await judge(10);
+  assert.ok("holdUsd" in verdict, JSON.stringify(verdict));
+  assert.equal(verdict.outputTokensMax, 65_535);
+  assert.ok(Math.abs(verdict.holdUsd - worst(65_535)) < 1e-12, `held at its worst case: ${verdict.holdUsd}`);
+});
+
+test("without a share, the request keeps the host's ceiling", async () => {
+  const verdict = await judge(10, { outputShare: undefined });
+  assert.ok(verdict.outputTokensMax <= 32_000, JSON.stringify(verdict));
+});
+
+test("on a $1.50 cap each of two requests asks what half the run buys, and both are held together within it", async () => {
+  const first = await judge(1.5);
+  assert.ok(Math.abs(first.outputTokensMax - fits(0.75)) <= 1, `half of $1.50: ${first.outputTokensMax}, ${fits(0.75)}`);
+  assert.ok(first.outputTokensMax > SHARE.least && first.outputTokensMax < SHARE.most);
+  const second = await judge(1.5, { inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] });
+  assert.ok("holdUsd" in second, JSON.stringify(second));
+  assert.equal(second.outputTokensMax, first.outputTokensMax, "the same share beside it");
+  assert.ok(first.holdUsd + second.holdUsd <= 1.5 + 1e-9, `both within the cap: ${first.holdUsd + second.holdUsd}`);
+});
+
+test("on a $1 cap a request is sent at the floor, 32,768, not less, so a turn can finish", async () => {
+  // Half of $1 buys some 26,000 output tokens: below the floor, so it asks the floor, which $1 pays for once.
+  assert.ok(fits(0.5) < SHARE.least);
+  const verdict = await judge(1);
+  assert.ok("holdUsd" in verdict, JSON.stringify(verdict));
+  assert.equal(verdict.outputTokensMax, SHARE.least);
+});
+
+test("a run that cannot pay for one request at the floor is refused by the cap", async () => {
+  assert.ok(worst(SHARE.least) > 0.5);
+  const verdict = await judge(0.5);
+  assert.ok("refuse" in verdict, JSON.stringify(verdict));
+});
+
+test("under a model key that holds less than the cap, a share is sized on the key", async () => {
+  // A $3 cap whose model key holds $1.50 (the rest is for computer time): each of two requests asks what $0.75 buys, as
+  // on a $1.50 cap, never the 65,535 the whole $3 would buy.
+  const keyed = await judge(3, {}, { modelKeyUsd: () => 1.5 });
+  const plain = await judge(1.5);
+  assert.equal(keyed.outputTokensMax, plain.outputTokensMax);
+  assert.ok(keyed.outputTokensMax < 65_535);
+  assert.equal((await judge(3)).outputTokensMax, 65_535, "the whole $3 for model requests buys the ceiling");
+});
+
+test("a key with less left than the floor costs, and nothing out, refuses the request for good, though the cap has room", async () => {
+  // $3 cap, its key $1.50, $1 already spent on model requests: the key has $0.50, the cap $2. 32,768 tokens cost $0.54
+  // at the gateway, so the request is refused here, never sent to be refused there; no raise of the cap adds to the key.
+  const verdict = await judge(3, { spentUsd: 1 }, { modelKeyUsd: () => 1.5 });
+  assert.ok("refuse" in verdict, JSON.stringify(verdict));
+  assert.match(verdict.refuse, /budget for model requests \(\$1\.50\) has \$0\.50 left/);
+  assert.equal(verdict.forGood, true);
+});
+
+test("a key another request holds part of refuses for room with its figures, so the run waits for that request", async () => {
+  // $3 cap, its key $1: one request out holds ~$0.61 of it, so a second does not fit the key though the cap has room.
+  // Refused for room with figures (run-cap.ts roomOf asks again once the first settles), never for good.
+  const first = await judge(3, {}, { modelKeyUsd: () => 1 });
+  const second = await judge(3, { inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] }, { modelKeyUsd: () => 1 });
+  assert.ok("refuse" in second, JSON.stringify(second));
+  assert.equal(second.forGood, false);
+  assert.ok(second.figures && second.figures.heldUsd > 0, JSON.stringify(second));
+});
+
+test("a decision is billed on its own provider, never judged against the run's model key", async () => {
+  const verdict = await judge(3, { model: "decision:d1", spentUsd: 1.5 }, { modelKeyUsd: () => 1.5, modelOf: (id) => (id === "decision:d1" ? NEON : NEON) });
+  assert.ok(!("refuse" in verdict), JSON.stringify(verdict));
+});
+
+test("what the run spent on its own tools and time is no key spend: it shrinks no share sized on the key", async () => {
+  // $3 cap, its key $1.50, $1 spent beside the model requests (a host's priced call, never on the key): the key still
+  // has all $1.50, so the share is what $0.75 buys, as with nothing spent.
+  const verdict = await judge(3, {}, { modelKeyUsd: () => 1.5, spentUsd: () => 1 });
+  assert.equal(verdict.outputTokensMax, (await judge(1.5)).outputTokensMax);
+});
+
+test("two requests in flight under a key are held together within it", async () => {
+  const first = await judge(3, {}, { modelKeyUsd: () => 1.5 });
+  const second = await judge(3, { inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] }, { modelKeyUsd: () => 1.5 });
+  assert.ok("holdUsd" in second, JSON.stringify(second));
+  assert.ok(first.holdUsd + second.holdUsd <= 1.5 + 1e-9, `both within the key: ${first.holdUsd + second.holdUsd}`);
+});
+
+test("a request of any harness is judged against the key: a plain request is cut to what the key holds", async () => {
+  // No output share (pi, Codex, Claude Agents ask their own output): a $3 cap with $0.50 left on a $1.50 key, asking
+  // 32,000 tokens ($0.53 held at the gateway). The cap alone sends it whole; under the key it goes with less output.
+  const plain = await judge(3, { spentUsd: 1, outputShare: undefined });
+  const keyed = await judge(3, { spentUsd: 1, outputShare: undefined }, { modelKeyUsd: () => 1.5 });
+  assert.equal(plain.outputTokensMax ?? 32_000, 32_000, JSON.stringify(plain));
+  assert.ok("holdUsd" in keyed && keyed.holdUsd <= 0.5 + 1e-9, JSON.stringify(keyed));
+  assert.ok(keyed.outputTokensMax < 32_000, JSON.stringify(keyed));
+});
+
+test("with spend, the share is of what is left", async () => {
+  const verdict = await judge(3, { spentUsd: 1.5 });
+  assert.equal(verdict.outputTokensMax, (await judge(1.5)).outputTokensMax);
+});

@@ -16,6 +16,8 @@ import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { type Command, RunFinal, type RunRow, type Store } from "../store/store.js";
 import { type EndData, type JobEndData, KINDS } from "./journal-kinds.js";
 import { commandRequest } from "./loop.js";
+import { newestRootEntryOf } from "./journal-reader.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 export const FEEDBACK_ROUNDS = ["correction"] as const;
 export type FeedbackRound = (typeof FEEDBACK_ROUNDS)[number];
@@ -28,6 +30,8 @@ export interface KeptEnd {
   readonly state: EndData["state"];
   readonly summary?: string;
   readonly outcome?: EndData["outcome"];
+  readonly stop?: EndData["stop"];
+  readonly outputTokens?: EndData["outputTokens"];
   readonly endedAt: number;
 }
 
@@ -77,7 +81,7 @@ export function jobEndOpen(entries: readonly { readonly kind: string }[]): boole
 export function keptEndOf(entries: readonly { readonly kind: string; readonly data?: unknown }[], commands: readonly Pick<Command, "kind" | "body" | "takenAt" | "refused">[]): KeptEnd | undefined {
   if (jobEndOpen(entries)) {
     const { end, endedAt } = entries.findLast((entry) => entry.kind === KINDS.jobEnd)!.data as JobEndData;
-    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), endedAt };
+    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), ...(end.stop !== undefined ? { stop: end.stop } : {}), ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), endedAt };
   }
   const steer = commands.find((command) => command.kind === "steer" && command.takenAt === null && command.refused === null && feedbackOf(command.body) !== undefined);
   return steer ? feedbackOf(steer.body)!.kept : undefined;
@@ -140,7 +144,7 @@ export interface OpenedRound {
  *  agent (closed history: a grade of it starts no paid work), and one the store opens again (an agentic run that answered
  *  or that a person stopped). Null when the grade asks for nothing more, or the run can't be opened again (the grade is
  *  kept either way). */
-export async function openFeedbackRound(store: Pick<Store, "runs" | "agents">, grade: Grade, label: string | undefined, canTurn: (launch: RunLaunch) => boolean = () => true): Promise<OpenedRound | null> {
+export async function openFeedbackRound(store: Pick<Store, "runs" | "agents" | "readJournal">, grade: Grade, label: string | undefined, canTurn: (launch: RunLaunch) => boolean = () => true): Promise<OpenedRound | null> {
   const words = label?.trim() ? label.trim() : undefined;
   const round = feedbackRoundOf(grade, words);
   if (!round || !words) return null;
@@ -161,8 +165,12 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents">, g
   if (learning.settings || (launch && !canTurn(launch))) return null;
   // The run's end as the grade found it: the round keeps it (the run reads it while it looks back, and its end writes it
   // again), and opens the run again only at that end (`endedAt`), never at a later one a message's turn wrote meanwhile.
-  const kept = keptEndOfRow(run);
-  if (!kept) return null;
+  const row = keptEndOfRow(run);
+  if (!row) return null;
+  // The row holds no end's stop: a run that ended on an answer the model's output limit cut keeps that (its newest end's
+  // stop and output tokens), so the round's end writes it again and the run still reads it (result.cut).
+  const end = run.state === "ended" ? ((await newestRootEntryOf(store.readJournal(run.id), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined) : undefined;
+  const kept: KeptEnd = { ...row, ...(end?.stop !== undefined ? { stop: end.stop } : {}), ...(end?.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}) };
   const feedback = { round, correct: grade.correct, kept };
   try {
     const steer = await store.runs.reopen(grade.run, { kind: "steer", body: { text: words, feedback } }, { endedAt: kept.endedAt });
@@ -177,7 +185,7 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents">, g
  *  round it asks for (openFeedbackRound), and only then marks the kept grade with that round and its steer. The grade is
  *  kept first, so the round's end reads it; the round is named last, so a reopen that fails (thrown, or a run that can't
  *  be opened again) leaves a grade naming none, never one claiming a round that didn't open. The grade as kept. */
-export async function keepGrade(store: Pick<Store, "runs" | "agents" | "learning">, agentId: string, grade: Grade, label: string | undefined, canTurn?: (launch: RunLaunch) => boolean): Promise<Grade> {
+export async function keepGrade(store: Pick<Store, "runs" | "agents" | "learning" | "readJournal">, agentId: string, grade: Grade, label: string | undefined, canTurn?: (launch: RunLaunch) => boolean): Promise<Grade> {
   const kept = await putGrade(store.learning, agentId, { ...grade, feedback: null });
   const opened = await openFeedbackRound(store, kept, label, canTurn);
   return opened ? markGradeRound(store.learning, agentId, kept, opened) : kept;

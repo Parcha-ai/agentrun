@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
+import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
 import { ownVersionPackages, releasePackageNames, releasePackages } from './release-preflight.mjs';
 
 const exec = promisify(execFile);
@@ -105,16 +105,17 @@ test('a canary plan is verified only under canary, every package on one canary s
   await write(canary.map(pkg => ({ ...pkg, version: pkg.version.replace(/\.g[0-9a-f]+$/, '') })));
   await assert.rejects(verifyPublished(root, 'dsl', { canary: true, allowAbsent: true, wait, fetchImpl: none }), /is not a canary/);
 }));
-test('the command\'s arguments: --canary and --allow-absent after --package, alone or both in either order, each reach its mode; --pins alone', () => {
+test('the command\'s arguments: --canary and --allow-absent after --package, alone or both in either order, each reach its mode; --pins alone or with --self', () => {
   const args = list => commandArgs(['node', 'scripts/verify-published.mjs', ...list]);
-  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, canary: false, pins: false });
-  assert.deepEqual(args(['--package', 'all', '--canary']), { selected: 'all', allowAbsent: false, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: false, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--allow-absent', '--canary']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'dsl', '--canary', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false });
-  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true });
+  assert.deepEqual(args(['--package', 'dsl']), { selected: 'dsl', allowAbsent: false, canary: false, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'all', '--canary']), { selected: 'all', allowAbsent: false, canary: true, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'dsl', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: false, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'dsl', '--allow-absent', '--canary']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'dsl', '--canary', '--allow-absent']), { selected: 'dsl', allowAbsent: true, canary: true, pins: false, self: false });
+  assert.deepEqual(args(['--package', 'agentrun', '--pins']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true, self: false });
+  assert.deepEqual(args(['--package', 'agentrun', '--pins', '--self']), { selected: 'agentrun', allowAbsent: false, canary: false, pins: true, self: true });
   for (const bad of [['--package', 'dsl', '--canary', '--bogus'], ['--package', 'dsl', '--bogus'], ['--canary', '--package', 'dsl'], ['--package', 'dsl', '--canary', '--canary'], ['--package'],
-    ['--package', 'all', '--pins'], ['--package', 'serve', '--pins', '--allow-absent'], ['--package', 'serve', '--canary', '--pins'], ['--package', 'serve', '--pins', '--pins']]) {
+    ['--package', 'all', '--pins'], ['--package', 'serve', '--pins', '--allow-absent'], ['--package', 'serve', '--canary', '--pins'], ['--package', 'serve', '--pins', '--pins'], ['--package', 'serve', '--self'], ['--package', 'serve', '--self', '--pins'], ['--package', 'serve', '--pins', '--self', '--self'], ['--package', 'all', '--pins', '--self']]) {
     assert.throws(() => args(bad), /Usage: node scripts\/verify-published\.mjs/, bad.join(' '));
   }
 });
@@ -132,20 +133,26 @@ test('invalid release plans also replace prior successful verification evidence'
 
 // The beta.11 run: npm showed the first package 16 minutes after it accepted it (published 16:35:56Z, visible 16:52:12Z), and the old
 // wait, 61 tries 5 s apart, gave up at about 5 minutes with "Registry rejected @parcha/agentrun-dsl: HTTP 404". Beta.10 took about 5.
-test('a version npm shows only 16 minutes after publishing is still verified', () => fixture(async (root, receipt) => {
-  let metadataCalls = 0, tarballCalls = 0, waited = 0;
+// npm serves a version's document minutes after the upload, and its tarball minutes after that (beta.102: 90 to 272 s), answering 404
+// until then. A 404 the version must outgrow is npm still processing, asked again every 5 s, so the wait ends within 5 s of each.
+test('a version npm shows only 16 minutes after publishing is still verified, asked every 5 s until it is, then its tarball likewise', () => fixture(async (root, receipt) => {
+  let metadataCalls = 0, tarballCalls = 0, waited = 0, listedAt;
+  const delays = [];
   const result = await verifyPublished(root, 'dsl', {
     now: () => waited,
-    wait: async ms => { waited += ms; },
+    wait: async ms => { waited += ms; delays.push(ms); },
     fetchImpl: async url => {
-      if (String(url).endsWith('.tgz')) return ++tarballCalls <= 7 ? new Response(null, { status: 404 }) : new Response(bytes);
+      if (String(url).endsWith('.tgz')) { listedAt ??= waited; return waited < listedAt + 204_000 ? new Response(null, { status: 404 }) : new Response(bytes); }
       metadataCalls++;
       return waited < 976_000 ? new Response(null, { status: 404 }) : Response.json(metadata);
     },
   });
   assert.equal(result.status, 'passed');
-  assert.ok(waited >= 976_000, `waited only ${waited} ms`);
-  assert.ok(metadataCalls > 30 && metadataCalls < 60, `${metadataCalls} metadata requests for 16 minutes: backed off, not every 5 s`);
+  assert.equal(LISTING_POLL_MS, 5_000);
+  assert.ok(delays.every(ms => ms === LISTING_POLL_MS), 'every wait 5 s, none backed off');
+  assert.equal(listedAt, 980_000, 'the document 5 s at most after npm listed it');
+  assert.equal(metadataCalls, 980_000 / 5_000 + 1);
+  assert.equal(waited, listedAt + 205_000, 'the tarball 5 s at most after npm served it');
   assert.equal((await receipt()).packages[0].status, 'matched');
 }));
 
@@ -153,19 +160,44 @@ test('the wait backs off from 5 s to 30 s', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 40].map(registryBackoffMs), [5000, 7500, 11250, 16875, 25313, 30000, 30000, 30000]);
 });
 
-test('a published version that never becomes visible fails after 20 minutes of backed-off retries', () => fixture(async (root, receipt) => {
+test('a published version that never becomes visible fails after 20 minutes, asked every 5 s', () => fixture(async (root, receipt) => {
   let calls = 0, waited = 0;
   const delays = [];
   await assert.rejects(verifyPublished(root, 'dsl', {
     wait: async ms => { waited += ms; delays.push(ms); },
     fetchImpl: async () => { calls++; return new Response(null, { status: 404 }); },
   }), /HTTP 404/);
-  assert.equal(calls, delays.length + 1);
-  assert.deepEqual(delays.slice(0, 6), [5000, 7500, 11250, 16875, 25313, 30000]);
-  assert.ok(delays.slice(5).every(ms => ms === 30_000));
-  assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - 30_000, `waited ${waited} ms`);
-  assert.ok(calls < 60, `${calls} requests in 20 minutes`);
+  assert.ok(delays.every(ms => ms === 5_000));
+  assert.equal(waited, 20 * 60_000);
+  assert.equal(calls, 20 * 60_000 / 5_000 + 1);
   assert.equal((await receipt()).status, 'failed');
+}));
+
+// A registry in trouble is not npm processing an upload: it is asked again after a backoff, a few dozen times in 20 minutes.
+test('a registry that answers 503 or no answer at all, for 20 minutes, is retried with the backoff, then fails', () => fixture(async (root, receipt) => {
+  for (const answer of [() => new Response(null, { status: 503 }), () => { throw new Error('socket hang up'); }]) {
+    let calls = 0, waited = 0;
+    const delays = [];
+    await assert.rejects(verifyPublished(root, 'dsl', {
+      wait: async ms => { waited += ms; delays.push(ms); },
+      fetchImpl: async () => { calls++; return answer(); },
+    }), /HTTP 503|socket hang up/);
+    assert.deepEqual(delays.slice(0, 6), [5000, 7500, 11250, 16875, 25313, 30000]);
+    assert.ok(delays.slice(5).every(ms => ms === 30_000));
+    assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - 30_000, `waited ${waited} ms`);
+    assert.ok(calls < 60, `${calls} requests in 20 minutes`);
+    assert.equal((await receipt()).status, 'failed');
+  }
+}));
+
+test('a 404 between answers of a registry in trouble does not reset its backoff, nor is it backed off itself', () => fixture(async (root) => {
+  const delays = [];
+  const answers = [503, 503, 404, 503, 200];
+  await verifyPublished(root, 'dsl', {
+    wait: async ms => { delays.push(ms); },
+    fetchImpl: async url => (String(url).endsWith('.tgz') ? new Response(bytes) : answers[0] === 200 ? Response.json(metadata) : new Response(null, { status: answers.shift() })),
+  });
+  assert.deepEqual(delays, [5000, 7500, 5000, 11250]);
 }));
 
 test('post-publish authentication and integrity failures are not propagation delays', () => fixture(async (root, receipt) => {
@@ -186,9 +218,10 @@ const registry = 'https://registry.npmjs.org/';
 const packument = (pkg, listed) => Response.json({ name: pkg.name, versions: listed ? { [pkg.version]: {} } : {} });
 const pkgFor = url => packages.find(pkg => String(url) === `${registry}${encodeURIComponent(pkg.name)}`);
 
-test('the install waits until both packuments of every package list the release version', async () => {
+test('the install waits until both packuments of every package list the release version, and ends within 5 s of the last', async () => {
   let polls = 0, waited = 0;
   const seen = new Set();
+  const asked = [];
   const result = await waitForRegistryVersions(registry, packages, {
     now: () => waited,
     wait: async ms => { waited += ms; polls++; },
@@ -196,14 +229,18 @@ test('the install waits until both packuments of every package list the release 
       const pkg = pkgFor(url);
       assert.ok(pkg, `unexpected URL ${url}`);
       seen.add(init.headers.accept);
+      (asked[polls] ??= []).push(`${pkg.directory} ${init.headers.accept === PACKUMENT_ACCEPT.full ? 'full' : 'abbreviated'}`);
       // The full packument lists serve at once; the abbreviated one the installer reads lags 16 minutes, as npm did for beta.11's dsl.
       const lagging = pkg.directory === 'serve' && init.headers.accept === PACKUMENT_ACCEPT.abbreviated && waited < 976_000;
       return packument(pkg, !lagging);
     },
   });
   assert.equal(result.attempts, polls + 1);
-  assert.ok(waited >= 976_000 && waited < 976_000 + 30_000, `waited ${waited} ms`);
+  assert.ok(waited >= 976_000 && waited < 976_000 + 5_000, `waited ${waited} ms`);
   assert.deepEqual([...seen].sort(), Object.values(PACKUMENT_ACCEPT).sort());
+  // The first poll asks for every packument; every later one only for the one still missing.
+  assert.equal(asked[0].length, 2 * packages.length);
+  assert.ok(asked.slice(1).every(each => each.length === 1 && each[0] === 'serve abbreviated'), JSON.stringify(asked.slice(1, 3)));
 });
 
 test('a packument that never lists the version fails after the 20 minute budget and names what is missing', async () => {
@@ -212,9 +249,10 @@ test('a packument that never lists the version fails after the 20 minute budget 
     wait: async ms => { waited += ms; },
     fetchImpl: async (url, init) => { calls++; const pkg = pkgFor(url); return pkg.directory === 'jev' && init.headers.accept === PACKUMENT_ACCEPT.full ? new Response(null, { status: 404 }) : packument(pkg, pkg.directory !== 'serve'); },
   }), /never listed @parcha\/agentrun-jev@0\.1\.0-beta\.1 \(full: HTTP 404\), @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(full\), @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(abbreviated\)/);
-  assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - 30_000, `waited ${waited} ms`);
-  const polls = calls / (2 * packages.length);
-  assert.ok(Number.isInteger(polls) && polls > 30 && polls < 60, `${polls} polls in 20 minutes`);
+  assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - 5_000, `waited ${waited} ms`);
+  // Every 5 s, and after the first poll only for the three packuments still missing.
+  const polls = 1 + (calls - 2 * packages.length) / 3;
+  assert.equal(polls, 241, `${polls} polls in 20 minutes`);
 });
 
 test('packument authentication errors fail at once; network errors and 5xx are waited out', async () => {
@@ -248,8 +286,9 @@ test('slow requests cannot stretch the wait past its wall budget', async () => {
     fetchImpl: async () => { if (++polls % (2 * packages.length) === 1) clock += 10_000; throw new Error('timeout'); },
   }), /never listed .*request failed/);
   assert.ok(clock <= 20 * 60_000 + 10_000, `waited ${clock} ms`);
+  // A failed request is a registry in trouble: a poll is 10 s of requests and the backoff's wait, 33 of them in 20 minutes.
   const polled = polls / (2 * packages.length);
-  assert.ok(polled > 20 && polled < 60, `${polled} polls`);
+  assert.equal(polled, 33);
 });
 
 // A registry of two families: pi-coding-agent 1.1.0 imports an export of pi-codemode that pi-codemode 1.2.0 dropped, and its range ^1.1.0 reaches 1.2.0.
@@ -382,23 +421,56 @@ const manifest = async (root, directory, fields) => {
   await writeFile(join(root, 'packages', directory, 'package.json'), JSON.stringify({ name: releasePackageNames[directory], ...fields }));
 };
 const serve = packages.find(pkg => pkg.directory === 'serve');
+// npm's answers for a pin past its packuments: its version document, naming its tarball, and the tarball, the verified bytes. A test's
+// `packuments` answers every other URL; `tarball` answers a tarball (at once with the verified bytes, unless a test says otherwise).
+const tarballUrl = pkg => `${registry}${pkg.name}/-/${pkg.name.split('/')[1]}-${pkg.version}.tgz`;
+const serving = (packuments, tarball = async () => new Response(bytes)) => async (url, init) => {
+  const at = String(url);
+  const pkg = packages.find(each => at === tarballUrl(each) || at === `${registry}${encodeURIComponent(each.name)}/${each.version}`);
+  if (!pkg) return packuments(url, init);
+  if (at === tarballUrl(pkg)) return tarball(pkg);
+  return Response.json({ name: pkg.name, version: pkg.version, dist: { integrity: pkg.integrity, tarball: tarballUrl(pkg) } });
+};
 
 test('--pins waits until both packuments list every release package the package pins, and only those', () => fixture(async root => {
   await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version, '@earendil-works/pi-ai': '1.5.2' } });
+  await manifest(root, 'serve', { dependencies: { yaml: '2.8.0' } });
   let waited = 0;
   const asked = new Set();
   const listed = await waitForPins(root, 'agentrun', {
     now: () => waited,
     wait: async ms => { waited += ms; },
-    fetchImpl: async (url, init) => {
+    fetchImpl: serving(async (url, init) => {
       asked.add(String(url));
       // serve's abbreviated packument, the one an install reads, lists it four minutes late.
       return packument(serve, !(init.headers.accept === PACKUMENT_ACCEPT.abbreviated && waited < 240_000));
-    },
+    }),
   });
   assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
   assert.deepEqual([...asked], [`${registry}${encodeURIComponent(serve.name)}`], 'serve alone: pi-ai is not a release package');
   assert.ok(waited >= 240_000 && waited < 240_000 + 30_000, `waited ${waited} ms`);
+}));
+
+test('--pins with self waits for the package itself in the same wait, beside what it pins', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', { dependencies: { yaml: '2.8.0' } });
+  const launcher = packages.find(pkg => pkg.directory === 'agentrun');
+  let waited = 0;
+  const asked = new Set();
+  const listed = await waitForPins(root, 'agentrun', {
+    self: true,
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: serving(async (url, init) => {
+      asked.add(String(url));
+      const pkg = String(url).endsWith(encodeURIComponent(serve.name)) ? serve : launcher;
+      // The launcher, uploaded beside serve, lists two minutes late; serve at once.
+      return packument(pkg, pkg === serve || waited >= 120_000);
+    }),
+  });
+  assert.deepEqual(listed, [launcher, serve].sort((x, y) => packages.indexOf(x) - packages.indexOf(y)).map(pkg => `${pkg.name}@${pkg.version}`));
+  assert.deepEqual([...asked].sort(), [launcher, serve].map(pkg => `${registry}${encodeURIComponent(pkg.name)}`).sort());
+  assert.ok(waited >= 120_000 && waited < 120_000 + 30_000, `waited ${waited} ms`);
 }));
 
 test('--pins asks the registry nothing for a package that pins no release package', () => fixture(async root => {
@@ -408,6 +480,7 @@ test('--pins asks the registry nothing for a package that pins no release packag
 
 test('--pins fails, naming the pin, when the registry never lists it within the budget', () => fixture(async root => {
   await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
   let waited = 0;
   await assert.rejects(waitForPins(root, 'agentrun', { now: () => waited, wait: async ms => { waited += ms; }, fetchImpl: async () => new Response(null, { status: 404 }) }),
     /never listed @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(full: HTTP 404\)/);
@@ -418,8 +491,146 @@ test('--pins fails, naming the pin, when the registry never lists it within the 
 test('--pins counts a release package named as a peer or an optional dependency, as releaseLayers does', () => fixture(async root => {
   const kernel = packages.find(pkg => pkg.directory === 'run-adapters');
   await manifest(root, 'run-adapters-codex', { peerDependencies: { [kernel.name]: kernel.version }, optionalDependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'run-adapters', {});
+  await manifest(root, 'serve', {});
   const asked = new Set();
-  const listed = await waitForPins(root, 'run-adapters-codex', { wait, fetchImpl: async url => { asked.add(String(url)); return packument(packages.find(pkg => String(url).endsWith(encodeURIComponent(pkg.name))), true); } });
+  const listed = await waitForPins(root, 'run-adapters-codex', { wait, fetchImpl: serving(async url => { asked.add(String(url)); return packument(packages.find(pkg => String(url).endsWith(encodeURIComponent(pkg.name))), true); }) });
   assert.deepEqual(listed.sort(), [`${kernel.name}@${kernel.version}`, `${serve.name}@${serve.version}`].sort());
   assert.equal(asked.size, 2);
 }));
+
+// An install of the launcher needs serve and everything serve pins: npm refuses it with ETARGET while any of them is unlisted, at any
+// depth. The wait is for that whole tree at once, in the plan's order, and for nothing outside it.
+test('--pins waits for the whole release tree an install needs, not only the direct pins: serve, what serve pins, and what those pin', () => fixture(async root => {
+  const dsl = packages.find(pkg => pkg.directory === 'dsl');
+  const kernel = packages.find(pkg => pkg.directory === 'run-adapters');
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', { dependencies: { [kernel.name]: kernel.version, [dsl.name]: dsl.version } });
+  await manifest(root, 'run-adapters', { dependencies: { [dsl.name]: dsl.version } });
+  await manifest(root, 'dsl', { dependencies: { yaml: '2.8.0' } });
+  let waited = 0;
+  const asked = new Set();
+  const listed = await waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: serving(async url => {
+      asked.add(String(url));
+      const pkg = packages.find(each => String(url).endsWith(encodeURIComponent(each.name)));
+      // serve is listed at once; dsl, two levels down, three minutes later.
+      return packument(pkg, pkg !== dsl || waited >= 180_000);
+    }),
+  });
+  assert.deepEqual(listed, packages.filter(pkg => [dsl, kernel, serve].includes(pkg)).map(pkg => `${pkg.name}@${pkg.version}`));
+  assert.deepEqual([...asked].sort(), [dsl, kernel, serve].map(pkg => `${registry}${encodeURIComponent(pkg.name)}`).sort());
+  assert.ok(waited >= 180_000, `waited ${waited} ms for dsl`);
+}));
+
+test('--pins never waits for the package itself, though a package it pins names it back: it is not published until the wait ends', () => fixture(async root => {
+  const launcher = packages.find(pkg => pkg.directory === 'agentrun');
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', { peerDependencies: { [launcher.name]: launcher.version } });
+  const asked = [];
+  const listed = await waitForPins(root, 'agentrun', { wait, fetchImpl: serving(async url => { asked.push(String(url)); return packument(String(url).endsWith(encodeURIComponent(serve.name)) ? serve : launcher, String(url).endsWith(encodeURIComponent(serve.name))); }) });
+  assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
+  assert.ok(asked.every(url => url.endsWith(encodeURIComponent(serve.name))), `asked ${asked.join(', ')}`);
+}));
+
+// beta.151: the launcher's latest moved at 13:33:12Z, once both packuments listed every pin, and an install of it at 13:33:18Z failed
+// with E404 on pi-browser's tarball, 26 s after npm listed pi-browser. Listed is not installable: the wait goes on until npm serves
+// each pin's tarball, the bytes the release verified.
+test('--pins waits until npm serves each pin\'s tarball, not only until both packuments list it', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  const tarballsAsked = [];
+  const listed = await waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    // Both packuments list serve at once; its tarball answers 404 for 90 s.
+    fetchImpl: serving(async () => packument(serve, true), async pkg => { tarballsAsked.push(waited); return waited < 90_000 ? new Response(null, { status: 404 }) : new Response(bytes); }),
+  });
+  assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
+  assert.ok(waited >= 90_000 && waited < 90_000 + LISTING_POLL_MS + 1, `ended ${waited} ms in, within one poll of the tarball being served`);
+  assert.ok(tarballsAsked.length > 1 && tarballsAsked.every((at, index) => index === 0 || at - tarballsAsked[index - 1] === LISTING_POLL_MS), `asked every 5 s: ${tarballsAsked.join(', ')}`);
+}));
+
+test('--pins fails, naming the pin, when npm lists it but never serves its tarball within the budget', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  await assert.rejects(waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: serving(async () => packument(serve, true), async () => new Response(null, { status: 404 })),
+  }), /never served the tarball of @parcha\/agentrun-serve@0\.1\.0-beta\.1: HTTP 404/);
+  assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - LISTING_POLL_MS - 1, `waited ${waited} ms`);
+}));
+
+// A 200 whose body breaks off: the connection dropped after npm answered.
+const brokenBody = () => new Response(new ReadableStream({ start(controller) { controller.error(new Error('socket hang up')); } }));
+
+test('--pins asks again, with the backoff, when npm answers 200 and the body breaks off, for the version document and the tarball', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  const delays = [];
+  let documents = 0;
+  let tarballs = 0;
+  const served = serving(async () => packument(serve, true));
+  const listed = await waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { delays.push(ms); waited += ms; },
+    fetchImpl: async (url, init) => {
+      const at = String(url);
+      if (at === `${registry}${encodeURIComponent(serve.name)}/${serve.version}` && documents++ < 1) return brokenBody();
+      if (at === tarballUrl(serve) && tarballs++ < 2) return brokenBody();
+      return served(url, init);
+    },
+  });
+  assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
+  assert.deepEqual(delays, [5000, 5000, 7500], 'each broken body is a registry in trouble, asked again with the backoff');
+}));
+
+test('--pins fails within the budget, naming the tarball, when every body npm sends for it breaks off', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  await assert.rejects(waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: serving(async () => packument(serve, true), async () => brokenBody()),
+  }), error => /body of the tarball of @parcha\/agentrun-serve@0\.1\.0-beta\.1 broke off: socket hang up/.test(error.message));
+  assert.ok(waited <= 20 * 60_000, `waited ${waited} ms`);
+}));
+
+test('--pins fails at once when the tarball npm serves is not the archive the release verified', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  await assert.rejects(waitForPins(root, 'agentrun', {
+    wait: async () => assert.fail('a tarball with other bytes is not waited out'),
+    fetchImpl: serving(async () => packument(serve, true), async () => new Response(Buffer.from('other bytes'))),
+  }), /tarball npm serves for @parcha\/agentrun-serve@0\.1\.0-beta\.1 differs from the verified archive/);
+}));
+
+test('packuments a registry in trouble does not serve (429, 5xx, a body it can\'t read) are asked again with the backoff; unlisted ones every 5 s', async () => {
+  for (const [trouble, answer] of [['429', () => new Response(null, { status: 429 })], ['502', () => new Response(null, { status: 502 })], ['unreadable', () => new Response('{', { status: 200 })]]) {
+    const delays = [];
+    let polls = 0;
+    await waitForRegistryVersions(registry, packages, {
+      wait: async ms => { delays.push(ms); polls++; },
+      // serve's full packument is in trouble for three polls, then lists the version; the others list it from the start.
+      fetchImpl: async (url, init) => {
+        const pkg = pkgFor(url);
+        return pkg.directory === 'serve' && init.headers.accept === PACKUMENT_ACCEPT.full && polls < 3 ? answer() : packument(pkg, true);
+      },
+    });
+    assert.deepEqual(delays, [5000, 7500, 11250], trouble);
+  }
+  const delays = [];
+  let polls = 0;
+  await waitForRegistryVersions(registry, packages, {
+    wait: async ms => { delays.push(ms); polls++; },
+    fetchImpl: async (url, init) => { const pkg = pkgFor(url); return pkg.directory === 'serve' && polls < 3 ? (init.headers.accept === PACKUMENT_ACCEPT.full ? new Response(null, { status: 404 }) : packument(pkg, false)) : packument(pkg, true); },
+  });
+  assert.deepEqual(delays, [5000, 5000, 5000], 'a 404 and a packument without the version are npm processing');
+});

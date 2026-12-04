@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { changelogGains, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
+import { BURST } from './release-ci-gate.mjs';
+import { changelogGains, cutFromPullRequest, cutOffMain, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), 'release-gated-cut.mjs');
 const A = 'a'.repeat(40);
@@ -21,6 +22,21 @@ test('the gated cut is the last "Gated cut:" line of the release pull request', 
   assert.throws(() => gatedCut(`Gated cut: ${A.toUpperCase()}`), /no "Gated cut: <40-hex sha>" line/, 'as git prints it');
 });
 
+test('the release pull request that names the gated cut is read through a burst of 5xx answers', async () => {
+  const waited = [];
+  const answers = [502, 502, 503, 429, 502, 504, [{ number: 9, merge_commit_sha: A, merged_at: '2026-12-04T00:00:00Z', body: `Release.\n\nGated cut: ${B}\n` }]];
+  const urls = [];
+  const fetchImpl = async url => {
+    urls.push(url);
+    const next = answers.shift();
+    return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next };
+  };
+  assert.equal(await cutFromPullRequest(A, { repository: 'o/r', token: 't', fetchImpl, wait: async ms => { waited.push(ms); } }), B);
+  assert.equal(urls.length, 7);
+  assert.ok(urls.every(url => url === `https://api.github.com/repos/o/r/commits/${A}/pulls`));
+  assert.deepEqual(waited, BURST);
+});
+
 const change = (path, status, before, after, modes = ['100644', '100644']) => ({ path, status, before, after, modes });
 const pkg = (version, deps = {}) => `${JSON.stringify({ name: 'x', version, dependencies: deps }, null, 2)}\n`;
 
@@ -30,9 +46,14 @@ test('the version moves come from the version fields a release changed', () => {
     change('packages/serve/package.json', 'M', pkg('0.1.0-beta.67'), pkg('0.1.0-beta.68')),
     change('packages/agentrun/package.json', 'M', pkg('0.4.35'), pkg('0.4.36')),
     change('python/pyproject.toml', 'M', '[project]\nversion = "0.3.34"\n', '[project]\nversion = "0.3.35"\n'),
+    change('connector/pyproject.toml', 'M', '[project]\nversion = "0.1.11.dev0"\n', '[project]\nversion = "0.1.11"\n'),
     change('packages/web/package.json', 'M', pkg('0.1.0-beta.68', { a: '1' }), pkg('0.1.0-beta.68', { a: '2' })),
   ]);
-  assert.deepEqual(moves, [['0.1.0-beta.67', '0.1.0-beta.68'], ['0.4.35', '0.4.36'], ['0.3.34', '0.3.35']]);
+  assert.deepEqual(moves, [['0.1.0-beta.67', '0.1.0-beta.68'], ['0.4.35', '0.4.36'], ['0.3.34', '0.3.35'], ['0.1.11.dev0', '0.1.11']]);
+  const connector = [['0.1.11.dev0', '0.1.11']];
+  assert.equal(releaseOwn(change('connector/pyproject.toml', 'M', '[project]\nversion = "0.1.11.dev0"\n', '[project]\nversion = "0.1.11"\n'), connector), true, 'the connector\'s version is the release\'s to set');
+  assert.equal(releaseOwn(change('connector/src/agentrun_connector/__init__.py', 'M', '__version__ = "0.1.11.dev0"\n', '__version__ = "0.1.11"\n'), connector), true);
+  assert.equal(releaseOwn(change('connector/src/agentrun_connector/cli.py', 'M', 'V = "0.1.11.dev0"\n', 'V = "0.1.11"\n'), connector), false, 'its other files are not version files');
 });
 
 test("a release's own files: version lines moved by its versions, changelogs that only gain lines, fragments deleted", () => {
@@ -78,8 +99,20 @@ test('the verdict: the same tree passes, the release\'s own files pass, anything
   assert.match(slipped.say, /packages\/computer\/src\/e2b\.ts/);
   assert.match(slipped.say, /1 commit the gate never saw:\n  ed0942bf7a fix\(computer\): a REST retry/);
   const unfolded = verdict({ ...base, tagTree: 'c'.repeat(40), changes: [], fragments: ['changes/late.md'] });
-  assert.equal(unfolded.pass, true, 'a fragment in the gated tree was gated; the publish job folds it into the release');
-  assert.match(unfolded.say, /1 changes\/ fragment at the tag, unfolded, which the publish job folds into the release: changes\/late\.md/);
+  assert.equal(unfolded.pass, true, 'a fragment in the gated tree was gated; the verify job folds it into the release');
+  assert.match(unfolded.say, /1 changes\/ fragment at the tag, unfolded, which the verify job folds into the release: changes\/late\.md/);
+});
+
+test('a release that leaves the connector at its development version is its own files alone: the connector asks nothing of the cut', () => {
+  const base = { cut: A, tag: B, cutTree: 'c'.repeat(40), tagTree: 'd'.repeat(40), fragments: [], commits: [] };
+  const changes = [
+    change('package.json', 'M', pkg('0.1.0-beta.77'), pkg('0.1.0-beta.78')),
+    change('python/pyproject.toml', 'M', '[project]\nversion = "0.4.0"\n', '[project]\nversion = "0.4.1"\n'),
+    change('python/agentrun/__init__.py', 'M', '__version__ = "0.4.0"\n', '__version__ = "0.4.1"\n'),
+    change('CHANGELOG.md', 'M', '# Changelog\n', '# Changelog\n\n## 0.1.0-beta.78\n'),
+  ];
+  assert.deepEqual(versionMoves(changes).map(([from]) => from), ['0.1.0-beta.77', '0.4.0'], 'no connector move: its 0.1.11.dev0 is untouched');
+  assert.equal(verdict({ ...base, changes }).pass, true);
 });
 
 // A throwaway repository: one main, and a release branch cut from it.
@@ -151,14 +184,14 @@ test("a gate on main before the bump passes when the tag adds only the release's
   assert.match(out.stdout, /only in the release's own files/);
 });
 
-test("a re-gate of the merge commit itself passes, its late fragments named for the publish job's fold", t => {
+test("a re-gate of the merge commit itself passes, its late fragments named for the verify job's fold", t => {
   const repo = repository(t);
   const cut = cutRelease(repo);
   repo.commit('feat: a provider (#2)', { 'src/b.js': 'b\n', 'changes/provider.md': '---\n---\nA provider.\n' });
   const tag = squash(repo, cut);
   const out = repo.run('--tag', 'v0.1.0-beta.68', '--cut', tag);
   assert.equal(out.status, 0, out.stdout + out.stderr);
-  assert.match(out.stdout, /are the same\.\n1 changes\/ fragment at the tag, unfolded, which the publish job folds into the release: changes\/provider\.md/);
+  assert.match(out.stdout, /are the same\.\n1 changes\/ fragment at the tag, unfolded, which the verify job folds into the release: changes\/provider\.md/);
 });
 
 test('without a cut or a repository to ask, it stops and says what it needs', t => {
@@ -167,4 +200,22 @@ test('without a cut or a repository to ask, it stops and says what it needs', t 
   const out = repo.run('--tag', 'v0.1.0-beta.68');
   assert.equal(out.status, 2);
   assert.match(out.stderr, /GITHUB_REPOSITORY/);
+});
+
+test("a tag main does not have is a release cut: its gated cut is its one parent, the main commit it was cut from", () => {
+  assert.equal(cutOffMain({ tag: 'v0.1.0-beta.82', contained: true, parents: [A] }), null, 'a tag on main names its cut in its release pull request');
+  assert.equal(cutOffMain({ tag: 'v0.1.0-beta.82', contained: false, parents: [A] }), A);
+  assert.throws(() => cutOffMain({ tag: 'v0.1.0-beta.82', contained: false, parents: [A, B] }), /v0\.1\.0-beta\.82 is not on main and has 2 parents/);
+  assert.throws(() => cutOffMain({ tag: 'v0.1.0-beta.82', contained: false, parents: [] }), /has 0 parents/);
+});
+
+test("a cut off main holds to the release's own files against its parent, as a gate on main before the bump does", t => {
+  const repo = repository(t);
+  const before = repo.git('rev-parse', 'HEAD');
+  const cut = cutRelease(repo);
+  repo.git('tag', 'v0.1.0-beta.68', cut);
+  const out = repo.run('--tag', 'v0.1.0-beta.68', '--cut', `${cut}^1`);
+  assert.equal(repo.git('rev-parse', `${cut}^1`), before);
+  assert.equal(out.status, 0, out.stdout + out.stderr);
+  assert.match(out.stdout, /only in the release's own files/);
 });

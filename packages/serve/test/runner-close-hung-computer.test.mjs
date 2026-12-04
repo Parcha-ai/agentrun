@@ -2,8 +2,8 @@
 // ends the run's computer call, so the runner closes at once, well inside its close bound (runner.ts runnerCloseBoundMs:
 // 40 s), and hands the run back as a shutdown does, never holding it for the whole window and leaving it to its lease.
 // The runner is the started process (`agentrun-serve runner`), its run in a process of its own, over the computer
-// package's fake docker on PATH (docker-host-fake.mjs): the daemon answers its hello and no file call, so the run's
-// start hangs on its first one (its scratch folder). No Docker is reached.
+// package's fake docker on PATH (docker-host-fake.mjs): the daemon answers its hello and no file call, so the sandbox's
+// start, at the run's first tool call (a bash call), hangs on its first one (its scratch folder). No Docker is reached.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -28,12 +28,14 @@ const READY = /^Runner runner-hung ready: /;
 
 test("SIGTERM while a box-placed run's start waits on a computer that never answers: the runner closes well inside its bound, the run handed back (cut drain), its computer let go", { timeout: 60_000, skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   const docker = dockerHost();
-  const fake = await fakeAnthropic({ reply: () => ({ text: "Done." }) });
+  // The model's first answer is a bash call: the run's sandbox starts there, at its first tool call that uses it.
+  let asked = 0;
+  const fake = await fakeAnthropic({ reply: () => (++asked === 1 ? { tool: { name: "bash", input: { command: "true" } } } : { text: "Done." }) });
   t.after(() => fake.close());
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-runner-hung-"));
   const config = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-runner-config-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["bash"] } });
   await server.runs.create({ id: "run-box", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: "box", place: { mode: "sandbox", box: "docker" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
   await server.close();
   // No drain: the close stops the run at once, so what it waits for after is the run's computer call alone.
@@ -51,7 +53,7 @@ test("SIGTERM while a box-placed run's start waits on a computer that never answ
   createInterface({ input: child.stdout }).on("line", (line) => out.push(line));
   createInterface({ input: child.stderr }).on("line", (line) => err.push(line));
   await until(async () => out.some((line) => READY.test(line)), "the runner is ready", 30_000);
-  // The run's start is on its computer's first file call, which its daemon never answers.
+  // The sandbox's start, at the run's bash call, is on its computer's first file call, which its daemon never answers.
   await until(async () => docker.fake.unanswered().includes("files.stat"), "the run's start waits on its computer", 30_000)
     .catch((error) => assert.fail(`${error.message}: ${JSON.stringify({ docker: docker.calls(), out: out.slice(-20), err: err.slice(-20) })}`));
   const stoppedAt = Date.now();

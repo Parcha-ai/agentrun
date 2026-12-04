@@ -3,9 +3,12 @@
 // Units and prices are fal's own (get_pricing's answers for these endpoints, read 2026-11-20); the input and output
 // shapes are each endpoint's public OpenAPI.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const load = () => import("../dist/fal-price.js");
+/** The User-Agent serve's fetches of a run's URLs send: `AgentRun/<serve's version> (+<the public repository>)`. */
+const AGENTRUN_UA = `AgentRun/${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version} (+https://github.com/Parcha-ai/agentrun)`;
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 
 test("a server is fal's by its toolkit or by its host, never by a name that only looks like it", async () => {
@@ -520,4 +523,16 @@ test("a price is read from get_pricing's answer for its own endpoint, in USD", a
     assert.equal(priceIn({ prices: [{ endpoint_id: "a/b", unit_price: 0.03, unit: "images", currency: "USD", ...bad }] }, "a/b"), undefined, JSON.stringify(bad));
   }
   assert.equal(priceIn("prices", "a/b"), undefined);
+});
+
+test("a media read sends AgentRun's User-Agent", async () => {
+  const { publicMedia } = await load();
+  const sent = [];
+  const guard = async () => ({
+    lookup: async () => ["93.184.216.34"],
+    fetchImpl: async (url, init) => (sent.push([url.href, init.headers["user-agent"]]), new Response(new Uint8Array(100), { status: 200, headers: { "content-type": "audio/mpeg" } })),
+  });
+
+  assert.equal((await publicMedia(guard)("https://m.example/a.mp3", new AbortController().signal)).length, 100);
+  assert.deepEqual(sent, [["https://m.example/a.mp3", AGENTRUN_UA]]);
 });

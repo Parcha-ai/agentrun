@@ -8,6 +8,9 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { pointed } from "./pointer.js";
 export { pointed };
 
+/** The most characters of a body parseFeed reads: as many as the largest body a feed read takes (fetch.ts FEED_MAX_BYTES,
+ *  5 MiB) decodes to. A longer one is refused before any of it is parsed. */
+export const FEED_MAX_CHARS = 5 * 1024 * 1024;
 /** The most characters of an item's summary its payload holds. */
 export const SUMMARY_CHARS = 4000;
 /** The most characters of a title. */
@@ -56,12 +59,111 @@ const entities = (text: string) =>
     }
     return NAMED[ref.toLowerCase()] ?? whole;
   });
-const BLOCK = /<\s*\/?\s*(?:p|div|br|li|ul|ol|dl|dt|dd|h[1-6]|tr|table|thead|tbody|blockquote|pre|section|article|header|footer|hr|figure|figcaption)\b[^>]*>/gi;
 /** HTML as text: scripts and styles dropped, each block its own line, other tags dropped, references decoded, the spaces
- *  in each line collapsed and empty lines dropped. */
+ *  in each line collapsed and empty lines dropped. Each step is one pass over the text, so the time is linear in its
+ *  length whatever it holds (an unclosed tag, many of them, a run of spaces): a feed's HTML is untrusted. */
 export function htmlToText(html: string): string {
-  const text = html.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, "").replace(BLOCK, "\n").replace(/<[^>]*>/g, "");
-  return lines(entities(text));
+  return lines(entities(withoutTags(withBlockLines(withoutRawText(withoutComments(html))))));
+}
+
+const WORD = /[A-Za-z0-9_]/;
+const SPACE = /\s/;
+const spaceAt = (text: string, at: number) => at < text.length && SPACE.test(text[at]!);
+/** The end of the run of word characters (ASCII letters, digits, `_`) from `at`. */
+const wordEnd = (text: string, at: number) => {
+  let end = at;
+  while (end < text.length && WORD.test(text[end]!)) end++;
+  return end;
+};
+/** Whether `text` holds `name` (lower-case ASCII) at `at`, in any case. */
+const namedAt = (text: string, at: number, name: string) => {
+  if (at + name.length > text.length) return false;
+  for (let i = 0; i < name.length; i++) if ((text.charCodeAt(at + i) | 0x20) !== name.charCodeAt(i)) return false;
+  return true;
+};
+
+/** Every `<!--` comment `-->` dropped, each ended by the first `-->` after it; an unclosed one, and all after it, kept. */
+function withoutComments(html: string): string {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = html.indexOf("<!--", from);
+    const close = open < 0 ? -1 : html.indexOf("-->", open + 4);
+    if (close < 0) return out + html.slice(from);
+    out += html.slice(from, open);
+    from = close + 3;
+  }
+}
+
+const RAW_TEXT = ["script", "style"] as const;
+/** Every script and style element dropped: `<script` (any case, a whole word) to the first `</script>` after it (its
+ *  name in any case, spaces before its `>`). One with no end keeps its tag and text. Once one name has no end from a
+ *  place, none after it does: that name is not looked for again, so no part of the text is searched twice. */
+function withoutRawText(html: string): string {
+  let out = "";
+  let from = 0;
+  const unended = new Set<string>();
+  for (let open = html.indexOf("<"); open >= 0; open = html.indexOf("<", open + 1)) {
+    const name = RAW_TEXT.find((one) => namedAt(html, open + 1, one) && wordEnd(html, open + 1 + one.length) === open + 1 + one.length);
+    if (!name || unended.has(name)) continue;
+    const end = rawTextEnd(html, open + 1 + name.length, name);
+    if (end < 0) {
+      unended.add(name);
+      continue;
+    }
+    out += html.slice(from, open);
+    from = end;
+    open = from - 1;
+  }
+  return out + html.slice(from);
+}
+/** Where the first `</name>` from `at` ends (spaces allowed before its `>`), or -1. */
+function rawTextEnd(html: string, at: number, name: string): number {
+  for (let close = html.indexOf("</", at); close >= 0; close = html.indexOf("</", close + 1)) {
+    if (!namedAt(html, close + 2, name)) continue;
+    let end = close + 2 + name.length;
+    while (spaceAt(html, end)) end++;
+    if (html[end] === ">") return end + 1;
+  }
+  return -1;
+}
+
+/** The elements whose tags (start or end) are read as a line's end. */
+const BLOCKS = new Set(["p", "div", "br", "li", "ul", "ol", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "table", "thead", "tbody", "blockquote", "pre", "section", "article", "header", "footer", "hr", "figure", "figcaption"]);
+/** Each block's tag a line's end: `<`, spaces, an optional `/` and spaces, a block's name (any case, a whole word), and
+ *  all to the next `>`. Once no `>` follows, no tag after it ends either. */
+function withBlockLines(html: string): string {
+  let out = "";
+  let from = 0;
+  for (let open = html.indexOf("<"); open >= 0; open = html.indexOf("<", open + 1)) {
+    let at = open + 1;
+    while (spaceAt(html, at)) at++;
+    if (html[at] === "/") {
+      at++;
+      while (spaceAt(html, at)) at++;
+    }
+    const end = wordEnd(html, at);
+    if (end === at || end - at > 10 || !BLOCKS.has(html.slice(at, end).toLowerCase())) continue;
+    const close = html.indexOf(">", end);
+    if (close < 0) break;
+    out += `${html.slice(from, open)}\n`;
+    from = close + 1;
+    open = from - 1;
+  }
+  return out + html.slice(from);
+}
+
+/** Every other tag dropped: each `<` to the next `>`. Once no `>` follows, the rest is kept as it is. */
+function withoutTags(html: string): string {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = html.indexOf("<", from);
+    const close = open < 0 ? -1 : html.indexOf(">", open + 1);
+    if (close < 0) return out + html.slice(from);
+    out += html.slice(from, open);
+    from = close + 1;
+  }
 }
 /** Plain text: the spaces in each line collapsed, empty lines dropped. */
 const lines = (text: string) => text.split(/\r?\n/).map((line) => line.replace(/[ \t \f\v\r]+/g, " ").trim()).filter(Boolean).join("\n");
@@ -189,6 +291,7 @@ function atomXhtml(text: string): { title?: string; entries: { title?: string; s
 /** `body` read as a feed. A JSON document is a JSON Feed (its `version` says so) unless `pointers` name a list, else a
  *  JSON list; anything else is read as XML: RSS or Atom. Throws FeedUnreadable in words. */
 export function parseFeed(body: string, pointers: ListPointers = {}): ParsedFeed {
+  if (body.length > FEED_MAX_CHARS) throw new FeedUnreadable(`it is larger than ${FEED_MAX_CHARS / 1024 / 1024} MB`);
   const text = body.replace(/^﻿/, "").trim();
   if (!text) throw new FeedUnreadable("its answer is empty");
   if (text[0] === "{" || text[0] === "[") {

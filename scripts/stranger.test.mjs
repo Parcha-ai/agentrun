@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFile, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { packPackage } from './pack-packages.mjs';
 import test from 'node:test';
-import { exitCodeOf, extractSnippet, isMissing, judge, loadSpec, strangerEnv, validateSpec } from './stranger.mjs';
+import { exitCodeOf, extractSnippet, isMissing, judge, loadSpec, pack, strangerEnv, validateSpec } from './stranger.mjs';
 
 const readme = ['# Title', '', '## Install', '```sh', 'npm i x', '```', '', '## Offline tests', 'text', '```js', 'one();', '```', '```js', 'two();', '```', '### Sub', '```js', 'sub();', '```', '## Next', '```js', 'next();', '```', ''].join('\n');
 
@@ -83,4 +88,21 @@ test('the browser spec accepts exactly the output its README shows under the com
   const ran = over => judge(browser, { exitCode: 0, stdout: shown, stderr: '', timedOut: false, ...over }).length;
   assert.equal(ran({}), 0);
   assert.deepEqual([ran({ stdout: `${shown}more\n` }), ran({ stdout: shown.slice(1) }), ran({ stdout: shown.replace('forty-two', 'forty-three') }), ran({ stderr: 'a warning\n' })], [1, 1, 1, 1]);
+});
+
+test('a stranger installs a package with a pack stage from its staged archive, the bytes the release verified', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'stranger-staged-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'packages', 'staged');
+  await mkdir(join(cwd, 'dist'), { recursive: true });
+  await mkdir(join(cwd, 'scripts'));
+  await writeFile(join(cwd, 'package.json'), JSON.stringify({ name: '@x/staged', version: '1.0.0', files: ['dist'] }));
+  await writeFile(join(cwd, 'dist', 'index.js'), 'export const fixture = true;\n');
+  await copyFile(fileURLToPath(new URL('./fixtures/pack-stage.mjs', import.meta.url)), join(cwd, 'scripts', 'pack-stage.mjs'));
+  await mkdir(join(root, 'verified'));
+  await mkdir(join(root, 'packs'));
+  const verified = await packPackage(root, 'staged', join(root, 'verified'));
+  const [tarball] = await pack(['staged'], join(root, 'packs'), root);
+  const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
+  assert.equal(await sha256(tarball), await sha256(join(root, 'verified', verified.filename)), 'the stranger installs other bytes than the release verified');
 });

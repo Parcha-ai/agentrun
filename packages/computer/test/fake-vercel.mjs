@@ -15,15 +15,17 @@ export const PROJECT = "prj_fake0123";
 const CAP_MS = 24 * 60 * 60_000;
 
 const json = (status, body) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const refuse = (status, code, message) => json(status, { error: { code, message } });
+/** A refusal in Vercel's shape: {error: {code, message}} (the client's ErrorResponseBody). */
+export const refuse = (status, code, message) => json(status, { error: { code, message } });
 
 /**
  * The fake. split(bytes) cuts each log line's bytes into the body's chunks (default: one chunk a line); dropAfter ends
  * the first log stream with an error after that many lines, as a dropped connection does; cutAfter ends it cleanly
  * after that many lines while the command runs on, as a proxy that closes early does; onStatus(record) runs before
- * each command read answers; statusFails makes every command read answer 503; pageSize is the listing's.
+ * each command read answers; onStdin(record, body) runs before each stdin call is taken, and a Response it returns is
+ * the answer; statusFails makes every command read answer 503; pageSize is the listing's.
  */
-export function fakeVercel({ backend, split = (bytes) => [bytes], dropAfter, cutAfter, onStatus, statusFails = false, pageSize = 2 } = {}) {
+export function fakeVercel({ backend, split = (bytes) => [bytes], dropAfter, cutAfter, onStatus, onStdin, statusFails = false, pageSize = 2 } = {}) {
 	const sandboxes = new Map();
 	const commands = new Map();
 	const calls = [];
@@ -158,7 +160,10 @@ export function fakeVercel({ backend, split = (bytes) => [bytes], dropAfter, cut
 			}
 			if (method === "POST" && cmd[3] === "/stdin") {
 				await record.started;
-				if (record.exitCode !== null) return refuse(410, "command_finished", "The command has finished");
+				const answer = onStdin?.(record, body);
+				if (answer !== undefined) return answer;
+				// Vercel's own stand-in's answer to a stdin call on a command that has exited (@vercel/sandbox-mock 5.0.0).
+				if (record.exitCode !== null) return refuse(404, "command_not_found_or_exited", "The command has already exited.");
 				const bytes = Buffer.from(body.data ?? "", "base64");
 				// The offset makes a resend safe: bytes Vercel already has are skipped.
 				const fresh = bytes.subarray(Math.max(0, record.written - body.offset));

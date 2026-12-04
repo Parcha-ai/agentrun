@@ -10,8 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agentrun_cli import cli, daemon
-from agentrun_cli.state import State
+from agentrun_connector import cli, daemon
+from agentrun_connector.state import State
 
 
 class LocalSocket:

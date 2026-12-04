@@ -118,3 +118,19 @@ test('a Discord timeout keeps the reservation and does not replay the announceme
   assert.equal(await check(), null);
   assert.equal(posts, 1);
 });
+
+test('a release card\'s summary skips a paragraph that is only a block heading: notes opening with the packages\' Breaking block give its first entry', () => {
+  const entry = '- [`@parcha/agentrun-serve`](https://github.com/Parcha-ai/agentrun/blob/v0.1.0-beta.56/packages/serve/CHANGELOG.md): A server that serves others drops four harnesses by default.';
+  const notes = `**Breaking, by package:**\n\n${entry}\n\n**Changes:**\n\n- New runner controls.\n\n## Install\n`;
+  assert.equal(releaseEmbed({ tag, url: releaseUrl, notes }).description, `${entry}\n\n[Read the full release notes and install instructions](${releaseUrl})`);
+});
+
+test('a release card\'s summary skips the root section\'s own "**Breaking:**" heading the same way', () => {
+  const notes = '**Breaking:**\n\n- `MachineHost.exec` is optional.\n\n**Changes:**\n\n- New runner controls.\n\n## Install\n';
+  assert.equal(releaseEmbed({ tag, url: releaseUrl, notes }).description, `- \`MachineHost.exec\` is optional.\n\n[Read the full release notes and install instructions](${releaseUrl})`);
+});
+
+test('a release card\'s summary of notes with no block heading is their first paragraph, as before', () => {
+  const notes = 'New runner controls,\nnow on every runner.\n\n- A fix.\n\n## Install\n';
+  assert.equal(releaseEmbed({ tag, url: releaseUrl, notes }).description, `New runner controls, now on every runner.\n\n[Read the full release notes and install instructions](${releaseUrl})`);
+});

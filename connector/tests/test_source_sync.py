@@ -8,9 +8,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agentrun_cli.source_sync import SourcePublisher, SnapshotExportError, SNAPSHOT_BYTES, adoption, source_identity
-from agentrun_cli.state import State
-from agentrun_cli.network import APIError
+from agentrun_connector.source_sync import SourcePublisher, SnapshotExportError, SNAPSHOT_BYTES, adoption, source_identity
+from agentrun_connector.state import State
+from agentrun_connector.network import APIError
 
 
 class SyncBoundary(unittest.TestCase):
@@ -221,7 +221,7 @@ class SyncBoundary(unittest.TestCase):
 
     def test_adoption_proof_is_bound_to_origin_checked_credential_epoch_and_target(self):
         token = 'fixture-source-credential'
-        with mock.patch('agentrun_cli.source_sync._project', return_value=('ready', 'connection', token)) as lookup:
+        with mock.patch('agentrun_connector.source_sync._project', return_value=('ready', 'connection', token)) as lookup:
             result = adoption(self.target, 'https://receiver.example.invalid:443/', 'connector', 'target')
         lookup.assert_called_once_with(self.project, 'codex', ('https', 'receiver.example.invalid', 443))
         epoch = hashlib.sha256(token.encode()).hexdigest()
@@ -230,7 +230,7 @@ class SyncBoundary(unittest.TestCase):
         self.assertEqual(result, {'connection_id': 'connection', 'credential_epoch': epoch,
                                  'proof': hmac.new(token.encode(), message.encode(), hashlib.sha256).hexdigest()})
         self.assertNotIn(token, json.dumps(result))
-        with mock.patch('agentrun_cli.source_sync._project', side_effect=ValueError('unmatched_learning_receipt')):
+        with mock.patch('agentrun_connector.source_sync._project', side_effect=ValueError('unmatched_learning_receipt')):
             with self.assertRaises(ValueError): adoption(self.target, 'https://other.example.invalid', 'connector', 'target')
 
 
