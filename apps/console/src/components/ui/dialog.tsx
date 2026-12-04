@@ -3,6 +3,9 @@ import { X } from "lucide-react";
 import type * as React from "react";
 import { useRef } from "react";
 import { Button, type ButtonProps } from "@/components/ui/button";
+
+// The workflow views keep a copy of this dialog (src/workflow-ui/ui/dialog.tsx), so they import nothing of the console's: a
+// change here that a dialog of theirs should share goes there too.
 import { cn } from "@/lib/utils";
 
 const SIZE = { sm: "max-w-sm", md: "max-w-lg", lg: "max-w-3xl", full: "h-full max-w-5xl" } as const;

@@ -7,7 +7,7 @@ export type RanOn = { model?: string; tier?: string };
 
 // A model on the server's ChatGPT plan (`chatgpt/<id>`) and one on the machine's Ollama (`ollama/<tag>`) read with
 // where they ran, as a console's model picker says them: "gpt-6.1-sol · on your ChatGPT plan", "qwen3:8b · local (Ollama)".
-const PLACES = [["chatgpt", "on your ChatGPT plan"], ["ollama", "local (Ollama)"]] as const;
+export const PLACES = [["chatgpt", "on your ChatGPT plan"], ["ollama", "local (Ollama)"]] as const;
 
 /** The model as the server names it, or a plan's or a local model in the words of where it ran. No routing prefix is
  *  taken off here. */

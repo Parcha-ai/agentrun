@@ -16,5 +16,6 @@ Two rules keep them ready to leave:
 
 One dependency is not code yet: their styles. The views use the console's stylesheet and Tailwind config: the graph's
 `svg.wf` and `.wf ...` rules in `src/styles.css`, the `--wf-*` colour tokens in `src/tokens.css`, the `caps` utility,
-and the design system's token scales (`rounded-action`, `h-control-*`, `text-micro`). A console that renders them
+the `wf-*` colour utilities (`border-wf-parallel`, `bg-wf-tool`, `text-wf-tool`), and the design system's token scales
+and colours (`rounded-action`, `h-control-*`, `text-micro`, `bg-card`, `text-muted-foreground`). A console that renders them
 today has to bring those along; when the views are published, their stylesheet goes with them.

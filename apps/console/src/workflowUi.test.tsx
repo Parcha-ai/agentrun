@@ -1,11 +1,14 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buttonVariants as consoleButtonVariants } from "@/components/ui/button";
+import { Button as ConsoleButton } from "@/components/ui/button";
 import { Chip as ConsoleChip } from "@/components/ui/chip";
-import { buttonVariants } from "@/workflow-ui/ui/button";
+import { cn as consoleCn } from "@/lib/utils";
+import { Button } from "@/workflow-ui/ui/button";
 import { Chip, type ChipTone } from "@/workflow-ui/ui/chip";
+import { cn } from "@/workflow-ui/lib/cn";
 import { RunGraphView } from "@/workflow-ui/components/RunGraphView";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import type { WorkflowCheck } from "@/workflow-ui/client";
@@ -17,23 +20,45 @@ import manifest from "../package.json";
 // them: they import nothing of this console's, only the DSL's sources and a few npm packages, and they ask nothing of a
 // server themselves; every request goes through a function the host passes them.
 
-const sources = import.meta.glob("./workflow-ui/**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+const sources = import.meta.glob("./workflow-ui/**/*.{ts,tsx,mts,cts,js,jsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
 const files = Object.entries(sources).map(([path, text]) => ({ path: path.slice("./workflow-ui/".length), text }));
-/** Every module a file names: `import … from`, `export … from`, a side-effect `import "…"`, and `import("…")`. */
-const IMPORT = /(?:^|\n)\s*(?:import|export)\s[^;]*?from\s+["']([^"']+)["']|(?:^|\n)\s*import\s*["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
-const importsOf = (sources: { path: string; text: string }[]) =>
-  sources.flatMap(({ path, text }) => [...text.matchAll(IMPORT)].map((match) => ({ path, spec: match[1] ?? match[2] ?? match[3]! })));
+
+/** A source as the TypeScript compiler reads it, so a comment, a string or a view's text is never taken for code. */
+const parse = ({ path, text }: { path: string; text: string }) =>
+  ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, /\.[jt]sx$/.test(path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+const walk = (node: ts.Node, visit: (node: ts.Node) => void): void => { visit(node); ts.forEachChild(node, (child) => walk(child, visit)); };
+
+/** Every module a file names: `import … from`, `export … from`, a side-effect `import "…"`, and `import("…")`. An
+ *  `import()` of anything but a literal names no module this test can check, so it counts as one from outside. */
+const importsOf = (found: { path: string; text: string }[]) =>
+  found.flatMap((source) => {
+    const specs: string[] = [];
+    walk(parse(source), (node) => {
+      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) specs.push(node.moduleSpecifier.text);
+      else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const [spec] = node.arguments;
+        specs.push(spec && ts.isStringLiteralLike(spec) ? spec.text : "import() of a computed name");
+      }
+    });
+    return specs.map((spec) => ({ path: source.path, spec }));
+  });
 const imports = importsOf(files);
 
-/** A source without its comments: client.ts's first line says the views fetch nothing, and saying so is not a call. A `//`
- *  counts as a comment only at a line's start or after a space, so the `//` of a URL in a string never hides the code
- *  after it. */
-const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|\s)\/\/.*$/gm, "$1");
-/** The browser's ways to reach a server; a view that names one asks a server something itself. */
-const NETWORK = /\b(fetch|XMLHttpRequest|EventSource|WebSocket|sendBeacon)\b/g;
-/** Each use of a network API in the sources' code, as "file: name". */
+/** The browser's ways to reach a server; a view whose code names one asks a server something itself. */
+const NETWORK = new Set(["fetch", "fetchLater", "XMLHttpRequest", "EventSource", "WebSocket", "WebTransport", "sendBeacon"]);
+/** Each use of a network API in the sources' code, as "file: name": a name (escaped or not, a property's too:
+ *  `window.fetch`) or a bracketed literal one (`globalThis["fetch"]`). A word in a string, a view's text or a comment
+ *  is not code. What it does not see, by design: a name put together at run time (`globalThis["fe" + "tch"]`), and the
+ *  browser's other ways out (a Worker, an image's src, window.open), which a view has no reason to write. */
 const networkOf = (found: { path: string; text: string }[]) =>
-  found.flatMap(({ path, text }) => [...code(text).matchAll(NETWORK)].map((match) => `${path}: ${match[1]}`));
+  found.flatMap((source) => {
+    const uses: string[] = [];
+    walk(parse(source), (node) => {
+      const name = ts.isIdentifier(node) ? ts.idText(node) : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
+      if (name !== undefined && NETWORK.has(name)) uses.push(`${source.path}: ${name}`);
+    });
+    return uses;
+  });
 
 /** The npm packages the views may import: each one the console's own runtime dependency. */
 const NPM = ["react", "@headlessui/react", "class-variance-authority", "clsx", "lucide-react", "tailwind-merge"];
@@ -72,9 +97,11 @@ describe("the workflow views' folder", () => {
       line("export { b } from ", '"../../lib/b"', ";"),
       line("const c = import(", '"@/lib/c"', ");"),
       line("import ", '"./inside.css"', ";"),
+      line("const d = import(", "url", ");"),
+      line("const e = ", '"import { x } from \'@/lib/e\'"', ";"),
     ].join("\n");
     const planted = [{ path: "ui/chip.tsx", text }];
-    expect(outsideOf(importsOf(planted))).toEqual(["ui/chip.tsx: @/lib/setup", "ui/chip.tsx: @/lib/a", "ui/chip.tsx: ../../lib/b", "ui/chip.tsx: @/lib/c"]);
+    expect(outsideOf(importsOf(planted))).toEqual(["ui/chip.tsx: @/lib/setup", "ui/chip.tsx: @/lib/a", "ui/chip.tsx: ../../lib/b", "ui/chip.tsx: @/lib/c", "ui/chip.tsx: import() of a computed name"]);
   });
   it("lets through what it may import: the DSL's sources, its npm packages and its own files", () => {
     const line = (...parts: string[]) => parts.join("");
@@ -89,7 +116,7 @@ describe("the workflow views' folder", () => {
     expect(importsOf(planted)).toHaveLength(5);
     expect(outsideOf(importsOf(planted))).toEqual([]);
   });
-  it("calls no network API in its code: no fetch, XMLHttpRequest, EventSource, WebSocket or sendBeacon", () => {
+  it("calls no network API in its code: no fetch, XMLHttpRequest, EventSource, WebSocket, WebTransport or sendBeacon", () => {
     expect(files.length).toBeGreaterThan(0);
     expect(networkOf(files)).toEqual([]);
   });
@@ -110,6 +137,32 @@ describe("the workflow views' folder", () => {
       "client.ts: fetch",
     ]);
   });
+  it("finds a network call after a string, an attribute or a regex that holds what reads as a comment, and by a bracketed name", () => {
+    const planted = [
+      // An image upload: `image/*` in an attribute opens no comment, and the fetch after it, in the same element, counts.
+      { path: "components/NodeDrawer.tsx", text: 'const Up = () => <input type="file" accept="image/*" onChange={(e) => { void fetch("/v2/files", { method: "POST", body: e.target.files?.[0] }); }} />;\nconst Note = () => <p>{/* a note */}</p>;' },
+      { path: "lib/a.ts", text: 'const accept = "*/*"; const glob = "runs/*"; const trim = /^\\/*/;\nvoid fetch(accept);\n/* the end */' },
+      { path: "lib/b.ts", text: 'const s = "a // b"; void fetch(s);\nconst t = `${s} // ${s}`; void fetch(t);' },
+      { path: "components/C.tsx", text: "const C = () => <p>a // b {String(fetch)}</p>;" },
+      { path: "lib/d.ts", text: 'void globalThis["fetch"]("/x");\nnavigator[`sendBeacon`]("/y");\nvoid \\u0066etch("/z");' },
+    ];
+    expect(networkOf(planted)).toEqual([
+      "components/NodeDrawer.tsx: fetch",
+      "lib/a.ts: fetch",
+      "lib/b.ts: fetch",
+      "lib/b.ts: fetch",
+      "components/C.tsx: fetch",
+      "lib/d.ts: fetch",
+      "lib/d.ts: sendBeacon",
+      "lib/d.ts: fetch",
+    ]);
+  });
+  it("takes words in a string, a view's text or a comment for words, not calls", () => {
+    const planted = [
+      { path: "components/E.tsx", text: 'const E = () => <p title="fetch">Couldn\'t fetch the graph. {"Open a WebSocket?"}</p>;\n// fetch, sendBeacon\nconst m = `fetch ${1}`;' },
+    ];
+    expect(networkOf(planted)).toEqual([]);
+  });
   it("takes only npm packages the console itself depends on", () => {
     const dependencies = Object.keys(manifest.dependencies);
     for (const name of NPM) expect(dependencies, name).toContain(name);
@@ -119,20 +172,29 @@ describe("the workflow views' folder", () => {
 // The views' buttons and chips are copies of the console's, so that they import nothing of its; a copy that drifts makes
 // the same page draw two kinds of button.
 describe("the workflow views' own buttons and chips", () => {
+  const markup = (element: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(element);
   it("draw as the console's do: each button variant and size, each chip tone", () => {
     const variants = ["outline", "primary", "solid", "destructive", "ghost"] as const;
     const sizes = ["xs", "sm", "md", "lg", "icon"] as const;
     for (const variant of [undefined, ...variants]) {
       for (const size of [undefined, ...sizes]) {
-        expect(buttonVariants({ variant, size }), `${variant} ${size}`).toBe(consoleButtonVariants({ variant, size }));
+        for (const extra of [{}, { type: "submit" as const, disabled: true, className: "x", title: "t" }]) {
+          const props = { variant, size, ...extra, children: "words" };
+          expect(markup(createElement(Button, props)), `${variant} ${size}`).toBe(markup(createElement(ConsoleButton, props)));
+        }
       }
     }
     const tones: ChipTone[] = ["active", "success", "warning", "error", "muted", "plain", "info"];
     for (const tone of [undefined, ...tones]) {
       for (const label of [false, true]) {
         const props = { tone, label, title: "t", className: "x", children: "words" };
-        expect(renderToStaticMarkup(createElement(Chip, props)), `${tone} ${label}`).toBe(renderToStaticMarkup(createElement(ConsoleChip, props)));
+        expect(markup(createElement(Chip, props)), `${tone} ${label}`).toBe(markup(createElement(ConsoleChip, props)));
       }
+    }
+  });
+  it("merge classes as the console does, its own token scales known", () => {
+    for (const classes of [["text-body", "text-primary-text"], ["h-control-sm", "h-7"], ["rounded-action", "rounded-none"], ["text-micro", "text-small"], ["px-2", "px-4"], ["bg-primary/10", "bg-accent"], ["caps", "font-sans"]]) {
+      expect(cn(...classes), classes.join(" ")).toBe(consoleCn(...classes));
     }
   });
 });

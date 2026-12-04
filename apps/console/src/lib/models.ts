@@ -9,7 +9,8 @@ import type { RunUsage } from "@/lib/v2";
  *  plan", so a plan model and the same model on a key never read alike. A model on this machine's Ollama (`ollama/<tag>`)
  *  says its tag and where it runs: "qwen3:8b · local (Ollama)". The one wording for a plan or local model, in the Model
  *  picker, on an agent's page and on what a run's node ran on. The workflow views say it with their own copy
- *  (src/workflow-ui/lib/nodeModel.ts, no routing prefix taken off); lib/nodeModel.test.ts holds the two alike. */
+ *  (src/workflow-ui/lib/nodeModel.ts, no routing prefix taken off); lib/nodeModel.test.ts holds the two alike for the
+ *  providers both name. A new place here (a provider said with where it runs) goes in the views' PLACES too. */
 export function modelLabel(id: string, routePrefix: string | null | undefined): { text: string; title?: string } {
   // A gateway sends a plan default under its prefix (agent-model/chatgpt/<id>), and serve runs it on the plan (chooseModel
   // asks the plan before the gateway). Any other id under the prefix, ollama/ too, goes to the gateway.
@@ -20,7 +21,7 @@ export function modelLabel(id: string, routePrefix: string | null | undefined): 
 }
 
 /** The provider of the models on this machine's Ollama, which the server lists itself (`ollama/<tag>`). */
-const LOCAL_PROVIDER = "ollama";
+export const LOCAL_PROVIDER = "ollama";
 /** Whether `id` names a model on this machine's Ollama: $0, with no limit on its requests. */
 export const isLocalModel = (id: string): boolean => id.startsWith(`${LOCAL_PROVIDER}/`) && id.length > LOCAL_PROVIDER.length + 1;
 
