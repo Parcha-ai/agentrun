@@ -3,7 +3,7 @@
 // when the key may still open the server. The key is in no output, and a server that offers no revoke is said to.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -167,4 +167,38 @@ test("logout: a login that writes a new config while the revoke waits keeps it; 
   assert.match(out.err, /was written by another login while logout ran, so it was left as it is/);
   assert.equal(JSON.parse(readFileSync(signed.file, "utf8")).api_key, second, "the newer login's key is kept");
   assert.ok(!out.err.includes(first) && !out.err.includes(second), "no key in any output");
+});
+
+test("logout: another logout that removes the file while this one's revoke waits is no replacement: nothing left to remove, revoked, exit 0", async (t) => {
+  let signed;
+  const server = await fakeServer(t, {
+    // The overlapping logout removes the file while this one's revoke is in flight.
+    revoke: async () => {
+      rmSync(signed.file);
+      return 204;
+    },
+  });
+  signed = signedIn(server.base, keyOf());
+  const out = await logout(signed.env);
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(out.json, { config_file: signed.file, removed: false, revoked: true, revoke: "revoked" });
+  assert.doesNotMatch(out.err, /written by another login/);
+  assert.equal(existsSync(signed.file), false);
+});
+
+test("logout: a file swapped for one this user could not have written while the revoke waits is left as it is, exit 1", async (t) => {
+  let signed;
+  const server = await fakeServer(t, {
+    revoke: async () => {
+      writeFileSync(signed.file, "{}");
+      chmodSync(signed.file, 0o644);
+      return 204;
+    },
+  });
+  signed = signedIn(server.base, keyOf());
+  const out = await logout(signed.env);
+  assert.equal(out.code, 1);
+  assert.deepEqual(out.json, { config_file: signed.file, removed: false, revoked: true, revoke: "revoked" });
+  assert.match(out.err, /was written by another login while logout ran, so it was left as it is/);
+  assert.equal(existsSync(signed.file), true);
 });

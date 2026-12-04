@@ -361,7 +361,9 @@ export const LOGOUT = {
     // never taken for one revoked.
     const revoke = await revokeOwn(file, cli);
     // Only the file logout read goes: a login that wrote a new one while the revoke waited on the server keeps its own.
-    const replaced = revoke.read !== undefined && readNow(file, cli) !== revoke.read;
+    // A file gone by then (another logout removed it) is no replacement: there is nothing left to remove.
+    const now = readNow(file, cli);
+    const replaced = revoke.read !== undefined && now !== undefined && now !== revoke.read;
     const removed = !replaced && existsSync(file);
     if (!replaced) rmSync(file, { force: true });
     print(io, { config_file: file, removed, revoked: REVOKED.has(revoke.outcome), revoke: revoke.outcome });
@@ -378,12 +380,16 @@ const REVOKED = new Set(["revoked", "already_invalid"]);
 /** The outcomes after which the key may still open its server: logout exits 1 on them, the file removed all the same. */
 const STILL_OPEN = new Set(["refused", "unreachable"]);
 
-/** The file's text as logout reads it, the same strict read, or undefined when there is none or it is refused. */
+/** Stands for a file that is there but refused by the strict read: never equal to any text logout read. */
+const REFUSED_FILE = Symbol("refused");
+
+/** The file's text as logout reads it, the same strict read: undefined when there is none, REFUSED_FILE when it is
+ *  there but refused (not private, a link). */
 function readNow(file, cli) {
   try {
     return cli.privateFile(file);
   } catch {
-    return undefined;
+    return REFUSED_FILE;
   }
 }
 
