@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -486,7 +486,14 @@ test("a run with no run folder on this machine refuses a folder of its name that
   assert.match(row.summary ?? "", /is not this server's own/);
 });
 
-test("on Archil, a run with no documents folder works in a folder of its own under the temporary folder: parked after drawing its page and resumed by another runner, it finds its page there", async (t) => {
+/**
+ * run-1 of pageThenJudge on Archil (Mode 2: no run folder on this machine, whatever the runner's data directory), with no
+ * documents folder. The run's own folder under the temporary folder `temp` is laid with the document its workflow reads,
+ * as a node of it before would have saved it there. Runner A draws the page there and parks the run at its decision,
+ * whose hold the run's cap does not fit. Then `between({ own, temp })` runs, the run is raised, and runner B claims it.
+ * The run's row at rest, the images its decision saw, and the folders.
+ */
+async function onArchil(t, between = async () => {}) {
   const data = await scratch(t);
   const temp = await scratch(t);
   const server = await openSqliteStore({ dataDir: data, role: "server" });
@@ -496,9 +503,7 @@ test("on Archil, a run with no documents folder works in a folder of its own und
     for (const runner of runners) await runner.close().catch(() => {});
     for (const store of [...stores, server]) await store.close().catch(() => {});
   });
-  // Runs' folders on Archil (Mode 2): no run folder on this machine, whatever the runner's data directory.
   await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-  // The run's own folder, holding the document its workflow reads, as a node of it before would have saved it there.
   const own = runTempFolder(temp, "run-1");
   await mkdir(own, { mode: 0o700 });
   pdf(join(own, "doc.pdf"), "Saved by the run");
@@ -512,10 +517,31 @@ test("on Archil, a run with no documents folder works in a folder of its own und
   await runners[0].close();
   assert.ok(existsSync(join(own, "pages")), "the page was drawn in the run's own folder");
   assert.deepEqual(readdirSync(temp), ["agentrun-workflow-run-1"], "nothing beside it in the temporary folder");
+  await between({ own, temp });
   await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 100 } });
   runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1])), name: "runner-b", ...TIMING }));
   const row = await rowWhen(server, atRest, "the raised run comes to rest");
+  return { row, seen, own, folder: runFolder(data, "agent-1", "run-1") };
+}
+
+/** The resumed run ended, its decision having seen the page runner A drew, by the path pdf_pages answered. */
+function sawItsPage({ row, seen }) {
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.deepEqual(seen.map((image) => [/^pages\/.+\.png$/.test(image.ref), image.png]), [[true, true]], "its decision saw the page it drew, by the path pdf_pages answered");
-  assert.ok(!existsSync(runFolder(data, "agent-1", "run-1")), "no run folder in the data directory");
+}
+
+test("on Archil, a run with no documents folder works in a folder of its own under the temporary folder: parked after drawing its page and resumed by another runner, it finds its page there", async (t) => {
+  const got = await onArchil(t);
+  sawItsPage(got);
+  assert.ok(!existsSync(got.folder), "no run folder in the data directory");
+});
+
+test("on Archil, a run begun in the shared temporary folder before runs had folders of their own keeps it: resumed with no folder of its own there, it finds its page where it drew it, and is made none", async (t) => {
+  // What a run begun before this change leaves: its page in the temporary folder itself, and no folder of its own there.
+  const got = await onArchil(t, async ({ own, temp }) => {
+    await rename(join(own, "pages"), join(temp, "pages"));
+    await rm(own, { recursive: true });
+  });
+  sawItsPage(got);
+  assert.ok(!existsSync(got.own), "its claim makes it no folder of its own");
 });
