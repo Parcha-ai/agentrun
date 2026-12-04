@@ -198,8 +198,11 @@ describe("the canvas: inserting from the palette", () => {
     const id = `${kind[0]!.toUpperCase()}${kind.slice(1)}`;
     expect(written.root.steps[1]).toMatchObject({ node: kind, label: kind, out: id });
     expect(written.schemas).toEqual({ [id]: { type: "object", additionalProperties: false, required: ["question"], properties: { question: { type: "boolean" } } } });
-    // The console's own check finds nothing on the fresh node: its out names a schema that is there.
+    // The console's own check finds nothing on the fresh node, its out among it: the out names a schema that is there.
     expect(lintWorkflow(written).filter((issue) => issue.path.startsWith("/root/steps/1"))).toEqual([]);
+    // What is left is the question's instructions, for the person to write: the node's form says so on the question, in
+    // the words the server's validator uses for it.
+    expect([...box.querySelectorAll(`[data-schema="${id}"] [data-problems] li`)].map((li) => li.textContent)).toEqual(['property "question": a question needs a description (its instructions)']);
     await press(named("Undo"));
     expect(text()).toBe(json(doc));
   });
