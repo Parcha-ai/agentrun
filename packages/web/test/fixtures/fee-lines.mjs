@@ -142,10 +142,10 @@ export const CASES = {
   "sift, unbilled, settle failed": (cap = capOf({ settleFails: (fee) => fee.by === "fake" })) => outcome(cap, search(decideWeb({ pay: cap.pay, decider: failingDecider("invalid_request") }), { n: 4, task: TASK })),
   "sift, failed after it left": (cap = capOf()) => outcome(cap, search(decideWeb({ pay: cap.pay, decider: failingDecider("upstream") }), { n: 4, task: TASK })),
   "sift, refused by the cap": (cap = capOf({ refuses: (fee) => fee.by === "fake" })) => outcome(cap, search(decideWeb({ pay: cap.pay }), { n: 4, task: TASK })),
-  "fetch step and page guard, booked": (cap = capOf()) => outcome(cap, fetch(decideWeb({ pay: cap.pay, pageGuard: true }), { task: TASK })),
-  "fetch step and page guard, settle failed": (cap = capOf({ settleFails: (fee) => fee.by === "fake" })) => outcome(cap, fetch(decideWeb({ pay: cap.pay, pageGuard: true }), { task: TASK })),
-  "fetch step and page guard, unbilled": (cap = capOf()) => outcome(cap, fetch(decideWeb({ pay: cap.pay, pageGuard: true, decider: failingDecider("rate_limited") }), { task: TASK })),
-  "fetch step, looking for": (cap = capOf()) => outcome(cap, fetch(decideWeb({ pay: cap.pay, send: { parallel: pagesOf(LONG) } }), { task: TASK, lookingFor: "the registry entry" })),
+  "fetch step and page guard, booked": (cap = capOf()) => outcome(cap, fetch(decideWeb({ pay: cap.pay, pageGuard: true }), { find: TASK })),
+  "fetch step and page guard, settle failed": (cap = capOf({ settleFails: (fee) => fee.by === "fake" })) => outcome(cap, fetch(decideWeb({ pay: cap.pay, pageGuard: true }), { find: TASK })),
+  "fetch step and page guard, unbilled": (cap = capOf()) => outcome(cap, fetch(decideWeb({ pay: cap.pay, pageGuard: true, decider: failingDecider("rate_limited") }), { find: TASK })),
+  "fetch step, looking for": (cap = capOf()) => outcome(cap, fetch(decideWeb({ pay: cap.pay, send: { parallel: pagesOf(LONG) } }), { find: "the registry entry" })),
 };
 
 /** A request to an endpoint with no price here, straight to Exa's client: sent at $0 under its provider where the host

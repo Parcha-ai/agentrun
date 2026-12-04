@@ -549,6 +549,14 @@ test("live answers meet the served document: capabilities, and an agent made, re
   assert.notDeepEqual(schemaProblems(doc, place, { mode: "runner", box: "docker" }), []);
   // The same check sees a field the document does not hold: the positive control.
   assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, { ...(await api("GET", "/capabilities")).body, unheard_of: 1 }), []);
+  // hostedcaps/1: a hosted backend's answer, with the fields it adds beside the contract's (its device sign-in offer, the
+  // shape the CLI's cloud login reads), meets the document too; this server sends none of them.
+  const local = (await api("GET", "/capabilities")).body;
+  assert.deepEqual(["hosted", "deployments", "sign_in"].filter((field) => field in local), [], "this server sends none of a hosted backend's own fields");
+  const hosted = { ...local, backend: "hosted", hosted: true, deployments: true, sign_in: { device: { metadata: "https://api.example.com/api/v2/control/auth/device", scope: "runs:read runs:write" } } };
+  check("Capabilities", hosted);
+  assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, { ...hosted, sign_in: { device: { metadata: "https://api.example.com/x" } } }), [], "a device offer names its scope");
+  assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, { ...hosted, sign_in: { device: { ...hosted.sign_in.device, issuer: "x" } } }), [], "and nothing else");
 });
 
 // The exported helper is what the route serves: every harness's offer resolved, its default_model included, so a direct

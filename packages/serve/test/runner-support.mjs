@@ -59,6 +59,17 @@ let happened = 0;
 export const nextOrder = () => ++happened;
 
 /** Polls `check` until it returns a truthy value, or fails after `ms` naming `what`. */
+/** Waits for `promise`, `ms` at most: past that it fails naming `what`, so a test that hangs says where, before its own
+ *  timeout (which names nothing) ends it. The timer goes with the wait. */
+export async function within(promise, what, ms = 5_000) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`not within ${ms} ms: ${what}`)), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function until(check, what, ms = 5_000) {
   const deadline = Date.now() + ms;
   for (;;) {

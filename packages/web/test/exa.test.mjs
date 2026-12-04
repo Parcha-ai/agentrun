@@ -132,7 +132,7 @@ test("a fetch is one paid request to Exa's /contents: the page's text to the mos
   assert.deepEqual([first.answer.ok, first.answer.via, first.answer.title, first.answer.text, first.answer.links], [true, "exa", "Read by Exa", text, []], "the link its text writes is not listed again");
   assert.deepEqual([first.receipt.provider, first.receipt.tries.map((one) => [one.provider, one.outcome]), first.receipt.cost.usd], ["exa", [["exa", "ok"]], 0.001]);
   assert.deepEqual(fees.map((fee) => [fee.name, fee.usd]), [["Exa's contents", 0.001]]);
-  const again = await w.fetch(PUBLIC, { offset: 10 });
+  const again = await w.fetch(PUBLIC, { part: { offset: 10 } });
   assert.equal(again.receipt.cache, "hit");
   assert.equal(exa.got.length, 1, "the page is read once a run");
 });

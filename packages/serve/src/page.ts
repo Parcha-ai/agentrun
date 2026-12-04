@@ -16,8 +16,10 @@ import { hostPort, hostRefusedPage, movedPage } from "./host-check.js";
 import { serveFile } from "./serve-file.js";
 
 // img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
-// icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. Everything else is this origin's.
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
+// icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. `blob:` is the page's own object
+// URLs: a workflow run's page images, which the console reads with its client and draws from the bytes
+// (apps/console/src/workflow-ui/components/NodeDrawer.tsx RunImage). Everything else is this origin's.
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
 const SECURITY = { "content-security-policy": CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" };
 /** The share page's CSP (share.html at /share/<run>): this origin's scripts, styles, data and images, and nothing from
  *  anywhere else. It is the page a share host serves, under the same policy; no favicon host, so a URL in a run's answer

@@ -24,7 +24,6 @@ import type { PairedRelay } from "../workspace/attached-computers.js";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { ArchilSettingsEnvInvalid, archilSettingsFromEnv } from "../archil-settings.js";
 import { dockerPathsForRuns } from "../box-paths.js";
-import { COMPOSIO_KEY_ENV } from "../composio-made.js";
 import { hostCommandRefusals } from "../computers.js";
 import { hostAddressesOnce } from "../docker-host-addresses.js";
 import { closeStoreAfter, renewalDrainFor, stopRenewals } from "../chatgpt-plan.js";
@@ -36,14 +35,13 @@ import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
+import { handedSecret, secret, withSecrets } from "../secrets.js";
 import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
-import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
 import { claimViewOpener } from "../computer-live.js";
-import { LOOPBACK as LIVE_LOOPBACK, RELAY_SIGNING_KEY_ENV, runnerLiveOf } from "../live-reach.js";
+import { LOOPBACK as LIVE_LOOPBACK, runnerLiveOf } from "../live-reach.js";
 import { LOOPBACK } from "../mcp-oauth.js";
 import { serverOwn } from "../mcp-private-hosts.js";
 import { MCP_ALLOW_LOOPBACK_ENV } from "../mcp-servers-store.js";
@@ -176,31 +174,10 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
   }
 }
 
-/** The runner's own secrets, which a run never gets, not even in the runner's in-process environment: the server's
- *  tokens (the token and the token list) and API key, the seal key (the runner holds it as its sealKey), the store's connection (its URL holds a
- *  database password), the launch hook's signing secret (the server's alone), and the Composio account key, which the
- *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
- *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
- *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
- *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. And every Sentry
- *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
- *  operator's project. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
-
-/** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
- *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name
- *  but not enumerable, as secrets.ts withSecrets makes them: code that reads one by name (the model route) finds it, and
- *  a spread of the object or a spawn given it carries none. */
-export function runEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(env)) if (!RUNNER_ONLY(name)) out[name] = value;
-  for (const name of SECRET_NAMES) {
-    if (RUNNER_ONLY(name)) continue;
-    const value = secret(name);
-    if (value !== undefined) Object.defineProperty(out, name, { value, enumerable: false, writable: false, configurable: false });
-  }
-  return out;
-}
+// The run environment (runEnv, RUNNER_ONLY) lives in run-env.ts, so a run's own process reads it without loading this
+// module: re-exported here for the runner and its callers.
+import { runEnv } from "./run-env.js";
+export { runEnv };
 
 /** The run's computer at its claim, composed once for a runner (workspace/computer-deps.ts computerDepsFrom), the live view
  *  of a desktop or a phone (computer-live.ts openClaimView) with it: runnerLoop's, runnerBeside's and a test's in-process

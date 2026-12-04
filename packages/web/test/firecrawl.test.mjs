@@ -68,7 +68,7 @@ test("a fetch is one paid request to Firecrawl's /v2/scrape: markdown, main cont
   assert.deepEqual([first.answer.ok, first.answer.via, first.answer.title, first.answer.text, first.answer.links], [true, "firecrawl", "Read by Firecrawl", markdown, []], "the link its text writes is not listed again");
   assert.deepEqual([first.receipt.provider, first.receipt.tries.map((one) => [one.provider, one.outcome])], ["firecrawl", [["firecrawl", "ok"]]]);
   assert.deepEqual(fees.map((fee) => [fee.name, fee.usd]), [["Firecrawl's scrape", Math.round(FIRECRAWL_PDF_PAGES_IN_TIME * CREDIT * 1e6) / 1e6]]);
-  await w.fetch(PUBLIC, { offset: 5 });
+  await w.fetch(PUBLIC, { part: { offset: 5 } });
   assert.equal(fc.got.length, 1);
 });
 

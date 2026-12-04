@@ -25,7 +25,7 @@ import { fauxFetch } from "../decisions.js";
 import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
-import { MONID_PROVIDER, monidNameOf } from "../tool-names.js";
+import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
 import type { MonidPinBody } from "../store/index.js";
 import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
@@ -42,6 +42,27 @@ export type MonidFake = "unavailable";
 const UNREACHABLE: typeof fetch = async () => {
   throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
 };
+
+/** The built-in web tools on for a run: each of web_search and web_fetch `granted` that the run's resolved plane does not
+ *  leave unavailable (tool-plane.ts Resolution: turned off in settings, no key for the provider picked) and its permission
+ *  does not deny (`policy`, the run gate's: the plane resolves a denied tool as an ask, but the gate refuses each call). A
+ *  run whose web_search is the harness's own search still has one. */
+export function builtInWebOn(granted: readonly string[], plane: Readonly<Record<string, string | undefined>> | undefined, policy?: (tool: string) => string): ("web_search" | "web_fetch")[] {
+  return (["web_search", "web_fetch"] as const).filter((tool) => granted.includes(tool) && !(plane?.[tool] ?? "").startsWith("unavailable") && policy?.(tool) !== "deny");
+}
+
+/** The run's pin without the monid endpoints a built-in web tool that is `on` does the work of (tool-names.ts
+ *  MONID_WEB), so a run is never handed two searches or two page reads and left to
+ *  pick the one it pays a third party for. Every other endpoint is kept; with none of those tools on, `pin` as it is. */
+export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly string[]): MonidPinBody | undefined {
+  if (!pin || !on.length) return pin;
+  const kept = Object.entries(pin).filter(([name]) => {
+    const at = monidNameOf(name);
+    const row = at && monidWebOf(at.provider, at.endpoint);
+    return !(row && on.includes(row.tool));
+  });
+  return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
+}
 
 /** One host tool per endpoint of `pin`, on the claim's environment `env` (its key, and the tests' fake under faux), an
  *  answer too long for the model filed in `work()`; undefined when the pin holds none. `runId` names the run in the log;

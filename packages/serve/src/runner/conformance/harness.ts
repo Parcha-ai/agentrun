@@ -1310,7 +1310,7 @@ const STEER_TAKEN_WITH_PLACEMENT = "it takes a steer's row in the commit that pl
 const CLI_NEVER_RERUNS ="a CLI never reruns a call that started; only the model calls again (its adapter's facts: rerunsStarted false)";
 
 /** The cases a harness's declared facts rule out, each with why: what it does by design, not what it cannot model yet. */
-export function factsRuleOut(facts: ConformanceSubject["facts"]): Partial<Record<ConformanceCase, string>> {
+export function factsRuleOut(facts: ConformanceSubject["facts"], ownCodemode?: boolean): Partial<Record<ConformanceCase, string>> {
   if (!facts) return {};
   const noSteer = `${facts.id} takes no message mid-turn (its adapter's facts: steer false), so a message sent while it works is never placed in the turn in flight: it is the run's next turn (message-mid-turn-kept)`;
   return {
@@ -1324,14 +1324,16 @@ export function factsRuleOut(facts: ConformanceSubject["facts"]): Partial<Record
       : {}),
     ...(facts.recoversCutAnswers === 0 ? { "length-mid-run": `a cut ends ${facts.id}'s turn, as pi's does (its adapter's facts: recoversCutAnswers 0)` } : {}),
     ...(facts.ownToolSearch ? { "meta-search": OWN_TOOL_SEARCH(facts.id), "meta-call-park": OWN_TOOL_SEARCH(facts.id), "meta-call-deny": OWN_TOOL_SEARCH(facts.id) } : {}),
-    ...(facts.ownCodemode ? { "meta-codemode-park": OWN_CODEMODE(facts.id), "meta-codemode-stop": OWN_CODEMODE(facts.id), "meta-codemode-crash": OWN_CODEMODE(facts.id) } : {}),
+    // A harness with a code mode of its own runs the subject's scripts there unless the subject says its sessions' model
+    // is one it runs no code mode for (ConformanceSubject.ownCodemode false): then the host's codemode is offered.
+    ...(facts.ownCodemode && ownCodemode !== false ? { "meta-codemode-park": OWN_CODEMODE(facts.id), "meta-codemode-stop": OWN_CODEMODE(facts.id), "meta-codemode-crash": OWN_CODEMODE(facts.id) } : {}),
   };
 }
 
 /** Why a harness that defers a run's MCP tools itself has no case of the host's tools_search or tools_call. */
 const OWN_TOOL_SEARCH = (id: string) => `${id} defers a run's MCP tools behind a tool search of its own (its adapter's facts: ownToolSearch), so the host offers no tools_search or tools_call beside it`;
 /** Why a harness that runs scripts itself has no case of the host's codemode. */
-const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own code mode (its adapter's facts: ownCodemode), so the host offers no codemode beside it`;
+const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own code mode on this model (its adapter's facts and ownCodemode), so the host offers no codemode beside it`;
 /** The cases of the host's tools over a session's tools (runner/meta-tools.ts), which only the adapter loop gives. */
 const META_CASES: ReadonlySet<ConformanceCase> = new Set(["meta-search", "meta-call-park", "meta-call-deny", "meta-codemode-park", "meta-codemode-stop", "meta-codemode-crash"]);
 
@@ -1352,7 +1354,7 @@ export function registerHarnessConformance(given: ConformanceSubject, { test, st
   // The subject object the cases are handed, which names the store their worlds open.
   const subject: ConformanceSubject = Object.create(given) as ConformanceSubject;
   if (storeUrl) STORE_URLS.set(subject, storeUrl);
-  const ruledOut = factsRuleOut(subject.facts);
+  const ruledOut = factsRuleOut(subject.facts, subject.ownCodemode);
   for (const entry of CASES) {
     const processCase = entry.id.endsWith("-process");
     // A harness that steers (any whose facts do not say steer false, as message-mid-turn-kept reads them) places a message
