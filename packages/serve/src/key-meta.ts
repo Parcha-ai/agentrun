@@ -21,12 +21,13 @@ export type KeyEnv = Readonly<Record<string, string | undefined>>;
  *  kept in. */
 export type KeySlot = { readonly secret: string; readonly env: string; readonly row: string };
 
-/** The sealed-key row of the Archil account key Mode 2 keeps (archil-settings.ts ARCHIL_API_KEY_ROW). */
-export const ARCHIL_ACCOUNT_KEY_ROW = "archil.api_key";
+/** The sealed-key row of the Archil account key Mode 2 keeps (the file API and exec), saved through server-keys.ts.
+ *  Named *_ROW: a constant named like a key holding a string reads as a literal credential to the source export. */
+export const ARCHIL_API_KEY_ROW = "archil.api_key";
 /** A provider key that is another key the server keeps, by its name: the row read when none is saved under the name.
  *  Archil's sandboxes take the account key Mode 2 already holds (ARCHIL_API_KEY), so a server with Archil on has
  *  Archil's sandbox set up with no second save of the same key. */
-const KEY_ROW_FALLBACKS: Readonly<Record<string, string>> = { ARCHIL_API_KEY: ARCHIL_ACCOUNT_KEY_ROW };
+const KEY_ROW_FALLBACKS: Readonly<Record<string, string>> = { ARCHIL_API_KEY: ARCHIL_API_KEY_ROW };
 
 /** The environment's value for `name`, when it gives one. */
 export const envValue = (env: KeyEnv, name: string): string | undefined => {

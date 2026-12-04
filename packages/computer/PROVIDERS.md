@@ -408,12 +408,12 @@ extended: leave it out when what it moves (your timer, or with `"janitor"` your 
 checked yet. Leave out what you don't need. Settings' test of your keys is one `list` by AgentRun's label, so a
 `list` must never create anything.
 
-**Parking: `pause`, `resume` and `start`.** Where your vendor parks a machine with its memory and brings it back with
-its processes as they were, declare `parks: "pause"` in `facts` and give all three. `pause(id, ctx)` parks a running
-machine: your vendor's attached connections close, the stdio bridge with them, and `get` reads it `stopped` until
-`resume(id, ctx)` runs it again. `start(id, ctx)` boots a stopped machine again from its disk, with the mounts it was
-made with: its files are there and its processes are not. Nothing in the adapter calls them yet; the provider's
-conformance module checks them (Archil's `archil.pause-resume` and `archil.stop-start`, `src/conformance/archil-sandbox.ts`).
+**Parking: `pause` and `resume`.** Where your vendor parks a machine with its memory and brings it back with its
+processes as they were, declare `parks: "pause"` in `facts` and give both. `pause(id, ctx)` parks a running machine:
+your vendor's attached connections close, the stdio bridge with them, and `get` reads it `stopped` with `parked` until
+`resume(id, ctx)` runs it again. The adapter then takes release `stop` (a run's park) as a pause and resumes a parked
+machine at attach; one stopped otherwise is gone to attach, so a run's claim replaces it. Archil's conformance module
+checks the pair live (`archil.pause-resume`, `src/conformance/archil-sandbox.ts`).
 
 **A vendor limit: boxd's reads.** On boxd, reads (`files.read`, and a process's output through `exec`) run near
 0.3 MB/s at boxd's exec round trip of about 95 ms, while uploads run near 3 MB/s (sandbox bench probes, 2026-11-24 and

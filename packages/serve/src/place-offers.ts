@@ -26,7 +26,7 @@ import { withoutSecrets } from "./secrets.js";
  * (computer-setting.ts computerOfPlace), resolved and started by the claim as any computer setting is
  * (workspace/resolve-computer.ts, computer-deps.ts computerSpecOf), and it needs:
  * - a Linux shell with files and processes, for bash and the background tools: the provider serves the sandbox kind;
- * - the run's folder in that shell: it takes a bind, an Archil mount, a disk or a synced folder (its derived mounts; a provider
+ * - the run's folder in that shell: it takes a bind, an Archil mount or a synced folder (its derived mounts; a provider
  *   whose machines keep their own disk where the folder would be takes none);
  * - an image with none named: its default sandbox image, or the one its prepareImage() makes;
  * - what places.allow says: its computers keep to a host list, or reach nothing (its network forms hold allow or none).

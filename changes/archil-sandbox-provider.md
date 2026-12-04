@@ -6,7 +6,7 @@ New computer provider `archil`, on Archil's persistent sandboxes (`providerFor("
 - A Mode 2 server offers Archil's sandbox with the Archil account key and region it already holds: `ARCHIL_API_KEY` reads the sealed account key when no key is saved under that name, and `archilRegion` is the Archil settings' region. Settings → Computers, the box offers, a run's readiness, the janitor and a run's end all read them so. A region with no Archil exec (`gcp-us-central1`) names none, so the sandbox is not set up there. Mode 1 refuses it and says Archil on would seat it.
 - A command an exec starts in the background outlives the exec: the exec reads its exit code off marks on both streams and detaches before its shell ends.
 - Archil's sandbox stores its labels packed, and its conformance leftover sweep reads them so.
-- The daemon's upload is gzipped and compressed once per daemon path, ahead of the first create. A create waits for the vendor's listing beside the daemon's upload, install and mount, instead of after init boots.
+- The daemon's upload is gzipped and compressed once per daemon path, ahead of the first create.
 - The `disk` SDK goes from 1.12.0 to 1.15.1.
 - A descriptor setting may say `required: true`; serve has its provider not set up, and refuses an agent's computer on it in words, until the server names the setting. Settings → Computers and the box offers show such a provider not ready, naming the setting.
 - The words for a server with no Docker now list Archil among the vendor sandboxes.
