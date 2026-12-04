@@ -7,21 +7,26 @@
 // turn, an approval, an interrupt, a resume, /model) still works through the same front.
 //
 // The pinned Codex is fetched as the runner fetches it (runnerCodex: npm, held to its integrity), into
-// AGENTRUN_CODEX_CACHE or a folder under the temp dir.
+// AGENTRUN_CODEX_CACHE or a folder under the temp dir. app-server runs under the pane's jail: the real one when
+// AGENTRUN_PANE_JAIL names it (CI's pane-jail job builds it, on a kernel with Landlock's signal scope, where a refusal
+// fails this test), else the stand-in (fixtures/fake-pane-jail.mjs), which checks the jail's arguments and passes the
+// kept environment alone.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
 
 const FILE_MARK = `RUNNERFILE${Math.random().toString(36).slice(2, 10)}`;
 const ENV_MARK = `RUNNERENV${Math.random().toString(36).slice(2, 10)}`;
+const JAIL = process.env.AGENTRUN_PANE_JAIL || fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-surface.json", import.meta.url), "utf8"));
 
 test("the Codex pane: nothing a TUI client sends reads or runs on the runner, and the TUI's own flow works", { timeout: 600_000, skip: process.platform !== "linux" && "the runner markers are read through Linux's /proc" }, async (t) => {
@@ -66,7 +71,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     const words = JSON.stringify(last ?? "");
     if (words.includes("HOLD")) return; // held open until Codex closes it (an interrupt)
     const shell = (sent.tools ?? []).map((tool) => tool.name).find((name) => ["exec_command", "shell", "shell_command", "local_shell"].includes(name));
-    if (words.includes("RUNCMD") && last?.type === "message" && shell) {
+    if (words.includes("RUNTTY") && last?.type === "message") {
+      // A command in a terminal of its own: the pty is the box's exec-server's to make, never app-server's (the jail
+      // refuses one under tier B).
+      const args = shell === "exec_command" ? { cmd: "tty > tty-was.txt", tty: true, yield_time_ms: 2000 } : undefined;
+      if (args) event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc2", call_id: "call-tty", name: shell, arguments: JSON.stringify(args), status: "completed" } });
+    } else if (words.includes("RUNCMD") && last?.type === "message" && shell) {
       const args = shell === "exec_command" ? { cmd: "touch approved-in-box", sandbox_permissions: "require_escalated", justification: "test" } : { command: ["touch", "approved-in-box"], sandbox_permissions: "require_escalated", justification: "test" };
       event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc1", call_id: "call-1", name: shell, arguments: JSON.stringify(args), status: "completed" } });
     } else {
@@ -130,6 +140,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     hand: { put: async (h) => ((handed = h), true), drop: async () => {} },
     binary,
     boxBinary: binary,
+    jail: JAIL,
     log: (line) => lines.push(line),
   });
   t.after(() => session.stop());
@@ -269,6 +280,29 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.ok(requests.at(-1).includes("call-1"), "the declined call's output went back to the model");
   });
 
+  await t.test("a command the model asks for in a terminal of its own (exec_command, tty) runs in the box, its pty the box's exec-server's", async () => {
+    const own = await ask("thread/start", { cwd: "/workspace" });
+    ok(own, "thread/start");
+    const offered = JSON.parse(requests.at(-1) ?? "{}").tools?.some((tool) => tool.name === "exec_command");
+    const done = await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]);
+    assert.equal(done?.params.turn.status, "completed");
+    if (!offered && !requests.some((body) => body.includes("call-tty"))) assert.fail(`Codex offered no exec_command: ${requests.at(-1)?.slice(0, 300)}`);
+    assert.ok(requests.at(-1).includes("call-tty"), "the command's output went back to the model");
+    for (let i = 0; i < 100 && !existsSync(join(box, "tty-was.txt")); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.match(readFileSync(join(box, "tty-was.txt"), "utf8"), /^\/dev\/pts\/\d+$/m, "the command ran on a terminal, in the box");
+  });
+
+  await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {
+    if (process.env.AGENTRUN_PANE_JAIL) return; // the real jail writes no record; codex-pane-jail.test.mjs reads its CLI's environment
+    const given = JSON.parse(readFileSync(join(root, "dir", "jail-args.json"), "utf8"));
+    assert.deepEqual([...given.envNames].sort(), [...given.keepEnv].sort(), "the jail's own environment is the kept names alone");
+    assert.ok(!given.envNames.includes("AGENTRUN_LEAK_TEST_MARK"));
+    assert.deepEqual(given.read, [binary.split("/vendor/")[0]].map((p) => realpathSync(p)), "it reads Codex's install alone");
+    assert.deepEqual(given.write, [join(root, "home"), join(root, "dir")]);
+    assert.equal(given.connect.length, 2, "the model proxy and the bridge");
+    assert.equal(given.parent, process.pid);
+  });
+
   await t.test("a turn is interrupted, and /model and a resume go through", async () => {
     const before = completed().length;
     ok(await ask("turn/start", { threadId, input: [{ type: "text", text: "HOLD on", text_elements: [] }] }), "turn/start");
@@ -302,5 +336,15 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.ok(!sent.includes(FILE_MARK) && !sent.includes(ENV_MARK), "a runner marker reached the client");
     for (const name of ["notify-ran", "mcp-ran", "notify-resume-ran", "mcp-written-ran", "notify-written-ran"]) assert.ok(!ran(name), `${name}: a program ran on the runner`);
     assert.ok(lines.some((line) => /refused the TUI's fs\/readFile/.test(line)));
+  });
+
+  await t.test("the session's token is in no log line of the session's, a refused caller's included", async () => {
+    const refused = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}x` } });
+    refused.on("error", () => undefined);
+    const [, res] = await once(refused, "unexpected-response");
+    refused.terminate();
+    assert.equal(res.statusCode, 401);
+    assert.ok(lines.some((line) => /refused a caller/.test(line)));
+    for (const line of lines) assert.ok(!line.includes(handed.token) && !line.includes(handed.token.slice(0, 16)), `a log line holds the token: ${line.slice(0, 40)}…`);
   });
 });

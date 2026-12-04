@@ -41,6 +41,8 @@ const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-pane";
@@ -372,7 +374,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     computerDeps: {},
     log: (line) => logged.push(line),
     paneTimes: { idleMs, mirrorMs },
-    paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex" },
+    paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL },
     ...hosted,
   };
   // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
@@ -437,6 +439,17 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
   const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a pane whose jail refuses to start its CLI (a host with neither tier) fails with pane_isolation_unavailable and the jail's words; nothing ran, nothing was handed over", { timeout: 60_000 }, async (t) => {
+  const { server, sandbox, logged, requests } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(async () => (await server.runs.get(RUN)).state === "failed", `the pane fails: ${said()}`);
+  const run = await server.runs.get(RUN);
+  assert.match(run.summary, /^pane_isolation_unavailable: A pane's CLI runs in a jail of its own on the runner, and the jail refused to start it here: gate: a pane's CLI must signal its own processes and no other.*nothing ran\. It needs a uid of its own or Linux 6\.12/s, run.summary);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "no session was handed over");
+  assert.equal(sandbox.made.count, 0, "no sandbox was made");
+  assert.equal(requests.length, 0, "no model request");
 });
 
 test("a mirror whose journal write failed is tried again at the next tick: the thread's lines land once, none lost or doubled", { timeout: 120_000 }, async (t) => {
@@ -590,7 +603,7 @@ test("the runner's Codex is fetched into the server's data directory while the a
     fetched.push({ cache, cloned: existsSync(join(workspace, ".git")) });
     return APP_SERVER;
   };
-  const { server, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url, paneCodex: { fetch, boxBinary: "/fake/codex" } } });
+  const { server, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url, paneCodex: { fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
   workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
   const said = () => logged.join("\n");
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));

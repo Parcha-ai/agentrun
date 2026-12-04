@@ -135,6 +135,8 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
   http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const given = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     if (!timingSafeEqual(digest(given), expected)) {
+      // Said without the header: a near miss of the token is the token.
+      log?.(`codex-front: refused a caller ${given ? "with another bearer" : "with no bearer"} (401)`);
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }

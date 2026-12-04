@@ -145,8 +145,11 @@ async function standIn(t) {
   const output = new PassThrough();
   const say = (message) => output.write(`${JSON.stringify(message)}\n`);
   let partial = "";
+  let bytes = 0;
+  let ready = false;
   input.setEncoding("utf8");
   input.on("data", (chunk) => {
+    if (ready) bytes += Buffer.byteLength(chunk);
     const lines = (partial + chunk).split("\n");
     partial = lines.pop();
     for (const line of lines) {
@@ -162,8 +165,10 @@ async function standIn(t) {
   });
   const upstream = startUpstream({ input, output, version: ATTACH_CODEX_VERSION });
   await upstream.ready;
+  await new Promise((resolve) => setImmediate(resolve));
+  ready = true;
   t.after(() => upstream.close());
-  return { upstream, got, say, token: randomBytes(32).toString("base64url") };
+  return { upstream, got, say, bytes: () => bytes, token: randomBytes(32).toString("base64url") };
 }
 
 test("the front: a refused request never reaches app-server and the TUI is told why; an unknown notification and a binary frame are dropped; a TUI's reply to app-server's own request (an approval) goes through", { timeout: 30_000 }, async (t) => {
@@ -358,23 +363,48 @@ test("the front answers a request it cannot read with an error and goes on: a tu
   assert.deepEqual(app.got.map((m) => [m.method, m.params.input[0].text]), [["turn/start", "hi"]], "only the well-formed turn reaches app-server");
 });
 
-test("the front lets in only the session's token: a caller with another bearer, or none, is refused 401 before a WebSocket opens, and nothing reaches app-server", { timeout: 30_000 }, async (t) => {
+test("the front lets in only the session's token, on every attach: another bearer, or none, is refused 401 before a WebSocket opens, before, beside and after a TUI it let in; no byte goes to app-server and no attach is counted; no log line holds the token", { timeout: 30_000 }, async (t) => {
   const app = await standIn(t);
-  const front = await startCodexFront({ upstream: app.upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run") });
+  let attached = 0;
+  const upstream = { ...app.upstream, attach: (client) => (attached++, app.upstream.attach(client)) };
+  const clock = { attach: 0 };
+  const lines = [];
+  const front = await startCodexFront({ upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run"), clock: { attach: { start: () => clock.attach++, end: () => {} }, work: { start: () => assert.fail("no work"), end: () => {} } }, log: (line) => lines.push(line) });
   t.after(() => front.close());
-  const status = (headers) =>
+  const connect = (headers) =>
     new Promise((resolve) => {
       const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers });
-      ws.once("unexpected-response", (_req, res) => (resolve(res.statusCode), ws.terminate()));
-      ws.once("open", () => (resolve("open"), ws.terminate()));
+      ws.once("unexpected-response", (_req, res) => (resolve({ status: res.statusCode }), ws.terminate()));
+      ws.once("open", () => resolve({ status: "open", ws }));
       ws.once("error", () => undefined);
     });
-  assert.equal(await status({ authorization: `Bearer ${randomBytes(32).toString("base64url")}` }), 401);
-  assert.equal(await status({ authorization: `Bearer ${app.token}x` }), 401);
-  assert.equal(await status({ authorization: app.token }), 401);
-  assert.equal(await status({}), 401);
-  assert.equal(await status({ authorization: `Bearer ${app.token}` }), "open");
+  const near = [`Bearer ${randomBytes(32).toString("base64url")}`, `Bearer ${app.token}x`, `Bearer ${app.token.slice(0, -1)}`, app.token, `bearer ${app.token}`, `Bearer  ${app.token}`];
+  const refusedAll = async (when) => {
+    for (const authorization of near) assert.equal((await connect({ authorization })).status, 401, `${when}: ${authorization.slice(0, 7)}…`);
+    assert.equal((await connect({})).status, 401, `${when}: no bearer`);
+  };
+  const nothing = (when, n) => {
+    assert.equal(app.bytes(), 0, `${when}: a byte reached app-server`);
+    assert.equal(attached, n, `${when}: an attach on app-server's connection`);
+    assert.equal(clock.attach, n, `${when}: an attach on the clock`);
+  };
+  await refusedAll("before any TUI");
+  nothing("before any TUI", 0);
+  const first = await connect({ authorization: `Bearer ${app.token}` });
+  assert.equal(first.status, "open");
+  nothing("the TUI let in", 1);
+  await refusedAll("beside a TUI let in");
+  nothing("beside a TUI let in", 1);
+  first.ws.close();
+  await once(first.ws, "close");
+  await refusedAll("after it left");
+  const second = await connect({ authorization: `Bearer ${app.token}` });
+  assert.equal(second.status, "open", "the token lets in again");
+  second.ws.terminate();
+  nothing("after it left", 2);
   assert.deepEqual(app.got, []);
+  assert.equal(lines.filter((line) => /refused a caller/.test(line)).length, 3 * (near.length + 1), "each refusal is logged");
+  for (const line of lines) assert.ok(!line.includes(app.token) && !line.includes(app.token.slice(0, 16)), `a log line holds the token: ${line.slice(0, 40)}…`);
 });
 
 test("two TUIs on one pane: each request is answered to the TUI that asked, under its own id, and each gets its own thread's events", { timeout: 30_000 }, async (t) => {

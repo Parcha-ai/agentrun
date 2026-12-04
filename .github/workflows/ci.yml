@@ -655,6 +655,64 @@ jobs:
         working-directory: packages/serve/runas
         run: sudo env "PATH=$PATH" CGO_ENABLED=0 GOCACHE="$RUNNER_TEMP/go-root-cache" GOFLAGS=-buildvcs=false go test -count=1 -v -run Privileged ./...
 
+  pane-jail:
+    # A Codex pane's app-server under the real pane jail (agentrun-jail pane, built here from packages/serve/runas/jail),
+    # on the x64 runner, whose kernel has Landlock's signal scope (ABI 8: tier B, a hosted pane's one path), where a
+    # refusal fails: the jail's own tests (codex-pane-jail: the CLI's environment is the kept names alone) and the pane's
+    # leak test with the pinned Codex (codex-pane-leak: over app-server's stdio, a command the model asks for in a
+    # terminal landing at the box's exec-server, nothing of the runner reaching a model or a client). The test shards run
+    # both with a stand-in jail; this job runs them with the real one. It runs when the runas job does.
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Does this change reach the server, its runner, its launcher or its image?
+        id: paths
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: packages/serve/ .github/workflows/ci.yml
+          what: server, runner, launcher or image
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.paths.outputs.run == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - if: steps.paths.outputs.run == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          name: build-24.22.3
+          path: ${{ runner.temp }}/build
+      - name: The build job's output, for this tree and this Node
+        if: steps.paths.outputs.run == 'true'
+        run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        if: steps.paths.outputs.run == 'true'
+        with:
+          go-version-file: packages/serve/runas/go.mod
+          cache: false
+      - name: The pane jail, built as the image builds it
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve/runas
+        env:
+          CGO_ENABLED: '0'
+        run: go build -trimpath -ldflags=-s -o "$RUNNER_TEMP/agentrun-jail" ./jail
+      - name: A Codex pane under the real jail (tier B required)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        env:
+          AGENTRUN_JAIL_TIER_B: required
+        run: >-
+          AGENTRUN_PANE_JAIL="$RUNNER_TEMP/agentrun-jail" AGENTRUN_CODEX_CACHE="$RUNNER_TEMP/codex"
+          node --test --test-reporter=spec --import=./test/fixtures/sqlite-guard-register.mjs
+          test/codex-pane-jail.test.mjs test/codex-pane-leak.test.mjs
+
   image-custody:
     # A run of the image holds its own model's key and nothing else, runs as a uid of its own, and reaches neither the data
     # directory nor the server's memory, nor anything of another live run (packages/serve/docker/image-custody.sh): the
