@@ -674,17 +674,25 @@ export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): Ru
    *  Harness, as a lost claim's is, never told of a refusal it would keep as the model's failure). */
   const waitAtSeam = async (untilClosed: boolean): Promise<never> => {
     asked = true;
-    const closed = hooks.pause();
-    // The stop reaches the driver synchronously, so its seam waits for the work in flight, then throws the pause.
+    const closed = Promise.resolve(hooks.pause());
+    let over = false;
+    void closed.then(() => (over = true));
     if (now) {
       try {
-        await now.driver.seam();
+        // A task live here gets the stop synchronously, so the seam waits for the work in flight, then throws the pause.
+        // One that is not live yet lets the step by: it asks the seam again, less often each time, until the loop has
+        // handed the pause over (the seam throws it) or let go of the run (its Harness closed). The step is never counted
+        // in flight meanwhile, so the engine takes the pause without it.
+        for (let gap = 10; !over; gap = Math.min(gap * 2, 250)) {
+          await now.driver.seam();
+          await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, gap))]);
+        }
       } catch (error) {
         if (untilClosed) await closed;
         throw error;
       }
     }
-    // No driver took it (a gate on its own, or no task live to hand it to): the step is refused in the pause's words.
+    // No driver took it (a gate on its own, or the run let go of without the engine): refused in the pause's words.
     throw new Error(PAUSED_WORDS);
   };
   const atStep = (): Promise<never> => waitAtSeam(false);

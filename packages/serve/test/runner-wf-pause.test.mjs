@@ -20,6 +20,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
 const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { createWorkflowExtension } = await import("../dist/workflow/task.js");
 
 const TIMING = { leaseMs: 1_000, renewEveryMs: 250, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
 /** Long enough for the runner to hand a command row to the loop (it polls every commandPollMs, 30 ms). */
@@ -131,8 +132,8 @@ const providerTo = (origin) => () => ({
 });
 
 /** run-1, a workflow run of `workflow` (twoNodes) under a cap of $100 (room for every hold), on a runner whose model nodes
- *  go to `origin`. */
-async function worldWith(t, origin, workflow = twoNodes()) {
+ *  go to `origin`, its loop made with `loopOptions`. */
+async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -147,7 +148,7 @@ async function worldWith(t, origin, workflow = twoNodes()) {
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
   const providerOf = providerTo(origin);
-  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf })), name: "runner-a", ...TIMING });
+  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf }), loopOptions), name: "runner-a", ...TIMING });
   return { server, store };
 }
 
@@ -377,4 +378,65 @@ test("a run parked by a pause entry while its workflow's journal says it is runn
   // The second node's request cut with the claim is sent again (it was never answered); the first node's are not.
   assert.deepEqual([origin.counts["first.1"], origin.counts["first.2"]], [1, 1], `the first node was not run again: ${JSON.stringify(origin.counts)}`);
   assert.ok(origin.counts["second.1"] >= 2, `the cut request was sent again: ${JSON.stringify(origin.counts)}`);
+});
+
+/** The workflow extension with its task's stop answering a pause "not-live", as a task not yet live in this process
+ *  does, for `ms` from the claim's first ask; each ask's time since the first is kept in `asks`. */
+const notLiveFor = (ms, asks) => (host) => {
+  const real = createWorkflowExtension(host);
+  let first;
+  return {
+    ...real,
+    stop: async (harness, key, action, context, source) => {
+      if (action === "pause") {
+        first ??= Date.now();
+        asks.push(Date.now() - first);
+        if (Date.now() - first < ms) return "not-live";
+      }
+      return real.stop(harness, key, action, context, source);
+    },
+  };
+};
+
+test("a pause whose workflow task is not live here for longer than two seconds still lands: the run parks once the task takes it, nothing more is sent, and a resume finishes it", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(2_500, asks) });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  await rowWhen(server, pausedRow, "the run parks, paused, once its task takes the pause");
+  assert.ok(asks.length > 1 && asks.at(-1) >= 2_500, `the pause was asked again past the task's first 2.5 s: ${JSON.stringify(asks)}`);
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "the second node's request was never sent");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a pause its workflow task never takes here still parks the run, past the hand-over's bound, in a pause's words; a resume finishes it", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: notLiveFor(Infinity, asks), pauseHandOverMs: 1_500 });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const paused = await rowWhen(server, pausedRow, "the run parks, paused, once the hand-over gives up on the task");
+  assert.match(paused.summary ?? "", /paus/i, `in a pause's words: ${paused.summary}`);
+  assert.ok(asks.at(-1) >= 1_500, `asked until the bound: ${JSON.stringify(asks)}`);
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "the second node's request was never sent");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
 });
