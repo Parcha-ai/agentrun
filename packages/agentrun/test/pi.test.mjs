@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { runLocal } from "../lib/cli.mjs";
 import { paneUp } from "../lib/pane.mjs";
-import { piPane } from "../lib/pi.mjs";
+import { PI, piPane } from "../lib/pi.mjs";
 import { applyAssistantEvent, commandFor, PiScreen, runPiTui, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
 
@@ -536,6 +536,18 @@ async function piPaneOf(base, argv, env, gitDir) {
   const code = await runLocal(command, ["pane", ...argv, "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN, ...(gitDir ? { GIT_DIR: gitDir } : { GIT_DIR: "/nonexistent-git-dir" }) }, io);
   return { code, pane, said: said.join("") };
 }
+
+test("agentrun pi imports its TUI (seconds, cold) while the pane starts, not after: the import is under way before the run's start is asked for", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pi-load");
+  const server = await projectServer(t);
+  const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: () => true }, stderr: { write: () => true } };
+  let requestsAtLoad;
+  const loadTui = () => ((requestsAtLoad = [...server.seen.requests]), new Promise(() => undefined));
+  // The stand-in has no attach route: the wait for the session fails, after the start, while the import never ends.
+  await runLocal({ ...PI, loadTui }, ["pi", "--agent", "pi", "--base-url", server.base], { ...env, AGENTRUN_API_KEY: TOKEN, GIT_DIR: "/nonexistent-git-dir" }, io).catch(() => undefined);
+  assert.deepEqual(requestsAtLoad, [], "the import started before any request");
+  assert.deepEqual(server.seen.requests.slice(0, 1), ["POST /v2/agents/pi/runs"], "and the start was asked for meanwhile");
+});
 
 /** A git checkout whose origin is `url`: its .git folder. */
 function checkout(dir, url) {

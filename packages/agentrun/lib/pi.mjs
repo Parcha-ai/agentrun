@@ -55,6 +55,8 @@ export const PI = {
   ],
   options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
   restArgs: true,
+  /** The TUI's module: all of pi-coding-agent, seconds to import cold (it exports no narrower part to import alone). */
+  loadTui: () => import("./pi-tui.mjs"),
   async run({ values, args, env, io, cli }) {
     if (args.length > 1 || (args.length === 1 && args[0] !== "resume")) throw cli.fail(REFUSED, `agentrun pi takes no argument but resume, given ${args.join(" ")}.`);
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun pi takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
@@ -63,6 +65,10 @@ export const PI = {
     if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: dollars above 0.`);
     if (values.effort !== undefined && !["low", "medium", "high"].includes(values.effort)) throw cli.fail(REFUSED, `--effort ${values.effort}: low, medium or high.`);
     if (!io.stdin?.isTTY || !io.stdout?.isTTY) throw cli.fail(REFUSED, "agentrun pi draws a TUI: run it in a terminal.");
+    // The TUI's import runs while the pane starts, not after: each takes seconds. Its failure is the await's below, never
+    // an unhandled rejection while the pane comes up (or after a refusal ends the command first).
+    const tui = this.loadTui();
+    tui.catch(() => undefined);
     const target = cli.targetOf(values, env);
     const { runId, open } = await piPane({ values, args, env, io, cli, target });
     const path = attachPath(target, runId, "pi");
@@ -81,7 +87,7 @@ export const PI = {
     const quiet = { ...io, stderr: { write: () => true } };
     const url = new URL(target.base.replace(/^http/, "ws"));
     url.pathname = path;
-    const { runPiTui } = await import("./pi-tui.mjs");
+    const { runPiTui } = await tui;
     const result = await runPiTui({
       url: url.href,
       token: target.token,
