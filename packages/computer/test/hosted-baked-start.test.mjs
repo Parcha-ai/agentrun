@@ -336,6 +336,28 @@ test("a refused build whose delete failed is never taken again: find and the bui
 	await provider.release(next, "delete");
 });
 
+for (const [how, at] of [
+	["one-shot ready", () => setup()],
+	["ready in the bridge", () => inBridge()],
+]) {
+	test(`a baked image with no daemon at its path (${how}): held refuses it, the create is refused in its words, and the image is forgotten, so the next create does not start from the damaged one`, async () => {
+		const { fake, provider } = at();
+		const image = made(await provider.bakeImage("img"));
+		const first = fake.images.get(image).build;
+		fake.gut(image);
+		const refused = await create(provider);
+		assert.equal(refused.ok, false);
+		assert.equal(refused.error.code, "refused");
+		assert.match(refused.error.message, /is not root's alone: .* is missing/);
+		assert.match(refused.error.message, /the image is forgotten/);
+		assert.deepEqual(fake.forgotten, [image], "the damaged image forgotten");
+		const next = made(await create(provider));
+		const from = fake.machines.get(next.id).request.image;
+		assert.ok(from !== image || fake.images.get(image).build !== first, `the next create never starts from the damaged build: ${from}`);
+		await provider.release(next, "delete");
+	});
+}
+
 test("a host whose names are unique and whose create answers the machine: nothing is listed or read before the create, and nothing read of the machine before its first command (ready)", async () => {
 	const { fake, provider } = setup({ answersMachine: true, facts: { uniqueNames: true } });
 	made(await provider.bakeImage("img"));

@@ -916,8 +916,9 @@ export function fakeHost({
 				// A baked image's machine starts with the daemon the seed had, in place, and no marker: no create's nonce.
 				const baked = fake.images.get(req.image);
 				if (baked !== undefined) {
-					m.daemon = { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
-					delete m.daemon.marker;
+					// A gutted image's machine has no daemon at its path: held refuses it (exit 6).
+					m.daemon = baked.gutted ? undefined : { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
+					if (m.daemon !== undefined) delete m.daemon.marker;
 					m.bakedFrom = req.image;
 				}
 				if (req.command && scriptOfWords(req.command)?.kind === "entrypoint") {
@@ -1171,6 +1172,10 @@ export function fakeHost({
 	/** An image whose daemon reads another sha256 from now on, in every machine made from it after this. */
 	fake.tamper = (image) => {
 		fake.images.get(image).tampered = true;
+	};
+	/** An image with no daemon at its path from now on, in every machine made from it after this: held refuses it. */
+	fake.gut = (image) => {
+		fake.images.get(image).gutted = true;
 	};
 	/** The machines a bake made (seeds): those whose request carried no computer name label. */
 	fake.seeds = () => [...machines.values()].filter((m) => m.request !== undefined && m.request.labels["agentrun.computer"] === undefined);
