@@ -790,13 +790,20 @@ export async function runPiTui({ url, token, runId, terminal = new T.ProcessTerm
   const screen = new PiScreen({ terminal, send, raw, runId, quit: (why) => finished({ left: why }) });
   let leaving = false;
   const off = new AbortController();
+  /** The WebSocket still opening, if any: a leave closes it, so none opens after with nobody to close it. */
+  let opening;
 
   /** One WebSocket to the session, or undefined when it was refused or went before it opened. */
   const open = () => new Promise((resolve) => {
     const ws = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } });
-    ws.onopen = () => resolve(ws);
-    ws.onerror = () => resolve(undefined);
-    ws.onclose = () => resolve(undefined);
+    opening = ws;
+    const settle = (value) => {
+      if (opening === ws) opening = undefined;
+      resolve(value);
+    };
+    ws.onopen = () => settle(ws);
+    ws.onerror = () => settle(undefined);
+    ws.onclose = () => settle(undefined);
   });
   const connect = async () => {
     for (let delay = 250; !leaving; delay = Math.min(delay * 2, 5_000)) {
@@ -807,6 +814,8 @@ export async function runPiTui({ url, token, runId, terminal = new T.ProcessTerm
       }
       if (leaving) return;
       const ws = await open();
+      // A leave while it opened: closed here, never attached (the leave found no socket to close).
+      if (leaving) return void ws?.close(1000);
       if (ws) return attach(ws);
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
@@ -861,6 +870,7 @@ export async function runPiTui({ url, token, runId, terminal = new T.ProcessTerm
   off.abort();
   for (const signal of signals) process.off(signal, onSignal);
   socket?.close();
+  opening?.close(1000);
   screen.stop();
   return result;
 }

@@ -741,3 +741,28 @@ test("agentrun pi outside a GitHub checkout, on a server with no agent pi: says 
   assert.match(words, /not_found: no agent named/);
   assert.doesNotMatch(words, /GitHub/);
 });
+
+test("agentrun pi: a leave while the session's WebSocket is still opening closes it, so nothing attaches after and no open handle is left", { timeout: 30_000 }, async (t) => {
+  // A server that takes the upgrade's request and holds it unanswered: the TUI's WebSocket stays opening.
+  const held = [];
+  const server = createServer((_req, res) => res.writeHead(426).end());
+  server.on("upgrade", (_req, socket) => void held.push(socket));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of held) socket.destroy();
+    server.close();
+  });
+  // The TCP handles that keep this process alive. An opening WebSocket that nobody closes is one of them: Node's
+  // WebSocket lets its handle go once it is closed (its server never told), and holds the process on it until then.
+  const sockets = () => process.getActiveResourcesInfo().filter((name) => name === "TCPSocketWrap").length;
+  const before = sockets();
+  const { term, result, ended } = tui(t, { url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi` });
+  await until(() => held.length === 1, "the TUI's WebSocket, opening");
+  assert.equal(sockets(), before + 2, "the TUI's socket and the server's side of it");
+  // The run ends while it opens: the TUI leaves, and the opening WebSocket is closed, not left to open with nobody on it.
+  ended("cancelled");
+  assert.deepEqual(await result, { ended: "cancelled" });
+  await until(() => sockets() === before + 1, `the TUI's socket let go (${sockets() - before} open)`, 5_000);
+  assert.equal(held.length, 1, "no second WebSocket was opened after the leave");
+  assert.doesNotMatch(term.text(), /attached/i, "nothing attached");
+});
