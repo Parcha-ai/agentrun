@@ -2,7 +2,7 @@
 // each provider an order names once per Web, from the parts the run hands it, and asks it through one loop per tool
 // (search.ts searchInTurn, fetch.ts webRead), each behind one breaker (search.ts searchBreaker). A provider never sees
 // another provider, the order, or the model.
-import type { Pay } from "./fees.js";
+import type { FeeLedger, Pay } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
 import type { Read, Unread } from "./page.js";
 import type { Words } from "./providers/mcp.js";
@@ -37,8 +37,9 @@ export type ProviderParts = {
  *  model that writes the searches and reads their results; `session`, the run's id, the one session of every search the
  *  run makes. */
 export type WebClient = { model?: string; session?: string };
-/** A read's options: the guard's, and `client`, the call's own, each field in place of the Web's where given. */
-export type ReadOptions = GuardOptions & { client?: WebClient };
+/** A read's options: the guard's, `client`, the call's own, each field in place of the Web's where given, and `fees`,
+ *  the call's fee lines, where each paid request the read sends goes (FeeLedger). */
+export type ReadOptions = GuardOptions & { client?: WebClient; fees?: FeeLedger };
 
 /** A read that gave no page: in our words, the failure typed (search.ts Failed; a stand-in's may give the words alone),
  *  and the limit it met, if any (for the run's breaker). */
@@ -47,8 +48,8 @@ export type ReadFailed = { error: string; failure?: Failure; limit?: Limit };
 /** One search a provider is asked: `ask`; `deadline`, the call's one deadline for every provider it asks, which ends the
  *  search (it carries the caller's stop); `signal`, the caller's stop alone; `bounds`, the call's own, each in place of
  *  the Web's (ProviderParts.bounds) where given; `client`, the call's own, each field in place of the Web's
- *  (ProviderParts.client) where given. */
-export type SearchCall = { ask: SearchAsk; deadline: AbortSignal; signal?: AbortSignal; bounds?: SearchBounds; client?: WebClient };
+ *  (ProviderParts.client) where given; `fees`, the call's fee lines, where each paid request it sends goes (FeeLedger). */
+export type SearchCall = { ask: SearchAsk; deadline: AbortSignal; signal?: AbortSignal; bounds?: SearchBounds; client?: WebClient; fees?: FeeLedger };
 
 /** A provider made for one Web. `search`: one search (SearchCall), ended by its deadline. `read`: one read of a page
  *  (one that passed the guard's check, unless the provider ends the order and reads through the guard itself).
