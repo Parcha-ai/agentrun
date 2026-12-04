@@ -51,7 +51,7 @@ import { PLACE_MODES } from "./place.js";
 import { TOOL_FIELDS, TOOL_KEYS, UNREADABLE } from "./tool-keys.js";
 import { MAX_KEY as MAX_RUN_KEY } from "./run-keys.js";
 import { MCP_AUTH_TYPES } from "./mcp-probe.js";
-import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME } from "./tool-names.js";
+import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME, MONID_WEB } from "./tool-names.js";
 import { MAX_PRIVATE_HOSTS } from "./mcp-private-hosts.js";
 import { COMPOSIO_KEY_ENVS, COMPOSIO_ORIGIN } from "./composio-made.js";
 import { COMPOSIO_AUTH_CONFIG_ID, COMPOSIO_USER_ID } from "./composio-preset.js";
@@ -5803,6 +5803,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     unsupported,
     not_served: notServed,
     contract_servers: doc.servers,
+    // The monid providers and endpoints a `built_in_web` warning names, with the built-in tool each does the work of
+    // (tool-names.ts MONID_WEB): a host that grants monid endpoints by name reads which ones a run with that tool on is
+    // not offered.
+    monid_web: MONID_WEB as unknown as Json,
   };
   // This document is read from the server it describes, wherever it is published: a client generated from it calls
   // that server, not the first of the contract's.

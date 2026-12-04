@@ -25,7 +25,7 @@ import { fauxFetch } from "../decisions.js";
 import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
-import { MONID_WEB_TOOLS, monidNameOf } from "../tool-names.js";
+import { monidNameOf, monidWebOf } from "../tool-names.js";
 import type { MonidPinBody } from "../store/index.js";
 import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
@@ -51,15 +51,15 @@ export function builtInWebOn(granted: readonly string[], plane: Readonly<Record<
   return (["web_search", "web_fetch"] as const).filter((tool) => granted.includes(tool) && !(plane?.[tool] ?? "").startsWith("unavailable") && policy?.(tool) !== "deny");
 }
 
-/** The run's pin without the monid endpoints a built-in web tool that is `on` does the work of (MONID_WEB_TOOLS: Exa's
- *  search, answer and contents, keenable's search), so a run is never handed two searches or two page reads and left to
+/** The run's pin without the monid endpoints a built-in web tool that is `on` does the work of (tool-names.ts
+ *  MONID_WEB), so a run is never handed two searches or two page reads and left to
  *  pick the one it pays a third party for. Every other endpoint is kept; with none of those tools on, `pin` as it is. */
 export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly string[]): MonidPinBody | undefined {
   if (!pin || !on.length) return pin;
   const kept = Object.entries(pin).filter(([name]) => {
     const at = monidNameOf(name);
-    const duplicates = at && MONID_WEB_TOOLS[`${at.provider}/${at.endpoint}`];
-    return !(duplicates && on.includes(duplicates));
+    const row = at && monidWebOf(at.provider, at.endpoint);
+    return !(row && on.includes(row.tool));
   });
   return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
 }

@@ -14,7 +14,7 @@
 // fixed price, and the save's warnings name it (usageWords): monid can't cap what such a call charges. Its maxCost
 // checks only monid's estimate, which such a call can pass (monid's API reference, POST /v1/run). Which endpoints an
 // agent may call is the control: named grants, a provider's wildcard, and deny or ask per tool. An endpoint that searches
-// the web or reads its pages (tool-names.ts MONID_WEB_ENDPOINTS, a named list), granted beside the built-in web_search or
+// the web or reads its pages (tool-names.ts MONID_WEB), granted beside the built-in web_search or
 // web_fetch, is pinned too, and the save's warnings say the built-in tools already do it (builtInWebWords).
 //
 // At a run (runner/monid-run.ts): each pinned endpoint is one host tool, by its catalog name (its wire name on the
@@ -380,7 +380,7 @@ export async function pinMonid(grants: readonly string[], options: { key: string
   // An endpoint priced by usage, said at the grant that names it, else at its provider's wildcard.
   const grantOf = (endpoint: string) => (grants.includes(endpoint) ? endpoint : `monid:${monidNameOf(endpoint)!.provider}/*`);
   const usage = endpoints.filter((tool) => pin[tool]!.usd === null).map((tool) => ({ tool: grantOf(tool), reason: PRICED_BY_USAGE, message: usageWords(tool) }));
-  // An endpoint the built-in web tools already cover (tool-names.ts MONID_WEB_ENDPOINTS), granted beside one: a warning.
+  // An endpoint the built-in web tools already cover (tool-names.ts MONID_WEB), granted beside one: a warning.
   const web = endpoints.flatMap((tool) => {
     const message = builtInWebWords(tool, grants);
     return message ? [{ tool: grantOf(tool), reason: BUILT_IN_WEB_REASON, message }] : [];

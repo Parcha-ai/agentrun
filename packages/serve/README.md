@@ -3123,9 +3123,10 @@ is priced by usage: monid can't cap what it charges, so a call can cost more tha
 cap allows." What one such call costs is known only after it has run, and monid's `maxCost` checks only its estimate,
 which such a call can pass. Which endpoints an agent may call is the control: grant them by name or by provider, and
 set each to deny or ask in tool settings. Web search and fetch are built in (`web_search`, `web_fetch`): a monid endpoint
-that searches the web or reads its pages (`exa/search`, `exa/answer`, `exa/contents`, `keenable/v1/search`),
-granted beside either, saves with a warning (`reason` `built_in_web`): "monid:exa/answer answers
-a question from a web search; web_search and web_fetch are built in, so the agent doesn't need it." An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
+that searches the web or reads its pages is in one table (every endpoint of Exa, keenable, Parallel and SerpAPI, and
+dataforseo's `serp/google-organic` and `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`).
+Granted beside the built-in tool that does its work, it saves with a warning (`reason` `built_in_web`): "monid:exa/answer
+searches the web; web_search is built in, so the agent doesn't need it." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
 harness, named on the wire with `__` for `:` and `/` (`monid__apollo__people__match`), asked about by default, and set by
 its own name or its provider's wildcard in tool settings.
 Each run is paid per call from the monid workspace's wallet, and is sent once, never retried. An async provider's

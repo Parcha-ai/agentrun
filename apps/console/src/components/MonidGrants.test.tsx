@@ -22,14 +22,17 @@ const render = (tools: string[]) => {
 describe("MonidGrants: a web endpoint beside the built-in web tools", () => {
   it("warns on monid:exa/answer's card when web_search is granted, not on a data endpoint's", () => {
     const page = render(["web_search", "monid:exa/answer", "monid:apollo/people/match"]);
-    expect(page.alert("monid:exa/answer")).toBe("monid:exa/answer answers a question from a web search; web_search and web_fetch are built in, so the agent doesn't need it.");
+    expect(page.alert("monid:exa/answer")).toBe("monid:exa/answer searches the web; web_search is built in, so the agent doesn't need it.");
     expect(page.on("monid:exa/answer")).toBe(true);
     expect(page.alert("monid:apollo/people/match")).toBeUndefined();
   });
 
-  it("warns on a wildcard whose provider has web endpoints, beside web_fetch", () => {
-    const page = render(["monid:exa/*", "web_fetch"]);
-    expect(page.alert("monid:exa/*")).toBe("monid:exa/* grants exa/search, exa/answer and exa/contents, which search the web or read its pages; web_search and web_fetch are built in, so the agent doesn't need them.");
+  it("warns on a wildcard whose provider has web endpoints, beside both web tools", () => {
+    expect(render(["monid:exa/*", "web_search", "web_fetch"]).alert("monid:exa/*")).toBe("monid:exa/* grants exa's endpoints, which search the web or read its pages; web_search and web_fetch are built in, so the agent doesn't need them.");
+  });
+
+  it("names only the page read on a wildcard beside web_fetch alone", () => {
+    expect(render(["monid:exa/*", "web_fetch"]).alert("monid:exa/*")).toBe("monid:exa/* grants exa/contents, which reads web pages; web_fetch is built in, so the agent doesn't need it.");
   });
 
   it("says nothing with neither web_search nor web_fetch granted", () => {
