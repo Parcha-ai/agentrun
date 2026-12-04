@@ -1,0 +1,342 @@
+import { act, createElement, type ReactElement, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { editableFields, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { workflowGraph } from "@dsl/graph";
+import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
+import { Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
+import { Switch as ConsoleSwitch } from "@/components/ui/switch";
+import { NodeForm, type NodeFormIssue } from "@/workflow-ui/components/NodeForm";
+import { Field, Input, Textarea } from "@/workflow-ui/ui/field";
+import { Switch } from "@/workflow-ui/ui/switch";
+import { nodeFields } from "@/workflow-ui/lib/nodeFields";
+import { optionsOf, pick, picker } from "@/test/picker";
+import * as stories from "@/components/WorkflowNodeForm.stories";
+// The edit module's own fixtures, read as text so the console's build never reads them (a `?raw` read in a test is
+// handed to the test's run alone).
+import allKindsText from "../../../packages/dsl/test/fixtures/edit/all-kinds.workflow.json?raw";
+import artifactText from "../../../packages/dsl/test/fixtures/edit/artifact.workflow.json?raw";
+import keyedText from "../../../packages/dsl/test/fixtures/edit/keyed.workflow.json?raw";
+
+// The property form of a workflow node (workflow-ui/components/NodeForm.tsx): a field for each field the node's kind lets
+// an edit write, drawn from the workflow's schema, and every change made through the DSL's own edits.
+
+const allKinds = JSON.parse(allKindsText) as WorkflowDocument;
+const artifact = JSON.parse(artifactText) as WorkflowDocument;
+const keyed = JSON.parse(keyedText) as WorkflowDocument;
+
+/** The node at a JSON Pointer. */
+const at = (doc: WorkflowDocument, path: string): WorkflowNodeJson =>
+  path.split("/").slice(1).reduce<unknown>((value, key) => (value as Record<string, unknown>)[key.replace(/~1/g, "/").replace(/~0/g, "~")], doc) as WorkflowNodeJson;
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+let root: ReturnType<typeof createRoot> | undefined;
+afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; });
+
+type Edit = (next: WorkflowDocument, result: EditResult | RenameResult) => void;
+/** The form over a document it keeps, as an editor page does: each edit's document is the next one shown. */
+function Host({ initial, path, onDoc, readOnly, issues }: { initial: WorkflowDocument; path: string; onDoc: Edit; readOnly?: boolean; issues?: NodeFormIssue[] }) {
+  const [doc, setDoc] = useState(initial);
+  return createElement(NodeForm, { doc, path, readOnly, issues, onDoc: (next, result) => { onDoc(next, result); setDoc(next); } });
+}
+function mount(initial: WorkflowDocument, path: string, props: { onDoc?: Edit; readOnly?: boolean; issues?: NodeFormIssue[] } = {}) {
+  const host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  act(() => root!.render(createElement(Host, { initial, path, onDoc: props.onDoc ?? (() => {}), readOnly: props.readOnly, issues: props.issues })));
+  return host;
+}
+
+const fieldOf = (host: Element, name: string) => {
+  const found = host.querySelector<HTMLElement>(`[data-field="${name}"]`);
+  if (!found) throw new Error(`no field ${name}`);
+  return found;
+};
+const shownFields = (host: Element) => [...host.querySelectorAll("[data-field]")].map((el) => el.getAttribute("data-field"));
+/** Types into a text control as a person does, so React hears it. */
+async function type(control: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const proto = control instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(control, value);
+  await act(async () => { control.dispatchEvent(new Event("input", { bubbles: true })); });
+}
+const leave = async (control: Element) => { await act(async () => { control.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); }); };
+const enter = async (control: Element) => { await act(async () => { control.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); }); };
+const textControl = (host: Element, name: string) => fieldOf(host, name).querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea")!;
+const errorOf = (host: Element, name: string) => fieldOf(host, name).querySelector('[role="alert"]')?.textContent ?? null;
+
+/** Every node of a document, with its path. */
+const nodesOf = (doc: WorkflowDocument) => workflowGraph(doc).nodes.map((node) => ({ path: node.path, node: at(doc, node.path) }));
+
+describe("NodeForm, generated from the schema", () => {
+  const CHILD_SLOTS = ["steps", "body", "branches", "workflow"];
+  it("draws a field for each editable field of every kind's node, and none for a child slot", () => {
+    const kinds = new Set<string>();
+    let byValue = false;
+    for (const doc of [allKinds, artifact]) {
+      for (const { path, node } of nodesOf(doc)) {
+        kinds.add(String(node.node));
+        if (node.node === "route" && node.valuePath !== undefined) byValue = true;
+        const host = mount(doc, path);
+        expect(shownFields(host), `${path} (${String(node.node)})`).toEqual(editableFields(node));
+        for (const slot of CHILD_SLOTS) expect(host.querySelector(`[data-field="${slot}"]`), `${path} ${slot}`).toBeNull();
+        const required = requiredFields(node);
+        for (const name of editableFields(node)) {
+          const field = fieldOf(host, name);
+          expect(field.hasAttribute("data-required"), `${path} ${name} marked required`).toBe(required.includes(name));
+          if (required.includes(name)) expect(field.querySelector("label")?.textContent, `${path} ${name}`).toContain("*");
+        }
+        act(() => root!.unmount());
+        root = undefined;
+        host.remove();
+      }
+    }
+    expect([...kinds].sort()).toEqual([...WORKFLOW_NODE_KINDS].sort());
+    expect(byValue, "a route by value as well as a judged route").toBe(true);
+  });
+  it("gives each field the input its schema type calls for", () => {
+    const agent = nodeFields(at(allKinds, "/root/steps/1"));
+    const input = (name: string) => agent.find((field) => field.name === name)?.input;
+    expect(input("label")).toEqual({ kind: "text", lines: "one" });
+    expect(input("instructions")).toEqual({ kind: "text", lines: "many" });
+    expect(input("max_turns")).toEqual({ kind: "number", integer: true, min: 1 });
+    expect(input("budget_usd")).toEqual({ kind: "number", integer: false, above: 0 });
+    expect(input("effort")).toEqual({ kind: "enum", options: ["minimal", "low", "medium", "high"] });
+    expect(input("state")).toEqual({ kind: "json", takes: "object" });
+    expect(input("tools")).toEqual({ kind: "json", takes: "array" });
+    expect(input("sopSection")).toEqual({ kind: "json" });
+    expect(nodeFields(at(allKinds, "/root/steps/5")).find((field) => field.name === "allowNone")?.input).toEqual({ kind: "boolean" });
+    expect(nodeFields(at(allKinds, "/root/steps/9/branches/0")).find((field) => field.name === "where")?.input).toEqual({ kind: "enum", options: ["sandbox"] });
+
+    const host = mount(allKinds, "/root/steps/1");
+    expect(fieldOf(host, "label").querySelector("input")).toBeTruthy();
+    expect(fieldOf(host, "instructions").querySelector("textarea")).toBeTruthy();
+    expect(fieldOf(host, "max_turns").querySelector('input[inputmode="numeric"]')).toBeTruthy();
+    expect(fieldOf(host, "budget_usd").querySelector('input[inputmode="decimal"]')).toBeTruthy();
+    expect(picker(fieldOf(host, "effort"), "effort")).toBeTruthy();
+    expect(fieldOf(host, "state").getAttribute("data-input")).toBe("json");
+    expect(fieldOf(host, "state").querySelector("textarea")).toBeTruthy();
+  });
+});
+
+describe("NodeForm, its edits", () => {
+  it("writes a string field through setField, and hands on exactly its result", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    await type(textControl(host, "instructions"), "Research {topic} in depth.");
+    expect(onDoc).not.toHaveBeenCalled();
+    await leave(textControl(host, "instructions"));
+    const expected = setField(allKinds, "/root/steps/1", "instructions", "Research {topic} in depth.");
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    expect(onDoc.mock.calls[0]![0]).toEqual(expected.doc);
+    expect(onDoc.mock.calls[0]![1]).toEqual(expected);
+  });
+  it("writes a number field as a number, on Enter", async () => {
+    const onDoc = vi.fn<Edit>();
+    const path = "/root/steps/9/branches/0";
+    const host = mount(allKinds, path, { onDoc });
+    await type(textControl(host, "deadline_s"), "45");
+    await enter(textControl(host, "deadline_s"));
+    const expected = setField(allKinds, path, "deadline_s", 45);
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
+  it("writes an enum field from its picker, the vocabulary's order kept", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    const effort = picker(fieldOf(host, "effort"), "effort")!;
+    expect((await optionsOf(effort)).map((option) => option.value)).toEqual(["", "minimal", "low", "medium", "high"]);
+    await pick(effort, "high");
+    const expected = setField(allKinds, "/root/steps/1", "effort", "high");
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
+  it("writes a boolean field from its switch", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/5", { onDoc });
+    const toggle = fieldOf(host, "allowNone").querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    await act(async () => { toggle.click(); });
+    const expected = setField(allKinds, "/root/steps/5", "allowNone", true);
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+  });
+  it("writes a JSON field once its text parses", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/4", { onDoc });
+    await type(textControl(host, "state"), '{ "text": "{topic}", "more": "{notes.summary}" }');
+    await leave(textControl(host, "state"));
+    const expected = setField(allKinds, "/root/steps/4", "state", { text: "{topic}", more: "{notes.summary}" });
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+  });
+  it("leaves an untouched field alone when the focus leaves it", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    for (const name of ["label", "instructions", "state"]) await leave(textControl(host, name));
+    expect(onDoc).not.toHaveBeenCalled();
+  });
+  it("renames the label through rename: the references follow, and the code that still names the old key is shown", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(keyed, "/root/steps/0", { onDoc });
+    await type(textControl(host, "label"), "note");
+    await enter(textControl(host, "label"));
+    const expected = rename(keyed, "/root/steps/0", "note");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    const [next] = onDoc.mock.calls[0]!;
+    expect(at(next, "/root/steps/1").state).toEqual({ text: "{note.summary}", whole: "{note}", quoted: "About {state.note.summary}." });
+    expect((next.output as { path: string }).path).toBe("note");
+    const mentions = host.querySelector("[data-mentions]");
+    expect(mentions?.textContent).toContain("draft");
+    expect(mentions?.textContent).toContain("tally");
+    expect(mentions?.textContent).toContain("/root/steps/2");
+    expect(textControl(host, "label").value).toBe("note");
+  });
+  it("renames an `as` the node writes through renameKey, so its readers follow", async () => {
+    const doc: WorkflowDocument = { v: 2, name: "k", root: { node: "chain", steps: [
+      { node: "code", label: "seed", code: "s => ({ x: 1 })", as: "seeded" },
+      { node: "agent", label: "use", instructions: "Use it.", state: { v: "{seeded}" }, out: "Any", as: "used" },
+    ] } };
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root/steps/0", { onDoc });
+    await type(textControl(host, "as"), "planted");
+    await leave(textControl(host, "as"));
+    const expected = renameKey(doc, "/root/steps/0", "planted");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    expect(at(onDoc.mock.calls[0]![0], "/root/steps/1").state).toEqual({ v: "{planted}" });
+  });
+  it("renames a map's failedAs through setField, until renameKey takes the field it renames", async () => {
+    const doc: WorkflowDocument = { v: 2, name: "k", root: { node: "map", label: "each", itemsPath: "items", as: "rows", onItemFailure: "collect", failedAs: "failed", body: { node: "code", label: "c", code: "s => s" } } };
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root", { onDoc });
+    await type(textControl(host, "failedAs"), "dropped");
+    await leave(textControl(host, "failedAs"));
+    const expected = setField(doc, "/root", "failedAs", "dropped");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+  });
+  it("adds an `as` a node did not write through setField", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/0", { onDoc });
+    await type(textControl(host, "as"), "seeded");
+    await leave(textControl(host, "as"));
+    const expected = setField(allKinds, "/root/steps/0", "as", "seeded");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+  });
+});
+
+describe("NodeForm, what it refuses", () => {
+  it("shows an EditError's message on its field and hands on no document: a required field emptied", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    await type(textControl(host, "instructions"), "");
+    await leave(textControl(host, "instructions"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(errorOf(host, "instructions")).toContain('needs "instructions"');
+    expect(textControl(host, "instructions").getAttribute("aria-invalid")).toBe("true");
+    expect(textControl(host, "instructions").value).toBe("");
+  });
+  it("shows a rename's refusal on the label: a name another node holds", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(keyed, "/root/steps/0", { onDoc });
+    await type(textControl(host, "label"), "check");
+    await enter(textControl(host, "label"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(errorOf(host, "label")).toContain('/root/steps/1 is labelled "check"');
+    expect(textControl(host, "label").value).toBe("check");
+  });
+  it("refuses text that is not JSON in a JSON field, there, and keeps what was typed", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/4", { onDoc });
+    await type(textControl(host, "state"), '{ "text": ');
+    await leave(textControl(host, "state"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(errorOf(host, "state")).toMatch(/^Not JSON/);
+    expect(textControl(host, "state").value).toBe('{ "text": ');
+    expect(textControl(host, "state").getAttribute("aria-invalid")).toBe("true");
+    await type(textControl(host, "state"), "[1, 2]");
+    await leave(textControl(host, "state"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(errorOf(host, "state")).toBe("state takes a JSON object.");
+  });
+  it("refuses a number its schema does not take, there", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    await type(textControl(host, "max_turns"), "2.5");
+    await leave(textControl(host, "max_turns"));
+    expect(errorOf(host, "max_turns")).toBe("max_turns takes a whole number.");
+    await type(textControl(host, "max_turns"), "0");
+    await leave(textControl(host, "max_turns"));
+    expect(errorOf(host, "max_turns")).toBe("max_turns takes a number of at least 1.");
+    // Text half way to a number is refused, never read as an emptied field that removes it.
+    await type(textControl(host, "budget_usd"), "1e");
+    await leave(textControl(host, "budget_usd"));
+    expect(errorOf(host, "budget_usd")).toBe("budget_usd takes a number.");
+    expect(textControl(host, "budget_usd").value).toBe("1e");
+    expect(onDoc).not.toHaveBeenCalled();
+  });
+});
+
+describe("NodeForm, read only", () => {
+  it("shows the node's values with no control to change them", () => {
+    const host = mount(allKinds, "/root/steps/1", { readOnly: true });
+    expect(host.querySelectorAll('input, textarea, select, [role="switch"], button[aria-haspopup="listbox"]')).toHaveLength(0);
+    expect(fieldOf(host, "instructions").textContent).toContain("Research {topic}.");
+    expect(fieldOf(host, "out").textContent).toContain("Notes");
+    expect(fieldOf(host, "label").textContent).toContain("research");
+    const picked = mount(allKinds, "/root/steps/4", { readOnly: true });
+    expect(fieldOf(picked, "state").textContent).toContain('"text": "{topic}"');
+  });
+});
+
+describe("NodeForm, the server's issues", () => {
+  const issues: NodeFormIssue[] = [
+    { path: "/root/steps/1/instructions", code: "PLACEHOLDER_UNRESOLVED", message: "{topik} names nothing in the state." },
+    { path: "/root/steps/1", code: "STATE_PATH_UNPRODUCED", message: "Nothing before this node writes notes." },
+    { path: "/root/steps/4/state/text", code: "PLACEHOLDER_UNRESOLVED", message: "{topik} names nothing." },
+  ];
+  it("draws an issue on the field its path is in, and one about the node above the fields", () => {
+    const host = mount(allKinds, "/root/steps/1", { issues });
+    expect(fieldOf(host, "instructions").textContent).toContain("{topik} names nothing in the state.");
+    expect(fieldOf(host, "label").textContent).not.toContain("{topik}");
+    expect(host.querySelector("[data-node-issues]")?.textContent).toContain("Nothing before this node writes notes.");
+    expect(host.textContent).not.toContain("{topik} names nothing.");
+  });
+  it("draws an issue below a field's value on that field", () => {
+    const host = mount(allKinds, "/root/steps/4", { issues });
+    expect(fieldOf(host, "state").textContent).toContain("{topik} names nothing.");
+    expect(host.querySelector("[data-node-issues]")).toBeNull();
+  });
+  it("leaves a child's issue to the child's form", () => {
+    const host = mount(allKinds, "/root", { issues });
+    expect(host.textContent).not.toContain("{topik}");
+    expect(host.textContent).not.toContain("Nothing before this node");
+  });
+});
+
+// The form's own field, input and switch are copies of the console's, so that the views import nothing of its; a copy that
+// drifts makes one page draw two kinds of field.
+describe("the workflow views' own fields", () => {
+  const markup = (element: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(element);
+  it("draw as the console's do", () => {
+    for (const props of [{}, { fieldSize: "sm" as const, placeholder: "p", className: "x" }, { bare: true, readOnly: true }]) {
+      expect(markup(createElement(Input, props))).toBe(markup(createElement(ConsoleInput, props)));
+      expect(markup(createElement(Textarea, props))).toBe(markup(createElement(ConsoleTextarea, props)));
+    }
+    for (const props of [{ label: "Name", children: "c" }, { label: "Name", required: true, note: "n", hint: "h", error: "e", warning: "w", children: "c" }, { label: "Group", group: true, children: "c" }]) {
+      expect(markup(createElement(Field, props))).toBe(markup(createElement(ConsoleField, props)));
+    }
+    expect(markup(createElement(Field, { label: "Name", required: true, error: "e", children: createElement(Input) }))).toBe(markup(createElement(ConsoleField, { label: "Name", required: true, error: "e", children: createElement(ConsoleInput) })));
+    for (const props of [{ checked: true, onChange: () => {} }, { checked: false, onChange: () => {}, label: "On", busy: true }, { checked: false, onChange: () => {}, disabled: true, labelledBy: "x" }]) {
+      expect(markup(createElement(Switch, props))).toBe(markup(createElement(ConsoleSwitch, props)));
+    }
+  });
+});
+
+describe("the node form's stories", () => {
+  it("each draws its node's fields, the issues it is given among them", () => {
+    const drawn = Object.entries(stories).filter(([name]) => name !== "default").map(([name, story]) => [name, renderToStaticMarkup((story as { render: (...args: never[]) => ReactElement }).render())] as const);
+    expect(drawn.length).toBeGreaterThan(5);
+    for (const [name, html] of drawn) expect(html, name).toContain("data-field=");
+    expect(Object.fromEntries(drawn).WithIssues).toContain("{cert.txt} names nothing in the state.");
+    expect(Object.fromEntries(drawn).WithIssues).toContain("data-node-issues");
+  });
+});

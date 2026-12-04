@@ -1,0 +1,195 @@
+import { EditError, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import * as React from "react";
+import { cn } from "../lib/cn";
+import { draftOf, editField, type FieldInput, fits, issuePlace, nodeAt, type NodeField, nodeFields, readDraft } from "../lib/nodeFields";
+import { Chip } from "../ui/chip";
+import { Field, Input, Textarea } from "../ui/field";
+import { Picker } from "../ui/picker";
+import { Switch } from "../ui/switch";
+
+// A workflow node's property form: a field for each field its kind lets an edit write, drawn from the workflow's schema
+// (lib/nodeFields.ts), and never one for a child slot (a chain's steps, a body, branches, a child workflow), which the
+// canvas edits. Each change goes through the DSL's edits and hands the host their result; one they refuse shows its
+// reason on the field and changes nothing.
+
+/** An issue the server's check found (POST /v2/workflows/validate): a JSON Pointer into the workflow and what is wrong. */
+export type NodeFormIssue = { path: string; code?: string; message: string };
+
+/** `doc`: the workflow document; `path`: the JSON Pointer of the node to edit, as `workflowGraph` gives it. `onDoc`: called
+ *  with the next document and the edit's whole result (a rename's carries `mentions`) after each edit that writes; the form
+ *  shows `doc` as it is given, so the host passes the next one back. `readOnly`: the values, with no control. `issues`:
+ *  the server's issues for this node and below; each is drawn on the field its path is in, one about the node itself above
+ *  the fields, and one about a child node is left to that node's form. */
+export type NodeFormProps = {
+  doc: WorkflowDocument;
+  path: string;
+  onDoc: (next: WorkflowDocument, result: EditResult | RenameResult) => void;
+  readOnly?: boolean;
+  issues?: readonly NodeFormIssue[];
+  className?: string;
+};
+
+export function NodeForm(props: NodeFormProps) {
+  // What was typed, refused or renamed belongs to one node: another node's form starts clean.
+  return <NodeFormAt key={props.path} {...props} />;
+}
+
+/** What the last rename of a key left behind: the code that still names the old key, which no edit rewrites. */
+type Renamed = { field: string; from: string; mentions: string[] };
+
+const without = (name: string) => (all: Record<string, string>) => {
+  if (!(name in all)) return all;
+  const { [name]: _, ...rest } = all;
+  return rest;
+};
+
+function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className }: NodeFormProps) {
+  const [drafts, setDrafts] = React.useState<Record<string, string>>({});
+  const [errors, setErrors] = React.useState<Record<string, string>>({});
+  const [renamed, setRenamed] = React.useState<Renamed | null>(null);
+  const node = nodeAt(doc, path);
+  if (!node) return <p role="status" className={cn("text-body text-muted-foreground", className)}>No node at {path}.</p>;
+
+  const fields = nodeFields(node);
+  const names = fields.map((field) => field.name);
+  const placed = new Map<string, string[]>();
+  for (const issue of issues) {
+    const place = issuePlace(doc, path, issue.path, names);
+    if (place !== null) placed.set(place, [...(placed.get(place) ?? []), issue.message]);
+  }
+  const nodeIssues = placed.get("") ?? [];
+  const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
+
+  /** Write a field's new value with the edit it takes, or show why the edit refused it. */
+  const write = (field: NodeField, value: unknown) => {
+    if (JSON.stringify(value) === JSON.stringify(node[field.name])) {
+      setDrafts(without(field.name));
+      setErrors(without(field.name));
+      return;
+    }
+    let result: EditResult | RenameResult;
+    try {
+      result = editField(doc, path, field.name, value);
+    } catch (error) {
+      if (!(error instanceof EditError)) throw error;
+      setErrors((all) => ({ ...all, [field.name]: error.message }));
+      return;
+    }
+    setDrafts(without(field.name));
+    setErrors(without(field.name));
+    if ("mentions" in result) setRenamed(result.mentions.length ? { field: field.name, from: String(node[field.name]), mentions: result.mentions } : null);
+    onDoc(result.doc, result);
+  };
+  /** Write what was typed in a field, once the person is done with it; a field left untouched writes nothing. */
+  const commit = (field: NodeField, input: FieldInput) => {
+    const text = drafts[field.name];
+    if (text === undefined) return;
+    const read = readDraft(field.name, input, text);
+    if (!read.ok) setErrors((all) => ({ ...all, [field.name]: read.message }));
+    else write(field, read.value);
+  };
+  const revert = (name: string) => { setDrafts(without(name)); setErrors(without(name)); };
+
+  return (
+    <div data-node-form={path} className={cn("space-y-5", className)}>
+      <div className="flex min-w-0 items-center gap-2">
+        <Chip>{kind}</Chip>
+        <span className="min-w-0 truncate font-mono text-small text-muted-foreground" title={path}>{path}</span>
+      </div>
+      {nodeIssues.length > 0 && (
+        <ul data-node-issues="" className="space-y-1 border border-destructive/50 bg-destructive/10 px-3 py-2 font-mono text-small text-destructive-text">
+          {nodeIssues.map((message, i) => <li key={i}>{message}</li>)}
+        </ul>
+      )}
+      {readOnly
+        ? <dl className="space-y-4">{fields.filter((field) => field.required || node[field.name] !== undefined).map((field) => <ReadOnlyField key={field.name} field={field} node={node} issues={placed.get(field.name) ?? []} />)}</dl>
+        : fields.map((field) => {
+          const value = node[field.name];
+          const input: FieldInput = fits(field.input, value) ? field.input : { kind: "json" };
+          const fieldIssues = placed.get(field.name) ?? [];
+          const error = errors[field.name];
+          const messages = [...(error ? [error] : []), ...fieldIssues];
+          const mentions = renamed?.field === field.name ? renamed : null;
+          return (
+            <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})}>
+              <Field label={field.name} required={field.required} note={field.description} group={input.kind === "boolean" ? "heading" : undefined}
+                error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
+                warning={mentions ? <MentionsNotice doc={doc} renamed={mentions} /> : undefined}>
+                <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
+                  onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
+                  onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />
+              </Field>
+            </div>
+          );
+        })}
+    </div>
+  );
+}
+
+/** The control for one field: the schema's type picks it. Text, numbers and JSON keep what is typed until the focus
+ *  leaves or Enter is pressed (Ctrl or Cmd with Enter in a field of several lines), so a rename never runs on half a name;
+ *  Escape puts the value back. A picker and a switch write at once. */
+function FieldControl({ field, input, value, draft, onDraft, onCommit, onRevert, onValue }: {
+  field: NodeField; input: FieldInput; value: unknown; draft: string | undefined;
+  onDraft: (text: string) => void; onCommit: () => void; onRevert: () => void; onValue: (value: unknown) => void;
+}) {
+  const text = draft ?? draftOf(input, value);
+  const keys = (many: boolean) => (event: React.KeyboardEvent) => {
+    if (event.key === "Escape") { event.preventDefault(); onRevert(); }
+    else if (event.key === "Enter" && (!many || event.metaKey || event.ctrlKey)) { event.preventDefault(); onCommit(); }
+  };
+  switch (input.kind) {
+    case "boolean":
+      return <Switch checked={value === true} onChange={onValue} label={field.name} />;
+    case "enum": {
+      const options = input.options.map((option) => ({ value: option, label: option }));
+      return <Picker label={field.name} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+        options={field.required ? options : [{ value: "", label: "Not set" }, ...options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
+    }
+    case "number":
+      // Text with a number keyboard, not type="number": a number field reads "" while it holds what it cannot parse
+      // ("1e", "-"), which would remove the field; this one hands the text on, and readDraft refuses it.
+      return <Input inputMode={input.integer ? "numeric" : "decimal"} value={text} spellCheck={false}
+        onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(false)} />;
+    case "text":
+      return input.lines === "one"
+        ? <Input value={text} spellCheck={false} onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(false)} />
+        : <Textarea value={text} rows={Math.min(12, Math.max(3, text.split("\n").length))} onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(true)} />;
+    case "json":
+      return <Textarea value={text} spellCheck={false} rows={Math.min(10, Math.max(2, text.split("\n").length))} placeholder={input.takes === "array" ? "[ ]" : input.takes === "object" ? "{ }" : undefined}
+        className="text-small" onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(true)} />;
+  }
+}
+
+/** The code a rename did not rewrite: each node whose code or command still names the old key. */
+function MentionsNotice({ doc, renamed }: { doc: WorkflowDocument; renamed: Renamed }) {
+  return (
+    <span data-mentions="" className="block">
+      Code still names “{renamed.from}”, and no edit rewrites code:{" "}
+      {renamed.mentions.map((mention, i) => {
+        const label = nodeAt(doc, mention)?.label;
+        return <span key={mention}>{i > 0 && ", "}{typeof label === "string" ? `${label} (${mention})` : mention}</span>;
+      })}
+      .
+    </span>
+  );
+}
+
+/** One field as read only: its name and its value, with the server's issues about it. */
+function ReadOnlyField({ field, node, issues }: { field: NodeField; node: WorkflowNodeJson; issues: string[] }) {
+  const value = node[field.name];
+  const shown = value === undefined
+    ? <span className="text-muted-foreground">Not set</span>
+    : typeof value === "string"
+      ? <span className="whitespace-pre-wrap break-words">{value}</span>
+      : typeof value === "number" || typeof value === "boolean"
+        ? <span className="tabular-nums">{String(value)}</span>
+        : <pre className="overflow-x-auto whitespace-pre text-small">{JSON.stringify(value, null, 2)}</pre>;
+  return (
+    <div data-field={field.name} data-input={fits(field.input, value) ? field.input.kind : "json"} {...(field.required ? { "data-required": "" } : {})}>
+      <dt className="caps text-small font-semibold">{field.name}{field.required && <span className="text-destructive-text" aria-hidden> *</span>}</dt>
+      <dd className="mt-1 font-mono text-body">{shown}</dd>
+      {issues.map((message, i) => <dd key={i} className="mt-1 font-mono text-small text-destructive-text">{message}</dd>)}
+    </div>
+  );
+}
