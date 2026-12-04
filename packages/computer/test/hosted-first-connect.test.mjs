@@ -2,7 +2,8 @@
 // create opened and checked from inside (hello, the daemon's report, the network gate) is the one the first connect
 // answers, with no read of the machine, no new bridge and no new hello. It is bound to the computer's ref (its machine id
 // and its name), shared with network none's tripwire while its probe runs, and closed when the computer is released or
-// deleted, or once the caller and the probe are both done with it. Against the one fake host (test/fake-host.mjs).
+// deleted, or once the caller and the probe are both done with it; a first lease no connect took within KEPT_UNTAKEN_MS
+// is closed then. Against the one fake host (test/fake-host.mjs).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";

@@ -238,6 +238,13 @@ const LISTED_POLL_MS = 150;
 const LISTED_ROUNDS = 2;
 const LISTEN_RETRY_MS = 250;
 const START_POLL_MS = 500;
+/**
+ * How long create's connection waits for the computer's first connect (#keep). A real host's bridge holds node's event
+ * loop while it is open, so a process that creates a computer and never connects to it or releases it would be held
+ * open by it for good; a first lease no connect took by then is closed. A caller connects at once after create, so the
+ * bound is short; it is fixed, not requestMs, because it bounds how long such a process lingers, not a vendor's call.
+ */
+const KEPT_UNTAKEN_MS = 10_000;
 /** How much of agentrun-dial's output a dial failure carries (MachineHost.dialLog): its last lines, cut to these characters. */
 const DIAL_LOG_LINES = 10;
 const DIAL_LOG_CHARS = 800;
@@ -400,9 +407,9 @@ export class HostedProvider implements ComputerProvider {
 	 * The connection a create opened and checked from inside (#start), by machine id, on a host reached by bridges: bound
 	 * to the computer's name, its first lease for the computer's first connect (#takeKept), shared with network none's
 	 * tripwire probe. Closed, and gone from here, once every lease is closed, or when the machine is deleted (#kill) or
-	 * released.
+	 * released. untaken: the timer that closes the first lease no connect took within KEPT_UNTAKEN_MS.
 	 */
-	readonly #kept = new Map<string, { name: string; held: Shared; first: ComputerConnection | undefined; archil: boolean }>();
+	readonly #kept = new Map<string, { name: string; held: Shared; first: ComputerConnection | undefined; archil: boolean; untaken: ReturnType<typeof setTimeout> }>();
 	/** Network none's outside-address probe on a computer just started (#start), by machine id, from its start beside the
 	 *  rest of create until the create answers with its tripwire (#createOnce). Never rejects. */
 	readonly #wires = new Map<string, Promise<Result<ProbeReport>>>();
@@ -1987,17 +1994,31 @@ export class HostedProvider implements ComputerProvider {
 	 * connection, create's checked one, kept for ref's first connect (#kept): the held connection, its first lease set
 	 * aside. Once its bridge ends (ended: its close, or the vendor's end of the machine), nothing is kept: a later connect
 	 * reads the machine. A first lease no connect took is closed then; one a connect took stays its caller's to close, so
-	 * its calls keep their answers (deletedSaid).
+	 * its calls keep their answers (deletedSaid). A first lease no connect took within KEPT_UNTAKEN_MS is closed then too:
+	 * the bridge is closed with it unless network none's probe still holds a lease, and then once the probe ends. Its
+	 * timer never holds the process open.
 	 */
 	#keep(ref: ComputerRef, connection: ComputerConnection, archil: boolean, ended?: Promise<void>): Shared {
 		const held = shared(connection, () => {
+			clearTimeout(entry.untaken);
 			if (this.#kept.get(ref.id)?.held === held) this.#kept.delete(ref.id);
 		});
-		const first = held.lease();
-		this.#kept.set(ref.id, { name: ref.name, held, first, archil });
+		const entry = {
+			name: ref.name,
+			held,
+			first: held.lease() as ComputerConnection | undefined,
+			archil,
+			untaken: setTimeout(() => {
+				const first = entry.first;
+				entry.first = undefined;
+				void first?.close().catch(() => undefined);
+			}, KEPT_UNTAKEN_MS),
+		};
+		entry.untaken.unref();
+		this.#kept.set(ref.id, entry);
 		void ended?.then(() => {
-			const entry = this.#kept.get(ref.id);
-			if (entry?.held !== held) return;
+			clearTimeout(entry.untaken);
+			if (this.#kept.get(ref.id) !== entry) return;
 			this.#kept.delete(ref.id);
 			if (entry.first !== undefined) void entry.first.close().catch(() => undefined);
 		});
@@ -2018,6 +2039,7 @@ export class HostedProvider implements ComputerProvider {
 		if (entry?.name !== ref.name || entry.first === undefined) return undefined;
 		const connection = entry.first;
 		entry.first = undefined;
+		clearTimeout(entry.untaken);
 		return { connection, archil: entry.archil };
 	}
 
