@@ -8123,6 +8123,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
       if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
       if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
+      // Not served in a workspace (workspace-scope.ts): a request that names one, or whose token must, is refused before
+      // anything reads the run, so a tenant's token never reaches another tenant's pane.
+      if (req.headers[WORKSPACE_HEADER] !== undefined || (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? ""))) return deny("403 Forbidden");
       const runId = agentAttach[1]!;
       let piping = false;
       void (async () => {
