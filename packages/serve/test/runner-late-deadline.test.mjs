@@ -9,7 +9,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startRunner } from "../dist/runner/runner.js";
-import { fakeClock, fauxLoops, observed, queue, recorder, stores, until } from "./runner-support.mjs";
+import { sendCommand } from "../dist/runner/commands.js";
+import { commandRow, fakeClock, fauxLoops, observed, queue, recorder, stores, until } from "./runner-support.mjs";
 
 const LEASE_MS = 60_000;
 const MARGIN_MS = 5_000;
@@ -297,19 +298,23 @@ test("a deadline that fires on time loses the claim with no renew, and says it w
 // A row the loop took for now and refuses later (the dispatch's replay: LoopDeps.refuse) is past the run's cursor, so a
 // refusal not written then is not asked again under this claim. Like a commit, it waits for a late deadline's renew on its
 // way, and one the store refused on the lease that ran out is written once more under the claim that renew keeps.
-const ROW = 1_000_000;
 
-/** Runner A's store whose takes of ROW are kept in `takes` with the store's answer; `at.next`: a gate the next such take waits at once. */
+/** Runner A's store whose takes of the run's `raise` row are kept in `takes` with the store's answer, and whose reads of
+ *  the run's rows never hand that row to the loop: it stays untaken until the loop's refuse writes it. `at.next`: a gate
+ *  the next such take waits at once. */
 function refusingStore(base) {
   const takes = [];
-  const at = { next: undefined };
+  const at = { next: undefined, id: undefined };
+  const hidden = (rows) => rows.filter((row) => row.kind !== "raise");
   return {
     takes,
     at,
     store: {
       ...base,
+      commands: async (runId, after) => hidden(await base.commands(runId, after)),
+      commandsOf: async (cursors) => new Map([...(await base.commandsOf(cursors))].map(([runId, rows]) => [runId, hidden(rows)])),
       async take(claim, commandId, outcome, reason) {
-        if (commandId !== ROW) return base.take(claim, commandId, outcome, reason);
+        if (commandId !== at.id) return base.take(claim, commandId, outcome, reason);
         const wait = at.next;
         at.next = undefined;
         await wait?.pass();
@@ -325,6 +330,19 @@ function refusingStore(base) {
   };
 }
 
+/** The run's `raise` row, untaken: the one a loop refuses late here. */
+async function lateRow(opened, at) {
+  const row = await sendCommand(opened.server, "run-1", { kind: "raise", body: { capUsd: 5 } });
+  at.id = row.id;
+  return row.id;
+}
+
+async function assertRefused(opened, id) {
+  const row = await commandRow(opened.server, "run-1", id);
+  assert.ok(row?.takenAt !== null && row?.takenAt !== undefined, `the row is taken: ${JSON.stringify(row)}`);
+  assert.equal(row.refused, "not now");
+}
+
 test("a refusal asked for while a late deadline's renew is on its way waits for its answer, and is written under the claim it keeps", async (t) => {
   const clock = fakeClock();
   const opened = await stores({ runners: 1, time: clock.now });
@@ -334,20 +352,24 @@ test("a refusal asked for while a late deadline's renew is on its way waits for 
   const base = runnerStore(opened.runners[0], record, renews, async (options) => {
     if (options?.revive) await held.pass();
   });
-  const { takes, store } = refusingStore(base);
+  const { takes, at, store } = refusingStore(base);
   const { faux, events, claimedUntil } = await claimed(t, store, opened, record, clock);
+  const id = await lateRow(opened, at);
 
   clock.advance(claimedUntil - MARGIN_MS + LATE_MS - clock.now());
   await held.entered;
-  const refusing = faux.loops[0].deps.refuse(ROW, "not now");
+  const refusing = faux.loops[0].deps.refuse(id, "not now");
   await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal((await commandRow(opened.server, "run-1", id))?.takenAt, null, "nothing written while the renew is on its way");
   held.open();
   await refusing;
+  await until(() => lost(events).length + revived(events).length > 0, "the renew is answered", WAIT_MS);
   assert.deepEqual(lost(events), [], "the claim is kept");
   assert.equal(revived(events)[0]?.epoch, 1);
   assert.deepEqual(takes.map((take) => take.answer), ["stored"], `written once, under the kept claim: ${JSON.stringify(takes)}`);
   assert.ok(takes[0].claim.until > claimedUntil, `under the claim the renew kept, not the one whose lease ran out (${claimedUntil}): ${JSON.stringify(takes[0].claim)}`);
-  assert.deepEqual(events.filter((event) => event.type === "refused").map((event) => [event.commandId, event.reason]), [[ROW, "not now"]]);
+  await assertRefused(opened, id);
+  assert.deepEqual(events.filter((event) => event.type === "refused").map((event) => [event.commandId, event.reason]), [[id, "not now"]]);
 });
 
 test("a refusal on its way when a late deadline fires, refused on the lease that ran out, is written once the renew keeps the claim", async (t) => {
@@ -361,10 +383,11 @@ test("a refusal on its way when a late deadline fires, refused on the lease that
   });
   const { takes, at, store } = refusingStore(base);
   const { faux, events, claimedUntil } = await claimed(t, store, opened, record, clock);
+  const id = await lateRow(opened, at);
 
   const taking = gate();
   at.next = taking;
-  const refusing = faux.loops[0].deps.refuse(ROW, "not now");
+  const refusing = faux.loops[0].deps.refuse(id, "not now");
   await taking.entered;
   // The deadline fires late while that take is on its way; its renew goes out and is slow to answer.
   clock.advance(claimedUntil - MARGIN_MS + LATE_MS - clock.now());
@@ -372,10 +395,12 @@ test("a refusal on its way when a late deadline fires, refused on the lease that
   taking.open();
   await until(() => takes.length > 0, "the store answers the take on its way", WAIT_MS);
   assert.deepEqual(takes.map((take) => take.answer), ["Fenced"], "the store refused it: its lease ran out");
+  assert.equal((await commandRow(opened.server, "run-1", id))?.takenAt, null, "nothing written on the lapsed lease");
   held.open();
   await refusing;
   assert.deepEqual(lost(events), [], "the claim is kept");
   assert.deepEqual(takes.map((take) => take.answer), ["Fenced", "stored"], `written once more, under the kept claim: ${JSON.stringify(takes)}`);
   assert.ok(takes[1].claim.until > claimedUntil, `under the claim the renew kept (${claimedUntil}): ${JSON.stringify(takes[1].claim)}`);
-  assert.deepEqual(events.filter((event) => event.type === "refused").map((event) => [event.commandId, event.reason]), [[ROW, "not now"]]);
+  await assertRefused(opened, id);
+  assert.deepEqual(events.filter((event) => event.type === "refused").map((event) => [event.commandId, event.reason]), [[id, "not now"]]);
 });
