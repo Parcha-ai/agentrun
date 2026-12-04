@@ -31,6 +31,17 @@ test("a 134,000-token step whose last request is cached, with $1.21 left: refuse
   near(usd(133_888, 1) + usd(112, 10) + usd(1_024, 40), 0.175968, "its least: about $0.18");
 });
 
+test("a step whose expected cache went cold while it waited (past inputTokensCachedUntil) is priced at its worst case", () => {
+  const capUsd = 5;
+  const spentUsd = capUsd - 1.21;
+  const rule = hostRule(capUsd, "expected");
+  const warm = rule({ ...STEP, spentUsd, inputTokensCachedUntil: Date.now() + 60_000 });
+  assert.ok(!("refuse" in warm), JSON.stringify(warm));
+  const cold = rule({ ...STEP, spentUsd, inputTokensCachedUntil: Date.now() - 1 });
+  assert.ok("refuse" in cold && cold.forGood === false, `cold: its least at the worst case does not fit: ${JSON.stringify(cold)}`);
+  near(cold.figures.needsUsd, usd(134_000, 10) + usd(1_024, 40));
+});
+
 test("with the option off, the expected cache is not read: every request held at its worst case, as ever", () => {
   const rule = hostRule(10);
   const plain = rule({ ...STEP, inputTokensCached: undefined, spentUsd: 0 });

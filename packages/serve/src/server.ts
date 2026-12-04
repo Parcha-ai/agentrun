@@ -1,4 +1,5 @@
-import { modelsInFlight } from "./in-flight.js";
+import { decidingNow, decisionPlaces, modelsInFlight } from "./in-flight.js";
+import { driverPin } from "./graph-view.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -288,7 +289,7 @@ import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
-import { redacted } from "./key-refusal.js";
+import { redacted, redactedOutput } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
 
 export const CONTRACT = "agentrun.v2/0";
@@ -2968,8 +2969,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // from its journal, which keeps what the run said whole.
     timelineRows: (forStore, runId, context, calls) => servedTimelineRows(servedTimelineDeps, forStore, runId, context, calls),
     runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf())),
-    // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal.
-    inFlight: async (forStore, runId, context) => modelsInFlight(await runEntries(forStore, runId, context)),
+    // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
+    // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
+    // The path is the run's own words (a route's branch names): one the run's cut would change is not given.
+    inFlight: async (forStore, runId, context) => {
+      const entries = await runEntries(forStore, runId, context);
+      if (!decidingNow(entries)) return modelsInFlight(entries);
+      const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
+      return modelsInFlight(entries, cut === "unreadable" ? undefined : new Map([...decisionPlaces(pin)].filter(([, at]) => redactedOutput(at, cut.values) === at)));
+    },
   });
   /** `text`, a person's words written into run `runId`, cut of `handed` and of what the run holds now, read inside runWrite:
    *  a message (sendMessage, and a trigger's message_run) and an approval's note (answerApproval). A seal that doesn't
@@ -4314,7 +4322,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
     // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Asked
     // with no tools list: its run binds every tool its call nodes name whether `tools` lists it or not (tools.ts
-    // grantedTools), so a call node's unlisted tool is validate's hint, never a reason to refuse a runnable workflow.
+    // grantedTools), so a call node's unlisted tool is validate's warning (TOOL_NOT_LISTED), never a reason to refuse a
+    // runnable workflow.
     if (revision.kind === "workflow") {
       const { workflowIssues } = await import("./workflow-run.js");
       const { issues } = await workflowIssues(body.workflow);
@@ -4364,8 +4373,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return noBoxRefusal(toolsUnnamed ? undefined : body.tools ?? [], boxOffers, toolOf, await runnerShellNow(), asker);
   }
 
-  /** An agentic `revision`'s monid pin (monid.ts pinMonid) and a warning per endpoint priced by usage; a grant that
-   *  cannot be pinned refuses the save (422). Undefined when it grants none. */
+  /** An agentic `revision`'s monid pin (monid.ts pinMonid), a warning per endpoint priced by usage and one per endpoint
+   *  the built-in web tools granted beside it already cover; a grant that cannot be pinned refuses the save (422).
+   *  Undefined when it grants none. */
   async function monidPinOf(revision: NewRevision, previous?: RevisionRow | null): Promise<{ monid: MonidPinBody; warnings: InputIssue[] } | undefined> {
     if (revision.kind !== "agentic") return undefined;
     const tools = (revision.body as AgenticBody).tools ?? [];
@@ -4374,7 +4384,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // The key as the server reads it (env: what it was started with, its handed secrets and its saved keys).
     const pinned = await pinMonid(tools, { key: env[MONID_KEY_ENV]?.trim(), fetch: send ?? (async () => { throw new Error("no fake of monid's API under faux"); }), signal: stopping.signal, shared: monidShared, ...(before ? { previous: before } : {}) });
     if (pinned && "refused" in pinned) throw invalid(pinned.refused.map(({ tool, message }) => ({ field: tools.includes(tool) ? `definition.tools[${tools.indexOf(tool)}]` : "definition.tools", reason: "not_an_option", message })));
-    return pinned && { monid: pinned.pin, warnings: pinned.warnings.map(({ tool, message }) => ({ field: `definition.tools[${tools.indexOf(tool)}]`, reason: PRICED_BY_USAGE, message })) };
+    return pinned && { monid: pinned.pin, warnings: pinned.warnings.map(({ tool, reason, message }) => ({ field: `definition.tools[${tools.indexOf(tool)}]`, reason, message })) };
   }
 
   /** The tools an agentic definition that names none is given where it runs (`place`): in a box, the box's shell tools

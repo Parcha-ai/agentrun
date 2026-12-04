@@ -282,14 +282,16 @@ export class FolderSync {
 	 * puts (a new directory's whole tree as one tar.pull, other files by files.read up to MAX_CHUNK_BYTES, a tar.pull of the
 	 * file above it), then empty directories, then, once every put has landed, deletes (deepest first), then the meta when
 	 * it differs from the last written. An entry of the manifest advances only once its write answered; what failed is
-	 * sent again at the next sync, and the sync fails in words naming it.
+	 * sent again at the next sync, and the sync fails in words naming it. `listed`: told how many entries the computer's
+	 * listing gave, once it answered (a step mark's count).
 	 */
-	async sync(options: { signal?: AbortSignal } = {}): Promise<Result<SyncCounts>> {
+	async sync(options: { signal?: AbortSignal; listed?: (entries: number) => void } = {}): Promise<Result<SyncCounts>> {
 		const { signal } = options;
 		const at = this.#now();
 		const listed = await this.#list(signal);
 		if (!listed.ok) return listed;
 		const listing = listed.value;
+		options.listed?.(listing.size);
 		const manifest = this.#manifest;
 		const counts: SyncCounts = { put: 0, mkdir: 0, removed: 0, meta: false };
 		const failures: { code: ComputerErrorCode; words: string }[] = [];

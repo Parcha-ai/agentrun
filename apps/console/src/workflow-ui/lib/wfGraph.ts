@@ -5,7 +5,7 @@
 // web badges; a map's items as a grid of cells, one per item, each in its state; a decision's verdict on its card; and
 // the selected node or item. Every label, branch name and value is data from a workflow document or a run: it reaches the
 // drawing only as text nodes, and every attribute is a number, a fixed word or a node's path.
-import { mcpCallTool } from "./mcp";
+import { mcpCallTool } from "./mcpTool";
 import { kindWithModel, ranOnWords } from "./nodeModel";
 import type { NodeMeta } from "./workflowDoc";
 

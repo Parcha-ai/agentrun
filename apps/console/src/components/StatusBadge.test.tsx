@@ -6,7 +6,7 @@ import { RunHeader } from "./RunHeader";
 import { RunsList } from "./RunsList";
 import { StatusBadge } from "./StatusBadge";
 import { failedWith, recorded, runFixture } from "@/fixtures";
-import { verdictOf, type RunGraph } from "@/lib/runGraph";
+import { verdictOf, type RunGraph } from "@/workflow-ui/lib/runGraph";
 import type { Run } from "@/lib/v2";
 import { NO_MESSAGES } from "@/lib/runState";
 import { NO_ANSWER } from "@/lib/viewing";

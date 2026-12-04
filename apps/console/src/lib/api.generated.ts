@@ -809,7 +809,7 @@ export interface components {
   Id: string;
   InputIssue: {
     field: string;
-    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
+    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "built_in_web" | "not_granted" | "fallback_metadata";
     expected?: string;
     message: string;
     fix?: string;
@@ -1613,6 +1613,7 @@ export interface components {
       started_at: string | null;
       tool_use_id?: string;
       for_tool?: string;
+      execution_path?: string;
       input_tokens_max?: number;
     }[];
   };
@@ -3933,6 +3934,8 @@ export interface operations {
           cache_write: number;
         };
         unmetered_requests?: number;
+        stopped_requests?: number;
+        stopped_usd?: number;
         not_metered_calls?: number;
         resource?: "vcpu" | "memory" | "gpu" | "disk";
         gpu_type?: string | null;

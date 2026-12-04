@@ -1046,6 +1046,19 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
     },
     /** A request `admitDecision` admitted is no longer in flight. */
     decisionSettled() { settled(); },
+    /** Work the host does for a running step outside the driver's records (a model node's request to its model), in
+     *  flight until the returned release: a pause waits for it, as for an effect, and is taken once it is released. A stop
+     *  already taken refuses it. Released once; a second release does nothing. */
+    hold(): () => void {
+      guard();
+      inFlight += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        settled();
+      };
+    },
     /** A decision request's one outcome, with its spend (null when unknown), in the driver's next commit, together with
      *  whatever `alongside` records (the answer's spend, a route's decision): no commit holds the one without the other.
      *  It never applies a stop: a request the run asked ends whatever stops the run. */

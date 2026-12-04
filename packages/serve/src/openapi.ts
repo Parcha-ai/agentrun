@@ -51,7 +51,7 @@ import { PLACE_MODES } from "./place.js";
 import { TOOL_FIELDS, TOOL_KEYS, UNREADABLE } from "./tool-keys.js";
 import { MAX_KEY as MAX_RUN_KEY } from "./run-keys.js";
 import { MCP_AUTH_TYPES } from "./mcp-probe.js";
-import { CATALOG_KEY_PATTERN, MCP_SERVER_NAME } from "./tool-names.js";
+import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME, MONID_WEB } from "./tool-names.js";
 import { MAX_PRIVATE_HOSTS } from "./mcp-private-hosts.js";
 import { COMPOSIO_KEY_ENVS, COMPOSIO_ORIGIN } from "./composio-made.js";
 import { COMPOSIO_AUTH_CONFIG_ID, COMPOSIO_USER_ID } from "./composio-preset.js";
@@ -491,6 +491,8 @@ const RUN_USAGE_LINE = {
     requests: { type: "integer", minimum: 0, description: "On `tokens`: the model requests booked." },
     tokens: closed({ input: { type: "integer", minimum: 0, description: "Input not read from cache." }, output: { type: "integer", minimum: 0 }, cache_read: { type: "integer", minimum: 0 }, cache_write: { type: "integer", minimum: 0 } }, "On `tokens`: `quantity` by kind."),
     unmetered_requests: { type: "integer", minimum: 0, description: "On `tokens`: requests that reported no tokens (booked with no usage, or sent and never answered), in no token count." },
+    stopped_requests: { type: "integer", minimum: 1, description: "On `tokens`: of `requests`, those this server stopped part way (a person's cancel or stop, the run's cap). Each is billed at an estimate at its price (its input, its output so far, a 1,024-token allowance for the stop and the reasoning budget it had not streamed), never past what was held for it, or at that hold, the most it can have cost: the provider bills a request it was streaming when the stop cut it, and on some routes a gateway's meter keeps no usage for it. Absent with none." },
+    stopped_usd: { type: "number", minimum: 0, description: "On `tokens`: the sum of the `stopped_requests`' figures, in `usd`." },
     not_metered_calls: { type: "integer", minimum: 1, description: "On `tools`: calls with no price set (an MCP tool its owner set none for), as GET /usage counts them. They ran outside the run's cost and its cap, so they are in neither `quantity` nor `usd`: a line of such calls alone has `quantity` 0 and `usd` 0." },
     resource: { enum: ["vcpu", "memory", "gpu", "disk"], description: "On `compute_time`: the resource the line counts." },
     gpu_type: { type: ["string", "null"], description: "On `compute_time` for `gpu`: the provider's own name for the GPU type. Null on the other resources." },
@@ -614,7 +616,8 @@ const RUN_TRACE = {
     dropped: { type: "integer", description: "Spans left out past the 2,000 one read serves: the run's first 2,000 are served." },
   },
 };
-/** POST /workflows/validate's answer: the DSL's validateWorkflow (code not run), and what a save would refuse. */
+/** POST /workflows/validate's answer: as issues, what a save would refuse (the DSL's validateWorkflow, code not run); as
+ *  warnings, the DSL's and a call node's tool the revision's tools do not list, which a save takes. */
 const VALIDATED = {
   type: "object", additionalProperties: false, required: ["ok", "issues", "warnings"],
   properties: {
@@ -2962,7 +2965,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workflows/validate": {
     post: {
       operationId: "validateWorkflow", tags: ["agents"], summary: "Check a workflow definition without saving it",
-      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, a call node's tool the revision does not list, what the durable runner refuses before any step), each with its JSON Pointer path, and the DSL's warnings. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
+      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["workflow"], properties: { workflow: { type: "object" }, tools: { type: "array", items: { type: "string" } } } } } } },
       responses: { "200": json(VALIDATED, "The workflow's issues and warnings; ok when it has no issue."), ...errors(400, 401, 415, 422, 429, 500) },
     },
@@ -4530,7 +4533,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "launchhook/1",
     },
   },
-  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts).
+  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts); inflight/2: where a decision in flight is asked.
   TimelinePage: {
     in_flight: {
       type: "array",
@@ -4539,10 +4542,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         type: "object", additionalProperties: false, required: ["kind", "name", "started_at"],
         properties: {
           kind: { enum: ["model", "tool"], description: "A model request, or a tool call." },
-          name: { type: "string", description: "The model, by the id its request names (`inkling-2-mini`), or the tool." },
+          name: { type: "string", description: "The model, by the id its request names (`inkling-2-mini`), the tool, or `decision` for a workflow decision's request (its booking names the decision, not a model)." },
           started_at: { type: ["string", "null"], format: "date-time", description: "When it was sent; null for a model request recorded before requests were stamped." },
           tool_use_id: { type: "string", description: "A tool call's id, as its `tool_use` row carries it." },
           for_tool: { type: "string", description: "A tool's own model request (a web search's, a learned workflow's), which runs inside that tool's call." },
+          execution_path: { type: "string", description: "A workflow decision's: the execution path the run keeps its request at, its node's (`/root/steps/0/items/1/body`, the node of a map's second item), or for a loop's `until` the loop's own. The run's graph's node for that path (each item's or iteration's index dropped) is what it decides. Absent when the run's saved progress does not say, or the path holds a value the run's cut would change.", "x-agentrun-serve": "inflight/2" },
           input_tokens_max: { type: "integer", minimum: 0, description: "A model request's input, at most, as it was admitted." },
         },
       },
@@ -5670,6 +5674,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     issueReason.enum = [...issueReason.enum, PRICED_BY_USAGE];
     fields.push(`InputIssue.reason.${PRICED_BY_USAGE}`);
   }
+  // A save's warning for each monid endpoint the built-in web_search or web_fetch granted beside it already covers
+  // (tool-names.ts builtInWebWords).
+  if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(BUILT_IN_WEB_REASON)) {
+    issueReason.enum = [...issueReason.enum, BUILT_IN_WEB_REASON];
+    fields.push(`InputIssue.reason.${BUILT_IN_WEB_REASON}`);
+  }
   // template-plan/2: an apply's warning, and its plan's, for MCP tools of its package it leaves ungranted (server.ts prepareApply).
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(NOT_GRANTED)) {
     issueReason.enum = [...issueReason.enum, NOT_GRANTED];
@@ -5807,6 +5817,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     unsupported,
     not_served: notServed,
     contract_servers: doc.servers,
+    // The monid providers and endpoints a `built_in_web` warning names, with the built-in tool each does the work of
+    // (tool-names.ts MONID_WEB): a host that grants monid endpoints by name reads which ones a run with that tool on is
+    // not offered.
+    monid_web: MONID_WEB as unknown as Json,
   };
   // This document is read from the server it describes, wherever it is published: a client generated from it calls
   // that server, not the first of the contract's.

@@ -72,6 +72,19 @@ test("a monid endpoint and a provider's wildcard are settings keys of a well-for
   for (const name of ["monid:Apollo/*", "monid.run", "monid:apollo"]) assert.equal(set(name), false, name);
 });
 
+test("builtInWebWords: a monid endpoint MONID_WEB covers, granted beside the built-in tool that does its work, is warned of; a data endpoint, or one beside only the other tool, is not", async () => {
+  const { builtInWebWords } = await import("../dist/tool-names.js");
+  assert.equal(builtInWebWords("monid:exa/answer", ["web_search", "monid:exa/answer"]), "monid:exa/answer searches the web; web_search is built in, so the agent doesn't need it.");
+  assert.equal(builtInWebWords("monid:keenable/v1/search", ["web_search", "web_fetch"]), "monid:keenable/v1/search searches the web; web_search is built in, so the agent doesn't need it.");
+  assert.equal(builtInWebWords("monid:dataforseo/onpage/content-parsing", ["web_fetch"]), "monid:dataforseo/onpage/content-parsing reads web pages; web_fetch is built in, so the agent doesn't need it.");
+  assert.equal(builtInWebWords("monid:exa/*", ["web_search"]), "monid:exa/* grants exa's endpoints other than exa/contents, which search the web or read its pages; web_search is built in, so the agent doesn't need them.");
+  assert.equal(builtInWebWords("monid:exa/*", ["web_fetch"]), "monid:exa/* grants exa/contents, which reads web pages; web_fetch is built in, so the agent doesn't need it.", "beside web_fetch alone, only the page read is named");
+  assert.equal(builtInWebWords("monid:dataforseo/*", ["web_search", "web_fetch"]), "monid:dataforseo/* grants dataforseo/onpage/content-parsing and dataforseo/serp/google-organic, which search the web or read its pages; web_search and web_fetch are built in, so the agent doesn't need them.");
+  assert.equal(builtInWebWords("monid:exa/search", ["web_fetch", "monid:exa/search"]), undefined, "beside web_fetch alone a search is kept, so the save says nothing");
+  assert.equal(builtInWebWords("monid:exa/answer", ["read", "monid:exa/answer"]), undefined, "neither built-in web tool granted");
+  for (const data of ["monid:apollo/people/match", "monid:apollo/news_articles/search", "monid:apollo/*", "monid:browseruse/agent/run", "monid:dataforseo/onpage/instant-pages"]) assert.equal(builtInWebWords(data, ["web_search", "web_fetch"]), undefined, data);
+});
+
 test("tool-names.ts imports nothing, so the console bundles the grammar without the server", () => {
   const source = readFileSync(new URL("../src/tool-names.ts", import.meta.url), "utf8");
   const { importedFiles, referencedFiles, typeReferenceDirectives } = ts.preProcessFile(source, true, true);
