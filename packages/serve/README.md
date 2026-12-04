@@ -4044,13 +4044,15 @@ trigger's pause. An event with `opens: false` in a thread with no run is `skippe
 The answer is the firing, with its `conversation` and its `run_id`: at once for an event that reaches a run, `null`
 for one that starts a run until that run has started. A client reads it then from
 `GET /v2/triggers/{trigger_id}/firings/{firing_key}`, the one firing by its key, readable with a token and scoped to the
-workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active, and
-past it a thread's first event waits due, as does an event that would open a completed run again. A thread's later
+workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active (a
+thread's run counts once while it works, a completed one a later event opened again included), and past it a thread's
+first event waits due, as does an event that would open a completed run again. A thread's later
 events received while its first still waits (due, or handed to the launch hook's host, which has not started its run)
 wait behind it and reach the run it starts. If the first ends with no run (it failed, or its host released it), the
 next waiting event that opens starts the thread's run in its place, and one that does not is `skipped`. The trigger
 keeps a thread 30 days after its last event, and its 1,000 latest threads: past either, the thread's next event that
-opens starts a new run. A trigger moved to another agent forgets its threads.
+opens starts a new run. A trigger moved to another agent forgets its threads in the write that moves it: an event
+already on its way to a thread's run is read again, and never reaches a run of the agent it left.
 
 `GET /v2/triggers/{trigger_id}/conversations/{key}` reads a thread as the trigger does: `{key, state, run_id, last_at}`,
 `state` being `none` (no run to reach), `opening` (its first event has not started its run yet) or `open` (`run_id`

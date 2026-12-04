@@ -172,11 +172,19 @@ const TRIGGER_COLUMNS = "id, agent_id, name, enabled, source, target, next_at, l
 const FINAL = FINAL_STATES.map((state) => `'${state}'`).join(", ");
 /** Firing `f` (the alias) is one its launch hook's host took with no run yet, inside its start window: its startBy, kept in
  *  retry_at, not passed at the `?` it binds (the triggers' clock). It holds its trigger's room as a run in progress
- *  (activeKeys, waiting's free, held) and stays in the history (prune). */
+ *  (roomTaken, waiting's free, held) and stays in the history (prune). */
 const holdsRoom = (f: string): string => `(${f}.status = 'sent' AND ${f}.run_id IS NULL AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
-/** Firing `f` is one of its trigger's runs in progress: started with run `r` (the alias of its LEFT JOINed run) not ended,
- *  or holding the room (holdsRoom, its one `?`). */
-const inProgress = (f: string, r: string): string => `((${f}.status = 'started' AND ${r}.state NOT IN (${FINAL})) OR ${holdsRoom(f)})`;
+/** Run `r` (the alias) is one of trigger `t`'s runs in progress (`t` an expression naming its id, written twice): not
+ *  final, and named by one of its firings, started with it or sent to it (a conversation's follow-up that opened it
+ *  again), or by one of its conversations (which outlives its firings in the history while its run works:
+ *  pruneConversations). A condition on the run's own row, so a run reached several ways is one run. */
+const roomRun = (r: string, t: string): string => `(${r}.state NOT IN (${FINAL}) AND ${r}.id IN (
+  SELECT run_id FROM trigger_firings WHERE trigger_id = ${t} AND status IN ('started', 'sent') AND run_id IS NOT NULL
+  UNION SELECT run_id FROM trigger_conversations WHERE trigger_id = ${t} AND run_id IS NOT NULL))`;
+/** Firing `f` (the alias, with a trailing dot, or "" for an unaliased table) names a run in progress, started with it or
+ *  sent to it: what roomRun counts the trigger's room by, so no prune of the history drops it while its run works (a
+ *  moved trigger's conversation is gone, and its follow-up's firing alone still counts the run it opened again). */
+const namesWorkingRun = (f: string): string => `(${f}status IN ('started', 'sent') AND ${f}run_id IN (SELECT id FROM runs WHERE state NOT IN (${FINAL})))`;
 /** An ended run, not imported, whose stored cost is unknown: null with no bound beside it (cost_upper_bound 0, never NULL).
  *  What Runs.healCost writes over and Runs.costUnknown lists. */
 const COST_UNKNOWN = `cost_usd IS NULL AND cost_upper_bound = 0 AND state IN (${FINAL}) AND imported_from IS NULL AND ended_at IS NOT NULL`;
@@ -1332,7 +1340,14 @@ class SqliteStore implements Store {
           // trigger's row is written, in the agent-then-trigger order its archive and its removal take.
           const to = patch.agentId ?? (await tx.get<{ agent_id: string }>("SELECT agent_id FROM triggers WHERE id = ?", id))?.agent_id;
           if (to !== undefined && (patch.agentId !== undefined || patch.enabled === true)) await refuseDeleting(tx, to);
+          // An agent named: the one it has, read under its row's lock, so a conversation's write (record, claim, message,
+          // reopen, a start's link), which takes that lock first, lands before this move or reads it after.
+          if (patch.agentId !== undefined) await d.lockRow(tx, "triggers", "id", id);
+          const from = patch.agentId === undefined ? undefined : (await tx.get<{ agent_id: string }>("SELECT agent_id FROM triggers WHERE id = ?", id))?.agent_id;
           const changed = await tx.get<TriggerRecord>(`UPDATE triggers SET ${set} WHERE id = ?${unchanged} RETURNING ${TRIGGER_COLUMNS}`, ...params, id, ...since);
+          // Moved to another agent: its conversations' runs are the agent's it left, so they go in this write. Its next
+          // event that opens starts a run of the agent it moved to.
+          if (changed && from !== undefined && from !== changed.agent_id) await tx.run("DELETE FROM trigger_conversations WHERE trigger_id = ?", id);
           // Never left on for an archived agent (turned on, or moved there on): the whole update is undone.
           if (changed?.enabled === 1) await refuseArchived(tx, changed.agent_id);
           // Scope rows only while it is on: turned off, it holds none; given scopes, they are its rows now.
@@ -1452,12 +1467,13 @@ class SqliteStore implements Store {
         }),
       pending: async () =>
         (await db.all<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0)) ORDER BY at, ${d.firingOrder}`)).map(firingOf),
-      message: async ({ triggerId, key }, runId, command, bound) => {
+      message: async ({ triggerId, key, conversation }, runId, command, bound) => {
         const sent = await db.transaction(async (tx) => {
           const at = now();
           await d.lockRow(tx, "triggers", "id", triggerId);
           const firing = await tx.get<{ status: string }>("SELECT status FROM trigger_firings WHERE trigger_id = ? AND key = ?", triggerId, key);
           if (!firing || firing.status !== "due") return undefined;
+          if (conversation !== undefined) await refuseConversationMoved(tx, triggerId, conversation, runId);
           const waiting = (await tx.get<{ n: number }>(
             `SELECT COUNT(*) AS n FROM commands WHERE run_id = ? AND taken_at IS NULL AND ${d.jsonText(readableJson(d, "body"), ["origin", "trigger_id"])} = ?`, runId, triggerId,
           ))!.n;
@@ -1481,18 +1497,29 @@ class SqliteStore implements Store {
       waiting: async (clockNow) =>
         (await db.all<FiringRecord & { free: number | boolean }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
-             (t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM trigger_firings s LEFT JOIN runs r ON r.id = s.run_id
-               WHERE s.trigger_id = f.trigger_id AND ${inProgress("s", "r")}) < t.max_active_runs) AS free
+             (t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
+               + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")}) < t.max_active_runs) AS free
            FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id
            WHERE f.status = 'due' AND f.waits_on IS NOT NULL ORDER BY f.at, f.${d.firingOrder}`,
           clockNow,
         // A comparison reads 1 on SQLite and true on Postgres.
         )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true })),
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
-      activeKeys: async (triggerId, clockNow) =>
-        (await db.all<{ key: string }>(
-          `SELECT f.key FROM trigger_firings f LEFT JOIN runs r ON r.id = f.run_id WHERE f.trigger_id = ? AND ${inProgress("f", "r")}`, triggerId, clockNow,
-        )).map((r) => r.key),
+      roomTaken: async (triggerId, clockNow) => {
+        // Each run in progress (roomRun), with the trigger's firings that name it; then each held firing, by its key.
+        const rows = await db.all<{ id: string; key: string | null }>(
+          `SELECT r.id AS id, s.key AS key FROM runs r LEFT JOIN trigger_firings s ON s.trigger_id = ? AND s.run_id = r.id WHERE ${roomRun("r", "?")}
+           UNION ALL SELECT f.key AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")}`,
+          triggerId, triggerId, triggerId, triggerId, clockNow,
+        );
+        const taken = new Map<string, string[]>();
+        for (const { id, key } of rows) {
+          const keys = taken.get(id) ?? [];
+          if (key !== null) keys.push(key);
+          taken.set(id, keys);
+        }
+        return [...taken].map(([id, keys]) => ({ id, keys }));
+      },
       held: async (triggerId, clockNow) =>
         (await db.get<{ key: string }>(
           `SELECT f.key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")} ORDER BY f.at DESC, f.${d.firingOrder} DESC LIMIT 1`, triggerId, clockNow,
@@ -1501,13 +1528,13 @@ class SqliteStore implements Store {
         db.transaction(async (tx) => {
           const at = now();
           await d.lockRow(tx, "triggers", "id", triggerId);
-          // Past the newest `history` shown firings: never a due one, a failure not yet told, a started one whose run has
-          // not ended, or a sent one its host may still start (holdsRoom). The rest leave the history: kept for their
-          // key's day when a sender's key names them, else gone.
+          // Past the newest `history` shown firings: never a due one, a failure not yet told, one naming a run that has not
+          // ended (namesWorkingRun), or a sent one its host may still start (holdsRoom). The rest leave the history: kept
+          // for their key's day when a sender's key names them, else gone.
           const old = await tx.all<{ key: string; by: string | null }>(
-            `SELECT f.key, f.by FROM trigger_firings f LEFT JOIN runs r ON r.id = f.run_id
+            `SELECT f.key, f.by FROM trigger_firings f
              WHERE f.trigger_id = ? AND f.shown = 1 AND f.status != 'due' AND NOT (f.status = 'failed' AND (f.notified IS NULL OR f.notified = 0))
-               AND NOT (f.status = 'started' AND r.id IS NOT NULL AND r.state NOT IN (${FINAL}))
+               AND NOT ${namesWorkingRun("f.")}
                AND NOT ${holdsRoom("f")}
                AND f.key NOT IN (SELECT key FROM trigger_firings WHERE trigger_id = ? AND shown = 1 ORDER BY at DESC, ${d.firingOrder} DESC LIMIT ?)`,
             triggerId, clockNow, triggerId, history,
@@ -1517,16 +1544,14 @@ class SqliteStore implements Store {
             else await tx.run("DELETE FROM trigger_firings WHERE trigger_id = ? AND key = ?", triggerId, key);
           }
           await tx.run(
-            `DELETE FROM trigger_firings WHERE trigger_id = ? AND shown = 0 AND at < ? AND status != 'due'
-               AND NOT (status = 'started' AND run_id IN (SELECT id FROM runs WHERE state NOT IN (${FINAL})))`,
+            `DELETE FROM trigger_firings WHERE trigger_id = ? AND shown = 0 AND at < ? AND status != 'due' AND NOT ${namesWorkingRun("")}`,
             triggerId, at - dayMs,
           );
           if (kept === undefined) return 0;
-          // Past `kept` keys for the day, the oldest go first (a key's row, not its run: a started one's run has ended).
+          // Past `kept` keys for the day, the oldest go first (a key's row, not its run: the run it names has ended).
           return tx.runCounted(
             `DELETE FROM trigger_firings WHERE trigger_id = ? AND key IN (
-               SELECT key FROM trigger_firings WHERE trigger_id = ? AND shown = 0 AND status != 'due'
-                 AND NOT (status = 'started' AND run_id IN (SELECT id FROM runs WHERE state NOT IN (${FINAL})))
+               SELECT key FROM trigger_firings WHERE trigger_id = ? AND shown = 0 AND status != 'due' AND NOT ${namesWorkingRun("")}
                ORDER BY at DESC, ${d.firingOrder} DESC ${d.limitAll} OFFSET ?)`,
             triggerId, triggerId, kept,
           );
@@ -1552,12 +1577,13 @@ class SqliteStore implements Store {
           return claimConversation(tx, triggerId, claim);
         }),
       // One statement: every conversation of the trigger last written before `keptMs` ago, and every one past its newest
-      // `kept`, go together.
+      // `kept`, go together; never one whose run is in progress, which holds the trigger's room by it (roomRun).
       pruneConversations: async (triggerId, { keptMs, kept, now: clockNow }) =>
         db.transaction(async (tx) =>
           tx.runCounted(
             `DELETE FROM trigger_conversations WHERE trigger_id = ? AND (last_at < ? OR key NOT IN (
-               SELECT key FROM trigger_conversations WHERE trigger_id = ? ORDER BY last_at DESC, key DESC LIMIT ?))`,
+               SELECT key FROM trigger_conversations WHERE trigger_id = ? ORDER BY last_at DESC, key DESC LIMIT ?))
+               AND NOT (run_id IS NOT NULL AND run_id IN (SELECT id FROM runs WHERE state NOT IN (${FINAL})))`,
             triggerId, (clockNow ?? now()) - keptMs, triggerId, kept,
           ),
         ),
@@ -1627,12 +1653,22 @@ class SqliteStore implements Store {
       const parsed: unknown = typeof attrs === "string" ? JSON.parse(attrs) : attrs;
       const conversation = parsed !== null && typeof parsed === "object" ? (parsed as { conversation?: unknown }).conversation : undefined;
       if (typeof conversation !== "string") return;
+      // Only a run of the trigger's agent as it is now: a start that read the trigger before its move (a host's) never
+      // makes a run of the agent it left the conversation's.
       await tx.run(
-        `INSERT INTO trigger_conversations (trigger_id, key, run_id, opener, created_at, last_at) VALUES (?, ?, ?, NULL, ?, ?)
+        `INSERT INTO trigger_conversations (trigger_id, key, run_id, opener, created_at, last_at)
+         SELECT t.id, ?, r.id, NULL, ?, ? FROM triggers t JOIN runs r ON r.agent_id = t.agent_id WHERE t.id = ? AND r.id = ?
          ON CONFLICT (trigger_id, key) DO UPDATE SET run_id = excluded.run_id, opener = NULL
          WHERE trigger_conversations.opener IS NULL OR trigger_conversations.opener = ?`,
-        triggerId, conversation, runId, at, at, key,
+        conversation, at, at, triggerId, runId, key,
       );
+    };
+
+    /** Conversation `conversation` of trigger `triggerId` reaching run `runId` (its row names the run, no opener), read
+     *  under the trigger's row lock (the caller's): else ConversationMoved, which writes nothing (MessageFiring). */
+    const refuseConversationMoved = async (tx: Tx, triggerId: string, conversation: string, runId: string): Promise<void> => {
+      const row = await tx.get<{ run_id: string }>("SELECT run_id FROM trigger_conversations WHERE trigger_id = ? AND key = ? AND run_id = ? AND opener IS NULL", triggerId, conversation, runId);
+      if (!row) throw new ConversationMoved(triggerId, conversation);
     };
 
     /** Conversation `claim.key` of trigger `triggerId`, under the trigger's row lock (the caller's): whether its row is as
@@ -2040,6 +2076,8 @@ class SqliteStore implements Store {
           // A conversation's firing: its trigger's row after the agent's (as triggers.fire and a trigger's update take
           // them) and before the run's (as store.triggers.message takes them), so no two writes wait on each other.
           if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
+          // A follow-up's conversation still reaching this run, read under that lock: a trigger moved since forgot it.
+          if (firing?.conversation !== undefined) await refuseConversationMoved(tx, firing.triggerId, firing.conversation, runId);
           // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
           // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
           const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
