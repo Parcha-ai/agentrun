@@ -11,7 +11,8 @@ import { readFileSync } from "node:fs";
 const BRIDGE_ENV = "AGENTRUN_PANE_BRIDGE";
 const BRIDGE_TOKEN_ENV = "AGENTRUN_PANE_BRIDGE_TOKEN_FILE";
 /** The CLI's own working directory on the runner, the workspace's stand-in there: a command run in it, or a folder under
- *  it, runs in the same folder under /workspace. */
+ *  it, runs in the same folder under /workspace. claude-attach.ts sets it (its RUNNER_CWD_ENV, the same name: nothing in
+ *  src/ imports this file, which the packed bundle keeps whole as an entry of its own). */
 export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
 const BOX_CWD = "/workspace";
 
