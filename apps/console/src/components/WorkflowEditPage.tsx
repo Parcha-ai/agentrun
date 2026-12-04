@@ -11,6 +11,7 @@ import type { Upload } from "@/lib/uploads";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
 import { isWorkflow, workflowsHash } from "@/lib/workflowSection";
+import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 
 /** What the node panel beside the editor is given: the workflow's text as it stands (unsaved edits too), a way to write
@@ -28,7 +29,7 @@ const problemOf = (e: unknown): SaveProblem => (e instanceof ClientError ? saveE
  *  save another tab made first is refused, not overwritten). Run starts the saved revision; with unsaved edits it waits
  *  for Save. What this page does not edit (name, description, tools) is the agent's own settings, linked. `nodePanel`:
  *  the side slot where the node property form mounts. */
-export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }: { v2: Client; agentId: string; go: (hash: string) => void; upload?: Upload; limits?: UploadLimits; nodePanel?: (ctx: NodePanelContext) => ReactNode }) {
+export function WorkflowEditPage({ v2, agentId, go, upload, limits, capabilities, nodePanel }: { v2: Client; agentId: string; go: (hash: string) => void; upload?: Upload; limits?: UploadLimits; capabilities?: NodeFormOptions["capabilities"]; nodePanel?: (ctx: NodePanelContext) => ReactNode }) {
   const [agent, setAgent] = useState<Agent | null>(null);
   const [etag, setEtag] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -39,6 +40,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
   const [saved, setSaved] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [tries, setTries] = useState(0);
+  const nodeFormOptions = useMemo<NodeFormOptions | undefined>(() => (capabilities ? { capabilities } : undefined), [capabilities]);
   const shown = useRef(true);
   useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
   useEffect(() => {
@@ -119,7 +121,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
         <div className="flex min-h-0 flex-col gap-4 2xl:flex-row">
           <div className="min-w-0 flex-1">
             <WorkflowEditor text={text} onText={onText} base={agent.definition.workflow} baseLabel={`revision ${agent.revisions}, the saved one`}
-              serverIssues={issues} validate={v2.validateWorkflow} tools={agent.definition.tools} />
+              serverIssues={issues} validate={v2.validateWorkflow} tools={agent.definition.tools} nodeFormOptions={nodeFormOptions} />
           </div>
           {/* The node property form's slot: NodeForm mounts here, beside the canvas and the JSON. */}
           {nodePanel && <aside data-slot="node-form" aria-label="Node properties" className="min-w-0 border bg-card p-4 2xl:w-96 2xl:shrink-0">{nodePanel({ text, onText, workflow })}</aside>}

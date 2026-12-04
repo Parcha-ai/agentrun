@@ -1040,7 +1040,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
           </section>
         : where.section === "workflows"
         // Demo mode's picked files stay in this page (demoUpload), as on an agent's page.
-        ? <WorkflowsSection key={where.workflow === undefined ? "list" : where.workflow === null ? "new" : `edit:${where.workflow}`} v2={v2} go={go} workflow={where.workflow} limits={caps?.limits} {...(demo ? { upload: demoUpload } : {})} />
+        ? <WorkflowsSection key={where.workflow === undefined ? "list" : where.workflow === null ? "new" : `edit:${where.workflow}`} v2={v2} go={go} workflow={where.workflow} limits={caps?.limits} capabilities={caps ?? undefined} {...(demo ? { upload: demoUpload } : {})} />
         : where.section === "agents"
         ? where.observation ? <ObservedSessionPage v2={v2} sessionId={where.observation} go={go} /> : where.nativeConnect ? <NativeConnections v2={v2} initialSource={where.connectionSource} />
           : where.agent === undefined ? <AgentsPage key={refreshed} v2={v2} archived={!!where.archived} go={go} learning={learningCap} />

@@ -52,3 +52,30 @@ it("offers Workflows in the navigation, which opens the list of the server's wor
   expect(list()?.textContent).toContain("KYB check");
   expect(list()?.textContent).not.toContain("Support triage");
 });
+
+it("hands the server's capabilities to the workflow editor's node form", async () => {
+  const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+  const workflow = { v: 2, name: "kyb", schemas: { Out: { type: "object", properties: {} } }, root: { node: "chain", steps: [{ node: "agent", label: "check", instructions: "Check.", out: "Out", as: "check" }] } };
+  const agent = { ...SERVED_AGENT, agent_id: "kyb-check", kind: "workflow", revision: "r1", revisions: 1, archived_at: null, definition: { version: 1, name: "KYB check", workflow, skills: [], tools: [] } };
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const path = new URL(url, "http://serve.test").pathname;
+    if (path === "/v2/auth/session") return json({ password_set: true, signed_in: true, secrets_writable: true });
+    if (path === "/v2/capabilities") return json({ models: { ready: true }, harnesses: [{ id: "pi", available: true }], tools: [{ name: "web_fetch", available: true, summary: "Fetch a page." }], features: {}, workflows: { node_tools: ["read", "web_fetch"] } });
+    if (path === "/v2/agents") return json({ agents: [agent], next_cursor: null });
+    if (path === "/v2/agents/kyb-check") return json(agent, 200, { etag: "\"kyb-r1\"" });
+    if (path === "/v2/workflows/validate" && init?.method === "POST") return json({ ok: true, issues: [], warnings: [] });
+    if (path === "/v2/runs") return json({ runs: [], next_cursor: null });
+    return json({ error: { code: "not_found", message: path, retryable: false } }, 404);
+  });
+  location.hash = workflowsHash("kyb-check");
+  const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
+  await act(async () => { root!.render(createElement(App)); });
+  const wait = async (ok: () => boolean) => { const end = Date.now() + 4000; while (!ok() && Date.now() < end) await act(async () => { await new Promise((r) => setTimeout(r, 20)); }); };
+  const node = () => host.querySelector<HTMLElement>('[data-node-label="check"]');
+  await wait(() => node() !== null);
+  await act(async () => { node()!.click(); });
+  const tools = () => host.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
+  await wait(() => tools()?.getAttribute("data-choice") === "many");
+  expect(tools(), "the form's tools field").toBeTruthy();
+  expect(tools()!.getAttribute("data-choice")).toBe("many");
+});
