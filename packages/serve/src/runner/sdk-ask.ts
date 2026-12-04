@@ -18,6 +18,7 @@ import { FAUX_ENV } from "../model.js";
 import { sessionProvider } from "../port-models.js";
 import { anthropicModelId, openRouterOnly, providerFor } from "../provider.js";
 import { capModelOf } from "./adapter-run-spec.js";
+import { servedProviderOfHost } from "../model-charger.js";
 import { policyFor } from "./adapters/pi.js";
 import type { RouteCost } from "./model-route.js";
 import { type Redact, requestCut } from "./redact.js";
@@ -57,6 +58,9 @@ export interface AskCap {
   readonly capUsd: number | undefined;
   beside(): Promise<number | null>;
   readonly freeRequests: number;
+  /** On a run with rates (its launch's limits.rates, rateOfLimits), what one of a provider's dollars counts at against
+   *  its cap (RunCapOptions.rateOf). Absent: every charge at its provider's dollars. */
+  readonly rateOf?: (provider: string | undefined) => number;
 }
 
 /** An ask the run's cap refused before it left: nothing of it was sent. Its message is the cap's words; `booked`, what the
@@ -99,6 +103,7 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
         modelOf: (id) => (id === model ? capModel : undefined),
         freeRequests: cap.freeRequests,
         stopped: signal,
+        ...(cap.rateOf ? { rateOf: cap.rateOf, servedBy: servedProviderOfHost } : {}),
       });
       let refused: Refusal | undefined;
       let booked: (() => void) | undefined;

@@ -104,3 +104,46 @@ test("a raise keeps the run's rates and never changes them", { timeout: 120_000 
   const run = (await api("GET", `/runs/${runId}`)).body;
   assert.deepEqual([run.status, run.cost.limits], ["completed", expected], JSON.stringify(run.cost));
 });
+
+/** A store the runner's ledger keeps its row in (settings) and reads the run's raises from (commands): none. */
+function ledgerStore() {
+  const rows = new Map();
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  return {
+    commands: async () => [],
+    settings: {
+      get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),
+      put: async (key, value) => void rows.set(key, structuredClone(value)),
+      putIfAbsent: async (key, value) => (rows.has(key) || rows.set(key, structuredClone(value)), structuredClone(rows.get(key))),
+      replaceIf: async (key, was, value) => (rows.has(key) && same(rows.get(key), was) ? (rows.set(key, structuredClone(value)), true) : false),
+      all: async () => [],
+    },
+  };
+}
+
+test("the runner's own ledger of its paid steps counts each at its provider's rate: daytona's $1.25 at 8 is a $10 cap's whole", async () => {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { rateOfLimits } = await import("../dist/run-limits.js");
+  const rateOf = rateOfLimits({ timeUsd: 0, otherUsd: 10, allowances: [], rates: { anthropic: 2, daytona: 8 } });
+  const step = (id, holdUsd) => ({ id, name: "computer time", holdUsd, basis: "daytona's price", chargedBy: "daytona" });
+  const rated = runnerLedger(ledgerStore(), { runId: "run-rated", epoch: 1 }, 10, () => {}, rateOf).over(undefined);
+  await assert.rejects(rated.admit(step("t#0", 1.26)), /Not sent/, "$1.26 at 8 does not fit $10");
+  await rated.admit(step("t#1", 1.25));
+  await rated.settle("t#1", 1.25);
+  await assert.rejects(rated.admit(step("t#2", 0.001)), /Not sent/, "the cap is spent");
+  // Without rates, the same ledger holds $10 of daytona's time.
+  const plain = runnerLedger(ledgerStore(), { runId: "run-plain", epoch: 1 }, 10).over(undefined);
+  await plain.admit(step("t#1", 1.26));
+});
+
+test("the start check of a harness that shares its output prices its first request at its rate: $1 at 2 cannot pay for agy's $0.55", async (t) => {
+  const { join } = await import("node:path");
+  const { scratch } = await import("./support.mjs");
+  const [{ shareShortOf }, { DATA_ENV }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/files.js")]);
+  const env = { [DATA_ENV]: join(await scratch(t), "agents"), AGENT_MODEL_BASE_URL: "https://gateway.invalid" };
+  const AGY = { model: "gemini-4-neon", instructions: "Answer." };
+  assert.equal(await shareShortOf(env, "agy", AGY, 1), undefined, "without rates $1 pays for it");
+  const short = await shareShortOf(env, "agy", AGY, 1, "", () => 2);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 1, leastUsd: 1.1 }, JSON.stringify(short));
+  assert.equal(await shareShortOf(env, "agy", AGY, 1.2, "", () => 2), undefined, "$1.20 pays for it at 2");
+});

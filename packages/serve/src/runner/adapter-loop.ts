@@ -19,7 +19,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, ToolTask, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, type JobEndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
@@ -2127,6 +2127,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // (runBooking), the spec's once it is known.
         const besideNow = async (): Promise<number | null> => (specNow?.runCap?.beside ? await specNow.runCap.beside() : 0);
         const sessions = Object.assign(journalSessions(harness, withAbortSignal(ledgerAbort.signal, BACKGROUND_CONTEXT), { flush: () => deps.flush(), claim }), { beside: besideNow });
+        // The same sessions as the run's cap reads them, for the readers of the spend it judges beside it (the end past the
+        // cap, a paid call's pause as it lands): on a run with rates (its spec's runCap.rateOf, limits.rates), each charge
+        // at its provider's rate and what was spent beside them at the rate of a charge naming none (the kernel's
+        // ratedSessions, which runCap reads its own booking through). Without rates, `sessions` itself. What is booked and
+        // reported reads `sessions`.
+        const capSessions = {
+          keys: () => sessions.keys(),
+          read: async (key: string) => {
+            const rateOf = specNow?.runCap?.rateOf;
+            const records = await sessions.read(key);
+            return rateOf ? ratedRecords(records, rateOf, specNow?.runCap?.servedBy) : records;
+          },
+          beside: async () => {
+            const rateOf = specNow?.runCap?.rateOf;
+            const usd = await besideNow();
+            return rateOf && typeof usd === "number" ? usd * rateOf(undefined) : usd;
+          },
+        };
         let capBuilt: RunCap | undefined;
         /** What the run keeps back beside a request of its own session while it streams (RunCapOptions.keepBackUsd), set
          *  once the wrap-up's reserve is known (below): a tool call it makes mid-stream finds room for the steps after it. */
@@ -2388,25 +2406,26 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (spec.runCap.capPricing === "expected" && !settled) return undefined;
           const cap = capNow();
           if (cap === undefined) return undefined;
-          // What was spent beside the run on its behalf counts as its other sessions' spend does.
-          const beside = await besideNow();
+          // What was spent beside the run on its behalf counts as its other sessions' spend does. On a run with rates, every
+          // figure at its provider's rate (capSessions), as the cap counts it.
+          const beside = await capSessions.beside();
           if (beside === null) return undefined;
           let others = beside;
           const absorbed = absorbedProviders(process.env);
-          for (const key of await sessions.keys()) {
+          for (const key of await capSessions.keys()) {
             if (key === spec.session.key) continue;
-            const read = sessionSpendOf(withoutAbsorbed(await sessions.read(key), absorbed));
+            const read = sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed));
             const spent = settled ? read.chargedUsd : read.spentUsd;
             if (spent === null) return undefined;
             others += spent;
           }
           if (settled) {
-            const own = sessionSpendOf(withoutAbsorbed(await sessions.read(spec.session.key), absorbed)).chargedUsd;
+            const own = sessionSpendOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed)).chargedUsd;
             return own === null ? undefined : overCapEnd(others + own, cap);
           }
           // Its model session read as the cap reads it (the kernel's overCapOf: a request cut by a crash at its hold plus its
           // bound, and that bound kept, so a possible cache miss pauses the run, never fails it).
-          return overCapOf(withoutAbsorbed(await sessions.read(spec.session.key), absorbed), others, cap);
+          return overCapOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed), others, cap);
         };
         /** A paid call's pending pause as it lands, at the model's next request: said again with the run's spend as it is
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
@@ -2418,11 +2437,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const step = pending.figures?.step;
           const cap = capNow();
           if (!step || cap === undefined || pending.figures?.allowance) return pending;
-          const beside = await besideNow();
+          const beside = await capSessions.beside();
           if (beside === null) return pending;
           let spent = beside;
-          for (const key of await sessions.keys()) {
-            const spend = sessionSpendOf(await sessions.read(key)).spentUsd;
+          for (const key of await capSessions.keys()) {
+            const spend = sessionSpendOf(await capSessions.read(key)).spentUsd;
             if (spend === null) return pending;
             spent += spend;
           }

@@ -154,6 +154,7 @@ export interface components {
     budgets: {
       limits: boolean;
       ceiling?: boolean;
+      rates?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
       tool_providers?: string[];
@@ -325,6 +326,7 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
     unknown?: "booking_unread";
     tokens?: {
@@ -1204,6 +1206,7 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -1267,6 +1270,7 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -2320,6 +2324,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -2457,6 +2462,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -4543,6 +4549,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -6161,6 +6168,7 @@ export interface operations {
               provider: string;
               usd: number;
             }[];
+            rates?: Record<string, number>;
           };
           effort?: components["Effort"];
           max_cost_usd?: number;
@@ -6622,6 +6630,7 @@ export interface operations {
           provider: string;
           usd: number;
         }[];
+        rates?: Record<string, number>;
       };
       resumed: boolean;
       message_id?: string;
@@ -8149,6 +8158,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -8286,6 +8296,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;

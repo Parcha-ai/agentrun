@@ -3643,6 +3643,7 @@ class _CostLimitsRequired(TypedDict):
 
 class CostLimits(_CostLimitsRequired, total=False):
     allowances: list[CostLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class CostLimitsAllowancesItem(TypedDict):
@@ -8103,6 +8104,7 @@ class _RunCreateInlineLimitsRequired(TypedDict):
 
 class RunCreateInlineLimits(_RunCreateInlineLimitsRequired, total=False):
     allowances: list[RunCreateInlineLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class RunCreateInlineLimitsAllowancesItem(TypedDict):
@@ -8557,6 +8559,7 @@ class _RaiseRunCapResponseLimitsRequired(TypedDict):
 
 class RaiseRunCapResponseLimits(_RaiseRunCapResponseLimitsRequired, total=False):
     allowances: list[RaiseRunCapResponseLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
@@ -8608,6 +8611,7 @@ class _RunCreateLimitsRequired(TypedDict):
 
 class RunCreateLimits(_RunCreateLimitsRequired, total=False):
     allowances: list[RunCreateLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class RunCreateLimitsAllowancesItem(TypedDict):
@@ -9451,6 +9455,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
+    rates: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -11002,6 +11007,7 @@ class _CreateTriggerBodyTarget1LimitsRequired(TypedDict):
 
 class CreateTriggerBodyTarget1Limits(_CreateTriggerBodyTarget1LimitsRequired, total=False):
     allowances: list[CreateTriggerBodyTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class CreateTriggerBodyTarget1LimitsAllowancesItem(TypedDict):
@@ -11245,6 +11251,7 @@ class _CreateTriggerResponseTarget1LimitsRequired(TypedDict):
 
 class CreateTriggerResponseTarget1Limits(_CreateTriggerResponseTarget1LimitsRequired, total=False):
     allowances: list[CreateTriggerResponseTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class CreateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
@@ -11607,6 +11614,7 @@ class _GetTriggerResponseTarget1LimitsRequired(TypedDict):
 
 class GetTriggerResponseTarget1Limits(_GetTriggerResponseTarget1LimitsRequired, total=False):
     allowances: list[GetTriggerResponseTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class GetTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
@@ -11911,6 +11919,7 @@ class _ListTriggersResponseTriggersItemTarget1LimitsRequired(TypedDict):
 
 class ListTriggersResponseTriggersItemTarget1Limits(_ListTriggersResponseTriggersItemTarget1LimitsRequired, total=False):
     allowances: list[ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem(TypedDict):
@@ -12238,6 +12247,7 @@ class _UpdateTriggerBodyTarget1LimitsRequired(TypedDict):
 
 class UpdateTriggerBodyTarget1Limits(_UpdateTriggerBodyTarget1LimitsRequired, total=False):
     allowances: list[UpdateTriggerBodyTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class UpdateTriggerBodyTarget1LimitsAllowancesItem(TypedDict):
@@ -12480,6 +12490,7 @@ class _UpdateTriggerResponseTarget1LimitsRequired(TypedDict):
 
 class UpdateTriggerResponseTarget1Limits(_UpdateTriggerResponseTarget1LimitsRequired, total=False):
     allowances: list[UpdateTriggerResponseTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class UpdateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
