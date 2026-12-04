@@ -14,7 +14,7 @@ import { paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from ".
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig, sessionPolicy } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { WebSocket, WebSocketServer } from "ws";
-import { queued, storeOn } from "./store-helpers.mjs";
+import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 
 const KEY = randomBytes(32);
 const token = () => randomBytes(32).toString("base64url");
@@ -73,6 +73,30 @@ test("an attach waiting for a pane's session gives up as the run ends or stops: 
   setTimeout(() => (state = "stopped"), 300);
   assert.equal(await paneAttach(store, KEY, "run-1", "pi", { waitMs: 5_000 }), undefined);
   assert.ok(Date.now() - from < 2_000, `answered ${Date.now() - from} ms after it asked, not at its 5 s bound`);
+});
+
+test("an attach that comes as its pane parks wakes it still: the park's release, after the attach's wake, does not leave it parked", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "" }, pane: "pi" } });
+  // The pane parks as its loop does: the park written under the claim, the claim let go after.
+  const [held] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
+  await store.runs.update(held, { state: "parked" });
+  const attach = paneAttach(store, KEY, "run-1", "pi", { waitMs: 5_000 });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await store.release(held);
+  // A runner, as one polls: the run claimed once it is claimable, its session handed over.
+  const session = { cli: "pi", port: 41002, token: token() };
+  const runner = (async () => {
+    for (const end = Date.now() + 5_000; Date.now() < end;) {
+      const [claim] = await store.runs.claimMany("runner-b", 1, { leaseMs: 60_000 });
+      if (claim) return putAgentAttach(store, KEY, claim, session);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  })();
+  const handed = await attach;
+  await runner;
+  assert.equal(handed?.port, session.port, "the attach found the woken pane's session");
 });
 
 test("a hand-over that is not a session's is refused before it is written", async (t) => {

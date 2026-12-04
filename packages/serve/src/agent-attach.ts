@@ -61,7 +61,8 @@ const WAKEABLE: ReadonlySet<string> = new Set(["parked", "running", "queued"]);
 export const WAKE_MS = 120_000;
 
 /** Run `runId`'s live session for `cli`, as readAgentAttach reads it; a pane run parked with none (nothing used it) woken
- *  first (store.runs.wake), its session's hand-over waited for up to `waitMs`, or until the run ends or `signal` aborts.
+ *  (store.runs.wake, again at each look while it is parked), its session's hand-over waited for up to `waitMs`, or until
+ *  the run ends or `signal` aborts.
  *  Undefined: no session, and none coming. */
 export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal } = {}): Promise<AttachHandover | undefined> {
   const now = await readAgentAttach(store, sealKey, runId, cli);
@@ -78,6 +79,9 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs">, 
     // A run that ended or was stopped while it was waited for (a pane stopping as the attach came) has none coming.
     const later = await store.runs.get(runId);
     if (!later || !WAKEABLE.has(later.state)) return undefined;
+    // Still parked: woken again. A pane parks under its claim and lets the claim go after, and that release sets the
+    // run's wake as the loop's end says (store.runs.wake), so a wake that came between the two is undone.
+    if (later.state === "parked") await store.runs.wake(runId);
   }
   return undefined;
 }
