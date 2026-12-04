@@ -3965,6 +3965,13 @@ export type ListComposioToolkitsResponse = {
     slug: string;
     name: string;
   }>;
+  connected?: Array<{
+    toolkit: string;
+    user_id: string;
+    auth_config_id: string;
+    account_id: string;
+    label?: string;
+  }>;
 };
 
 /** List the actions of a Composio toolkit, for the console's picker; stores nothing (POST /settings/mcp-servers/composio/tools). Its body's string values are secrets: each copy is cut from the answer, and a refusal keeps only its code. */

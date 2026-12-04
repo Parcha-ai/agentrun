@@ -745,6 +745,7 @@ __all__ = [
     "ListComposioEventsResponseEventsItem",
     "ListComposioToolkitsBody",
     "ListComposioToolkitsResponse",
+    "ListComposioToolkitsResponseConnectedItem",
     "ListComposioToolkitsResponseToolkitsItem",
     "ListComposioToolsBody",
     "ListComposioToolsResponse",
@@ -5871,13 +5872,28 @@ class ListComposioToolkitsBody(TypedDict, total=False):
     api_key_env: Literal["COMPOSIO_API_KEY", "AGENTRUN_COMPOSIO_API_KEY"]
 
 
-class ListComposioToolkitsResponse(TypedDict):
+class _ListComposioToolkitsResponseRequired(TypedDict):
     toolkits: list[ListComposioToolkitsResponseToolkitsItem]
+
+
+class ListComposioToolkitsResponse(_ListComposioToolkitsResponseRequired, total=False):
+    connected: list[ListComposioToolkitsResponseConnectedItem]
 
 
 class ListComposioToolkitsResponseToolkitsItem(TypedDict):
     slug: str
     name: str
+
+
+class _ListComposioToolkitsResponseConnectedItemRequired(TypedDict):
+    toolkit: str
+    user_id: str
+    auth_config_id: str
+    account_id: str
+
+
+class ListComposioToolkitsResponseConnectedItem(_ListComposioToolkitsResponseConnectedItemRequired, total=False):
+    label: str
 
 
 class _ListComposioToolsBodyRequired(TypedDict):

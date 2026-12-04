@@ -17,7 +17,7 @@ import { when } from "@/lib/format";
 import { type SecretsWhyNot, WHY_NOT_WORDS } from "@/lib/secrets";
 import { ownSettings, type ToolChoice } from "@/lib/toolSettings";
 import type { ComposioTriggers, Permission, ToolSettings } from "@/lib/v2";
-import { type ComposioAccount, type ComposioAccountState, type ComposioToolkit, type ComposioTools, GITHUB_MCP_URL, MCP_URL_PRESETS, type McpAdd, type McpAuth, type McpPreset, type McpPreview, mcpProblem, type McpRefresh, type McpServer, type McpSource, PREVIEW_SCOPE_NOTE, signInFailure, SOURCE_LABEL, urlPresetOf } from "@/lib/mcp";
+import { type ComposioAccount, type ComposioAccountState, type ComposioConnection, type ComposioToolkit, type ComposioTools, GITHUB_MCP_URL, MCP_URL_PRESETS, type McpAdd, type McpAuth, type McpPreset, type McpPreview, mcpProblem, type McpRefresh, type McpServer, type McpSource, PREVIEW_SCOPE_NOTE, signInFailure, SOURCE_LABEL, urlPresetOf } from "@/lib/mcp";
 
 type Problem = ReturnType<typeof mcpProblem>;
 type SignIn = { server: string; ok: boolean; error?: string };
@@ -161,7 +161,7 @@ export function McpServersPage({ v2, signIn, add, writable, whyNot = "sign_in", 
           )}>
         {/* A save that lands after its form was closed (Cancel, or another Change) closes no form opened since. */}
         {form && (!form.add || listed) && <ServerForm key={`${formSaved?.name ?? "new"}|${form.add ? JSON.stringify(form.add) : ""}`} v2={v2} saved={formSaved} add={form.add && (changing ? form.add : filled(form.add))} given={form.problem} writable={writable} taken={servers} signIn={startSignIn} onCancel={() => setForm(null)} onSaved={((mine) => (said?: { removed: boolean; note: string }) => { if (said) setRemovedNote(said); setForm((open) => (open === mine ? null : open)); load(); })(form)} />}
-        {composio && (typeof composio !== "object" || listed) && <ComposioForm key={typeof composio === "object" ? addKey : "new"} v2={v2} add={typeof composio === "object" ? filled(composio) : undefined} onClose={() => setComposio(false)} onSaved={load} />}
+        {composio && (typeof composio !== "object" || listed) && <ComposioForm key={typeof composio === "object" ? addKey : "new"} v2={v2} add={typeof composio === "object" ? filled(composio) : undefined} taken={servers} onClose={() => setComposio(false)} onSaved={load} />}
         {servers && (servers.length
           ? <ul className="border">{servers.map((s) => <ServerRow key={s.name} v2={v2} server={s} settings={settings} settingsBusy={settingsBusy} settingsProblem={settingsProblem?.server === s.name ? settingsProblem.problem : null} onSettings={(edit) => void saveSettings(s.name, edit)} writable={writable && !form} signIn={startSignIn} onChange={(problem) => setForm({ saved: s, ...(problem ? { problem } : {}) })}
             onPaste={() => void pasteFromClipboard(() => setForm({ saved: s }), () => page.current?.querySelector<HTMLInputElement>('input[name="mcp-token"], input[name="mcp-header-value-0"]') ?? null)} onChanged={load} onDeleted={(said) => { setRemovedNote(said ?? null); load(); }} />)}</ul>
@@ -427,21 +427,29 @@ export function freeName(name: string, servers: readonly Pick<McpServer, "name">
   }
 }
 
-/** Settings → MCP servers → Add from Composio: Composio is an MCP server like any other. The key and a toolkit load that
- *  toolkit's actions, the ones ticked are what the saved server grants, and the server saves it as an MCP server with the
- *  key sealed. A toolkit that needs your account answers a link to Composio's page to connect it. The key is an
- *  uncontrolled input, never filled from a read and cleared once sent. `add`: a template's need it opened for, its name
- *  and toolkit filled and, once its actions load, the ones the template uses ticked. A toolkit lists hundreds of
- *  actions (GitHub's), so a filter box over them keeps those whose name, slug or description has its words. */
-function ComposioForm({ v2, add, onClose, onSaved }: { v2: Client; add?: Add; onClose: () => void; onSaved: () => void }) {
+/** Settings → MCP servers → Add from Composio: Composio is an MCP server like any other. The key comes first: Continue
+ *  reads what the key's project has connected already and the toolkits Composio offers. An account picked from the
+ *  connected ones, or another toolkit picked, loads that toolkit's actions at once; the ones ticked are what the saved
+ *  server grants, and the server saves it as an MCP server with the key sealed. A connected account is the one the saved
+ *  server calls as (its user and auth config are sent), so there is nothing to connect; another toolkit that needs an
+ *  account answers a link to Composio's page to connect it. The key is an uncontrolled input, never filled from a read
+ *  and cleared once sent. `add`: a template's need it opened for, its name and toolkit filled and, once its actions load
+ *  (at Continue, on an account of its toolkit connected already when there is one), the ones the template uses ticked.
+ *  `taken`: the saved servers, so the name a toolkit fills is a free one. A toolkit lists hundreds of actions (GitHub's),
+ *  so a filter box over them keeps those whose name, slug or description has its words. */
+function ComposioForm({ v2, add, taken, onClose, onSaved }: { v2: Client; add?: Add; taken: readonly Pick<McpServer, "name">[] | null; onClose: () => void; onSaved: () => void }) {
   const form = useRef<HTMLFormElement>(null);
   const [toolkit, setToolkit] = useState(add?.toolkit ?? "");
+  // The connected account the server will call as: none for a toolkit picked from the list (its save makes a link).
+  const [account, setAccount] = useState<ComposioConnection | null>(null);
   const [name, setName] = useState(add?.name ?? "");
+  // A name typed (or a template's) is never replaced by the toolkit's.
+  const named = useRef(!!add?.name);
   const [listed, setListed] = useState<ComposioTools | null>(null);
-  // The toolkits Composio offers, for the picker: loaded with the key typed (none until then). A template's toolkit is
-  // picked before any list is loaded. `typed`: the toolkit is typed as its slug instead, when the list failed or leaves
-  // it out; the actions route still checks it.
-  const [kits, setKits] = useState<ComposioToolkit[] | null>(null);
+  // What Continue read with the key typed: the toolkits Composio offers and the accounts the project has connected.
+  // `typed`: the toolkit is typed as its slug instead, when the list failed or leaves it out; the actions route still
+  // checks it.
+  const [project, setProject] = useState<{ toolkits: ComposioToolkit[]; connected: ComposioConnection[] } | null>(null);
   const [typed, setTyped] = useState(false);
   const [hasKey, setHasKey] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
@@ -470,29 +478,52 @@ function ComposioForm({ v2, add, onClose, onSaved }: { v2: Client; add?: Add; on
       if (mine === asked.current) take(answer);
     } catch (e) { if (mine === asked.current) throw e; }
   });
-  const changed = () => { stale(); setListed(null); };
-  const load = () => { setListed(null); setPicked([]); setQuery(""); return asking((signal) => v2.composioTools(key(), toolkit.trim().toLowerCase(), signal), (answer) => {
+  // The actions listed, and the template's ticked while the toolkit is still the one it needs.
+  const takeTools = (answer: ComposioTools) => {
     setListed(answer);
-    // The template's actions ticked, those of them the toolkit lists, while the toolkit is still the one it needs.
     if (add?.tools && answer.toolkit === add.toolkit) setPicked(answer.tools.map((t) => t.slug).filter((slug) => add.tools!.includes(slug)));
-  }); };
-  // The toolkit list is the key's: each edit of the key drops it and the toolkit picked from it (a template's, or one
-  // typed, stays).
-  const keyChanged = () => { stale(); setKits(null); setToolkit((now) => (typed || (add?.toolkit && now === add.toolkit) ? now : "")); };
-  // A list that fails leaves the slug to be typed.
-  const loadKits = () => asking((signal) => v2.composioToolkits(key(), signal).catch((e: unknown) => { if (!signal.aborted) setTyped(true); throw e; }), (answer) => { setKits(answer.toolkits); setTyped(false); });
-  const kitOptions: SearchPickerOption[] = (kits ?? []).map((k) => ({ value: k.slug, label: `${k.name} · ${k.slug}` }));
+  };
+  // A toolkit chosen (with the account it calls as, or none): its actions load at once, and an empty name takes the
+  // toolkit's, the first free one.
+  const choose = (kit: string, as: ComposioConnection | null) => {
+    setToolkit(kit); setAccount(as); setListed(null); setPicked([]); setQuery("");
+    if (!named.current && kit) setName(freeName(kit, taken ?? []));
+    if (!kit) return;
+    void asking((signal) => v2.composioTools(key(), kit, signal), takeTools);
+  };
+  // The toolkit typed as its slug: its actions load on Load actions.
+  const loadTyped = () => { setListed(null); setPicked([]); setQuery(""); setAccount(null); if (!named.current && toolkit.trim()) setName(freeName(toolkit.trim().toLowerCase(), taken ?? [])); return asking((signal) => v2.composioTools(key(), toolkit.trim().toLowerCase(), signal), takeTools); };
+  // What Continue read is the key's: each edit of the key drops it, the account and the toolkit picked from it (a
+  // template's, or one typed, stays).
+  const keyChanged = () => { stale(); setListed(null); setProject(null); setAccount(null); setToolkit((now) => (typed || (add?.toolkit && now === add.toolkit) ? now : "")); };
+  // Continue: the project's connected accounts and the toolkits, in one read. A template's toolkit loads its actions with
+  // them, on its account when one is connected. A list that fails for another reason than the key leaves the slug to be
+  // typed; a key Composio refuses says so, under the key.
+  const start = () => asking(async (signal) => {
+    const read = await v2.composioToolkits(key(), signal).catch((e: unknown) => { if (!signal.aborted && !(e instanceof ClientError && e.fields?.some((f) => f.field === "api_key"))) setTyped(true); throw e; });
+    const connected = read.connected ?? [];
+    const kit = add?.toolkit;
+    const as = kit ? connected.find((c) => c.toolkit === kit) ?? null : null;
+    return { read: { toolkits: read.toolkits, connected }, as, tools: kit ? await v2.composioTools(key(), kit, signal) : null };
+  }, ({ read, as, tools }) => {
+    setProject(read); setTyped(false);
+    if (tools) { setAccount(as); takeTools(tools); }
+  });
+  const kitName = (slug: string) => project?.toolkits.find((k) => k.slug === slug)?.name ?? slug;
+  const kitOptions: SearchPickerOption[] = (project?.toolkits ?? []).map((k) => ({ value: k.slug, label: `${k.name} · ${k.slug}` }));
   // A toolkit already chosen (a template's) that the list doesn't have stays an option, so the field still shows it.
   if (toolkit && !kitOptions.some((o) => o.value === toolkit)) kitOptions.unshift({ value: toolkit, label: toolkit });
+  const connected = project?.connected ?? [];
   const save = () => act(async () => {
     setSaving(true);
-    const answer = await v2.saveComposioServer(name.trim(), key(), listed!.toolkit, picked).finally(() => setSaving(false));
+    const answer = await v2.saveComposioServer(name.trim(), key(), listed!.toolkit, picked, account && account.toolkit === listed!.toolkit ? { user_id: account.user_id, auth_config_id: account.auth_config_id } : {}).finally(() => setSaving(false));
     form.current?.reset();
     onSaved();
     if (answer.connect_url || answer.not_served?.length || answer.composio) setAfter({ connect: answer.connect_url, notServed: answer.not_served, composio: answer.composio }); else onClose();
   });
   const shown = listed ? listed.tools.filter((t) => matchesFilter(query, t.name, t.slug, t.description)) : [];
   const toggle = (slug: string) => setPicked((now) => (now.includes(slug) ? now.filter((x) => x !== slug) : [...now, slug]));
+  const label = (c: ComposioConnection) => c.label ?? c.account_id;
   if (after) {
     return (
       <section aria-label="Composio server saved" className="space-y-3 border bg-card p-4">
@@ -506,27 +537,50 @@ function ComposioForm({ v2, add, onClose, onSaved }: { v2: Client; add?: Add; on
   }
   return (
     <form ref={form} autoComplete="off" onSubmit={(e) => { e.preventDefault(); if (listed && picked.length && name.trim()) void save(); }} aria-label="Add from Composio" className="space-y-4 border bg-card p-4"
-      onInput={(e) => { if ((e.target as HTMLInputElement).name === "composio-key") { changed(); keyChanged(); setHasKey(!!key()); } }}>
-      <p className="text-small text-muted-foreground">Composio runs the toolkit's actions for you. This saves an MCP server that grants only the actions you tick, with your Composio key sealed like any credential.</p>
-      {add?.tools && <p role="note" className="text-small text-muted-foreground">A template uses {add.tools.join(", ")}: enter your key and load the actions, and those are ticked.</p>}
-      <label className="block"><span className="caps mb-2 block text-small font-semibold">Composio API key</span><Input name="composio-key" {...secret} /></label>
-      <div className="block" {...(kits ? { "data-toolkits-loaded": "" } : {})}><span className="caps mb-2 block text-small font-semibold">Toolkit</span>
-        {/* Composio's list, by name; or the slug typed, when the list failed or leaves the toolkit out. */}
+      onInput={(e) => { if ((e.target as HTMLInputElement).name === "composio-key") { keyChanged(); setHasKey(!!key()); } }}>
+      <p className="text-small text-muted-foreground">Composio runs an app's actions for you. Enter your Composio project's API key to see the apps it has connected, or pick another app. This saves an MCP server that grants only the actions you tick, with the key sealed like any credential.</p>
+      {add?.tools && <p role="note" className="text-small text-muted-foreground">A template uses {add.tools.join(", ")}: enter your key and continue, and those are ticked.</p>}
+      <label className="block"><span className="caps mb-2 block text-small font-semibold">Composio API key</span>
+        <span className="-mt-1 mb-2 block text-small text-muted-foreground">The project's API key, from your project's settings in Composio's dashboard. A user key (uak_…) is refused.</span>
         <div className="flex gap-2">
-          {typed
-            ? <Input name="composio-toolkit" aria-label="Toolkit slug" className="min-w-0 flex-1" value={toolkit} placeholder="github" spellCheck={false} autoCapitalize="off" autoCorrect="off"
-                onChange={(e) => { setToolkit(e.target.value); changed(); }} />
-            : <SearchPicker label="Toolkit" className="min-w-0 flex-1" value={toolkit} options={kitOptions} disabled={!kitOptions.length}
-                placeholder={kits ? "Search or pick a toolkit" : "Load the toolkits with your key"} nothing={(q) => `No toolkit matches “${q}”`} onChange={(next) => { setToolkit(next); changed(); }} />}
-          <Button type="button" size="md" disabled={busy || !hasKey} onClick={() => void loadKits()}>Load toolkits</Button>
-        </div>
-        {kits && !kits.length && <p className="mt-1 font-mono text-small text-muted-foreground">Composio lists no toolkit for this key.</p>}
-        {kits && <Button type="button" size="xs" variant="ghost" className="mt-1" onClick={() => setTyped((now) => !now)}>{typed ? "Pick from the list" : "Not listed? Type its slug"}</Button>}
-      </div>
+          <Input name="composio-key" className="min-w-0 flex-1" {...secret} />
+          <Button type="button" size="md" disabled={busy || !hasKey} onClick={() => void start()}>{project ? "Reload" : "Continue"}</Button>
+        </div></label>
       {problem && <Said problem={problem} />}
+      {project && (
+        <fieldset data-composio-connected="">
+          <legend className="caps mb-2 text-small font-semibold">Connected in Composio</legend>
+          {connected.length
+            ? <ul className="divide-y border">{connected.map((c) => (
+              <li key={c.account_id} className="px-3 py-2"><label className="flex items-start gap-2 text-body">
+                <input type="radio" name="composio-account" value={c.account_id} checked={account?.account_id === c.account_id} onChange={() => choose(c.toolkit, c)} className="mt-1 accent-primary" />
+                <span><span className="font-mono">{kitName(c.toolkit)}</span><span className="ml-2 font-mono text-small text-muted-foreground">{label(c)}</span>
+                  <span className="block text-small text-muted-foreground">Composio user {c.user_id}</span></span>
+              </label></li>
+            ))}</ul>
+            : <p className="font-mono text-body text-muted-foreground">This Composio project has no app connected yet: pick one below, and connect your account on Composio's page once it is saved.</p>}
+        </fieldset>
+      )}
+      {(project || typed || add?.toolkit) && (
+        <div className="block" {...(project ? { "data-toolkits-loaded": "" } : {})}><span className="caps mb-2 block text-small font-semibold">{connected.length ? "Or another app" : "App"}</span>
+          {/* Composio's list, by name; or the slug typed, when the list failed or leaves the toolkit out. */}
+          <div className="flex gap-2">
+            {typed
+              ? <><Input name="composio-toolkit" aria-label="Toolkit slug" className="min-w-0 flex-1" value={toolkit} placeholder="github" spellCheck={false} autoCapitalize="off" autoCorrect="off"
+                  onChange={(e) => { stale(); setListed(null); setAccount(null); setToolkit(e.target.value); }} />
+                <Button type="button" size="md" disabled={busy || !hasKey || !toolkit.trim()} onClick={() => void loadTyped()}>Load actions</Button></>
+              : <SearchPicker label="Toolkit" className="min-w-0 flex-1" value={account ? "" : toolkit} options={kitOptions} disabled={!project}
+                  placeholder={project ? "Search Composio's apps" : "Enter your key and continue"} nothing={(q) => `No app matches “${q}”`} onChange={(next) => choose(next, null)} />}
+          </div>
+          {project && !project.toolkits.length && <p className="mt-1 font-mono text-small text-muted-foreground">Composio lists no app for this key.</p>}
+          {!account && toolkit && connected.some((c) => c.toolkit === toolkit) && <p role="note" className="mt-1 text-small text-muted-foreground">{kitName(toolkit)} is connected above already: pick that account to use it.</p>}
+          {(project || typed) && <Button type="button" size="xs" variant="ghost" className="mt-1" onClick={() => setTyped((now) => !now)}>{typed ? "Pick from the list" : "Not listed? Type its slug"}</Button>}
+        </div>
+      )}
       {listed && (
         <fieldset className="space-y-2">
           <legend className="caps mb-2 text-small font-semibold">Actions to grant</legend>
+          <p className="text-small text-muted-foreground" data-composio-runs-as="">{account && account.toolkit === listed.toolkit ? `Runs as ${label(account)} (Composio user ${account.user_id}).` : listed.no_auth ? "This app needs no account." : `No ${kitName(listed.toolkit)} account is connected for it yet: once it is saved, connect yours on Composio's page.`}</p>
           {listed.tools.length > 0 && <ListFilter value={query} onChange={setQuery} label="Filter actions" placeholder="Filter by name, slug or description" shown={shown.length} total={listed.tools.length} ticked={picked.length} />}
           {!listed.tools.length ? <p className="font-mono text-body text-muted-foreground">This toolkit lists no actions.</p>
             : !shown.length ? <p className="font-mono text-body text-muted-foreground">No action matches “{query.trim()}”.</p>
@@ -538,11 +592,10 @@ function ComposioForm({ v2, add, onClose, onSaved }: { v2: Client; add?: Add; on
           ))}</ul>}
           <label className="block"><span className="caps mb-2 block text-small font-semibold">Name</span>
             <span className="-mt-1 mb-2 block text-small text-muted-foreground">Lowercase letters, digits and dashes: an agent grants its tools as mcp:{name.trim() || "<name>"}/&lt;tool&gt;.</span>
-            <Input name="composio-name" value={name} onChange={(e) => setName(e.target.value)} spellCheck={false} /></label>
+            <Input name="composio-name" value={name} onChange={(e) => { named.current = true; setName(e.target.value); }} spellCheck={false} /></label>
         </fieldset>
       )}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" disabled={busy || !toolkit.trim()} onClick={() => void load()}>Load actions</Button>
         {listed && <Button type="submit" size="sm" variant="solid" disabled={busy || !picked.length || !name.trim()}>{busy ? "Working" : "Save"}</Button>}
         <Button type="button" size="sm" disabled={saving} onClick={() => { stale(); form.current?.reset(); onClose(); }}>Cancel</Button>
       </div>

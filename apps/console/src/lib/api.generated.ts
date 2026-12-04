@@ -5109,6 +5109,13 @@ export interface operations {
         slug: string;
         name: string;
       }[];
+      connected?: {
+        toolkit: string;
+        user_id: string;
+        auth_config_id: string;
+        account_id: string;
+        label?: string;
+      }[];
     };
   };
   listComposioTools: {

@@ -50,7 +50,9 @@ The answer lists the toolkit's actions (`tools`, each with its `slug`) and `no_a
 needs no account.
 
 `POST $BASE/v2/settings/mcp-servers/composio/toolkits` with `{"api_key": ...}` lists the toolkits the picker offers
-(`toolkits`, each with its `slug` and `name`).
+(`toolkits`, each with its `slug` and `name`) and the accounts your Composio project has connected already
+(`connected`, each with its `toolkit`, `user_id`, `auth_config_id` and `label`). Save with an account's `user_id` and
+`auth_config_id` and the server calls as that account, with nothing to connect.
 
 </details>
 
