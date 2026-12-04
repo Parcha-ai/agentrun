@@ -146,6 +146,27 @@ test("threads: the mirror reads, as the runner, only regular files beneath Codex
   assert.deepEqual(await mirrored(), [], "sessions/ itself a link: nothing read");
 });
 
+test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
+  const home = scratch(t, "pane-threads-long");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // Past 16 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
+  const long = `{"a":"${"x".repeat(16 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
+  const file = join(home, "sessions", "rollout-long.jsonl");
+  writeFileSync(file, long);
+  const sizes = new Map();
+  const pieces = [];
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  for (let pass = 0; pass < 3; pass++) await mirrorThreads(home, sizes, put);
+  appendFileSync(file, '{"after":1}\n');
+  for (let pass = 0; pass < 2; pass++) await mirrorThreads(home, sizes, put);
+  assert.ok(pieces.length >= 2, "the long line went in more than one piece");
+  assert.ok(pieces.every((p) => !p.data.text.includes("\uFFFD")), "no piece cut inside a character");
+  assert.equal(pieces.map((p) => p.data.text).join(""), `${long}{"after":1}\n`, "every byte, in order, the line after it too");
+  const back = scratch(t, "pane-threads-long-back");
+  await restoreThreads(back, pieces);
+  assert.ok(readFileSync(join(back, "sessions", "rollout-long.jsonl")).equals(readFileSync(file)), "restored byte for byte");
+});
+
 test("the shared sandbox: made once for every need, let go only once nothing has worked on the clock for its idle time, each user told; a failed make is made again at the next need", async () => {
   const clock = activityClock();
   let makes = 0;

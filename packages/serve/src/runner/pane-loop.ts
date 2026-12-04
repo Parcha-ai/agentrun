@@ -589,16 +589,24 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
     const from = sizes.get(path) ?? 0;
     const grown = await ownGrowth(at, from);
     if (!grown) continue;
-    const whole = grown.lastIndexOf(0x0a);
-    if (whole < 0) continue;
-    const text = grown.subarray(0, whole + 1).toString("utf8");
-    await put(path, text);
-    sizes.set(path, from + whole + 1);
+    // Up to its last whole line; a read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
+    // read) up to its last character's start instead, so the line goes in pieces, joined again by restoreThreads.
+    const end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_READ_MAX ? charStart(grown) : 0);
+    if (end === 0) continue;
+    await put(path, grown.subarray(0, end).toString("utf8"));
+    sizes.set(path, from + end);
   }
 }
 
 /** The most one mirror reads of one thread file: a larger growth is read over the next mirrors, a whole line at a time. */
 const MIRROR_READ_MAX = 16 * 1024 * 1024;
+
+/** Where the last UTF-8 character in `bytes` starts (the index of its last byte that continues none). */
+const charStart = (bytes: Buffer): number => {
+  let at = bytes.length - 1;
+  while (at > 0 && (bytes[at]! & 0xc0) === 0x80) at--;
+  return at;
+};
 
 /** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
  *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. */
