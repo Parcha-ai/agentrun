@@ -356,20 +356,20 @@ test("the runner floor (0037) is breaking for runners and changes no table: this
   assert.equal(runnerOn(state, 37), "opens", "this build's runner opens it");
 });
 
-// The panes' tables (0038, EXPERIMENTAL) are additive: no earlier build reads or writes them, so the floor stays at 37 and
-// a runner of the build before them keeps claiming. Their `cli` check admits the four CLIs a pane is built for in one
-// migration, so a later pane needs none of its own.
-test("the panes' migration (0038) is additive: the floor stays 37, a runner that knows 37 opens it, and its CLI check admits codex, pi, claude and agy", () => {
+// The panes' tables (0038, EXPERIMENTAL) are breaking for runners: a runner of the build before them reads a pane run's
+// launch without its `pane` and would run it as an ordinary run, so the floor rises to 38 and that runner stops claiming.
+// Their `cli` check admits the four CLIs a pane is built for in one migration, so a later pane needs none of its own.
+test("the panes' migration (0038) is breaking for runners: the floor rises to 38, a runner that knows only 37 is refused, and its CLI check admits codex, pi, claude and agy", () => {
   const all = migrationsIn();
   const panes = all.find((m) => m.version === 38);
-  assert.deepEqual([panes?.name, panes?.breaking], ["agent_panes", false], "0038_agent_panes.sql, additive");
+  assert.deepEqual([panes?.name, panes?.breaking], ["agent_panes", true], "0038_agent_panes.sql says \"-- runners: breaking\" in its leading comment");
   assert.equal(all.filter((m) => m.version === 37).length, 1, "one 0037, the runner floor");
   assert.deepEqual(all.slice(-2).map((m) => m.version), [37, 38], "0037 then 0038, in order");
   assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_attaches[\s\S]*CHECK \(cli IN \('codex', 'pi', 'claude', 'agy'\)\)/);
   assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_panes/);
   const state = { version: 38, runnerFloor: floorAt(38) };
-  assert.equal(state.runnerFloor, 37);
-  assert.equal(runnerOn(state, 37), "opens", "a runner of the build before the panes");
+  assert.equal(state.runnerFloor, 38);
+  assert.equal(runnerOn(state, 37), "refused", "a runner of the build before the panes, which would run a pane run as an ordinary one");
   assert.equal(runnerOn(state, 38), "opens", "this build's runner");
 });
 

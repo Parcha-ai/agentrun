@@ -20,8 +20,10 @@ import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
+import { CUT_AT_HOLD, type InFlight, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { beforeRequestOf, checkRaise, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
-import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { CODEX_CLI, CODEX_WIRE } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import type { ModelRef } from "../model.js";
@@ -31,14 +33,15 @@ import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { capModelOf, claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { cloneAgentRepo } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS } from "./journal-kinds.js";
-import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
+import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
+import type { ModelRoute } from "./model-route.js";
 import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
@@ -70,6 +73,8 @@ const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: e
 
 /** How long a pane goes with nothing using it before it parks. */
 export const PANE_IDLE_MS = 30 * 60_000;
+/** How long a runner's shutdown waits for the threads' last mirror. */
+const LAST_MIRROR_MS = 10_000;
 /** How often the home's thread files are read for what they gained. */
 export const MIRROR_MS = 2_000;
 /** Where Codex keeps its threads in its home. */
@@ -92,8 +97,13 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
     let settled: Promise<unknown> | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
+    // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn); before that, left for it.
+    let raiseOn: ((command: Command) => Promise<CommandOutcome>) | undefined;
     return {
-      command: async () => ({ refused: "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`." }),
+      command: async (command) => {
+        if (command.kind === "raise") return raiseOn ? raiseOn(command) : { later: "the pane is starting: its claim takes the raise once it has read the run" };
+        return { refused: "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`." };
+      },
       stop: async (reason) => {
         stopped = reason;
         wake?.();
@@ -103,16 +113,18 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
         const work = async () => {
           const journal = deps.journal(claim);
           const ctx = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
+          // What the journal's writes go under: the claim's signal, but for a runner's shutdown's last mirror (lastMirror).
+          let writeCtx = ctx;
           let rooted = false;
           let sequence = Promise.resolve();
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => {
             const write = async () => {
               const writes: StorageWrite[] = [];
-              if (!rooted && !(await journal.conversation(ROOT, ctx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
+              if (!rooted && !(await journal.conversation(ROOT, writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
               const id = await journal.mintId();
               writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
               if (patch || take !== undefined) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
-              const result = await journal.commit([writes], () => {}, ctx);
+              const result = await journal.commit([writes], () => {}, writeCtx);
               if (!result.stored) throw result.refused;
               rooted = true;
             };
@@ -138,6 +150,31 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           // What the run booked, this claim's requests added as they are: its spend for the cap and its end.
           const booked: { kind: string; data?: unknown }[] = [...previous];
           const spend = () => bookedSpend(booked as never, "model").usd;
+          const turnOf = (data: unknown) => (data as { turn?: unknown } | undefined)?.turn;
+          // A request an earlier claim sent and never booked (its claim lost while it streamed) is booked cut now, at the
+          // most it may have cost (its hold), or at an unknown price with none: never read as free.
+          const answered = new Set(previous.filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => turnOf(e.data)));
+          for (const cutOne of previous.filter((e) => e.kind === RUNNER_RECORDS.request && !answered.has(turnOf(e.data)))) {
+            const { turn: cutTurn, heldUsd } = cutOne.data as { turn?: unknown; heldUsd?: unknown };
+            const data = { turn: cutTurn, usd: null, cut: true, aggregate: true, ...(typeof heldUsd === "number" ? { bookedUsd: heldUsd, rule: CUT_AT_HOLD, atMost: true } : {}) };
+            await append(RUNNER_RECORDS.turn, data);
+            booked.push({ kind: RUNNER_RECORDS.turn, data });
+          }
+          // The run's cap: its launch's, else the last raise taken (each claim's raise entries).
+          const lastRaise = previous.filter((e) => e.kind === KINDS.raise).map((e) => (e.data as { capUsd?: unknown }).capUsd).filter((usd): usd is number => typeof usd === "number" && usd > 0).at(-1);
+          let capUsd = lastRaise ?? launch.maxCostUsd;
+          let raisedTo = lastRaise;
+          // A raise, by the cap's one rule (checkRaise): taken by its entry's commit, and held from the next request on.
+          raiseOn = async (command) => {
+            const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
+            const answer = checkRaise({ capUsd, ...(raisedTo !== undefined ? { lastRaise: { to: raisedTo } } : {}) }, typeof usd === "number" ? usd : Number.NaN);
+            if (answer.refused !== undefined) return { refused: answer.refused };
+            if (answer.raised) {
+              await append(KINDS.raise, { capUsd: usd, takes: [command.id] }, undefined, command.id);
+              capUsd = raisedTo = usd as number;
+            } else await append(KINDS.raise, { capUsd, takes: [command.id] }, undefined, command.id);
+            return { taken: true };
+          };
 
           // What the claim holds for the sandbox (the run's Archil keys, the sandbox's own requests) outlives it: a runner's
           // stop lets the sandbox go first (recording the folder's modes and links with those keys), then drops them. A lost
@@ -152,6 +189,14 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           let session: { stop(): Promise<void>; readonly ended: Promise<string> } | undefined;
           const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
           let mirror: (() => Promise<void>) | undefined;
+          // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
+          // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
+          // next claim restores the thread whole. A lost claim writes nothing more.
+          const lastMirror = async () => {
+            if (stopped?.kind !== "shutdown" || !mirror) return;
+            writeCtx = withAbortSignal(AbortSignal.timeout(LAST_MIRROR_MS), BACKGROUND_CONTEXT);
+            await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
+          };
           let paneMcp: PaneMcp | undefined;
           try {
             // Codex's home, fresh: its threads written back from the journal.
@@ -177,7 +222,10 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             delete modelEnv[TOOL_PLANE_ENV];
             if (launch.plane && Object.keys(launch.plane).length) Object.defineProperty(modelEnv, TOOL_PLANE_ENV, { value: JSON.stringify(launch.plane), enumerable: true, writable: true, configurable: true });
             const body = revision.body as { model?: string };
-            const model = await paneModel(launch.model, body.model, modelEnv, async (named) => (await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price);
+            let route: ModelRoute | undefined;
+            const model = await paneModel(launch.model, body.model, modelEnv, async (named) => (route = await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price);
+            // The session's one model as the cap prices it: Codex's requests all go on it (the session's policy).
+            const capModel = route ? capModelOf(route) : planCapModel(model.model, "openai-responses", null);
             await planBeforeRun(modelEnv, model.plan ? { provider: PLAN_PROVIDER } : undefined);
 
             // The agent's disk: its Archil disk where the server keeps one (Mode 2), else this machine.
@@ -205,7 +253,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
               );
               const box = computer.computer;
               if (!box || box.kind !== "sandbox") {
@@ -275,29 +323,49 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               },
             };
 
-            // Each model request booked on the run, refused at its cap.
-            let turn = previous.filter((e) => e.kind === "runner.request").length;
+            // Each model request judged by the cap's one rule (the kernel's beforeRequestOf, as every run's): its input bound
+            // and the output it asks priced at the session's model, beside what the run spent and what its requests in flight
+            // hold, its output limited to what the cap has left. Admitted one at a time, so two requests at once never both
+            // take room only one fits; a refusal is the request's, in the rule's words, and a raise sends the next.
+            let turn = previous.filter((e) => e.kind === RUNNER_RECORDS.request).length;
             const book = async (kind: string, data: Record<string, unknown>) => {
               booked.push({ kind, data });
               await append(kind, data);
             };
+            const rule = beforeRequestOf({ capUsd: () => capUsd, modelOf: () => capModel });
+            const flying = new Map<number, InFlight>();
+            // What the run spent: every booked request but this claim's in flight, which the rule counts at their holds.
+            const spentNow = () => bookedSpend(booked.filter((e) => !(e.kind === RUNNER_RECORDS.request && flying.has(turnOf(e.data) as number))) as never, "model").usd;
+            let admitting: Promise<unknown> = Promise.resolve();
             const hooks: ModelProxyHooks = {
               beforeRequest: async (request) => {
-                const cap = launch.maxCostUsd;
-                if (cap !== undefined && (spend() ?? 0) >= cap) throw new Error(`The run reached its $${cap.toFixed(2)} cap: raise it to go on.`);
-                touch.start();
-                turn += 1;
-                const ticket = { turn };
-                await book("runner.request", { turn, model: (request as { model?: string }).model ?? model.model, aggregate: true }).catch((error: unknown) => {
-                  touch.end(Date.now());
-                  throw error;
+                const admit = admitting.then(async () => {
+                  const next = turn + 1;
+                  const answer = await rule({ ...request, key: "pane", label: "pane", turn: next, maxTurns: null, spentUsd: spentNow(), inFlight: [...flying.values()] });
+                  if (answer && "refuse" in answer) throw new Error(answer.refuse);
+                  const holdUsd = answer?.holdUsd;
+                  const outputTokensMax = answer?.outputTokensMax;
+                  turn = next;
+                  flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
+                  touch.start();
+                  try {
+                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? model.model, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}) });
+                  } catch (error) {
+                    flying.delete(next);
+                    touch.end(Date.now());
+                    throw error;
+                  }
+                  return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}) };
                 });
-                return ticket;
+                admitting = admit.catch(() => undefined);
+                return admit;
               },
               afterRequest: async (usage, ticket) => {
+                const at = (ticket as { turn?: number } | undefined)?.turn ?? turn;
                 try {
-                  await book("runner.turn", { turn: (ticket as { turn?: number } | undefined)?.turn ?? turn, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true });
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true });
                 } finally {
+                  flying.delete(at);
                   touch.end(Date.now());
                 }
               },
@@ -361,7 +429,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // The session stopped first, so its files are whole; then their last growth mirrored.
             await session.stop();
             session = undefined;
-            if (interrupted()) return { state: "interrupted" as const };
+            if (interrupted()) return (await lastMirror(), { state: "interrupted" as const });
             await mirror();
             const patch = { costUsd: spend() };
             if (stopped?.kind === "command") {
@@ -379,7 +447,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             return { state: "parked" as const };
           } catch (error) {
             await session?.stop().catch(() => undefined);
-            if (interrupted()) return { state: "interrupted" as const };
+            if (interrupted()) return (await lastMirror(), { state: "interrupted" as const });
             await mirror?.().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stopped?.kind === "command") {

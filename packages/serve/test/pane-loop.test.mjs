@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,9 +26,14 @@ const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
-const { agentDirName, runFolder } = await import("../dist/workspace/paths.js");
+const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
@@ -210,7 +215,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
 function localSandbox() {
   const procs = new Map();
   let next = 0;
-  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [] };
+  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [] };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -243,6 +248,8 @@ function localSandbox() {
     made.startNow.push(deps.startNow === true);
     // The folder the sandbox mounts.
     made.workspaces.push(localFolderOf(deps.workspace));
+    // The provider settings it was made with (Archil's region among them in Mode 2).
+    made.settings.push(deps.settings);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
     return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
@@ -250,7 +257,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, launched = {}, hosted = {} } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -261,6 +268,8 @@ async function paneRun(t, { idleMs = 60_000, launched = {}, hosted = {} } = {}) 
   await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" } } });
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
+  await setup?.(server);
 
   const requests = [];
   const gw = createServer(async (req, res) => {
@@ -279,7 +288,7 @@ async function paneRun(t, { idleMs = 60_000, launched = {}, hosted = {} } = {}) 
   await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => gw.close(resolve)));
   const origin = `http://127.0.0.1:${gw.address().port}`;
-  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
   const sandbox = localSandbox();
   const logged = [];
@@ -294,7 +303,7 @@ async function paneRun(t, { idleMs = 60_000, launched = {}, hosted = {} } = {}) 
     computerForClaim: sandbox.computerForClaim,
     computerDeps: {},
     log: (line) => logged.push(line),
-    paneTimes: { idleMs, mirrorMs: 50 },
+    paneTimes: { idleMs, mirrorMs },
     paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex" },
     ...hosted,
   };
@@ -435,4 +444,45 @@ test("a runner's stop lets the pane's sandbox go before what the claim holds (it
   await runner.close();
   assert.equal(sandbox.made.released, 1, `the stop let the sandbox go: ${said()}`);
   assert.equal(sandbox.made.heldAtRelease, true, `the sandbox was let go while the claim still held its keys, so its folder's modes and links are recorded: ${said()}`);
+});
+
+test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as every run's claim does, so an Archil computer can be made", { timeout: 120_000 }, async (t) => {
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+  };
+  const { server, sandbox, logged } = await paneRun(t, { setup, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${logged.join("\n")}`);
+  await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
+  assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
+});
+
+test("a runner's stop mirrors what the thread gained since the last mirror before the home goes, so the next claim restores it whole", { timeout: 120_000 }, async (t) => {
+  // No mirror on the session's timer before the stop: every line the thread has reaches the journal at the stop alone.
+  const { server, dir, logged, runner, entries } = await paneRun(t, { mirrorMs: 600_000 });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  const panes = join(scratchFolder(dir, "agent-1", RUN), "pane");
+  await until(() => existsSync(panes) && readdirSync(panes).some((epoch) => existsSync(join(panes, epoch, "codex-home", "stand-in.ready"))), `the stand-in wrote its thread: ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === ROLLOUT).length, 0, "nothing mirrored before the stop");
+  await runner.close();
+  const text = (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("");
+  assert.equal(text.split("\n").filter(Boolean).length, 2, `the thread's lines mirrored at the stop: ${said()}`);
+});
+
+test("a pane's model request is judged by the cap's rule before it is sent: one whose input and output could pass the cap is refused unsent; a raise is taken by the cap's rule", { timeout: 120_000 }, async (t) => {
+  // $0.000001: under $1 per million input tokens, any request's input bound alone passes it.
+  const { server, requests, logged, entries } = await paneRun(t, { launched: { max_cost_usd: 0.000001 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the stand-in went on past its refused request: ${said()}`);
+  assert.equal(requests.length, 0, `no request reached the model: ${requests.join(" | ")}`);
+  assert.deepEqual((await entries()).filter((e) => e.kind.startsWith("runner.")), [], "nothing booked for a request never sent");
+  await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 0.0000001 } });
+  await until(async () => (await server.commands(RUN, 0)).find((one) => one.kind === "raise")?.refused, `a lower cap is refused: ${said()}`);
+  await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
+  await until(async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "raise").at(-1)?.takenAt, `the raise is taken: ${said()}`);
+  assert.deepEqual((await entries()).filter((e) => e.kind === "agentrun.raise").map((e) => e.data.capUsd), [5], "its entry says the raised cap");
 });
