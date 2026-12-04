@@ -72,19 +72,36 @@ function editorCopy(output) {
 
 export async function editDiscordRelease({ agentId, key, input, fetchImpl = fetch, wait = sleep, timeoutMs = 90_000 }) {
   if (typeof agentId !== 'string' || !/^[\w-]+$/.test(agentId)) throw new Error('invalid Discord editor agent ID');
+  const deadline = performance.now() + timeoutMs;
   const signal = AbortSignal.timeout(timeoutMs);
-  const request = async (path, options) => {
-    let response;
+  const pause = async delay => {
     try {
-      response = await fetchImpl(`https://api.agentrun.ai/v2${path}`, {
-        ...options, redirect: 'error', signal,
-        headers: { ...options?.headers, authorization: `Bearer ${key}` },
-      });
+      await wait(delay, undefined, { signal });
     } catch {
-      throw new Error(signal.aborted ? 'the editor timed out' : 'the editor could not be reached');
+      throw new Error('the editor timed out');
     }
-    if (!response.ok) throw new Error(`the editor API returned HTTP ${response.status}`);
-    return response.json().catch(() => { throw new Error('the editor API returned invalid JSON'); });
+  };
+  const request = async (path, options) => {
+    for (let retries = 0; ; retries++) {
+      let response;
+      try {
+        response = await fetchImpl(`https://api.agentrun.ai/v2${path}`, {
+          ...options, redirect: 'error', signal,
+          headers: { ...options?.headers, authorization: `Bearer ${key}` },
+        });
+      } catch {
+        throw new Error(signal.aborted ? 'the editor timed out' : 'the editor could not be reached');
+      }
+      if (response.ok) {
+        return response.json().catch(() => { throw new Error('the editor API returned invalid JSON'); });
+      }
+      // Only retry a confirmed rate limit, using the same request and its original idempotency key.
+      const delay = Math.max(1, Number(response.headers.get('retry-after')) || 6) * 1000;
+      if (response.status !== 429 || retries >= 2 || performance.now() + delay >= deadline) {
+        throw new Error(`the editor API returned HTTP ${response.status}`);
+      }
+      await pause(delay);
+    }
   };
   let run = await request(`/agents/${agentId}/runs`, {
     method: 'POST',
@@ -94,11 +111,7 @@ export async function editDiscordRelease({ agentId, key, input, fetchImpl = fetc
   const id = run?.run_id;
   if (typeof id !== 'string' || !/^[\w-]+$/.test(id)) throw new Error('the editor returned no run ID');
   while (run.status === 'queued' || run.status === 'working') {
-    try {
-      await wait(2000, undefined, { signal });
-    } catch {
-      throw new Error('the editor timed out');
-    }
+    await pause(2000);
     run = await request(`/runs/${id}`);
   }
   if (run.status !== 'completed' || run.result?.output_error) throw new Error(`editor run ${id} did not produce structured output`);

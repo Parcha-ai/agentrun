@@ -52,3 +52,35 @@ test('the sender refuses editor output with links or mentions', async () => {
     fetchImpl: async () => Response.json({ run_id: 'run-123', status: 'completed', result: { output: { ...copy, highlights: ['@everyone https://example.org'] } } }),
   }), /invalid announcement copy/);
 });
+
+test('the release editor honors Retry-After and retries a rate-limited start with the same request', async () => {
+  const requests = [];
+  const waits = [];
+  const edited = await editDiscordRelease({
+    agentId: 'release-editor', key: 'test-key', input: { tag },
+    wait: async delay => waits.push(delay),
+    fetchImpl: async (url, { method, headers, body }) => {
+      requests.push({ url, method, headers, body });
+      if (requests.length === 1) return new Response(null, { status: 429, headers: { 'Retry-After': '4' } });
+      return Response.json({ run_id: 'run-123', status: 'completed', result: { output: copy } });
+    },
+  });
+  assert.deepEqual(waits, [4000]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], requests[0]);
+  assert.equal(requests[0].headers['idempotency-key'], `discord-release-editor:${tag}`);
+  assert.deepEqual(edited, { id: 'run-123', copy });
+});
+
+test('the release editor falls back when Retry-After exceeds the remaining time', async () => {
+  let requests = 0;
+  await assert.rejects(editDiscordRelease({
+    agentId: 'release-editor', key: 'test-key', input: { tag }, timeoutMs: 1000,
+    wait: async () => assert.fail('must not wait past the deadline'),
+    fetchImpl: async () => {
+      requests++;
+      return new Response(null, { status: 429, headers: { 'Retry-After': '120' } });
+    },
+  }), /returned HTTP 429/);
+  assert.equal(requests, 1);
+});
