@@ -145,13 +145,17 @@ const START = Date.now();
  *  - born(n): the creation time of the n-th machine made (1, 2, ...), or undefined for none; default the order made;
  *  - sha: "ok" or "lie"; install: the install's exit code; initFails: words init writes before it exits;
  *  - notListening: how many bridges find no daemon before one does;
+ *  - holdsLoop: each open bridge holds node's event loop until it ends, as a real host's does (its process's pipes or
+ *    its socket are handles node waits on); the fake's own streams are in memory and hold nothing, so without this a
+ *    process whose bridges were never closed exits all the same;
  *  - box: what the daemon reports (hello patch, uid, gid, status, interfaces, reached, accepted, quiet, raised, and
  *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's); what
  *    network none's gate reads of the probe: routes (default the loopback's alone; null reads routesError back),
  *    nameservers (default 127.0.0.53; null reads none back) and dns (port 53's listeners, default none; null reads
  *    no table back), and probe "no-gate" for a probe that
- *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "exit 1", "garbage"
- *    (stdout not its report) or "error" (exec.run answers an error);
+ *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "timed out" (the
+ *    daemon answers that the probe ran out its timeoutMs), "exit 1", "garbage" (stdout not its report) or "error"
+ *    (exec.run answers an error);
  *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
  *    finds no dbus-run-session) or "manager dies" (it ends at once);
  *  - lingers: { reads, lists, state } after a delete, a lingering read in state (running unless given); fileApi: false
@@ -220,6 +224,7 @@ export function fakeHost({
 	install = 0,
 	initFails,
 	notListening = 0,
+	holdsLoop = false,
 	box: boxPatch = {},
 	display = "ok",
 	lingers,
@@ -408,6 +413,7 @@ export function fakeHost({
 				const relayed = m.init?.network && m.box.relay !== "down" ? [RELAY] : [];
 				const targets = argv.slice(2).filter((_, i) => i % 2 === 1);
 				if (targets.length > 0 && m.box.tripwire === "hang") return undefined;
+				if (targets.length > 0 && m.box.tripwire === "timed out") return result({ exitCode: -1, stdout: "", stderr: "", timedOut: true, truncated: false });
 				if (targets.length > 0 && m.box.tripwire === "error") return error("denied", "exec.run: the probe could not be started");
 				if (targets.length > 0 && m.box.tripwire === "exit 1") return result({ exitCode: 1, stdout: "", stderr: Buffer.from("computerd probe: socket: too many open files\n").toString("base64"), timedOut: false, truncated: false });
 				if (targets.length > 0 && m.box.tripwire === "garbage") return result({ exitCode: 0, stdout: Buffer.from("not json\n").toString("base64"), stderr: "", timedOut: false, truncated: false });
@@ -833,6 +839,18 @@ export function fakeHost({
 			return;
 		}
 		m.bridges = [...(m.bridges ?? []), proc];
+		if (holdsLoop) {
+			const handle = setInterval(() => {}, 1 << 30);
+			void proc.api.wait().then(() => clearInterval(handle));
+		}
+		// Its stdout in order: a frame waits while the bridge is held (fake.stall), and every frame after it waits behind it.
+		let sent = Promise.resolve();
+		const send = (line) =>
+			(sent = sent.then(async () => {
+				const wait = (proc.heldUntil ?? 0) - Date.now();
+				if (wait > 0) await new Promise((done) => setTimeout(done, wait));
+				proc.out.push(line);
+			}));
 		let buffered = "";
 		proc.onWrite = async (bytes) => {
 			// A machine that vanished under a hung transport: what is sent is taken, and nothing ever answers.
@@ -853,7 +871,7 @@ export function fakeHost({
 				// never holds the requests sent after it on the same connection.
 				void Promise.resolve(onStep(request.method, m)).then(() => {
 					const reply = answer(m, request);
-					if (reply !== undefined) proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+					if (reply !== undefined) send(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
 				});
 			}
 		};
@@ -1173,6 +1191,13 @@ export function fakeHost({
 		if (stream === "hang") m.hung = true;
 		else if (stream === "error") for (const bridge of m.bridges ?? []) bridge.break(new Error("the exec stream broke"));
 		else for (const bridge of m.bridges ?? []) bridge.exit(255);
+	};
+	/**
+	 * The bridges open into machine id now send nothing on stdout for ms: what they answer meanwhile comes after, in
+	 * order, as behind a big answer draining through the vendor's stream. A bridge opened after this is not held.
+	 */
+	fake.stall = (id, ms) => {
+		for (const bridge of machines.get(id).bridges ?? []) bridge.heldUntil = Date.now() + ms;
 	};
 	/** Lets every held snapshot go on. */
 	fake.releaseBake = async () => {
