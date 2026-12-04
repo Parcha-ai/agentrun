@@ -531,17 +531,24 @@ test("a run with no run folder on this machine makes its own folder the server u
   assert.deepEqual(modes, [0o700], "made 0700 at its claim, where a folder made under this umask would be 0755");
 });
 
-test("a run with no run folder on this machine refuses a real folder of its name that is open to others, and leaves it", async (t) => {
+test("a run with no run folder on this machine refuses a real folder of its name that is open to others, and leaves it, its runner's end too", async (t) => {
+  const { removingWorkflowTemp } = await import("../dist/runner/workflow-temp.js");
   const temp = await scratch(t);
   const own = runTempFolder(temp, "run-1");
   await mkdir(own);
   await chmod(own, 0o755);
   png(join(own, "page.png"), "Laid there");
-  const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "page.png" });
+  // The runner's end of the run, as a server's runner has it (runner/beside.ts, runner/main.ts), said after it is done.
+  let said;
+  const ended = new Promise((resolve) => (said = resolve));
+  const onEvent = (event) => void (event.type === "ended" && event.runId === "run-1" && said());
+  const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "page.png" }, {}, { runEnded: removingWorkflowTemp(temp), onEvent });
   assert.deepEqual(seen, [], "nothing in the open folder reached the decision");
   assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.match(row.summary ?? "", /is not this server's own/);
-  assert.ok(existsSync(join(own, "page.png")), "a folder the claim refused is left as it was");
+  let timer;
+  await Promise.race([ended, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error("the runner said the run's end within 10 s")), 10_000)))]).finally(() => clearTimeout(timer));
+  assert.ok(existsSync(join(own, "page.png")), "a folder the claim refused is left as it was, by the end its runner writes too");
 });
 
 test("a run with no run folder on this machine refuses a folder of its name that is not the server's own: a link there is never followed", async (t) => {
@@ -707,20 +714,33 @@ test("a server's runner, beside it or in a process of its own, removes a run's f
   }
 });
 
-test("a run's DELETE removes its folder under the server's temporary folder", async (t) => {
+test("a run's DELETE, and its agent's, removes its folder under the server's temporary folder", async (t) => {
   const temp = await scratch(t);
   const server = await serve(t);
-  const { run_id: id } = await startRun(server.api, "keeper", "hi");
-  await follow(server.api, id, ["completed", "failed", "cancelled"]);
+  const ran = [];
+  for (const agent of ["keeper", "kept-with-agent"]) {
+    const { run_id: id, agent_id: agentId } = await startRun(server.api, agent, "hi");
+    await follow(server.api, id, ["completed", "failed", "cancelled"]);
+    ran.push({ id, agentId });
+  }
   // The folder a workflow run with no run folder on this machine works in (on Archil, with no documents folder), under
   // the server's temporary folder, which `temp` stands in for.
   withEnv(t, { TMPDIR: temp });
-  const own = runTempFolder(temp, id);
-  await mkdir(own, { mode: 0o700 });
-  await writeFile(join(own, "page.png"), "a page");
-  const deleted = await server.api("DELETE", `/runs/${id}`);
+  const folders = [];
+  for (const { id } of ran) {
+    const own = runTempFolder(temp, id);
+    await mkdir(own, { mode: 0o700 });
+    await writeFile(join(own, "page.png"), "a page");
+    folders.push(own);
+  }
+  // The first run deleted alone (agent-delete.ts purgeRun); the second with its agent (purgeAgent).
+  const deleted = await server.api("DELETE", `/runs/${ran[0].id}`);
   assert.ok(deleted.status < 300, JSON.stringify(deleted.body));
-  assert.ok(!existsSync(own), "the run's folder there went with it");
+  const archived = await server.api("POST", `/agents/${ran[1].agentId}/archive`);
+  assert.ok(archived.status < 300, JSON.stringify(archived.body));
+  const agentDeleted = await server.api("DELETE", `/agents/${ran[1].agentId}`);
+  assert.equal(agentDeleted.status, 204, JSON.stringify(agentDeleted.body));
+  assert.deepEqual(folders.map((folder) => existsSync(folder)), [false, false], "each run's folder there went with it: [the run's delete, its agent's]");
 });
 
 test("a runner's start removes the folders under the temporary folder of runs that ended, and keeps a live run's and one of a run its store doesn't know", async (t) => {
