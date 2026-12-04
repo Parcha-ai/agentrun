@@ -98,7 +98,13 @@ export function nodeActions(doc: WorkflowDocument, node: GraphNode): NodeAction[
     if (at.index > 0) out.push({ id: "back", label: back, group: "move", run: (d) => move(d, path, at.parentPath, at.slot, at.index - 1) });
     if (Array.isArray(siblings) && at.index + 1 < siblings.length) out.push({ id: "on", label: on, group: "move", run: (d) => move(d, path, at.parentPath, at.slot, at.index + 2) });
   }
-  for (const w of WRAPS) out.push({ id: `wrap-${w}`, label: `Wrap in ${w}`, group: "wrap", run: (d) => wrap(d, [path], w) });
+  // A parallel takes two nodes or more: a step and the one after it, when there is one.
+  const steps = at?.slot === "steps" ? nodeAt(doc, at.parentPath)?.steps : undefined;
+  const next = at && Array.isArray(steps) && at.index + 1 < steps.length ? `${at.parentPath}/steps/${at.index + 1}` : null;
+  for (const w of WRAPS) {
+    if (w === "parallel" && next) out.push({ id: "wrap-parallel-next", label: "Wrap in parallel with the next step", group: "wrap", run: (d) => wrap(d, [path, next], "parallel") });
+    else out.push({ id: `wrap-${w}`, label: `Wrap in ${w}`, group: "wrap", run: (d) => wrap(d, [path], w) });
+  }
   const self = nodeAt(doc, path);
   if (kind === "route") {
     for (const name of Object.keys(objectOf(self?.branches))) out.push({ id: `unwrap-${name}`, label: `Unwrap, keeping ${name}`, group: "unwrap", run: (d) => unwrap(d, path, name) });

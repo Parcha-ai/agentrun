@@ -51,7 +51,8 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
 /** A workflow's JSON beside its graph. The graph is drawn again as you type (the last text that parsed stays drawn while
  *  the JSON is broken), marked NEW and EDITED against the saved revision, with its removed nodes listed; the problems the
  *  console can see are listed under the text by line, and the server's own refusal of a save beside them. Clicking a node
- *  selects its JSON; the node the cursor is in is outlined in the graph. `readOnly` (a past revision) shows the JSON and
+ *  selects its JSON (on the canvas, the text scrolls to it and the focus stays on the canvas); the node the cursor is in
+ *  is outlined in the graph. `readOnly` (a past revision) shows the JSON and
  *  the marked graph only: the text takes no edit, and nothing is checked, by the server or the console.
  *
  *  The graph is also a canvas the workflow is edited on (CanvasLayer): insert a node from the palette, delete, duplicate,

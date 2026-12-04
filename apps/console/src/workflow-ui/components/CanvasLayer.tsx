@@ -96,7 +96,20 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
           <Fragment key={n.path}>
           <button type="button" data-node-path={n.path} data-node-label={name} aria-label={`${name} (${n.kind})`} aria-pressed={selected === n.path}
             draggable onClick={() => { setOpen(null); onSelect(n.path); }}
-            onDragStart={(e) => { setOpen(null); setMoving(n.path); e.dataTransfer?.setData("text/plain", n.path); if (e.dataTransfer) e.dataTransfer.effectAllowed = "move"; }}
+            onDragStart={(e) => {
+              setOpen(null);
+              setMoving(n.path);
+              if (!e.dataTransfer) return;
+              e.dataTransfer.setData("text/plain", n.path);
+              e.dataTransfer.effectAllowed = "move";
+              // The button is clear over its card, so the drag shows the node's name instead of nothing.
+              const ghost = document.createElement("div");
+              ghost.textContent = `${name} (${n.kind})`;
+              ghost.className = "fixed left-0 top-0 -translate-y-full border border-border-strong bg-card px-2 py-1 font-mono text-small text-foreground";
+              document.body.appendChild(ghost);
+              e.dataTransfer.setDragImage(ghost, 12, 12);
+              setTimeout(() => ghost.remove(), 0);
+            }}
             onDragEnd={() => setMoving(null)}
             className="pointer-events-auto absolute cursor-grab bg-transparent hover:bg-foreground/5"
             style={{ left: px(c.x), top: px(c.y), width: px(c.w), height: px(c.h) }} />

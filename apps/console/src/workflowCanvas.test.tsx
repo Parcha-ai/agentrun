@@ -1,7 +1,7 @@
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { duplicate, insert, move, remove, unwrap, wrap } from "@dsl/edit";
+import { addBranch, duplicate, insert, move, remove, removeBranch, unwrap, wrap } from "@dsl/edit";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import type { WorkflowCheck } from "@/workflow-ui/client";
 import { minimalNode } from "@/workflow-ui/lib/palette";
@@ -112,13 +112,45 @@ describe("the canvas: the node menu", () => {
   it("unwraps a container, and holds back a wrap the edit refuses, saying why", async () => {
     const doc = flow({ node: "chain", steps: [code("a"), { node: "loop", label: "l", body: code("b"), until: { predicate: "field_true", path: "done" }, maxIters: 2 }] });
     const { texts } = await mount(json(doc));
-    await select("a");
-    await press(named("Actions for a"));
+    // The last step has no next one to share a parallel with.
+    await select("l");
+    await press(named("Actions for l"));
     const parallel = buttonWith("Wrap in parallel")!;
     expect(parallel.disabled).toBe(true);
     expect(parallel.title).toMatch(/a parallel needs at least two nodes/);
-    await menu("l", "Unwrap");
+    await press(buttonWith("Unwrap"));
     expect(texts).toEqual([json(unwrap(doc, "/root/steps/1").doc)]);
+  });
+  it("wraps a step and the next one in a parallel", async () => {
+    const doc = chain("a", "b", "c");
+    const { texts } = await mount(json(doc));
+    await menu("a", "Wrap in parallel with the next step");
+    expect(texts).toEqual([json(wrap(doc, ["/root/steps/0", "/root/steps/1"], "parallel").doc)]);
+    expect(selectedPath()).toBe("/root/steps/0/branches/0");
+  });
+  it("adds a parallel's branch from the palette and selects it", async () => {
+    const doc = flow({ node: "chain", steps: [code("a"), { node: "parallel", label: "p", branches: [code("b"), code("c")] }] });
+    const { texts } = await mount(json(doc));
+    await menu("p", "Add branch");
+    await press(buttonWith("code"));
+    expect(texts).toEqual([json(addBranch(doc, "/root/steps/1", minimalNode("code", doc)).doc)]);
+    expect(selectedPath()).toBe("/root/steps/1/branches/2");
+  });
+  it("adds a route's branch under a fresh name, removes one, and holds back the one otherwise names", async () => {
+    const route = { node: "route", label: "r", valuePath: "v", branches: { x: { body: code("b") }, y: { body: code("c") }, z: { body: code("d") } }, otherwise: "z" };
+    const doc = flow({ node: "chain", steps: [code("a"), route] });
+    const { texts } = await mount(json(doc));
+    await menu("r", "Add branch");
+    await press(buttonWith("code"));
+    const added = addBranch(doc, "/root/steps/1", minimalNode("code", doc), "branch_1").doc;
+    expect(texts).toEqual([json(added)]);
+    await menu("r", "Remove branch x");
+    expect(texts[1]).toBe(json(removeBranch(added, "/root/steps/1", "x").doc));
+    await select("r");
+    await press(named("Actions for r"));
+    const z = buttonWith("Remove branch z")!;
+    expect(z.disabled).toBe(true);
+    expect(z.title).toMatch(/otherwise names branch "z"/);
   });
 });
 
