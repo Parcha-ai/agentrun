@@ -639,6 +639,9 @@ export interface PageCap {
   readonly bytes: number;
   /** The channel's frame: a page of one record larger than it fails, in words naming that record's size. */
   readonly frame: number;
+  /** Each read's last page cut to fit, its records and bytes: the next page starts there, not at the caller's whole
+   *  limit, so a run of big records is not read whole and serialized again at every page. */
+  readonly fitted: Map<string, { readonly given: number; readonly bytes: number }>;
   /** Told when a page was read with fewer records than asked to fit: its read, the records asked, those given, and the
    *  bytes the page asked for held. */
   readonly shrunk: (read: string, asked: number, given: number, bytes: number) => void;
@@ -650,6 +653,7 @@ export function pageCapOf(frame: number, runId: string, log: (line: string) => v
   return {
     bytes: Math.floor(frame / 2),
     frame,
+    fitted: new Map(),
     shrunk(read, asked, given, bytes) {
       if (told) return;
       told = true;
@@ -658,24 +662,31 @@ export function pageCapOf(frame: number, runId: string, log: (line: string) => v
   };
 }
 
-/** A paged read's answer (`read` at a limit), within `cap`: a page of `limit` records past `cap.bytes` is read again
- *  with half the limit until it fits, or holds one record. Its cursor is the shorter page's own, so the next page starts
- *  after the last record this one holds: none read twice, none skipped. What a page holds grows with its records'
- *  sizes, never with how many the journal holds. One record larger than the channel's frame cannot cross at all: that
- *  fails in words naming its size. A read with no cap, or a limit that is not a count, is answered as it is. */
+/** A paged read's answer (`read` at a limit), within `cap`: a page past `cap.bytes` is read again with half its records
+ *  until it fits, or holds one record. Its cursor is the shorter page's own, so the next page starts after the last
+ *  record this one holds: none read twice, none skipped (every reader of a page follows its cursor, never its length).
+ *  What a page holds grows with its records' sizes, never with how many the journal holds. A read whose last page was
+ *  cut starts its next at what that one held (cap.fitted), or at twice that when it held under half a page's bytes, so
+ *  it grows back to the caller's limit as its records shrink.
+ *  One record larger than the channel's frame cannot cross at all: that fails in words naming its size. A read with no
+ *  cap, or a limit that is not a count, is answered as it is. */
 async function pagedWithin(cap: PageCap | undefined, method: string, limit: unknown, read: (limit: unknown) => Promise<unknown>): Promise<unknown> {
-  let answer = dataOnly(await read(limit));
-  if (!cap || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return answer;
-  let given = limit;
+  if (!cap || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return dataOnly(await read(limit));
+  const fitted = cap.fitted.get(method);
+  let given = fitted === undefined ? limit : Math.min(limit, fitted.bytes * 2 <= cap.bytes ? fitted.given * 2 : fitted.given);
+  let answer = dataOnly(await read(given));
   let bytes = serialize(answer).length;
-  const asked = bytes;
+  const whole = given === limit ? bytes : undefined;
   while (bytes > cap.bytes && given > 1) {
     given = Math.max(1, Math.floor(given / 2));
     answer = dataOnly(await read(given));
     bytes = serialize(answer).length;
   }
   if (bytes > cap.frame) throw new FrameTooLarge(`one record of ${bytes} bytes is larger than the channel's ${cap.frame}`);
-  if (given < limit) cap.shrunk(method, limit, given, asked);
+  // Where the next page of this read starts from: a page of fewer records than asked, or one that held more than the
+  // last such page. Once that is twice any limit asked, a page starts at its caller's limit again.
+  if (given < limit || (fitted !== undefined && given > fitted.given)) cap.fitted.set(method, { given, bytes });
+  if (given < limit && whole !== undefined) cap.shrunk(method, limit, given, whole);
   return answer;
 }
 

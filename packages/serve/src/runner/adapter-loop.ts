@@ -18,7 +18,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Tx } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, ToolTask, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, endedAnswer, type EndData, type JobEndData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
@@ -4250,8 +4250,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  earlier claim placed, whose turn this claim resumed, ends as that submission ended, never read as completed when it
    *  failed; with none such newest, completed, as before. */
   async function idleTurnOf(on: Harness, conversation: Conversation): Promise<TurnEnd> {
-    const page = await gate!.journal.scanSubmissions({ conversationId: conversation.id, order: "descending" }, 10, undefined, context);
-    const last = page.items.find((submission) => submission.type === "input");
+    // The newest input among its newest 10 submissions, over as many pages as they come in: a page holds fewer than
+    // asked when its submissions are big.
+    let last: SubmissionRecord | undefined;
+    for (let seen = 0, cursor: unknown = undefined; seen < 10 && last === undefined; ) {
+      const page = await gate!.journal.scanSubmissions({ conversationId: conversation.id, order: "descending" }, 10 - seen, cursor as never, context);
+      last = page.items.find((submission) => submission.type === "input");
+      if (page.next === undefined || page.items.length === 0) break;
+      seen += page.items.length;
+      cursor = page.next;
+    }
     if (!last?.requestId?.startsWith(COMMAND_REQUEST_PREFIX)) return { status: "completed" };
     return turnOfRequest(on, conversation, last.requestId);
   }

@@ -38,12 +38,18 @@ function channelOf(t, store, claim) {
   const log = (line) => void lines.push(line);
   const bound = { claim, agentId: "agent-1", revisionId: "rev-1" };
   const pages = pageCapOf(runner.maxFrame, claim.runId, log);
-  runner.expose("store", (method, args) => storeCall(store, method, args, bound, log, pages));
+  // What the store was asked, read by read, with the limit each read asked.
+  const reads = [];
+  const counted = { ...store, readJournal: (runId) => {
+    const journal = store.readJournal(runId);
+    return new Proxy(journal, { get: (target, key) => (typeof target[key] === "function" && /^scan|^commitsAfter$/.test(String(key)) ? (...args) => (reads.push([key, args[1]]), target[key](...args)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  } };
+  runner.expose("store", (method, args) => storeCall(counted, method, args, bound, log, pages));
   t.after(() => {
     runner.close();
     child.close();
   });
-  return { runner, child, lines };
+  return { runner, child, lines, reads };
 }
 
 /** Every entry of the root conversation, as the run's process reads them at a resume: pages of 500 until no cursor. */
@@ -67,7 +73,7 @@ test("a page of a run's journal past half the channel's frame is read again in f
     writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "message", data: { mark: i, pad: "x".repeat(sizeOf(i)) } } });
   }
   await commitWrites(journal, writes, context);
-  const { child, runner, lines } = channelOf(t, store, claim);
+  const { child, runner, lines, reads } = channelOf(t, store, claim);
 
   // Twice, as a resume and a takeover each read it whole: the second read is logged no more.
   for (const pass of ["first", "second"]) {
@@ -75,6 +81,10 @@ test("a page of a run's journal past half the channel's frame is read again in f
     assert.deepEqual(ids, Array.from({ length: count }, (_, i) => i), `${pass} read: every record once, in order, none skipped across a shorter page`);
     assert.ok(pages > 1, `${pass} read: the journal came back over more than one page`);
   }
+  // A page starts near the last that fit, never at the caller's 500 again after its first cut: the store is asked a
+  // whole page once.
+  const scans = reads.filter(([read]) => read === "scanEntries").map(([, limit]) => limit);
+  assert.equal(scans.filter((limit) => limit === 500).length, 1, `one read of a whole page: ${JSON.stringify(scans)}`);
   assert.equal(runner.closed, false);
   const shrunk = lines.filter((line) => line.includes("a page of its journal"));
   assert.equal(shrunk.length, 1, `logged once a run: ${JSON.stringify(lines)}`);
