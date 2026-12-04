@@ -545,3 +545,28 @@ test("on Archil, a run begun in the shared temporary folder before runs had fold
   sawItsPage(got);
   assert.ok(!existsSync(got.own), "its claim makes it no folder of its own");
 });
+
+test("on Archil, a run given a documents folder works in it, and its calls find a document there as one of its work files: its pages keep the names they had before runs had folders of their own", async (t) => {
+  const { pagesStem } = await import("../dist/pdf-pages.js");
+  const data = await scratch(t);
+  const docs = await scratch(t);
+  pdf(join(docs, "doc.pdf"), "In the documents folder");
+  const server = await openSqliteStore({ dataDir: data, role: "server" });
+  const store = await openSqliteStore({ dataDir: data, role: "runner" });
+  let runner;
+  t.after(async () => { await runner?.close().catch(() => {}); for (const one of [store, server]) await one.close().catch(() => {}); });
+  await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  const seen = [];
+  const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pageThenJudge, tools: ["pdf_pages"] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "doc.pdf" }, title: "t", place: { mode: "runner" }, documents: docs } });
+  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, data, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH } })), name: "runner-a", ...TIMING });
+  const row = await rowWhen(server, atRest, "the run comes to rest");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  // The documents folder is the run's work folder, so it is not named to the call as a documents folder too: pdf_pages
+  // finds doc.pdf as a work file, and draws it under the name a run working there always gave it.
+  const asWork = pagesStem({ base: "work", rel: "doc.pdf" });
+  assert.deepEqual(readdirSync(join(docs, "pages")), [asWork], `the page is drawn under the work file's name ${asWork}, not the documents file's ${pagesStem({ base: "documents", rel: "doc.pdf" })}`);
+  assert.equal(seen.length, 1, `one image decided on: ${JSON.stringify(seen)}`);
+  assert.ok(seen[0].ref.startsWith(`pages/${asWork}/`), `the decision saw it by that name: ${seen[0].ref}`);
+});
