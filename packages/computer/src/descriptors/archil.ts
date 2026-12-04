@@ -1,0 +1,27 @@
+// Archil's descriptor: a sandbox on Archil's persistent sandboxes (microVMs), the run's folder the shared Archil mount
+// (mount kind archil): the image's root helper mounts it with the run's own minted token, never Archil's native mount. Every computer starts
+// from our box image, the public tag its prepareImage() answers (box-image.ts boxImageRef).
+import { defineProvider } from "../descriptor.js";
+import { SANDBOX } from "./shared.js";
+
+export const ARCHIL = defineProvider({
+	id: "archil",
+	label: "Archil",
+	// The account's API key, the one serve's Archil folders take (Archil's keys are per region).
+	keys: [{ name: "ARCHIL_API_KEY", option: "apiKey", required: true }],
+	// The region its sandboxes and disks are in (aws-us-east-1): required, with no default, since a key is for one region
+	// and a disk mounts only in its own. A server that names none has the provider not set up.
+	settings: [{ name: "archilRegion", option: "region", required: true }],
+	metered: true,
+	// Its create answers the vCPUs and memory Archil runs the sandbox at, which its time is priced by.
+	sized: true,
+	mounts: ["archil"],
+	// None: its programs run in a network of their own, their loopback alone (isolation.ts), and the sandbox is made with
+	// Archil's egress deny as a second layer. Open and a list: Archil's default egress, and its programs' one way out is
+	// init's egress proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
+	network: ["none", "open", "allow"],
+	capabilities: [SANDBOX],
+	// No default image: every computer starts from the box image its prepareImage() answers.
+	prepareImage: true,
+	load: () => import("../archil.js"),
+});

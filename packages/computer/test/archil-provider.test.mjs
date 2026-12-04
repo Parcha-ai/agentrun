@@ -1,0 +1,795 @@
+// The archil provider: computers that are Archil persistent sandboxes, through the slice of the `disk` SDK it calls
+// (src/archil.ts), on the shared adapter. Every test but one runs against fake-archil-sandbox.mjs, the SDK's slice over
+// the adapter's fake host: the daemon's upload, install, init and bridge go through a sandbox's process API, each exec
+// under the provider's one command, which marks its exit on both streams, and the run's folder is the shared Archil mount
+// (mount kind "archil"), made by the image's root helper with the run's token. The one exception is the wire: the real
+// SDK, given a stand-in API on 127.0.0.1, shows what a create sends Archil. Nothing reaches Archil, and no real key is
+// used.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { ARCHIL_LABEL_VALUE, DISK, expectedCommand, fakeArchil, KEY, REGION } from "./fake-archil-sandbox.mjs";
+import { ARCHIL_HELPER, fakeObjects } from "./fake-archil.mjs";
+import { fakeHost, NETWORK_DESCRIPTOR } from "./fake-host.mjs";
+
+const load = () => import("../dist/archil.js");
+const descriptors = () => import("../dist/descriptors/index.js");
+const sandboxModule = () => import("../dist/conformance/archil-sandbox.js");
+const { runLabels } = await import("../dist/labels.js");
+const { HostedProvider } = await import("../dist/hosted/provider.js");
+
+const dir = mkdtempSync(join(tmpdir(), "computer-archil-"));
+const DAEMON_PATH = join(dir, "computerd");
+writeFileSync(DAEMON_PATH, Buffer.from("a stand-in for computerd, linux/amd64\n"));
+test.after(() => rmSync(dir, { recursive: true, force: true }));
+
+/** Short bounds, so the waits in these tests take milliseconds. */
+const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, listedStableMs: 0, mountMs: 2_000 };
+const IMAGE = "ghcr.io/parcha-ai/agentrun-box:0123456789ab";
+const RUN = "r0123456789";
+const FOLDER = `agents/a1/runs/${RUN}/work`;
+const TOKEN = "tok-archil-sandbox-0123456789abcdef";
+const ARCHIL_MOUNT = { kind: "archil", disk: DISK, region: REGION, folder: FOLDER, token: TOKEN };
+/** The kind Archil's own native mount had, gone from the package. */
+const DISK_MOUNT = { kind: "disk", disk: DISK, region: REGION, folder: FOLDER };
+const SPEC = { image: IMAGE, lifetimeMs: 600_000, network: "none" };
+const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
+const CTX = { timeoutMs: 2_000 };
+let requests = 0;
+
+/** A provider over a fresh fake SDK. */
+async function setup(options = {}, fakeOptions = {}) {
+	const { ArchilProvider } = await load();
+	const vendor = fakeArchil(fakeOptions);
+	test.after(() => vendor.cleanup());
+	const provider = new ArchilProvider({ apiKey: KEY, region: REGION, Archil: vendor.Archil, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
+	return { vendor, provider };
+}
+const create = (provider, spec) => provider.create(spec, { requestId: `req-${++requests}` });
+const made = (result) => {
+	assert.equal(result.ok, true, result.ok ? "" : `${result.error.code}: ${result.error.message}`);
+	return result.value;
+};
+/** The calls that reach Archil: every one but making the client, which calls nothing. */
+const vendorCalls = (vendor) => vendor.calls.filter(([name]) => name !== "new");
+/** An Archil-mount computer for the run, under epoch 1. */
+const archilSpec = (extra = {}) => ({ ...SPEC, labels: runLabels(RUN, 1), mount: ARCHIL_MOUNT, ...extra });
+/** The fake host's options for a machine whose init's egress probe reached nothing, as the hosted Archil tests give. */
+const QUIET = { host: { box: { reached: [] } } };
+/** A plain sandbox made by the host alone, for its exec. */
+async function sandbox(provider) {
+	const { id } = await provider.host.create({ name: `computer-${"0".repeat(11)}${++requests % 10}`, image: IMAGE, labels: {}, lifetimeMs: 600_000, backstopAt: new Date(Date.now() + 3_600_000).toISOString(), egress: false }, CTX);
+	return id;
+}
+/** Everything a process wrote to one stream, and its exit code. */
+async function finish(proc) {
+	const read = async (stream) => {
+		const chunks = [];
+		for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+		return Buffer.concat(chunks);
+	};
+	const [stdout, stderr, code] = await Promise.all([read(proc.stdout), read(proc.stderr), proc.wait()]);
+	return { stdout, stderr, code };
+}
+
+test("the archil descriptor: one key, the region from settings, metered and sized, the Archil mount, three network forms, a sandbox, and the box image prepared", async () => {
+	const { ARCHIL, DESCRIPTORS } = await descriptors();
+	const { descriptorOf, descriptorProblems, isProviderId } = await import("../dist/index.js");
+	assert.ok(DESCRIPTORS.includes(ARCHIL), "registered with the built-in descriptors");
+	assert.deepEqual(descriptorProblems(ARCHIL), []);
+	assert.deepEqual(
+		{ id: ARCHIL.id, label: ARCHIL.label, keys: ARCHIL.keys, settings: ARCHIL.settings, metered: ARCHIL.metered, sized: ARCHIL.sized, mounts: ARCHIL.mounts, network: ARCHIL.network, capabilities: ARCHIL.capabilities, prepareImage: ARCHIL.prepareImage },
+		{
+			id: "archil",
+			label: "Archil",
+			keys: [{ name: "ARCHIL_API_KEY", option: "apiKey", required: true }],
+			settings: [{ name: "archilRegion", option: "region", required: true }],
+			metered: true,
+			sized: true,
+			mounts: ["archil"],
+			network: ["none", "open", "allow"],
+			capabilities: [{ kind: "linux", groups: ["exec", "files", "processes"] }],
+			prepareImage: true,
+		},
+	);
+	const region = ARCHIL.settings[0];
+	assert.deepEqual(descriptorProblems({ ...ARCHIL, settings: [{ ...region, required: false }] }), ["a setting's required is true, on a setting with no default"]);
+	assert.deepEqual(descriptorProblems({ ...ARCHIL, settings: [{ ...region, default: "aws-us-east-1" }] }), ["a setting's required is true, on a setting with no default"], "a required setting has no default");
+	assert.ok(isProviderId("archil"), "the registry has it");
+	assert.equal(descriptorOf("archil"), ARCHIL);
+	const { provider } = await setup();
+	const prepared = await provider.prepareImage();
+	assert.equal(prepared.ok, true);
+	assert.match(prepared.value, /^ghcr\.io\/parcha-ai\/agentrun-box:[0-9a-f]{12}$/, "the public box image, by its recipe's tag");
+});
+
+test("an Archil sandbox is kind linux with daemon child in a microVM, ended by the janitor, parks by pause, and takes an Archil mount or a synced folder", async () => {
+	const { provider } = await setup();
+	const caps = provider.capabilities();
+	assert.deepEqual(
+		{ kind: caps.kind, daemon: caps.daemon, isolation: caps.isolation, lifetime: caps.lifetime, network: caps.network, mount: caps.mount, groups: caps.groups },
+		{ kind: "linux", daemon: "child", isolation: "microvm", lifetime: "janitor", network: ["none", "open", "allow"], mount: ["archil", "sync"], groups: ["exec", "files", "processes"] },
+	);
+	assert.equal(provider.id, "archil");
+	assert.equal(provider.host.facts.parks, "pause", "the host's fact: a parked computer is paused");
+	assert.deepEqual(provider.host.facts.labels, { count: 32, packed: { valueBytes: 63 } }, "Archil's labels, packed: at most 32, each value 1 to 63 of letters, digits and ._-");
+	for (const verb of ["pause", "resume", "start"]) assert.equal(typeof provider.host[verb], "function", `the host's ${verb}`);
+});
+
+test("create with an Archil mount: the image's root helper mounts the folder with the token on stdin alone, before init; create sends Archil no mounts; every exec detached before its shell ended, so init, the mount and sync-serve outlive it; release checks in, stops, then deletes", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const spec = archilSpec();
+	assert.deepEqual(provider.check(spec), []);
+	const computer = made(await create(provider, spec));
+	const [[, request, options]] = vendor.named("create");
+	assert.equal("mounts" in request, false, `create names no mounts: Archil's native mount is never used: ${JSON.stringify(Object.keys(request))}`);
+	assert.equal(request.network, undefined, "no egress deny: the root helper reaches Archil over the sandbox's network");
+	assert.equal(options.wait, false, "create answers the id; the adapter waits for running");
+	assert.equal(request.name, computer.name, "the sandbox's name is the computer's");
+	assert.equal(request.baseImage, IMAGE);
+	noToken(request, "create's request");
+	// The daemon goes in compressed (ArchilHost.upload: gzip, then base64 through exec), and lands as uploaded: the fake
+	// host decodes and decompresses it, and install reads its sha256 back (create would have refused another).
+	const upload = vendor.fake.uploads.at(-1);
+	assert.equal(upload?.through, "exec", JSON.stringify(upload));
+	assert.ok(upload.gzipped > 0, `the daemon went compressed: ${JSON.stringify(upload)}`);
+	noToken(computer, "the create's answer");
+	// The helper's verbs, as root, in order, before init starts.
+	const m = vendor.machineOf(computer.id);
+	const runs = vendor.fake.events.filter((event) => event.machine === m.id).map(({ what }) => what);
+	const at = (what) => runs.indexOf(what);
+	assert.ok(at("run install") < at("run preflight") && at("run preflight") < at("run mount") && at("run mount") < at("run serve") && at("run serve") < at("run start"), runs.join(", "));
+	const mount = vendor.fake.rootRuns.find(({ verb }) => verb === "mount");
+	assert.equal(mount.stdin.trim(), TOKEN, "the token on stdin");
+	noToken(mount.argv, "the mount's argv");
+	assert.deepEqual(m.box.mounted, { disk: DISK, region: REGION, folder: FOLDER }, "the run's folder, mounted by the helper");
+	// Every exec went through the process API under the one command, argv and the mark's nonce in env.
+	for (const [, , command, opts] of vendor.named("run")) {
+		const argvNames = Object.keys(opts.env).filter((name) => name.startsWith("AGENTRUN_ARGV_"));
+		assert.equal(command, expectedCommand(argvNames.length), "the provider's one command: no argument quoted into it");
+		assert.match(opts.env.AGENTRUN_EXIT_MARK, /^agentrun-exit-[0-9a-f]{32}$/, "a fresh nonce per exec");
+		noToken(opts.env, "an exec's env");
+		assert.equal(opts.collectOutput, false, "no output kept by the SDK: it streams");
+		assert.equal(opts.terminal, undefined, "no PTY: stdout and stderr apart, stdin as bytes");
+	}
+	const nonces = vendor.named("run").map(([, , , opts]) => opts.env.AGENTRUN_EXIT_MARK);
+	assert.equal(new Set(nonces).size, nonces.length, "no nonce is used twice");
+	// Each shell's grace runs out. Every exec the create made had been let go of first, so what it started still runs.
+	await vendor.exits();
+	const exits = vendor.named("exit");
+	assert.ok(exits.length > 0);
+	for (const [, , proc, { attached }] of exits) {
+		const disconnected = vendor.calls.findIndex(([name, , of]) => name === "disconnect" && of === proc);
+		const exited = vendor.calls.findIndex(([name, , of]) => name === "exit" && of === proc);
+		assert.equal(attached, false, "the shell ended detached");
+		assert.ok(disconnected >= 0 && disconnected < exited, "disconnect came before the shell's exit");
+	}
+	assert.ok(m.init, "init (computerd) still runs");
+	assert.deepEqual(m.box.mounted, { disk: DISK, region: REGION, folder: FOLDER }, "the Archil client's mount is still there");
+	assert.equal(m.box.served, true, "sync-serve still runs");
+	// Files through computerd, after every exec's shell ended.
+	const connection = made(await provider.connect(computer));
+	const body = Buffer.from("written through computerd\n");
+	made(await connection.client.call("files.write", { path: "/workspace/hello.txt", data: body.toString("base64") }));
+	assert.deepEqual(m.files.get("/workspace/hello.txt"), body, "the file is in the sandbox");
+	const read = made(await connection.client.call("files.read", { path: "/workspace/hello.txt" }));
+	assert.equal(Buffer.from(read.data, "base64").toString("utf8"), body.toString("utf8"), "files.read gives it back");
+	await connection.close();
+	// attach reads the same mount back, with no token.
+	const attached = made(await provider.attach({ id: computer.id }));
+	assert.deepEqual({ ...attached.spec.mount, exclusive: undefined, epoch: undefined }, { kind: "archil", disk: DISK, region: REGION, folder: FOLDER, exclusive: undefined, epoch: undefined });
+	noToken(attached.spec, "the attached spec");
+	made(await provider.release(computer, "delete"));
+	assert.ok(vendor.fake.rootRuns.some(({ verb }) => verb === "checkin"), "release let the folder go: checkin as root");
+	const order = vendor.calls.filter(([name, id]) => (name === "stop" || name === "delete") && id === computer.id).map(([name]) => name);
+	assert.deepEqual(order, ["stop", "delete"], "stop, then delete");
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("the fake ends what an exec started when its shell exits attached, as live Archil does, and keeps it when the exec was let go of first", async () => {
+	// The fake's own model, checked once so the test above means something: sync-serve, started by an exec through the
+	// SDK alone, read to its end with no disconnect, then again let go of once both marks came.
+	const vendor = fakeArchil({ graceMs: 20 });
+	test.after(() => vendor.cleanup());
+	const sandbox = await new vendor.Archil({ apiKey: KEY, region: REGION }).sandboxes.create({ name: "computer-000000000000", baseImage: IMAGE });
+	const m = vendor.machineOf(sandbox.id);
+	const serve = async (detach) => {
+		const mark = `agentrun-exit-${randomBytes(16).toString("hex")}`;
+		const proc = await sandbox.run(expectedCommand(2), { env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", AGENTRUN_EXIT_MARK: mark, AGENTRUN_ARGV_0: ARCHIL_HELPER, AGENTRUN_ARGV_1: "serve" }, collectOutput: false });
+		const seen = { stdout: "", stderr: "" };
+		const order = [];
+		for await (const chunk of proc.output) {
+			seen[chunk.stream] += Buffer.from(chunk.data).toString("latin1");
+			if (seen[chunk.stream] === `\0${mark} 0\n`) order.push(chunk.stream);
+			if (detach && order.length === 2) {
+				await proc.disconnect();
+				break;
+			}
+		}
+		assert.deepEqual(seen, { stdout: `\0${mark} 0\n`, stderr: `\0${mark} 0\n` }, "the mark on each stream, and nothing else");
+		assert.deepEqual(order, ["stdout", "stderr"], "stdout's mark whole first");
+		await vendor.exits();
+		return m.box.served;
+	};
+	assert.equal(await serve(false), false, "attached at the shell's exit: sync-serve ended with it");
+	assert.deepEqual(vendor.named("exit").at(-1)[3], { attached: true });
+	assert.equal(await serve(true), true, "let go of first: sync-serve kept running");
+	assert.deepEqual(vendor.named("exit").at(-1)[3], { attached: false });
+});
+
+test("the wire: the real SDK's create sends no mounts, Archil's egress deny for network none, and labels Archil takes", async (t) => {
+	const { create: createProvider } = await load();
+	const { Archil: Real } = await import("disk");
+	const bodies = [];
+	const server = createServer((req, res) => {
+		let text = "";
+		req.on("data", (chunk) => (text += chunk));
+		req.on("end", () => {
+			bodies.push({ method: req.method, url: req.url, body: text === "" ? undefined : JSON.parse(text) });
+			const sent = text === "" ? {} : JSON.parse(text);
+			const at = new Date().toISOString();
+			res.setHeader("content-type", "application/json");
+			res.end(JSON.stringify({ success: true, data: { sandbox_id: "6f1c2a3b-0000-4000-8000-000000000001", name: sent.name, labels: sent.labels ?? {}, status: "pending", vcpu_count: 1, mem_size_mib: 2048, base_image: sent.base_image, max_ttl_seconds: 3600, max_concurrent_execs: 32, mounts: sent.mounts ?? [], created_at: at, last_active_at: at } }));
+		});
+	});
+	await new Promise((done) => server.listen(0, "127.0.0.1", done));
+	t.after(() => server.close());
+	const baseUrl = `http://127.0.0.1:${server.address().port}`;
+	class Local extends Real {
+		constructor(options) {
+			super({ ...options, baseUrl });
+		}
+	}
+	const provider = await createProvider({ apiKey: KEY, region: REGION, Archil: Local, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const { id } = await provider.host.create(
+		{ name: "computer-0123456789ab", image: IMAGE, labels: { agentrun: "computer-0123456789ab", "agentrun-0": "eJyrVkrOz0nNTVSyUlAqLU4tUqoFAC8bBUE" }, lifetimeMs: 600_000, backstopAt: new Date(Date.now() + 3_600_000).toISOString(), egress: false },
+		CTX,
+	);
+	assert.equal(id, "6f1c2a3b-0000-4000-8000-000000000001");
+	const posted = bodies.find(({ method, url }) => method === "POST" && url.startsWith("/api/sandboxes"));
+	assert.ok(posted, `a POST to /api/sandboxes: ${JSON.stringify(bodies.map(({ method, url }) => `${method} ${url}`))}`);
+	assert.equal("mounts" in posted.body, false, `no native mount: ${JSON.stringify(posted.body.mounts)}`);
+	assert.deepEqual(posted.body.labels, { agentrun: "computer-0123456789ab", "agentrun-0": "eJyrVkrOz0nNTVSyUlAqLU4tUqoFAC8bBUE" }, "the labels as the host was given them");
+	assert.deepEqual(posted.body.network, { egress: { default: "deny" } }, "Archil's egress deny, a second layer under init's");
+	assert.match(posted.url, /wait=false/);
+	assert.equal(posted.body.idle_ttl_seconds, 0, "the idle timer is off: a computer with no process attached is still in use");
+	assert.ok(Math.abs(posted.body.max_ttl_seconds - 3_600) <= 2, `the backstop is the request's, an hour away, not Archil's longest: ${posted.body.max_ttl_seconds}`);
+	assert.equal(posted.body.on_timeout, "delete", "at its backstop Archil deletes it, never pauses it: a paused one would read as a run's park");
+});
+
+test("labels reach Archil packed, each value 1 to 63 of letters, digits and ._- (Archil's 400 otherwise): an ISO deadline, the mount's JSON and a caller's free text, and the computer reads every label back", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const note = "a caller's note: spaces, slashes/colons, {JSON} and more than sixty-three characters of it, é too";
+	const spec = archilSpec({ labels: { ...runLabels(RUN, 1), "agentrun.note": note } });
+	assert.deepEqual(provider.check(spec), [], "nothing for Archil's rules to refuse: the adapter packs");
+	const computer = made(await create(provider, spec));
+	const [[, request]] = vendor.named("create");
+	const stored = Object.entries(request.labels);
+	assert.ok(stored.length > 0 && stored.length <= 32, `at most 32 labels: ${stored.length}`);
+	for (const [key, value] of stored) {
+		assert.match(value, ARCHIL_LABEL_VALUE, `${key}'s value is one Archil takes`);
+		assert.match(key, /^[A-Za-z0-9._/:-]{1,63}$/, `${key} is a name Archil takes`);
+	}
+	assert.ok(!stored.some(([key]) => key === "agentrun.note" || key === "agentrun.run"), "no label is stored as given");
+	noToken(request.labels, "the stored labels");
+	// Read back: the listing gives the caller's labels exactly, and attach and the listing find the computer by them.
+	const listed = made(await provider.list({ "agentrun.note": note }));
+	assert.deepEqual(listed.map((info) => info.ref.id), [computer.id]);
+	const [info] = listed;
+	assert.equal(info.labels["agentrun.note"], note);
+	assert.equal(info.labels["agentrun.run"], RUN);
+	assert.ok(info.deadline instanceof Date && info.deadline.getTime() > Date.now(), "the deadline read back from its ISO label");
+	assert.equal(info.mount?.folder, FOLDER, "the mount's label read back whole");
+	const attached = made(await provider.attach({ labels: { "agentrun.note": note } }));
+	assert.equal(attached.id, computer.id);
+	assert.equal(attached.spec.mount.folder, FOLDER);
+	made(await provider.release(computer, "delete"));
+});
+
+test("an Archil mount holds to the Archil rule: made for a labelled run, under its claim epoch, in that run's folder", async () => {
+	const { vendor, provider } = await setup();
+	const unlabelled = provider.check({ ...SPEC, mount: ARCHIL_MOUNT });
+	assert.ok(unlabelled.some(({ field, message }) => field === "labels" && /agentrun\.run/.test(message)), JSON.stringify(unlabelled));
+	assert.ok(unlabelled.some(({ field, message }) => field === "labels" && /agentrun\.epoch/.test(message)), JSON.stringify(unlabelled));
+	const another = provider.check({ ...SPEC, labels: runLabels("r9876543210", 1), mount: ARCHIL_MOUNT });
+	assert.ok(another.some(({ field, message }) => field === "mount" && /not the run this computer is labelled for/.test(message)), JSON.stringify(another));
+	assert.equal((await create(provider, { ...SPEC, mount: ARCHIL_MOUNT })).ok, false);
+	assert.deepEqual(vendorCalls(vendor), [], "no call reached Archil");
+});
+
+test("a mount of kind disk, Archil's native mount, is no mount kind at all: refused in words before any call to Archil", async () => {
+	const { vendor, provider } = await setup();
+	const spec = { ...SPEC, labels: runLabels(RUN, 1), mount: DISK_MOUNT };
+	const refusals = provider.check(spec);
+	assert.ok(refusals.some(({ field, message }) => field === "mount" && /kind: "archil"/.test(message) && /kind: "sync"/.test(message)), JSON.stringify(refusals));
+	const result = await create(provider, spec);
+	assert.equal(result.ok, false);
+	assert.equal(result.error.code, "refused");
+	assert.match(result.error.message, /^mount: /);
+	assert.deepEqual(vendorCalls(vendor), [], "no call reached Archil");
+});
+
+test("a missing key or region is refused in words, with no client made and no call to Archil", async () => {
+	const { ArchilProvider, create: createProvider } = await load();
+	for (const [options, words] of [
+		[{ region: REGION }, /ARCHIL_API_KEY/],
+		[{ apiKey: "", region: REGION }, /ARCHIL_API_KEY/],
+		[{ apiKey: KEY }, /archilRegion/],
+		[{ apiKey: KEY, region: "Not A Region" }, /archilRegion/],
+	]) {
+		const vendor = fakeArchil();
+		assert.throws(() => new ArchilProvider({ ...options, Archil: vendor.Archil, daemonPath: DAEMON_PATH }), (error) => words.test(error.message) && !error.message.includes(KEY), JSON.stringify(options));
+		await assert.rejects(createProvider({ ...options, Archil: vendor.Archil, daemonPath: DAEMON_PATH }), words);
+		assert.deepEqual(vendor.calls, [], `${JSON.stringify(options)}: nothing called`);
+	}
+});
+
+test("exec keeps stdout and stderr apart and answers the process's own exit code", async () => {
+	const { provider } = await setup();
+	const id = await sandbox(provider);
+	const proc = await provider.host.exec(id, ["sh", "-c", "printf 'to out'; printf 'to err' >&2; exit 3"], CTX);
+	await proc.end();
+	const { stdout, stderr, code } = await finish(proc);
+	assert.equal(stdout.toString(), "to out");
+	assert.equal(stderr.toString(), "to err");
+	assert.equal(code, 3);
+});
+
+test("exec passes argv by env, never quoted into the command, so any byte of an argument arrives as given", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	const word = `it's "quoted" $HOME \`not run\` ; exit 9`;
+	const proc = await provider.host.exec(id, ["printf", "%s", word], CTX);
+	await proc.end();
+	const { stdout, code } = await finish(proc);
+	assert.equal(stdout.toString(), word);
+	assert.equal(code, 0);
+	const [, , command, options] = vendor.named("run").at(-1);
+	assert.equal(command, expectedCommand(3), "the one command for three words");
+	assert.ok(!command.includes(word) && !command.includes("%s\""), `the command holds no argument: ${command}`);
+	assert.deepEqual(
+		Object.fromEntries(Object.entries(options.env).filter(([name]) => name.startsWith("AGENTRUN_ARGV_"))),
+		{ AGENTRUN_ARGV_0: "printf", AGENTRUN_ARGV_1: "%s", AGENTRUN_ARGV_2: word },
+	);
+	assert.deepEqual(Object.keys(options.env).sort(), ["AGENTRUN_ARGV_0", "AGENTRUN_ARGV_1", "AGENTRUN_ARGV_2", "AGENTRUN_EXIT_MARK", "PATH"], "argv, the mark's nonce and PATH, nothing else");
+	assert.equal(options.env.PATH, "/usr/sbin:/usr/bin:/sbin:/bin", "PATH is the system's directories alone");
+});
+
+test("the exec command, run by a real sh: argv from env alone, every name unset before argv runs, argv's exit marked on stdout then stderr, and the shell's own exit the same code 3 s later", async (t) => {
+	const { argvCommand } = await load();
+	assert.equal(argvCommand(3), expectedCommand(3), "the command the fake takes is the provider's");
+	const nonce = `agentrun-exit-${randomBytes(16).toString("hex")}`;
+	const script = 'printf "out:%s:%s" "${AGENTRUN_EXIT_MARK-unset}" "${AGENTRUN_ARGV_0-unset}"; printf "err" >&2; exit 5';
+	const env = { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", AGENTRUN_EXIT_MARK: nonce, AGENTRUN_ARGV_0: "sh", AGENTRUN_ARGV_1: "-c", AGENTRUN_ARGV_2: script };
+	const child = spawn("/bin/sh", ["-c", argvCommand(3)], { env, stdio: ["ignore", "pipe", "pipe"] });
+	t.after(() => child.kill("SIGKILL"));
+	const streams = { stdout: [], stderr: [] };
+	const mark = Buffer.from(`\0${nonce} 5\n`);
+	let markedAt;
+	const marked = () => streams.stdout.length > 0 && Buffer.concat(streams.stdout).includes(mark) && Buffer.concat(streams.stderr).includes(mark);
+	for (const name of ["stdout", "stderr"]) {
+		child[name].on("data", (chunk) => {
+			streams[name].push(chunk);
+			if (markedAt === undefined && marked()) markedAt = Date.now();
+		});
+	}
+	const exitCode = await new Promise((done) => child.on("exit", (code) => done(code)));
+	const exitedAt = Date.now();
+	assert.deepEqual(Buffer.concat(streams.stdout), Buffer.concat([Buffer.from("out:unset:unset"), mark]), "argv ran with the nonce and argv unset; its output, then the mark");
+	assert.deepEqual(Buffer.concat(streams.stderr), Buffer.concat([Buffer.from("err"), mark]));
+	assert.equal(exitCode, 5, "the shell exits with the command's code");
+	assert.ok(markedAt !== undefined && exitedAt - markedAt >= 2_500, `the shell stays after its marks: ${exitedAt - markedAt} ms`);
+});
+
+/** A program that writes exactly these bytes to stdout and stderr, then exits with code: node, given them in base64. */
+const writes = (stdout, stderr, code) => [process.execPath, "-e", `process.stdout.write(Buffer.from("${stdout.toString("base64")}", "base64"), () => process.stderr.write(Buffer.from("${stderr.toString("base64")}", "base64"), () => process.exit(${code})))`];
+
+test("exec answers the command's own exit code from its marks, cuts both marks from their streams byte for byte, and lets go of the process before the command's shell exits", async () => {
+	// Every byte value, a NUL that starts no mark, a mark of another nonce, and no newline at the end.
+	const stdout = Buffer.concat([Buffer.from(Array.from({ length: 256 }, (_, i) => i)), Buffer.from("\0agentrun-exit-"), Buffer.from(`\0agentrun-exit-${"0".repeat(32)} 0\n`), Buffer.from("no newline at the end")]);
+	const stderr = Buffer.from("err\0 not a mark\0agentrun-exi");
+	for (const marks of ["split", "glued", "whole"]) {
+		const { vendor, provider } = await setup({}, { marks, graceMs: 800 });
+		const id = await sandbox(provider);
+		const proc = await provider.host.exec(id, writes(stdout, stderr, 7), CTX);
+		await proc.end();
+		const answered = await finish(proc);
+		const [, , command, { env }] = vendor.named("run").at(-1);
+		assert.equal(command, expectedCommand(3));
+		assert.equal(answered.code, 7, `${marks}: the command's own exit code`);
+		assert.deepEqual(answered.stdout, stdout, `${marks}: stdout as the command wrote it, the mark cut`);
+		assert.deepEqual(answered.stderr, stderr, `${marks}: stderr as the command wrote it, the mark cut`);
+		assert.ok(!answered.stdout.includes(Buffer.from(env.AGENTRUN_EXIT_MARK)) && !answered.stderr.includes(Buffer.from(env.AGENTRUN_EXIT_MARK)), "no trace of the nonce");
+		// Answered within the shell's grace: let go of, and the shell not yet exited.
+		const [disconnect] = vendor.named("disconnect");
+		assert.ok(disconnect, `${marks}: the process was let go of`);
+		const proc_ = disconnect[2];
+		assert.deepEqual(vendor.calls.filter(([name, , of]) => name === "exit" && of === proc_), [], `${marks}: answered before the shell exited`);
+		await vendor.exits();
+		const order = vendor.calls.filter(([name, , of]) => ["disconnect", "exit", "kill"].includes(name) && of === proc_).map(([name, , , how]) => (how ? `${name} ${JSON.stringify(how)}` : name));
+		assert.deepEqual(order, ["disconnect", 'exit {"attached":false}'], `${marks}: let go of, then the shell exited detached; never killed`);
+	}
+});
+
+test("exec of a command that exits 0 with no output answers 0 and two empty streams", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	const proc = await provider.host.exec(id, ["true"], CTX);
+	await proc.end();
+	const { stdout, stderr, code } = await finish(proc);
+	assert.deepEqual([stdout.length, stderr.length, code], [0, 0, 0]);
+	assert.equal(vendor.named("disconnect").length, 1);
+});
+
+test("exec's stdin carries binary bytes as written, and end closes it", async () => {
+	const { provider } = await setup();
+	const id = await sandbox(provider);
+	const proc = await provider.host.exec(id, ["cat"], CTX);
+	const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+	await proc.write(new Uint8Array(bytes.subarray(0, 100)));
+	await proc.write(new Uint8Array(bytes.subarray(100)));
+	await proc.end();
+	const { stdout, code } = await finish(proc);
+	assert.deepEqual(stdout, bytes, "every byte 0-255, in order");
+	assert.equal(code, 0);
+});
+
+test("kill before the marks: the process ends in the sandbox, its streams end, it answers -1, and it is never let go of", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	const proc = await provider.host.exec(id, ["sh", "-c", "printf partial; sleep 30"], CTX);
+	const started = Date.now();
+	const chunks = [];
+	const reading = (async () => {
+		for await (const chunk of proc.stdout) chunks.push(Buffer.from(chunk));
+	})();
+	while (Buffer.concat(chunks).length === 0 && Date.now() - started < 5_000) await new Promise((done) => setTimeout(done, 10));
+	await proc.kill();
+	const [code] = await Promise.all([proc.wait(), reading]);
+	assert.ok(Date.now() - started < 5_000, "it ended at once");
+	assert.equal(code, -1, "killed: no exit code of its own");
+	assert.equal(Buffer.concat(chunks).toString(), "partial", "what it wrote before the kill, and no mark");
+	assert.equal(vendor.named("kill").length, 1, "the SDK's kill was called");
+	assert.deepEqual(vendor.named("disconnect"), [], "never let go of: it was killed");
+	assert.deepEqual(vendor.named("exit"), [], "no shell ran on to its grace");
+});
+
+test("a process that ends with no marks (killed inside the sandbox) answers by wait: -1, never let go of", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	const proc = await provider.host.exec(id, ["sh", "-c", "printf before; kill -9 $$"], CTX);
+	await proc.end();
+	const { stdout, code } = await finish(proc);
+	assert.equal(stdout.toString(), "before");
+	assert.equal(code, -1);
+	assert.deepEqual(vendor.named("disconnect"), []);
+	assert.deepEqual(vendor.named("kill"), [], "the host killed nothing");
+});
+
+test("pause, then resume: the sandbox reads stopped while paused, its processes are kept, and exec works again", async () => {
+	const { vendor, provider } = await setup();
+	const computer = made(await create(provider, { ...SPEC }));
+	const ref = computer;
+	const first = made(await provider.connect(ref));
+	const started = made(await first.client.call("process.start", { argv: ["sleep", "600"] }));
+	await first.close();
+	await provider.host.pause(ref.id, CTX);
+	assert.equal((await provider.host.get(ref.id, CTX)).state, "stopped", "a paused sandbox is stopped, not gone");
+	const refused = await provider.connect(ref);
+	assert.equal(refused.ok, false, "no connection to a paused sandbox");
+	await provider.host.resume(ref.id, CTX);
+	assert.equal((await provider.host.get(ref.id, CTX)).state, "running");
+	const second = made(await provider.connect(ref));
+	const waited = made(await second.client.call("process.wait", { id: started.id }));
+	assert.equal(waited.running, true, "the process started before the pause still runs");
+	const ran = made(await second.client.call("exec.run", { argv: ["true"] }));
+	assert.equal(ran.exitCode, 0, "exec works after the resume");
+	await second.close();
+	assert.deepEqual(
+		vendor.calls.filter(([name, id]) => ["pause", "resume"].includes(name) && id === ref.id).map(([name]) => name),
+		["pause", "resume"],
+	);
+	made(await provider.release(ref, "delete"));
+});
+
+test("a run's park: release stop pauses an Archil sandbox, its processes and mount kept; attach resumes it and reads it back running with its mount; capabilities say it parks by pause", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	assert.equal(provider.capabilities().parks, "pause", "the provider says a stop parks by pause");
+	const computer = made(await create(provider, archilSpec()));
+	const first = made(await provider.connect(computer));
+	const started = made(await first.client.call("process.start", { argv: ["sleep", "600"] }));
+	await first.close();
+	made(await provider.release(computer, "stop"));
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["pause", "stop", "delete"].includes(name) && id === computer.id).map(([name]) => name), ["pause"], "stop paused it, and neither stopped nor deleted it");
+	assert.equal((await provider.host.get(computer.id, CTX)).state, "stopped", "paused, read as stopped");
+	assert.equal((await provider.connect(computer)).ok, false, "no connection while parked");
+	const back = made(await provider.attach({ id: computer.id }));
+	assert.equal(back.id, computer.id, "the same sandbox");
+	assert.equal(back.spec.mount?.kind, "archil", "its mount read back from inside, as at create");
+	noToken(back, "the attach's answer");
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["pause", "resume"].includes(name) && id === computer.id).map(([name]) => name), ["pause", "resume"], "attach resumed it");
+	const again = made(await provider.connect(computer));
+	assert.equal(made(await again.client.call("process.wait", { id: started.id })).running, true, "the process started before the park still runs");
+	await again.close();
+	made(await provider.release(computer, "delete"));
+});
+
+test("a paused Archil sandbox past its deadline is not resumed by attach: refused, and left as it is for the janitor", async (t) => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await provider.release(computer, "stop"));
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() + SPEC.lifetimeMs + 60_000 });
+	const refused = await provider.attach({ id: computer.id });
+	t.mock.timers.reset();
+	assert.equal(refused.ok, false, "refused");
+	assert.match(refused.error.message, /deadline/);
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["resume", "start"].includes(name) && id === computer.id), [], "never resumed");
+	made(await provider.release(computer, "delete"));
+});
+
+test("a stopped Archil sandbox (stopped, not paused: its processes and mount are gone) is gone to attach, so a run's claim takes it as lost; nothing starts, resumes or deletes it", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	await provider.host.stop(computer.id, CTX);
+	const gone = await provider.attach({ id: computer.id });
+	assert.equal(gone.ok, false);
+	assert.equal(gone.error.code, "gone", "gone, as serve's lost-sandbox rule reads it, never refused");
+	assert.match(gone.error.message, /is stopped/);
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["resume", "start", "delete"].includes(name) && id === computer.id), [], "nothing resumed, started or deleted it");
+	made(await provider.release(computer, "delete"));
+});
+
+test("a live connection to an Archil sandbox its vendor stops mid-run: the next call answers gone, and attach of it answers gone, so the run's claim starts a new one", async () => {
+	const { provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	const live = made(await provider.connect(computer));
+	await provider.host.stop(computer.id, CTX);
+	const call = await live.client.call("exec.run", { argv: ["true"] });
+	assert.equal(call.ok, false, "the call fails");
+	assert.equal(call.error.code, "gone");
+	const read = await provider.attach({ id: computer.id });
+	assert.equal(read.ok, false);
+	assert.equal(read.error.code, "gone");
+	await live.close();
+	made(await provider.release(computer, "delete"));
+});
+
+test("stop, then start: the sandbox's files are kept, its processes are gone, and start names no mounts", async () => {
+	const { vendor, provider } = await setup();
+	const computer = made(await create(provider, { ...SPEC }));
+	const ref = computer;
+	const connection = made(await provider.connect(ref));
+	made(await connection.client.call("files.write", { path: "/workspace/kept.txt", data: Buffer.from("kept").toString("base64") }));
+	await connection.close();
+	await provider.host.stop(ref.id, CTX);
+	assert.equal((await provider.host.get(ref.id, CTX)).state, "stopped");
+	await provider.host.start(ref.id, CTX);
+	assert.equal((await provider.host.get(ref.id, CTX)).state, "running");
+	const [, , startOptions] = vendor.named("start").at(-1);
+	assert.equal(startOptions.mounts, undefined, "start names no mounts: Archil's native mount is never used");
+	const kept = await finish(await provider.host.exec(ref.id, ["cat", "/workspace/kept.txt"], CTX));
+	assert.equal(kept.stdout.toString(), "kept", "the file is still there");
+	const gone = await provider.connect(ref);
+	assert.equal(gone.ok, false, "computerd ended with the stop: nothing answers the bridge");
+	made(await provider.release(ref, "delete"));
+});
+
+test("delete stops a running sandbox before it deletes it, and one Archil no longer has is deleted already", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	await provider.host.delete(id, CTX);
+	assert.deepEqual(
+		vendor.calls.filter(([name, of]) => ["stop", "delete"].includes(name) && of === id).map(([name]) => name),
+		["stop", "delete"],
+	);
+	assert.equal(await provider.host.get(id, CTX), undefined, "deleted reads as none");
+	await provider.host.delete(id, CTX);
+	await provider.host.delete("6f1c2a3b-0000-4000-8000-0000000000ff", CTX);
+});
+
+test("a sandbox gone between delete's read and its calls is deleted already: Archil's 404 on stop or delete is done", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	// Another delete takes it as this one's stop goes out: stop and delete each answer 404.
+	const push = vendor.calls.push.bind(vendor.calls);
+	vendor.calls.push = (...entries) => {
+		const length = push(...entries);
+		if (entries.some(([name, of]) => name === "stop" && of === id)) vendor.records.get(id).status = "deleted";
+		return length;
+	};
+	await provider.host.delete(id, CTX);
+	assert.deepEqual(
+		vendor.calls.filter(([name, of]) => ["stop", "delete"].includes(name) && of === id).map(([name]) => name),
+		["stop", "delete"],
+		"both went out, and each 404 read as done",
+	);
+	assert.equal(await provider.host.get(id, CTX), undefined);
+});
+
+test("the leftover sweep lists every sandbox and keeps only ours, by name prefix and labels; it stops, then deletes them, and leaves others' alone", async () => {
+	const run = { "agentrun.conformance": "0123456789ab" };
+	const others = [
+		{ name: "computer-aaaaaaaaaaaa", labels: { "agentrun.computer": "1" } },
+		{ name: "someone-else", labels: { ...run, "agentrun.computer": "1" } },
+		{ name: "computer-bbbbbbbbbbbb", labels: { ...run }, status: "paused" },
+	];
+	const { vendor, provider } = await setup({}, { others });
+	const ours = made(await create(provider, { ...SPEC, labels: run }));
+	const theirs = [...vendor.records.values()].filter((rec) => rec.id !== ours.id).map((rec) => rec.id);
+	const listed = made(await provider.list(run));
+	assert.deepEqual(listed.map((info) => info.ref.id), [ours.id], "ours alone, by the adapter's listing");
+	for (const [, options] of vendor.named("list")) assert.deepEqual(options, {}, "the listing asks Archil for every sandbox: no filter of Archil's is relied on");
+	// The module's sweep (what its archil.leftovers case calls) finds the same by the run's labels,
+	// as the caller gives them: the host keeps them packed.
+	const { leftovers, sweepLeftovers } = await sandboxModule();
+	assert.deepEqual((await leftovers(provider.host, run, CTX)).map(({ id }) => id), [ours.id], "the module's leftovers, by the run's labels");
+	const swept = await sweepLeftovers(provider.host, run, CTX);
+	assert.deepEqual(swept, [ours.id]);
+	assert.deepEqual(
+		vendor.calls.filter(([name, id]) => ["stop", "delete"].includes(name) && id === ours.id).map(([name]) => name),
+		["stop", "delete"],
+	);
+	for (const id of theirs) {
+		assert.notEqual(vendor.records.get(id).status, "deleted", `${vendor.records.get(id).name} is left`);
+		assert.deepEqual(vendor.calls.filter(([name, of]) => ["stop", "delete", "pause"].includes(name) && of === id), [], `nothing was called on ${vendor.records.get(id).name}`);
+	}
+});
+
+test("network none sets Archil's egress deny at create, a second layer under init's; open and a list leave Archil's default", async () => {
+	for (const [network, want] of [
+		["none", { egress: { default: "deny" } }],
+		["open", undefined],
+		[{ allow: ["example.com"] }, undefined],
+	]) {
+		const { vendor, provider } = await setup();
+		made(await create(provider, { ...SPEC, network }));
+		const [[, request]] = vendor.named("create");
+		assert.deepEqual(request.network, want, JSON.stringify(network));
+	}
+});
+
+test("a size within Archil's bounds goes to create; one outside 1-32 vCPU or 256-65536 MiB is refused in words, with no call", async () => {
+	const { vendor, provider } = await setup();
+	for (const [field, value] of [
+		["cpus", 0],
+		["cpus", 33],
+		["cpus", 1.5],
+		["memoryMb", 255],
+		["memoryMb", 65_537],
+		["memoryMb", 1000.5],
+	]) {
+		const refusals = provider.check({ ...SPEC, [field]: value });
+		assert.ok(
+			refusals.some((r) => r.field === field && (field === "cpus" ? /1 to 32 vCPU/ : /256 to 65536 MiB/).test(r.message)),
+			`${field} ${value}: ${JSON.stringify(refusals)}`,
+		);
+		const result = await create(provider, { ...SPEC, [field]: value });
+		assert.equal(result.ok, false);
+	}
+	assert.deepEqual(vendorCalls(vendor), [], "no call reached Archil");
+	assert.deepEqual(provider.check({ ...SPEC, cpus: 32, memoryMb: 65_536 }), []);
+	assert.deepEqual(provider.check({ ...SPEC, cpus: 1, memoryMb: 256 }), []);
+	const computer = made(await create(provider, { ...SPEC, cpus: 2, memoryMb: 4096 }));
+	const [[, request]] = vendor.named("create");
+	assert.equal(request.vcpuCount, 2);
+	assert.equal(request.memSizeMiB, 4096);
+	assert.deepEqual(computer.resources, { cpus: 2, memoryMb: 4096 }, "the size Archil answers, which its time is priced by");
+});
+
+test("Archil's states read as the adapter's: pending starting, paused and stopped stopped, failed gone with Archil's words, deleted none", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	const rec = vendor.records.get(id);
+	for (const [status, state] of [
+		["pending", "starting"],
+		["running", "running"],
+		["pausing", "stopped"],
+		["paused", "stopped"],
+		["stopping", "stopped"],
+		["stopped", "stopped"],
+		["exited", "gone"],
+		["failed", "gone"],
+		["deleting", "gone"],
+	]) {
+		rec.status = status;
+		assert.equal((await provider.host.get(id, CTX)).state, state, status);
+	}
+	rec.status = "failed";
+	rec.exitReason = "the root disk failed to mount";
+	assert.equal((await provider.host.get(id, CTX)).why, "the root disk failed to mount");
+	rec.status = "deleted";
+	assert.equal(await provider.host.get(id, CTX), undefined);
+});
+
+test("other providers' creates are as they were: no disk reaches a host's request, and a mount of kind disk is refused everywhere in words", async () => {
+	const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR });
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	made(await create(provider, { ...SPEC, image: "img" }));
+	const [, request] = fake.calls.find(([name]) => name === "create");
+	assert.deepEqual(Object.keys(request).sort(), ["backstopAt", "egress", "image", "labels", "lifetimeMs", "name"], "the request's fields, with no disk");
+	const refusals = provider.check({ ...SPEC, image: "img", labels: runLabels(RUN, 1), mount: DISK_MOUNT });
+	assert.ok(refusals.some(({ field, message }) => field === "mount" && /kind: "archil"/.test(message)), JSON.stringify(refusals));
+	const { E2BProvider } = await import("../dist/e2b.js");
+	const e2bCalls = [];
+	const Sandbox = Object.fromEntries(["create", "connect", "getInfo", "setTimeout", "kill"].map((name) => [name, async (...args) => (e2bCalls.push([name, ...args]), Promise.reject(Object.assign(new Error("401"), { name: "AuthenticationError" })))]));
+	Sandbox.list = () => ({ hasNext: false, nextItems: async () => [] });
+	const e2b = new E2BProvider({ apiKey: "fake-test-key", Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" });
+	assert.ok(e2b.check({ ...SPEC, image: "base", labels: runLabels(RUN, 1), mount: DISK_MOUNT }).some(({ field }) => field === "mount"), "E2B refuses a disk mount");
+	await create(e2b, { ...SPEC, image: "base" });
+	const [, , options] = e2bCalls.find(([name]) => name === "create");
+	assert.deepEqual(Object.keys(options).filter((key) => /mount|disk|volume/i.test(key)), [], "E2B's create options name no mount");
+	assert.deepEqual(options.network, { allowPublicTraffic: false }, "E2B's network option as it was");
+	assert.ok(!JSON.stringify(options).includes(DISK), "nothing of a disk reaches E2B");
+});
+
+test("the conformance module reads COMPUTER_ARCHIL_* alone after its live switch, and mountFor(\"archil\") gives a fresh run folder on the disk COMPUTER_ARCHIL_* name, with the token, as E2B's module does", async () => {
+	const module = await sandboxModule();
+	const { ENV, settingsFromEnv, createProvider, createHost, mountFor, cases } = module;
+	assert.equal(ENV.live, "AGENTRUN_COMPUTER_LIVE_ARCHIL");
+	assert.deepEqual(Object.keys(ENV).filter((name) => /disk|s3/i.test(name)), [], "the provider's settings name no disk: the mount's are ARCHIL_ENV's");
+	assert.throws(() => settingsFromEnv({ ARCHIL_API_KEY: KEY }), (error) => /set COMPUTER_ARCHIL_API_KEY/.test(error.message) && !error.message.includes(KEY));
+	assert.throws(() => settingsFromEnv({ [ENV.key]: KEY }), /COMPUTER_ARCHIL_REGION/);
+	assert.deepEqual(settingsFromEnv({ [ENV.key]: KEY, [ENV.region]: REGION }), { apiKey: KEY, region: REGION });
+	const env = { [ENV.key]: KEY, [ENV.region]: REGION };
+	const vendor = fakeArchil();
+	await assert.rejects(createProvider({ env, Archil: vendor.Archil }), /set AGENTRUN_COMPUTER_LIVE_ARCHIL=1/);
+	assert.equal((await createProvider({ env: { ...env, [ENV.live]: "1" }, Archil: vendor.Archil })).capabilities().maxLifetimeMs, 30 * 60_000);
+	assert.equal((await createHost({ env, Archil: vendor.Archil })).descriptor.id, "archil");
+	// The mount's settings are the shared ones (conformance/archil.ts ARCHIL_ENV), the key and region among them.
+	const settings = { COMPUTER_ARCHIL_DISK: DISK, COMPUTER_ARCHIL_REGION: REGION, COMPUTER_ARCHIL_TOKEN: TOKEN, COMPUTER_ARCHIL_API_KEY: KEY, COMPUTER_ARCHIL_S3_URL: "https://s3.green.us-east-1.aws.prod.archil.com" };
+	assert.equal(await mountFor("bind", { env: { ...settings, [ENV.live]: "1" } }), undefined);
+	assert.equal(await mountFor("disk", { env: { ...settings, [ENV.live]: "1" } }), undefined, "no disk kind");
+	assert.equal(await mountFor("archil", { env: {} }), undefined, "nothing named: the Archil mount cases skip");
+	await assert.rejects(mountFor("archil", { env: { COMPUTER_ARCHIL_TOKEN: TOKEN } }), (error) => /COMPUTER_ARCHIL_DISK/.test(error.message) && !error.message.includes(TOKEN));
+	assert.equal(await mountFor("archil", { env }), undefined, "the module's key and region alone name no mount: the Archil mount cases skip");
+	await assert.rejects(mountFor("archil", { env: settings, archil: { objects: fakeObjects() } }), /AGENTRUN_COMPUTER_LIVE_ARCHIL/);
+	const objects = fakeObjects();
+	const folder = await mountFor("archil", { env: { ...settings, [ENV.live]: "1" }, archil: { objects } });
+	assert.deepEqual({ ...folder.mount, folder: undefined }, { ...ARCHIL_MOUNT, folder: undefined });
+	assert.match(folder.mount.folder, /^agents\/conformance\/runs\/[A-Za-z0-9][A-Za-z0-9_-]*\/work$/);
+	await folder.write("b.txt", Buffer.from("outside\n"));
+	assert.equal(Buffer.from(await folder.read("b.txt")).toString("utf8"), "outside\n");
+	await folder.close();
+	assert.equal(objects.objects.size, 0);
+	noToken(objects.calls, "the object API's calls");
+	assert.deepEqual(cases.map(({ id }) => id), ["archil.pause-resume", "archil.stop-start", "archil.leftovers"]);
+	vendor.cleanup();
+});
+
+test("the conformance CLI runs a module's own cases beside the suite's: --only names one by id", async () => {
+	const { main } = await import("../dist/conformance/cli.js");
+	let text = "";
+	const stdout = { write: (chunk, done) => ((text += chunk), done?.(), true) };
+	const code = await main(["--provider", "./fixtures/cases-provider.mjs", "--only", "module.own-case", "--json"], { stdout, cwd: new URL(".", import.meta.url).pathname });
+	const report = JSON.parse(text);
+	assert.deepEqual(report.results.map(({ id, status, observed }) => [id, status, observed]), [["module.own-case", "pass", ["the module's own case ran"]]]);
+	assert.equal(code, 3, "a run of one case leaves Core out: partial");
+});
+
+/** The suite's cases of `ids`, each found. */
+async function casesOf(ids) {
+	const { conformanceCases } = await import("../dist/conformance/index.js");
+	const found = conformanceCases.filter((one) => ids.includes(one.id));
+	assert.deepEqual(found.map(({ id }) => id).sort(), [...ids].sort(), "the suite holds each case");
+	return found;
+}
+
+test("on the fake, the module's own cases, the provider group's Core cases and the undeclared kinds' case pass, and nothing is left", async () => {
+	const { conformanceCases, runConformance } = await import("../dist/conformance/index.js");
+	const { cases } = await sandboxModule();
+	const { vendor, provider } = await setup();
+	const core = conformanceCases.filter((one) => one.group === "provider" && one.level === "core" && one.id !== "provider.deadline");
+	const undeclared = await casesOf(["mount.undeclared-kind"]);
+	const report = await runConformance(provider, { image: IMAGE, cases: [...core, ...undeclared, ...cases], caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
+	assert.deepEqual(
+		report.results.filter(({ status }) => status !== "pass").map(({ id, status, reason }) => `${id} ${status}: ${reason}`),
+		[],
+	);
+	assert.deepEqual(report.cleanup.sweep.stillThere, []);
+	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
+});

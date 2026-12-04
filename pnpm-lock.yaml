@@ -257,8 +257,8 @@ importers:
         specifier: 0.3.1
         version: 0.3.1
       disk:
-        specifier: 1.12.0
-        version: 1.12.0(zod@4.6.6)
+        specifier: 1.15.1
+        version: 1.15.1(zod@4.6.6)
       e2b:
         specifier: 2.63.0
         version: 2.63.0
@@ -503,8 +503,8 @@ importers:
         specifier: 11.0.0
         version: 11.0.0
       disk:
-        specifier: 1.12.0
-        version: 1.12.0(zod@4.6.6)
+        specifier: 1.15.1
+        version: 1.15.1(zod@4.6.6)
       fast-xml-parser:
         specifier: 4.5.7
         version: 4.5.7
@@ -674,8 +674,13 @@ packages:
       zod:
         optional: true
 
-  '@archildata/api-types@0.0.81':
-    resolution: {integrity: sha512-v5POIAOhko0pzVM9kQUvFJj31D3fDo/8kwHgmly0wNT20SepGPGThoB6qOcvUoA3rfiS3PGCkynLNfkoZf/QxQ==}
+  '@archildata/api-types@0.0.98':
+    resolution: {integrity: sha512-6IOTVZ9E6W8CSgjlBGH/GpKX+3rB2c9Jef8nAheOmDpnyAjPAn9HTl7r3SQ9MqeOAnldLPumtJWR7zE81GHn3A==}
+    peerDependencies:
+      '@bufbuild/protobuf': ^2.16.0
+    peerDependenciesMeta:
+      '@bufbuild/protobuf':
+        optional: true
 
   '@aws-sdk/client-bedrock-runtime@3.1127.0':
     resolution: {integrity: sha512-IDl/lrPb90aH+pZFHGNDmgH9nAUQj5PlZH1sJ3w7RikctyjHSnY3oNjZhrLoaBoQn/rNK0zsP6OHEqEhj2tdLA==}
@@ -1783,8 +1788,8 @@ packages:
     resolution: {integrity: sha512-DPi0FmjiSU5EvQV0++GFDOJ9ASQUVFh5kD+OzOnYdi7n3Wpm9hWWGfB/O2blfHcMVTL5WkQXSnRiK9makhrcnw==}
     engines: {node: '>=0.3.1'}
 
-  disk@1.12.0:
-    resolution: {integrity: sha512-IOM4H9D5+iiiGI6QUmQBMtx6EFlntK8rRgdvuvbjGdW0JUxWhpD/djsRqFxH201rHaCjxLk4O/R+ySb1gTWewA==}
+  disk@1.15.1:
+    resolution: {integrity: sha512-NOnvg6Ps5/uoyycApAKnvC8UotV0njzYNHdDC6HqRDPNGOTJpYESyEh6L5YqZLr2SZqjmezEymlsY6X1cVtunw==}
     engines: {node: '>= 22.19.0'}
     hasBin: true
     peerDependencies:
@@ -3024,7 +3029,9 @@ snapshots:
     optionalDependencies:
       zod: 4.6.6
 
-  '@archildata/api-types@0.0.81': {}
+  '@archildata/api-types@0.0.98(@bufbuild/protobuf@2.17.0)':
+    optionalDependencies:
+      '@bufbuild/protobuf': 2.17.0
 
   '@aws-sdk/client-bedrock-runtime@3.1127.0':
     dependencies:
@@ -4193,9 +4200,10 @@ snapshots:
 
   diff@8.0.4: {}
 
-  disk@1.12.0(zod@4.6.6):
+  disk@1.15.1(zod@4.6.6):
     dependencies:
-      '@archildata/api-types': 0.0.81
+      '@archildata/api-types': 0.0.98(@bufbuild/protobuf@2.17.0)
+      '@bufbuild/protobuf': 2.17.0
       undici: 8.14.0
     optionalDependencies:
       zod: 4.6.6

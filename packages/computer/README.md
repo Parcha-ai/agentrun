@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -761,6 +761,7 @@ live under:
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
+  | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -3739,6 +3740,58 @@ ping; output trailing the `completion` message, and the socket closing after it;
 name answering 409; a service's id being its name; the annotations read back on `get` as given; the quickstart's scale
 call after create being needed or harmless; a deleted service answering 404; amd64, with no vendor agent on TCP; and
 root making a network namespace.
+
+## Archil
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key and the region are the caller's to pass (serve's ARCHIL_API_KEY and its archilRegion setting).
+const archil = await providerFor("archil", { apiKey, region: "aws-us-east-1" });
+const image = await archil.prepareImage();
+const made = await archil.create(
+	{ image: image.value, lifetimeMs: 600_000, network: "none", mount: { kind: "disk", disk, region: "aws-us-east-1", folder } },
+	{ requestId: "r1#3" },
+);
+```
+
+An Archil computer is one of Archil's persistent sandboxes, a microVM from the box image's public tag (`prepareImage()`,
+no call) or the spec's image, in the region the provider is made for (`aws-us-east-1`, `aws-us-west-2`,
+`aws-eu-west-1` or `gcp-us-central1`; no default, since a key and a disk are each one region's). It is a sandbox alone.
+Archil runs on the shared machine-host adapter ([PROVIDERS.md](PROVIDERS.md)): `src/archil.ts` is its `MachineHost`,
+over the `disk` SDK (1.15.1, an optional dependency loaded on first use).
+
+| MachineHost | Archil |
+| --- | --- |
+| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels, the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours), `idleTtlSeconds` 0 (off), egress deny for network `none`, and a disk mount's folder as Archil's own mount at `/workspace`; it answers without waiting for the boot |
+| `get` | `sandboxes.get`: Archil's status as `starting`, `running`, `stopped` or `gone`, with the vCPUs and memory it runs at and the disks it mounted; a 404 or a deleted sandbox is none |
+| `list` | `sandboxes.list()`, every page, kept by the `computer-` name prefix and every asked label |
+| `delete` | a stop, unless the sandbox is stopping, stopped or ended already, then a delete; a 404 is done |
+| `exec` | `sandbox.run` with `collectOutput: false`: the argv as `AGENTRUN_ARGV_<n>` environment variables, which the shell command execs, so nothing is quoted into it; stdout and stderr apart, stdin and its end, the exit code, and the SDK's kill |
+| `pause`, `resume`, `start` | the sandbox's own: `facts.parks` is `"pause"`. Nothing in the adapter calls them yet |
+
+The run's folder is the `disk` mount kind, `{ kind: "disk", disk, region, folder }`: a subdirectory of an Archil disk
+that Archil mounts at `/workspace` itself, from the first boot, exclusive. There is no token, and nothing of Archil's
+client runs in the sandbox. `check()` refuses a disk in another region than the provider's, in words, before any call;
+the read-back takes the mount Archil says it made beside the mount table inside. The `archil` mount kind, which mounts
+a disk with a token through the box image's helper, is not one this provider takes. No `upload` and no `extend` (the
+janitor moves the deadline label). Archil's errors map by status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`,
+400 and 422 `invalid`, 429 and 503 `limit`.
+
+serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
+([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).
+
+The conformance module, `dist/conformance/archil-sandbox.js`, checks `AGENTRUN_COMPUTER_LIVE_ARCHIL=1` first, then
+reads `COMPUTER_ARCHIL_API_KEY` and `COMPUTER_ARCHIL_REGION`, both required, and `COMPUTER_ARCHIL_DAEMON` and
+`COMPUTER_ARCHIL_MAX_LIFETIME_MS`, never `ARCHIL_API_KEY`. The disk mount cases run where `COMPUTER_ARCHIL_DISK` names
+a disk in that region and `COMPUTER_ARCHIL_S3_URL` its object API; they skip otherwise. Its own cases are
+`archil.pause-resume` (a process kept across a pause), `archil.stop-start` (a file kept across a stop) and
+`archil.leftovers` (the sweep finds and deletes a run's sandbox). Every computer of a run lives at most 30 minutes.
+
+Unverified until the live run: the native mount being exclusive, and a stop letting its hold go; the mount table
+inside reading it; exec running as root, its kill, and root making a network namespace; a paused sandbox keeping its
+processes; egress deny leaving the native mount working; the listing reading back labels and names; and an idle TTL of
+0 never parking a sandbox, with the backstop parking one by pause.
 
 ## Conformance
 

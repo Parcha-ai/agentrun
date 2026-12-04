@@ -1,0 +1,436 @@
+// A fake of the slice of Archil's `disk` SDK the archil provider calls (src/archil.ts): `new Archil({ apiKey, region })`
+// and its `sandboxes` (create, get, list), each Sandbox's run, refresh, stop, start, pause, resume and delete, and each
+// process's output, sendInput, closeStdin, kill, disconnect and wait. It plays the vendor's sandboxes over the adapter's
+// one fake host (fake-host.mjs): a sandbox is a fake machine, whose root shell runs the adapter's scripts (the Archil
+// helper's verbs among them) and whose computerd answers the bridge, so the provider's create, files and delete go
+// through computerd as they would in Archil. Any other command (a test's own `sh -c ...`, `cat`) runs as a real process
+// on this machine, so exit codes, stderr, binary stdin and kill are real. Nothing reaches the network, and no SDK is
+// loaded.
+//
+// What it holds to, as the SDK's docs and the live run say (disk 1.15.1; aws-us-east-1, 12-03): a process runs only in a
+// running sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the
+// files; start boots a stopped one with its mounts unless given others; a missing sandbox is ArchilApiError 404; create
+// refuses (400) a label value outside 1 to 63 of letters, digits and ._-, and more than 32 labels.
+//
+// The exec command: run() takes the provider's one command alone (argvOf), its argv and the exit mark's nonce in env.
+// Each process plays that command's shell: once what it ran has ended and said all it had, the shell writes the mark
+// (a NUL, the nonce, a space, the code and a newline) on stdout, then on stderr, and stays graceMs more before it exits.
+// A shell that exits while its connection is attached ends what its command started, as live Archil does: init
+// (computerd), the Archil client's mount and sync-serve. disconnect() detaches: the shell still exits, and what it
+// started keeps running. A killed process writes no mark. `calls` records ["disconnect", sandbox, process] and
+// ["exit", sandbox, process, { attached }] in the order they happen.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { PassThrough } from "node:stream";
+import { fakeHost } from "./fake-host.mjs";
+import { rootVerb } from "./fake-archil.mjs";
+import { scriptOfWords } from "./fake-shell.mjs";
+
+export const REGION = "aws-us-east-1";
+export const DISK = "dsk-00000000000baf76";
+export const KEY = "fake-test-key";
+/** Archil's label rules on create (its 400, live 12-03): a value of 1 to 63 of these, at most 32 labels. */
+export const ARCHIL_LABEL_VALUE = /^[A-Za-z0-9._-]{1,63}$/;
+const ARCHIL_LABEL_COUNT = 32;
+/** The env name of an exec's exit mark nonce, and the nonce's shape. */
+export const EXIT_MARK = "AGENTRUN_EXIT_MARK";
+const NONCE = /^agentrun-exit-[0-9a-f]{32}$/;
+
+/** The SDK's error for an API answer that is not ok: its HTTP status and Archil's code. */
+export class ArchilApiError extends Error {
+	name = "ArchilApiError";
+	constructor(status, code, message) {
+		super(message);
+		this.status = status;
+		this.code = code;
+	}
+}
+
+/**
+ * The one command this fake runs, for argv of `count` words, written out here on its own (not imported from the
+ * provider), so a change to what the shell does shows as a refused command: the nonce and argv from env, all unset,
+ * argv run as a child, its exit marked on stdout and then stderr, the shell kept 3 s, then its exit the command's.
+ */
+export function expectedCommand(count) {
+	const names = Array.from({ length: count }, (_, i) => `AGENTRUN_ARGV_${i}`);
+	return `m=$AGENTRUN_EXIT_MARK; set -- ${names.map((name) => `"$${name}"`).join(" ")}; unset AGENTRUN_EXIT_MARK ${names.join(" ")}; "$@"; r=$?; printf '\\000%s %d\\n' "$m" "$r"; printf '\\000%s %d\\n' "$m" "$r" >&2; sleep 3; exit "$r"`;
+}
+
+/**
+ * The argv and exit mark nonce a command the provider gives run() carries in its env: AGENTRUN_ARGV_0..n and
+ * AGENTRUN_EXIT_MARK, read back as a shell would run the one command this fake takes (expectedCommand). Any other
+ * command, or a missing or malformed nonce, throws, so a provider that quotes argv into the command itself, or runs one
+ * that marks no exit, never runs here.
+ */
+export function argvOf(command, env = {}) {
+	const names = Object.keys(env)
+		.filter((name) => /^AGENTRUN_ARGV_\d+$/.test(name))
+		.sort((a, b) => Number(a.slice(13)) - Number(b.slice(13)));
+	names.forEach((name, i) => {
+		if (name !== `AGENTRUN_ARGV_${i}`) throw new Error(`run's env skips AGENTRUN_ARGV_${i}`);
+	});
+	if (names.length === 0 || command !== expectedCommand(names.length)) throw new Error(`the fake runs only the provider's argv-by-env command, not ${JSON.stringify(command)}`);
+	const mark = env[EXIT_MARK];
+	if (typeof mark !== "string" || !NONCE.test(mark)) throw new Error(`run's env gives no exit mark nonce (${EXIT_MARK}): ${JSON.stringify(mark)}`);
+	return { argv: names.map((name) => env[name]), mark };
+}
+
+/** The adapter's own command argv is, by its kind (a root verb or a script's), or undefined for any other. */
+const adapterKind = (argv) => rootVerb(argv) ?? scriptOfWords(argv)?.kind ?? (argv[2]?.includes("base64 -d") ? "upload" : argv[2]?.includes("touch") ? "touch" : undefined);
+
+/** Two tagged streams merged into one, in the order their chunks come, as SandboxProcess.output gives them. */
+function merged(stdout, stderr) {
+	const queue = [];
+	let open = 2;
+	let wake;
+	const pump = async (stream, name) => {
+		try {
+			for await (const data of stream) {
+				queue.push({ stream: name, offset: 0, data: new Uint8Array(data) });
+				wake?.();
+			}
+		} catch {
+			// A stream that broke ends like one that ended.
+		}
+		open--;
+		wake?.();
+	};
+	void pump(stdout, "stdout");
+	void pump(stderr, "stderr");
+	return {
+		async *[Symbol.asyncIterator]() {
+			for (;;) {
+				if (queue.length > 0) yield queue.shift();
+				else if (open === 0) return;
+				else await new Promise((done) => (wake = done));
+			}
+		},
+	};
+}
+
+/** Ends a real process and every process of its group, the group it leads; one that has exited is left alone. */
+function killGroup(child) {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	try {
+		process.kill(-child.pid, "SIGKILL");
+	} catch {
+		child.kill("SIGKILL");
+	}
+}
+
+/** A deferred: a promise and the hand that settles it. */
+function deferred() {
+	let resolve;
+	const promise = new Promise((done) => (resolve = done));
+	return { promise, resolve };
+}
+
+/**
+ * The fake SDK. Options: region, the one the account's key is for (a client made for another is refused at its first
+ * call, as Archil's per-region keys are); host, the fake host's options (fake-host.mjs); others, sandboxes of the
+ * account this provider never made ({ name, labels, status }), which the listing shows; graceMs, how long a shell stays
+ * after its exit marks (the command's 3 s, shorter here; only a host that never detaches waits on it); marks, how the
+ * marks come: "split" (default: each mark in two chunks, stdout's and stderr's interleaved), "glued" (stdout's mark in
+ * one chunk with the output's last stdout bytes) or "whole".
+ * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
+ * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
+ * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["start", id, options], ["pause", id],
+ * ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake host), spawned (the real processes it
+ * started), machineOf(id), exits() (a promise of every shell exit pending now).
+ */
+export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
+	const calls = [];
+	const records = new Map();
+	const spawned = new Set();
+	const timers = new Set();
+	const pending = new Set();
+	const fake = fakeHost(hostOptions);
+	const now = () => new Date();
+	const missing = (id) => new ArchilApiError(404, "sandbox_not_found", `Sandbox ${id} not found`);
+	const record = (id) => {
+		const found = records.get(id);
+		if (found === undefined || found.status === "deleted") throw missing(id);
+		return found;
+	};
+	const machineOf = (id) => fake.machines.get(records.get(id)?.machine);
+	const closeConnections = (m) => {
+		for (const bridge of m?.bridges ?? []) bridge.exit(255);
+		if (m) m.bridges = [];
+	};
+	const endProcesses = (rec) => {
+		const m = fake.machines.get(rec.machine);
+		closeConnections(m);
+		if (m) {
+			m.init = undefined;
+			m.processes = [];
+		}
+		for (const child of rec.children) killGroup(child);
+		rec.children.clear();
+	};
+	/** What an adapter command of this kind started, ended: the shell that ran it exited attached. */
+	const endStarted = (m, kind) => {
+		if (m === undefined) return;
+		if (kind === "start") m.init = undefined;
+		if (kind === "serve") m.box.served = false;
+		if (kind === "mount") m.box.mounted = undefined;
+	};
+
+	for (const other of others) {
+		const id = randomUUID();
+		records.set(id, { id, name: other.name, labels: { ...(other.labels ?? {}) }, status: other.status ?? "running", vcpuCount: 1, memSizeMiB: 2048, mounts: [], createdAt: now(), children: new Set(), machine: undefined, network: undefined });
+	}
+
+	/**
+	 * The command's shell around one inner process ({ output, code, kill, sendInput, closeStdin }, code a promise of its
+	 * exit code, or undefined when it was killed): its output as it comes; then, unless killed, the exit marks; then the
+	 * grace, after which the shell exits, ending what it started (`kind`) if still attached.
+	 */
+	function shell(rec, inner, mark, kind) {
+		const id = randomUUID();
+		const detach = deferred();
+		const exit = deferred();
+		let killed = false;
+		let attached = true;
+		const markOf = (code, stream) => ({ stream, offset: 0, data: new Uint8Array(Buffer.from(`\0${mark} ${code}\n`, "latin1")) });
+		const settled = inner.code.then((code) => {
+			if (killed || code === undefined) {
+				exit.resolve(undefined);
+				return undefined;
+			}
+			// The marks are written: the shell stays graceMs, then exits.
+			const timer = setTimeout(() => {
+				timers.delete(timer);
+				calls.push(["exit", rec.id, id, { attached }]);
+				if (attached) endStarted(fake.machines.get(rec.machine), kind);
+				exit.resolve(code);
+			}, graceMs);
+			timers.add(timer);
+			return code;
+		});
+		pending.add(exit.promise);
+		void exit.promise.then(() => pending.delete(exit.promise));
+		const output = {
+			async *[Symbol.asyncIterator]() {
+				let held;
+				for await (const chunk of inner.output) {
+					if (killed) return;
+					if (marks === "glued" && chunk.stream === "stdout") {
+						if (held) yield held;
+						held = chunk;
+						continue;
+					}
+					yield chunk;
+				}
+				const code = await settled;
+				if (killed || code === undefined) {
+					if (held) yield held;
+					return;
+				}
+				const [out, err] = [markOf(code, "stdout"), markOf(code, "stderr")];
+				const pieces =
+					marks === "split"
+						? [
+								{ ...out, data: out.data.subarray(0, 9) },
+								{ ...err, data: err.data.subarray(0, 4) },
+								{ ...out, data: out.data.subarray(9) },
+								{ ...err, data: err.data.subarray(4) },
+							]
+						: marks === "glued"
+							? [{ ...out, data: new Uint8Array(Buffer.concat([Buffer.from(held?.data ?? []), Buffer.from(out.data)])) }, err]
+							: [out, err];
+				for (const piece of pieces) {
+					if (!attached) return;
+					yield piece;
+				}
+				// The shell's grace: the stream stays open until it exits, or the host detaches.
+				await Promise.race([exit.promise, detach.promise]);
+			},
+		};
+		return {
+			id,
+			output,
+			sendInput: (data) => inner.sendInput(typeof data === "string" ? Buffer.from(data) : data),
+			closeStdin: () => inner.closeStdin(),
+			kill: async () => {
+				killed = true;
+				calls.push(["kill", rec.id, id]);
+				await inner.kill();
+				exit.resolve(undefined);
+			},
+			disconnect: async () => {
+				calls.push(["disconnect", rec.id, id]);
+				attached = false;
+				detach.resolve();
+			},
+			wait: async () => {
+				const code = await exit.promise;
+				return killed || code === undefined ? { status: "cancelled", stdout: "", stderr: "" } : { status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" };
+			},
+		};
+	}
+
+	/** One process, under the command's shell: the fake host's (an adapter command) or a real one (anything else). */
+	async function processOf(rec, argv, mark) {
+		const kind = adapterKind(argv);
+		if (kind !== undefined) {
+			const proc = await fake.host.exec(rec.machine, argv, { timeoutMs: 2_000 });
+			return shell(rec, { output: merged(proc.stdout, proc.stderr), code: proc.wait(), sendInput: (data) => proc.write(data), closeStdin: () => proc.end(), kill: () => proc.kill() }, mark, kind);
+		}
+		if (argv[0] === "cat" && argv.length === 2 && argv[1].startsWith("/")) {
+			// One file of the sandbox's own, read from its machine, never this host's.
+			const bytes = fake.machines.get(rec.machine)?.files.get(argv[1]);
+			const [out, err] = [new PassThrough(), new PassThrough()];
+			if (bytes === undefined) err.end(`cat: ${argv[1]}: No such file or directory\n`);
+			else err.end();
+			out.end(bytes ?? Buffer.alloc(0));
+			return shell(rec, { output: merged(out, err), code: Promise.resolve(bytes === undefined ? 1 : 0), sendInput: async () => {}, closeStdin: async () => {}, kill: async () => {} }, mark, undefined);
+		}
+		// A process group of its own, so a kill ends what it started too (a shell's sleep), as the sandbox's kill does.
+		const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"], detached: true });
+		spawned.add(child);
+		rec.children.add(child);
+		child.stdin.on("error", () => {});
+		const code = new Promise((done) =>
+			child.on("close", (exitCode) => {
+				rec.children.delete(child);
+				done(exitCode === null ? undefined : exitCode);
+			}),
+		);
+		return shell(
+			rec,
+			{
+				output: merged(child.stdout, child.stderr),
+				code,
+				sendInput: (data) => new Promise((done, fail) => child.stdin.write(Buffer.from(data), (error) => (error ? fail(error) : done()))),
+				closeStdin: async () => void child.stdin.end(),
+				kill: async () => killGroup(child),
+			},
+			mark,
+			undefined,
+		);
+	}
+
+	/** A Sandbox as the SDK gives one: its fields as last read, its calls reading the record live. */
+	function sandboxOf(rec) {
+		const sandbox = {
+			id: rec.id,
+			name: rec.name,
+			labels: { ...rec.labels },
+			status: rec.status,
+			vcpuCount: rec.vcpuCount,
+			memSizeMiB: rec.memSizeMiB,
+			mounts: rec.mounts.map((mount) => ({ ...mount })),
+			createdAt: rec.createdAt,
+			...(rec.exitReason === undefined ? {} : { exitReason: rec.exitReason }),
+			async refresh() {
+				calls.push(["refresh", rec.id]);
+				Object.assign(sandbox, sandboxOf(record(rec.id)));
+				return sandbox;
+			},
+			async run(command, options = {}) {
+				calls.push(["run", rec.id, command, structuredClone({ ...options })]);
+				const now = record(rec.id);
+				if (now.status !== "running") throw new ArchilApiError(409, "sandbox_not_running", `Sandbox ${rec.id} is ${now.status}, not running`);
+				if (options.terminal) throw new Error("the fake runs no PTY: the provider asks for none");
+				const { argv, mark } = argvOf(command, options.env);
+				return processOf(now, argv, mark);
+			},
+			async stop() {
+				calls.push(["stop", rec.id]);
+				const now = record(rec.id);
+				if (now.status === "pausing") throw new ArchilApiError(409, "sandbox_pausing", "a pause is in progress");
+				endProcesses(now);
+				now.status = "stopped";
+				return sandboxOf(now);
+			},
+			async start(options = {}) {
+				calls.push(["start", rec.id, structuredClone({ ...options })]);
+				const now = record(rec.id);
+				if (!["stopped", "paused", "failed", "exited"].includes(now.status)) throw new ArchilApiError(409, "sandbox_start_conflict", `Sandbox ${rec.id} is ${now.status}`);
+				// A cold boot from disk: a paused one's memory, and so its processes, are dropped.
+				endProcesses(now);
+				if (options.mounts !== undefined) now.mounts = options.mounts.map((mount) => ({ diskId: mount.disk, path: mount.path, subdirectory: mount.subdirectory, readOnly: Boolean(mount.readOnly), conditional: Boolean(mount.conditional) }));
+				now.status = "running";
+				return sandboxOf(now);
+			},
+			async pause() {
+				calls.push(["pause", rec.id]);
+				const now = record(rec.id);
+				if (now.status === "pending") throw new ArchilApiError(409, "sandbox_pending", "a pending sandbox cannot pause");
+				// Attached connections close; the processes stay for a reattach.
+				closeConnections(fake.machines.get(now.machine));
+				now.status = "paused";
+				return sandboxOf(now);
+			},
+			async resume() {
+				calls.push(["resume", rec.id]);
+				const now = record(rec.id);
+				if (now.status === "running") return sandboxOf(now);
+				if (now.status !== "paused") throw new ArchilApiError(409, "sandbox_not_paused", `Sandbox ${rec.id} is ${now.status}, not paused`);
+				now.status = "running";
+				return sandboxOf(now);
+			},
+			async delete() {
+				calls.push(["delete", rec.id]);
+				const now = record(rec.id);
+				endProcesses(now);
+				now.status = "deleted";
+				const m = fake.machines.get(now.machine);
+				if (m) m.deleted = true;
+			},
+		};
+		return sandbox;
+	}
+
+	const sandboxes = {
+		async create(request = {}, options = {}) {
+			calls.push(["create", structuredClone(request), structuredClone(options)]);
+			const labels = Object.entries(request.labels ?? {});
+			if (labels.length > ARCHIL_LABEL_COUNT) throw new ArchilApiError(400, "invalid_request", `at most ${ARCHIL_LABEL_COUNT} labels`);
+			for (const [key, value] of labels) {
+				if (typeof value !== "string" || !ARCHIL_LABEL_VALUE.test(value)) throw new ArchilApiError(400, "invalid_request", `label ${key}: value must be 1-63 characters of letters, digits, '.', '_' or '-'`);
+			}
+			const id = randomUUID();
+			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
+			const mounts = (request.mounts ?? []).map((mount) => ({ diskId: mount.disk, path: mount.path ?? "/mnt/archil", ...(mount.subdirectory === undefined ? {} : { subdirectory: mount.subdirectory }), readOnly: Boolean(mount.readOnly), conditional: Boolean(mount.conditional) }));
+			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, mounts, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage };
+			records.set(id, rec);
+			return sandboxOf(rec);
+		},
+		async get(id) {
+			calls.push(["get", id]);
+			return sandboxOf(record(id));
+		},
+		async list(options = {}) {
+			calls.push(["list", structuredClone(options)]);
+			return [...records.values()].filter((rec) => rec.status !== "deleted").map(sandboxOf);
+		},
+	};
+
+	class Archil {
+		constructor(options = {}) {
+			calls.push(["new", { ...options, apiKey: options.apiKey === undefined ? undefined : "<given>" }]);
+			if (options.region !== region) throw new Error(`the fake account's key is for ${region}, not ${options.region}`);
+			this.sandboxes = sandboxes;
+		}
+	}
+
+	return {
+		Archil,
+		calls,
+		records,
+		fake,
+		spawned,
+		machineOf,
+		/** Every call of a name, as recorded. */
+		named: (name) => calls.filter(([what]) => what === name),
+		/** Every shell exit pending now, settled: each process's grace run out. */
+		exits: () => Promise.all([...pending]),
+		/** Every real process this fake started, ended, and every shell's grace timer cleared. */
+		cleanup: () => {
+			for (const child of spawned) killGroup(child);
+			for (const timer of timers) clearTimeout(timer);
+			timers.clear();
+		},
+	};
+}
