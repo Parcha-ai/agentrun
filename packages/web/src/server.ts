@@ -70,7 +70,6 @@ export {
   SNIPPET_MAX,
   searchArgs,
   searchInTurn,
-  searchText,
   snippetOf,
 } from "./search.js";
 export {
@@ -85,7 +84,6 @@ export {
   Pages,
   PAGES_HELD,
   webFetch,
-  webFetchText,
 } from "./fetch.js";
 export {
   type Read,

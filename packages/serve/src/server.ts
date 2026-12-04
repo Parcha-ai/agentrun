@@ -1,5 +1,7 @@
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
+import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { CODEX_TUI_FLAG, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -116,7 +118,7 @@ import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, messageFieldsKnown, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
@@ -319,7 +321,7 @@ const MAX_WAIT_MS = 25_000;
 const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -2834,7 +2836,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
     runnersRefused: refusedNow,
     runBodyIssues,
-    boundRepos: async (agentId) => bindingOf(await store.triggers.list(agentId), agentId),
+    boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     pinnedOf,
     inputIssuesOf,
     explainRun,
@@ -4284,7 +4286,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
     const { unlearned, checked } = await saveRefusals(revision, previous, options);
     if (!checked) return { warnings: unlearned, stamp: {} };
-    const { blockers, listing, monid, usage, shape, harnessId } = checked;
+    const { blockers, listing, monid, usage, shape, harnessId, workflowWarnings } = checked;
     // An agent on a harness that installs on first use starts its install, if it is not in yet: its first run waits for less.
     const install = harnessId !== undefined && Object.hasOwn(installs, harnessId) ? installs[harnessId] : undefined;
     if (install) {
@@ -4297,7 +4299,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
     // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
     const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, (revision.body as AgenticBody).model);
-    return { warnings: [...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
   }
 
   /** What refuses a definition being saved (422 by field) because it can never run here, thrown in the save's words: the
@@ -4305,15 +4307,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  apply refuses. It writes nothing: it lists the MCP servers the revision grants and pins its Monid grants (mcpListingOf,
    *  monidPinOf, reads that charge nothing), and the save stamps the pins. A revision that names no place is checked
    *  where it would run (fallbackPlace). `toolsUnnamed`: a create whose definition names no tools (the store has given it
-   *  its empty list by now), which would get a shell in the default box. `workspace`: the agent's (null: in none), whoever
+   *  its empty list by now), which would get a shell in the default box; or a workflow edit's, whose call nodes' tools
+   *  are then all listed. `workspace`: the agent's (null: in none), whoever
    *  asks: its MCP servers are the ones its runs call, and one in a workspace names no paired computer. A revision that
    *  asks to learn, on a server whose learning switch is off, saves with a warning that its runs learn nothing
    *  (`unlearned`), whatever kind of agent it is: every run's learning start reads the same switch and the same setting
    *  (runs-over-store.ts learningStartFor). `asker`: "package" for a template package's apply, whose refusal for want of a
    *  shell names agent.md's `computer` (place.ts noExecIssue), not a definition's. Answers `unlearned` and, for an agent
    *  this host runs (none for a native, CLI-learning or SDK agent, which runs elsewhere), what the save goes on with
-   *  (`checked`): the blockers it warns of, its MCP listing, its Monid pin and usage warnings, the shape it checked and its
-   *  harness. */
+   *  (`checked`): the blockers it warns of, its MCP listing, its Monid pin and usage warnings, the shape it checked, its
+   *  harness and a workflow's own warnings. */
   async function saveRefusals(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition" }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }) {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
@@ -4336,14 +4339,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
-    // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Asked
-    // with no tools list: its run binds every tool its call nodes name whether `tools` lists it or not (tools.ts
-    // grantedTools), so a call node's unlisted tool is validate's warning (TOOL_NOT_LISTED), never a reason to refuse a
-    // runnable workflow.
+    // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Its
+    // warnings are validate's for the same tools, each at its pointer under definition.workflow (the whole workflow for
+    // one about no node): a call node's tool its tools leave out among them (TOOL_NOT_LISTED), which its run binds anyway
+    // (tools.ts grantedTools), so it never refuses a runnable workflow. A definition that names no tools is asked with
+    // none, as validate is with no `tools`: every tool is listed.
+    const workflowWarnings: InputIssue[] = [];
     if (revision.kind === "workflow") {
-      const { workflowIssues } = await import("./workflow-run.js");
-      const { issues } = await workflowIssues(body.workflow);
+      const [{ workflowIssues }, { parsePointerWarning }] = await Promise.all([import("./workflow-run.js"), import("@parcha/agentrun-dsl")]);
+      const { issues, warnings } = await workflowIssues(body.workflow, toolsUnnamed ? undefined : body.tools);
       if (issues.length) throw invalid(issues.map(({ path, code, message }) => ({ field: `definition.workflow${path}`, reason: "invalid", code, message })));
+      for (const text of warnings) {
+        const at = parsePointerWarning(text);
+        workflowWarnings.push(at ? { field: `definition.workflow${at.pointer}`, reason: "invalid", code: at.code, message: at.message } : { field: "definition.workflow", reason: "invalid", message: text });
+      }
     }
     const harnessId = revision.kind === "agentic" ? harnessOfBody(body) : undefined;
     const named = (revision.kind === "agentic" ? { kind: "agentic" as const, ...(body as AgenticBody) } : workflowShape(body as never)) as unknown as RevisionShape;
@@ -4371,7 +4380,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const never = blockers.filter((b) => !b.host).map(issueOf);
     if (noPlace && !never.some((issue) => issue.field === noPlace.field)) never.unshift(noPlace);
     if (never.length) throw invalid(never);
-    return { unlearned, checked: { blockers, listing, monid, usage, shape, harnessId } };
+    return { unlearned, checked: { blockers, listing, monid, usage, shape, harnessId, workflowWarnings } };
   }
 
   /** Why a new `revision` cannot be saved for want of a place, one of the checks a save and an apply's plan both make
@@ -4448,10 +4457,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function reviseAgentOf(entry: AgentEntry, body: Json, options: { contract?: boolean; ifCurrent?: string | null; template?: TemplatePackage; fromPackage?: boolean } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
     let warnings: InputIssue[] = [];
     const workspace = (await store.agents.workspace(entry.agent.id)) ?? null;
+    // A workflow edit that names no tools warns of none its call nodes use, as a create naming none does (saveRefusals).
+    // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed.
+    const unnamed = isObject(body.definition) && body.definition.tools === undefined;
     const check = async (revision: NewRevision, on: RevisionRow | null) => {
       // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
       // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition" });
+      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: unnamed && revision.kind === "workflow" });
       warnings = saved.warnings;
       return saved.stamp;
     };
@@ -5244,6 +5256,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
       const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
+      // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
+      // and `existing`. Nothing was started, so nothing of this request's input is in it.
+      if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
     });
@@ -5372,7 +5387,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  trigger's firing's, which names itself as the run's `trigger`. Under `origin`, a key that already started a run
    *  gets that run (the agent store's run_origins). */
   /** `from`: who the run's first message is from when the person did not write it (a trigger's firing). */
-  async function startRunOf(entry: AgentEntry, body: Json, options: StartOptions = {}): Promise<RunRow> {
+  async function startRunOf(entry: AgentEntry, body: Json, options: StartOptions = {}): Promise<StartedRun> {
     // Every check the old start made, in the same order and words, now lives in the run write half (runs-over-store.startRun,
     // over StartDeps): the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this
     // host resolves, whether the revision can run here — then an INSERT of a queued run and its launch in one transaction,
@@ -5380,7 +5395,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const at = stepNow();
     const row = await startRun(store, startDepsFor(body), entry, body, options);
     // Its first step marks (step-marks.ts): the start's checks and INSERT, and the moment it is queued for a runner.
-    if (row.state === "queued") {
+    if (row.state === "queued" && !row.existing) {
       const mark = stepMarks(row.id, log);
       mark("run.create", at);
       mark("run.queued", stepNow());
@@ -5415,7 +5430,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
     const issues = unknownFields(body, RUN_FIELDS);
-    issues.push(...holdIssues(body));
+    issues.push(...holdIssues(body), ...paneIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.archil_disk !== undefined) {
@@ -7887,7 +7902,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // One whose secret is made here takes none (triggers.ts give): POST makes a new one. Every refusal comes before
         // anything is written, so an empty or wrong body never touches the secret the trigger has.
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["secret"]);
+        const extra = unknownFields(body, BODY_FIELDS.setTriggerSecret);
         if (extra.length) throw invalid(extra);
         await triggers.give(id, body.secret);
         return send(res, 200, triggerRotated(id, undefined, new Date().toISOString()));
@@ -8171,6 +8186,30 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
+    // EXPERIMENTAL (agent-attach.ts): the owner's own Codex TUI attaching to a pane's live Codex session (a launch's
+    // pane), on the server's token: the run's runner handed the session over in the store, its token sealed. The socket
+    // ends with the session's claim.
+    const agentAttach = /^\/v2\/runs\/([^/]+)\/attach\/(codex)$/.exec(raw);
+    if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
+      if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
+      if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
+      // Not served in a workspace (workspace-scope.ts): a request that names one, or whose token must, is refused before
+      // anything reads the run, so a tenant's token never reaches another tenant's pane.
+      if (req.headers[WORKSPACE_HEADER] !== undefined || (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? ""))) return deny("403 Forbidden");
+      const runId = agentAttach[1]!;
+      let piping = false;
+      void (async () => {
+        // A parked pane is woken, and its session waited for, while the socket stays open.
+        const gone = new AbortController();
+        socket.once("close", () => gone.abort());
+        const handover = await paneAttach(store, sealKey, runId, "codex", { signal: gone.signal });
+        if (!handover) return deny("404 Not Found");
+        if (socket.destroyed || closing) return void socket.destroy();
+        viewers.watch(socket, async () => !(await runOver(store, runId)));
+        proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), () => { piping = true; });
+      })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
+      return;
+    }
     // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
     // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes
     // its viewer credential (below); a browser's live view stays the console's.

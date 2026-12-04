@@ -8,7 +8,7 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
 /** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
-export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"] as const;
+export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
@@ -70,6 +70,8 @@ export const BODY_FIELDS = {
   createTrigger: TRIGGER_FIELDS,
   updateTrigger: TRIGGER_FIELDS,
   releaseTriggerFiring: ["error"],
+  // Stream's secret, given to a trigger whose sender makes it (server.ts setTriggerSecret).
+  setTriggerSecret: ["secret"],
   importTemplate: ["source", "files", "dry_run", "trust_publisher"],
   // Refused whole, one input_invalid naming both fields, not unknownFields' issue per field.
   resolveSourceSync: ["revision", "snapshot"],

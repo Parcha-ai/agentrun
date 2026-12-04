@@ -412,7 +412,8 @@ test("the runtime lays what changes least first: the tools, then the dependencie
     "layout --chown=root:root /src/packages /opt/agentrun/packages",
     "layout --chown=root:root /src/scripts /opt/agentrun/scripts",
     "build --chown=root:root /opt/harnesses /opt/harnesses",
-  ], "the laid packages, the one repository script they import, then the baked harnesses");
+    "build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex",
+  ], "the laid packages, the one repository script they import, then the baked harnesses and the pane's pinned Codex");
   assert.ok(at("\nCOPY --from=layout ") > deps, "after the dependencies, by far the image's largest layer");
   assert.equal(contextCopies(runtime).length, 0, "and nothing straight from the checkout");
 });

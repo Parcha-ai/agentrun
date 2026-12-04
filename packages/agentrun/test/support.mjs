@@ -87,7 +87,7 @@ export const keptEnv = () => Object.fromEntries(Object.entries(process.env).filt
 export function scratch(name) {
   const dir = mkdtempSync(join(tmpdir(), `agentrun-${name}-`));
   removeAtEnd(dir);
-  return { dir, env: { ...keptEnv(), AGENTRUN_BOXES: "none", HOME: dir, XDG_CONFIG_HOME: join(dir, ".config") } };
+  return { dir, env: { ...keptEnv(), AGENTRUN_BOXES: "none", HOME: dir, XDG_CONFIG_HOME: join(dir, ".config"), XDG_CACHE_HOME: join(dir, ".cache") } };
 }
 
 /** The CLI in a child process, `input` on its stdin (no terminal): `{code, signal, out, err, json()}`. Killed after

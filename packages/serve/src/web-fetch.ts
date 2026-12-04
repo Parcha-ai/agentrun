@@ -4,8 +4,8 @@
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { TSchema } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import { type FetchAsk, type FetchOptions, type FoundPage, type Page, type Part, WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, type WebPage } from "@parcha/agentrun-web";
-import { askedUrl, partProblem, webFetchText } from "@parcha/agentrun-web/server";
+import { type FetchAsk, type FetchOptions, type FoundPage, type Page, type Part, WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, type WebPage, webFetchText } from "@parcha/agentrun-web";
+import { askedUrl, partProblem } from "@parcha/agentrun-web/server";
 import { fetchOptions, logReceipt, webOf } from "./web-run.js";
 import { FAUX_ENV } from "./model.js";
 import { forModel, valueDetails } from "./result.js";
