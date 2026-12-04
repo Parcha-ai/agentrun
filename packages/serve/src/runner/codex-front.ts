@@ -140,18 +140,28 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
     const toClient = (message: unknown) => client.readyState === WebSocket.OPEN && client.send(JSON.stringify(message));
     opts.touch?.start();
     let gone = false;
-    const close = () => {
+    const settle = () => {
       if (!gone) {
         gone = true;
         opts.touch?.end(Date.now());
       }
       sockets.delete(client);
       sockets.delete(upstream);
+    };
+    const drop = () => {
+      settle();
       client.terminate();
       upstream.terminate();
     };
-    client.on("close", close).on("error", close);
-    upstream.on("close", close).on("error", close);
+    // A close is passed on with its code, so app-server reads the TUI's quit as a close and not a reset (and the TUI
+    // app-server's); a side dropped without one (1006) drops the other.
+    const passOn = (to: WebSocket) => (code: number, reason: Buffer) => {
+      settle();
+      if (code === 1006 || code === 1015) return drop();
+      if (to.readyState === WebSocket.OPEN) to.close(code === 1005 ? undefined : code, code === 1005 ? undefined : reason);
+    };
+    client.on("close", passOn(upstream)).on("error", drop);
+    upstream.on("close", passOn(client)).on("error", drop);
 
     upstream.on("message", (data, binary) => {
       if (!binary) {

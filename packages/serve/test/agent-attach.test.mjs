@@ -213,7 +213,11 @@ test("a box whose image carries the pinned Codex under the baked folder runs tha
 /** A stand-in app-server: its capability token, a thread whose folder it names, and every message it got. */
 async function standInAppServer(t, sessionToken) {
   const got = [];
+  /** How each connection ended: its close's code and reason, 1006 for one dropped without a close. */
+  const closes = [];
+  const conns = [];
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", verifyClient: ({ req }) => req.headers.authorization === `Bearer ${sessionToken}` });
+  wss.on("connection", (ws) => conns.push(ws.on("close", (code, reason) => closes.push([code, reason.toString()]))));
   wss.on("connection", (ws) => ws.on("message", (data) => {
     const message = JSON.parse(data.toString());
     got.push(message);
@@ -224,7 +228,7 @@ async function standInAppServer(t, sessionToken) {
   }));
   await once(wss, "listening");
   t.after(() => wss.close());
-  return { port: wss.address().port, got };
+  return { port: wss.address().port, got, closes, conns };
 }
 
 /** A client of the front, and every message it got. */
@@ -319,6 +323,37 @@ test("the session's front runs a view's command (command/exec: /diff's git) in t
   assert.deepEqual([3, 4].map((id) => client.got.find((m) => m.id === id).error?.code), [-32602, -32602], "a terminal is refused, said so; an empty argv too");
   assert.equal(ran.length, 2, "neither ran");
   assert.ok(!app.got.some((m) => m.method === "command/exec"), "app-server never sees one: it has no local environment to run it in");
+});
+
+test("the session's front passes a close on, either way, with its code: app-server reads the TUI's quit as a close, not a reset; a dropped side drops the other", { timeout: 30_000 }, async (t) => {
+  const sessionToken = token();
+  const app = await standInAppServer(t, sessionToken);
+  const touched = [];
+  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run"), touch: { start: () => touched.push("start"), end: () => touched.push("end") } });
+  t.after(() => front.close());
+  const until = async (check) => {
+    for (const end = Date.now() + 5_000; !check(); await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) throw new Error(`timed out: ${JSON.stringify(app.closes)}`);
+  };
+
+  const quits = await frontClient(front.port, sessionToken);
+  quits.ws.close(1000, "bye");
+  await until(() => app.closes.length === 1);
+  assert.deepEqual(app.closes[0], [1000, "bye"], "the TUI's close reaches app-server as it was sent");
+  assert.deepEqual(touched, ["start", "end"]);
+
+  const told = await frontClient(front.port, sessionToken);
+  await until(() => app.conns.length === 2);
+  const [code, reason] = await new Promise((resolve) => {
+    told.ws.once("close", (c, r) => resolve([c, r.toString()]));
+    app.conns[1].close(4001, "session over");
+  });
+  assert.deepEqual([code, reason], [4001, "session over"], "app-server's close reaches the TUI as it was sent");
+
+  const drops = await frontClient(front.port, sessionToken);
+  await until(() => app.conns.length === 3);
+  drops.ws._socket.destroy();
+  await until(() => app.closes.length === 3);
+  assert.equal(app.closes[2][0], 1006, "a TUI gone without a close is dropped at app-server too, never closed for it");
 });
 
 test("the session's front lets app-server judge the token: a wrong one is refused as app-server refuses it, and nothing passes", { timeout: 30_000 }, async (t) => {
