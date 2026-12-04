@@ -167,6 +167,8 @@ export type ComputeMeterOptions = {
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
   readonly log?: (line: string) => void;
+  /** The run whose computers it meters, named on its lines (compute_spend_unbooked) so one ties to its run. */
+  readonly runId?: string;
 };
 
 const everyDefault = (tick: () => void, ms: number) => {
@@ -228,7 +230,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         const tag = computeTag(resource);
         const stepped = await paidStep(paid, undefined, { name: `${one.provider}'s computer time (${tag})`, holdUsd: usd, basis: `${ms / 1000} s of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: one.provider, tool: COMPUTE_TOOL, tag, ...OWED.bookedTime, ref: `compute:${one.provider}:${one.providerId}:${tag}@${from}-${from + ms}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
         if (!("refused" in stepped)) return true;
-        log(logLine("compute_spend_unbooked", { said: `${ms / 1000} s of ${one.provider} ${one.providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
+        log(logLine("compute_spend_unbooked", { ...(options.runId ? { run: options.runId } : {}), said: `${ms / 1000} s of ${one.provider} ${one.providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
         return false;
       }));
       if (landed.includes(false)) return;
