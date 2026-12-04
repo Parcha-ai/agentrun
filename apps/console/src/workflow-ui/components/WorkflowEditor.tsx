@@ -225,6 +225,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const rewired = diff ? diff.edges.added.length + diff.edges.removed.length : 0;
   const changes = diff ? diff.added.length + diff.changed.length + diff.rewritten.length + diff.removed.length + diff.moved.length + rewired : 0;
   const errors = rows.filter((r) => r.severity === "error").length;
+  const warnings = rows.length - errors;
   // The graph's change against the base, in words. A narrow header cuts it short; its title keeps the whole.
   const against = baseLabel ?? "the current revision";
   const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
@@ -246,8 +247,15 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           {server.mode === "failed" && parsed.ok
             ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">server check failed, showing local checks</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">Retry</Button></span>
             : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
-          {errors ? <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
-            : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+          {/* Problems and warnings counted apart, as the problems list and the canvas's marks tell them apart. */}
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            {errors ? <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
+              : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+            {warnings > 0 && <>
+              <span aria-hidden className="text-label text-muted-foreground">{" · "}</span>
+              <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
+            </>}
+          </span>
           </>}
         </div>
         <div className="relative flex h-[560px] min-h-0 xl:h-[calc(100vh-390px)] xl:min-h-[440px]">
