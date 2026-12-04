@@ -24,6 +24,7 @@ import type { BilledRequest } from "./overhead.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
 import { peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
+import { capCutOf } from "../process/cap-cuts.js";
 
 /** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own
  *  error (CapRefused, its `code`), or the runner's stop for the cap's verdict (HarnessRunError, its `refusal`: the
@@ -1433,14 +1434,6 @@ export async function localInputOf(policy: ProviderPolicy, body: Record<string, 
     say(`model proxy (${policy.id}): the local token count failed; the request keeps its byte bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     return undefined;
   }
-}
-
-/** A ticket's `capCut` (ModelTicket.capCut) when it is one: two money figures of 0 or more. */
-function capCutOf(value: unknown): CapCut | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
-  const money = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
-  return money(capUsd) && money(raiseToUsd) ? { capUsd, raiseToUsd } : undefined;
 }
 
 /** Start a session's model proxy on the loopback interface, admitting `key`. */

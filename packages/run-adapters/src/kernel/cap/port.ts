@@ -172,8 +172,13 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // Summed in another order than the run's total, the off-key part can pass it by a float's tail: never below $0.
     const keySpent = isFigure(request.spentUsd) ? Math.max(0, request.spentUsd - absorbedUsd - offKeySpent) : null;
     const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: keySpent, heldUsd: keyHeld } : undefined;
-    const unspent = Math.min(room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0), key ? key.capUsd - key.spentUsd : Infinity);
+    const capLeft = room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0);
+    const unspent = Math.min(capLeft, key ? key.capUsd - key.spentUsd : Infinity);
     const share = request.outputShare && spentUsd !== null ? sharedOutput(asked, request.outputShare, unspent) : undefined;
+    // A share the cap's room sized below the request's own ask (not its model key's: a higher cap would not raise that)
+    // is the cap's cut too. Its share sends it whole once the run has its whole cost left for each request the turn sends
+    // together (shareWholeUsd), beside what the cap's room already leaves out.
+    const shareWhole = share && request.outputShare && capLeft <= unspent ? shareWholeUsd(asked, request.outputShare, share) : undefined;
     const judge = (input: number | undefined) => {
       try {
         const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input };
@@ -186,7 +191,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // sends it whole (beside what the run had spent and held as it was admitted; on a run with allowances, beside all
         // of the cap but what its allowance and the pool left it).
         const taken = room ? capUsd - roomLeftUsd(room) : spentUsd !== null && heldUsd !== null ? spentUsd + heldUsd : undefined;
-        const capCut = judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
+        const capCut = shareWhole !== undefined
+          ? { capUsd, raiseToUsd: raiseFigure(capUsd, capUsd - capLeft + shareWhole) }
+          : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
         return { holdUsd: judged.heldUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: judged.stoppedUsd, ...(capCut ? { capCut } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.
@@ -246,6 +253,16 @@ export function sharedOutput(asked: ModelCapRequest, share: OutputShare, leftUsd
   const least = Math.min(Math.max(share.least, p.least), p.asked);
   const fits = mostOutput(p.cost, 0, p.asked, Math.max(0, leftUsd) / share.inFlight) ?? 0;
   return { model, outputAsked: Math.max(least, Math.min(fits, p.asked)), outputTokensLeast: least };
+}
+
+/** What a request its share sized below its own ask (sharedOutput: `sized`) costs at all of that ask, once for each
+ *  request its turn sends together: what the run must have left for its share to send it whole. Undefined when its
+ *  share sends it whole, or it cannot be priced. */
+export function shareWholeUsd(asked: ModelCapRequest, share: OutputShare, sized: Pick<ModelCapRequest, "model" | "outputAsked">): number | undefined {
+  const own = { ...asked, model: sized.model, outputAsked: Math.min(asked.outputAsked ?? share.most, share.most) };
+  if (sized.outputAsked === undefined || sized.outputAsked >= own.outputAsked) return undefined;
+  const p = priced(own);
+  return p && p.asked !== undefined ? p.cost(p.asked) * share.inFlight : undefined;
 }
 
 /** A request in flight with no figure held for it: its input uncached and its output limit at its model's price; no price,
