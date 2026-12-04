@@ -30,7 +30,9 @@
 //   included), and the copy's own references to those keys follow them, a copied route's branches and a copied
 //   verifier's state included (both read the node's own `as`). Code is copied as it is, so a copied code node writes
 //   the same record keys as its source: duplicating a code branch of a parallel gives two branches that write one key,
-//   which the run refuses.
+//   which the run refuses. A copied code node with no `as` writes a result other than a record under its fresh label,
+//   and the copy's reads of the old label follow that label; when its code returns a record that names the old label,
+//   those reads find nothing, and duplicate lists no mentions.
 // - wrap takes one node, or consecutive steps or branches of one container, and fills the new container's fields
 //   with placeholders the validator flags:
 //   - map: `itemsPath: ""` and a fresh `as`;
