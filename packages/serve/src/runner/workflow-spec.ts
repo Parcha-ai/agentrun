@@ -1135,7 +1135,7 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
   };
   // A line the node log could not take (the claim lost meanwhile) costs the graph a line, never the call.
   const logged = (line: NodeLine) => log(line).catch(() => undefined);
-  return (async ({ node, input, signal, executionPath, item }: { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; executionPath?: string; item?: { index: number } }) => {
+  return (async ({ node, input, signal, deadlineAt, executionPath, item }: { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; deadlineAt?: number; executionPath?: string; item?: { index: number } }) => {
     // The call's ledger: its paid request books on the run's one ledger, on the hold taken before the call (holdAtEffects)
     // when it has one. No pause: a refusal inside an admitted effect fails the call, never parks the run there.
     const held = heldBooking();
@@ -1146,6 +1146,10 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     // Its start and its end on the run's node log (main's app.ts), which the run's graph lists as its effects.
     const at = { path: executionPath ?? null, item: item?.index ?? null, tool: node.tool!, label: node.label };
     const call = async (): Promise<unknown> => {
+      // When its signal was aborted, on the clock its deadline is on (deadlineAt, performance.now()).
+      let abortedAt = signal.aborted ? performance.now() : undefined;
+      const onAbort = () => void (abortedAt ??= performance.now());
+      signal.addEventListener("abort", onAbort, { once: true });
       await logged({ t: "effect.start", ...at, input, at: new Date().toISOString() });
       // Its tool's permission now (main's app.ts:382-384): a deny set since the run started is refused in the gate's words,
       // and an ask too, since a call node cannot wait for an approval. Neither runs.
@@ -1159,11 +1163,24 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
         return output;
       } catch (error) {
         const message = String((error as Error)?.message ?? error);
+        // Stopped, not failed, when the run or a sibling's failure cut it: its signal was aborted, and not by either of
+        // the call's own deadlines. The interpreter aborts the signal at the call's deadline_s (dsl workflow.ts
+        // interrupt("deadline")), never before deadlineAt: armDeadline re-reads the clock and re-arms when a timer fires
+        // early, and a hold for a cap raise only moves the deadline later (deadlineNow). The durable driver keeps the
+        // effect's deadline on its own clock too, which can fire a hair before deadlineAt; dsl recovery/driver.ts
+        // wrapEffect: "it aborts with the TimeoutError AbortSignal.timeout gives, which a host reads as a deadline". So
+        // an abort before deadlineAt whose reason is no TimeoutError is a cut. Any other is taken as the deadline's and
+        // logged failed, the safe side, even for a cut that lands at or past deadlineAt during a hold. Its words are what
+        // the cut threw (the sibling's failure, the stop's reason), never read for this.
+        const timedOut = (signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
+        const cut = abortedAt !== undefined && !timedOut && (deadlineAt === undefined || abortedAt < deadlineAt);
         // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
         // marked cut.
-        await logged({ t: "effect.end", ...at, status: "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
+        await logged({ t: "effect.end", ...at, status: cut ? "stopped" : "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
         if (signal.aborted || (error as Error)?.name === "AbortError") throw error;
         return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
+      } finally {
+        signal.removeEventListener("abort", onAbort);
       }
     };
     // Its execute_tool span, from its start to its end (loop-trace.ts tracedCall): named by its tool, its id its execution's
