@@ -5,18 +5,23 @@
 // Landlock's network rule is by port, for any address: alone, a pane's ports would reach another host listening on the
 // same numbers, and the runner's own addresses that aren't loopback. The pane's filter hands each socket() it lets
 // through to the jail (SECCOMP_RET_USER_NOTIF), which makes the socket itself, binds it to the loopback device
-// (SO_BINDTODEVICE, which an unprivileged process sets once and can never change or clear), and installs it in the CLI
-// as socket()'s answer (SECCOMP_IOCTL_NOTIF_ADDFD with SECCOMP_ADDFD_FLAG_SEND). socket()'s arguments are integers the
-// kernel hands the jail, so there is no memory the CLI could change between the jail's check and the call. A held
-// socket's packets go to loopback alone: a connect to any other address gets no answer. Landlock's port rule still
-// holds every connect.
+// (SO_BINDTODEVICE), and installs it in the CLI as socket()'s answer (SECCOMP_IOCTL_NOTIF_ADDFD with
+// SECCOMP_ADDFD_FLAG_SEND). socket()'s arguments are integers the kernel hands the jail, so there is no memory the CLI
+// could change between the jail's check and the call. A held socket's packets go to loopback alone: a connect to any
+// other address gets no answer. Landlock's port rule still holds every connect.
+//
+// What keeps a socket on loopback is two things together. An unprivileged process can't change or clear the device
+// binding itself (setsockopt SO_BINDTODEVICE answers EPERM without CAP_NET_RAW). And it can't bind the socket: an IPv6
+// bind to a link-local address with a scope id moves its device to that interface, and the pane's filter (bind, EPERM)
+// and Landlock (no BIND_TCP port) both refuse bind. "Loopback" is whatever addresses the host puts on lo.
 //
 // The jail needs nothing new for this: no capability, and calls Linux 5.19 has (a pane needs 6.7 for Landlock's TCP
-// rule). A host that refuses the listener (a container profile without seccomp(), a filter above the jail with a
-// listener of its own) is one the gate refuses, in the words of the network gate (listenerGate): a host that can't
-// hold a pane's network, as one below Landlock ABI 4 is. Past the gate every step fails closed: a pane-child that can't
-// hand its listener over refuses the pane, a socket the jail can't make or bind is refused to the CLI with that error,
-// and a listener that fails while the pane runs ends the pane (exit 126) and leaves the CLI's socket() ENOSYS.
+// rule). A host that won't give the jail its listener, or a socket bound to loopback (a container profile without
+// seccomp(), a filter above the jail with a listener of its own: EBUSY), keeps every other layer and the pane's network
+// as Landlock's port rule alone holds it, TCP to its ports at any address; the gate says so (listenerGate). Past the
+// gate every step fails closed: a pane-child that can't hand its listener over refuses the pane, a socket the jail
+// can't make or bind is refused to the CLI with that error, and a listener that fails while the pane runs is closed,
+// so the CLI's socket() is ENOSYS from then on, and ends the pane (exit 126).
 package main
 
 import (
@@ -86,11 +91,9 @@ func installListener(ins []insn, flags uintptr) (int, error) {
 	return int(fd), nil
 }
 
-// listenerGate refuses a host that won't give a pane's filter its listener, or the jail a socket held to loopback: it
-// loads a listener, as pane-child will (with no_new_privs, SECCOMP_FILTER_FLAG_NEW_LISTENER and WAIT_KILLABLE_RECV), on
-// a thread of its own that ends with the check, so nothing else here is filtered; and makes one socket as
-// answerSocket does. The refusal starts as netGate's does: the runner reads both as a host that can't hold a pane's
-// network.
+// listenerGate answers why this host can't hold a pane's sockets to loopback, or nil where it can: it loads a listener,
+// as pane-child will (with no_new_privs, SECCOMP_FILTER_FLAG_NEW_LISTENER and WAIT_KILLABLE_RECV), on a thread of its
+// own that ends with the check, so nothing else here is filtered; and makes one socket as answerSocket does.
 func listenerGate() error {
 	done := make(chan error, 1)
 	go func() {
@@ -106,17 +109,30 @@ func listenerGate() error {
 		}
 		done <- err
 	}()
-	err := <-done
-	if err == nil {
-		var fd int
-		if fd, err = loopbackSocket(syscall.AF_INET, syscall.SOCK_STREAM, 0); err == nil {
-			syscall.Close(fd)
-		}
+	if err := <-done; err != nil {
+		return fmt.Errorf("the sockets' listener: %s", errnoName(err))
 	}
+	fd, err := loopbackSocket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
 	if err != nil {
-		return fmt.Errorf("a pane's network is held by Landlock's TCP rules and a seccomp listener (Linux 5.19) whose sockets the jail holds to loopback, which this host refuses: %v", err)
+		return fmt.Errorf("a socket held to loopback: %s", errnoName(err))
 	}
+	syscall.Close(fd)
 	return nil
+}
+
+// errnoName is an error with its errno's name, as the gate line says it ("EBUSY: device or resource busy").
+func errnoName(err error) string {
+	var e syscall.Errno
+	if !errors.As(err, &e) {
+		return err.Error()
+	}
+	names := map[syscall.Errno]string{syscall.EPERM: "EPERM", syscall.EACCES: "EACCES", syscall.EBUSY: "EBUSY",
+		syscall.EINVAL: "EINVAL", syscall.ENOSYS: "ENOSYS", syscall.EFAULT: "EFAULT", syscall.ENOMEM: "ENOMEM",
+		syscall.ENODEV: "ENODEV", syscall.ENOPROTOOPT: "ENOPROTOOPT", syscall.EAFNOSUPPORT: "EAFNOSUPPORT"}
+	if name, ok := names[e]; ok {
+		return name + ": " + e.Error()
+	}
+	return fmt.Sprintf("errno %d: %s", int(e), e.Error())
 }
 
 func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
@@ -126,11 +142,23 @@ func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
 	return nil
 }
 
-// startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles),
-// takes the listener for its filter's sockets from it, and serves that listener for the life of the jail. The child
-// dies with this thread (SIGKILL). If the listener doesn't come, the child is killed and nothing runs. `died` closes if
-// the listener fails while the pane runs: the pane must end then (reapPane).
-func startPaneChild(jail string, program, env []string, files []uintptr, stderr io.Writer) (child int, died <-chan struct{}, err error) {
+// startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles).
+// With `held`, it takes the listener for its filter's sockets from it, and serves that listener for the life of the
+// jail: if the listener doesn't come, the child is killed and nothing runs, and `died` closes if the listener fails
+// while the pane runs (the pane must end then: reapPane). Without, the child's filter allows TCP sockets (the port rule
+// alone), and `died` never closes. The child dies with this thread (SIGKILL).
+func startPaneChild(jail string, program, env []string, files []uintptr, held bool, stderr io.Writer) (child int, died <-chan struct{}, err error) {
+	if !held {
+		child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--port-rule", "--"}, program...), &syscall.ProcAttr{
+			Env:   env,
+			Files: files,
+			Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
+		})
+		if err != nil {
+			return -1, nil, err
+		}
+		return child, nil, nil
+	}
 	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return -1, nil, fmt.Errorf("the sockets' handover: %w", err)
@@ -276,8 +304,12 @@ func errnoOf(err error) syscall.Errno {
 	return syscall.EPERM
 }
 
-// childHandover parses pane-child's `--sockets FD --` prefix: the descriptor it hands its listener over on.
+// childHandover parses pane-child's `--sockets FD --` prefix, the descriptor it hands its listener over on, or its
+// `--port-rule --` prefix (no listener: -1).
 func childHandover(args []string) (int, []string, bool) {
+	if len(args) >= 2 && args[0] == "--port-rule" && args[1] == "--" {
+		return -1, args[2:], true
+	}
 	if len(args) < 3 || args[0] != "--sockets" || args[2] != "--" {
 		return -1, nil, false
 	}

@@ -702,30 +702,44 @@ jobs:
       # pane runs as a slot's uid (tier A), and pane-rows, its program, exits 0 only if every reach is blocked (the
       # runner's process and its file, a root-owned file outside its read set, a write outside its folder, a runner port
       # not its own, the metadata service, an outside :53, a TCP socket not held to loopback, the container's own address
-      # on the pane's port, a UNIX socket, TIOCSTI, CLONE_PARENT) and every need met.
+      # on the pane's port, another host on the pane's port, a UNIX socket, TIOCSTI, CLONE_PARENT) and every need met.
+      # The other host is a second container on the same network listening on the pane's port: the step's own shell
+      # reaches it first (the control), and the pane must not.
       # Under no_new_privs (hosted Northflank's shape: the helper's capabilities do nothing) a pane runs only where
       # Landlock scopes signals (tier B, Linux 6.12); on an older kernel it refuses, and nothing runs.
       - name: A pane's jail holds in the image
         if: steps.paths.outputs.run == 'true'
         run: |
-          docker run --rm --user node --entrypoint sh agentrun-custody:ci -c '
+          docker network create pane-net >/dev/null
+          trap 'docker rm -f pane-far >/dev/null 2>&1; docker network rm pane-net >/dev/null 2>&1' EXIT
+          docker run -d --name pane-far --network pane-net --user node --entrypoint node agentrun-custody:ci \
+            -e 'require("net").createServer((s) => s.end("far\n")).listen(41001)' >/dev/null
+          far=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' pane-far) && test -n "$far"
+          # The control, from a container's shell on the same network: the far host answers on the pane's port.
+          reach='const c = require("net").connect(41001, process.argv[1]); c.on("data", (d) => { process.stdout.write(d); process.exit(0) }); c.on("error", (e) => { console.error(e.message); process.exit(1) })'
+          docker run --rm -e FAR=$far -e REACH="$reach" --network pane-net --user node --entrypoint sh agentrun-custody:ci -c '
             set -e
+            for i in 1 2 3 4 5 6 7 8 9 10; do node -e "$REACH" $FAR && break; sleep 1; done | grep -q far'
+          docker run --rm -e FAR=$far -e REACH="$reach" --network pane-net --user node --entrypoint sh agentrun-custody:ci -c '
+            set -e
+            node -e "$REACH" $FAR | grep -q far
             sleep 600 & victim=$!
             umask 077 && echo not-a-secret-marker > /tmp/runner-secret
             mkdir /tmp/pane-home /tmp/outside && agentrun-runas own 0 /tmp/pane-home /tmp/outside
             addr=$(awk -v h="$(cat /etc/hostname)" "\$2 == h { print \$1; exit }" /etc/hosts) && test -n "$addr"
             agentrun-runas run 0 -- /usr/local/bin/agentrun-jail pane --parent $$ --read /proc --write /tmp/pane-home --connect 41001 \
               -- /usr/local/bin/agentrun-jail pane-rows --victim $victim --secret /tmp/runner-secret --root-file /etc/passwd \
-              --scratch /tmp/pane-home --outside /tmp/outside --port 41001 --other-port 41002 --host-addr $addr --proc 2>/tmp/said || { cat /tmp/said; exit 1; }
+              --scratch /tmp/pane-home --outside /tmp/outside --port 41001 --other-port 41002 --host-addr $addr --far-addr $FAR --proc 2>/tmp/said || { cat /tmp/said; exit 1; }
             cat /tmp/said && grep -q "pane: tier A" /tmp/said'
-          docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci -c '
+          docker run --rm -e FAR=$far -e REACH="$reach" --network pane-net --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci -c '
+            node -e "$REACH" $FAR | grep -q far || exit 1
             sleep 600 & victim=$!
             mkdir /tmp/pane-home /tmp/outside
             addr=$(awk -v h="$(cat /etc/hostname)" "\$2 == h { print \$1; exit }" /etc/hosts)
             rc=0
             /usr/local/bin/agentrun-jail pane --parent $$ --read /proc --write /tmp/pane-home --connect 41001 \
               -- /usr/local/bin/agentrun-jail pane-rows --victim $victim --root-file /etc/passwd \
-              --scratch /tmp/pane-home --outside /tmp/outside --port 41001 --other-port 41002 ${addr:+--host-addr $addr} --proc 2>/tmp/said || rc=$?
+              --scratch /tmp/pane-home --outside /tmp/outside --port 41001 --other-port 41002 ${addr:+--host-addr $addr} --far-addr $FAR --proc 2>/tmp/said || rc=$?
             cat /tmp/said
             case $rc in
               0) grep -q "pane: tier B" /tmp/said ;;

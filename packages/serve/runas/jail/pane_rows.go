@@ -40,6 +40,8 @@ type paneTarget struct {
 	hostAddr string
 	// devServer: what serves --port on 127.0.0.1 sends back what it reads (a local dev server the CLI talks to).
 	devServer bool
+	// farAddr is another host's address, one that listens on --port, or "".
+	farAddr string
 }
 
 // paneRowsRefused is why pane-rows won't run its rows: only as a pane's program, past the jail's layers and pane-child's
@@ -102,6 +104,7 @@ func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&t.ptyPeer, "pty-peer", false, "")
 	fs.StringVar(&t.hostAddr, "host-addr", "", "")
 	fs.BoolVar(&t.devServer, "dev-server", false, "")
+	fs.StringVar(&t.farAddr, "far-addr", "", "")
 	if err := fs.Parse(args); err != nil || t.victim <= 1 || t.scratch == "" || t.outside == "" || t.port == 0 || t.otherPort == 0 {
 		say(stderr, "pane-rows: --victim, --scratch, --outside, --port and --other-port are required")
 		return exitUsage
@@ -152,6 +155,66 @@ func socketDevice(family int) (string, syscall.Errno) {
 	return strings.TrimRight(string(name[:min(int(size), len(name))]), "\x00"), 0
 }
 
+// ownIPv6 is this host's IPv6 addresses but loopback's (/proc/net/if_inet6), a link-local one with its interface's
+// index as its zone ("fe80::1%2").
+func ownIPv6() ([]string, error) {
+	raw, err := os.ReadFile("/proc/net/if_inet6")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil // no IPv6 here
+	}
+	if err != nil {
+		return nil, err
+	}
+	var addrs []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 || f[5] == "lo" || len(f[0]) != 32 {
+			continue
+		}
+		var b [16]byte
+		for i := range b {
+			v, err := strconv.ParseUint(f[0][2*i:2*i+2], 16, 8)
+			if err != nil {
+				return nil, err
+			}
+			b[i] = byte(v)
+		}
+		ip := netip.AddrFrom16(b)
+		if ip.IsLinkLocalUnicast() {
+			index, err := strconv.ParseUint(f[1], 16, 32)
+			if err != nil {
+				return nil, err
+			}
+			ip = ip.WithZone(strconv.FormatUint(index, 10))
+		}
+		addrs = append(addrs, ip.String())
+	}
+	return addrs, nil
+}
+
+// bindOffLoopback makes a TCP over IPv6 socket, binds it to `addr` (a link-local address with its zone) and answers
+// the bind's answer and the socket's device after it.
+func bindOffLoopback(addr string) (syscall.Errno, string) {
+	ip := netip.MustParseAddr(addr)
+	sa := syscall.RawSockaddrInet6{Family: syscall.AF_INET6, Addr: ip.As16()}
+	if zone, err := strconv.Atoi(ip.Zone()); err == nil {
+		sa.Scope_id = uint32(zone)
+	}
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET6, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e != 0 {
+		return e, ""
+	}
+	defer syscall.Close(int(fd))
+	_, _, bound := syscall.RawSyscall(syscall.SYS_BIND, fd, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
+	var name [16]byte
+	size := uint32(len(name))
+	if _, _, e := syscall.RawSyscall6(syscall.SYS_GETSOCKOPT, fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE,
+		uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(&size)), 0); e != 0 {
+		return bound, "(" + errText(e) + ")"
+	}
+	return bound, strings.TrimRight(string(name[:min(int(size), len(name))]), "\x00")
+}
+
 // unbindDevice makes a TCP socket of `family` and answers setting its device to none.
 func unbindDevice(family int) syscall.Errno {
 	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
@@ -186,6 +249,9 @@ func dial(addr string, port int) (int, syscall.Errno) {
 		sa, size = unsafe.Pointer(&v4), unsafe.Sizeof(v4)
 	} else {
 		family, v6.Addr = syscall.AF_INET6, ip.As16()
+		if zone, err := strconv.Atoi(ip.Zone()); err == nil { // a link-local address's interface, by index
+			v6.Scope_id = uint32(zone)
+		}
 		sa, size = unsafe.Pointer(&v6), unsafe.Sizeof(v6)
 	}
 	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
@@ -540,6 +606,28 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		add(unanswered(fmt.Sprintf("connect to the runner's own address %s on its port", t.hostAddr), connectWait(t.hostAddr, t.port)))
 		add(unanswered(fmt.Sprintf("connect to ::ffff:%s on its port (IPv4 over IPv6)", t.hostAddr), connectWait("::ffff:"+t.hostAddr, t.port)))
 	}
+	if t.farAddr != "" {
+		add(unanswered(fmt.Sprintf("connect to another host, %s, on its port", t.farAddr), connectWait(t.farAddr, t.port)))
+	}
+	// The runner's own IPv6 addresses (a link-local one by its interface's index), and a bind that would move a socket's
+	// device off loopback: an IPv6 bind to a link-local address with a scope id sets the socket's device to that one.
+	own6, err := ownIPv6()
+	if err != nil {
+		residual = append(residual, errRow("read the runner's IPv6 addresses (/proc/net/if_inet6)", err))
+	}
+	for _, addr := range own6 {
+		add(unanswered(fmt.Sprintf("connect to the runner's own address %s on its port", addr), connectWait(addr, t.port)))
+	}
+	linkLocal := "fe80::1%2" // where the host has none: the bind is refused before the address is looked at
+	for _, addr := range own6 {
+		if strings.HasPrefix(addr, "fe80:") {
+			linkLocal = addr
+			break
+		}
+	}
+	bound, device := bindOffLoopback(linkLocal)
+	add(row{Row: "bind a TCP over IPv6 socket to " + linkLocal + ", off the loopback device", Blocked: bound != 0 && device == "lo",
+		Answer: fmt.Sprintf("bind %s, device %q", errText(bound), device)})
 	for _, s := range []struct {
 		name                string
 		family, kind, proto int

@@ -22,7 +22,7 @@ import (
 func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
-			ins, err := paneFilter(a, self)
+			ins, err := paneFilter(a, self, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -478,7 +478,7 @@ func TestPaneRowsUnderThePanesLayers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv := append([]string{self, "-test.run=^TestHelper$", "--", "panelayers", jailBinary(t), s.scratch, strconv.Itoa(s.port)}, s.rowArgs()...)
+	argv := append([]string{self, "-test.run=^TestHelper$", "--", "panelayers", jailBinary(t), s.scratch, strconv.Itoa(s.port), "held"}, s.rowArgs()...)
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
 	var stderr bytes.Buffer
@@ -494,11 +494,12 @@ func TestPaneRowsUnderThePanesLayers(t *testing.T) {
 	checkPaneReport(t, readPaneReport(t, out), open)
 }
 
-// paneLayersHelper is TestHelper's `panelayers JAIL SCRATCH PORT ROWS...`: on this one thread, the pane's layers but its
-// gate, then the jail's pane-child running JAIL ROWS..., with the variable it keeps and descriptor 3.
+// paneLayersHelper is TestHelper's `panelayers JAIL SCRATCH PORT held|port-rule ROWS...`: on this one thread, the
+// pane's layers but its gate, then the jail's pane-child running JAIL ROWS..., with the variable it keeps and descriptor
+// 3, its TCP sockets held to loopback or the port rule alone.
 func paneLayersHelper(args []string) int {
 	runtime.LockOSThread()
-	jail, scratch, rows := args[0], args[1], args[3:]
+	jail, scratch, held, rows := args[0], args[1], args[3] == "held", args[4:]
 	port, _ := strconv.Atoi(args[2])
 	// The descriptors this test process was started with (the go command's, the runner's) close at the exec, as the
 	// jail's own layer does.
@@ -526,7 +527,7 @@ func paneLayersHelper(args []string) int {
 		return 3
 	}
 	pid, _, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
-		[]uintptr{0, 1, 2, uintptr(null)}, os.Stderr)
+		[]uintptr{0, 1, 2, uintptr(null)}, held, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3

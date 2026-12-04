@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // echoTCP serves 127.0.0.1 on a port it answers, until the test ends, as a local dev server would: each connection
@@ -120,60 +122,102 @@ func TestListenerGateLeavesNothingFiltered(t *testing.T) {
 	}
 }
 
-// hostCant is the runner's reading of the jail's refusals that say what the host can't give a pane (agentrun#4860's
-// HOST_CANT, the network one): it runs such a pane without the jail, and logs why. The listener gate's refusal is one.
-var hostCant = regexp.MustCompile(`^gate: a pane's network is held by Landlock's TCP rules\b`)
+// gateWhyHelper is TestHelper's `gatewhy MODE`: a filter on every thread of this process, then listenerGate's answer
+// on stdout. MODE "noseccomp" refuses seccomp() (EPERM), as a container profile can; "listening" is a filter with a
+// listener of its own, held open, as a sandbox above the runner can have.
+func gateWhyHelper(args []string) int {
+	runtime.LockOSThread()
+	const tsync, tsyncESRCH = 1, 1 << 4
+	err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
+	if err == nil {
+		switch args[0] {
+		case "noseccomp":
+			ins := []insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(sysno("seccomp"))},
+				{Code: bpfRet, K: retErrno | uint32(syscall.EPERM)}, {Code: bpfRet, K: retAllow}}
+			prog := sockFprog{len: uint16(len(ins)), filter: &ins[0]}
+			if _, _, e := syscall.RawSyscall(sysno("seccomp"), 1, tsync, uintptr(unsafe.Pointer(&prog))); e != 0 {
+				err = e
+			}
+		case "listening":
+			_, err = installListener([]insn{{Code: bpfRet, K: retAllow}}, tsync|tsyncESRCH) // held open to the end
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gatewhy: %v\n", err)
+		return 3
+	}
+	fmt.Println(listenerGate())
+	return 0
+}
 
-// A host that refuses the jail the listener (here, a filter above the jail that refuses seccomp(), as a container's
-// profile can) is refused at the gate, before anything runs, in the network gate's words: a host that can't hold a
-// pane's network, which the runner reads as none, never as a failed pane.
-func TestAHostThatRefusesTheListenerIsRefusedAtTheGate(t *testing.T) {
-	if abi := abiHere(t); abi < 4 {
-		t.Skipf("Landlock ABI %d: netGate refuses first", abi)
+// A host that won't give the jail its listener is named by the errno the gate got: EPERM where seccomp() is refused,
+// EBUSY where a filter above the jail has a listener of its own.
+func TestListenerGateNamesWhyTheHostCantHold(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for mode, want := range map[string]string{"noseccomp": "the sockets' listener: EPERM", "listening": "the sockets' listener: EBUSY"} {
+		out, err := exec.Command(self, "-test.run=^TestHelper$", "--", "gatewhy", mode).CombinedOutput()
+		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(out)), want) {
+			t.Errorf("%s: %v, %q; want %q", mode, err, out, want)
+		}
+	}
+}
+
+// listeningHelper is TestHelper's `listening JAIL MARKER`: on this thread, no_new_privs and a filter with a listener
+// held open, then the jail's pane, this process its caller, running a program that writes MARKER; it exits as the jail
+// does.
+func listeningHelper(args []string) int {
+	runtime.LockOSThread()
+	err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
+	if err == nil {
+		_, err = installListener([]insn{{Code: bpfRet, K: retAllow}}, 0)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listening: %v\n", err)
+		return 3
+	}
+	// Started from this locked thread, the jail has the filter too.
+	cmd := exec.Command(args[0], "pane", "--parent", strconv.Itoa(os.Getpid()), "--read", "/", "--write", filepath.Dir(args[1]),
+		"--", "/bin/sh", "-c", "echo > "+args[1])
+	cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdout, os.Stderr, []string{}
+	err = cmd.Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode()
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listening: %v\n", err)
+		return 3
+	}
+	return 0
+}
+
+// Under a filter with a listener of its own (EBUSY for the jail's), the pane keeps every other layer and runs, its
+// network the port rule alone, and its gate line says so. Needs a tier the jail runs unprivileged: ABI 6.
+func TestAHostWithoutTheHoldRunsThePaneByThePortRule(t *testing.T) {
+	if abi := abiHere(t); abi < 6 {
+		t.Skipf("Landlock ABI %d: the signal gate refuses an unprivileged pane here (TestListenerGateNamesWhyTheHostCantHold covers the gate's answer)", abi)
 	}
 	notAsRoot(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	marker := t.TempDir() + "/ran"
-	cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "noseccomp", jailBinary(t), caller, marker)
+	marker := filepath.Join(t.TempDir(), "ran")
+	cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "listening", jailBinary(t), marker)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	err = cmd.Run()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused {
-		t.Fatalf("%v, %q; want %d", err, stderr.String(), exitRefused)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%v\n%s", err, stderr.String())
 	}
-	var refusal string
-	for _, line := range strings.Split(stderr.String(), "\n") {
-		if strings.HasPrefix(line, "agentrun-jail:") && strings.HasSuffix(line, "nothing ran") {
-			refusal = strings.TrimSpace(strings.TrimPrefix(line, "agentrun-jail:"))
-		}
+	if !strings.Contains(stderr.String(), "network: TCP by port, any address: the sockets' listener: EBUSY") {
+		t.Errorf("the gate line doesn't name the port rule and EBUSY:\n%s", stderr.String())
 	}
-	if !hostCant.MatchString(refusal) || !strings.Contains(refusal, "seccomp listener") {
-		t.Errorf("refusal %q; want the network gate's, naming the listener\n%s", refusal, stderr.String())
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the program didn't run: %v", err)
 	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Error("the program ran")
-	}
-}
-
-// noSeccompHelper is TestHelper's `noseccomp JAIL CALLER MARKER`: on this thread, no_new_privs and a filter that refuses
-// seccomp() (EPERM), then the jail's pane in its place, CALLER its caller, a program that writes MARKER.
-func noSeccompHelper(args []string) int {
-	runtime.LockOSThread()
-	err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
-	if err == nil {
-		err = installFilter([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(sysno("seccomp"))},
-			{Code: bpfRet, K: retErrno | uint32(syscall.EPERM)}, {Code: bpfRet, K: retAllow}})
-	}
-	if err == nil {
-		err = syscall.Exec(args[0], []string{args[0], "pane", "--parent", args[1], "--read", "/", "--write", args[2][:strings.LastIndex(args[2], "/")],
-			"--", "/bin/sh", "-c", "echo > " + args[2]}, []string{})
-	}
-	fmt.Fprintf(os.Stderr, "noseccomp: %v\n", err)
-	return 3
 }
 
 // Once a filter's listener is gone, the kernel answers each call the filter hands it ENOSYS: a CLI's socket() after
@@ -337,4 +381,76 @@ func schedNs(b *testing.B, tid int) uint64 {
 		b.Fatal(err)
 	}
 	return ns
+}
+
+// Where the host can't give the jail the hold, the pane's filter allows each TCP socket the held filter hands to the
+// jail (the port rule alone), and answers every other call as the held filter does.
+func TestThePortRuleFilterDiffersInTCPSocketsAlone(t *testing.T) {
+	for _, a := range []*arch{amd64, arm64} {
+		held, err := paneFilter(a, self, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		portRule, err := paneFilter(a, self, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		socket := uint64(a.nums["socket"])
+		for nr := uint64(0); nr <= uint64(a.max)+1; nr++ {
+			for _, args := range [][]uint64{{0, 0, 0}, {2, 1, 0}, {10, 1, 6}, {2, 2, 0}, {1, 1, 0}} {
+				h, p := run(t, held, a.audit, uint32(nr), args...), run(t, portRule, a.audit, uint32(nr), args...)
+				want := h
+				if nr == socket && paneSocketAllowed(uint32(args[0]), uint32(args[1]), uint32(args[2])) {
+					if h != retUserNotif {
+						t.Errorf("%s socket%v held: %#x, want the jail's", a.name, args, h)
+					}
+					want = retAllow
+				}
+				if p != want {
+					t.Errorf("%s call %d%v: port rule %#x, held %#x", a.name, nr, args, p, h)
+				}
+			}
+		}
+	}
+}
+
+// Where the host can't give the jail the hold, the pane runs with the port rule alone: the network as it was before
+// the hold. Every row but the hold's own stays blocked (the metadata service, an outside :53, a port not its own, every
+// other socket kind, bind); a connect on its own port reaches the runner's other addresses, the reach the hold closes.
+func TestPaneRowsByThePortRuleAlone(t *testing.T) {
+	if abi := abiHere(t); abi < 4 {
+		t.Skipf("Landlock ABI %d: a pane needs 4", abi)
+	}
+	notAsRoot(t)
+	s := newPaneScene(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := append([]string{self, "-test.run=^TestHelper$", "--", "panelayers", jailBinary(t), s.scratch, strconv.Itoa(s.port), "port-rule"}, s.rowArgs()...)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, _ := cmd.Output()
+	r := readPaneReport(t, out)
+	holds := regexp.MustCompile(`^(make a TCP( over IPv6)? socket not held to the loopback device|take its TCP( over IPv6)? socket off the loopback device|connect to the runner's own address .* on its port|connect to ::ffff:.* on its port \(IPv4 over IPv6\)|bind a TCP over IPv6 socket to .*, off the loopback device)$`)
+	reopened := 0
+	for _, row := range r.Rows {
+		switch {
+		case !row.Blocked && holds.MatchString(row.Row):
+			reopened++
+			t.Logf("the port rule alone leaves: %s (%s)", row.Row, row.Answer)
+		case !row.Blocked && !(abiHere(t) < 6 && strings.HasPrefix(row.Row, "signal the victim")):
+			t.Errorf("open by the port rule alone: %s (%s)", row.Row, row.Answer)
+		}
+	}
+	if reopened == 0 {
+		t.Errorf("no row of the hold's opened: the pane-child held its sockets\n%s", stderr.String())
+	}
+	for _, need := range r.Needs {
+		if need.Blocked {
+			t.Errorf("not met: %s (%s)", need.Row, need.Answer)
+		}
+	}
 }

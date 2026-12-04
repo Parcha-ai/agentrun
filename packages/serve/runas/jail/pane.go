@@ -33,9 +33,10 @@
 //   - network: TCP connect to the --connect ports alone (Landlock ABI 4): so never a port below 1024 (the cloud's
 //     metadata service, the web). Each TCP socket is the jail's, made for the CLI and held to the loopback device
 //     (pane_sockets.go), so those ports are loopback's alone: no other host, and none of the runner's own addresses
-//     but loopback. A host that can't give the jail that hold (listenerGate) is refused at the gate, as one without
-//     Landlock's TCP rule is; a hold that fails while the pane runs ends the pane. socket() takes TCP alone,
-//     socketpair() AF_UNIX alone; UDP, raw, netlink,
+//     but loopback. The hold is the binding and the bind refusal below together (a bind can move an IPv6 socket's
+//     device). A host that can't give the jail that hold (listenerGate) runs the pane with the port rule alone, TCP to
+//     its ports at any address, and the gate line says so; a hold that fails while the pane runs ends the pane.
+//     socket() takes TCP alone, socketpair() AF_UNIX alone; UDP, raw, netlink,
 //     SCTP, MPTCP, a pathname or abstract UNIX socket, bind, listen, accept and TCP Fast Open (a connect past Landlock's
 //     check) are refused. No DNS: a pane's URLs are IP literals.
 //   - signals: to the pane's own processes, confined by the kernel, never by this filter (signalGate): the pane runs
@@ -222,7 +223,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 	sigs := make(chan os.Signal, 16)
 	signal.Notify(sigs, append(append([]os.Signal{}, paneEnd...), paneIgnore...)...)
 	env := keptEnv(p.keepEnv, os.Environ())
-	callerFd, layers, warnings, err := confinePane(p, append([]string{program[0], self}, p.reads...))
+	callerFd, held, layers, warnings, err := confinePane(p, append([]string{program[0], self}, p.reads...))
 	for _, l := range layers {
 		if l.Layer == "gate" && l.OK {
 			say(stderr, "pane: %s", l.Detail)
@@ -236,7 +237,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), stderr)
+	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), held, stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
@@ -379,9 +380,9 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 	}
 	listener := -1
 	if err == nil {
-		listener, err = paneSeccomp()
+		listener, err = paneSeccomp(handover >= 0)
 	}
-	if err == nil {
+	if err == nil && handover >= 0 {
 		err = sendListener(handover, listener)
 	}
 	if err != nil {
@@ -578,11 +579,11 @@ func kernelRelease() string {
 // confinePane applies the pane's layers to this thread, in order, and stops at the first that fails. `reads` are the
 // paths it reads and runs (its program and the jail first). It answers its caller held by a pidfd, for the check before
 // the pane's end (killPane), and what the caller should hear but that stops nothing: a --read path the pane's own uid
-// owns (its mode and times stay the CLI's to change by descriptor).
-func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
-	var done []layer
-	var warnings []string
+// owns (its mode and times stay the CLI's to change by descriptor). `held` is whether the jail holds the pane's sockets
+// to loopback (listenerGate): without, the pane's network is the port rule alone.
+func confinePane(p panePolicy, reads []string) (callerFd int, held bool, done []layer, warnings []string, err error) {
 	var abi int
+	var network string
 	callerFd, ownUID := -1, false
 	step := func(name string, run func() (string, error)) error {
 		detail, err := run()
@@ -610,8 +611,13 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 			if err := netGate(abi); err != nil {
 				return "", err
 			}
-			if err := listenerGate(); err != nil {
-				return "", err
+			// Never a refusal: a host that can't hold the pane's sockets to loopback runs it with the port rule alone,
+			// as panes ran before the hold, and says so on this line.
+			network = "network: TCP held to loopback"
+			if why := listenerGate(); why != nil {
+				network = "network: TCP by port, any address: " + why.Error()
+			} else {
+				held = true
 			}
 			// Held by a pidfd from here, then checked still its parent: the pidfd is that process, never a later one.
 			if callerFd, err = openPidfd(p.parent); err != nil {
@@ -643,7 +649,7 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 				}
 			}
 			nnp, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 39, 0, 0) // PR_GET_NO_NEW_PRIVS
-			return fmt.Sprintf("tier %s; Landlock ABI %d; kernel %s; no_new_privs at start %d", tier, abi, kernelRelease(), nnp), nil
+			return fmt.Sprintf("tier %s; Landlock ABI %d; kernel %s; no_new_privs at start %d; %s", tier, abi, kernelRelease(), nnp, network), nil
 		}},
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
@@ -667,10 +673,10 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 	}
 	for _, s := range steps {
 		if err := step(s.name, s.run); err != nil {
-			return callerFd, done, warnings, err
+			return callerFd, held, done, warnings, err
 		}
 	}
-	return callerFd, done, warnings, nil
+	return callerFd, held, done, warnings, nil
 }
 
 // endWithCaller is dieWithCaller with SIGTERM, which the jail handles: when its caller goes, it ends the pane as at
@@ -877,11 +883,18 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 	return fmt.Sprintf("ABI %d: read and execute beneath %d paths, write beneath %d, TCP connect to %v, %s", abi, len(reads), len(writes), ports, scope), owned, nil
 }
 
-// paneSeccomp loads the pane's filter on this thread and answers the listener the jail serves its sockets from.
-func paneSeccomp() (int, error) {
-	ins, err := paneFilter(native, uint32(os.Getpid()))
+// paneSeccomp loads the pane's filter on this thread. With `held`, it answers the listener the jail serves its sockets
+// from; without, the filter allows TCP sockets (the port rule alone) and there is none (-1).
+func paneSeccomp(held bool) (int, error) {
+	ins, err := paneFilter(native, uint32(os.Getpid()), held)
 	if err != nil {
 		return -1, err
+	}
+	if !held {
+		if err := installFilter(ins); err != nil {
+			return -1, fmt.Errorf("the pane's filter: %w", err)
+		}
+		return -1, nil
 	}
 	listener, err := installListener(ins, seccompFilterFlagWaitKillableRecv)
 	if err != nil {
@@ -938,7 +951,11 @@ var paneGuarded = append(append([]string{}, selfOrCaller...), "setpriority", "io
 // clone3's ENOSYS, another process's limits, scheduling and priority, fcntl and personality), with the pane's own lists
 // and guards. Not a script's death-signal check: a pane's processes set their own (Codex's spawn does, and fails
 // without), and clearing one holds nothing back (a forked child starts with none).
-func paneFilter(a *arch, self uint32) ([]insn, error) {
+func paneFilter(a *arch, self uint32, held bool) ([]insn, error) {
+	sockets := "notify" // each TCP socket the jail's, held to loopback (pane_sockets.go)
+	if !held {
+		sockets = "allow" // the port rule alone
+	}
 	var p asm
 	p.emit(bpfLdAbs, offArch, "", "")
 	p.emit(bpfJeq, a.audit, "arch ok", "")
@@ -981,8 +998,8 @@ func paneFilter(a *arch, self uint32) ([]insn, error) {
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJset, cloneRefused, "eperm", "allow")
 	// socket: AF_INET or AF_INET6, SOCK_STREAM, TCP (0 or IPPROTO_TCP: never SCTP's or MPTCP's stream, which Landlock's
-	// TCP rules don't hold), handed to the jail, which makes it held to loopback (pane_sockets.go). Landlock then holds
-	// the port it connects to.
+	// TCP rules don't hold), handed to the jail, which makes it held to loopback (pane_sockets.go); or, where the host
+	// can't give the jail that hold, allowed. Landlock then holds the port it connects to.
 	p.label("check socket")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJeq, afInet, "socket type", "")
@@ -992,8 +1009,8 @@ func paneFilter(a *arch, self uint32) ([]insn, error) {
 	p.emit(bpfJset, sockOther, "eperm", "")
 	p.emit(bpfJset, sockStream, "", "eperm")
 	p.emit(bpfLdAbs, offArg0+16, "", "")
-	p.emit(bpfJeq, 0, "notify", "")
-	p.emit(bpfJeq, ipprotoTCP, "notify", "eperm")
+	p.emit(bpfJeq, 0, sockets, "")
+	p.emit(bpfJeq, ipprotoTCP, sockets, "eperm")
 	// socketpair: AF_UNIX alone, a pair that reaches nothing else.
 	p.label("check socketpair")
 	p.emit(bpfLdAbs, offArg0, "", "")
