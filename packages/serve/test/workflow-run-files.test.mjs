@@ -5,7 +5,7 @@
 // had folders of their own keeps the folder it began in.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
@@ -203,7 +203,8 @@ async function claimedAgain(t, more = {}) {
   }
   const inputsOf = async () => (await server.api("GET", `/runs/${id}/files`)).body.files.map((f) => f.path).filter((path) => path.startsWith("inputs/"));
   assert.deepEqual(await inputsOf(), ["inputs/attached.pdf"], "its first claim placed the attached file");
-  // Beside its folder, never among its files: the mark that its next claim, its workflow begun, works there too.
+  // Beside its folder, never among its files: the mark its first claim laid before the workflow began. That a later claim
+  // of a begun run reads it is the next case's ("the mark"): this run resumes before its workflow has begun.
   assert.ok(existsSync(join(runDir(server.data, id), "workflow-own-folder")), "its first claim marked it a run with a folder of its own");
   const resumed = await server.api("POST", `/runs/${id}/resume`);
   assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
@@ -398,4 +399,34 @@ test("a workflow claim in a run's own process places nothing: its runner placed 
   spec = await workflowSpecOf({ store, data, env: { PATH: process.env.PATH }, providerOf: idleProvider })({ runId: "run-1", runner: "runner-a" }, { redact: heldRedactor((text) => text) });
   assert.deepEqual(await readdir(inputs), ["attached.pdf"], "the runner's copy stands as it placed it");
   assert.equal(await readFile(join(inputs, "attached.pdf"), "utf8"), "the runner's copy");
+});
+
+// The mark: a run that began on this build, parked mid-workflow, must resume in its own folder.
+test("a run begun on this build, parked after drawing its page and resumed by another runner, still works in its own folder (the mark)", async (t) => {
+  const data = await scratch(t);
+  const docs = await scratch(t);
+  pdf(join(docs, "doc.pdf"), "Begun on this build");
+  const server = await openSqliteStore({ dataDir: data, role: "server" });
+  const stores = [await openSqliteStore({ dataDir: data, role: "runner" }), await openSqliteStore({ dataDir: data, role: "runner" })];
+  const runners = [];
+  t.after(async () => { for (const r of runners) await r.close().catch(() => {}); for (const s of [...stores, server]) await s.close().catch(() => {}); });
+  const seen = [];
+  const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
+  const specOf = (store) => workflowSpecOf({ store, data, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH } });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pageThenJudge, tools: ["pdf_pages"] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "doc.pdf" }, title: "t", place: { mode: "runner" }, max_cost_usd: 1e-6, documents: docs } });
+  const rowWhen = async (done, what) => { for (const end = Date.now() + 60_000; ;) { const row = await server.runs.get("run-1"); if (done(row)) return row; if (Date.now() > end) assert.fail(`${what}: ${JSON.stringify({ state: row.state, summary: row.summary })}`); await sleep(20); } };
+  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0])), name: "runner-a", ...TIMING }));
+  await rowWhen((row) => row.state === "parked" && row.runner === null, "parks at its decision");
+  await runners[0].close();
+  const folder = runFolder(data, "agent-1", "run-1");
+  assert.ok(existsSync(join(folder, "pages")), "the page was drawn in the run's own folder");
+  assert.deepEqual(readdirSync(docs).sort(), ["doc.pdf", "doc.pdf.ps"], "nothing written into documents");
+  await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 100 } });
+  runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1])), name: "runner-b", ...TIMING }));
+  const row = await rowWhen((r) => ["ended", "failed", "stopped"].includes(r.state) && r.runner === null, "comes to rest");
+  assert.equal(row.state, "ended", JSON.stringify(row.summary));
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].png);
+  assert.deepEqual(readdirSync(docs).sort(), ["doc.pdf", "doc.pdf.ps"], "the resumed claim wrote nothing into documents");
 });
