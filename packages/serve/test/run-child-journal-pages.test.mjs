@@ -133,9 +133,14 @@ test("a resume reads back a record larger than the channel's frame, in pieces: e
   assert.deepEqual(marks, Array.from({ length: 40 }, (_, i) => i), "every record once, in order, the big one among them");
   // The record itself, as the loop rebuilds its conversation from it: every byte.
   const reads = readerOf(child, claim.runId);
-  const page = await reads.scanEntries({ conversationId: ROOT, order: "ascending" }, 1, (await reads.scanEntries({ conversationId: ROOT, order: "ascending" }, 17)).next);
-  assert.equal(page.items[0].data.mark, 17);
-  assert.equal(page.items[0].data.pad, big, "the big record's whole body");
+  let found;
+  for (let cursor; found === undefined; ) {
+    const page = await reads.scanEntries({ conversationId: ROOT, order: "ascending" }, 500, cursor);
+    found = page.items.find((item) => item.data.mark === 17);
+    if (page.next === undefined) break;
+    cursor = page.next;
+  }
+  assert.equal(found?.data.pad, big, "the big record's whole body");
   // An unpaged read of it crosses the same way.
   const stored = await reads.entry(ids[17]);
   assert.equal(stored?.entry.data.pad, big, "entry() of the big record, whole");

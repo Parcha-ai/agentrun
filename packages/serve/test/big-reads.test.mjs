@@ -68,3 +68,27 @@ test("a piece is a quarter of the frame, at most READ_PIECE_BYTES; an answer tha
   assert.deepEqual(await readWhole({ items: [], next: undefined }), { items: [], next: undefined });
   assert.equal(await readWhole(undefined), undefined);
 });
+
+test("an answer's bound is never under what it serializes to, so one within a page is never measured to cross", async () => {
+  const { sizedData } = await import("../dist/runner/run-child-host.js");
+  let seed = 7;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const text = () => Array.from({ length: Math.floor(next() * 300) }, () => String.fromCodePoint([0x61, 0xe9, 0x4e2d, 0x1f600][Math.floor(next() * 4)])).join("");
+  const make = (depth) => {
+    const pick = Math.floor(next() * (depth > 3 ? 5 : 8));
+    if (pick === 0) return text();
+    if (pick === 1) return next() * 1e12;
+    if (pick === 2) return Math.floor(next() * 100);
+    if (pick === 3) return next() < 0.5 ? null : true;
+    if (pick === 4) return undefined;
+    if (pick === 5) return Array.from({ length: Math.floor(next() * 6) }, () => make(depth + 1));
+    if (pick === 6) return new Uint8Array(new ArrayBuffer(64), 8, Math.floor(next() * 40));
+    return Object.fromEntries(Array.from({ length: Math.floor(next() * 6) }, (_, i) => [`${text().slice(0, 8)}${i}`, make(depth + 1)]));
+  };
+  for (let i = 0; i < 400; i++) {
+    const value = { items: [make(0), make(0)], next: i, at: new Date(0), why: new Error(text()) };
+    const { data, bound } = sizedData(value);
+    const bytes = serialize(data).length;
+    assert.ok(bound >= bytes, `bound ${bound} under ${bytes} serialized, value ${i}`);
+  }
+});

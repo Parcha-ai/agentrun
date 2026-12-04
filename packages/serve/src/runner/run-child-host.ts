@@ -416,27 +416,69 @@ async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId
 // What crosses: data alone.
 
 /** `value` as data: every function, symbol and class's method left out, so nothing the runner holds is handed by
- *  reference to the run's process unless a target hands it on purpose. */
-export function dataOnly(value: unknown, seen = new Set<object>()): unknown {
-  if (value === null || typeof value !== "object") return typeof value === "function" || typeof value === "symbol" ? undefined : value;
-  if (ArrayBuffer.isView(value) || value instanceof Date || value instanceof RegExp || value instanceof ArrayBuffer) return value;
+ *  reference to the run's process unless a target hands it on purpose. `size`, when given, is added the most bytes the
+ *  data can serialize to (sizedData). */
+export function dataOnly(value: unknown, seen = new Set<object>(), size?: { bytes: number }): unknown {
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "function" || typeof value === "symbol") return undefined;
+    if (size) size.bytes += scalarBound(value);
+    return value;
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    // A view serializes its whole buffer.
+    if (size) size.bytes += (ArrayBuffer.isView(value) ? value.buffer.byteLength : value.byteLength) + 32;
+    return value;
+  }
+  if (value instanceof Date || value instanceof RegExp) {
+    if (size) size.bytes += value instanceof RegExp ? 2 * value.source.length + 32 : 16;
+    return value;
+  }
   if (seen.has(value)) return undefined;
   seen.add(value);
   try {
-    if (Array.isArray(value)) return value.map((item) => dataOnly(item, seen));
-    if (value instanceof Map) return new Map([...value].map(([k, v]) => [dataOnly(k, seen), dataOnly(v, seen)]));
-    if (value instanceof Set) return new Set([...value].map((v) => dataOnly(v, seen)));
-    if (value instanceof Error) return Object.assign(new Error(value.message), { name: value.name });
+    if (size) size.bytes += 16;
+    if (Array.isArray(value)) return value.map((item) => dataOnly(item, seen, size));
+    if (value instanceof Map) return new Map([...value].map(([k, v]) => [dataOnly(k, seen, size), dataOnly(v, seen, size)]));
+    if (value instanceof Set) return new Set([...value].map((v) => dataOnly(v, seen, size)));
+    if (value instanceof Error) {
+      const error = Object.assign(new Error(value.message), { name: value.name });
+      if (size) size.bytes += 2 * (error.message.length + error.name.length + (error.stack?.length ?? 0)) + 64;
+      return error;
+    }
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value)) {
       const member = (value as Record<string, unknown>)[key];
       if (typeof member === "function" || typeof member === "symbol") continue;
-      Object.defineProperty(out, key, { value: dataOnly(member, seen), enumerable: true, writable: true, configurable: true });
+      if (size) size.bytes += 2 * key.length + 16;
+      Object.defineProperty(out, key, { value: dataOnly(member, seen, size), enumerable: true, writable: true, configurable: true });
     }
     return out;
   } finally {
     seen.delete(value);
   }
+}
+
+/** The most bytes a scalar serializes to (node:v8): a string two a character (a two-byte string's) and its tag, length
+ *  and padding; a number a tag and a double; a bigint its digits. */
+function scalarBound(value: unknown): number {
+  switch (typeof value) {
+    case "string":
+      return 2 * value.length + 16;
+    case "bigint":
+      return value.toString(16).length + 32;
+    case "number":
+      return 16;
+    default:
+      return 2;
+  }
+}
+
+/** `value` as data (dataOnly), and the most bytes it can serialize to: an answer whose bound is within a page's bytes
+ *  crosses as itself without being serialized to be measured (crossing). */
+export function sizedData(value: unknown): { readonly data: unknown; readonly bound: number } {
+  const size = { bytes: 16 };
+  const data = dataOnly(value, new Set(), size);
+  return { data, bound: size.bytes };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -691,30 +733,36 @@ async function pagedWithin(cap: PageCap | undefined, method: string, limit: unkn
   if (!cap || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return dataOnly(await read(limit));
   const fitted = cap.fitted.get(method);
   let given = fitted === undefined ? limit : Math.min(limit, fitted.bytes * 2 <= cap.bytes ? fitted.given * 2 : fitted.given);
-  let answer = dataOnly(await read(given));
-  let body = serialize(answer);
-  let bytes = body.length;
+  // A page is serialized to be measured only when its bound (sizedData) is past what a page may hold.
+  const measured = async (count: number) => {
+    const { data, bound } = sizedData(await read(count));
+    const body = bound > cap.bytes ? serialize(data) : undefined;
+    return { answer: data, body, bytes: body?.length ?? bound };
+  };
+  let { answer, body, bytes } = await measured(given);
   const whole = given === limit ? bytes : undefined;
   while (bytes > cap.bytes && given > 1) {
     given = Math.max(1, Math.floor(given / 2));
-    answer = dataOnly(await read(given));
-    body = serialize(answer);
-    bytes = body.length;
+    ({ answer, body, bytes } = await measured(given));
   }
   // Where the next page of this read starts from: a page of fewer records than asked, or one that held more than the
   // last such page. Once that is twice any limit asked, a page starts at its caller's limit again.
   if (given < limit || (fitted !== undefined && given > fitted.given)) cap.fitted.set(method, { given, bytes });
   if (given < limit && whole !== undefined) cap.shrunk(method, limit, given, whole);
-  return crossing(cap, answer, body);
+  return body ? crossing(cap, answer, body) : answer;
 }
 
 /** How `answer` (data alone) crosses to the run's process: as itself, or, past what one page may hold (`cap.bytes`, half
  *  the frame), as a stand-in its process pulls in pieces (big-reads.ts). One past what a read may carry fails in words
- *  naming its size. `body`: its serialized bytes, when already made. */
+ *  naming its size. `body`: its serialized bytes, when already made. Without them it is serialized only when its bound
+ *  is past a page (sizedData), so a read the size of a record is not serialized twice. */
 function crossing(cap: PageCap | undefined, answer: unknown, body?: Uint8Array): unknown {
-  if (!cap) return answer;
-  const bytes = body ?? serialize(answer);
-  return bytes.length <= cap.bytes ? answer : cap.held.hold(bytes);
+  if (!cap) return dataOnly(answer);
+  if (body) return body.length <= cap.bytes ? answer : cap.held.hold(body);
+  const { data, bound } = sizedData(answer);
+  if (bound <= cap.bytes) return data;
+  const bytes = serialize(data);
+  return bytes.length <= cap.bytes ? data : cap.held.hold(bytes);
 }
 
 /** One of a journal's reads, `method` with the arguments the run's process passed (it passes no context: the read is made
@@ -725,11 +773,11 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
     case "conversation":
     case "task":
     case "submission":
-      return crossing(cap, dataOnly(await (reads[method] as (id: unknown, context: unknown) => Promise<unknown>)(args[0], BACKGROUND_CONTEXT)));
+      return crossing(cap, (await (reads[method] as (id: unknown, context: unknown) => Promise<unknown>)(args[0], BACKGROUND_CONTEXT)));
     case "entry":
-      return crossing(cap, dataOnly(args.length >= 2 ? await reads.entry(args[0] as never, args[1] as never, BACKGROUND_CONTEXT) : await reads.entry(args[0] as never, BACKGROUND_CONTEXT)));
+      return crossing(cap, (args.length >= 2 ? await reads.entry(args[0] as never, args[1] as never, BACKGROUND_CONTEXT) : await reads.entry(args[0] as never, BACKGROUND_CONTEXT)));
     case "findLatestHeadMarker":
-      return crossing(cap, dataOnly(await reads.findLatestHeadMarker(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
+      return crossing(cap, (await reads.findLatestHeadMarker(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
     case "scanConversations":
     case "scanEntries":
     case "scanTasks":
@@ -737,10 +785,10 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
     case "scanDocuments":
       return pagedWithin(cap, method, args[1], (limit) => (reads[method] as (q: unknown, l: unknown, c: unknown, x: unknown) => Promise<unknown>)(args[0], limit, args[2], BACKGROUND_CONTEXT));
     case "submissionByRequest":
-      return crossing(cap, dataOnly(await reads.submissionByRequest(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
+      return crossing(cap, (await reads.submissionByRequest(args[0] as never, args[1] as never, BACKGROUND_CONTEXT)));
     case "findDocument":
     case "document":
-      return crossing(cap, dataOnly(await (reads[method] as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(args[0], args[1], BACKGROUND_CONTEXT)));
+      return crossing(cap, (await (reads[method] as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(args[0], args[1], BACKGROUND_CONTEXT)));
     case "commitsAfter":
       return pagedWithin(cap, method, args[1], (limit) => reads.commitsAfter(args[0] as never, limit as never, BACKGROUND_CONTEXT));
     default:
