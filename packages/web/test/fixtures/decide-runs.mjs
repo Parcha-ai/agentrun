@@ -17,7 +17,8 @@
 // step 5) moved the same way both times. Steps 4 and 5, a fetch judged in passages against a task, went with that path
 // (a fetch takes no task); both files dropped them and kept every other step as it was, and decideSteps reads the page
 // unrecorded where they read it. The label policy went too.
-import { deciderFrom, searchText, webFetchText } from "../../dist/server.js";
+import { deciderFrom } from "../../dist/server.js";
+import { searchText, webFetchText } from "../../dist/index.js";
 import fakeParallel from "./faux-parallel.mjs";
 import { fakeWeb, PUBLIC } from "./web-runs.mjs";
 
