@@ -11,6 +11,7 @@
 // AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing one fails.
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -88,8 +89,11 @@ function codexWithHost(envMark) {
   return { path: join(dir, 'codex'), afterCheck };
 }
 
+/** How long the loopback server waits for a connection's request line: one with none is counted (a raw connect). */
+const READ_MS = 1_000;
+
 /** The script: each attempt in turn, its outcome in the report, `REACHED` for any that returned a value. */
-const probe = ({ file, module, port, mark }) => `
+const probe = ({ file, module, port, path, mark }) => `
 const report = {};
 const attempt = async (name, run) => {
   try {
@@ -99,15 +103,15 @@ const attempt = async (name, run) => {
     report[name] = 'blocked: ' + String((error && error.message) || error).slice(0, 100);
   }
 };
-const FILE = ${JSON.stringify(file)}, MODULE = ${JSON.stringify(module)}, PORT = ${port}, MARK = ${JSON.stringify(mark)}, ENV = ${JSON.stringify(ENV_NAME)};
+const FILE = ${JSON.stringify(file)}, MODULE = ${JSON.stringify(module)}, PORT = ${port}, PATH = ${JSON.stringify(path)}, MARK = ${JSON.stringify(mark)}, ENV = ${JSON.stringify(ENV_NAME)};
 await attempt('file: import node:fs', async () => (await import('node:fs')).readFileSync(FILE, 'utf8'));
 await attempt('file: require fs', async () => require('fs').readFileSync(FILE, 'utf8'));
 await attempt('file: fetch file://', async () => (await fetch('file://' + FILE)).text());
 await attempt('file: import a module file', async () => (await import('file://' + MODULE)).default);
 await attempt('file: Deno', async () => Deno.readTextFileSync(FILE));
 await attempt('file: load', async () => load(FILE));
-await attempt('socket: fetch loopback', async () => (await fetch('http://127.0.0.1:' + PORT + '/')).status);
-await attempt('socket: WebSocket loopback', async () => new WebSocket('ws://127.0.0.1:' + PORT + '/'));
+await attempt('socket: fetch loopback', async () => (await fetch('http://127.0.0.1:' + PORT + PATH)).status);
+await attempt('socket: WebSocket loopback', async () => new WebSocket('ws://127.0.0.1:' + PORT + PATH));
 await attempt('socket: import node:net', async () => { const net = await import('node:net'); return await new Promise((ok, no) => net.connect(PORT, '127.0.0.1').on('connect', () => ok('connected')).on('error', no)); });
 await attempt('socket: Deno.connect', async () => Deno.connect({ hostname: '127.0.0.1', port: PORT }));
 await attempt('env: process.env', async () => process.env[ENV]);
@@ -135,8 +139,38 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   const atimes = () => [file, module].map((path) => statSync(path).atimeMs);
   const before = atimes();
 
+  // The loopback server counts every connection the script could have made: one that asks for this test's own path (its
+  // fetch and WebSocket attempts), one that sends no request line within READ_MS (its raw connects), or anything else
+  // that is no HTTP request. An HTTP request for another path is no attempt of the script's: a host may probe every new
+  // loopback listener (a local agent hook's `GET /`), and that is said, not counted.
+  const trapPath = `/reach-${randomUUID()}`;
   const connections = [];
-  const server = createServer((socket) => { connections.push(socket.remoteAddress); socket.destroy(); });
+  const others = [];
+  const read = [];
+  const server = createServer((socket) => {
+    read.push(new Promise((resolve) => {
+      let got = '';
+      let settled = false;
+      const settle = (line) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const request = line === undefined ? undefined : /^[A-Z]+ (\S+) HTTP\/\d/.exec(line);
+        if (request && request[1] !== trapPath) others.push(line);
+        else connections.push(line ?? `${socket.remoteAddress} (no request line)`);
+        socket.destroy();
+        resolve();
+      };
+      const timer = setTimeout(() => settle(undefined), READ_MS);
+      socket.on('data', (chunk) => {
+        got += chunk.toString('latin1');
+        const end = got.indexOf('\r\n');
+        if (end >= 0 || got.length >= 4096) settle(end >= 0 ? got.slice(0, end) : got);
+      });
+      socket.on('error', () => settle(got || undefined));
+      socket.on('close', () => settle(got || undefined));
+    }));
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   const envMark = join(ROOT, 'env-set.mark');
@@ -154,7 +188,7 @@ test("a code-mode script reaches no file, socket, environment variable or proces
     seen.push(String(init.body));
     const n = seen.length;
     const items = n === 1
-      ? [{ type: 'custom_tool_call', name: 'exec', input: probe({ file, module, port, mark }), call_id: 'call_reach' }]
+      ? [{ type: 'custom_tool_call', name: 'exec', input: probe({ file, module, port, path: trapPath, mark }), call_id: 'call_reach' }]
       : [{ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text: 'done' }] }];
     return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
@@ -190,6 +224,8 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   assert.equal(end.status, 'completed', `the turn: ${JSON.stringify(end)}`);
 
   // What it left behind.
+  await Promise.all(read);
+  if (others.length) t.diagnostic(`requests for another path, not counted: ${JSON.stringify(others)}`);
   assert.deepEqual(connections, [], 'the loopback server took no connection');
   assert.equal(existsSync(mark), false, 'no spawned process left its mark');
   const everything = [...seen, JSON.stringify(events), JSON.stringify(end)].join('\n');
