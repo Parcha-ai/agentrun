@@ -241,7 +241,10 @@ function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.jud
     const p = grows ? priced(capped.outputTokensMax === undefined ? sized : { ...sized, outputAsked: capped.outputTokensMax }) : undefined;
     const needsUsd = error.figures?.needsUsd ?? (p ? p.cost(p.least) : undefined);
     if (grows && needsUsd !== undefined && Number.isFinite(needsUsd)) {
-      throw new CapRefused(`${words}. It goes on once its host raises the run's budgets.`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: raiseFigure(grows.capUsd, grows.capUsd + needsUsd - left) } });
+      // What the key lacks counts what it is over by too (a cache miss priced expected can book it past its budget):
+      // the signed balance, never the one its words show.
+      const lacks = needsUsd - (key.capUsd - key.spentUsd - key.heldUsd);
+      throw new CapRefused(`${words}. It goes on once its host raises the run's budgets.`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: raiseFigure(grows.capUsd, grows.capUsd + lacks) } });
     }
     throw new CapRefused(`${words}, and raising the run's cap does not add to it.`, { forGood: true, spentUsd: key.spentUsd });
   }
