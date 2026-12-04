@@ -309,7 +309,8 @@ async function workflowClaim(t, own, env) {
   const redact = heldRedactor(keepText);
   const hold = redact.hold;
   redact.hold = (values) => { held.push(...values); hold(values); };
-  const runner = { ...counted(store, reads), agents: store.agents, settings: store.settings, sealedSecrets: { all: async () => [] }, flush: async () => store.flush?.() };
+  // The run's journal, as a claim reads it (own-folder-mark.ts: whether its workflow began, and in a folder of its own).
+  const runner = { ...counted(store, reads), agents: store.agents, settings: store.settings, sealedSecrets: { all: async () => [] }, readJournal: (runId) => store.readJournal(runId), flush: async () => store.flush?.() };
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"o"}`,
     policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: () => 0, capModel: { id: "faux-priced", api: "anthropic-messages", price: null, outputCeiling: null },
