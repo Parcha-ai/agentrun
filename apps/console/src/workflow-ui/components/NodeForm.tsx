@@ -1,6 +1,7 @@
 import { EditError, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import * as React from "react";
 import { cn } from "../lib/cn";
+import { type FieldChoices, fieldChoices, type NodeFormCapabilities } from "../lib/nodeChoices";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Chip } from "../ui/chip";
 import { Field, Input, Textarea } from "../ui/field";
@@ -15,6 +16,11 @@ import { Switch } from "../ui/switch";
 /** An issue the server's check found (POST /v2/workflows/validate): a JSON Pointer into the workflow and what is wrong. */
 export type NodeFormIssue = { path: string; code?: string; message: string };
 
+/** What the host knows that a node's fields choose from. `capabilities`: the server's GET /v2/capabilities answer (the
+ *  console's `client.capabilities()`), as it is: a decision node's provider is then one of its decision providers, and a
+ *  model node's tier names the model it runs on. With none, each such field is the plain one. */
+export type NodeFormOptions = { capabilities?: NodeFormCapabilities };
+
 /** `doc`: the workflow document; `path`: the JSON Pointer of the node to edit, as `workflowGraph` gives it. `onDoc`: called
  *  with the next document and the edit's whole result (a rename's carries `mentions`) after each edit that writes; the form
  *  shows `doc` as it is given, so the host passes the next one back. `readOnly`: the values, with no control. `issues`:
@@ -26,6 +32,7 @@ export type NodeFormProps = {
   onDoc: (next: WorkflowDocument, result: EditResult | RenameResult) => void;
   readOnly?: boolean;
   issues?: readonly NodeFormIssue[];
+  options?: NodeFormOptions;
   className?: string;
 };
 
@@ -43,7 +50,7 @@ const without = (name: string) => (all: Record<string, string>) => {
   return rest;
 };
 
-function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className }: NodeFormProps) {
+function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, className }: NodeFormProps) {
   const [drafts, setDrafts] = React.useState<Record<string, string>>({});
   const [errors, setErrors] = React.useState<Record<string, string>>({});
   const [renamed, setRenamed] = React.useState<Renamed | null>(null);
@@ -114,17 +121,21 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className
           const messages = [...(error ? [error] : []), ...fieldIssues];
           const mentions = renamed?.field === field.name ? renamed : null;
           const locked = field.name === "as" && underLabel;
+          const choices = !locked && (value === undefined || typeof value === "string") ? fieldChoices(field, value, options?.capabilities) : undefined;
           return (
-            <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}>
+            <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
+              {...(choices ? { "data-choice": "one" } : {})}>
               <Field label={field.name} required={field.required} note={field.description} group={input.kind === "boolean" ? "heading" : undefined}
                 hint={locked ? LABEL_KEY_HINT : undefined}
                 error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                 warning={mentions ? <MentionsNotice doc={doc} renamed={mentions} /> : undefined}>
                 {locked
                   ? <Input disabled readOnly value="" placeholder={String(node.label)} />
-                  : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
-                    onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
-                    onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
+                  : choices
+                    ? <ChoiceControl field={field} choices={choices} value={value} onValue={(next) => write(field, next)} />
+                    : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
+                      onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
+                      onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
               </Field>
             </div>
           );
@@ -166,6 +177,13 @@ function FieldControl({ field, input, value, draft, onDraft, onCommit, onRevert,
       return <Textarea value={text} spellCheck={false} rows={Math.min(10, Math.max(2, text.split("\n").length))} placeholder={input.takes === "array" ? "[ ]" : input.takes === "object" ? "{ }" : undefined}
         className="text-small" onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(true)} />;
   }
+}
+
+/** A field whose value is one of a known set: a picker of the set, with Not set first for a field the node may leave
+ *  out. It writes at once. */
+function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; choices: FieldChoices; value: unknown; onValue: (value: unknown) => void }) {
+  return <Picker label={field.name} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+    options={field.required ? choices.options : [{ value: "", label: "Not set" }, ...choices.options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
 }
 
 /** The code a rename did not rewrite: each node whose code or command still names the old key. */

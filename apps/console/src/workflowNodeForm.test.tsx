@@ -1,7 +1,7 @@
 import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { EditError, editableFields, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
@@ -11,9 +11,12 @@ vi.mock("@dsl/edit", async (actual) => {
 import { workflowGraph } from "@dsl/graph";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
 import { Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
+import { Picker as ConsolePicker } from "@/components/ui/picker";
 import { Switch as ConsoleSwitch } from "@/components/ui/switch";
-import { NodeForm, type NodeFormIssue } from "@/workflow-ui/components/NodeForm";
+import type { Capabilities } from "@/lib/v2";
+import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { Field, Input, Textarea } from "@/workflow-ui/ui/field";
+import { Picker } from "@/workflow-ui/ui/picker";
 import { Switch } from "@/workflow-ui/ui/switch";
 import { editField, nodeFields, writesUnderLabel } from "@/workflow-ui/lib/nodeFields";
 import { optionsOf, pick, picker } from "@/test/picker";
@@ -41,17 +44,19 @@ afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.in
 
 type Edit = (next: WorkflowDocument, result: EditResult | RenameResult) => void;
 /** The form over a document it keeps, as an editor page does: each edit's document is the next one shown. */
-function Host({ initial, path, onDoc, readOnly, issues }: { initial: WorkflowDocument; path: string; onDoc: Edit; readOnly?: boolean; issues?: NodeFormIssue[] }) {
+function Host({ initial, path, onDoc, readOnly, issues, options }: { initial: WorkflowDocument; path: string; onDoc: Edit; readOnly?: boolean; issues?: NodeFormIssue[]; options?: NodeFormOptions }) {
   const [doc, setDoc] = useState(initial);
-  return createElement(NodeForm, { doc, path, readOnly, issues, onDoc: (next, result) => { onDoc(next, result); setDoc(next); } });
+  return createElement(NodeForm, { doc, path, readOnly, issues, options, onDoc: (next, result) => { onDoc(next, result); setDoc(next); } });
 }
-function mount(initial: WorkflowDocument, path: string, props: { onDoc?: Edit; readOnly?: boolean; issues?: NodeFormIssue[] } = {}) {
+function mount(initial: WorkflowDocument, path: string, props: { onDoc?: Edit; readOnly?: boolean; issues?: NodeFormIssue[]; options?: NodeFormOptions } = {}) {
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(createElement(Host, { initial, path, onDoc: props.onDoc ?? (() => {}), readOnly: props.readOnly, issues: props.issues })));
+  act(() => root!.render(createElement(Host, { initial, path, onDoc: props.onDoc ?? (() => {}), readOnly: props.readOnly, issues: props.issues, options: props.options })));
   return host;
 }
 
+/** Takes a mounted form off the page, so the next test step mounts another. */
+const drop = (host: Element) => { act(() => root!.unmount()); root = undefined; host.remove(); };
 const fieldOf = (host: Element, name: string) => {
   const found = host.querySelector<HTMLElement>(`[data-field="${name}"]`);
   if (!found) throw new Error(`no field ${name}`);
@@ -401,6 +406,74 @@ describe("NodeForm, while a field is typed in", () => {
   });
 });
 
+// What the host hands on of the server's GET /v2/capabilities answer, as serve lists it: its model tiers, and the
+// providers a decision node runs on.
+const capabilities: NonNullable<NodeFormOptions["capabilities"]> = {
+  models: { fast: "acme/small-1", default: "acme/mid-2", strong: "acme/large-3" },
+  workflows: {
+    decisions: { providers: [{ id: "jev", available: true }, { id: "parallel", available: false, reason: "Needs PARALLEL_API_KEY." }, { id: "openrouter", available: true, note: "Answers through OpenRouter." }] },
+  },
+};
+
+describe("NodeForm, choices from the server", () => {
+  it("takes the console's own Capabilities, GET /v2/capabilities' answer, as it is", () => {
+    expectTypeOf<Capabilities>().toExtend<NonNullable<NodeFormOptions["capabilities"]>>();
+  });
+  const DECISIONS = ["/root/steps/4", "/root/steps/5", "/root/steps/6", "/root/steps/7"];
+  it("offers each decision node's provider among the server's decision providers, one that does not run here shut with its reason", async () => {
+    for (const path of DECISIONS) {
+      const host = mount(allKinds, path, { options: { capabilities } });
+      expect(fieldOf(host, "provider").getAttribute("data-choice"), path).toBe("one");
+      const options = await optionsOf(picker(fieldOf(host, "provider"), "provider")!);
+      expect(options.map((option) => [option.value, option.disabled]), path).toEqual([["", false], ["jev", false], ["parallel", true], ["openrouter", false]]);
+      expect(options.find((option) => option.value === "parallel")!.text).toContain("Needs PARALLEL_API_KEY.");
+      expect(options.find((option) => option.value === "openrouter")!.text).toContain("Answers through OpenRouter.");
+      drop(host);
+    }
+    expect(shownFields(mount(allKinds, "/root/steps/8", { options: { capabilities } }))).not.toContain("provider");
+  });
+  it("writes the provider picked through setField, and Not set removes it", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/4", { onDoc, options: { capabilities } });
+    await pick(picker(fieldOf(host, "provider"), "provider")!, "openrouter");
+    const picked = setField(allKinds, "/root/steps/4", "provider", "openrouter");
+    expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
+    await pick(picker(fieldOf(host, "provider"), "provider")!, "");
+    const removed = setField(picked.doc, "/root/steps/4", "provider", undefined);
+    expect(onDoc.mock.calls[1]).toEqual([removed.doc, removed]);
+  });
+  it("keeps a provider the document names and the server does not list, or does not run, picked and open", async () => {
+    for (const named of ["acme", "parallel"]) {
+      const doc = setField(allKinds, "/root/steps/4", "provider", named).doc;
+      const host = mount(doc, "/root/steps/4", { options: { capabilities } });
+      const provider = picker(fieldOf(host, "provider"), "provider")!;
+      expect(provider.getAttribute("data-value"), named).toBe(named);
+      expect((await optionsOf(provider)).find((option) => option.value === named), named).toMatchObject({ disabled: false });
+      drop(host);
+    }
+  });
+  it("names the model each tier of a model node runs on here", async () => {
+    const host = mount(allKinds, "/root/steps/1", { options: { capabilities } });
+    const options = await optionsOf(picker(fieldOf(host, "tier"), "tier")!);
+    expect(options.map((option) => option.value)).toEqual(["", "fast", "default", "strong"]);
+    expect(options.find((option) => option.value === "fast")!.text).toContain("acme/small-1");
+    expect(options.find((option) => option.value === "strong")!.text).toContain("acme/large-3");
+  });
+  it("keeps a decision node's model a text field: the server lists no models for a decision provider", () => {
+    const host = mount(allKinds, "/root/steps/4", { options: { capabilities } });
+    expect(fieldOf(host, "model").querySelector("input")).toBeTruthy();
+    expect(fieldOf(host, "model").hasAttribute("data-choice")).toBe(false);
+  });
+  it("keeps the plain fields when the host gives no capabilities", async () => {
+    const host = mount(allKinds, "/root/steps/4");
+    expect(fieldOf(host, "provider").querySelector("input")).toBeTruthy();
+    expect(fieldOf(host, "provider").hasAttribute("data-choice")).toBe(false);
+    drop(host);
+    const agent = mount(allKinds, "/root/steps/1");
+    expect((await optionsOf(picker(fieldOf(agent, "tier"), "tier")!)).map((option) => option.text)).toEqual(["Not set", "fast", "default", "strong"]);
+  });
+});
+
 describe("NodeForm, read only", () => {
   it("shows the node's values with no control to change them", () => {
     const host = mount(allKinds, "/root/steps/1", { readOnly: true });
@@ -454,6 +527,26 @@ describe("the workflow views' own fields", () => {
     for (const props of [{ checked: true, onChange: () => {} }, { checked: false, onChange: () => {}, label: "On", busy: true }, { checked: false, onChange: () => {}, disabled: true, labelledBy: "x" }]) {
       expect(markup(createElement(Switch, props))).toBe(markup(createElement(ConsoleSwitch, props)));
     }
+  });
+});
+
+describe("the workflow views' own picker", () => {
+  /** The options a picker's open list draws, their generated ids made alike. */
+  async function drawnOptions(element: ReactElement) {
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(element));
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]')!.click(); });
+    for (let i = 0; i < 4; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const html = [...document.querySelectorAll('[role="option"]')].map((option) => option.outerHTML.replace(/(id|aria-describedby)="[^"]*"/g, '$1=""'));
+    drop(host);
+    return html;
+  }
+  it("draws a choice's description, and a choice that cannot be picked, as the console's does", async () => {
+    const props = { label: "provider", value: "jev", onChange: () => {}, options: [{ value: "jev", label: "jev" }, { value: "parallel", label: "parallel", description: "Needs a key.", disabled: true }, { value: "openrouter", label: "openrouter", description: "Through a gateway." }] };
+    const own = await drawnOptions(createElement(Picker, props));
+    expect(own).toHaveLength(3);
+    expect(own).toEqual(await drawnOptions(createElement(ConsolePicker, props)));
   });
 });
 
