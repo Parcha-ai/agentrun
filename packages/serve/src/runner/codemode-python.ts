@@ -324,6 +324,9 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
         continue;
       }
       if (line.t === "call") {
+        // Its id is Monty's callId, the key the in-process path records the call under: it only goes up, and it may skip,
+        // since Monty numbers an image() and a call it refuses for its arguments too. A child that skips a recorded key
+        // gains nothing it hasn't: in a rerun any call that runs now ends the script, and every call passes the gate.
         const id = line.id;
         const tool = typeof line.name === "string" ? byName.get(line.name) : undefined;
         const args = line.args;

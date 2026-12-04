@@ -258,6 +258,7 @@ export class ScriptChild {
     for (let newline = chunk.indexOf(10); newline !== -1; newline = chunk.indexOf(10, start)) {
       const piece = chunk.subarray(start, newline);
       start = newline + 1;
+      if (this.held + piece.length > CHILD_LINE_MAX) return this.kill(`the script's sandbox sent a line longer than ${CHILD_LINE_MAX} bytes`);
       const text = Buffer.concat([...this.chunks, piece]).toString("utf8");
       this.chunks = [];
       this.held = 0;
@@ -300,6 +301,8 @@ export const SCRIPT_READY_MS = 30_000;
  *  rejects, in the jail's or the system's words, when the child ends before it is ready; with `signal`'s reason when the
  *  call is stopped first; and in words when it isn't ready in `readyMs`. Each time the child is killed. */
 export async function scriptChild(binary: string, language: ScriptLanguage, cpuSeconds: number, signal: AbortSignal, readyMs = SCRIPT_READY_MS): Promise<ScriptChild> {
+  // A call stopped already starts no child, and leaves the idle one for the next.
+  signal.throwIfAborted();
   let child = warm?.language === language && warm.binary === binary && warm.gone === undefined ? warm : undefined;
   if (warm && warm !== child) warm.kill("an idle child of another language or jail");
   warm = undefined;
@@ -325,12 +328,13 @@ function readyOrNot(child: ScriptChild, signal: AbortSignal, ms: number): Promis
       if (error === undefined) resolve();
       else reject(error);
     }
-    if (signal.aborted) return stopped();
-    signal.addEventListener("abort", stopped, { once: true });
+    // The ready promise's end is handled first, so its rejection when the child is killed is never left unhandled.
     child.ready.then(
       () => settle(),
       (error: unknown) => settle(error ?? new Error("its sandbox ended before it was ready")),
     );
+    if (signal.aborted) return stopped();
+    signal.addEventListener("abort", stopped, { once: true });
   });
 }
 

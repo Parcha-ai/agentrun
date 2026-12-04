@@ -216,6 +216,8 @@ test("a child that sends what isn't a line of JSON, or a line past the cap, is s
     ["not-json", 'raw("{nope\\n");', /a line that is not JSON/],
     ["not-an-object", 'raw("[1]\\n");', /a line that is not an object/],
     ["too-long", 'raw("x".repeat(25 << 20));', /a line longer than 25165824 bytes/],
+    // Held within the cap, then a last piece that crosses it with the line's end: the whole line is measured.
+    ["too-long-at-its-end", 'raw("x".repeat((24 << 20) - 100)); setTimeout(() => raw("x".repeat(200) + "\\n"), 300);', /a line longer than 25165824 bytes/],
   ]) {
     for (const run of [js, py]) {
       jailed(fakeJail(`${name}-${run === js ? "js" : "py"}`, body));
@@ -265,6 +267,24 @@ test("a child that never says it is ready ends with the call's stop, and is kill
     assert.ok(Date.now() - stopped < 2_000, `${language}: ended ${Date.now() - stopped} ms after the stop`);
     await until(async () => !running(pid), `the ${language} child is gone`, 5_000);
   }
+});
+
+test("a call stopped before its child starts starts none, in either language, and leaves nothing unhandled", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async (t) => {
+  keepWarmChild(false);
+  const unhandled = [];
+  const keep = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", keep);
+  t.after(() => process.off("unhandledRejection", keep));
+  const path = fakeJail("stopped-first", "");
+  jailed(path);
+  const why = new Error("the run was stopped");
+  const stop = new AbortController();
+  stop.abort(why);
+  await assert.rejects(scriptChild(path, "javascript", 60, stop.signal), (error) => error === why);
+  for (const run of [js, py]) await assert.rejects(run("return 1", nestedCalls().nested, stop.signal), (error) => error === why);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual([...hosts("javascript"), ...hosts("python")], [], "no child started");
+  assert.deepEqual(unhandled, [], "no promise left unhandled");
 });
 
 test("a child not ready in its time runs no script: the runner can't jail it, and the child is killed", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
