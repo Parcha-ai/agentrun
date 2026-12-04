@@ -27,28 +27,27 @@ Both endpoints authenticate with the `x-api-key` header.
 
 | Parameter | Values (provider's default) | Exposed | Library default | Price effect |
 |---|---|---|---|---|
-| `search_queries` | 1 or more keyword queries, 3 to 6 words each; the docs advise 2 or 3 | call: the query, as the one entry | the query | none |
-| `objective` | natural-language goal | call: the query | the query | none |
+| `search_queries` | 1 or more keyword queries, 3 to 6 words each; the docs advise 2 or 3 | call: `queries` (up to 5, each cut at 200 characters) | the objective's first 200 characters, when the call gives no queries | none |
+| `objective` | natural-language goal | call: `objective` (cut at 1,000 characters) | — | none |
 | `mode` | `turbo` (~200 ms, English and Japanese only), `fast` (~700 ms), `basic` (~1 s, extended snippets), `advanced` (~3 s, the provider's default) | setting `mode` | `fast` | turbo and fast $0.001; basic and advanced $0.005 |
 | `advanced_settings.max_results` | integer (10) | call: `n` (1 to 25) | 10 | $0.001 for each result past 10 |
 | `max_chars_total` | total excerpt characters across all results (no default stated) | setting `maxCharsTotal` | unset | none ("Excerpt length doesn't affect the price") |
-| `advanced_settings.excerpt_settings.max_chars_per_result` | **deprecated and ignored**: the live API warns "Use max_chars_total" | fixed: 3,000 | 3,000 | none |
+| `advanced_settings.excerpt_settings.max_chars_per_result` | **deprecated and ignored**: the live API warns "Use max_chars_total" | no | — | none |
 | `advanced_settings.source_policy.include_domains` and `exclude_domains` | domains, domain/path prefixes, or extensions such as `.gov`; at most 200 together | settings `includeDomains`, `excludeDomains` | unset | none |
 | `advanced_settings.source_policy.after_date` | `YYYY-MM-DD` | setting `afterDate` | unset | none |
 | `advanced_settings.fetch_policy.max_age_seconds` | at least 600 (default: cached content, no live fetch) | setting `maxAgeSeconds` | unset | none listed |
 | `advanced_settings.fetch_policy.timeout_seconds`, `disable_cache_fallback` | live-fetch timeout; error rather than stale cache (false) | no | — | none listed |
 | `advanced_settings.fetch_policy.as_of` | page versions as of a time (contact sales) | no | — | — |
 | `advanced_settings.location` | ISO country code | no | — | none |
-| `session_id`, `client_model` | for linking calls; the consuming model | no | — | none |
+| `session_id`, `client_model` | for linking calls; the consuming model | `WebConfig.client` (`session`, `model`), or a call's `session` | unset | none |
 
-**Excerpts are not capped by default.** The library still sends the per-result cap (`excerpt_settings`) it always has,
-so that a request with no settings is the same request as before. The live API ignores that cap and warns about it.
-Each result's snippet is still clipped at 3,000 characters in the library (`SNIPPET_MAX`). In the smoke, an `advanced`
+**Excerpts are not capped by default.** The library sends no per-result cap (`excerpt_settings`): the live API ignores
+it and warns about it. Each result's snippet is clipped at 3,000 characters in the library (`SNIPPET_MAX`). In the smoke, an `advanced`
 search returned 2,998-character snippets. `maxCharsTotal` is the setting that caps excerpts at the source.
 
-**The query is sent as both the objective and the only keyword query.** Parallel's modes page calls this the most
-common mistake. Splitting a question into keyword queries is the agent's job (the tool's `query`), so it is not a
-setting.
+**The objective and the keyword queries are sent apart**, as Parallel's guidance for agents asks: the call's
+`objective` as `objective`, its `queries` as `search_queries`. Writing the keyword queries is the agent's job (the
+tool's `queries`), so they are not a setting.
 
 ### Extract, `POST /v1/extract` (web_fetch)
 
