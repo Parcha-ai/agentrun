@@ -616,14 +616,14 @@ function fieldsSchema(value: unknown, of: "inputs" | "parameters", bad: (message
 /** A spend cap a run can hold: a number above 0 and finite (0, a negative, NaN and Infinity are none). */
 const isCap = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
 
-/** Each of a package's triggers (POST /v2/triggers bodies, as its manifest or an export writes them) with no spend cap of
- *  its own (target.max_cost_usd, read by isCap here, not left to the trigger's schema), by its index and name. A package
- *  with triggers and no budget.per_run_usd is taken only when this is empty, so every run a trigger starts is capped by
- *  the budget or by its trigger. readPackage refuses by it, and an export blocks by it (agent-package.ts). */
-export function uncappedTriggers(triggers: readonly unknown[]): { index: number; name: string }[] {
+/** Each of a package's triggers (POST /v2/triggers bodies, as its manifest or an export writes them) that names a spend
+ *  cap of its own (target.max_cost_usd) that is none (read by isCap here, not left to the trigger's schema: 0, below 0,
+ *  NaN, Infinity), by its index and name. A trigger needs no cap: one with none of its own and no package budget starts
+ *  its runs with none, as a run started directly with none does. readPackage refuses by it. */
+export function badTriggerCaps(triggers: readonly unknown[]): { index: number; name: string }[] {
   return triggers.flatMap((trigger, index) => {
     const target = isObject(trigger) ? trigger.target : undefined;
-    if (isObject(target) && isCap(target.max_cost_usd)) return [];
+    if (!isObject(target) || !Object.hasOwn(target, "max_cost_usd") || isCap(target.max_cost_usd)) return [];
     return [{ index, name: isObject(trigger) && typeof trigger.name === "string" ? trigger.name.trim() : "" }];
   });
 }
@@ -847,10 +847,9 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
       else if (!need.required) bad(MANIFEST, `triggers[${i}].source.server ${need.toolkit}: the trigger's server is the mcp need of the toolkit ${need.toolkit}, so that need is required: true. An optional one may have no saved server here, and the trigger would have none`);
     }
   });
-  // Every run a trigger starts is capped: by the package's budget, else by each trigger's own max_cost_usd.
-  if (triggers.length && !(isObject(f.budget) && f.budget.per_run_usd !== undefined)) {
-    for (const { index, name } of uncappedTriggers(triggers)) bad(MANIFEST, `triggers[${index}]${name ? ` (${name})` : ""} has no max_cost_usd of its own, and the package has no budget: every run a trigger starts is capped, so give the trigger's target a max_cost_usd above 0, or the package a budget: {per_run_usd}, each run's cap`);
-  }
+  // A trigger's own cap, when it names one, is a number above 0. It needs none: with none and no package budget, its
+  // runs start with no cap, as a run started directly with none does.
+  for (const { index, name } of badTriggerCaps(triggers)) bad(MANIFEST, `triggers[${index}]${name ? ` (${name})` : ""} has a max_cost_usd that is no cap: give its target a max_cost_usd above 0, or leave it out`);
   let outputSchema: unknown;
   if (f.output !== undefined) {
     const at = isObject(f.output) ? f.output.schema : undefined;

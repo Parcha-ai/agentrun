@@ -78,6 +78,10 @@ export const sourceSnapshotsFolder = (dataDir: string, agentId: string): string 
 export const sourceRunControlKey = (agentId: string, runId: string): string => `agents/${agentDirName(agentId)}/runs/${checkId(runId, "run")}/source-control`;
 export const sourceRunControlFolder = (dataDir: string, agentId: string, runId: string): string => join(dataDir, DISK_DIR, sourceRunControlKey(agentId, runId));
 
+/** Run `runId`'s own folder under `root`, a machine's temporary folder: a workflow run's work folder where its server keeps
+ *  no run folder on this machine (runner/workflow-spec.ts tempWorkFolderOf). */
+export const runTempFolder = (root: string, runId: string): string => join(root, `agentrun-workflow-${checkId(runId, "run")}`);
+
 /** Run `runId`'s scratch folder on this machine: `<data>/scratch/<agent>/<run>`. Outside the disk, so no Workspace
  *  holds it, in either mode. */
 export const scratchFolder = (dataDir: string, agentId: string, runId: string): string =>

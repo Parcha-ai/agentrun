@@ -475,6 +475,9 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  cannot run), the uploads check, the place fallback, the title's redaction, the plane's settings and key environment, and
  *  the per-server run choices (approvers, documents, box reach). The switch wires the server's own to each; a start calls
  *  them in the old order, with the old words. */
+/** Why a workflow run's start with file_ids is refused on a server that keeps runs' folders on Archil. */
+export const WORKFLOW_FILES_ON_ARCHIL = "A workflow run on this server can't read attached files yet: this server keeps runs' folders on Archil, and a workflow run doesn't work in its folder there.";
+
 export interface StartDeps {
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
@@ -511,6 +514,9 @@ export interface StartDeps {
   /** The uploaded files named by file_ids, ready to copy; throws when one is not ready (server.ts uploads.readyFiles). The
    *  copy into the run's work/ is the runner's at its claim; this only checks they are ready before the run starts. */
   readyFiles(ids: readonly unknown[]): Promise<unknown>;
+  /** Whether this server keeps runs' folders on Archil (Mode 2): `loadArchilSettings(store, env) !== undefined`, the test a
+   *  workflow run's claim chooses its work folder by (runner/workflow-spec.ts workFolderOf). Absent: it does not. */
+  runFoldersOnArchil?(): Promise<boolean>;
   /** Holds the run's files for it (uploads.ts Uploads.hold) before its row is written, so a file deleted after the start
    *  is still the run's at its claim; `release` lets go of a hold whose run was never written (or was another's). */
   readonly files?: {
@@ -571,8 +577,8 @@ export interface StartDeps {
   shown?(): Shown;
 }
 
-/** How a run is asked to start, beyond its create body: a trigger and its firing, an idempotency or firing origin, whether
- *  it must have a cap (a trigger's), and who its first message is from when the person did not write it. */
+/** How a run is asked to start, beyond its create body: a trigger and its firing, an idempotency or firing origin, and who
+ *  its first message is from when the person did not write it. */
 export interface StartOptions {
   readonly trigger?: RunTrigger;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
@@ -582,7 +588,6 @@ export interface StartOptions {
   /** The run's title when its starter names one (a trigger's: "<Source> <name>"), else it is made from its input. */
   readonly title?: string;
   readonly origin?: RunOrigin;
-  readonly capped?: boolean;
   readonly from?: MessageOrigin;
   /** The names of the tool keys the run carries (`keys`, run-keys.ts; their values go only into `sealed`). */
   readonly keys?: readonly string[];
@@ -734,7 +739,7 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
  *  runner's. Under `origin`, a key that already started a run gets that run (the store's one-run-per-key), so a retry never
  *  starts a second. */
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, capped = false, from, title, sealed, keys, firing, ownModelKey }: StartOptions = {}): Promise<RunRow> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey }: StartOptions = {}): Promise<RunRow> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -751,7 +756,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
-  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
+  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -984,7 +989,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, capped = false, from, title: given, revision: onRevision, keys, ownModelKey }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -1009,6 +1014,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);
   // A native job's tool calls are its source's own, past this server's gate: its quotas could be kept by nothing.
   if (native && body.tool_quotas !== undefined) throw invalid([{ field: "tool_quotas", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_quotas.", fix: "Remove tool_quotas." }]);
+  // A workflow run never works in its folder on Archil (runner/workflow-spec.ts workFolderOf), so files placed there would
+  // never reach it: refused before anything is held or placed (withHeldFiles).
+  if (fileIds.length && revision.kind === "workflow" && (await deps.runFoldersOnArchil?.())) throw invalid([{ field: "file_ids", reason: "not_allowed", message: WORKFLOW_FILES_ON_ARCHIL, fix: "Start the run without file_ids." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
@@ -1024,7 +1032,6 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const limits = runLimitsOf(body.limits);
   // The run's tool quotas (tool-quotas.ts), checked with the body's fields (runBodyIssues): kept in its launch for its gate.
   const toolQuotas = toolQuotasOf(body.tool_quotas);
-  if (capped && cap === undefined) throw invalid([{ field: "max_cost_usd", reason: "missing", message: "Every run a trigger starts is capped: give the trigger's target a max_cost_usd or set the agent's." }]);
   // A run no runner here can claim is never taken to wait for good: refused in the runners' words, once the request reads
   // right and before anything is pinned or made for it (runner/presence.ts).
   const refused = await deps.runnersRefused?.();

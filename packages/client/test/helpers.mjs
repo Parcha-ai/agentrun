@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { connect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -70,6 +71,27 @@ export async function listener(t, answer = () => [200, { "content-type": "applic
   t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
   const origin = `http://127.0.0.1:${server.address().port}`;
   return { origin, prefix, base: `${origin}${prefix}/v2`, requests };
+}
+
+/** A port on 127.0.0.1 that refuses a connection until the test ends, and that no other server can take meanwhile: the
+ *  port the kernel gave a connection of the test's own, from 127.0.0.1 to a listener of its own. No socket listens
+ *  there, so a connection to it is refused (ECONNREFUSED), and while that connection holds it every listen on it fails
+ *  (EADDRINUSE). A port a listener was given and then let go is free again at once, and a server of a test running
+ *  beside this one may be given it and answer. */
+export async function refusedPort(t) {
+  const accepted = new Set();
+  const listener = createTcpServer((socket) => accepted.add(socket));
+  let holder;
+  // Registered first, so a listen or connect that fails (a runner out of file descriptors) leaves nothing open.
+  t.after(() => {
+    holder?.destroy();
+    for (const socket of accepted) socket.destroy();
+    listener.close();
+  });
+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+  holder = connect({ host: "127.0.0.1", port: listener.address().port });
+  await new Promise((resolve, reject) => holder.once("connect", resolve).once("error", reject));
+  return holder.localPort;
 }
 
 export const JSON_HEADERS = { "content-type": "application/json" };

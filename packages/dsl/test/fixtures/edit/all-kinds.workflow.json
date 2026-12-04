@@ -18,8 +18,8 @@
       { "node": "decide", "label": "plan", "instructions": "Plan from {notes.summary}.", "out": "Notes", "as": "plan" },
       { "node": "extract", "label": "facts", "instructions": "Extract facts from {notes.summary}.", "out": "Notes", "as": "facts" },
       { "node": "judge", "label": "check", "state": { "text": "{topic}" }, "out": "Verdict", "as": "verdict" },
-      { "node": "pick", "label": "choose", "itemsPath": "items", "describe": "{id}", "instructions": "Pick the item that best fits {topic}.", "as": "chosen" },
-      { "node": "sift", "label": "filter", "itemsPath": "items", "describe": "{id}", "out": "Verdict", "as": "kept" },
+      { "node": "pick", "label": "choose", "itemsPath": "items", "describe": "{item.id}", "instructions": "Pick the item that best fits {topic}.", "as": "chosen" },
+      { "node": "sift", "label": "filter", "itemsPath": "items", "describe": "{item.id}", "out": "Verdict", "as": "kept" },
       { "node": "route", "label": "triage", "state": { "text": "{topic}" }, "instructions": "Which way should {topic} go?", "as": "triaged", "branches": {
         "deep": { "criteria": "It needs a closer look.", "body": { "node": "code", "label": "deep_path", "code": "s => ({ way: 'deep' })" } },
         "quick": { "criteria": "It is plain.", "body": { "node": "code", "label": "quick_path", "code": "s => ({ way: 'quick' })" } }
