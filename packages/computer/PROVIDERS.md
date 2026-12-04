@@ -815,7 +815,8 @@ words: the vendor's 403, and that the live run needs a paid plan.
 
 The report's last lines say the most computers the run had alive at once. If your plan keeps fewer (a free tier's few
 machines), add `--concurrency <n>`: a create waits for a computer to go, and the run's own computer is deleted while a
-case that doesn't use it needs room. A case that needs more at once than `n` fails in words. Put the number your run
+case that doesn't use it needs room. A case that needs more at once than `n` skips in words, and Core reads partial,
+never pass. An account that holds one device sets it in its conformance module (`conformanceConcurrency`). Put the number your run
 printed in your pull request. If your API limits requests an hour, your provider passes `HostedProvider` a larger
 `timeouts.pollMs` (default 1 s): create's wait for the listing to show a new machine starts at 150 ms between
 listings and backs off to it.

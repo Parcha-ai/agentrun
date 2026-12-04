@@ -45,6 +45,12 @@ const GROUP_NAMES: ReadonlySet<string> = new Set(GROUPS);
 const CLOSE_MS = 10_000;
 
 class Skip extends Error {}
+/** A case that needs more computers alive at once than the run's cap: a skip, apart from Core's verdict (CaseResult.capped). */
+class Capped extends Skip {
+	constructor(readonly cap: number) {
+		super(`${cap === 1 ? "single-device provider: " : ""}this case needs more than ${cap} ${cap === 1 ? "computer" : "computers"} alive at once, and the run holds ${cap}`);
+	}
+}
 
 const show = (value: unknown) => {
 	const text = value === undefined ? "undefined" : JSON.stringify(value);
@@ -212,8 +218,9 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 	/**
 	 * Room for `request`'s computer, of `role`, under the cap; a retry of a request that holds room already has it. While
 	 * there is none, the run's computer makes way when the case running doesn't use it (and nothing more is made when it
-	 * can't be deleted); a case whose own computers, the run's computer it uses and those that could not be deleted fill
-	 * the cap fails in words; else the create waits for a computer to be deleted, or for `signal`.
+	 * can't be deleted); a case whose own computers and the run's computer it uses fill the cap is skipped (Capped), and
+	 * one whose room is held by computers that could not be deleted fails in words; else the create waits for a computer
+	 * to be deleted, or for `signal`.
 	 */
 	const hold = async (request: string, role: ComputerRole, signal?: AbortSignal): Promise<void> => {
 		while (!alive.has(request) && alive.size >= cap) {
@@ -226,11 +233,8 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 			const held = [...alive.values()];
 			if (held.every((one) => one.lost || one.role === role || (one.role === "shared" && usingShared))) {
 				const lost = held.filter((one) => one.lost).length;
-				throw new Error(
-					lost > 0
-						? `--concurrency ${cap} is full: ${lost} of the run's computers could not be deleted, so no other is made`
-						: `this case needs more than ${cap} ${cap === 1 ? "computer" : "computers"} alive at once, and --concurrency ${cap} caps them`,
-				);
+				if (lost > 0) throw new Error(`--concurrency ${cap} is full: ${lost} of the run's computers could not be deleted, so no other is made`);
+				throw new Capped(cap);
 			}
 			signal?.throwIfAborted();
 			await new Promise<void>((resolve) => {
@@ -680,7 +684,7 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 			await Promise.race([prepareAndRun(), whenAborted(caseSignal)]);
 			return result("pass");
 		} catch (error) {
-			if (error instanceof Skip) return result("skip", error.message);
+			if (error instanceof Skip) return { ...result("skip", error.message), ...(error instanceof Capped ? { capped: error.cap } : {}) };
 			if (signal?.aborted && !timer.signal.aborted) return result("fail", "the run was aborted");
 			return result("fail", words(error));
 		} finally {
@@ -723,11 +727,12 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 		await cleanup(provider, capabilities.lifetime, runLabels, report, deleted, cleanupTimeoutMs);
 	}
 	// A Core case skipped for an optional group the computer does not declare, or written for another system, is not part
-	// of Core's verdict.
-	const core = report.results.filter((r) => r.level === "core" && !(r.status === "skip" && (r.undeclared !== undefined || r.os !== undefined)));
+	// of Core's verdict; nor is one that needs more computers at once than the run's cap, but then Core is partial.
+	const core = report.results.filter((r) => r.level === "core" && !(r.status === "skip" && (r.undeclared !== undefined || r.os !== undefined || r.capped !== undefined)));
+	const cappedCore = report.results.some((r) => r.level === "core" && r.capped !== undefined);
 	const clean = report.cleanup.left.length === 0 && report.cleanup.errors.length === 0;
 	const corePassed = core.every((r) => r.status === "pass") && clean;
-	if ((report.coreNotRun ?? []).length === 0) report.core = core.length > 0 && corePassed ? "pass" : "fail";
+	if ((report.coreNotRun ?? []).length === 0) report.core = core.length > 0 && corePassed ? (cappedCore ? "partial" : "pass") : "fail";
 	else report.core = corePassed && report.results.every((r) => r.status !== "fail") ? "partial" : "fail";
 	if (kind !== undefined) report.kindVerdict = kindVerdict(kind, capabilities, report, selected);
 	return report;

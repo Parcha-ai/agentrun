@@ -2,12 +2,15 @@
 // its HTTPS API, and driven over adb. connect() pushes phoned (daemon-android/, the phone's driver: one dex jar) to the
 // phone when it lacks it, starts it as the shell user through app_process, and speaks the protocol to it over adb's
 // exec: service: phoned answers the phone groups (exec, screen, input.touch, input.keys, apps, ui) on the phone itself.
-// A cloud iPhone (driven by the API's control URL) is a later change: platform "ios" is refused for now.
+// Platform "ios" is the account's own cloud iPhone, which the vendor sets up per account: no driver runs on it, and a
+// client in this process answers the protocol with the ops of its session's control API (phone-control.ts). The two
+// platforms share everything else here: the API, create with its Idempotency-Key and recovery, the ledger, attach, list
+// and release. The iPhone is parked (descriptors/phone-harness.ts): built for the conformance suite alone.
 //
 // The library reads no environment: the API key and every setting are options (serve passes PHONE_HARNESS_API_KEY as
 // apiKey). The vendor keeps no labels on a session, so the provider keeps its own in a ledger (an option: serve's store,
 // in memory by default): list, attach, release and the janitor see only the sessions the ledger names, never another
-// session on the same account.
+// session on the same account. An iPhone's entry names its platform, and each provider sees only its own platform's.
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -20,8 +23,9 @@ import { fileURLToPath } from "node:url";
 import { adbEnv } from "./child-env.js";
 import { DaemonClient } from "./client.js";
 import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
-import { PHONE_GROUPS, PHONE_HARNESS } from "./descriptors/phone-harness.js";
+import { IOS_GROUPS, PHONE_GROUPS, PHONE_HARNESS } from "./descriptors/phone-harness.js";
 import { httpsBase, type Rest, rest } from "./hosted/rest.js";
+import { controlClient } from "./phone-control.js";
 import { type ComputerClient, type DaemonMethod, type DaemonMethods, type HelloResult, helloProblem } from "./protocol.js";
 import {
 	type AttachedComputer,
@@ -127,6 +131,11 @@ export interface PhoneLedgerEntry {
 	 * and network answer not_found, as for a deleted computer; a second release of it is ok.
 	 */
 	released?: string;
+	/**
+	 * "ios" for an iPhone; absent for an Android, as every entry was before iPhones. A provider sees only its own
+	 * platform's entries, so one ledger can hold both: an Android provider never lists, attaches or releases an iPhone.
+	 */
+	platform?: "ios";
 }
 
 /** The ledger's id for a create not answered yet. */
@@ -400,9 +409,14 @@ export function adbAnswer(raw: Buffer, what: string): Result<string> {
 export interface PhoneProviderOptions {
 	/** The phone harness API key; serve passes PHONE_HARNESS_API_KEY. Never logged, never in an error. */
 	apiKey: string;
-	/** Which phone: "android", a temporary cloud emulator (the default). "ios" is refused until it is built. */
+	/**
+	 * Which phone: "android", a temporary cloud emulator (the default), or "ios", the account's own cloud iPhone, which
+	 * the vendor sets up per account. One session at a time holds an iPhone.
+	 */
 	platform?: "android" | "ios";
-	/** The API's base URL, https alone; default PHONE_HARNESS_URL. */
+	/** Which of the account's iPhones (its id in GET /me → available); needed once the account holds several. iOS only. */
+	deviceId?: string;
+	/** The API's base URL, https alone; default PHONE_HARNESS_URL. An iPhone's control URL must be on its origin. */
 	baseUrl?: string;
 	/** fetch; default the global one. Tests give a fake. */
 	fetch?: typeof globalThis.fetch;
@@ -431,7 +445,8 @@ export interface PhoneProviderOptions {
 	 * APK files installed on each phone before phoned starts there (`pm install -r`), as the conformance run installs the
 	 * ui fixture (npm run build:ui-fixture): each one's absolute path on this machine and the sha256 its bytes must have.
 	 * One not there, or whose bytes are not its pin, refuses create before a phone is rented, and connect. Default env's
-	 * PHONE_HARNESS_APKS, else none. A connect that cannot install one fails in words.
+	 * PHONE_HARNESS_APKS, else none. A connect that cannot install one fails in words. Android only: an iPhone installs
+	 * nothing, and reads no PHONE_HARNESS_APKS.
 	 */
 	apks?: readonly PinnedApk[];
 	/** The host's own variables its descriptor declares (hostEnv): PHONE_HARNESS_APKS, the server's apks, and what adb
@@ -481,9 +496,24 @@ interface Session {
 	expires_at?: number;
 	error?: string;
 	adb?: { host?: string; port?: number; code?: string } | null;
+	/** An iPhone's control grant (docs, guides/iphone): a URL whose path is the grant, and its token. */
+	control?: { url?: unknown; token?: unknown; expires_at?: unknown } | null;
+	/** What the phone is: android or ios. */
+	platform?: string;
 	/** The Idempotency-Key the session was made under. */
 	request_key?: string;
 }
+
+/** A phone id as the vendor gives it in GET /me → available (iph-622c376ba7). */
+const DEVICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** What each platform is, as capabilities(), check() and attach read it. */
+const PLATFORMS = {
+	android: { kind: "android", groups: PHONE_GROUPS, user: SHELL_USER, image: "a cloud Android has no image to choose" },
+	// The user is ASSUMED: iOS's mobile user, 501:501, which apps run as. Nothing on the control API reports it; the first
+	// live run on a real iPhone reads what it can, and this follows.
+	ios: { kind: "ios", groups: IOS_GROUPS, user: "501:501", image: "a cloud iPhone has no image to choose" },
+} as const;
 
 export class PhoneHarnessProvider implements ComputerProvider {
 	readonly id = "phone-harness";
@@ -509,6 +539,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	readonly #requestMs: number;
 	readonly #timeout: (ms: number) => AbortSignal;
 	readonly #daemonVersion: string;
+	readonly #platform: "android" | "ios";
+	readonly #deviceId: string | undefined;
 	/** How many open connections hold each endpoint's adb transport: the last to let go disconnects it. */
 	readonly #holders = new Map<string, number>();
 	/** Each endpoint's host:disconnect still on its way: a connect to that endpoint waits for it before its own. */
@@ -530,10 +562,14 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	readonly #files = new Map<string, Promise<Result<PhoneFile>>>();
 
 	constructor(options: PhoneProviderOptions) {
-		const { apiKey, platform = "android" } = options ?? ({} as PhoneProviderOptions);
+		const { apiKey, platform = "android", deviceId } = options ?? ({} as PhoneProviderOptions);
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("the phone-harness provider needs options.apiKey: serve passes PHONE_HARNESS_API_KEY");
-		if (platform === "ios") throw new Error('platform "ios" is not offered yet: the phone-harness provider rents a cloud Android; an iPhone is a later change');
-		if (platform !== "android") throw new Error(`platform ${show(platform)} is not one of android, ios`);
+		if (platform !== "android" && platform !== "ios") throw new Error(`platform ${show(platform)} is not one of android, ios`);
+		if (deviceId !== undefined && platform !== "ios") throw new Error('deviceId names one of the account\'s iPhones: give it with platform "ios"');
+		if (deviceId !== undefined && !(typeof deviceId === "string" && DEVICE_ID.test(deviceId))) throw new Error(`deviceId ${show(deviceId)} is not a phone id as GET /me gives one (letters, digits, - and _)`);
+		if (platform === "ios" && Array.isArray(options.apks) && options.apks.length > 0) throw new Error("options.apks: an iPhone installs no APK; apks are an Android's");
+		this.#platform = platform;
+		this.#deviceId = deviceId;
 		this.#apiKey = apiKey;
 		this.#baseUrl = httpsBase(options.baseUrl ?? PHONE_HARNESS_URL, "the phone harness URL");
 		this.#fetch = options.fetch;
@@ -542,7 +578,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			throw new Error("options.adb is the adb CLI's path, or a transport with run(), server() and open()");
 		}
 		this.#phonedPath = options.phoned ?? DEFAULT_PHONED_PATH;
-		const apks = options.apks ?? apksOf(options.env?.PHONE_HARNESS_APKS);
+		const apks = options.apks ?? (platform === "ios" ? [] : apksOf(options.env?.PHONE_HARNESS_APKS));
 		if (!Array.isArray(apks) || !apks.every(pinned)) throw new Error(`options.apks ${show(options.apks)} is not a list of { path, sha256 }: an APK file's absolute path and its sha256, 64 lowercase hex digits`);
 		this.#apks = apks.map(({ path, sha256 }) => ({ path, sha256 }));
 		this.#adb = adb === undefined || typeof adb === "string" ? adbCli(adb ?? "adb", { env: options.env ?? {} }) : adb;
@@ -561,14 +597,15 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	}
 
 	capabilities(): ComputerCapabilities {
+		const platform = PLATFORMS[this.#platform];
 		return {
-			kind: "android",
-			os: "android",
+			kind: platform.kind,
+			os: platform.kind,
 			daemon: "none",
 			lifetime: "vendor",
 			network: [...PHONE_HARNESS.network],
 			isolation: "vm",
-			groups: [...PHONE_GROUPS],
+			groups: [...platform.groups],
 			maxLifetimeMs: this.#maxLifetimeMs,
 			release: ["delete"],
 		};
@@ -576,9 +613,12 @@ export class PhoneHarnessProvider implements ComputerProvider {
 
 	check(spec: ComputerSpec): Refusal[] {
 		const refusals = checkTenure({ lifetimeMs: spec?.lifetimeMs, owner: spec?.owner }, this.capabilities(), "phone harness");
-		if (typeof spec?.image !== "string" || spec.image === "") refusals.push({ field: "image", message: "image is required: a name the phone is read back by (a cloud Android has no image to choose)" });
+		if (typeof spec?.image !== "string" || spec.image === "") refusals.push({ field: "image", message: `image is required: a name the phone is read back by (${PLATFORMS[this.#platform].image})` });
 		if (spec?.network !== "open") refusals.push({ field: "network", message: `network ${show(spec?.network)}: a cloud phone's network is open, and it cannot be closed or narrowed` });
-		if (spec?.user !== undefined) refusals.push({ field: "user", message: "user: a cloud phone has no user to choose; every command runs as the phone's shell user" });
+		if (spec?.user !== undefined) {
+			const message = this.#platform === "ios" ? "user: a cloud iPhone has no user to choose, and runs no command" : "user: a cloud phone has no user to choose; every command runs as the phone's shell user";
+			refusals.push({ field: "user", message });
+		}
 		for (const field of ["cpus", "memoryMb", "pids", "workdir"] as const) {
 			if (spec?.[field] !== undefined) refusals.push({ field, message: `${field}: a cloud phone's size and folders are the vendor's, and cannot be asked for` });
 		}
@@ -610,13 +650,14 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	 * One request, bounded by ms (default requestMs) and by the caller's signal. A failure is `uncertain` when the
 	 * service may have acted on the request all the same: no answer (lost, or cut off by its bound), or a 5xx other than
 	 * phones_busy, the service's own word that nothing was made. A redirect is refused unfollowed, and is uncertain too:
-	 * its answer is never read, and a 303 after a create is the usual answer to a POST.
+	 * its answer is never read, and a 303 after a create is the usual answer to a POST. A 409 profile_running is `held`:
+	 * the iPhone is held by a session, which may be the one this very request made (a gateway's retry of it is refused).
 	 */
 	async #api(
 		method: string,
 		path: string,
 		{ body, headers, signal, ms = this.#requestMs }: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; ms?: number } = {},
-	): Promise<Result<{ status: number; json: unknown }> & { uncertain?: boolean }> {
+	): Promise<Result<{ status: number; json: unknown }> & { uncertain?: boolean; held?: boolean }> {
 		const api = headers === undefined ? this.#rest : this.#client(headers);
 		// Every answer is a value here, read below in the service's own words: what the client fails is no answer at all,
 		// or a redirect it would not follow.
@@ -647,6 +688,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			return fail("limit", `${where}: ${said}${typeof retry === "number" && Number.isFinite(retry) && retry > 0 ? `; try again in ${retry} s` : ""} (phones_busy)`);
 		}
 		if (answer.code === "session_limit") return fail("limit", `${where}: ${said} (session_limit)`);
+		// One session at a time holds an iPhone (docs, guides/iphone): a second start answers 409 profile_running.
+		if (answer.code === "profile_running") return { ...fail("limit", `${where}: ${said} (profile_running)`), held: true };
 		if (status === 404) return fail("not_found", `${where}: ${said} (404)`);
 		const failed = vendorFail("phone-harness",`${where}: ${said} (${status}${answer.code ? `, ${answer.code}` : ""})`);
 		// A 5xx is no refusal: a gateway may answer it for a request the service went on to act on.
@@ -691,6 +734,43 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		return new Date(typeof session.expires_at === "number" && Number.isFinite(session.expires_at) ? session.expires_at * 1000 : fallback).toISOString();
 	}
 
+	/** Whether a ledger entry is this provider's platform's: an entry with none is an Android's. */
+	#mine(entry: PhoneLedgerEntry): boolean {
+		return (entry.platform ?? "android") === this.#platform;
+	}
+
+	/** The ledger's entry for id when it is this platform's; another platform's is not this provider's phone. */
+	async #own(id: string): Promise<PhoneLedgerEntry | undefined> {
+		const entry = await this.#ledger.get(id);
+		return entry !== undefined && this.#mine(entry) ? entry : undefined;
+	}
+
+	/** An entry for this provider's platform: an iPhone's names it; an Android's is written as before. */
+	#entry(fields: Omit<PhoneLedgerEntry, "platform">): PhoneLedgerEntry {
+		return this.#platform === "ios" ? { ...fields, platform: "ios" } : fields;
+	}
+
+	/**
+	 * Waits until each phone of this platform the ledger marks released is gone (its GET a 404, which forgets it), or
+	 * readyMs has passed, or signal fires. A read that fails otherwise stops the wait: create posts, and the vendor says.
+	 */
+	async #awaitReleased(signal?: AbortSignal): Promise<void> {
+		const until = this.#now() + this.#readyMs;
+		const ending = (await this.#ledger.list()).filter((entry) => this.#mine(entry) && entry.released !== undefined).map((entry) => entry.id);
+		for (const id of ending) {
+			for (;;) {
+				if (signal?.aborted || this.#now() >= until) return;
+				const read = await this.#session(id, signal);
+				if (!read.ok) {
+					if (read.error.code === "gone") await this.#ledger.remove(id);
+					break;
+				}
+				if (read.value.state !== "closing" && read.value.state !== "ready" && read.value.state !== "provisioning") break;
+				await this.#sleep(this.#pollMs);
+			}
+		}
+	}
+
 	// --- the provider ----------------------------------------------------------------------------------------------
 
 	/**
@@ -715,7 +795,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	 * of another spec is refused exists; one still starting is waited for, within readyMs.
 	 */
 	async #held(spec: ComputerSpec, name: string, requestKey: string, signal?: AbortSignal): Promise<Result<CreatedComputer> | undefined> {
-		const entries = await this.#ledger.list();
+		const entries = (await this.#ledger.list()).filter((one) => this.#mine(one));
 		let entry = entries.find((one) => one.name === name && one.request === undefined);
 		const pending = entries.find((one) => one.id === pendingId(requestKey));
 		if (entry === undefined && pending !== undefined) {
@@ -725,7 +805,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			if (!session.ok) return session;
 			// Claimed, never put over an entry another create recorded while the service answered: that one, and its release
 			// marker, stand. One already forgotten was released and is gone.
-			const found: PhoneLedgerEntry = { id: session.value.id, name, labels: { ...pending.labels }, image: pending.image, deadline: this.#deadlineOf(session.value, Date.parse(pending.deadline)) };
+			const found = this.#entry({ id: session.value.id, name, labels: { ...pending.labels }, image: pending.image, deadline: this.#deadlineOf(session.value, Date.parse(pending.deadline)) });
 			entry = (await this.#ledger.claim(found)) ? found : await this.#ledger.get(found.id);
 			await this.#ledger.remove(pending.id);
 			if (entry === undefined) return fail("exists", endedWords(name));
@@ -808,7 +888,12 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			if (!apk.ok) return fail(apk.error.code, `${apk.error.message}: no phone was rented`);
 		}
 		const looked = this.#now();
-		const body = { platform: "android", kind: "emulator", timeout_seconds: Math.ceil(runLifetimeMs(spec) / 1000) };
+		const timeout_seconds = Math.ceil(runLifetimeMs(spec) / 1000);
+		// An iPhone is the account's own device: device_id names which, and may be left out while the account holds one.
+		const body =
+			this.#platform === "ios"
+				? { platform: "ios", kind: "device", ...(this.#deviceId === undefined ? {} : { device_id: this.#deviceId }), timeout_seconds }
+				: { platform: "android", kind: "emulator", timeout_seconds };
 		// The key goes into the ledger before the POST: whatever answers are lost, list() can find the phone by it. It is
 		// claimed, never put over another's: a create of the request in another provider on the same ledger (another
 		// process) holds the request's spec there, and one of another spec is refused before it can POST the same key.
@@ -820,7 +905,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		for (;;) {
 			const held = await this.#held(spec, name, requestKey, signal);
 			if (held !== undefined) return held;
-			if (await this.#ledger.claim({ id: pending, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: new Date(this.#now() + runLifetimeMs(spec)).toISOString(), request: requestKey })) break;
+			if (await this.#ledger.claim(this.#entry({ id: pending, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: new Date(this.#now() + runLifetimeMs(spec)).toISOString(), request: requestKey }))) break;
 			const other = await this.#ledger.get(pending);
 			// Gone since: that create has ended, with a phone or none; look again.
 			if (other === undefined) continue;
@@ -831,6 +916,14 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			await this.#sleep(this.#pollMs);
 		}
 		this.#claimed.add(requestKey);
+		// One session at a time holds an iPhone, and this provider's own released one stays closing a while (the end is
+		// asynchronous): wait for it to end, bounded by readyMs, before posting. Another holder still meets a limit in words.
+		if (this.#platform === "ios") await this.#awaitReleased(signal);
+		if (signal?.aborted) {
+			await this.#ledger.remove(pending);
+			this.#claimed.delete(requestKey);
+			return fail("aborted", "create was aborted before the phone harness was asked");
+		}
 		const from = this.#now();
 		const posted = await this.#api("POST", "/sessions", { body, headers: { "Idempotency-Key": requestKey }, ...(signal ? { signal } : {}) });
 		const cancelled = !posted.ok && posted.error.code === "aborted";
@@ -847,6 +940,20 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			if (!recovered.ok) return fail(cancelled ? "aborted" : "vendor",`${why}; and the service has no session for the request: ${recovered.error.message}; ${kept}`);
 			first = sessionOf(recovered.value.json, `GET /sessions/requests/${requestKey}`);
 			if (!first.ok) return fail(cancelled ? "aborted" : "vendor",`${why}; and its recovery answered no session: ${first.error.message}; ${kept}`);
+		} else if (!posted.ok && posted.held) {
+			// 409 profile_running is no proof nothing was made: a gateway's retry of this POST is refused by the session the
+			// first attempt made. Ask by the key once: a session found is this create's, and adopted.
+			const asked = await this.#api("GET", `/sessions/requests/${requestKey}`);
+			const found = asked.ok ? sessionOf(asked.value.json, `GET /sessions/requests/${requestKey}`) : undefined;
+			if (found?.ok) first = found;
+			else if (!asked.ok && asked.error.code !== "not_found") {
+				return fail("limit", `${posted.error.message}; and the service could not be asked for the request: ${asked.error.message}; the ledger keeps the request's key, so list() finds the phone if it was made`);
+			} else {
+				// Another session holds the phone, and none was made for this request: the key is forgotten.
+				await this.#ledger.remove(pending);
+				this.#claimed.delete(requestKey);
+				return posted;
+			}
 		} else if (!posted.ok) {
 			// The phone harness refused the request: nothing was made, and the key is forgotten.
 			await this.#ledger.remove(pending);
@@ -868,7 +975,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			}
 		};
 		const named = await record(async () => {
-			await this.#ledger.put({ id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: this.#deadlineOf(first.value, from + runLifetimeMs(spec)) });
+			await this.#ledger.put(this.#entry({ id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline: this.#deadlineOf(first.value, from + runLifetimeMs(spec)) }));
 			await this.#ledger.remove(pending);
 			this.#claimed.delete(requestKey);
 		});
@@ -890,7 +997,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		const kept = await record(async () => {
 			const now = await this.#ledger.get(id);
 			released = now === undefined || now.released !== undefined;
-			if (!released) await this.#ledger.put({ ...now, id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline });
+			if (!released) await this.#ledger.put(this.#entry({ ...now, id, name, labels: { ...(spec.labels ?? {}) }, image: spec.image, deadline }));
 		});
 		if (!kept.ok) return kept;
 		if (released) return fail("exists", endedWords(name));
@@ -904,13 +1011,13 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	async #attach(ref: { id: string } | { labels: Record<string, string> }, { signal }: CallContext = {}): Promise<Result<AttachedComputer>> {
 		let entry: PhoneLedgerEntry | undefined;
 		if ("id" in ref) {
-			entry = await this.#ledger.get(ref.id);
+			entry = await this.#own(ref.id);
 			if (entry === undefined) return fail("not_found", `${ref.id} is not a phone this provider made`);
 			if (entry.released !== undefined) return fail("not_found", `${ref.id} was released, and the service is ending it`);
 		} else {
 			// A pending entry is a create not answered yet, not a phone: list() adopts it once its phone is seen. A released
-			// one is ending.
-			const found = (await this.#ledger.list()).filter((one) => one.request === undefined && one.released === undefined && carries(one.labels, ref.labels));
+			// one is ending. Another platform's is another provider's.
+			const found = (await this.#ledger.list()).filter((one) => this.#mine(one) && one.request === undefined && one.released === undefined && carries(one.labels, ref.labels));
 			if (found.length === 0) return fail("not_found", `no phone of this provider carries the labels ${show(ref.labels)}`);
 			if (found.length > 1) return fail("invalid", `${found.length} phones of this provider (${found.map((one) => one.id).join(", ")}) carry the labels ${show(ref.labels)}: attach takes one`);
 			entry = found[0];
@@ -923,7 +1030,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		}
 		if (session.value.state !== "ready" && session.value.state !== "provisioning") return fail("gone", `${id} is ${session.value.state}`);
 		const deadline = new Date(this.#deadlineOf(session.value, Date.parse((entry as PhoneLedgerEntry).deadline)));
-		return ok({ id, name: (entry as PhoneLedgerEntry).name, spec: { image: (entry as PhoneLedgerEntry).image, user: SHELL_USER, network: "open", deadline, kind: "android" } });
+		const { kind, user } = PLATFORMS[this.#platform];
+		return ok({ id, name: (entry as PhoneLedgerEntry).name, spec: { image: (entry as PhoneLedgerEntry).image, user, network: "open", deadline, kind } });
 	}
 
 	/**
@@ -937,10 +1045,11 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	async #list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
 		// The ledger is read before the account's sessions: a phone whose entry is read was made before the GET, so it is
 		// in its answer unless it is gone. An entry a create writes later is not seen by this list, and so not forgotten.
-		const entries = await this.#ledger.list();
+		// Another platform's entries are another provider's: never listed, adopted or forgotten here.
+		const entries = (await this.#ledger.list()).filter((entry) => this.#mine(entry));
 		const got = await this.#api("GET", "/sessions", signal ? { signal } : {});
 		if (!got.ok) return got;
-		if (!Array.isArray(got.value.json)) return vendorFail("phone-harness",`GET /sessions answered ${show(got.value.json).slice(0, 200)}, not a list`);
+		if (!Array.isArray(got.value.json)) return vendorFail("phone-harness",`GET /sessions answered ${secretless(got.value.json).slice(0, 200)}, not a list`);
 		const live = new Map<string, Session>();
 		for (const one of got.value.json) {
 			const session = sessionOf(one, "GET /sessions");
@@ -950,8 +1059,9 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		for (const listed of entries) {
 			let entry = listed;
 			if (entry.request !== undefined) {
-				// A create not answered yet: its phone is the account's session whose request_key is exactly its key.
-				const made = [...live.values()].find((session) => session.request_key === entry.request);
+				// A create not answered yet: its phone is the account's session whose request_key is exactly its key, and
+				// whose platform, when the listing names one, is this provider's.
+				const made = [...live.values()].find((session) => session.request_key === entry.request && (session.platform === undefined || session.platform === this.#platform));
 				if (made === undefined) {
 					// Still being made, or never made: after its deadline nothing of it can be alive, and it is forgotten.
 					if (this.#now() > Date.parse(entry.deadline)) await this.#ledger.remove(entry.id);
@@ -963,7 +1073,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 					await this.#ledger.remove(listed.id);
 					continue;
 				}
-				entry = { id: made.id, name: entry.name, labels: { ...entry.labels }, image: entry.image, deadline: this.#deadlineOf(made, Date.parse(entry.deadline)) };
+				entry = this.#entry({ id: made.id, name: entry.name, labels: { ...entry.labels }, image: entry.image, deadline: this.#deadlineOf(made, Date.parse(entry.deadline)) });
 				await this.#ledger.put(entry);
 				await this.#ledger.remove(listed.id);
 			}
@@ -1001,7 +1111,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	}
 
 	async #network(ref: ComputerRef, policy?: NetworkSpec): Promise<Result<NetworkPolicy>> {
-		const entry = await this.#ledger.get(ref.id);
+		const entry = await this.#own(ref.id);
 		if (entry === undefined) return fail("not_found", `${ref.id} is not a phone this provider made`);
 		if (entry.released !== undefined) return fail("not_found", `${ref.id} was released, and the service is ending it`);
 		if (policy === undefined || policy === "open") return ok("open");
@@ -1011,7 +1121,8 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	async #release(ref: ComputerRef, how: ReleaseHow): Promise<Result<void>> {
 		if (how === "stop") return fail("unsupported", "a cloud phone has no stop: release it with delete, which ends the session");
 		if (how !== "delete") return fail("unsupported", `a cloud phone is kept for no agent (the phone harness declares no persistence), so release ${JSON.stringify(how)} is refused and the phone is left as it is: release it with delete`);
-		const entry = await this.#ledger.get(ref.id);
+		// Another platform's entry is as no entry: refused, never sent a DELETE, and its entry left to its own provider.
+		const entry = await this.#own(ref.id);
 		// A released phone's request is spent: the same request id again is refused, never made a second time.
 		if (entry !== undefined) this.#requests.end(entry.name);
 		if (entry?.released !== undefined) {
@@ -1054,13 +1165,67 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		return vendorFail("phone-harness",`adb connected to the phone, and the adb server still lists it as ${last}, not a device`);
 	}
 
+	/** A session's control grant this provider can use: a URL on the API's own origin, and a token fit for a header. */
+	#grantOf(id: string, session: Session): Result<{ url: string; token: string }> {
+		const { url, token } = session.control ?? {};
+		// The token goes in a header: printable ASCII with no space, so nothing in it can break the header.
+		if (typeof url !== "string" || typeof token !== "string" || !/^[\x21-\x7e]{1,4096}$/.test(token)) {
+			return vendorFail("phone-harness", `the phone harness gave the iPhone ${id} no control grant this provider can use (a URL and a token)`);
+		}
+		let where: URL;
+		try {
+			where = new URL(httpsBase(url, "the iPhone's control URL"));
+		} catch (error) {
+			return vendorFail("phone-harness", `the phone harness gave the iPhone ${id} a control URL this provider cannot use: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		const api = new URL(this.#baseUrl);
+		if (where.origin !== api.origin) {
+			return vendorFail("phone-harness", `the phone harness gave the iPhone ${id} a control URL on ${where.host}, not ${api.host}: its token is sent only to the API's own host`);
+		}
+		return ok({ url, token });
+	}
+
+	/**
+	 * An iPhone's connection: its session's control grant, on the API's own origin, opened with GET /ops. The token is
+	 * sent nowhere else, and named in no words: a grant on another origin is refused before any request.
+	 */
+	async #connectControl(id: string, session: Session): Promise<Result<ComputerConnection>> {
+		const grant = this.#grantOf(id, session);
+		if (!grant.ok) return grant;
+		// A grant that expires before its session (a 404 on an op) is renewed once from the session's own read.
+		const renew = async () => {
+			const read = await this.#session(id);
+			if (!read.ok) return read;
+			if (read.value.state !== "ready") return fail("gone", `${id} is ${read.value.state}, not ready`);
+			return this.#grantOf(id, read.value);
+		};
+		const client = controlClient({ ...grant.value, groups: IOS_GROUPS, ...(this.#fetch ? { fetch: this.#fetch } : {}), sleep: this.#sleep, now: this.#now, timeout: this.#timeout, renew });
+		const opened = await client.open(this.#daemonVersion);
+		if (!opened.ok) {
+			client.close();
+			return opened;
+		}
+		const hello = opened.value;
+		if (hello.version !== this.version) {
+			client.close();
+			return fail("refused", `hello: the daemon reports version ${hello.version}, expected ${this.version}`);
+		}
+		const problem = helloProblem(hello.protocol, "provider");
+		if (problem) {
+			client.close();
+			return fail("refused", `hello: the iPhone's client ${problem}`);
+		}
+		return ok({ client, hello, close: async () => client.close() });
+	}
+
 	async #connect(ref: ComputerRef): Promise<Result<ComputerConnection>> {
-		const entry = await this.#ledger.get(ref.id);
+		const entry = await this.#own(ref.id);
 		if (entry === undefined) return fail("not_found", `${ref.id} is not a phone this provider made`);
 		if (entry.released !== undefined) return fail("not_found", `${ref.id} was released, and the service is ending it`);
 		const session = await this.#session(ref.id);
 		if (!session.ok) return session;
 		if (session.value.state !== "ready") return fail("gone", `${ref.id} is ${session.value.state}, not ready`);
+		if (this.#platform === "ios") return this.#connectControl(ref.id, session.value);
 		let link = session.value.adb;
 		if (!(link?.host && link.port && link.code)) {
 			const asked = await this.#api("POST", `/sessions/${encodeURIComponent(ref.id)}/adb`);
@@ -1370,8 +1535,13 @@ class PhoneClient implements ComputerClient {
 /** Whether labels carries every one of wanted. */
 const carries = (labels: Record<string, string>, wanted: Record<string, string>) => Object.entries(wanted ?? {}).every(([key, value]) => labels[key] === value);
 
+/** The keys of a vendor answer that hold a bearer: an iPhone's control URL and token, an Android's unlock code. */
+const SECRET_KEYS = new Set(["token", "url", "code"]);
+/** A vendor answer as words, its bearers hidden: an answer that is not what was asked is shown, and must hold none. */
+const secretless = (json: unknown) => JSON.stringify(json, (key, value) => (SECRET_KEYS.has(key) && typeof value === "string" ? "[hidden]" : value)) ?? String(json);
+
 function sessionOf(json: unknown, where: string): Result<Session> {
 	const s = json as Session | undefined;
-	if (typeof s !== "object" || s === null || typeof s.id !== "string" || typeof s.state !== "string") return vendorFail("phone-harness",`${where} answered ${show(json).slice(0, 200)}, not a session`);
+	if (typeof s !== "object" || s === null || typeof s.id !== "string" || typeof s.state !== "string") return vendorFail("phone-harness",`${where} answered ${secretless(json).slice(0, 200)}, not a session`);
 	return ok(s);
 }

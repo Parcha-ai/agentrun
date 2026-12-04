@@ -372,6 +372,13 @@ test("Orgo's own descriptor: linux, named or not, launches the Linux desktop; wi
   assert.deepEqual(side.launched, [], "nothing was launched");
 });
 
+test("the phone harness's own descriptor: its cloud iPhone (image ios) is refused as parked, before anything starts", async () => {
+  const side = claim(scratch());
+  const { refused } = await resolveComputer({ kind: "phone", provider: "phone-harness", image: "ios" }, 1, KINDS, side);
+  assert.match(refused, /^the phone harness's cloud iPhone is parked for now: .*, so this agent's "ios" phone is parked\. It /);
+  assert.deepEqual(side.launched, [], "nothing was launched");
+});
+
 test("an image the provider does not offer for the kind is refused before anything starts, in words naming the ones it offers", async () => {
   const side = claim(scratch());
   assert.deepEqual(await resolveComputer({ kind: "desktop", provider: "acme-desk", image: "beos" }, 1, IMAGED, side), { refused: 'Acme Desk has no desktop image "beos". It offers the desktop images linux, windows: pick one for this agent\'s computer in Settings → Computers.' });

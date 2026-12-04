@@ -1,8 +1,8 @@
 // `pnpm --filter @parcha/agentrun-computer run conformance --provider <id> | ./module.js [--image <image>] [--only <groups> | --kind <kind>] [--json]`
 // An id is resolved through the provider registry (../providers.ts) and nothing else, so a new computer needs no edit here.
 // Exits 0 when Core passes, 1 when it fails, 2 on a usage error, and 3 when --only left Core cases out and every case
-// that ran passed: a partial run is never a Core pass, so no script reads its exit code as one. With --kind it exits on
-// the kind's verdict alone: 0 when the provider passes the kind, 1 when it does not.
+// that ran passed, or when a Core case skipped for the run's cap (--concurrency) and the rest passed: a partial run is
+// never a Core pass, so no script reads its exit code as one. With --kind it exits on the kind's verdict alone: 0 when the provider passes the kind, 1 when it does not.
 // `--tti <n> [--burst <n>]` measures time to interactive (./tti.ts) instead of running the suite: 0 when every computer
 // came up and none was left, 1 otherwise.
 // `--exec-stream --machine <id> [--quick]` runs the exec pre-check (./exec-stream.ts) alone, on a machine the vendor made
@@ -79,7 +79,8 @@ const USAGE = `usage: pnpm --filter @parcha/agentrun-computer run conformance --
               6 min and reads it running; the live sweep gives it, and without it they skip
   --concurrency
               the most computers alive at once, for a plan that keeps fewer (default no cap; the report says the
-              run's peak). The run's computer makes way for a case's own; a case that needs more fails
+              run's peak, a module's conformanceConcurrency() when it sets one). The run's computer makes way
+              for a case's own; a case that needs more skips, and Core is partial
   --run       the run's id, the one the live sweep's --before printed: every computer of the run carries it, and
               that sweep's --after deletes the run's computers and no other run's (default a fresh id). Two
               processes may share one: each run's own end-of-run sweep deletes only its own computers
@@ -241,6 +242,8 @@ interface Target {
 	notes?: string[];
 	/** The module's clock: conformanceClock. */
 	clock?: Clock;
+	/** The module's cap on computers alive at once, when --concurrency names none: conformanceConcurrency(). */
+	concurrency?: number;
 }
 
 /** A bare name, which is an id; a module path has a slash or an extension. */
@@ -254,8 +257,10 @@ const BARE = /^[A-Za-z][A-Za-z0-9-]*$/;
  */
 async function conformanceModule(name: string, cwd: string): Promise<{ label: string; module: Partial<ConformanceModule>; declared?: readonly KindCapabilities[] }> {
 	const found = await moduleFor(name, cwd);
-	// What a registry provider declares of itself, its descriptor's configurations, for health.declared.
-	const declared = isProviderId(name) ? descriptorOf(name)?.capabilities : undefined;
+	// What a registry provider declares of itself, its descriptor's configurations, for health.declared: its parked ones
+	// with its offered ones, as the runner reads them, since a parked one built for the suite is held to its own.
+	const descriptor = isProviderId(name) ? descriptorOf(name) : undefined;
+	const declared = descriptor === undefined ? undefined : [...descriptor.capabilities, ...(descriptor.parked ?? [])];
 	return { label: found.label, module: found.module, ...(declared === undefined ? {} : { declared }) };
 }
 
@@ -322,8 +327,9 @@ export function plantSecrets(names: readonly string[]): { values: string[]; secr
 /**
  * The provider a conformance module makes, its drifted twin and its run folders (mountFor) when it offers them, and what
  * it says of its run: conformanceImage(), the image when --image names none (asked only then: a module's may make or
- * register its image, so it is given the run's signal), conformanceNotes, strings for the report, and
- * conformanceClock, the clock its provider's timers run on.
+ * register its image, so it is given the run's signal), conformanceNotes, strings for the report,
+ * conformanceClock, the clock its provider's timers run on, and conformanceConcurrency(), its run's cap when
+ * --concurrency names none.
  */
 async function load(label: string, module: Partial<ConformanceModule>, options: object, { imageNamed, signal }: { imageNamed: boolean; signal?: AbortSignal }, declared?: readonly KindCapabilities[]): Promise<Target> {
 	const { createProvider, createDriftedProvider, conformanceImage, mountFor, dialKit } = module;
@@ -364,6 +370,11 @@ async function load(label: string, module: Partial<ConformanceModule>, options: 
 		const { now, sleep } = (clock ?? {}) as Partial<Clock>;
 		if (typeof now !== "function" || typeof sleep !== "function") throw new Usage(`${label}: conformanceClock is not a clock: it has no now() and sleep(ms)`);
 		target.clock = clock as Clock;
+	}
+	const concurrency = typeof module.conformanceConcurrency === "function" ? module.conformanceConcurrency(options) : undefined;
+	if (concurrency !== undefined) {
+		if (!(Number.isSafeInteger(concurrency) && concurrency >= 1)) throw new Usage(`${label}: conformanceConcurrency() did not return a whole number of computers, 1 or more: ${String(concurrency)}`);
+		target.concurrency = concurrency;
 	}
 	return target;
 }
@@ -451,6 +462,8 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 		return report.pass ? 0 : 1;
 	}
 	const cases = io.cases ?? casesFor(target.provider.capabilities().kind);
+	// --concurrency stands over the module's own cap.
+	const concurrency = args.concurrency ?? target.concurrency;
 	const report = await runConformance(target.provider, {
 		image: args.image ?? target.image ?? DEFAULT_IMAGE,
 		...(target.notes && target.notes.length > 0 ? { notes: target.notes } : {}),
@@ -460,7 +473,7 @@ export async function main(argv: string[], io: CliIo = {}): Promise<number> {
 		...(args.fixture ? { fixture: resolve(cwd, args.fixture) } : {}),
 		...(args.gpu ? { gpu: args.gpu } : {}),
 		...(args.long ? { long: true } : {}),
-		...(args.concurrency ? { concurrency: args.concurrency } : {}),
+		...(concurrency ? { concurrency } : {}),
 		...(args.run ? { run: args.run } : {}),
 		...(signal ? { signal } : {}),
 		...(target.drifted ? { drifted: target.drifted } : {}),

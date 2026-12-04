@@ -56,7 +56,8 @@ test("create(options) builds the phone-harness provider from its options alone: 
 	assert.deepEqual(kindRefusals(caps), []);
 	assert.equal(provider.extend, undefined, "the phone harness has no extend");
 	await assert.rejects(create({ fetch: () => assert.fail("no call") }), /options\.apiKey/);
-	await assert.rejects(create({ apiKey: KEY, platform: "ios" }), /^Error: platform "ios" is not offered yet: the phone-harness provider rents a cloud Android; an iPhone is a later change$/);
+	// platform "ios" builds the account's cloud iPhone (test/phone-ios-provider.test.mjs).
+	assert.equal((await create({ apiKey: KEY, platform: "ios" })).capabilities().kind, "ios");
 	await assert.rejects(create({ apiKey: KEY, platform: "windows" }), /platform "windows"/);
 });
 
@@ -1422,6 +1423,7 @@ test("the conformance module reads its own COMPUTER_PHONE_HARNESS_* names, never
 	assert.deepEqual(conformance.PHONE_ENV, {
 		key: "COMPUTER_PHONE_HARNESS_API_KEY",
 		platform: "COMPUTER_PHONE_HARNESS_PLATFORM",
+		device: "COMPUTER_PHONE_HARNESS_DEVICE",
 		adb: "COMPUTER_PHONE_HARNESS_ADB",
 		ledger: "COMPUTER_PHONE_HARNESS_LEDGER",
 		live: "AGENTRUN_COMPUTER_LIVE_PHONE_HARNESS",
@@ -1435,6 +1437,7 @@ test("the conformance module reads its own COMPUTER_PHONE_HARNESS_* names, never
 		adb: "/opt/adb",
 		ledgerPath: path,
 	});
+	assert.deepEqual(conformance.settingsFromEnv({ COMPUTER_PHONE_HARNESS_API_KEY: KEY, COMPUTER_PHONE_HARNESS_PLATFORM: "ios", COMPUTER_PHONE_HARNESS_DEVICE: "iph-1" }), { apiKey: KEY, platform: "ios", deviceId: "iph-1" });
 	await assert.rejects(conformance.createProvider({ env: { COMPUTER_PHONE_HARNESS_API_KEY: KEY } }), /set AGENTRUN_COMPUTER_LIVE_PHONE_HARNESS=1/);
 
 	const ledger = conformance.fileLedger(path);
