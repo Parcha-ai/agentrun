@@ -218,6 +218,71 @@ test("three machines of one request: the first read keeps the middle one, the la
 	made(await ctx.provider.release(answer, "delete"));
 });
 
+/** Another instance's machine of the request, made like `like` and up, created at `at` (ms since the epoch). */
+function upLike(ctx, like, at) {
+	const m = ctx.fake.add({ labels: like.labels, image: like.image });
+	m.daemon = { ...ctx.donor.daemon };
+	m.init = { ...ctx.donor.init };
+	m.createdAt = new Date(at);
+	return m;
+}
+
+test("the later read decides even where the first read's kept machine is still there: the last read, its listing leaving the middle one out, keeps the oldest, which is answered", async () => {
+	const requestId = requestOf();
+	const marks = [];
+	let ctx;
+	let middle;
+	let oldest;
+	ctx = await setup({
+		onStep: async (step) => {
+			if (step !== "list") return;
+			if (ctx.listed() === 2 && middle === undefined) {
+				middle = racer(ctx.fake, ctx.donor, requestId);
+				middle.createdAt = new Date(1_000);
+			}
+			if (ctx.listed() === 3 && oldest === undefined) {
+				// The last read, once the first has kept the middle one, lists the oldest, and its listing leaves the middle out.
+				await whenOr(() => marks.includes("converge"), 1_000);
+				oldest = upLike(ctx, middle, 0);
+				middle.hidden = 1;
+			}
+		},
+	});
+	const answer = made(await ctx.provider.create(SPEC, { requestId, mark: (step) => marks.push(step) }));
+	assert.equal(answer.id, oldest.id, "the oldest machine, the later read's, is the request's computer");
+	const mine = ofRequest(ctx.fake, requestId).find((m) => m !== middle && m !== oldest);
+	assert.equal(mine.deleted, true, "this create's machine deleted");
+	made(await ctx.provider.release(answer, "delete"));
+});
+
+test("a kept machine a read deleted is passed over: the last read keeps the middle one, the first read, its listing held until then, keeps the oldest and deletes the middle; the oldest is answered", async () => {
+	const requestId = requestOf();
+	const marks = [];
+	let ctx;
+	let middle;
+	let oldest;
+	ctx = await setup({
+		onStep: async (step) => {
+			if (step !== "list" || ctx.listed() !== 2 || middle !== undefined) return;
+			// The first read's listing: the middle one is there; the listing answers only once the last read has kept it
+			// (and deleted this create's), and by then the oldest is there too.
+			middle = racer(ctx.fake, ctx.donor, requestId);
+			middle.createdAt = new Date(1_000);
+			await whenOr(() => marks.includes("converge.last"), 1_000);
+			oldest = upLike(ctx, middle, 0);
+		},
+	});
+	const created = await ctx.provider.create(SPEC, { requestId, mark: (step) => marks.push(step) });
+	assert.notEqual(created.ok ? "" : created.error.code, "exists", created.ok ? "" : created.error.message);
+	const answer = made(created);
+	assert.equal(answer.id, oldest.id, "the oldest machine is the request's computer");
+	const deletes = (id) => ctx.fake.calls.filter(([name, of]) => name === "delete" && of === id).length;
+	const mine = ofRequest(ctx.fake, requestId).find((m) => m !== middle && m !== oldest);
+	assert.deepEqual([deletes(mine.id), deletes(middle.id), deletes(oldest.id)], [1, 1, 0], "this one and the middle each deleted once, the oldest never");
+	assert.deepEqual(ctx.fake.live().map((m) => m.id), [oldest.id], "one machine of the request left");
+	made(await ctx.provider.release(answer, "delete"));
+});
+
 test("a start that fails after hello because an older instance deleted this machine, with the reads beside it listing neither, reads the name once more and answers the older", async () => {
 	const requestId = requestOf();
 	const marks = [];
