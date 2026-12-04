@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as web from "../dist/index.js";
+import { passagesOfSnippet } from "../dist/decide/trim.js";
 import { decideSteps, decideWeb, pagesOf, PUBLIC, scoringProvider, TASK } from "./fixtures/decide-runs.mjs";
 
 const TRIM = { keepWhole: 2, chars: 300, pick: "best" };
@@ -188,4 +189,29 @@ test("a picked passage keeps the gaps between excerpts as …; a cut snippet tha
   const kept = await web.siftSearch(priced(scoringProvider(SCORES).provider), { ...search, results: fits }, { rank: { trim: TRIM } });
   assert.deepEqual(kept.answer.results.map((r) => r.snippet), fits.map(() => "One. … Two. … Three."));
   assert.equal(kept.classifier.requests, 1);
+});
+
+/** A lone half of a two-unit character (a surrogate with no partner). */
+const LONE_HALF = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+test("passagesOfSnippet ends on a snippet led by an emoji at every size, each passage whole characters and the text kept in order", () => {
+  for (const snippet of ["😀 Bravo holds the answer", "a😀b", "😀😀😀", "x 😀. 😀 y … 😀z"]) {
+    for (let size = 1; size <= 6; size += 1) {
+      const passages = passagesOfSnippet(snippet, size);
+      assert.ok(passages.length > 0, `${JSON.stringify(snippet)} at ${size}`);
+      for (const passage of passages) {
+        assert.doesNotMatch(passage, LONE_HALF, `${JSON.stringify(snippet)} at ${size}: ${JSON.stringify(passage)}`);
+        assert.ok(passage.length <= Math.max(size, 2), `${JSON.stringify(passage)} fits ${size}, or is one character`);
+      }
+      const kept = passages.join("").replace(/\s|…/g, "");
+      assert.ok(snippet.replace(/\s|…/g, "").startsWith(kept), `${JSON.stringify(snippet)} at ${size}: the text in order`);
+    }
+  }
+});
+
+test("a trim of chars 1 on a result led by an emoji answers the search", async () => {
+  const led = { ...search, results: hits.map((h) => ({ ...h, snippet: `😀 ${h.snippet}` })) };
+  const { answer } = await web.siftSearch(priced(scoringProvider(SCORES).provider), led, { rank: { trim: { keepWhole: 0, chars: 1, pick: "best" } } });
+  assert.equal(answer.results.length, hits.length);
+  for (const r of answer.results) assert.doesNotMatch(r.snippet, LONE_HALF, r.snippet);
 });
