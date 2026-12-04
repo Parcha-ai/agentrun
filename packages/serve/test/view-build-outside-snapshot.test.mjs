@@ -386,6 +386,21 @@ for (const [build, read] of Object.entries(OUTSIDE)) {
   });
 }
 
+// GET /runs/{id} hands a run at work the absorbed figure its view read (atWork): its cost parts then need no journal, and
+// the read-ahead takes the same early return, so a polled long run is never scanned for an answer it does not change.
+test("a run's cost given its view's absorbed figure: byte-equal to the old path, no read missed, and no more journal reads", async (t) => {
+  for (const name of Object.keys(CORPUS)) {
+    const old = counted(await corpusRun(t, name));
+    const before = await oldPath(() => runCostOverStore(old.store, "run-1", null, 0));
+    const now = counted(await corpusRun(t, name));
+    const { value: after, misses } = await missesOf(() => runCostOverStore(now.store, "run-1", null, 0));
+    assert.deepEqual(misses, [], `${name}: every read the build made was read ahead`);
+    assert.equal(JSON.stringify(after), JSON.stringify(before), `${name}: the cost`);
+    assert.ok(now.seen.journals <= old.seen.journals, `${name}: the journal reads, ${now.seen.journals} against the old path's ${old.seen.journals}`);
+    if (name === "running") assert.equal(now.seen.journals, 0, "a run at work reads no journal");
+  }
+});
+
 test("a Whole is never served, logged or made text; its readers take its text", () => {
   const whole = new Whole([
     { id: "a", kind: "final_answer", text: "first" },

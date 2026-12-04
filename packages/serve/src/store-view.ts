@@ -838,7 +838,7 @@ export function billableUsdOf(usd: unknown, absorbed: number | null): number | n
 export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null }> {
   // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
   // no transaction open.
-  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own), async (snapshot) => {
+  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork), async (snapshot) => {
     buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
     return { mine, ...(mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null }) };
@@ -848,17 +848,20 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
 
 /** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures
  *  (runOwnOverStore: its row, revision, launch and ledger rows, read and summed as they are, a few rows each), then what
- *  paidPartsOverStore reads (its row, launch, journal, claims' attempts and decisions), read and not summed. */
-async function costReadsAhead(store: Store, runId: string, own: number | null): Promise<void> {
+ *  paidPartsOverStore reads (its row, launch, journal, claims' attempts and decisions), read and not summed, past the same
+ *  early returns: a run at work whose view gave `atWork` reads no journal. */
+async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined): Promise<void> {
   if (!(await runOwnOverStore(store, runId, own))) return;
   const runRow = await store.runs.get(runId);
   if (!runRow) return;
   const launch = await launchOf(store, runId);
   if (runRow.importedFrom || launch?.native || launch?.sdk) return;
+  const ended = FINAL_STATES.includes(runRow.state);
+  if (!ended && atWork !== undefined) return;
   await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
-  await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
+  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
 }
 
 /** How a run's cost was reached (metrics.ts CostBasis): by how its model requests were priced, as its booking says, while
