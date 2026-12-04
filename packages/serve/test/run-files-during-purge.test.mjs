@@ -102,16 +102,56 @@ test("a run's file read whose agent's purge began after the read found the run l
   const control = archilControlFetch({ region: REGION, strict: true, disks: [{ id: own, name: "its-own-disk" }] });
   const disk = new FakeArchilDisk();
   disk.id = own;
-  // Armed, the disk's next call first lets the agent's purge begin (its mark, as purgeAgent writes it) when `purge` is set,
-  // then answers as a disk Archil no longer has.
-  const race = { armed: false, purge: false, agentId: undefined };
-  const wrap = (one, server) => new Proxy(one, {
+  const race = racing();
+  const { api, agentId, runId } = await agentOnDisk(t, control, disk, {}, race.wrap);
+  race.agentId = agentId;
+
+  // Archil down with no purge: its failure, said as one (and a fault), never a 410.
+  race.when = () => true;
+  const down = await api("GET", `/runs/${runId}/files/report.md`);
+  assert.ok(down.status >= 500, `a disk gone with no purge begun is Archil's failure: ${down.status} ${JSON.stringify(down.body)}`);
+  disk.gone = undefined;
+
+  race.when = () => true;
+  race.purge = true;
+  const answer = await api("GET", `/runs/${runId}/files/report.md`);
+  assert.deepEqual([answer.status, answer.body.error?.code], [410, "purged"], JSON.stringify(answer.body));
+  assert.equal(answer.body.error.details?.run_id, runId);
+});
+
+test("a run's export whose agent's purge begins after its files were listed, before their folder is opened again to read them, answers 410 purged, not 500", { timeout: 120_000 }, async (t) => {
+  const own = "dsk-3e2d0e1e00000003";
+  const control = archilControlFetch({ region: REGION, strict: true, disks: [{ id: own, name: "its-own-disk" }] });
+  const disk = new FakeArchilDisk();
+  disk.id = own;
+  const race = racing();
+  const { api, agentId, runId } = await agentOnDisk(t, control, disk, {}, race.wrap);
+  race.agentId = agentId;
+  assert.equal((await api("GET", `/runs/${runId}/export`)).status, 200, "the run exports before the purge");
+
+  // Each open of the run's folder asks the disk for its folder's key itself (a listing of exactly runKey); its files'
+  // listing asks under it. The second open is the one the export makes to read the files it listed.
+  const folder = runKey(agentId, runId);
+  let opens = 0;
+  race.when = (name, [prefix]) => name === "listPage" && prefix === folder && ++opens === 2;
+  race.purge = true;
+  const answer = await api("GET", `/runs/${runId}/export`);
+  assert.equal(opens, 2, "the purge began at the export's second open");
+  assert.deepEqual([answer.status, answer.body.error?.code], [410, "purged"], JSON.stringify(answer.body));
+  assert.equal(answer.body.error.details?.run_id, runId);
+});
+
+/** A disk wrapper (agentOnDisk's `wrap`) for a race: the first disk call `when(name, args)` holds first lets the agent's
+ *  purge begin (its mark, as purgeAgent writes it) when `purge` is set, then answers as a disk Archil no longer has. */
+function racing() {
+  const race = { when: undefined, purge: false, agentId: undefined };
+  race.wrap = (one, server) => new Proxy(one, {
     get(target, name) {
       const value = Reflect.get(target, name, target);
       if (typeof value !== "function") return value;
       return async (...args) => {
-        if (race.armed) {
-          race.armed = false;
+        if (race.when?.(name, args)) {
+          race.when = undefined;
           if (race.purge) await server.store.settings.put(`agent.purging.${race.agentId}`, true);
           target.gone = GONE;
         }
@@ -119,18 +159,5 @@ test("a run's file read whose agent's purge began after the read found the run l
       };
     },
   });
-  const { api, agentId, runId } = await agentOnDisk(t, control, disk, {}, wrap);
-  race.agentId = agentId;
-
-  // Archil down with no purge: its failure, said as one (and a fault), never a 410.
-  race.armed = true;
-  const down = await api("GET", `/runs/${runId}/files/report.md`);
-  assert.ok(down.status >= 500, `a disk gone with no purge begun is Archil's failure: ${down.status} ${JSON.stringify(down.body)}`);
-  disk.gone = undefined;
-
-  race.armed = true;
-  race.purge = true;
-  const answer = await api("GET", `/runs/${runId}/files/report.md`);
-  assert.deepEqual([answer.status, answer.body.error?.code], [410, "purged"], JSON.stringify(answer.body));
-  assert.equal(answer.body.error.details?.run_id, runId);
-});
+  return race;
+}

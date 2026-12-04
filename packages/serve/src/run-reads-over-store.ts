@@ -126,7 +126,7 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
  *  began before it, so no folder is asked for on a disk its agent's purge deleted; and when its disk fails under it
  *  (UNAVAILABLE) and a purge began since, as an agent's purge deletes its disk before it writes its runs' tombstones. A
  *  410 is no fault: no Sentry issue. A disk failing with no purge begun, and any other failure, is the read's own. */
-async function unlessPurged<T>(store: RunReadsStore, runId: string, deps: RunReadsDeps, read: () => Promise<T>): Promise<T> {
+export async function unlessPurged<T>(store: RunReadsStore, runId: string, deps: RunReadsDeps, read: () => Promise<T>): Promise<T> {
   const before = await deps.gone?.(store, runId);
   if (before) throw before;
   try {
