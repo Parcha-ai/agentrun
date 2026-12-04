@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { codexOf, codexStateSeedRoot, makeCodexStateSeed, startCodexStateSeed } from "../dist/adapters.js";
 import { harnessesOf, installDirOf } from "../dist/harness-install.js";
 import { linkHarnesses } from "./support.mjs";
+import { CODEX_VERSION } from "@parcha/agentrun-harness-codex";
 
 const needs = { model: { provider: "openai", modelId: "gpt-6-luna" }, models: { getModel: () => undefined } };
 
@@ -180,11 +181,11 @@ test("a runner whose runs run as its own user, the data's owner, makes no seed, 
     const lines = [];
     const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), runsAs ? { runsAs } : undefined);
     // Gone before the start goes on to its claims: a run of this runner's own uid could write it for the next slot-mode start.
-    assert.throws(() => statSync(codexStateSeedRoot(data)), { code: "ENOENT" }, String(runsAs));
+    assert.throws(() => statSync(join(codexStateSeedRoot(data), CODEX_VERSION)), { code: "ENOENT" }, String(runsAs));
     await seeding.done;
     assert.equal(lines.length, 1, String(runsAs));
     assert.match(lines[0], /^no state seed for Codex [\d.]+: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases$/);
-    assert.throws(() => statSync(codexStateSeedRoot(data)), { code: "ENOENT" }, "nothing made");
+    assert.throws(() => statSync(join(codexStateSeedRoot(data), CODEX_VERSION)), { code: "ENOENT" }, "nothing made");
   }
 });
 
@@ -193,13 +194,31 @@ test("a runner whose runs run as its own user, with no Codex installed in the da
   t.after(() => rmSync(data, { recursive: true, force: true }));
   // A seed an earlier start left, with no install beside it.
   const root = codexStateSeedRoot(data);
-  mkdirSync(join(root, "0.0.0"), { recursive: true });
   for (const runsAs of ["process", undefined]) {
+    mkdirSync(join(root, CODEX_VERSION), { recursive: true });
     const lines = [];
     await startCodexStateSeed(data, {}, (line) => lines.push(line), runsAs ? { runsAs } : undefined).done;
     assert.deepEqual(lines, [], String(runsAs));
+    assert.throws(() => statSync(join(root, CODEX_VERSION)), { code: "ENOENT" }, String(runsAs));
   }
-  assert.throws(() => statSync(root), { code: "ENOENT" });
+});
+
+test("a start removes only its own Codex version's seed: another version's, and a make under way in another runner on the data, stay", async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const root = codexStateSeedRoot(data);
+  for (const name of [CODEX_VERSION, "0.1.0", ".make-another"]) {
+    mkdirSync(join(root, name), { recursive: true });
+    writeFileSync(join(root, name, "marker"), name);
+  }
+  for (const runsAs of ["process", "uid"]) {
+    mkdirSync(join(root, CODEX_VERSION), { recursive: true });
+    const seeding = startCodexStateSeed(data, {}, () => {}, { runsAs });
+    assert.throws(() => statSync(join(root, CODEX_VERSION)), { code: "ENOENT" }, runsAs);
+    await seeding.done;
+    assert.equal(readFileSync(join(root, "0.1.0", "marker"), "utf8"), "0.1.0", `another version's seed stays (${runsAs})`);
+    assert.equal(readFileSync(join(root, ".make-another", "marker"), "utf8"), ".make-another", `another runner's make stays (${runsAs})`);
+  }
 });
 
 test("a seed a run of the data owner's uid wrote, rows and stamp, is never given to a slot's run: a start removes it before its claims, and makes its own", async (t) => {

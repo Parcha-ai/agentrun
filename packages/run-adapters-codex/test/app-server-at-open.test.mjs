@@ -261,14 +261,14 @@ async function listenersLeft(body) {
   const added = new Map();
   const { addEventListener: add, removeEventListener: remove } = AbortSignal.prototype;
   AbortSignal.prototype.addEventListener = function (type, fn, opts) {
-    if (type === 'abort') added.set(fn, { signal: this, at: new Error().stack.split('\n').slice(2, 5).join(' | ') });
+    if (type === 'abort') added.set(fn, { signal: this, fn, at: new Error().stack.split('\n').slice(2, 5).join(' | ') });
     return add.call(this, type, fn, opts);
   };
   AbortSignal.prototype.removeEventListener = function (type, fn, opts) {
     if (type === 'abort' && added.get(fn)?.signal === this) added.delete(fn);
     return remove.call(this, type, fn, opts);
   };
-  const live = () => [...added.values()].filter((l) => !l.signal.aborted).map((l) => l.at);
+  const live = () => [...added.values()].filter((l) => !l.signal.aborted);
   try {
     await body(live);
   } finally {
@@ -276,8 +276,11 @@ async function listenersLeft(body) {
     AbortSignal.prototype.removeEventListener = remove;
   }
   // A once listener that ran is gone too.
-  return live();
+  return live().map((l) => l.at);
 }
+
+/** The abort listener a session's start at open puts on its drive's signal carries this mark (harness.ts). */
+const EARLY_START_LISTENER = Symbol.for('agentrun.codex.early-start-listener');
 
 test("a session leaves no abort listener behind once its drive took the start made at open, or once it closed before", async (t) => {
   const { codex, received } = adapter();
@@ -287,10 +290,13 @@ test("a session leaves no abort listener behind once its drive took the start ma
     const session = await codex.open(spec('step:taken'), await io(store, 'step:taken', host.signal));
     t.after(() => session.close());
     await until(() => initialized(received()), 'the app-server is initialized at open');
+    // Seen while the start waits for its drive: a mark the harness stopped putting would make the check below vacuous.
+    const sawEarly = live().some((l) => l.fn[EARLY_START_LISTENER]);
     await session.send('the message');
     assert.equal((await session.turnEnd()).status, 'completed');
     // The session lives on for its next turns: the start's listener went when its drive took the start.
-    assert.deepEqual(live().filter((at) => /\.warm /.test(at)), [], "the open's start still listens on the drive's signal after its drive took it");
+    assert.equal(sawEarly, true, "the open's start put its mark on its listener");
+    assert.deepEqual(live().filter((l) => l.fn[EARLY_START_LISTENER]).map((l) => l.at), [], "the open's start still listens on the drive's signal after its drive took it");
     await session.close();
   });
   assert.deepEqual(taken, [], 'listeners left after a taken start and a close');
@@ -322,6 +328,7 @@ test("a machine whose model proxy can't be set up refuses only once its catalog 
   await assert.rejects(acquire({ ctx, model }));
   const pid = await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, 'utf8')), 'the catalog read started');
   assert.equal(processAlive(pid), false, 'the catalog read still runs after the machine refused');
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  // The read's end is past (its process is gone): a rejection it left unhandled is reported by the turn after this one.
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(unhandled.map(String), []);
 });
