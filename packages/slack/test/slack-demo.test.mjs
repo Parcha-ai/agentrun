@@ -3,8 +3,9 @@
 // that records what the bridge posts. A mention opens a run whose reply streams into the thread and ends on its final
 // answer; a reply in the thread reaches the same run; after the bridge restarts (its thread subscriptions gone), a reply
 // still reaches that run, and only the new stretch is posted; a tool call is a step in the stream; an approval wait posts
-// a card that links the run in the console, and !stop stops that run's turn; a bot's message, our own bot's, a Slack
-// Connect member's mention and an edit fire nothing; and nothing the agent wrote pings anyone.
+// a card that links the run in the console, a reply the waiting run refuses is said in the thread, and !stop stops that
+// run's turn; a bot's message, our own bot's, a Slack Connect member's mention and an edit fire nothing; and nothing the
+// agent wrote pings anyone.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
@@ -115,6 +116,13 @@ test("a mention opens a run that streams into its thread; replies reach it, acro
   assert.equal(button.text.text, "Open in console");
   assert.match(JSON.stringify(card.args.blocks), /web_fetch/);
   assert.equal((await api("GET", `/runs/${gatedRun}`)).body.pending?.kind, "approval");
+
+  // A reply while it waits on the approval: the run refuses it, and the thread says so in one line with the console link.
+  await send({ ts: "1700000200.500100", thread_ts: gated, text: "say theta" });
+  const refused = await until(() => slack.of("chat.postMessage").find((call) => call.args.thread_ts === gated && /Not delivered:/.test(`${call.args.text ?? ""}${call.args.markdown_text ?? ""}`)), "the not-delivered line");
+  const said = `${refused.args.text ?? ""}${refused.args.markdown_text ?? ""}`;
+  assert.ok(said.includes(`${origin}/#/runs/${gatedRun}`), said);
+  assert.equal((await firings()).filter((f) => f.status === "skipped").length, 1, "recorded skipped, never sent");
 
   // !stop in its thread stops the run's turn: it no longer waits on the approval. Nothing is sent to the trigger.
   const sentBefore = (await firings()).length;

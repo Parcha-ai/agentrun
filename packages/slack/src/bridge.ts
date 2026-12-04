@@ -111,8 +111,11 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
     // an approval, or takes no messages now) is said, since the message did not reach the run.
     if (reached.firing.status === "skipped") {
       if (reached.firing.reason === "no conversation") return;
-      const where = reached.runId ? ` <${link.consoleUrl(reached.runId)}|Open it in the console>.` : "";
-      await thread.post(`That did not reach the run: ${slackSafe(oneLine(reached.firing.reason ?? "it was skipped", 300))}${where}`);
+      const why = oneLine(reached.firing.reason ?? "the run did not take it", 300).replace(/\.+$/, "");
+      // A skipped firing names no run; the hook's answer did, at once, for a continuation.
+      const refusing = reached.runId ?? firing.run_id ?? runs.get(sent.conversation);
+      const where = refusing ? ` <${link.consoleUrl(refusing)}|Open it in the console>.` : "";
+      await thread.post(`Not delivered: ${slackSafe(why)}.${where}`);
       return;
     }
     if (!reached.runId) {

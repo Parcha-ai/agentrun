@@ -96,14 +96,15 @@ export class AgentRunLink {
     return (await this.client.local.getTriggerFiring(this.#triggerId, key, signal ? { signal } : undefined)) as Firing;
   }
 
-  /** The run `firing` reached: its run_id once it names one, read again until it does (or it was skipped or failed,
-   *  undefined, the firing as it ended beside it), for at most `timeoutMs`. */
+  /** The run `firing` reached and how it settled, read again while it is due, for at most `timeoutMs`. A continuation's
+   *  answer names its run at once but is still due: the run may yet refuse it (skipped, in the run's words), so a run_id
+   *  alone settles nothing. Past the timeout, a firing that names its run is taken as reaching it. */
   async runOf(firing: Firing, { timeoutMs = 60_000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ runId?: string; firing: Firing }> {
     let current = firing;
+    const answer = (): { runId?: string; firing: Firing } => (current.run_id ? { runId: current.run_id, firing: current } : { firing: current });
     for (const end = Date.now() + timeoutMs; ; ) {
-      if (current.run_id) return { runId: current.run_id, firing: current };
-      if (["skipped", "failed", "missed"].includes(current.status)) return { firing: current };
-      if (Date.now() >= end || signal?.aborted) return { firing: current };
+      if (current.status !== "due") return answer();
+      if (Date.now() >= end || signal?.aborted) return answer();
       await sleep(200, signal);
       current = await this.firing(current.key, signal);
     }
