@@ -5,11 +5,11 @@
 // code of several lines.
 //
 // Every change goes through an edit of `@dsl/edit`: the label through `rename`, which carries the references to a key the
-// label is; a new name for a key the node already writes (`as`, a map's `failedAs`) through one function, `renameKeyField`,
-// which sends `as` to `renameKey` to carry its readers; every other field, a key being added or removed among them,
-// through `setField`.
+// label is; a new name for a key the node already writes (its `as`, a map's `failedAs`) through `renameKey`, which carries
+// that key's readers; every other field, a key being added or removed among them, through `setField`. A node that writes
+// under its label takes no `as` here at all.
 
-import { editableFields, EditError, type EditResult, locate, rename, renameKey, type RenameResult, requiredFields, setField, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { editableFields, EditError, type EditResult, locate, rename, renameKey, type RenameKeyOptions, type RenameResult, requiredFields, setField, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { AGENT_CONTEXTS, CALL_TRANSPORTS, EFFORT_LEVELS, MODEL_TIERS, THINKING_LEVELS } from "@dsl/vocabulary";
 import { WORKFLOW_SCHEMA } from "./workflowSchema";
 
@@ -154,22 +154,20 @@ export function nodeAt(doc: WorkflowDocument, path: string): WorkflowNodeJson | 
   return isObject(value) && typeof value.node === "string" ? value : undefined;
 }
 
-/** The fields that name a state key the node writes, whose readers a new name has to carry. */
-const KEY_FIELDS: ReadonlySet<string> = new Set(["as", "failedAs"]);
-
-/** A new name for a key field the node already writes. `as` goes through renameKey, which carries its readers; a map's
- *  `failedAs` still goes through setField, which carries none, until renameKey takes the field it renames. */
-function renameKeyField(doc: WorkflowDocument, path: string, field: string, name: string): EditResult | RenameResult {
-  if (field === "as") return renameKey(doc, path, name);
-  return setField(doc, path, field, name);
-}
+type KeyField = NonNullable<RenameKeyOptions["field"]>;
+/** The fields that name a state key the node writes, which renameKey renames with their readers: its `as`, and a map's
+ *  `failedAs`. */
+const KEY_FIELDS: readonly KeyField[] = ["as", "failedAs"];
+const isKeyField = (field: string): field is KeyField => (KEY_FIELDS as readonly string[]).includes(field);
 
 /** Why the `as` of a node that writes under its label is not written. */
 export const LABEL_KEY_HINT = "Writes under its label: rename the label to rename its key.";
 
-/** Whether the node at `path` writes its state under its label, having no `as` (an agent, decide or extract does). Asked
- *  of the edits rather than written here, so a kind they add is followed: renameKey on such a node renames its label, and
- *  given the label it has, changes nothing; on a node with no key of its own it refuses with FIELD_INVALID. */
+/** Whether the node at `path` writes under its label, having no `as`: an agent, decide, extract or code node does (a code
+ *  node's result that is no record lands under its label). Asked of the edits rather than listed here, so a kind they
+ *  add is followed: renameKey on such a node renames its label, and given the label it has, changes nothing; on a node
+ *  with no key of its own (a chain, parallel, loop, escalate, report, artifact, or a route with no `as`) it refuses with
+ *  FIELD_INVALID. */
 export function writesUnderLabel(doc: WorkflowDocument, path: string): boolean {
   const node = nodeAt(doc, path);
   if (!node || node.as !== undefined || typeof node.label !== "string") return false;
@@ -181,14 +179,15 @@ export function writesUnderLabel(doc: WorkflowDocument, path: string): boolean {
   }
 }
 
-/** Write `value` at the field of the node at `path` with the edit that field takes: `rename` for the label, a key
- *  field's rename for a new name of a key the node writes, `setField` for the rest (an `as` added or removed among them;
- *  undefined removes the field). An `as` is never added to a node that writes under its label: that would move its key
- *  and leave every reader of the old one reading nothing, so the label is renamed instead. Throws the edit's EditError,
- *  and writes nothing, when the edit refuses. */
+/** Write `value` at the field of the node at `path` with the edit that field takes: `rename` for the label, `renameKey`
+ *  for a new name of a key field the node writes (`as`, `failedAs`), `setField` for the rest (a key field added or
+ *  removed among them; undefined removes the field). An `as` is never added to a node that writes under its label: it
+ *  would move what the node writes (its label's key, and a code node's record keys) under the new name and leave their
+ *  readers reading nothing, so the label is renamed instead. Throws the edit's EditError, and writes nothing, when the
+ *  edit refuses. */
 export function editField(doc: WorkflowDocument, path: string, field: string, value: unknown): EditResult | RenameResult {
   if (field === "label") return rename(doc, path, typeof value === "string" ? value : "");
-  if (KEY_FIELDS.has(field) && typeof nodeAt(doc, path)?.[field] === "string" && typeof value === "string") return renameKeyField(doc, path, field, value);
+  if (isKeyField(field) && typeof nodeAt(doc, path)?.[field] === "string" && typeof value === "string") return renameKey(doc, path, value, { field });
   if (field === "as" && writesUnderLabel(doc, path)) throw new EditError("FIELD_INVALID", path, LABEL_KEY_HINT);
   return setField(doc, path, field, value);
 }

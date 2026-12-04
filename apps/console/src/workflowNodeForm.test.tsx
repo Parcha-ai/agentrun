@@ -204,14 +204,20 @@ describe("NodeForm, its edits", () => {
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
     expect(at(onDoc.mock.calls[0]![0], "/root/steps/1").state).toEqual({ v: "{planted}" });
   });
-  it("renames a map's failedAs through setField, until renameKey takes the field it renames", async () => {
-    const doc: WorkflowDocument = { v: 2, name: "k", root: { node: "map", label: "each", itemsPath: "items", as: "rows", onItemFailure: "collect", failedAs: "failed", body: { node: "code", label: "c", code: "s => s" } } };
+  it("renames a map's failedAs through renameKey, so a reader of its failed items follows", async () => {
+    const doc: WorkflowDocument = { v: 2, name: "k", root: { node: "chain", steps: [
+      { node: "map", label: "each", itemsPath: "items", as: "rows", onItemFailure: "collect", failedAs: "failed", body: { node: "code", label: "c", code: "s => s" } },
+      { node: "agent", label: "triage", instructions: "Look at what failed.", state: { failures: "{failed}" }, out: "Any", as: "triaged" },
+    ] } };
     const onDoc = vi.fn<Edit>();
-    const host = mount(doc, "/root", { onDoc });
+    const host = mount(doc, "/root/steps/0", { onDoc });
     await type(textControl(host, "failedAs"), "dropped");
     await leave(textControl(host, "failedAs"));
-    const expected = setField(doc, "/root", "failedAs", "dropped");
+    const expected = renameKey(doc, "/root/steps/0", "dropped", { field: "failedAs" });
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    const [next] = onDoc.mock.calls[0]!;
+    expect(at(next, "/root/steps/0")).toMatchObject({ as: "rows", failedAs: "dropped" });
+    expect(at(next, "/root/steps/1").state).toEqual({ failures: "{dropped}" });
   });
   it("keeps shut the `as` of a node that writes under its label, which would move its key and orphan its readers", async () => {
     // The agent "draft" has no `as`: it writes under its label, and the judge after it reads {draft.summary}.
@@ -250,22 +256,64 @@ describe("NodeForm, its edits", () => {
     expect(at(next, "/root/steps/1").state).toMatchObject({ text: "{note.summary}" });
     expect(host.querySelector("[data-mentions]")?.textContent).toContain("tally (/root/steps/2)");
   });
+  it("keeps shut the `as` of a code node with none, which writes a result that is no record under its label", async () => {
+    // The code node "tally" has no `as`, and the code after it reads {tally}.
+    const doc: WorkflowDocument = { v: 2, name: "k", root: { node: "chain", steps: [
+      { node: "code", label: "tally", code: "s => s.items.length" },
+      { node: "agent", label: "report", instructions: "Say how many.", state: { n: "{tally}" }, out: "Any", as: "said" },
+    ] } };
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root/steps/0", { onDoc });
+    const field = fieldOf(host, "as");
+    expect(field.hasAttribute("data-locked")).toBe(true);
+    expect(field.querySelector("input")!.disabled).toBe(true);
+    expect(field.querySelector("input")!.placeholder).toBe("tally");
+    expect(field.textContent).toContain("Writes under its label: rename the label to rename its key.");
+    await type(field.querySelector("input")!, "counted");
+    await leave(field.querySelector("input")!);
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(() => editField(doc, "/root/steps/0", "as", "counted")).toThrow(EditError);
+  });
   it("tells a node that writes under its label from one with an `as` or with no key of its own", () => {
+    // Under its label: an agent and a code node with no `as`.
     expect(writesUnderLabel(keyed, "/root/steps/0")).toBe(true);
+    expect(writesUnderLabel(allKinds, "/root/steps/0")).toBe(true);
+    // With an `as`: an agent, a code node.
     expect(writesUnderLabel(allKinds, "/root/steps/1")).toBe(false);
-    expect(writesUnderLabel(allKinds, "/root/steps/0")).toBe(false);
-    expect(writesUnderLabel(allKinds, "/root/steps/13")).toBe(false);
+    expect(writesUnderLabel({ v: 2, name: "k", root: { node: "code", label: "c", code: "s => 1", as: "one" } }, "/root")).toBe(false);
+    // No key of its own, which renameKey refuses: a route by value with no `as`, a loop, an escalate, a report, a chain.
+    for (const path of ["/root/steps/8", "/root/steps/11", "/root/steps/12", "/root/steps/13", "/root"]) {
+      let refused: unknown;
+      try { renameKey(allKinds, path, "anything"); } catch (error) { refused = error; }
+      expect((refused as EditError).code, path).toBe("FIELD_INVALID");
+      expect(writesUnderLabel(allKinds, path), path).toBe(false);
+    }
     const host = mount(allKinds, "/root/steps/1");
     expect(fieldOf(host, "as").hasAttribute("data-locked")).toBe(false);
     expect(fieldOf(host, "as").querySelector("input")!.disabled).toBe(false);
   });
-  it("adds an `as` a node did not write through setField", async () => {
+  it("adds an `as` to a node with no key of its own through setField", async () => {
+    // A route by value with no `as` writes no key; with one it writes the branch it took.
     const onDoc = vi.fn<Edit>();
-    const host = mount(allKinds, "/root/steps/0", { onDoc });
-    await type(textControl(host, "as"), "seeded");
+    const host = mount(allKinds, "/root/steps/8", { onDoc });
+    expect(fieldOf(host, "as").hasAttribute("data-locked")).toBe(false);
+    await type(textControl(host, "as"), "switched");
     await leave(textControl(host, "as"));
-    const expected = setField(allKinds, "/root/steps/0", "as", "seeded");
+    const expected = setField(allKinds, "/root/steps/8", "as", "switched");
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+  });
+  it("gives an `as` the node's own label through renameKey, which takes it", async () => {
+    // The agent "research" writes under "notes"; its key may take its own label, which no other node holds.
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    await type(textControl(host, "as"), "research");
+    await leave(textControl(host, "as"));
+    expect(errorOf(host, "as")).toBeNull();
+    const expected = renameKey(allKinds, "/root/steps/1", "research");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    const [next] = onDoc.mock.calls[0]!;
+    expect(at(next, "/root/steps/1")).toMatchObject({ label: "research", as: "research" });
+    expect(writesUnderLabel(next, "/root/steps/1")).toBe(false);
   });
 });
 

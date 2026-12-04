@@ -58,7 +58,8 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className
     if (place !== null) placed.set(place, [...(placed.get(place) ?? []), issue.message]);
   }
   const nodeIssues = placed.get("") ?? [];
-  // A node that writes under its label takes no `as` here: one would move its key and orphan its readers.
+  // A node that writes under its label (an agent, decide, extract or code node with no `as`) takes no `as` here: one
+  // would move what it writes and orphan the readers.
   const underLabel = writesUnderLabel(doc, path);
   const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
 
