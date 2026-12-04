@@ -190,7 +190,9 @@ The release is complete only when every published archive matches the release pl
 
 After publication, test the README from an empty clone and exact-version npm installation outside the workspace. Remove private or unpublished notices only when those public paths work. Website deployment belongs to the separate website repository.
 
-After GitHub publishes the release, the release job sends a short embed to the AgentRun Discord release notes channel when `DISCORD_RELEASES_WEBHOOK_URL` is configured. The embed links to the full notes and install commands. The release remains published if Discord delivery fails. Check the channel before reposting a missing announcement.
+After GitHub publishes the release, the release job sends a short embed to the AgentRun Discord release notes channel when `DISCORD_RELEASES_WEBHOOK_URL` is configured. The hosted **Discord Release Editor** runs on Pi with Particle 1. It reads the published notes and the exact version's folded package changelogs and writes a headline and up to three highlights. The release job adds the breaking and upgrade notes, the versioned install command, and the GitHub link. The agent has no tools or Discord access.
+
+Set `DISCORD_RELEASE_EDITOR_AGENT_ID` as a repository variable and `DISCORD_RELEASE_EDITOR_API_KEY` as an Actions secret for the workspace that owns the editor. `editorDefinition` in `scripts/discord-release-editor.mjs` is the source for its hosted definition. If AgentRun rate-limits a request, the release job retries up to twice when `Retry-After` fits within the editor's 90-second limit. An unconfigured, timed-out, or failed editor falls back to changelog highlights. The release remains published if Discord delivery fails. Check the channel before reposting a missing announcement.
 
 Whoever cut the release posts its summary to the team's Slack, as the team's bot, through the team's Slack tool. Write it for someone who uses AgentRun, not for someone who built it:
 
