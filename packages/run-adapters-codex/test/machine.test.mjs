@@ -3,9 +3,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { request } from 'node:http';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { after, test } from 'node:test';
 import { parentWatched, processAlive } from '@parcha/agentrun-kernel/host';
 import { CODEX_ROUTES, gatewayHandler, isBrandedMachine } from '../dist/host/process.js';
@@ -473,4 +474,50 @@ test("processes that find the same stale lease at once never hold the directory 
   assert.equal(lines.length, 12);
   // One machine at a time: each one's out comes right after its in.
   for (let i = 0; i < lines.length; i += 2) assert.equal(lines[i + 1], lines[i].replace('in', 'out'), `two machines held the directory at once:\n${lines.join('\n')}`);
+});
+
+test("a machine whose acquire fails after it took the lease lets the directory go: the next one is given it at once", async () => {
+  const dir = scratch();
+  const acquire = localMachine({ dir, proxy: { hooks, tools: [] }, leaseWaitMs: 0 });
+  // A route with no models: building the proxy's policy throws, after the lease was taken.
+  await assert.rejects(acquire({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: { options: { target: 'https://provider.invalid', credential: async () => 'k' } } }));
+  assert.deepEqual(leaseFiles(dir), { '.lease-1': '' }, 'the failed acquire kept its lease');
+  const next = await acquire({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  await next.close();
+  assert.deepEqual(leaseFiles(dir), { '.lease-1': '', '.lease-2': '' });
+});
+
+test("a stale lease another process takes over first, between this one's read and its link, is that process's: this one waits for it", async () => {
+  const dir = scratch();
+  const stale = String(await gonePid());
+  writeFileSync(join(dir, '.lease-1'), stale);
+  const other = spawn('sleep', ['30'], { stdio: 'ignore' });
+  // fs's linkSync, the machine module's own binding too (syncBuiltinESMExports): the first link meets the next lease
+  // file, made by the other process a moment before.
+  const original = fs.linkSync;
+  let links = 0;
+  fs.linkSync = (from, to) => {
+    if (links++ === 0) writeFileSync(to, String(other.pid));
+    return original(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    const acquire = (waitMs) => localMachine({ dir, proxy: { hooks, tools: [] }, leaseWaitMs: waitMs })({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+    // A machine wrongly given the directory is closed, so the failure is this assertion, not an open handle.
+    await assert.rejects(acquire(300).then(async (wrong) => { await wrong.close(); return wrong; }), /is held by another session's machine/, 'the machine took a lease another live process had made');
+    assert.equal(links, 1);
+    assert.deepEqual(leaseFiles(dir), { '.lease-1': stale, '.lease-2': String(other.pid) }, "the other process's lease file was made over");
+    other.kill('SIGKILL');
+    await new Promise((resolve) => other.once('exit', resolve));
+    const machine = await acquire(0);
+    try {
+      assert.equal(leaseFiles(dir)['.lease-3'], String(process.pid));
+    } finally {
+      await machine.close();
+    }
+  } finally {
+    fs.linkSync = original;
+    syncBuiltinESMExports();
+    other.kill('SIGKILL');
+  }
 });
