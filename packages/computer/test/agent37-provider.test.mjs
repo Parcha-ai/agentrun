@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { codeOfError } from "../dist/hosted/process.js";
 import * as registry from "../dist/providers.js";
-import { API_URL, fakeAgent37, fakeRest, KEY, keyPair, MAX_SESSIONS, PROXY } from "./fake-agent37.mjs";
+import { API_URL, fakeAgent37, fakeRest, KEY, keyPair, killsExited, MAX_SESSIONS, PROXY } from "./fake-agent37.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
 
 const agent37 = await import("../dist/agent37.js");
@@ -339,7 +339,7 @@ test("exec's stdin: written in order, then ended; a write after the end is refus
 });
 
 test("kill ends the process and every process under it, one that left its process group too, with stdin ended or held open, and wait answers -1", async (t) => {
-	const { host } = await setup(t);
+	const { fake, host } = await setup(t);
 	const value = await host.create(request(), CTX);
 	for (const [stdin, script] of [
 		[false, "sleep 300 & echo $!; sleep 301 & echo $!; wait"],
@@ -363,6 +363,8 @@ test("kill ends the process and every process under it, one that left its proces
 		await proc.kill();
 		assert.equal(await proc.wait(), -1);
 		await reading;
+		// The kill's walk over /proc can outlast the adapter's grace on a loaded host: its end is waited for, then the 5 s.
+		assert.ok(await killsExited(fake.sshd), "the kill command exited");
 		assert.ok(await until(() => !pids.some(alive)), `every sleep is gone (stdin ${stdin})`);
 	}
 	// A kill after the process ended is nothing.
@@ -508,6 +510,7 @@ test("past 10 channels at once (OpenSSH's MaxSessions) a second connection opens
 	const pids = sleeps.map(({ seen }) => Number(seen.text.trim()));
 	await Promise.all(sleeps.map(({ proc }) => proc.kill()));
 	assert.deepEqual(await Promise.all(sleeps.map(({ proc }) => proc.wait())), Array(MAX_SESSIONS).fill(-1));
+	assert.ok(await killsExited(fake.sshd), "every kill command exited");
 	assert.ok(await until(() => !pids.some(alive)), "every killed group is gone");
 });
 
@@ -532,6 +535,7 @@ test("kill closes its own channel and leaves another exec on the same connection
 	const pid = Number(killed.seen.text.trim());
 	await killed.proc.kill();
 	assert.equal(await killed.proc.wait(), -1);
+	assert.ok(await killsExited(fake.sshd), "the kill command exited");
 	assert.ok(await until(() => !alive(pid)), "the killed group is gone");
 	await kept.proc.write(Buffer.from("still here"));
 	assert.ok(await until(() => kept.seen.text === "still here"), "the other exec still runs");

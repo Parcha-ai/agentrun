@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { connect } from "node:net";
 import ssh2 from "ssh2";
+import { PID_KILL, quote } from "../dist/hosted/scripts.js";
 
 export const KEY = "sk_live_fake_agent37_0123456789abcdef";
 export const API_URL = "https://api.agent37.test";
@@ -15,6 +16,27 @@ const { Server, utils } = ssh2;
 
 /** OpenSSH's MaxSessions default: the sessions one connection takes at once (sshd_config(5)). */
 export const MAX_SESSIONS = 10;
+
+/** Whether a command line is the shared pid kill (pidKill, shell-quoted as the adapter sends it). */
+export const isKill = (command) => command.includes(quote(PID_KILL));
+
+/** How long a test waits for a kill command to exit: its walk over /proc took 2.6-6.1 s at nice 19 on a loaded host. */
+export const KILL_EXIT_MS = 60_000;
+
+/**
+ * Every kill command the sshd ran has exited, or ms passed: true once they all have. A kill test waits for this before
+ * it gives the processes the kill ended its own 5 s, so a slow walk is not read as processes left alive.
+ */
+export async function killsExited(sshd, ms = KILL_EXIT_MS) {
+	const kills = sshd.runs.filter(({ command }) => isKill(command));
+	let timer;
+	const out = new Promise((resolve) => (timer = setTimeout(() => resolve(false), ms)));
+	try {
+		return await Promise.race([Promise.all(kills.map(({ exited }) => exited)).then(() => true), out]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 /**
  * A key pair in OpenSSH form, as `agent37 ssh-keys add` registers one. ssh2's generator writes a private key its own
@@ -155,7 +177,10 @@ export function fakeRest({ key = KEY, settleMs = 0 } = {}) {
  * refuseSessions(n) refuses the next n session channels besides, dropAll() cuts every connection from the server's
  * side, and close() ends them all, then the server. accept(ctx), when given, decides each login in place of the one
  * key as root (Morph's gateway: its own username, any key); run(command, stream, { username }), when given, may answer
- * a command itself (true), in place of bash, told the user the connection logged in as. authorized(id), when given, is
+ * a command itself (true), in place of bash, told the user the connection logged in as. runs lists each command bash
+ * ran, { command, exited }, exited resolving with its { code, signal } once it exits; close() waits for a kill command
+ * still running (isKill), up to KILL_EXIT_MS, before it ends the rest, so a kill is never cut mid-walk by the test's own
+ * teardown (which would leave what it stopped stopped). authorized(id), when given, is
  * the public lines instance id's sshd takes as root now (fakeRest's authorizedFor: the workspace's registered keys), the
  * instance named by the client's port in routes, which fakeWebSocket fills; state.denied counts the logins refused.
  * hostKey is the server's host key, its OpenSSH public line, which a client pins by its sha256 (fingerprintOf).
@@ -164,6 +189,7 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes }) {
 	const host = keyPair();
 	const allowed = publicKey === undefined ? undefined : utils.parseKey(publicKey);
 	const commands = [];
+	const runs = [];
 	const children = new Set();
 	const clients = new Set();
 	const state = { connections: 0, logins: 0, live: 0, sessions: 0, refusing: 0, denied: 0 };
@@ -210,6 +236,7 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes }) {
 					if (run?.(command, stream, { username })) return;
 					const child = spawn("bash", ["-c", command], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
 					children.add(child);
+					runs.push({ command, exited: new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal }))) });
 					child.stdout.pipe(stream, { end: false });
 					child.stderr.pipe(stream.stderr, { end: false });
 					stream.pipe(child.stdin);
@@ -248,10 +275,12 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes }) {
 		port: server.address().port,
 		hostKey: host.public,
 		commands,
+		runs,
 		state,
 		refuseSessions: (count) => (state.refusing = count),
 		dropAll,
 		close: async () => {
+			await killsExited({ runs });
 			for (const child of children) {
 				try {
 					process.kill(-child.pid, "SIGKILL");
