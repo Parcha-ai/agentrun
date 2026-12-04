@@ -46,6 +46,8 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
   signal?.addEventListener("abort", kill, { once: true });
   let stderr = "";
   try {
+    // An abort that came while the start was answered fired no listener (none was on yet): the program is killed here.
+    if (signal?.aborted) throw abortError(signal);
     const feed = async (bytes: Uint8Array) => {
       for (let at = 0; ; at += MAX_CHUNK_BYTES) {
         const part = bytes.subarray(at, at + MAX_CHUNK_BYTES);

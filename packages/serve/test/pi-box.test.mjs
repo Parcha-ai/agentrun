@@ -93,3 +93,18 @@ test("pi-box: an abort kills the program in the sandbox and throws the signal's 
   await assert.rejects(boxRun(client, ["true"], { signal: stop.signal }), /aborted/);
   assert.equal(methods().length, before, "nothing started");
 });
+
+test("pi-box: an abort that lands while the program's start is still answering kills the program once it has an id, and throws the signal's reason", { timeout: 60_000 }, async (t) => {
+  const { client, methods } = sandbox(t);
+  const stop = new AbortController();
+  // The abort comes after the sandbox started the program, before its start is answered here: no listener is on yet.
+  const racing = { call: async (method, params) => {
+    const result = await client.call(method, params);
+    if (method === "process.start") stop.abort(new Error("aborted while starting"));
+    return result;
+  } };
+  const later = new Promise((resolve) => setTimeout(() => resolve("still running"), 5_000).unref());
+  const outcome = await Promise.race([boxRun(racing, ["sleep", "30"], { signal: stop.signal }).then(() => "ended", (error) => error.message), later]);
+  assert.equal(outcome, "aborted while starting", "the run ends at once on the abort");
+  assert.ok(methods().includes("process.signal"), "the program was sent KILL");
+});
