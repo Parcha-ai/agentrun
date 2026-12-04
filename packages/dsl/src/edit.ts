@@ -586,13 +586,14 @@ const refusePrototypeName = (name: unknown, path: string): void => {
   if (typeof name === "string" && (name === "prototype" || Object.hasOwn(Object.prototype, name))) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
 };
 
-/** A rewrite of state paths: given a path's head (its first dotted segment) and the JSON Pointer, from the node, of the
- *  value the path sits in, the head to write instead. */
-type Rename = (head: string, at: string) => string;
-const renamePath = (path: string, rename: Rename, prefixed: boolean, at: string): string => {
+/** A rewrite of state paths: given a path's head (its first dotted segment), the JSON Pointer, from the node, of the
+ *  value the path sits in, and whether the path is a whole-string placeholder marked optional (`"{draft?}"`), the head to
+ *  write instead. */
+type Rename = (head: string, at: string, optional?: boolean) => string;
+const renamePath = (path: string, rename: Rename, prefixed: boolean, at: string, optional = false): string => {
   const prefix = prefixed && path.startsWith("state.") ? "state." : "";
   const [head, ...tail] = path.slice(prefix.length).split(".");
-  const next = rename(head, at);
+  const next = rename(head, at, optional);
   return next === head ? path : prefix + [next, ...tail].join(".");
 };
 /** A rewrite of `key` to `name` in a path's head, its engine-owned `<key>$...` keys included. */
@@ -603,7 +604,7 @@ const renameHead = (key: string, name: string): Rename => (head) => head === key
 const renamePlaceholders = (value: unknown, rename: Rename, at: string): unknown => {
   if (typeof value === "string") {
     const whole = WHOLE_PLACEHOLDER.exec(value);
-    if (whole) { const path = renamePath(whole[1], rename, true, at); return path === whole[1] ? value : `{${path}${whole[2] ?? ""}}`; }
+    if (whole) { const path = renamePath(whole[1], rename, true, at, whole[2] !== undefined); return path === whole[1] ? value : `{${path}${whole[2] ?? ""}}`; }
     const next = value.replace(INNER_PLACEHOLDER, (all, path: string) => { const renamed = renamePath(path, rename, true, at); return renamed === path ? all : `{${renamed}}`; });
     return next === value ? value : next;
   }
@@ -1242,8 +1243,9 @@ export function namesInScope(doc: WorkflowDocument, path: string, field?: string
   return out;
 }
 
-/** A reference a node makes: the JSON Pointer of the value it sits in, and the name it reads (the head of its path). */
-export type NodeRead = { pointer: string; name: string };
+/** A reference a node makes: the JSON Pointer of the value it sits in, the name it reads (the head of its path), and
+ *  `optional` for a whole-string placeholder marked `?` (`"{plan?}"`), which the engine fills with null while unset. */
+export type NodeRead = { pointer: string; name: string; optional?: true };
 
 /** Each `{placeholder}` and state path the node at `path` reads, in its fields' order: the references rename carries,
  *  found by the same walk. A workflow node's include its child's `output.path`, which reads the child's state. */
@@ -1251,7 +1253,7 @@ export function readsOf(doc: WorkflowDocument, path: string): NodeRead[] {
   const before = documentOf(doc);
   const entry = find(entriesOf(before), path);
   const out: NodeRead[] = [];
-  const collect: Rename = (head, at) => { out.push({ pointer: `${path}${at}`, name: head }); return head; };
+  const collect: Rename = (head, at, optional) => { out.push({ pointer: `${path}${at}`, name: head, ...(optional ? { optional: true as const } : {}) }); return head; };
   renameReads(entry.node, "own", collect);
   if (entry.node.node === "workflow") renameReads(entry.node, "childOutput", collect);
   return out;

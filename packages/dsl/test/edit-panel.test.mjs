@@ -177,6 +177,17 @@ test('namesInScope follows the scope rules rename carries: a route\'s choice in 
   refuses(() => edit.namesInScope(allKinds, '/root/steps/99'), 'PATH_NOT_FOUND');
 });
 
+test('readsOf marks a whole-string placeholder with "?" optional, as the engine fills it, and no other read', () => {
+  const marked = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    { node: 'agent', label: 'draft', instructions: 'x', state: { plan: '{plan?}', notes: '{topic}', text: 'see {items}' }, out: 'Notes' },
+  ] } });
+  assert.deepEqual(edit.readsOf(marked, '/root/steps/0'), [
+    { pointer: '/root/steps/0/state/plan', name: 'plan', optional: true },
+    { pointer: '/root/steps/0/state/notes', name: 'topic' },
+    { pointer: '/root/steps/0/state/text', name: 'items' },
+  ]);
+});
+
 test('readsOf lists each placeholder and state path a node reads, with the pointer of the value it sits in and its head', () => {
   assert.deepEqual(edit.readsOf(keyed, '/root/steps/1'), [
     { pointer: '/root/steps/1/state/text', name: 'draft' }, { pointer: '/root/steps/1/state/whole', name: 'draft' },
