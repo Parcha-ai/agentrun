@@ -589,15 +589,20 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
   for (const at of await filesUnder(root)) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path)) continue;
-    const from = sizes.get(path) ?? 0;
-    const grown = await ownGrowth(at, from);
-    if (!grown) continue;
-    // Up to its last whole line; a read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
-    // read) up to its last character's start instead, so the line goes in pieces, joined again by restoreThreads.
-    const end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_READ_MAX ? charStart(grown) : 0);
-    if (end === 0) continue;
-    await put(path, grown.subarray(0, end).toString("utf8"));
-    sizes.set(path, from + end);
+    // Read by read until the file's growth is mirrored to its last whole line (each read at most MIRROR_READ_MAX, so
+    // memory stays bounded), so a mirror leaves nothing behind it, the last one before the home goes among them.
+    for (;;) {
+      const from = sizes.get(path) ?? 0;
+      const grown = await ownGrowth(at, from);
+      if (!grown) break;
+      // Up to its last whole line; a read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
+      // read) up to its last character's start instead, so the line goes in pieces, joined again by restoreThreads.
+      const end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_READ_MAX ? charStart(grown) : 0);
+      if (end === 0) break;
+      await put(path, grown.subarray(0, end).toString("utf8"));
+      sizes.set(path, from + end);
+      if (grown.length < MIRROR_READ_MAX) break;
+    }
   }
 }
 
