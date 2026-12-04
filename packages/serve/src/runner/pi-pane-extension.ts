@@ -10,8 +10,9 @@
 // no tool reaches.
 //
 // A result pi cuts (bash's, an MCP tool's) names a file with its whole text, which pi writes in its TMPDIR on the runner
-// (the claim's own folder, pi-attach.ts). Each is copied into the sandbox (the bridge's /keep), and the model and a TUI
-// are told the sandbox's path, where read and bash reach it.
+// (the claim's own folder, pi-attach.ts). Each is copied into the sandbox (the bridge's /keep), and the model is told
+// the sandbox's path, where read and bash reach it: by this extension's hooks, as a TUI is by the relay's (pi-attach.ts
+// withSandboxOutputs).
 //
 // /resume and /tree are pi's interactive commands, which its RPC mode has none of: here as commands of this extension,
 // each a pick (ctx.ui.select, a dialog any RPC client draws) then pi's own switchSession or navigateTree.
@@ -324,8 +325,9 @@ export default function piPane(pi: ExtensionAPI): void {
     const result = { content: event.content, details: event.details, ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}) };
     return (await keptIn(result, keep)) as typeof result | undefined;
   });
-  // A person's `!command` cut: its file named by its message alone (pi's convertToLlm says the path), kept in the
-  // sandbox or not named; one of an earlier claim, gone with that claim's folder, is not named.
+  // A person's `!command` cut, as the model is told it: its file named by its message alone (pi's convertToLlm says the
+  // path), kept in the sandbox or not named; one of an earlier claim, gone with that claim's folder, is not named. pi's
+  // answer to the command and its session keep the runner's path, which the relay names a client by the sandbox's.
   pi.on("context", async (event) => {
     let changed = false;
     const messages = await Promise.all(event.messages.map(async (message) => {

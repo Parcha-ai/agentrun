@@ -187,6 +187,42 @@ export function clientLine(line: string): string | undefined {
   }
 }
 
+/** A line of pi's that names an output file (`fullOutputPath`: a `!command`'s answer, its message in a session's, a
+ *  tool's details), as a client gets it: by the sandbox's path, where a client's `read` and `!command` reach it. One of
+ *  this pi's (in `spill`, its TMPDIR on the runner) named in an answer is kept (`keep`, which copies it into the sandbox
+ *  and says where) before the line goes, or not named where it is not kept; one named in an event (a running tool's
+ *  update, its file still being written) is named by the path it will be kept at, the tool's result keeping it. One
+ *  already the sandbox's goes as it is; any other (an earlier claim's, gone with that claim's folder) is not named. A
+ *  line that cannot be read (not JSON, or too deep to write again) is withheld (undefined). Never rejects. */
+export async function withSandboxOutputs(line: string, spill: string, keep: (from: string) => Promise<string>): Promise<string | undefined> {
+  try {
+    const message: unknown = JSON.parse(line);
+    const answer = (message as { type?: unknown } | null)?.type === "response";
+    const swaps: Promise<void>[] = [];
+    const walk = (value: unknown): void => {
+      if (Array.isArray(value)) return value.forEach(walk);
+      if (value === null || typeof value !== "object") return;
+      const object = value as Record<string, unknown>;
+      for (const [key, inner] of Object.entries(object)) {
+        if (key !== "fullOutputPath") {
+          walk(inner);
+          continue;
+        }
+        if (typeof inner !== "string") continue;
+        const name = basename(inner);
+        if (!PI_SPILL_NAME.test(name) || (dirname(inner) !== spill && dirname(inner) !== BOX_SPILL_DIR)) delete object[key];
+        else if (dirname(inner) === spill && answer) swaps.push(keep(inner).then((to) => void (object[key] = to), () => void delete object[key]));
+        else if (dirname(inner) === spill) object[key] = `${BOX_SPILL_DIR}/${name}`;
+      }
+    };
+    walk(message);
+    await Promise.all(swaps);
+    return JSON.stringify(message);
+  } catch {
+    return undefined;
+  }
+}
+
 /** `line` parsed as a JSON object, or undefined where it is none (a stray line of pi's): never throws. */
 function objectOf(line: string): Record<string, unknown> | undefined {
   try {
@@ -312,6 +348,29 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // pi's TMPDIR: its output files go here, in the claim's folder (gone with it), not the runner's /tmp.
     const spill = join(opts.dir, "tmp");
     await mkdir(spill, { recursive: true, mode: 0o700 });
+    // An output file of pi's (its TMPDIR's, by pi's name for one) copied into the sandbox's BOX_SPILL_DIR, then let go
+    // here: the path the model (pi-pane-extension.ts) and a client (withSandboxOutputs) are told is the sandbox's.
+    // Checked before any sandbox is got. Each file once, whoever asks first (the extension's hooks, the relay below):
+    // a second copy would find this one gone. One not kept is asked anew.
+    const kept = new Map<string, Promise<string>>();
+    const keepOutput = (from: string, signal?: AbortSignal): Promise<string> => {
+      let asked = kept.get(from);
+      if (asked) return asked;
+      asked = (async () => {
+        if (dirname(from) !== spill || !PI_SPILL_NAME.test(basename(from))) throw new Error("only an output file of this pi's is kept");
+        const info = await lstat(from);
+        if (!info.isFile()) throw new Error("only an output file of this pi's is kept");
+        if (info.size > SPILL_MAX_BYTES) throw new Error(`the output is ${info.size} bytes, over the ${SPILL_MAX_BYTES} kept`);
+        const bytes = await readFile(from);
+        const to = `${BOX_SPILL_DIR}/${basename(from)}`;
+        await inBox((client) => boxWrite(client, to, bytes, signal));
+        await rm(from, { force: true });
+        return to;
+      })();
+      kept.set(from, asked);
+      asked.catch(() => kept.delete(from));
+      return asked;
+    };
     const pathOf = (body: Record<string, unknown>) => {
       if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
       return body.path;
@@ -326,20 +385,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
         await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
       }),
-      // An output file of pi's (its TMPDIR's, by pi's name for one) copied into the sandbox's BOX_SPILL_DIR, then let go
-      // here: the path the model is told (pi-pane-extension.ts) is the sandbox's. Checked before any sandbox is got.
-      "/keep": async (body, _output, signal) => {
-        const from = pathOf(body);
-        if (dirname(from) !== spill || !PI_SPILL_NAME.test(basename(from))) throw new Error("only an output file of this pi's is kept");
-        const info = await lstat(from);
-        if (!info.isFile()) throw new Error("only an output file of this pi's is kept");
-        if (info.size > SPILL_MAX_BYTES) throw new Error(`the output is ${info.size} bytes, over the ${SPILL_MAX_BYTES} kept`);
-        const bytes = await readFile(from);
-        const to = `${BOX_SPILL_DIR}/${basename(from)}`;
-        await inBox((client) => boxWrite(client, to, bytes, signal));
-        await rm(from, { force: true });
-        return { path: to };
-      },
+      "/keep": async (body, _output, signal) => ({ path: await keepOutput(pathOf(body), signal) }),
       "/exec": (body, output, signal) => inBox(async (client) => {
         if (typeof body.command !== "string") throw new Error("exec takes a command");
         const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
@@ -467,10 +513,22 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     const clients = new Set<WebSocket>();
     const waiting = new Map<string, (line: Record<string, unknown>) => void>();
     const asking = new Map<string, string>();
+    // Lines go to the clients in pi's order. One naming an output file of pi's goes as withSandboxOutputs makes it (an
+    // answer's file kept in the sandbox first), and every line after it waits behind it.
+    let behind: Promise<void> | undefined;
+    const toClients = (line: string | Promise<string | undefined>, by?: WebSocket) => {
+      const send = (sent: string | undefined) => {
+        if (sent !== undefined) for (const client of clients) if (client !== by && client.readyState === client.OPEN) client.send(sent);
+      };
+      if (typeof line === "string" && !behind) return send(line);
+      const next: Promise<void> = (behind ?? Promise.resolve()).then(() => line).then(send).catch(() => undefined).finally(() => {
+        if (behind === next) behind = undefined;
+      });
+      behind = next;
+    };
     const closed = (id: string, by?: WebSocket) => {
       if (!asking.delete(id)) return;
-      const line = JSON.stringify({ type: DIALOG_CLOSED, id });
-      for (const client of clients) if (client !== by && client.readyState === client.OPEN) client.send(line);
+      toClients(JSON.stringify({ type: DIALOG_CLOSED, id }), by);
     };
     let out = "";
     // One UTF-8 stream across pi's chunks: a chunk can end inside a character, which decoding each alone would replace.
@@ -512,7 +570,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         }
         const sent = clientLine(line);
         if (sent === undefined) continue;
-        for (const client of clients) if (client.readyState === client.OPEN) client.send(sent);
+        toClients(sent.includes('"fullOutputPath"') ? withSandboxOutputs(sent, spill, keepOutput) : sent);
       }
     });
     const ask = (command: Record<string, unknown>, ms: number) => new Promise<Record<string, unknown>>((resolve, reject) => {
