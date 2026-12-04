@@ -90,16 +90,20 @@ export type MonidWebRow = { readonly tool: "web_search" | "web_fetch"; readonly 
  *  the work of. A run with that tool on is not offered them (runner/monid-run.ts besideBuiltInWeb), and a save granting
  *  one beside that tool is warned (builtInWebWords). A provider's row (`exa`) covers every endpoint monid lists for it,
  *  today's and later ones: the provider sells web search and page reads only. An endpoint's row (`<provider>/<endpoint>`)
- *  covers that endpoint, of a provider that sells other data too, and comes before its provider's row. An endpoint that
- *  searches but answers with data web_search does not return has no row: dataforseo's serp/google-organic gives Google's
- *  ranking for a location, which a run granted it for rank data keeps beside web_search. Monid's listing
- *  says what an endpoint does only in free text, so this table is the one place that says it: the served OpenAPI
- *  document carries it beside the `built_in_web` reason, for a host that grants monid endpoints by name. */
+ *  covers that endpoint and comes before its provider's row: a search provider's page reader (`exa/contents`,
+ *  `parallel/extract`, `keenable/v1/fetch`, as monid lists them), or a web endpoint of a provider that sells other data
+ *  too. An endpoint that searches but answers with data web_search does not return has no row: dataforseo's
+ *  serp/google-organic gives Google's ranking for a location, which a run granted it for rank data keeps beside
+ *  web_search. Monid's listing says what an endpoint does only in free text, so this table is the one place that says
+ *  it: the served OpenAPI document carries it beside the `built_in_web` reason, for a host that grants monid endpoints
+ *  by name. */
 export const MONID_WEB: Readonly<Record<string, MonidWebRow>> = Object.freeze({
   exa: { tool: "web_search", does: "searches the web" },
   "exa/contents": { tool: "web_fetch", does: "reads web pages" },
   keenable: { tool: "web_search", does: "searches the web" },
+  "keenable/v1/fetch": { tool: "web_fetch", does: "reads web pages" },
   parallel: { tool: "web_search", does: "searches the web" },
+  "parallel/extract": { tool: "web_fetch", does: "reads web pages" },
   serpapi: { tool: "web_search", does: "returns search engine results" },
   "dataforseo/onpage/content-parsing": { tool: "web_fetch", does: "reads web pages" },
 });
