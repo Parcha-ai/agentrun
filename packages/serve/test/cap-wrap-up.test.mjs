@@ -412,6 +412,38 @@ test("a pending paid step (its call returned, settled by a later call) counts to
   assert.ok((await notesKept(server)).length >= 1, "the note counts the pending step whole as the gate does: told no later than the refusal");
 });
 
+/** The server absorbs `providers` (AGENTRUN_ABSORBED_PROVIDERS, read in this process) for the rest of test `t`. */
+function absorbing(t, providers) {
+  const before = process.env.AGENTRUN_ABSORBED_PROVIDERS;
+  process.env.AGENTRUN_ABSORBED_PROVIDERS = providers;
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_ABSORBED_PROVIDERS : (process.env.AGENTRUN_ABSORBED_PROVIDERS = before)));
+}
+
+test("a charge of a provider the server absorbs is left out of the note's spend once, never twice: a pending step of the run's own past the line still has the note told", async (t) => {
+  // The run first searches on parallel, which the server absorbs, at $0.50, then opens a pending step of its own held
+  // past the line (the pending case above, a request later: held $0.01 less). The search is none of the cap's: the run's
+  // own figures are those of the case above, so the read is refused and the note comes due as there. Taken off twice,
+  // the note would read the run $0.50 under its spend and never come.
+  absorbing(t, "parallel");
+  let ledger;
+  const ran = { read: 0 };
+  const tools = {
+    search: { name: "search", replaySafe: false, run: async () => (await ledger.paid.admit({ id: "search-1", name: "a paid search", holdUsd: 0.5, basis: "its price", chargedBy: "parallel" }), await ledger.paid.settle("search-1", 0.5), "searched") },
+    open: { name: "open", replaySafe: false, run: async () => (await ledger.paid.admit({ id: "job-1", name: "a queued job", holdUsd: OUT - 0.01, basis: "its quoted price", pending: true }), "opened") },
+    read: { name: "read", replaySafe: true, run: async () => (ran.read++, "read") },
+    close: { name: "close", replaySafe: false, run: async () => (await ledger.paid.settle("job-1", 0.001), "closed") },
+  };
+  const requests = [];
+  const scripted = scriptedOrigin([{ call: "search" }, { call: "open" }, { call: "read" }, { call: "close" }, { say: "answered after the step settled" }], requests);
+  const told = scriptedOrigin(Array.from({ length: 6 }, () => ({ say: "answered from what it had" })), requests);
+  const fetch = (url, init) => (toldToWrapUp(JSON.parse(String(init.body))) ? told : scripted)(url, init);
+  const { row, server } = await wrapRun(t, { capUsd: 1, hold: 0.01, billed: 0.01, fetch, tools, onLedger: (given) => void (ledger = given) });
+  assert.deepEqual([row.state, row.summary], ["ended", null], `it answered from what it had: ${JSON.stringify(row)}`);
+  assert.equal(ran.read, 0, "the read beside the pending step was refused");
+  assert.ok((await refusalsKept(server)).length >= 1, "the refusal is kept on the run");
+  assert.ok((await notesKept(server)).length >= 1, `the note is told no later than the refusal: ${JSON.stringify(await notesKept(server))}`);
+});
+
 test("a single-agent run under a $0.30 cap spends past 75% and still works: its tools stop only when it can no longer afford a typical step and a final answer, and it answers under the cap", async (t) => {
   // Each request held at $0.04 (its step-0 answer; $0.01 at its least) and billed at $0.03: it keeps back $0.03 + $0.01.
   // Eight reads run ($0.24 spent, past 75% of the cap, $0.28 with what it keeps back); the ninth comes at $0.27 and is
