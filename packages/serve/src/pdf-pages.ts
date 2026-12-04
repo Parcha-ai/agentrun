@@ -9,6 +9,7 @@
 // takes.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -151,9 +152,11 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   return { name, pageCount, dpi: used, pages, text };
 }
 
-/** At most `limit` bytes of `file` from its start, read once: a file that grows while it is read is never read past them. */
-async function readCapped(file: string, limit: number): Promise<Uint8Array> {
-  const handle = await open(file, "r");
+/** At most `limit` bytes of `file` from its start, read once: a file that grows while it is read is never read past them.
+ *  `file` is a path already resolved and checked (confined): opened without following a link, so one swapped in for it
+ *  after the check is refused (ELOOP), never read. */
+export async function readCapped(file: string, limit: number): Promise<Uint8Array> {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const chunks: Buffer[] = [];
     let total = 0;

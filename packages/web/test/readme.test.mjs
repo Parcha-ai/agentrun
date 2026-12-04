@@ -16,10 +16,10 @@ const blocks = text === undefined ? [] : [...text.matchAll(/^```js\n([\s\S]*?)^`
 /** Why `name` does not load from this package as it would for a caller who installed it; undefined when it loads. */
 const loadError = async (name) => import(name).then(() => undefined, (error) => error);
 
-test("the README shows the shipped setup: Jev ranking and labelling search results, a fetch with an objective", { skip: text === undefined && "no README beside this copy of the package" }, () => {
+test("the README shows the shipped setup: Jev ranking and labelling search results, a fetch that finds an objective", { skip: text === undefined && "no README beside this copy of the package" }, () => {
   assert.ok(blocks.length >= 2, `${blocks.length} js examples`);
-  assert.ok(blocks.some((code) => /jevWebDecider\(/.test(code) && /policy: jev\.policy/.test(code)), "an example builds Jev's web decider and takes its policy");
-  assert.ok(blocks.some((code) => /\.fetch\([^)]*objective:/s.test(code)), "an example fetches with an objective");
+  assert.ok(blocks.some((code) => /jevWebDecider\(/.test(code) && /judge: \{ decider: jev\.decider \}/.test(code)), "an example builds Jev's web decider and judges with it");
+  assert.ok(blocks.some((code) => /\.fetch\([^)]*find:/s.test(code)), "an example fetches to find an objective");
   assert.doesNotMatch(text, /"drop"`?,? (?:is )?the default/i);
 });
 

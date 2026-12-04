@@ -118,14 +118,17 @@ test("a setting's refused value is named by its type, never echoed: a key pasted
   assert.throws(() => web.createWeb({ order: { search: ["exa"], fetch: ["direct"] }, settings: { exa: { type: pasted } } }), (error) => !String(error.message).includes(pasted.slice(0, 8)), "createWeb's error does not carry the value either");
 });
 
-test("createWeb's own refused options, pageGuard and the classifier's policy, are named by their kind, never echoed", () => {
+test("createWeb's own refused options, the judge's pageGuard, drop and trim, are named by their kind, never echoed", () => {
   const pasted = "pasted-value-0123456789abcdef".repeat(40);
   const order = { search: ["exa"], fetch: ["direct"] };
+  const decider = { id: "fake", sift: async () => null };
   const cases = [
-    [{ order, pageGuard: pasted }, TypeError, /^pageGuard must be true or false \(it was a string\)$/],
-    [{ order, pageGuard: { key: pasted } }, TypeError, /^pageGuard must be true or false \(it was an object\)$/],
-    [{ order, policy: pasted }, RangeError, /^the classifier's policy must be "drop", "label" or "rerank\+label" \(it was a string\)$/],
-    [{ order, policy: [pasted] }, RangeError, /^the classifier's policy must be "drop", "label" or "rerank\+label" \(it was a list\)$/],
+    [{ order, judge: { decider, pageGuard: pasted } }, TypeError, /^pageGuard must be true or false \(it was a string\)$/],
+    [{ order, judge: { decider, pageGuard: { key: pasted } } }, TypeError, /^pageGuard must be true or false \(it was an object\)$/],
+    [{ order, judge: { decider, drop: pasted } }, TypeError, /^judge\.drop must be true \(it was a string\)$/],
+    [{ order, judge: { decider, rank: { trim: { keepWhole: pasted, chars: 300, pick: "best" } } } }, TypeError, /^trim needs keepWhole, chars and pick/],
+    [{ order, judge: { decider, rank: pasted } }, TypeError, /^judge\.rank must be an object \(it was a string\)$/],
+    [{ order, judge: { decider, find: { chunks: [pasted] } } }, TypeError, /^judge\.find\.chunks must be a whole number of 1 or more \(it was a list\)$/],
   ];
   for (const [config, type, said] of cases) {
     assert.throws(() => web.createWeb(config), (error) => {
