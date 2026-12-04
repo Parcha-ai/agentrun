@@ -207,7 +207,8 @@ describe("the canvas: inserting from the palette", () => {
   it("names a child workflow's first node with no key its parent passes in", async () => {
     const doc = flow({ node: "workflow", label: "sub", input: { agent: "{topic}" }, out: "o", workflow: { v: 2, name: "c" } });
     const { texts } = await mount(json(doc));
-    await press(named("Insert into sub"));
+    // The point in the child's empty root, by its key (its label reads as SQL to the store's guard).
+    await press(box.querySelector<HTMLElement>("[data-point='in /root']"), "the point in sub");
     await press(buttonWith("agent"));
     expect(JSON.parse(texts[0]).root.workflow.root).toMatchObject({ node: "agent", label: "agent_2" });
   });
