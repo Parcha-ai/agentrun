@@ -21,6 +21,7 @@ const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, mirrorThreads, paneModel, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
+const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
@@ -107,7 +108,8 @@ test("threads: what was mirrored is restored as it was; a partial last line wait
   assert.deepEqual(again, []);
 });
 
-test("the shared sandbox: made once for every need, let go only once nothing is in flight for its idle time, each user told; a failed make is made again at the next need", async () => {
+test("the shared sandbox: made once for every need, let go only once nothing has worked on the clock for its idle time, each user told; a failed make is made again at the next need", async () => {
+  const clock = activityClock();
   let makes = 0;
   const released = [];
   let fail = false;
@@ -116,15 +118,15 @@ test("the shared sandbox: made once for every need, let go only once nothing is 
     if (fail) throw new Error("no box");
     const n = makes;
     return { client: { n }, codex: "/c", release: async () => void released.push(n) };
-  }, 60);
+  }, 60, clock);
   const told = [];
   const [one, two] = await Promise.all([box.get(() => told.push("a")), box.get(() => told.push("b"))]);
   assert.equal(one, two);
   assert.equal(makes, 1);
-  box.busy();
+  clock.work.start();
   await new Promise((resolve) => setTimeout(resolve, 120));
   assert.deepEqual(released, [], "kept while a request is in flight");
-  box.idle();
+  clock.work.end(Date.now());
   await until(() => released.length === 1, "let go once idle", 2_000);
   assert.deepEqual(told.sort(), ["a", "b"]);
   fail = true;
@@ -151,7 +153,7 @@ test("the shared sandbox: a need that comes while the last one is still being le
       codex: "/c",
       release: () => (events.push(`release ${n} begins`), n === 1 ? new Promise((resolve) => { finish = () => (events.push("release 1 ends"), resolve()); }) : Promise.resolve()),
     };
-  }, 60_000);
+  }, 60_000, activityClock());
   await box.get(() => {});
   const dropping = box.drop("idle");
   await until(() => finish !== undefined, "the first release began", 2_000);
@@ -171,16 +173,16 @@ const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN
 
 test("the bridge: Codex's resume of an exec-server that went with its sandbox is closed with no sandbox made", async () => {
   let asked = 0;
-  const box = { get: async () => (asked += 1, assert.fail("no sandbox for a resume")), busy() {}, idle() {}, drop: async () => {} };
+  const box = { get: async () => (asked += 1, assert.fail("no sandbox for a resume")), drop: async () => {} };
   const ws = fakeSocket();
-  bridgeConnection(ws, box, new Set());
+  bridgeConnection(ws, box, new Set(), { clock: activityClock() });
   ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "c", resumeSessionId: "s-1" } })));
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(ws.readyState, 3, "closed");
   assert.equal(asked, 0);
 });
 
-test("the bridge sends the frames that came while a write was on its way in one write, in their order, the sandbox busy until each request is answered", async () => {
+test("the bridge sends the frames that came while a write was on its way in one write, in their order, work on the clock until each request is answered", async () => {
   // Each process.write is a round trip to the sandbox (over E2B an HTTP request to envd).
   const writes = [];
   let release;
@@ -198,9 +200,10 @@ test("the bridge sends the frames that came while a write was on its way in one 
     },
   };
   const counts = { busy: 0, idle: 0 };
-  const box = { get: async () => ({ client, codex: "/opt/codex" }), busy: () => void (counts.busy += 1), idle: () => void (counts.idle += 1), drop: async () => {} };
+  const box = { get: async () => ({ client, codex: "/opt/codex" }), drop: async () => {} };
+  const clock = { work: { start: () => void (counts.busy += 1), end: () => void (counts.idle += 1) }, attach: { start() {}, end() {} } };
   const ws = fakeSocket();
-  bridgeConnection(ws, box, new Set());
+  bridgeConnection(ws, box, new Set(), { clock });
   for (const frame of ['{"id":1,"method":"initialize","params":{}}', "b2", "c3", "d4"]) ws.emit("message", Buffer.from(frame));
   await new Promise((resolve) => setTimeout(resolve, 450));
   assert.equal(writes.join(""), '{"id":1,"method":"initialize","params":{}}\nb2\nc3\nd4\n', "every frame, once, in order");

@@ -44,8 +44,8 @@ export type CodexFrontOptions = {
   readonly model?: string;
   /** A thread's folder when app-server never said it (the box's). */
   readonly cwd: string;
-  /** The pane's activity count: a connected TUI and a running command each keep the pane up. */
-  readonly touch?: { start(): void; end(at: number): void };
+  /** The session's activity clock (codex-attach.ts): a connected TUI is an attach, a running command is work. */
+  readonly clock?: { readonly attach: { start(): void; end(at: number): void }; readonly work: { start(): void; end(at: number): void } };
   readonly log?: (line: string) => void;
 };
 
@@ -145,12 +145,12 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
     const starts = new Set<unknown>();
     let own = 0;
     const toClient = (message: unknown) => client.readyState === WebSocket.OPEN && client.send(JSON.stringify(message));
-    opts.touch?.start();
+    opts.clock?.attach.start();
     let gone = false;
     const settle = () => {
       if (!gone) {
         gone = true;
-        opts.touch?.end(Date.now());
+        opts.clock?.attach.end(Date.now());
       }
       sockets.delete(client);
       sockets.delete(upstream);
@@ -229,7 +229,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "active", activeFlags: [] } }, emittedAtMs: Date.now() });
       toClient({ method: "turn/started", params: { threadId, turn: turn("inProgress", null) }, emittedAtMs: Date.now() });
       toClient({ method: "item/started", params: { item: { ...item, status: "inProgress", aggregatedOutput: null, exitCode: null, durationMs: null, startedAtMs: startedAt, completedAtMs: null }, threadId, turnId, startedAtMs: startedAt }, emittedAtMs: Date.now() });
-      opts.touch?.start();
+      opts.clock?.work.start();
       let exitCode: number | null = null;
       let output = "";
       try {
@@ -240,7 +240,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       } catch (error) {
         output = `agentrun: the command did not run in the box: ${(error as Error).message}\n`;
       } finally {
-        opts.touch?.end(Date.now());
+        opts.clock?.work.end(Date.now());
       }
       const completedAt = Date.now();
       if (output) toClient({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId, delta: output }, emittedAtMs: Date.now() });
@@ -263,7 +263,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       const unset = Object.entries(params.env ?? {}).filter(([, value]) => value === null).map(([key]) => key);
       const env = Object.fromEntries(Object.entries(params.env ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
       const timeoutMs = params.disableTimeout ? SHELL_MS : typeof params.timeoutMs === "number" && params.timeoutMs > 0 ? Math.min(params.timeoutMs, SHELL_MS) : EXEC_MS;
-      opts.touch?.start();
+      opts.clock?.work.start();
       try {
         const ran = await opts.run({
           argv: unset.length ? ["env", ...unset.flatMap((key) => ["-u", key]), ...argv] : argv,
@@ -277,7 +277,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       } catch (error) {
         toClient({ id, error: { code: -32603, message: `agentrun: the command did not run in the box: ${(error as Error).message}` } });
       } finally {
-        opts.touch?.end(Date.now());
+        opts.clock?.work.end(Date.now());
       }
     }
   }

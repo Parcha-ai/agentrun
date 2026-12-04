@@ -314,7 +314,7 @@ test("the session's front runs a person's !command in the box, shows it as Codex
   const front = await startCodexFront({
     upstream: app.port, bind: "127.0.0.1", cwd: "/workspace",
     run: async (command) => (ran.push(command), { exitCode: 3, stdout: "in the box\n", stderr: "", timedOut: false }),
-    touch: { start: () => touched.push("start"), end: () => touched.push("end") },
+    clock: { attach: { start: () => touched.push("attach"), end: () => touched.push("detach") }, work: { start: () => touched.push("work"), end: () => touched.push("done") } },
   });
   t.after(() => front.close());
   const client = await frontClient(front.port, sessionToken);
@@ -329,7 +329,7 @@ test("the session's front runs a person's !command in the box, shows it as Codex
   await client.until(() => client.got.some((m) => m.method === "turn/completed"));
   assert.ok(!app.got.some((m) => m.method === "thread/shellCommand"), "app-server never sees it: it would refuse it (no local environment), and the TUI would exit");
   assert.deepEqual(ran, [{ argv: ["bash", "-lc", "make test 'x'"], cwd: "/workspace/app", timeoutMs: 30 * 60_000 }], "in the box, in the thread's folder as app-server named it");
-  assert.deepEqual(touched, ["start", "start", "end"], "the TUI attached, then its running command: each keeps the pane in use");
+  assert.deepEqual(touched, ["attach", "work", "done"], "the TUI attached, then its running command: work on the clock while it runs");
   const after = client.got.slice(client.got.findIndex((m) => m.id === 3));
   assert.deepEqual(after.map((m) => m.method ?? `answer ${m.id}`), ["answer 3", "thread/status/changed", "turn/started", "item/started", "item/commandExecution/outputDelta", "item/completed", "thread/status/changed", "turn/completed"], "Codex's own sequence for a person's command");
   assert.deepEqual(after[0], { id: 3, result: {} });
@@ -361,7 +361,7 @@ test("the session's front runs a view's command (command/exec: /diff's git) in t
   const front = await startCodexFront({
     upstream: app.port, bind: "127.0.0.1", cwd: "/workspace",
     run: async (command) => (ran.push(command), command.argv[0] === "sleep" ? { exitCode: null, stdout: "", stderr: "", timedOut: true } : { exitCode: 1, stdout: "diff --git a/a.txt b/a.txt\n", stderr: "warn\n", timedOut: false }),
-    touch: { start: () => touched.push("start"), end: () => touched.push("end") },
+    clock: { attach: { start: () => touched.push("attach"), end: () => touched.push("detach") }, work: { start: () => touched.push("work"), end: () => touched.push("done") } },
   });
   t.after(() => front.close());
   const client = await frontClient(front.port, sessionToken);
@@ -371,7 +371,7 @@ test("the session's front runs a view's command (command/exec: /diff's git) in t
   await client.until(() => client.got.some((m) => m.id === 1));
   assert.deepEqual(client.got.find((m) => m.id === 1), { id: 1, result: { exitCode: 1, stdout: "diff --git a/a.txt b/a.txt\n", stderr: "warn\n" } }, "its exit and its two streams, apart");
   assert.deepEqual(ran[0], { argv: ["env", "-u", "PAGER", "git", "diff", "--no-color"], cwd: "/workspace/app", timeoutMs: 10_000, env: { GIT_PAGER: "cat" }, maxOutput: 4096 }, "its folder, environment (a null unset) and bounds, app-server's default time");
-  assert.deepEqual(touched, ["start", "start", "end"], "the TUI attached, then its command");
+  assert.deepEqual(touched, ["attach", "work", "done"], "the TUI attached, then its command");
 
   client.send({ id: 2, method: "command/exec", params: { command: ["sleep", "9"], timeoutMs: 50 } });
   await client.until(() => client.got.some((m) => m.id === 2));
@@ -389,7 +389,7 @@ test("the session's front passes a close on, either way, with its code: app-serv
   const sessionToken = token();
   const app = await standInAppServer(t, sessionToken);
   const touched = [];
-  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run"), touch: { start: () => touched.push("start"), end: () => touched.push("end") } });
+  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run"), clock: { attach: { start: () => touched.push("attach"), end: () => touched.push("detach") }, work: { start: () => touched.push("work"), end: () => touched.push("done") } } });
   t.after(() => front.close());
   const until = async (check) => {
     for (const end = Date.now() + 5_000; !check(); await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) throw new Error(`timed out: ${JSON.stringify(app.closes)}`);
@@ -399,7 +399,7 @@ test("the session's front passes a close on, either way, with its code: app-serv
   quits.ws.close(1000, "bye");
   await until(() => app.closes.length === 1);
   assert.deepEqual(app.closes[0], [1000, "bye"], "the TUI's close reaches app-server as it was sent");
-  assert.deepEqual(touched, ["start", "end"]);
+  assert.deepEqual(touched, ["attach", "detach"]);
 
   const told = await frontClient(front.port, sessionToken);
   await until(() => app.conns.length === 2);

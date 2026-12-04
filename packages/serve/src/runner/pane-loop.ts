@@ -36,6 +36,7 @@ import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { capModelOf, claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { cloneAgentRepo } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { activityClock } from "./activity-clock.js";
 import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
@@ -310,18 +311,10 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
             });
 
-            // What uses the pane: a TUI attached, a model request, a request in the sandbox. Idle once none has for idleMs.
-            let using = 0;
-            let lastUse = Date.now();
-            const touch = {
-              start: () => {
-                using += 1;
-              },
-              end: (at: number) => {
-                using = Math.max(0, using - 1);
-                lastUse = Math.max(lastUse, at);
-              },
-            };
+            // The session's one activity clock: its work (a model request, a request in the sandbox, a person's command) and
+            // its TUIs attached. The sandbox goes once nothing has worked for its idle time; the pane parks once, besides, no
+            // TUI has been attached for idleMs.
+            const clock = activityClock();
 
             // Each model request judged by the cap's one rule (the kernel's beforeRequestOf, as every run's): its input bound
             // and the output it asks priced at the session's model, beside what the run spent and what its requests in flight
@@ -347,12 +340,12 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                   const outputTokensMax = answer?.outputTokensMax;
                   turn = next;
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
-                  touch.start();
+                  clock.work.start();
                   try {
                     await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? model.model, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
-                    touch.end(Date.now());
+                    clock.work.end(Date.now());
                     throw error;
                   }
                   return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}) };
@@ -366,7 +359,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                   await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true });
                 } finally {
                   flying.delete(at);
-                  touch.end(Date.now());
+                  clock.work.end(Date.now());
                 }
               },
             };
@@ -390,7 +383,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 },
                 drop: () => host.store.agentAttaches.drop(claim, CODEX_CLI),
               },
-              touch,
+              clock,
               ...(host.paneTimes?.boxIdleMs !== undefined ? { boxIdleMs: host.paneTimes.boxIdleMs } : {}),
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
               binary: await runnerBinary,
@@ -400,7 +393,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               instructions: repoNote.note,
               ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: paneMcp.token, toolTimeoutSec: Math.ceil(CHECKOUT_MS / 1000) * 2 + 30 } } : {}),
             });
-            lastUse = Date.now();
+            clock.touched(Date.now());
 
             // The threads mirrored as they grow; one read at a time.
             let mirroring = Promise.resolve();
@@ -423,7 +416,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 deps.signal.addEventListener("abort", wake, { once: true });
               });
               await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads could not be mirrored: ${(error as Error)?.message ?? error}`));
-              if (using === 0 && Date.now() - lastUse >= idleMs) break;
+              if (clock.unusedFor(Date.now()) >= idleMs) break;
             }
 
             // The session stopped first, so its files are whole; then their last growth mirrored.
