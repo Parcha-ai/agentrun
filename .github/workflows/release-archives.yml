@@ -85,7 +85,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-archives-${{ steps.cut.outputs.tree }}
-          path: .release
+          # All of it but the source export's unpacked copy: nothing reads it after the export, which keeps its tarball beside it.
+          path: |
+            .release
+            !.release/agentrun-dsl-source/**
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
@@ -122,7 +125,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-archives-${{ steps.alone.outputs.tree }}
-          path: .release
+          # All of it but the source export's unpacked copy: nothing reads it after the export, which keeps its tarball beside it.
+          path: |
+            .release
+            !.release/agentrun-dsl-source/**
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 3

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { test } from 'node:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,8 @@ const { artifactName, JOB, RECEIPT_FILES, receiptName, SIGN_JOB, SMOKE_JOB } = p
 const exec = promisify(execFile);
 
 const workflow = parse(readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
+/** What every artifact of .release/ keeps: all of it but the source export's unpacked copy, which nothing reads after the export. */
+const KEPT_RELEASE = '.release\n!.release/agentrun-dsl-source/**\n';
 const { jobs } = workflow;
 const needs = job => [jobs[job].needs ?? []].flat();
 const pinned = steps => {
@@ -87,7 +89,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
   // The publish job publishes the very archives and plan the verify job checked.
   const kept = verify.steps.find(step => step.with?.name === 'release-verified');
   assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/);
-  assert.equal(kept.with.path, '.release/');
+  assert.equal(kept.with.path, KEPT_RELEASE, 'all of .release/ but the unpacked source export');
   assert.equal(kept.with['include-hidden-files'], true);
   assert.equal(kept.with['if-no-files-found'], 'error');
   assert.ok(verify.steps.indexOf(kept) > verify.steps.findIndex(step => /^node scripts\/release-preflight\.mjs /.test(step.run ?? '')), 'after the preflight passed');
@@ -171,7 +173,7 @@ test('the server image is built natively per architecture from the start, pushed
   // The image runs the bytes npm serves: the Dockerfile's stage `packed` is replaced by the archives the verify job checked
   // and handed to publish, downloaded outside the checkout (the build's context).
   const verified = jobs.verify.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? '') && step.with.name === 'release-verified');
-  assert.equal(verified.with.path, '.release/', 'verify keeps .release/, its archives under packages/');
+  assert.equal(verified.with.path, KEPT_RELEASE, 'verify keeps .release/, its archives under packages/');
   const taken = image.steps.find(step => /^actions\/download-artifact@/.test(step.uses ?? ''));
   assert.deepEqual(taken.with, { name: 'release-verified', path: '${{ runner.temp }}/release-verified' }, 'the image job takes the verified archives');
   assert.ok(image.steps.indexOf(taken) < image.steps.indexOf(build), 'before it builds');
@@ -546,7 +548,7 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
   assert.deepEqual(job.steps[build].with, { version: '${{ steps.cut.outputs.tag }}', stage: 'pack' });
   const kept = job.steps[upload].with;
   assert.equal(kept.name, `${artifactName('${{ steps.cut.outputs.tree }}')}`, 'release-prebuilt.mjs\'s artifactName');
-  assert.equal(kept.path, '.release');
+  assert.equal(kept.path, KEPT_RELEASE, 'all of .release/ but the unpacked source export');
   assert.equal(kept['include-hidden-files'], true, 'upload-artifact skips a path that starts with a dot otherwise');
   assert.equal(kept['if-no-files-found'], 'error');
   assert.equal(JOB, 'release-archives', 'the job release-prebuilt.mjs waits for, and takes the archives of only as it kept them');
@@ -720,4 +722,33 @@ test('anyone who can dispatch the workflow can release: no actor check; the npm-
   }
   const held = Object.keys(jobs).filter(name => jobs[name].environment !== undefined);
   for (const name of held) assert.equal(jobs[name].environment, 'npm-release', `${name}'s approval is the environment's`);
+});
+
+// export-source.mjs writes the reviewed source twice: unpacked under .release/agentrun-dsl-source/ (about 7,000 files) and as the
+// tarball beside it. Nothing reads the unpacked copy after the export: verify-source.mjs checks the tarball against the export
+// receipt and extracts it into a directory of its own. Every artifact that carries .release/ leaves the copy out, so each upload
+// and download of the archives moves a few dozen files, not thousands; the tarball stays in.
+test('the release artifacts leave out the unpacked source export: after the export only its tarball is read', () => {
+  const uploads = [
+    workflow.jobs.verify.steps.find(step => step.with?.name === 'release-verified'),
+    ...queue.jobs['release-archives'].steps.filter(step => /^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '')),
+  ];
+  assert.equal(uploads.length, 3, 'the verified archives, and the queue\'s archives of each cut');
+  for (const step of uploads) assert.equal(step.with.path, KEPT_RELEASE, step.name);
+  const source = file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  const verifySource = source('scripts/verify-source.mjs');
+  assert.match(verifySource, /assert\.equal\(sourceReceipt\.archive\.path, '\.release\/agentrun-dsl-source\.tar\.gz'\);/, 'verify-source reads the tarball');
+  assert.match(verifySource, /\['-xzf', archive, '--no-same-owner', '--no-same-permissions', '-C', temporary\]/, 'and extracts it into its own directory');
+  assert.doesNotMatch(verifySource, /join\((?:root|release), 'agentrun-dsl-source'\)/, 'never the unpacked copy under .release/');
+  // Nothing else names the unpacked copy: the workflows, the actions and the scripts, but the one that writes it and the one that
+  // checks the tarball (whose entries sit under that name), and the uploads' exclusion line.
+  const files = [
+    ...readdirSync(new URL('../.github/workflows/', import.meta.url)).filter(name => name.endsWith('.yml')).map(name => `.github/workflows/${name}`),
+    ...readdirSync(new URL('../.github/actions/', import.meta.url)).map(name => `.github/actions/${name}/action.yml`),
+    ...readdirSync(new URL('./', import.meta.url)).filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs') && !['export-source.mjs', 'verify-source.mjs'].includes(name)).map(name => `scripts/${name}`),
+  ];
+  for (const file of files) {
+    const text = source(file).split('\n').filter(line => line.trim() !== '!.release/agentrun-dsl-source/**').join('\n');
+    assert.doesNotMatch(text, /agentrun-dsl-source(?!\.tar\.gz)/, `${file} reads no unpacked source export`);
+  }
 });
