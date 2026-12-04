@@ -174,7 +174,7 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   const local = target.provider === OLLAMA_PROVIDER;
   const own = target.provider === "particle" || local ? undefined : translatedWindow(target);
   const window = own === undefined ? {} : { contextWindow: own };
-  const like = target.provider === "particle" ? { ...settings, ...TRANSLATED_THINKING, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? TRANSLATED_THINKING : {}) } : target.reasoning ? { ...sees, ...window, ...TRANSLATED_THINKING } : own === undefined ? undefined : window;
+  const like = target.provider === "particle" ? { ...settings, ...TRANSLATED_THINKING, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? TRANSLATED_THINKING : {}) } : target.reasoning ? { ...sees, ...window, ...TRANSLATED_THINKING } : own === undefined ? undefined : { ...sees, ...window };
   // Where pi-ai sends the translated requests (its model's baseUrl), for the run's trace: none under the faux model.
   const upstreamOrigin = target.provider !== FAUX_PROVIDER && target.baseUrl ? { upstreamOrigin: target.baseUrl } : {};
   return { ...route, ...window, ...heldOn(), ...(like ? { like } : {}), ...(local ? { local: true } : {}), ...upstreamOrigin, provider: { api: "anthropic-messages", origin: ROUTE_ORIGIN, credential: () => "model-route" }, fetch: messagesFetch(models as unknown as PiModels, target, redact ?? secretRedactor(runnerSecrets(env)), upstream, env) };

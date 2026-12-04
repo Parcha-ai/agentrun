@@ -42,6 +42,12 @@ test("the translated route names the model's window: gpt-6.1 and gpt-6.2 under t
   }
 });
 
+test("a model that does not reason keeps what it takes as input beside its window: a text-only model is still sent the image placeholder", async () => {
+  const route = await routeOf("openrouter/meta-llama/llama-3.3-70b-instruct", ENV, "default", PI_WIRES);
+  assert.equal(route.like?.reasoning, undefined, "it does not reason: no thinking is asked of it");
+  assert.deepEqual(route.like, { input: ["text"], contextWindow: 128_000 });
+});
+
 /** One pi run on OpenRouter's `model` with `input`: the run's row, every request OpenRouter took, and the run's journal. */
 async function runOn(t, model, input) {
   const gateway = await startFauxGateway({ text: "Done.", usage: { input: 10, output: 2 } });
