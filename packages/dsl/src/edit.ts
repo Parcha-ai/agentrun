@@ -760,7 +760,7 @@ const namesUsed = (doc: Json, entries: Entry[], scope: string, self?: Entry): Se
 /** A name no name in `used` has, added to it: `base` itself when free, else its stem with the smallest `_<n>` from 2. */
 const fresh = (base: string, used: Set<string>): string => {
   const stem = base.replace(/_\d+$/, "") || "node";
-  if (!used.has(stem) && stem === base && !RESERVED_KEYS.has(stem)) { used.add(stem); return stem; }
+  if (!used.has(stem) && stem === base && !RESERVED_KEYS.has(stem) && !isPrototypeName(stem)) { used.add(stem); return stem; }
   for (let n = 2; ; n += 1) {
     const name = `${stem}_${n}`;
     if (!used.has(name)) { used.add(name); return name; }
@@ -1277,10 +1277,11 @@ export function freshName(doc: WorkflowDocument, base: string): string {
   const before = documentOf(doc);
   if (typeof base !== "string" || !KEY_NAME.test(base)) throw new EditError("NAME_INVALID", "", `a name takes letters, digits and "_" only: ${JSON.stringify(base)}`);
   const entries = entriesOf(before);
-  const used = new Set<string>([...Object.getOwnPropertyNames(Object.prototype), "prototype"]);
+  const used = new Set<string>();
   for (const scope of new Set(["", ...entries.map((entry) => entry.scope)])) for (const name of namesUsed(before, entries, scope)) used.add(name);
-  // `base` itself when free, numbered or not; `fresh` alone numbers a numbered base from its stem even when it is free.
-  if (!used.has(base) && !RESERVED_KEYS.has(base)) return base;
+  // `base` itself when free, numbered or not, and no reserved name (vocabulary.ts isPrototypeName, the validator's rule);
+  // `fresh` alone numbers a numbered base from its stem even when it is free.
+  if (!used.has(base) && !RESERVED_KEYS.has(base) && !isPrototypeName(base)) return base;
   return fresh(base, used);
 }
 
