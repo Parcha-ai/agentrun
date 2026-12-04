@@ -1,15 +1,16 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a person's own agent CLI attached to a pane's live agent session.
 //
 // A run started with `pane: "codex"` runs a Codex session on its runner (runner/pane-loop.ts, runner/codex-attach.ts):
-// `codex app-server` headless, its commands in a sandbox. The session listens on an ephemeral port of the runner
+// `codex app-server` headless, its commands in a sandbox; one started with `pane: "pi"`, a pi session
+// (runner/pi-attach.ts): `pi --mode rpc`, its tools in a sandbox. The session listens on an ephemeral port of the runner
 // (loopback, or the runner's live host when it is on another host than its server, live-reach.ts) behind a capability
 // token minted on the runner, which hands the port and the token over in the store under the run's claim
 // (store.agentAttaches, the token sealed), as a live viewer is handed over (browser-live.ts). The server reads the row for
-// GET /v2/runs/{id}/attach/codex, a WebSocket on the owner's bearer, and proxies the person's socket to the session with
+// GET /v2/runs/{id}/attach/<cli>, a WebSocket on the owner's bearer, and proxies the person's socket to the session with
 // the session's token in place of the bearer: the person's CLI never holds the session's token, and the session never
 // sees the person's key. A pane parked while nothing used it is woken by the attach, which waits for its hand-over.
 //
-// What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC), unread: the server checks who dials and
+// What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
 import type { IncomingMessage } from "node:http";
 import { connect } from "node:net";

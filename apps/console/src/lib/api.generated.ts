@@ -1260,7 +1260,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    pane?: "codex";
+    pane?: "codex" | "pi";
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1310,7 +1310,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    pane?: "codex";
+    pane?: "codex" | "pi";
   };
   RunError: {
     code: components["RunErrorCode"];
