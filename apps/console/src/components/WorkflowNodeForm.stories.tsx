@@ -25,11 +25,12 @@ const served: NodeFormOptions = {
     models: { fast: "anthropic/claude-haiku-5-5", default: "anthropic/claude-sonnet-5-5", strong: "anthropic/claude-opus-5-5" },
     tools: [
       { name: "web_fetch", available: true, summary: "Fetch a page.", blurb: "Reads a web page.", calls: true },
+      { name: "web_search", available: true, summary: "Search the web.", blurb: "Searches the web.", calls: true },
       { name: "pdf_pages", available: true, summary: "Draw a PDF's pages.", calls: true },
       { name: "llm", available: false, reason: "Needs a model key.", summary: "Ask a model.", calls: true },
     ],
     workflows: {
-      node_tools: ["read", "web_fetch"],
+      node_tools: ["web_fetch", "web_search"],
       decisions: { providers: [{ id: "jev", available: true }, { id: "parallel", available: false, reason: "Needs PARALLEL_API_KEY, or a Jev OpenRouter key." }, { id: "openrouter", available: true }] },
     },
   },

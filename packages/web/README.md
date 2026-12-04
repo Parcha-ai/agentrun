@@ -92,6 +92,6 @@ Every call returns its `answer` (what the model reads) and a `receipt` (what hap
 - The tools' descriptions and JSON Schemas for a model: `WEB_SEARCH_DESCRIPTION`, `WEB_SEARCH_PARAMETERS`,
   `WEB_FETCH_DESCRIPTION`, `WEB_FETCH_PARAMETERS`.
 
-Each `WebConfig` field is documented where it is declared (`dist/web.d.ts`). The package entry also exports the
-pieces `createWeb` is built from, and the bounds and helpers AgentRun's server uses. A caller of `createWeb` needs
-none of them.
+Each `WebConfig` field is documented where it is declared (`dist/web.d.ts`). The package entry holds what a caller of
+`createWeb` names. The pieces `createWeb` is built from, and the bounds, prices and helpers AgentRun's server uses, are
+in `@parcha/agentrun-web/server`; a caller of `createWeb` needs none of them.

@@ -25,7 +25,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { fillerTools, MAX_RESTARTS, suiteTools } = await import("../dist/runner/conformance/harness.js");
 const { deniedText } = await import("../dist/refusal-words.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(async () => {

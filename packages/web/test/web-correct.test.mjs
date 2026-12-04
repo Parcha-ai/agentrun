@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { snippetOf } from "../dist/search.js";
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 import fakeExa, { resetFauxExa } from "./fixtures/faux-exa.mjs";
@@ -51,7 +51,7 @@ test("a backend answering no results passes the call to the next: keyless Firecr
   resetFauxExa();
   const fc = await firecrawlServer(t, (name) => (name === "firecrawl_search" ? noHits() : undefined));
   const w = web.createWeb({ order: { search: ["firecrawl-keyless", "exa-keyless"], fetch: [] }, endpoints: { "firecrawl-keyless": fc.url }, send: { "exa-keyless": fakeExa }, now: () => START });
-  const { answer, receipt } = await w.search("widgets");
+  const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.equal(answer.provider, "exa-keyless", "Exa's results answer");
   assert.ok(answer.results.length > 0);
   assert.deepEqual(turns(receipt), [["firecrawl-keyless", "empty"], ["exa-keyless", "ok"]], "the receipt says Firecrawl answered none");
@@ -63,7 +63,7 @@ test("every backend answering no results or failing: the first empty answer is t
   resetFauxExa();
   const fc = await firecrawlServer(t, (name) => (name === "firecrawl_search" ? noHits() : undefined));
   const w = web.createWeb({ order: { search: ["firecrawl-keyless", "exa-keyless"], fetch: [] }, endpoints: { "firecrawl-keyless": fc.url }, send: { "exa-keyless": exaSaying(UNREADABLE_TEXT) }, now: () => START });
-  const { answer, receipt } = await w.search("widgets");
+  const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.deepEqual(answer, { provider: "firecrawl-keyless", objective: "widgets", queries: ["widgets"], results: [] });
   assert.deepEqual(turns(receipt), [["firecrawl-keyless", "empty"], ["exa-keyless", "error"]]);
   assert.equal(receipt.tries[1].failure?.code, "UNREADABLE");
@@ -76,7 +76,7 @@ test("a paid search answering no results stays booked when the next backend answ
   const empty = async (url, init) => (new URL(String(url)).pathname === "/v1/search" ? new Response(JSON.stringify({ search_id: "s-empty", results: [] }), { status: 200, headers: { "content-type": "application/json" } }) : fakeParallel(url, init));
   const fees = [];
   const w = web.createWeb({ order: { search: ["parallel", "exa-keyless"], fetch: [] }, keys: { parallel: CANARY }, send: { parallel: empty, "exa-keyless": fakeExa }, pay: async (fee, send) => (fees.push(fee), send()), now: () => START });
-  const { answer, receipt } = await w.search("widgets");
+  const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.equal(answer.provider, "exa-keyless");
   assert.deepEqual(turns(receipt), [["parallel", "empty"], ["exa-keyless", "ok"]]);
   assert.equal(fees.length, 1);
@@ -87,7 +87,7 @@ test("a native search answering its own text with no results answers: it is not 
   const native = async () => ({ answer: { provider: "native", query: "q", results: [], text: "The answer is forty-two." } });
   let asked = 0;
   const w = web.createWeb({ order: { search: ["native", "exa-keyless"], fetch: [] }, native, send: { "exa-keyless": async () => (asked++, new Response("", { status: 500 })) }, now: () => START });
-  const { answer, receipt } = await w.search("widgets");
+  const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.equal(answer.text, "The answer is forty-two.");
   assert.deepEqual(turns(receipt), [["native", "ok"]]);
   assert.equal(asked, 0);
@@ -129,7 +129,7 @@ test("a search's receipt keeps the fees of its own call: a sift stopped by the c
   };
   const native = async () => ({ answer: { provider: "native", query: "q", results: [{ url: "https://native.example/1", title: "Native", snippet: "found natively" }] } });
   const w = web.createWeb({ order: { search: ["native"], fetch: [] }, native, judge: { decider }, pay: async (_fee, send) => send(), now: () => START });
-  const { receipt } = await w.search("widgets", { signal: controller.signal });
+  const { receipt } = await w.search({ objective: "widgets" }, { signal: controller.signal });
   assert.deepEqual(receipt.cost, { usd: 0, lines: [] });
   release();
   await paid;

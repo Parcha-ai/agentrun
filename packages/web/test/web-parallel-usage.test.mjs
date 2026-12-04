@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 
 const PUBLIC = "http://public.example/report.pdf";
@@ -91,7 +91,7 @@ test("an extract that answers 5xx is charged the hold, and a search the list pri
   await failing.w.fetch(PUBLIC);
   assert.deepEqual(failing.booked, [{ name: "Parallel's extract", hold: LIST, usd: LIST }]);
   const searched = parallelWeb((path) => (path === "/v1/search" ? json({ search_id: "s", results: [{ url: "https://a.example/", title: "A", excerpts: ["A's text."] }], usage: [] }) : json({}, 404)));
-  await searched.w.search("widgets");
+  await searched.w.search({ objective: "widgets" });
   assert.equal(searched.booked.length, 1);
   assert.equal(searched.booked[0].name, "Parallel's search");
   assert.equal(searched.booked[0].usd, searched.booked[0].hold, "a search is charged its fee");
