@@ -1,0 +1,434 @@
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1, a run started with `pane: "pi"`, pane-loop.ts): a pane's live pi
+// session, for a person's TUI (`agentrun pi`) to attach to through the server (agent-attach.ts). Codex's pane
+// (codex-attach.ts) in pi's terms.
+//
+// Three places: the TUI on the person's machine is a client alone, which draws the session with pi's own components;
+// the agent loop is `pi --mode rpc`, the pinned pi of this package, in the runner's process tree; every tool call runs
+// in the agent's sandbox, never here. pi runs with one extension, this package's (pi-pane-extension.ts): its read, write,
+// edit and bash are pi's own tools given remote operations, and each operation (a file's probe, read or write, a
+// command, a person's `!command`) is sent to the session's tool bridge here, which runs it in the sandbox as one program
+// over the computer protocol's process calls (pi-box.ts). No other extension, package, skill, prompt template, context
+// file or project file loads, and pi's own tools are off (--no-builtin-tools), so nothing of pi's reads or runs anything
+// on the runner. Its one MCP server is the pane's (pane-mcp.ts: web_search, web_fetch, push_branch, open_pull_request), named in
+// its agent folder's mcp.json and reached by pi's own MCP client on loopback, its tools offered to the model directly.
+//
+// The sandbox is the pane loop's (makeBox: the claim's computer, computerForClaim, its workspace mounted at /workspace),
+// shared as Codex's is (sharedBox): got when a tool call first needs it, and let go once nothing has been asked of it for
+// a while. Nothing of the session lives in it: pi's session files are in its agent folder on the runner (`agentDir`, kept
+// by the pane across claims), the agent's files in its workspace.
+//
+// Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, under the policy a
+// native pi run's wire takes: adapters/pi.ts policyFor), admitted and booked by the pane's booking (`hooks`). pi's
+// models.json names the proxy as its one provider, with the proxy's key from pi's environment: pi holds no provider
+// credential.
+//
+// pi's RPC stream (LF-delimited JSON on its stdin and stdout) is relayed by a front on an ephemeral port behind a
+// capability token minted here (32 random bytes), handed over sealed under the run's claim (`hand`): every frame a
+// client sends goes to pi's stdin, every line pi writes goes to every client. The bridge's token sits in this process's
+// private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer, type WebSocket } from "ws";
+import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import type { AttachHandover } from "../agent-attach.js";
+import { PI_CLI } from "../attach-clis.js";
+import { sessionModel, type SessionLike } from "../port-models.js";
+import { activityClock, type ActivityClock } from "./activity-clock.js";
+import { BOX_CWD, BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
+import type { ModelRoute } from "./model-route.js";
+import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
+import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
+
+/** The tools the session's pi offers its model: pi's own four, every one run in the sandbox through the bridge. */
+export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
+
+/** The name pi gives an MCP server's tool (its mcp.md: `mcp__<server>__<tool>`, each character but a letter, digit or
+ *  `_` made `_`). */
+export const piMcpToolName = (server: string, tool: string) => `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
+
+/** The provider pi's models.json names the run's model under. */
+export const PI_PROVIDER = "agentrun";
+
+/** The extension a pane's pi runs with: this package's own, beside this file. */
+export const PI_PANE_EXTENSION = fileURLToPath(new URL("./pi-pane-extension.js", import.meta.url));
+
+export type PiAttachOptions = {
+  readonly runId: string;
+  /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool call needs one and the session has
+   *  none (the pane loop's makeBox, Codex's too). */
+  readonly makeBox: () => Promise<CodexBox>;
+  /** pi's agent folder (PI_CODING_AGENT_DIR): its session files under sessions/, kept by the caller. Its models.json and
+   *  settings.json are written fresh here. Never removed here. */
+  readonly agentDir: string;
+  /** The session file under agentDir/sessions to go on with (the last one the journal holds); none, a new session. */
+  readonly session?: string;
+  /** A private folder of this claim's: the bridge's token, pi's HOME. Removed at the stop. */
+  readonly dir: string;
+  /** The run's model route (model-route.ts), as a native pi run reaches it. */
+  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch"> & { readonly like?: SessionLike };
+  /** The pane's booking of each model request. */
+  readonly hooks: ModelProxyHooks;
+  /** The run's effort (low, medium, high): pi's thinking level at the start of a new session. */
+  readonly effort?: string;
+  /** What the model is told beside pi's own system prompt (the agent's repository, as found or made: agent-repo.ts). */
+  readonly instructions?: string;
+  /** The pane's MCP server (pane-mcp.ts): its URL, the bearer token pi sends it (from pi's environment, never in a file),
+   *  its tools' names, and how long pi waits on a call. */
+  readonly mcp?: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number };
+  /** Where the front listens: the runner's live bind and host when it is on another host than its server. */
+  readonly live?: { readonly host: string; readonly bind: string };
+  readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
+  /** The session's activity clock, shared with the caller's own uses (its model requests): a tool call in the sandbox is
+   *  work, a TUI connected an attach. Default: a clock of its own. */
+  readonly clock?: ActivityClock;
+  readonly boxIdleMs?: number;
+  /** The PATH pi runs with. */
+  readonly path?: string;
+  readonly redact?: (text: string) => string;
+  readonly log?: (line: string) => void;
+  /** For tests: pi's CLI script (else the pinned pi's, this package's dependency). */
+  readonly binary?: string;
+  /** For tests: the policy (else a native pi run's on the route's wire). */
+  readonly policy?: ProviderPolicy;
+};
+
+export type PiAttach = { stop(): Promise<void>; readonly ended: Promise<string> };
+
+/** The most of pi's own stderr lines a session puts in the run's log. */
+const LOGGED = 200;
+/** How long pi has to answer its first command. */
+const START_MS = 60_000;
+/** The prefix of the ids of the commands this process sends pi itself: their answers go to no client. */
+const OWN = "agentrun-pane-";
+/** The methods of pi's extension_ui_request that are a dialog pi waits on an answer to. */
+const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
+
+/** The pinned pi's CLI: the bundle of this package's pi-coding-agent. */
+function pinnedPi(): string {
+  return join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
+}
+
+/** Whether `header` is `Bearer <token>`, compared in constant time. */
+function bearerIs(header: unknown, token: string): boolean {
+  const given = Buffer.from(typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : "");
+  const want = Buffer.from(token);
+  return given.length === want.length && timingSafeEqual(given, want);
+}
+
+/** pi's models.json: the run's model as its one model, under PI_PROVIDER at the proxy, its key from `keyEnv`. */
+export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyEnv: string): unknown {
+  const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, ...(route.like ? { like: route.like } : {}), reasoning: route.like?.reasoning ?? false }) as unknown as Record<string, unknown>;
+  const pick = (keys: readonly string[]) => Object.fromEntries(keys.filter((key) => model[key] !== undefined).map((key) => [key, model[key]]));
+  return {
+    providers: {
+      [PI_PROVIDER]: {
+        api: route.provider.api,
+        baseUrl: model.baseUrl,
+        apiKey: `$${keyEnv}`,
+        // The proxy knows a request by `authorization: Bearer <key>`; pi's Anthropic client sends its key as x-api-key.
+        ...(route.provider.api === "anthropic-messages" ? { authHeader: true } : {}),
+        models: [{ ...pick(["id", "name", "reasoning", "thinkingLevelMap", "input", "inputLimits", "cost", "contextWindow", "maxTokens", "compat"]) }],
+      },
+    },
+  };
+}
+
+/** One call of the bridge's: the request's JSON body, its answer streamed back as JSON lines (`{output}`, base64 bytes as
+ *  they come, then `{done}` or `{failed, code?}`, a file's failure keeping Node's code), the sandbox busy and the pane in
+ *  use until it ends; a client gone aborts it. */
+async function bridgeRequest(req: IncomingMessage, res: ServerResponse, run: (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>): Promise<void> {
+  let text = "";
+  for await (const chunk of req) text += chunk;
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+    if (body === null || typeof body !== "object" || Array.isArray(body)) throw new Error("not an object");
+  } catch {
+    return void res.writeHead(400).end("a JSON object");
+  }
+  const aborted = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) aborted.abort(new Error("the tool call's client went")); });
+  res.writeHead(200, { "content-type": "application/x-ndjson" });
+  const send = (value: unknown) => { if (!res.destroyed) res.write(`${JSON.stringify(value)}\n`); };
+  try {
+    send({ done: (await run(body, (data) => send({ output: data.toString("base64") }), aborted.signal)) ?? {} });
+  } catch (error) {
+    const code = (error as { code?: unknown })?.code;
+    send({ failed: (error as Error)?.message ?? String(error), ...(typeof code === "string" ? { code } : {}) });
+  }
+  res.end();
+}
+
+/** Starts the pane's pi session: the bridge, the run's model proxy, pi over `agentDir`, the front, then the hand-over.
+ *  No sandbox is made until a tool call needs one. A failure at any step leaves nothing running and throws. */
+export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
+  const { log } = opts;
+  const redact = opts.redact ?? ((text: string) => text);
+  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const stops: (() => Promise<void>)[] = [];
+  const stopAll = async () => {
+    for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
+  };
+  let stopped: Promise<void> | undefined;
+  let stopping = false;
+  const stopOnce = () => (stopped ??= (async () => {
+    stopping = true;
+    await stopAll();
+    log?.("pi-attach: stopped");
+  })());
+  try {
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
+    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+
+    // The session's sandbox, got when a tool call first needs one.
+    // Let go on the session's one clock, as Codex's is: never while a tool call or a model turn runs.
+    const clock = opts.clock ?? activityClock();
+    const box = sharedBox<CodexBox>(() => opts.makeBox(), opts.boxIdleMs ?? BOX_IDLE_MS, clock, log && ((line) => log(`pi-attach: ${line}`)));
+    stops.push(() => box.drop("the session stopped"));
+    /** `work` on the sandbox's client, work on the session's clock while it runs. */
+    const inBox = async <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => {
+      clock.work.start();
+      try {
+        return await work((await box.get(() => undefined)).client);
+      } finally {
+        clock.work.end(Date.now());
+      }
+    };
+
+    // The bridge: pi's tool operations, on loopback behind their own token (pi is this process's child). Each path's
+    // body names a path in the sandbox (absolute, as pi's tools resolve it in /workspace) or a command.
+    const bridgeToken = randomBytes(32).toString("base64url");
+    const bridgeTokenFile = join(opts.dir, "bridge-token");
+    await writeFile(bridgeTokenFile, bridgeToken, { mode: 0o600 });
+    const pathOf = (body: Record<string, unknown>) => {
+      if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
+      return body.path;
+    };
+    const operations: Record<string, (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>> = {
+      "/probe": (body, _output, signal) => inBox(async (client) => {
+        const got = await boxProbe(client, pathOf(body), signal);
+        return { readable: got.readable, writable: got.writable, head: got.head.toString("base64") };
+      }),
+      "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), output, signal)),
+      "/write": (body, _output, signal) => inBox(async (client) => {
+        if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
+        await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
+      }),
+      "/exec": (body, output, signal) => inBox(async (client) => {
+        if (typeof body.command !== "string") throw new Error("exec takes a command");
+        const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
+        return { exitCode: await boxExec(client, body.command, cwd, output, signal) };
+      }),
+    };
+    const bridge = createServer((req, res) => {
+      if (req.method !== "POST" || !bearerIs(req.headers.authorization, bridgeToken)) return void res.writeHead(req.method !== "POST" ? 405 : 401).end();
+      const operation = operations[req.url ?? ""];
+      if (!operation) return void res.writeHead(404).end();
+      return void bridgeRequest(req, res, operation);
+    });
+    await new Promise<void>((resolve, reject) => bridge.once("error", reject).listen(0, "127.0.0.1", () => resolve()));
+    stops.push(() => new Promise<void>((resolve) => { bridge.closeAllConnections(); bridge.close(() => resolve()); }));
+    const bridgePort = (bridge.address() as AddressInfo).port;
+
+    // The run's model proxy: the pane's booking admits and books each request, under the policy that admits the tools
+    // the session offers (pi's four, and the pane's MCP server's by pi's names for them).
+    const { policyFor } = await import("./adapters/pi.js");
+    const offered = [...PI_PANE_TOOLS, ...(opts.mcp?.tools ?? []).map((tool) => piMcpToolName(opts.mcp!.name, tool))];
+    const proxyKey = randomBytes(32).toString("base64url");
+    const proxy = await startModelProxy(
+      {
+        policy: opts.policy ?? (await policyFor(opts.route.provider, opts.route.model, offered)),
+        hooks: opts.hooks,
+        model: opts.route.model,
+        origin: opts.route.provider.origin,
+        credential: async () => (await opts.route.provider.credential()) ?? "",
+        ...(opts.route.provider.refused ? { credentialRefused: opts.route.provider.refused } : {}),
+        ...(opts.route.price ? { price: opts.route.price as never } : {}),
+        ...(opts.route.fetch ? { fetch: opts.route.fetch } : {}),
+        ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
+        redact,
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`pi-attach model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+      },
+      proxyKey,
+    );
+    stops.push(() => proxy.close());
+
+    // pi's agent folder: its models and settings written fresh at each start (the proxy is this claim's), its sessions
+    // as the caller left them.
+    const keyEnv = "AGENTRUN_PANE_MODEL_KEY";
+    const sessions = join(opts.agentDir, "sessions");
+    await mkdir(sessions, { recursive: true, mode: 0o700 });
+    await writeFile(join(opts.agentDir, "models.json"), JSON.stringify(piModels(opts.route, proxy.url, keyEnv), null, 2), { mode: 0o600 });
+    await writeFile(join(opts.agentDir, "settings.json"), JSON.stringify({ defaultProvider: PI_PROVIDER, defaultModel: opts.route.model, ...(opts.effort ? { defaultThinkingLevel: opts.effort } : {}), enableInstallTelemetry: false, quietStartup: true }, null, 2), { mode: 0o600 });
+    // Its MCP servers: the pane's alone, its tools declared to the model as pi's own are (`direct`), its token from pi's
+    // environment. Written fresh, or removed, at each start: the server is this claim's.
+    const mcpTokenEnv = PANE_MCP_TOKEN_ENV;
+    const mcpConfig = join(opts.agentDir, "mcp.json");
+    if (opts.mcp) {
+      const server = { url: opts.mcp.url, headers: { Authorization: `Bearer \${${mcpTokenEnv}}` }, exposure: "direct", ...(opts.mcp.timeoutSec ? { timeout: opts.mcp.timeoutSec } : {}) };
+      await writeFile(mcpConfig, JSON.stringify({ mcpServers: { [opts.mcp.name]: server } }, null, 2), { mode: 0o600 });
+    } else await rm(mcpConfig, { force: true });
+    const work = join(opts.dir, "work");
+    await mkdir(work, { recursive: true, mode: 0o700 });
+    const instructions = join(opts.dir, "instructions.md");
+    if (opts.instructions) await writeFile(instructions, opts.instructions, { mode: 0o600 });
+
+    const binary = opts.binary ?? pinnedPi();
+    const args = [
+      binary, "--mode", "rpc",
+      // Only this package's extension; nothing pi would find on the runner (extensions, packages, skills, prompt
+      // templates, themes, context files, a project's files), none of pi's own tools, and MCP servers only as its agent
+      // folder names them (above), or none. -ne turns pi's built-in MCP support off with every other extension: it is
+      // named again when the pane has its server.
+      "-ne", "-e", PI_PANE_EXTENSION, ...(opts.mcp ? ["-e", "builtin:mcp"] : ["--no-mcp"]), "--no-skills", "-np", "--no-themes", "-nc", "-na", "--no-builtin-tools", "--offline",
+      ...(opts.instructions ? ["--append-system-prompt", instructions] : []),
+      "--session-dir", sessions,
+      ...(opts.session ? ["--session", opts.session] : []),
+    ];
+    // Its working directory is `/`, on every runner: pi keeps it in each session file and, at a resume, runs the session
+    // in it again, refusing one that is gone (a claim's own folder is, at the next claim, or on another runner). No tool
+    // of pi's runs here, and nothing pi would read from it loads (above); the model is told /workspace
+    // (pi-pane-extension.ts).
+    const pi: ChildProcess = spawn(process.execPath, args, {
+      cwd: "/",
+      env: {
+        PATH: opts.path ?? "/usr/bin:/bin", HOME: work, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
+        [keyEnv]: proxyKey, AGENTRUN_PANE_BRIDGE: `http://127.0.0.1:${bridgePort}`, AGENTRUN_PANE_BRIDGE_TOKEN_FILE: bridgeTokenFile,
+        ...(opts.mcp ? { [mcpTokenEnv]: opts.mcp.token } : {}),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    stops.push(async () => {
+      if (pi.exitCode !== null || pi.signalCode !== null) return;
+      const gone = new Promise<void>((resolve) => pi.once("exit", () => resolve()));
+      // pi's RPC mode ends when its input does; TERM, then KILL, if it doesn't.
+      pi.stdin?.end();
+      const term = setTimeout(() => pi.kill("SIGTERM"), 3_000);
+      const kill = setTimeout(() => pi.kill("SIGKILL"), 6_000);
+      await gone;
+      clearTimeout(term);
+      clearTimeout(kill);
+    });
+    pi.stdin!.on("error", () => undefined);
+    let tail = "";
+    const exited = new Promise<string>((resolve) => pi.once("exit", (code, signal) => resolve(`pi exited (${code ?? signal}): ${redact(tail.slice(-600))}`)));
+    const ended = exited.then((why) => (stopping ? new Promise<string>(() => undefined) : why));
+
+    // Its stderr in the run's log, redacted, at most LOGGED lines.
+    let logged = 0;
+    let partial = "";
+    pi.stderr!.on("data", (d: Buffer) => {
+      tail = (tail + d.toString()).slice(-4000);
+      const lines = (partial + d.toString()).split("\n");
+      partial = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim() || logged >= LOGGED) continue;
+        logged += 1;
+        log?.(`pi-attach pi: ${redact(line).slice(0, 600)}${logged === LOGGED ? " (no more of its lines are kept)" : ""}`);
+      }
+    });
+
+    // pi's stdout, line by line (LF alone: a JSON string may hold U+2028), to every client; its answers to this
+    // process's own commands to their waiter. A dialog pi waits on (an extension's select, confirm, input or editor) is
+    // kept until a client answers it, and sent again to each client that attaches meanwhile: pi asks once, and a
+    // person who was away, or whose TUI went, still has it to answer.
+    const clients = new Set<WebSocket>();
+    const waiting = new Map<string, (line: Record<string, unknown>) => void>();
+    const asking = new Map<string, string>();
+    let out = "";
+    pi.stdout!.on("data", (d: Buffer) => {
+      out += d.toString("utf8");
+      let at: number;
+      while ((at = out.indexOf("\n")) >= 0) {
+        const line = out.slice(0, at).replace(/\r$/, "");
+        out = out.slice(at + 1);
+        if (!line) continue;
+        if (line.includes('"extension_ui_request"')) {
+          const request = JSON.parse(line) as { type?: unknown; id?: unknown; method?: unknown };
+          if (request.type === "extension_ui_request" && typeof request.id === "string" && DIALOGS.has(request.method as string)) asking.set(request.id, line);
+        }
+        if (line.includes(`"${OWN}`)) {
+          const message = JSON.parse(line) as Record<string, unknown>;
+          const waiter = typeof message.id === "string" ? waiting.get(message.id) : undefined;
+          if (waiter) {
+            waiting.delete(message.id as string);
+            waiter(message);
+            continue;
+          }
+        }
+        for (const client of clients) if (client.readyState === client.OPEN) client.send(line);
+      }
+    });
+    const ask = (command: Record<string, unknown>, ms: number) => new Promise<Record<string, unknown>>((resolve, reject) => {
+      const id = `${OWN}${randomBytes(6).toString("hex")}`;
+      const timer = setTimeout(() => (waiting.delete(id), reject(new Error(`pi did not answer in ${ms / 1000} s: ${redact(tail.slice(-600))}`))), ms);
+      waiting.set(id, (line) => (clearTimeout(timer), resolve(line)));
+      void exited.then((why) => (clearTimeout(timer), reject(new Error(why))));
+      pi.stdin!.write(`${JSON.stringify({ ...command, id })}\n`);
+    });
+    // pi is up when it answers: its session, model and extension loaded.
+    const state = await ask({ type: "get_state" }, START_MS);
+    if (state.success !== true) throw new Error(`pi's first answer was a failure: ${redact(JSON.stringify(state).slice(0, 400))}`);
+    const said = state.data as { model?: { id?: string }; sessionFile?: string } | undefined;
+    log?.(`pi-attach: pi up on ${said?.model?.id ?? "no model"}${opts.session ? ", its session restored" : ""}`);
+
+    // The front: a WebSocket per client, behind the session's capability token.
+    const token = randomBytes(32).toString("base64url");
+    const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 << 20 });
+    const front = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
+    front.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+      if (!bearerIs(req.headers.authorization, token)) return void socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      wss.handleUpgrade(req, socket, head, (client) => {
+        clients.add(client);
+        for (const line of asking.values()) client.send(line);
+        clock.attach.start();
+        let gone = false;
+        const close = () => {
+          if (gone) return;
+          gone = true;
+          clients.delete(client);
+          clock.attach.end(Date.now());
+        };
+        client.on("close", close).on("error", close);
+        client.on("message", (data, binary) => {
+          if (binary) return;
+          // One command a frame, written as one line: whatever it held, re-serialised, so no frame can split into two.
+          let command: unknown;
+          try {
+            command = JSON.parse(data.toString());
+          } catch {
+            return;
+          }
+          if (command === null || typeof command !== "object" || Array.isArray(command)) return;
+          const { id, type } = command as { id?: unknown; type?: unknown };
+          if (typeof id === "string" && id.startsWith(OWN)) return;
+          if (type === "extension_ui_response" && typeof id === "string") asking.delete(id);
+          pi.stdin!.write(`${JSON.stringify(command)}\n`);
+        });
+      });
+    });
+    const bind = opts.live?.bind ?? "127.0.0.1";
+    await new Promise<void>((resolve, reject) => front.once("error", reject).listen(0, bind, () => resolve()));
+    stops.push(async () => {
+      for (const client of clients) client.terminate();
+      front.closeAllConnections();
+      await new Promise<void>((resolve) => front.close(() => resolve()));
+    });
+    const port = (front.address() as AddressInfo).port;
+
+    const handed = await opts.hand.put({ cli: PI_CLI, port, token, ...(opts.live ? { host: opts.live.host } : {}) });
+    if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
+    stops.push(() => opts.hand.drop());
+    log?.(`pi-attach: pi session for run ${opts.runId} on port ${port}`);
+    return { stop: stopOnce, ended };
+  } catch (error) {
+    await stopAll();
+    throw error;
+  }
+}

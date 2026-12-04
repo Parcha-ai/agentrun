@@ -186,17 +186,17 @@ type Held = { readonly client: ComputerClient; readonly codex: string };
  *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again.
  *  A need that comes while the last sandbox is being let go waits for that release before a new one is made: both would
  *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused. */
-export type SharedBox = {
-  get(gone: () => void): Promise<Held>;
+export type SharedBox<H = Held> = {
+  get(gone: () => void): Promise<H>;
   /** Lets the sandbox go. `only`: only while that one is the current one (a loss found on one already let go drops
    *  nothing). */
-  drop(why: string, only?: Held): Promise<void>;
+  drop(why: string, only?: H): Promise<void>;
 };
 
-export function sharedBox(make: () => Promise<Held & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox {
-  let current: Promise<Held & { release(): Promise<void> }> | undefined;
+export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox<H> {
+  let current: Promise<H & { release(): Promise<void> }> | undefined;
   // The current one once it is made.
-  let settled: Held | undefined;
+  let settled: H | undefined;
   // The last sandbox's release while it runs: the next make waits for it, whatever it answers.
   let releasing: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -213,7 +213,7 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
     clearTimeout(timer);
     timer = undefined;
   });
-  const box: SharedBox = {
+  const box: SharedBox<H> = {
     get(gone) {
       if (!current) {
         const before = releasing;
@@ -241,8 +241,8 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
       if (!was) return;
       const made = await was.catch(() => undefined);
       if (!made) return;
-      log?.(`codex-attach: the sandbox goes (${why})`);
-      const release = made.release().catch((error: unknown) => log?.(`codex-attach: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      log?.(`the sandbox goes (${why})`);
+      const release = made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
       releasing = release;
       await release;
       if (releasing === release) releasing = undefined;
@@ -508,7 +508,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         await made.release().catch(() => undefined);
         throw error;
       }
-    }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, log);
+    }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, log && ((line) => log(`codex-attach: ${line}`)));
     stops.push(() => box.drop("the session stopped"));
 
     // The bridge: Codex's only environment, on loopback (app-server is this process's child).

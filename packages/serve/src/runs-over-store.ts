@@ -22,7 +22,7 @@ import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { heldRefused, holdOf } from "./computer-held.js";
-import { paneOf } from "./attach-clis.js";
+import { paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
@@ -219,7 +219,7 @@ export async function message(
   if (isObject(launchBody) && launchBody.cli_learning) throw new ApiError("not_continuable", "Continue in the original CLI session.");
   if (isObject(launchBody) && launchBody.sdk) throw new ApiError("not_continuable", "Backend SDK runs are single-task sessions. Start a new SDK call for another task.");
   if (nativeOf(launchBody)) throw new ApiError("input_invalid", "Native jobs do not support in-session steering or follow-up messages. Start a new native run.");
-  if (isObject(launchBody) && launchBody.pane !== undefined) throw new ApiError("not_continuable", "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`.");
+  if (isObject(launchBody) && launchBody.pane !== undefined) throw new ApiError("not_continuable", paneMessageRefusal(launchBody.pane));
   // A held run its model kept from running at its create never runs its agent: a message would be its first turn (taken at
   // a start, or opening it again once it ended), so it is refused as its start is (computer-held.ts).
   const heldModel = readLaunchBody(launchBody)?.hold?.refused;
@@ -800,10 +800,15 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // commit keeps its name).
     if (named && (await store.runs.get(runId).then((row) => row === undefined, () => false))) await named.undo().catch(() => undefined);
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
-    // EXPERIMENTAL: the agent has a pane that has not ended. A pane start answers it, as it is now: an agent has one.
+    // EXPERIMENTAL: the agent has a pane that has not ended. A pane start answers it, as it is now: an agent has one. A
+    // start of a pane of another CLI is refused: the live one is not the session it asked for.
     if (error instanceof PaneLive) {
       const live = await store.runs.get(error.runId);
-      if (live) return { ...live, existing: true };
+      if (live) {
+        const cli = ((await store.runs.launch(error.runId).catch(() => undefined))?.body as { pane?: unknown } | undefined)?.pane;
+        if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
+        return { ...live, existing: true };
+      }
     }
     // Another writer of the store got here first: under the same origin key and body its run is the one asked for, under
     // another body or with this run's id, the start is refused (refusedStart).

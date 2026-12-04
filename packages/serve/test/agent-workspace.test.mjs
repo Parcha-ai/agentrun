@@ -130,6 +130,25 @@ test("one live pane per agent: a second pane start answers the live one (200, ex
   assert.notEqual(third.body.run_id, first.body.run_id, "a new pane once the old one ended");
 });
 
+test("one live pane per agent, of one CLI: a pane start of the other CLI is refused (409), in words naming the live one's CLI, its run and how to stop it, and nothing is made", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  const server = await serve(t, { runner: false });
+  for (const [agent, live, asked, words] of [
+    ["coder", "codex", "pi", "This agent's live pane is a Codex session (run RUN): `agentrun codex` joins it. To start a pi pane instead, stop it first: `agentrun runs stop RUN`."],
+    ["writer", "pi", "codex", "This agent's live pane is a pi session (run RUN): `agentrun pi` joins it. To start a Codex pane instead, stop it first: `agentrun runs stop RUN`."],
+  ]) {
+    assert.equal((await server.api("POST", "/agents", boxed(agent))).status, 201);
+    const first = await server.api("POST", `/agents/${agent}/runs`, { input: { content: "" }, pane: live });
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    const refused = await server.api("POST", `/agents/${agent}/runs`, { input: { content: "" }, pane: asked });
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.message], [409, "agent_not_runnable", words.replaceAll("RUN", first.body.run_id)], JSON.stringify(refused.body));
+    const same = await server.api("POST", `/agents/${agent}/runs`, { input: { content: "" }, pane: live });
+    assert.deepEqual([same.status, same.body.run_id, same.body.existing], [200, first.body.run_id, true], "a start of the live pane's own CLI still joins it");
+    const runs = (await server.store.runs.list({ agentId: agent })).filter((row) => row.state !== "ended");
+    assert.equal(runs.length, 1, "the refusal made no run");
+  }
+});
+
 test("one live pane per agent holds under a race: pane starts sent at once make one run", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
   const server = await serve(t, { runner: false });
