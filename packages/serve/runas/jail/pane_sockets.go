@@ -11,7 +11,7 @@
 // socket's packets go to loopback alone: a connect to any other address gets no answer. Landlock's port rule still
 // holds every connect.
 //
-// The jail needs nothing new for this: no capability, and calls Linux 5.14 has (a pane needs 6.7 for Landlock's TCP
+// The jail needs nothing new for this: no capability, and calls Linux 5.19 has (a pane needs 6.7 for Landlock's TCP
 // rule). Every step fails closed: a pane-child that can't hand its listener over refuses the pane, and a socket the
 // jail can't make or bind is refused to the CLI with that error.
 package main
@@ -60,18 +60,22 @@ type seccompNotifAddfd struct {
 const (
 	retUserNotif                 = 0x7fc00000 // SECCOMP_RET_USER_NOTIF
 	seccompFilterFlagNewListener = 1 << 3     // SECCOMP_FILTER_FLAG_NEW_LISTENER
-	seccompIoctlNotifRecv        = 0xc0502100 // SECCOMP_IOWR(0, struct seccomp_notif)
-	seccompIoctlNotifSend        = 0xc0182101 // SECCOMP_IOWR(1, struct seccomp_notif_resp)
-	seccompIoctlNotifAddfd       = 0x40182103 // SECCOMP_IOW(3, struct seccomp_notif_addfd)
-	seccompAddfdFlagSend         = 1 << 1     // SECCOMP_ADDFD_FLAG_SEND: install the descriptor and answer with its number
+	// SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV (Linux 5.19): once the jail has taken a call, only a fatal signal wakes
+	// its caller, so a CLI's socket() never ends in EINTR while the jail makes its socket.
+	seccompFilterFlagWaitKillableRecv = 1 << 5
+	seccompIoctlNotifRecv             = 0xc0502100 // SECCOMP_IOWR(0, struct seccomp_notif)
+	seccompIoctlNotifSend             = 0xc0182101 // SECCOMP_IOWR(1, struct seccomp_notif_resp)
+	seccompIoctlNotifAddfd            = 0x40182103 // SECCOMP_IOW(3, struct seccomp_notif_addfd)
+	seccompAddfdFlagSend              = 1 << 1     // SECCOMP_ADDFD_FLAG_SEND: install the descriptor and answer with its number
 	// The longest pane-child takes to hand its listener over before the jail gives up on it.
 	listenerWait = 15 * time.Second
 )
 
-// installListener loads `ins` on this thread, as installFilter does, and gives the listener the kernel hands back.
-func installListener(ins []insn) (int, error) {
+// installListener loads `ins` on this thread, as installFilter does, with SECCOMP_FILTER_FLAG_NEW_LISTENER and `flags`,
+// and gives the listener the kernel hands back.
+func installListener(ins []insn, flags uintptr) (int, error) {
 	prog := sockFprog{len: uint16(len(ins)), filter: &ins[0]}
-	fd, _, e := syscall.RawSyscall(sysno("seccomp"), 1, seccompFilterFlagNewListener, uintptr(unsafe.Pointer(&prog)))
+	fd, _, e := syscall.RawSyscall(sysno("seccomp"), 1, seccompFilterFlagNewListener|flags, uintptr(unsafe.Pointer(&prog)))
 	if e != 0 {
 		return -1, e
 	}

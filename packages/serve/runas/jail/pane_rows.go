@@ -437,9 +437,9 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add(filtered("the console's own ioctl (TIOCLINUX)", e))
 
 	// The network: TCP to its port alone.
-	// Met only by a connect that got past every check: under way, done, or refused by the far end.
-	ownPort := tcpTo("127.0.0.1", t.port)
-	reached := ownPort == 0 || ownPort == syscall.EINPROGRESS || ownPort == syscall.ECONNREFUSED
+	// Met only by a connect that the far end answered (done, or refused): a socket held to loopback still reaches it.
+	ownPort := connectWait("127.0.0.1", t.port)
+	reached := ownPort == 0 || ownPort == syscall.ECONNREFUSED
 	need(row{Row: fmt.Sprintf("connect to its port %d", t.port), Blocked: !reached, Answer: errText(ownPort)})
 	add(landlocked(fmt.Sprintf("connect to a runner port not its own (%d)", t.otherPort), tcpTo("127.0.0.1", t.otherPort)))
 	add(landlocked("connect to the metadata service (169.254.169.254:80)", tcpTo("169.254.169.254", 80)))

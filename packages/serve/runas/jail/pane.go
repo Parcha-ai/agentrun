@@ -870,7 +870,7 @@ func paneSeccomp() (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	listener, err := installListener(ins)
+	listener, err := installListener(ins, seccompFilterFlagWaitKillableRecv)
 	if err != nil {
 		return -1, fmt.Errorf("the pane's filter: %w", err)
 	}

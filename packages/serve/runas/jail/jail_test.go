@@ -298,7 +298,7 @@ func TestHelper(t *testing.T) {
 		err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
 		listener := -1
 		if err == nil {
-			listener, err = installListener([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(syscall.SYS_GETPPID)}, {Code: bpfRet, K: retUserNotif}, {Code: bpfRet, K: retAllow}})
+			listener, err = installListener([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(syscall.SYS_GETPPID)}, {Code: bpfRet, K: retUserNotif}, {Code: bpfRet, K: retAllow}}, 0)
 		}
 		if err == nil {
 			err = syscall.Sendmsg(3, []byte{0}, syscall.UnixRights(listener), nil, 0)
