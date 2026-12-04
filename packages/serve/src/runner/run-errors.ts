@@ -9,6 +9,7 @@ import { LaunchUnreadable, UnknownHarness } from "./dispatch.js";
 import { NeverFits } from "./harness-loops.js";
 import { ClaimRefused } from "./loop-contract.js";
 import { McpClaimRefused } from "./mcp-claim.js";
+import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, registerErrors, TurnTooLarge } from "./run-channel.js";
 import { ClaimLost } from "./runner.js";
 
@@ -18,6 +19,6 @@ export function registerRunErrors(): void {
     ClaimRefused, NeverFits, McpClaimRefused, ClaimLost, UnknownHarness, LaunchUnreadable,
     Fenced, CommandTaken, RunFinal, SignInHandedTo, SignInMissing, StoreBusy, StoreClosed, StoreConstraint, StoreDeadline, StoreLaunchMissing, StoreWorkerLost, Unanswered,
     ConversationBusy, ConversationIdle, ReadAfterWrite, ReadOnlySession, SessionFailed, StorageRequestError,
-    WorkspaceError, FrameTooLarge, TurnTooLarge,
+    WorkspaceError, FrameTooLarge, TurnTooLarge, ReadsBusy,
   });
 }

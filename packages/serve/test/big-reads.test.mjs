@@ -1,12 +1,13 @@
 // An answer too large to cross the run's channel as one is held by the runner and pulled by the run's process in pieces
 // (big-reads.ts). The runner treats the process as untrusted: a pull outside the answer's bytes or past a piece is
 // refused, an answer is let go once its last piece is pulled, when no piece was asked for in its idle time, or when the
-// run's channel ends, and a run holds at most its cap of them at once.
+// run's channel ends. A run, and a runner for all its runs, hold at most their caps of them at once: a read past either
+// waits for room, and one still without room fails as ReadsBusy, a refusal of that read, never of the run for good.
 import assert from "node:assert/strict";
 import { serialize } from "node:v8";
 import { test } from "node:test";
 
-const { heldReads, pieceOf, readWhole, READ_PIECE_BYTES } = await import("../dist/runner/big-reads.js");
+const { heldReads, pieceOf, readRoom, readWhole, ReadsBusy, READ_PIECE_BYTES } = await import("../dist/runner/big-reads.js");
 const { FrameTooLarge } = await import("../dist/runner/run-channel.js");
 
 const FRAME = 64 * 1024;
@@ -14,7 +15,7 @@ const FRAME = 64 * 1024;
 test("a held answer is read whole from its pieces, each crossing as only its own bytes, and let go after its last", async () => {
   const value = { items: [{ data: { pad: "q".repeat(5 * FRAME) } }], next: 7 };
   const held = heldReads(FRAME);
-  const standIn = held.hold(serialize(value));
+  const standIn = await held.hold(serialize(value));
   assert.equal(standIn.piece, FRAME / 4);
   const sizes = [];
   const pull = standIn.pull;
@@ -30,7 +31,7 @@ test("a held answer is read whole from its pieces, each crossing as only its own
 
 test("a pull outside the answer, or longer than a piece, is refused, and the answer is still held", async () => {
   const held = heldReads(FRAME);
-  const standIn = held.hold(serialize("x".repeat(FRAME)));
+  const standIn = await held.hold(serialize("x".repeat(FRAME)));
   for (const [offset, length] of [[-1, 10], [0, 0], [0, standIn.piece + 1], [standIn.size, 1], [standIn.size - 1, 2], [0.5, 1], ["0", 1]]) {
     await assert.rejects(standIn.pull(offset, length), RangeError, `${offset}/${length}`);
   }
@@ -40,26 +41,79 @@ test("a pull outside the answer, or longer than a piece, is refused, and the ans
 
 test("an answer is let go when no piece was asked for in its idle time, and when the run's channel ends", async () => {
   const idle = heldReads(FRAME, { idleMs: 20 });
-  const waited = idle.hold(serialize("y".repeat(FRAME)));
+  const waited = await idle.hold(serialize("y".repeat(FRAME)));
   await new Promise((resolve) => setTimeout(resolve, 60));
   await assert.rejects(waited.pull(0, 1), /let go/);
 
   const closing = heldReads(FRAME);
-  const open = closing.hold(serialize("z".repeat(FRAME)));
+  const open = await closing.hold(serialize("z".repeat(FRAME)));
   closing.close();
   await assert.rejects(open.pull(0, 1), /let go/);
-  assert.throws(() => closing.hold(serialize("after")), FrameTooLarge, "nothing is held once the channel ended");
+  await assert.rejects(closing.hold(serialize("after")), FrameTooLarge, "nothing is held once the channel ended");
 });
 
-test("one answer past what a read may carry, or past what the run may hold at once, is refused in words", () => {
-  const held = heldReads(FRAME, { max: 3 * FRAME });
-  assert.throws(() => held.hold(new Uint8Array(3 * FRAME + 1)), (error) => error instanceof FrameTooLarge && error.message === `one record of ${3 * FRAME + 1} bytes is larger than the ${3 * FRAME} a read may carry`);
-  held.hold(new Uint8Array(2 * FRAME));
-  assert.throws(() => held.hold(new Uint8Array(2 * FRAME)), (error) => error instanceof FrameTooLarge && /past what the run's process may hold in pieces at once \(131072 of 196608 held\)/.test(error.message));
+test("one answer past what a read may carry is refused in words naming its size, as every read of it would be", async () => {
+  const held = heldReads(FRAME, { max: 3 * FRAME, runner: readRoom(8 * FRAME) });
+  await assert.rejects(held.hold(new Uint8Array(3 * FRAME + 1)), (error) => error instanceof FrameTooLarge && error.message === `one record of ${3 * FRAME + 1} bytes is larger than the ${3 * FRAME} a read may carry`);
   held.close();
-  const after = heldReads(FRAME, { max: 3 * FRAME });
-  after.hold(new Uint8Array(2 * FRAME));
-  after.close();
+});
+
+/** Every piece of `standIn` pulled, in order: its process reading it whole. */
+const pulledWhole = async (standIn) => {
+  for (let at = 0; at < standIn.size; at += standIn.piece) await standIn.pull(at, Math.min(standIn.piece, standIn.size - at));
+};
+
+test("a read past what the run may hold at once waits for room, and is held once an earlier answer is pulled whole", async () => {
+  const runner = readRoom(8 * FRAME);
+  const held = heldReads(FRAME, { max: 3 * FRAME, runner });
+  const first = await held.hold(new Uint8Array(2 * FRAME));
+  let second;
+  const waiting = held.hold(new Uint8Array(2 * FRAME)).then((standIn) => (second = standIn));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(second, undefined, "no room yet: the read waits, it is not refused");
+  assert.equal(runner.held, 2 * FRAME);
+  await pulledWhole(first);
+  await waiting;
+  assert.equal(second.size, 2 * FRAME, "held once the first was let go");
+  assert.equal(runner.held, 2 * FRAME);
+  await pulledWhole(second);
+  assert.equal(runner.held, 0, "every answer let go, the runner's room with it");
+  held.close();
+});
+
+test("a read past what the runner may hold for all its runs waits for another run's answer to be let go", async () => {
+  const runner = readRoom(3 * FRAME);
+  const one = heldReads(FRAME, { runner });
+  const two = heldReads(FRAME, { runner });
+  const first = await one.hold(new Uint8Array(2 * FRAME));
+  let second;
+  const waiting = two.hold(new Uint8Array(2 * FRAME)).then((standIn) => (second = standIn));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(second, undefined, "the other run's read waits for the runner's room");
+  await pulledWhole(first);
+  await waiting;
+  assert.equal(second.size, 2 * FRAME);
+  one.close();
+  two.close();
+  assert.equal(runner.held, 0, "a run's channel ending lets its answers go from the runner's room too");
+  await assert.rejects(one.hold(new Uint8Array(FRAME)), FrameTooLarge, "and holds nothing more");
+});
+
+test("a read with no room within its wait fails as ReadsBusy naming what is held, never FrameTooLarge, and what is held stays readable", async () => {
+  const runner = readRoom(8 * FRAME);
+  const held = heldReads(FRAME, { max: 3 * FRAME, roomMs: 40, runner });
+  const first = await held.hold(new Uint8Array(2 * FRAME));
+  await assert.rejects(held.hold(new Uint8Array(2 * FRAME)), (error) => error instanceof ReadsBusy && !(error instanceof FrameTooLarge) && error.message === `a read of ${2 * FRAME} bytes found no room in 0.04 s among the answers not yet pulled (the run's ${2 * FRAME} of ${3 * FRAME} bytes, the runner's ${2 * FRAME} of ${8 * FRAME}); read it again`);
+  await pulledWhole(first);
+  assert.equal((await held.hold(new Uint8Array(2 * FRAME))).size, 2 * FRAME, "room again once it was pulled");
+  held.close();
+  // A read waiting when its run's channel ends is refused at once, as the channel ended.
+  const closing = heldReads(FRAME, { max: 3 * FRAME, runner });
+  await closing.hold(new Uint8Array(2 * FRAME));
+  const waiting = closing.hold(new Uint8Array(2 * FRAME));
+  closing.close();
+  await assert.rejects(waiting, /channel ended/);
+  assert.equal(runner.held, 0);
 });
 
 test("a piece is a quarter of the frame, at most READ_PIECE_BYTES; an answer that is no stand-in is read as it is", async () => {
@@ -115,7 +169,7 @@ test("a turn whose commit is past the channel's frame (several full-size images)
   assert.equal(runner.closed, false);
 });
 
-test("the claim's start answers a refused turn's TurnTooLarge whether the loop then ends interrupted or throws; any other end stands", async () => {
+test("the claim's start answers a refused turn's TurnTooLarge, and a read refused for room as interrupted, whether the loop then ends interrupted or throws; any other end stands", async () => {
   const { TurnTooLarge } = await import("../dist/runner/run-channel.js");
   const { startAnswer } = await import("../dist/runner/big-reads.js");
   const tooLarge = new TurnTooLarge("turn result too large (37748811 bytes, frame 33554432)");
@@ -131,4 +185,9 @@ test("the claim's start answers a refused turn's TurnTooLarge whether the loop t
   const ended = { state: "failed", error: { code: "x", message: "its own words" } };
   assert.equal(await startAnswer(Promise.resolve(ended), () => tooLarge), ended);
   assert.deepEqual(await startAnswer(Promise.resolve({ state: "ended" }), () => tooLarge), { state: "ended" });
+  // A read refused for room: the claim ends interrupted, so the run stays running and its next claim reads again.
+  const busy = new ReadsBusy("a read of 1 bytes found no room");
+  assert.deepEqual(await startAnswer(Promise.reject(failed), () => busy), { state: "interrupted" });
+  assert.deepEqual(await startAnswer(Promise.resolve({ state: "interrupted" }), () => busy), { state: "interrupted" });
+  assert.equal(await startAnswer(Promise.resolve(ended), () => busy), ended);
 });
