@@ -13,18 +13,24 @@
 // What a pane has that a script doesn't, and what holds each:
 //   - processes: fork, vfork and clone, never with a namespace flag, CLONE_PARENT or CLONE_NEWTIME. Every descendant
 //     stays the jail's (it is their subreaper), and at the pane's end the jail sends SIGKILL to every process it may
-//     signal (kill -1), which the gate below confines to the pane's own.
+//     signal (kill -1), which the gate below confines to the pane's own. A process may set its parent-death signal
+//     (Codex sets one on every child it spawns); clearing it holds nothing back, as a forked child has none anyway.
 //   - files: read and execute beneath --read; read, write, make, remove, rename (REFER) and truncate beneath --write,
-//     never execute; the few devices a terminal program opens. FSIZE is capped, not zero. Path forms of chmod, chown,
-//     utime and xattr stay refused (Landlock doesn't mediate them); fchmod and futimens (utimensat with no path) run
-//     on a file it opened.
+//     never execute (a speed bump, not a boundary: a program it wrote runs from a memfd, or under an interpreter in
+//     its read set, still inside every layer here); the few devices a terminal program opens, and the /dev/pts tree
+//     only under a uid of its own (each other terminal is another uid's, and its mode keeps the pane out; under its
+//     caller's uid, its own terminal alone, so no new terminal's other end opens by path). FSIZE is capped, not zero.
+//     Path forms of chmod, chown, utime and xattr stay refused (Landlock doesn't mediate them); fchmod and futimens
+//     (utimensat with no path) run on a file it opened.
 //   - network: TCP connect to the --connect ports alone (Landlock ABI 4), on any address: so never a port below 1024
 //     (the cloud's metadata service, the web). socket() takes TCP alone, socketpair() AF_UNIX alone; UDP, raw, netlink,
 //     SCTP, MPTCP, a pathname or abstract UNIX socket, bind, listen, accept and TCP Fast Open (a connect past Landlock's
 //     check) are refused. No DNS: a pane's URLs are IP literals.
 //   - signals: to the pane's own processes, confined by the kernel, never by this filter (signalGate): the pane runs
-//     under a uid of its own (its caller's uid differs, and the kernel refuses a signal to another uid), or Landlock
-//     scopes signals to its domain (ABI 6, Linux 6.12). Neither: no pane.
+//     under a uid of its own (none of its caller's three uids is any of its own, and the kernel refuses a signal to
+//     another uid), or Landlock scopes signals to its domain (ABI 6, Linux 6.12). Neither: no pane. A uid of its own
+//     means its alone: the gate refuses one that any other process runs as (its real or saved uid), and the caller's
+//     contract is one pane per slot, nothing else started in it, and the slot reaped after (agentrun-runas reap).
 //   - environment: the --keep-env names alone, their values from the caller's environment (a value on argv shows in
 //     /proc/<pid>/cmdline).
 //   - descriptors: stdio and the --keep-fd ones.
@@ -75,7 +81,8 @@ const (
 	paneLowestPort = 1024
 )
 
-// paneDevices are the device files a terminal program opens, each with whether it takes ioctls and is a folder.
+// paneDevices are the device files a terminal program opens, each with whether it takes ioctls and is a folder. The
+// /dev/pts tree is granted only under a uid of its own (ptsTree).
 var paneDevices = []struct {
 	path   string
 	ioctl  bool
@@ -85,6 +92,8 @@ var paneDevices = []struct {
 	{"/dev/random", false, false}, {"/dev/urandom", false, false},
 	{"/dev/tty", true, false}, {"/dev/ptmx", true, false}, {"/dev/pts", true, true},
 }
+
+const ptsTree = "/dev/pts"
 
 func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	p := panePolicy{cpu: paneCPU, memory: paneMemory, files: paneFiles, threads: paneThreads, fsize: paneFsize}
@@ -194,7 +203,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 	sigs := make(chan os.Signal, 16)
 	signal.Notify(sigs, append(append([]os.Signal{}, paneEnd...), paneIgnore...)...)
 	env := keptEnv(p.keepEnv, os.Environ())
-	layers, warnings, err := confinePane(p, append([]string{program[0], self}, p.reads...))
+	callerFd, layers, warnings, err := confinePane(p, append([]string{program[0], self}, p.reads...))
 	for _, l := range layers {
 		if l.Layer == "gate" && l.OK {
 			say(stderr, "pane: %s", l.Detail)
@@ -217,7 +226,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
 	}
-	return reapPane(child, p.parent, sigs, stderr)
+	return reapPane(child, callerFd, sigs, stderr)
 }
 
 // childFiles is the child's descriptor table: stdio, and each kept descriptor at its own number; every other closed.
@@ -238,7 +247,7 @@ func childFiles(keep []int) []uintptr {
 
 // reapPane waits for the CLI to end, or for a signal that ends the pane, then kills what the pane left and reaps it
 // all. It answers the CLI's exit status (128 + its signal), or 128 + the signal that ended the pane first.
-func reapPane(cli, parent int, sigs chan os.Signal, stderr io.Writer) int {
+func reapPane(cli, callerFd int, sigs chan os.Signal, stderr io.Writer) int {
 	exited := make(chan syscall.WaitStatus, 1)
 	gone := make(chan struct{})
 	// Any thread reaps: wait4 takes the children of every thread of the process, the orphans it adopts included.
@@ -274,7 +283,7 @@ func reapPane(cli, parent int, sigs chan os.Signal, stderr io.Writer) int {
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if err := killPane(parent); err != nil {
+		if err := killPane(callerFd); err != nil {
 			say(stderr, "pane: %v", err)
 			return exitRefused
 		}
@@ -294,21 +303,39 @@ func exitCode(st syscall.WaitStatus) int {
 }
 
 // killPane sends SIGKILL to every process this thread may signal: past the gate, the pane's own (its uid's alone, or
-// its Landlock domain's). Checked first on its caller, which it must never reach: a caller it could signal stops it
-// (one gone, ESRCH, or out of reach, EPERM, lets it go on).
-func killPane(caller int) error {
-	if _, _, e := syscall.RawSyscall(syscall.SYS_KILL, uintptr(caller), 0, 0); e == 0 {
-		return fmt.Errorf("its caller, pid %d, takes its signals: no kill of the pane's processes from here", caller)
+// its Landlock domain's). Checked first on its caller, held by `callerFd` (a pidfd, so never a process that took its
+// pid after it ended), which it must never reach: a caller it could signal stops it (one gone, ESRCH, or out of reach,
+// EPERM, lets it go on).
+func killPane(callerFd int) error {
+	if callerReachable(callerFd) {
+		return errors.New("its caller takes its signals: no kill of the pane's processes from here")
 	}
 	syscall.RawSyscall(syscall.SYS_KILL, ^uintptr(0), uintptr(syscall.SIGKILL), 0)
 	return nil
 }
 
+// openPidfd holds process `pid` by a pidfd (close-on-exec, as pidfd_open makes every one).
+func openPidfd(pid int) (int, error) {
+	fd, _, e := syscall.RawSyscall(sysno("pidfd_open"), uintptr(pid), 0, 0)
+	if e != 0 {
+		return -1, fmt.Errorf("pidfd_open %d: %w", pid, e)
+	}
+	return int(fd), nil
+}
+
+// callerReachable says whether this thread may signal the process `pidfd` holds: signal 0, which checks and sends
+// nothing. Once that process has ended, ESRCH, whatever now has its pid.
+func callerReachable(pidfd int) bool {
+	_, _, e := syscall.RawSyscall6(sysno("pidfd_send_signal"), uintptr(pidfd), 0, 0, 0, 0, 0)
+	return e == 0
+}
+
 // cmdPaneChild is the pane's CLI between its fork and its exec: it nests a Landlock domain in the jail's, so the CLI
 // reads nothing of its reaper (/proc/<pid>/environ and the like are ptrace-mode reads, which Landlock refuses into an
 // enclosing domain) and (ABI 6) signals nothing outside its own; then loads the pane's filter, and execs the CLI. It
-// only ever adds layers, and runs only inside the jail's (no_new_privs, Landlock on, no filter yet, SIGKILL as its
-// parent-death signal), as the jail starts it.
+// only ever adds layers, and runs only inside the jail's (no_new_privs, Landlock on, SIGKILL as its parent-death
+// signal), as the jail starts it. A filter already on is the host's (Docker's default stays on across every exec):
+// the pane's stacks on it, and the stricter answer of the two wins.
 func cmdPaneChild(args []string, stderr io.Writer) int {
 	if len(args) < 2 || args[0] != "--" || !filepath.IsAbs(args[1]) {
 		return usage(stderr)
@@ -338,11 +365,12 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 	return exitRefused
 }
 
-// childRefused is why pane-child won't go on: only past the jail's own layers, before any filter.
+// childRefused is why pane-child won't go on: only past the jail's own layers. A filter may be on (the host's), never
+// strict mode (seccomp 1), where no filter loads.
 func childRefused(s rowsState) error {
 	switch {
-	case s.seccomp != 0:
-		return errors.New("a seccomp filter is already on")
+	case s.seccomp == 1:
+		return errors.New("seccomp's strict mode is on")
 	case s.noNewPrivs != 1:
 		return errors.New("no no_new_privs")
 	case s.capEff != 0:
@@ -404,19 +432,47 @@ func keptEnv(names, environ []string) []string {
 	return out
 }
 
-// signalGate decides how a pane's signals are confined, from the Landlock ABI and the uids: by the kernel's uid check
-// (the pane's uid is not its caller's), by Landlock's signal scope (ABI 6), or both. Neither: an error, and no pane.
-func signalGate(abi, uid, callerUID int) (string, error) {
-	ownUID, scoped := uid != callerUID, abi >= 6
+// signalGate decides how a pane's signals are confined, from the Landlock ABI and the uids (real, effective, saved):
+// by the kernel's uid check (none of the pane's uids is any of its caller's, nor its own three different), by
+// Landlock's signal scope (ABI 6), or both. Neither: an error, and no pane.
+func signalGate(abi int, uids, caller [3]int) (string, error) {
+	ownUID, scoped := uids[0] == uids[1] && uids[1] == uids[2], abi >= 6
+	for _, c := range caller {
+		ownUID = ownUID && c != uids[0]
+	}
 	switch {
 	case ownUID && scoped:
-		return fmt.Sprintf("A+B: a uid of its own (%d) and Landlock's signal scope", uid), nil
+		return fmt.Sprintf("A+B: a uid of its own (%d) and Landlock's signal scope", uids[0]), nil
 	case ownUID:
-		return fmt.Sprintf("A: a uid of its own (%d, its caller's %d)", uid, callerUID), nil
+		return fmt.Sprintf("A: a uid of its own (%d, its caller's %v)", uids[0], caller), nil
 	case scoped:
 		return fmt.Sprintf("B: Landlock's signal scope (ABI %d)", abi), nil
 	}
-	return "", fmt.Errorf("a pane's CLI must signal its own processes and no other: that needs a uid of its own (agentrun-runas) or Landlock ABI 6 (Linux 6.12), and here it runs as its caller's uid %d on Landlock ABI %d", callerUID, abi)
+	return "", fmt.Errorf("a pane's CLI must signal its own processes and no other: that needs a uid of its own (agentrun-runas) or Landlock ABI 6 (Linux 6.12), and here it runs as uids %v beside its caller's %v on Landlock ABI %d", uids, caller, abi)
+}
+
+// otherProcessesOf answers every process but `self` whose real or saved uid is `uid`: the ones a signal from that uid
+// reaches, as the run helper's own check reads them (an ended one, a zombie, is no longer reached).
+func otherProcessesOf(uid, self int) ([]int, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var pids []int
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == self {
+			continue
+		}
+		st, err := procStatus(pid)
+		if err != nil {
+			continue // ended since the listing
+		}
+		if st.state != 'Z' && st.state != 'X' && (st.uids[0] == uid || st.uids[2] == uid) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids, nil
 }
 
 // netGate refuses a kernel whose Landlock can't hold a pane's TCP to its own ports (ABI 4, Linux 6.7), which also
@@ -437,20 +493,43 @@ func landlockABI() (int, error) {
 	return int(abi), nil
 }
 
-// callerUID is the real uid of process `pid`, from its /proc status.
-func callerUID(pid int) (int, error) {
+// paneProc is what the gate reads of a process's /proc status: its state and its uids (real, effective, saved).
+type paneProc struct {
+	state byte
+	uids  [3]int
+}
+
+func procStatus(pid int) (paneProc, error) {
+	var p paneProc
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
-		return 0, err
+		return p, err
 	}
+	seen := 0
 	for _, line := range strings.Split(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(line, "Uid:"); ok {
-			if fields := strings.Fields(rest); len(fields) > 0 {
-				return strconv.Atoi(fields[0])
+		if rest, ok := strings.CutPrefix(line, "State:"); ok {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				p.state = rest[0]
+				seen++
 			}
 		}
+		if rest, ok := strings.CutPrefix(line, "Uid:"); ok {
+			fields := strings.Fields(rest)
+			if len(fields) < 3 {
+				return p, fmt.Errorf("/proc/%d/status: Uid %q", pid, rest)
+			}
+			for i := range p.uids {
+				if p.uids[i], err = strconv.Atoi(fields[i]); err != nil {
+					return p, fmt.Errorf("/proc/%d/status: Uid %q", pid, rest)
+				}
+			}
+			seen++
+		}
 	}
-	return 0, fmt.Errorf("no Uid line in /proc/%d/status", pid)
+	if seen != 2 {
+		return p, fmt.Errorf("/proc/%d/status: no State or Uid line", pid)
+	}
+	return p, nil
 }
 
 func kernelRelease() string {
@@ -469,12 +548,14 @@ func kernelRelease() string {
 }
 
 // confinePane applies the pane's layers to this thread, in order, and stops at the first that fails. `reads` are the
-// paths it reads and runs (its program and the jail first). It also answers what the caller should hear but that
-// stops nothing: a --read path the pane's own uid owns (its mode and times stay the CLI's to change by descriptor).
-func confinePane(p panePolicy, reads []string) ([]layer, []string, error) {
+// paths it reads and runs (its program and the jail first). It answers its caller held by a pidfd, for the check before
+// the pane's end (killPane), and what the caller should hear but that stops nothing: a --read path the pane's own uid
+// owns (its mode and times stay the CLI's to change by descriptor).
+func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 	var done []layer
 	var warnings []string
 	var abi int
+	callerFd, ownUID := -1, false
 	step := func(name string, run func() (string, error)) error {
 		detail, err := run()
 		if err != nil {
@@ -498,13 +579,34 @@ func confinePane(p panePolicy, reads []string) ([]layer, []string, error) {
 			if err := netGate(abi); err != nil {
 				return "", err
 			}
-			caller, err := callerUID(p.parent)
-			if err != nil {
-				return "", fmt.Errorf("its caller's uid: %w", err)
+			// Held by a pidfd from here, then checked still its parent: the pidfd is that process, never a later one.
+			if callerFd, err = openPidfd(p.parent); err != nil {
+				return "", fmt.Errorf("its caller: %w", err)
 			}
-			tier, err := signalGate(abi, os.Getuid(), caller)
+			if now := os.Getppid(); now != p.parent {
+				return "", fmt.Errorf("its caller, pid %d, went before the gate", p.parent)
+			}
+			caller, err := procStatus(p.parent)
+			if err != nil {
+				return "", fmt.Errorf("its caller's uids: %w", err)
+			}
+			uids, _, _, err := ids()
 			if err != nil {
 				return "", err
+			}
+			tier, err := signalGate(abi, uids, caller.uids)
+			if err != nil {
+				return "", err
+			}
+			// A uid of its own is its alone: kill -1 at the pane's end, and the CLI's own kills, reach all of it.
+			if ownUID = strings.HasPrefix(tier, "A"); ownUID {
+				others, err := otherProcessesOf(uids[0], os.Getpid())
+				if err != nil {
+					return "", fmt.Errorf("the processes of uid %d: %w", uids[0], err)
+				}
+				if len(others) > 0 {
+					return "", fmt.Errorf("uid %d is not the pane's alone: pids %v run as it (one pane per slot, nothing else in it, the slot reaped after)", uids[0], others)
+				}
 			}
 			nnp, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 39, 0, 0) // PR_GET_NO_NEW_PRIVS
 			return fmt.Sprintf("tier %s; Landlock ABI %d; kernel %s; no_new_privs at start %d", tier, abi, kernelRelease(), nnp), nil
@@ -522,7 +624,7 @@ func confinePane(p panePolicy, reads []string) ([]layer, []string, error) {
 		{"limits", func() (string, error) { return paneLimits(p) }},
 		{"no_new_privs", noNewPrivs},
 		{"landlock", func() (string, error) {
-			said, owned, err := paneLandlock(abi, reads, p.writes, p.connect)
+			said, owned, err := paneLandlock(abi, reads, p.writes, p.connect, ownUID)
 			for _, path := range owned {
 				warnings = append(warnings, fmt.Sprintf("--read %s is the pane's own uid's: its CLI can change its mode and times, never its contents", path))
 			}
@@ -531,10 +633,10 @@ func confinePane(p panePolicy, reads []string) ([]layer, []string, error) {
 	}
 	for _, s := range steps {
 		if err := step(s.name, s.run); err != nil {
-			return done, warnings, err
+			return callerFd, done, warnings, err
 		}
 	}
-	return done, warnings, nil
+	return callerFd, done, warnings, nil
 }
 
 // endWithCaller is dieWithCaller with SIGTERM, which the jail handles: when its caller goes, it ends the pane as at
@@ -629,8 +731,10 @@ const (
 )
 
 // paneLandlock handles every file right this kernel's Landlock knows, TCP bind and connect, and (ABI 6) its scopes,
-// then grants back the pane's rights and TCP connect to `ports`. It answers the --read paths the pane's uid owns.
-func paneLandlock(abi int, reads, writes []string, ports []uint16) (string, []string, error) {
+// then grants back the pane's rights and TCP connect to `ports`. The /dev/pts tree only with `ownUID` (each terminal
+// in it not the pane's is another uid's, and its 0620 mode keeps the pane out); else only the terminal its stdio is.
+// It answers the --read paths the pane's uid owns.
+func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) (string, []string, error) {
 	fs := uint64(llFsABI1) | llRefer | llTruncate
 	if abi >= 5 {
 		fs |= llIoctlDev
@@ -688,10 +792,14 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16) (string, []st
 			return "", nil, err
 		}
 	}
+	terminal := uint64(llReadFile | llWriteFile | llIoctlDev)
 	for _, d := range paneDevices {
+		if d.path == ptsTree && !ownUID {
+			continue
+		}
 		rights := uint64(llReadFile | llWriteFile)
 		if d.ioctl {
-			rights |= llIoctlDev
+			rights = terminal
 		}
 		dir := uint64(0)
 		if d.isTree {
@@ -699,6 +807,15 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16) (string, []st
 		}
 		if err := add(d.path, dir, rights, true); err != nil {
 			return "", nil, err
+		}
+	}
+	if !ownUID {
+		for fd := 0; fd <= 2; fd++ {
+			if path, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd)); err == nil && strings.HasPrefix(path, ptsTree+"/") {
+				if err := add(path, 0, terminal, true); err != nil {
+					return "", nil, err
+				}
+			}
 		}
 	}
 	for _, port := range ports {
@@ -770,11 +887,12 @@ var paneIoctlRefused = append(append([]uint32{}, ioctlRefused...), tiocsti, tioc
 
 // paneGuarded are the calls paneFilter checks the arguments of.
 var paneGuarded = append(append([]string{}, selfOrCaller...), "setpriority", "ioprio_set", "clone", "socket",
-	"socketpair", "sendto", "sendmsg", "sendmmsg", "utimensat", "fcntl", "ioctl", "personality", "prctl")
+	"socketpair", "sendto", "sendmsg", "sendmmsg", "utimensat", "fcntl", "ioctl", "personality")
 
 // paneFilter is the pane's filter for `self`, the CLI's pid, on architecture `a`: a script's checks (its architecture,
-// clone3's ENOSYS, another process's limits, scheduling and priority, fcntl, personality and the death signal), with the
-// pane's own lists and guards.
+// clone3's ENOSYS, another process's limits, scheduling and priority, fcntl and personality), with the pane's own lists
+// and guards. Not a script's death-signal check: a pane's processes set their own (Codex's spawn does, and fails
+// without), and clearing one holds nothing back (a forked child starts with none).
 func paneFilter(a *arch, self uint32) ([]insn, error) {
 	var p asm
 	p.emit(bpfLdAbs, offArch, "", "")
@@ -866,9 +984,6 @@ func paneFilter(a *arch, self uint32) ([]insn, error) {
 		p.emit(bpfJeq, persona, "allow", "")
 	}
 	p.emit(bpfRet, retEPERM, "", "")
-	p.label("check prctl")
-	p.emit(bpfLdAbs, offArg0, "", "")
-	p.emit(bpfJeq, prSetPdeathsig, "eperm", "allow")
 
 	p.label("allow")
 	p.emit(bpfRet, retAllow, "", "")

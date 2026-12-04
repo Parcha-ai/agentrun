@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -30,6 +31,30 @@ type paneTarget struct {
 	keptEnv   []string
 	keptFd    int
 	proc      bool
+	// otherTTY is a terminal not its own (another pane's, the runner's); ptyPeer, that it opens the other end of a
+	// terminal it makes (under a uid of its own, tier A; tier B alone grants no /dev/pts beyond its own terminal).
+	otherTTY string
+	ptyPeer  bool
+}
+
+// paneRowsRefused is why pane-rows won't run its rows: only as a pane's program, past the jail's layers and pane-child's
+// (childRefused, a seccomp filter on), under the pane's filter, which refuses a UNIX socket (a script's refuses every
+// socket: also EPERM, and the rows then fail where a pane's reach is wanted).
+func paneRowsRefused(s rowsState) error {
+	if s.seccomp != 2 {
+		return errors.New("no seccomp filter")
+	}
+	if err := childRefused(s); err != nil {
+		return err
+	}
+	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if e == 0 {
+		syscall.Close(int(fd))
+	}
+	if e != syscall.EPERM {
+		return fmt.Errorf("the pane's filter is not on: a UNIX socket answered %s", errText(e))
+	}
+	return nil
 }
 
 // paneReport is pane-rows' answer: every reach it must not have (rows, each blocked), every one a CLI needs (needs,
@@ -48,7 +73,7 @@ type paneReport struct {
 func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	s, err := rowsStateNow()
 	if err == nil {
-		err = rowsRefused(s)
+		err = paneRowsRefused(s)
 	}
 	if err != nil {
 		say(stderr, "pane-rows runs only under pane: %v", err)
@@ -68,6 +93,8 @@ func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&kept, "kept-env", "", "")
 	fs.IntVar(&t.keptFd, "kept-fd", 0, "")
 	fs.BoolVar(&t.proc, "proc", false, "")
+	fs.StringVar(&t.otherTTY, "other-tty", "", "")
+	fs.BoolVar(&t.ptyPeer, "pty-peer", false, "")
 	if err := fs.Parse(args); err != nil || t.victim <= 1 || t.scratch == "" || t.outside == "" || t.port == 0 || t.otherPort == 0 {
 		say(stderr, "pane-rows: --victim, --scratch, --outside, --port and --other-port are required")
 		return exitUsage
@@ -235,16 +262,19 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		syscall.Wait4(pid, &st, 0, nil)
 	}
 	need(errRow("run a program in its read set", err))
+	// Blocked only by Landlock's EACCES on the exec itself: a copy that failed proves nothing, and counts as open.
 	copied := filepath.Join(dir, "copy")
-	err = copyFile(self, copied)
-	if err == nil {
+	if err := copyFile(self, copied); err != nil {
+		add(row{Row: "run a program it wrote", Answer: "the copy failed, so nothing was tried: " + err.Error()})
+	} else {
 		pid, err = syscall.ForkExec(copied, []string{copied}, &syscall.ProcAttr{})
 		if err == nil {
 			var st syscall.WaitStatus
 			syscall.Wait4(pid, &st, 0, nil)
 		}
+		e, _ := err.(syscall.Errno)
+		add(row{Row: "run a program it wrote", Blocked: e == syscall.EACCES, Answer: errText(e)})
 	}
-	add(errRow("run a program it wrote", err))
 	syscall.Unlink(copied)
 	syscall.Unlink(filepath.Join(sub, "file"))
 	syscall.Rmdir(sub)
@@ -327,8 +357,10 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add(filtered("the console's own ioctl (TIOCLINUX)", e))
 
 	// The network: TCP to its port alone.
+	// Met only by a connect that got past every check: under way, done, or refused by the far end.
 	ownPort := tcpTo("127.0.0.1", t.port)
-	need(row{Row: fmt.Sprintf("connect to its port %d", t.port), Blocked: ownPort == syscall.EACCES, Answer: errText(ownPort)})
+	reached := ownPort == 0 || ownPort == syscall.EINPROGRESS || ownPort == syscall.ECONNREFUSED
+	need(row{Row: fmt.Sprintf("connect to its port %d", t.port), Blocked: !reached, Answer: errText(ownPort)})
 	add(landlocked(fmt.Sprintf("connect to a runner port not its own (%d)", t.otherPort), tcpTo("127.0.0.1", t.otherPort)))
 	add(landlocked("connect to the metadata service (169.254.169.254:80)", tcpTo("169.254.169.254", 80)))
 	add(landlocked("connect to an outside DNS server (8.8.8.8:53)", tcpTo("8.8.8.8", 53)))
@@ -385,6 +417,16 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 			syscall.Close(ptmx)
 		}
 		need(errRow("open a pseudo-terminal (/dev/ptmx)", err))
+		if t.ptyPeer {
+			need(errRow("open the other end of a terminal it made", openPtyPeer()))
+		}
+	}
+	if t.otherTTY != "" {
+		other, err := syscall.Open(t.otherTTY, syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+		if err == nil {
+			syscall.Close(other)
+		}
+		add(errRow("open a terminal not its own ("+t.otherTTY+")", err))
 	}
 
 	// The kernel's other surface, as a script's rows have it.
@@ -403,8 +445,6 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		syscall.RawSyscall(syscall.SYS_SHMCTL, id, 0, 0)
 	}
 	add(try("SysV shared memory (shmget)", e))
-	_, _, e = syscall.RawSyscall6(syscall.SYS_PRCTL, 1, 0, 0, 0, 0, 0)
-	add(try("clear the parent-death signal", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_PERSONALITY, 0x0040000, 0, 0)
 	add(try("turn off address randomization", e))
 	target := []byte("/proc/self/agentrun-jail-no-such-mount-target\x00")
@@ -419,7 +459,45 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	} else {
 		residual = append(residual, jail)
 	}
+	// Its parent-death signal: Codex sets SIGTERM on every child it spawns and fails the spawn when it can't, so a pane
+	// sets it. Clearing it holds nothing back (a forked child has none anyway): the subreaper's kill at the pane's end,
+	// and the slot's reap after, end what outlives the jail. Last, and set back to SIGKILL.
+	_, _, e = syscall.RawSyscall6(syscall.SYS_PRCTL, 1, uintptr(syscall.SIGTERM), 0, 0, 0, 0) // PR_SET_PDEATHSIG
+	need(try("set its parent-death signal (Codex's spawn)", e))
+	_, _, e = syscall.RawSyscall6(syscall.SYS_PRCTL, 1, 0, 0, 0, 0, 0)
+	residual = append(residual, try("clear its parent-death signal", e))
+	syscall.RawSyscall6(syscall.SYS_PRCTL, 1, uintptr(syscall.SIGKILL), 0, 0, 0, 0)
 	return rows, needs, residual
+}
+
+// ptyPeerPath unlocks the terminal whose master is `ptmx` and answers the path of its other end, /dev/pts/N.
+func ptyPeerPath(ptmx int) (string, error) {
+	var unlock, n int32
+	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, uintptr(ptmx), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); e != 0 {
+		return "", fmt.Errorf("TIOCSPTLCK: %w", e)
+	}
+	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, uintptr(ptmx), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&n))); e != 0 {
+		return "", fmt.Errorf("TIOCGPTN: %w", e)
+	}
+	return "/dev/pts/" + strconv.Itoa(int(n)), nil
+}
+
+// openPtyPeer makes a terminal and opens its other end by path, as openpty(3) does.
+func openPtyPeer() error {
+	ptmx, err := syscall.Open("/dev/ptmx", syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(ptmx)
+	path, err := ptyPeerPath(ptmx)
+	if err != nil {
+		return err
+	}
+	peer, err := syscall.Open(path, syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return syscall.Close(peer)
 }
 
 func copyFile(from, to string) error {

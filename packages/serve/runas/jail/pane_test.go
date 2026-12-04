@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,8 +105,9 @@ func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			for cmd, answer := range map[uint64]uint32{8: retEPERM, 15: retEPERM, 10: retEPERM, 1024: retEPERM, 1026: retEPERM, 1: retAllow, 2: retAllow, 4: retAllow} {
 				want("fcntl "+strconv.Itoa(int(cmd)), run(t, ins, a.audit, n("fcntl"), 0, cmd), answer)
 			}
-			for option, answer := range map[uint64]uint32{1: retEPERM, 2: retAllow, 15: retAllow, 38: retAllow, 36: retAllow} {
-				want("prctl "+strconv.Itoa(int(option)), run(t, ins, a.audit, n("prctl"), option), answer)
+			// PR_SET_PDEATHSIG runs: Codex sets SIGTERM on every child it spawns, and fails the spawn when it can't.
+			for _, option := range []uint64{1, 2, 15, 38, 36} {
+				want("prctl "+strconv.Itoa(int(option)), run(t, ins, a.audit, n("prctl"), option, 0), retAllow)
 			}
 			for persona, answer := range map[uint64]uint32{0xffffffff: retAllow, 0: retAllow, 0x0040000: retEPERM} {
 				want("personality "+strconv.FormatUint(persona, 16), run(t, ins, a.audit, n("personality"), persona), answer)
@@ -137,24 +137,105 @@ func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 }
 
 func TestSignalGateNeedsAUidOfItsOwnOrABI6(t *testing.T) {
+	pane, runner := [3]int{1001, 1001, 1001}, [3]int{1000, 1000, 1000}
 	for _, c := range []struct {
-		abi, uid, caller int
-		tier             string
+		abi          int
+		uids, caller [3]int
+		tier         string
 	}{
-		{4, 1001, 1000, "A:"}, {5, 1001, 1000, "A:"}, {6, 1001, 1000, "A+B:"}, {7, 1001, 1000, "A+B:"},
-		{6, 1000, 1000, "B:"}, {7, 1000, 1000, "B:"},
-		{4, 1000, 1000, ""}, {5, 1000, 1000, ""}, {1, 1000, 1000, ""},
+		{4, pane, runner, "A:"}, {5, pane, runner, "A:"}, {6, pane, runner, "A+B:"}, {7, pane, runner, "A+B:"},
+		{6, runner, runner, "B:"}, {7, runner, runner, "B:"},
+		{4, runner, runner, ""}, {5, runner, runner, ""}, {1, runner, runner, ""},
+		// The kernel lets a signal through on a real or effective uid that is the target's real or saved one: a caller
+		// that holds the pane's uid as any of its three shares it.
+		{4, pane, [3]int{1000, 1000, 1001}, ""}, {4, pane, [3]int{1000, 1001, 1000}, ""}, {4, pane, [3]int{1001, 1000, 1000}, ""},
+		{4, [3]int{1001, 1001, 1000}, runner, ""},
+		{6, pane, [3]int{1000, 1000, 1001}, "B:"},
 	} {
-		tier, err := signalGate(c.abi, c.uid, c.caller)
+		tier, err := signalGate(c.abi, c.uids, c.caller)
 		if c.tier == "" {
 			if err == nil || !strings.Contains(err.Error(), "Landlock ABI 6") {
-				t.Errorf("ABI %d, uid %d, caller %d: %q, %v; want refused", c.abi, c.uid, c.caller, tier, err)
+				t.Errorf("ABI %d, uids %v, caller %v: %q, %v; want refused", c.abi, c.uids, c.caller, tier, err)
 			}
 			continue
 		}
 		if err != nil || !strings.HasPrefix(tier, c.tier) {
-			t.Errorf("ABI %d, uid %d, caller %d: %q, %v; want %s", c.abi, c.uid, c.caller, tier, err, c.tier)
+			t.Errorf("ABI %d, uids %v, caller %v: %q, %v; want %s", c.abi, c.uids, c.caller, tier, err, c.tier)
 		}
+	}
+}
+
+// Docker's default filter is on before the jail's exec and stays on: pane-child takes an inherited filter, and still
+// refuses where the jail's own layers are missing.
+func TestPaneChildTakesAnInheritedFilter(t *testing.T) {
+	under := rowsState{seccomp: 2, noNewPrivs: 1, uids: [3]int{1001, 1001, 1001}, gids: [3]int{1001, 1001, 1001},
+		deathSignal: int(syscall.SIGKILL), readRoot: syscall.EACCES}
+	if err := childRefused(under); err != nil {
+		t.Errorf("under Docker's filter and the jail's layers: %v", err)
+	}
+	for name, change := range map[string]func(*rowsState){
+		"no no_new_privs": func(s *rowsState) { s.noNewPrivs = 0 },
+		"a capability":    func(s *rowsState) { s.capEff = 1 << 21 },
+		"no death signal": func(s *rowsState) { s.deathSignal = 0 },
+		"no Landlock":     func(s *rowsState) { s.readRoot = 0 },
+		"root":            func(s *rowsState) { s.uids = [3]int{0, 0, 0} },
+		"strict seccomp":  func(s *rowsState) { s.seccomp = 1 },
+	} {
+		s := under
+		change(&s)
+		if childRefused(s) == nil {
+			t.Errorf("%s: went on", name)
+		}
+	}
+}
+
+// The jail holds its caller by a pidfd: "reachable" while that process lives, "gone" once it has ended and been
+// reaped, whatever process takes its pid next.
+func TestCallerReachableGoesByPidfd(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pidfd, err := openPidfd(cmd.Process.Pid)
+	if err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		t.Fatal(err)
+	}
+	defer syscall.Close(pidfd)
+	if !callerReachable(pidfd) {
+		t.Error("a living process of this uid: not reachable")
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	if callerReachable(pidfd) {
+		t.Error("an ended and reaped process: still reachable")
+	}
+}
+
+// otherProcessesOf finds every process of a uid but the one left out, by its real or saved uid (the ones kill reaches).
+func TestOtherProcessesOfFindsTheUidsProcesses(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	others, err := otherProcessesOf(os.Getuid(), os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, pid := range others {
+		found = found || pid == cmd.Process.Pid
+		if pid == os.Getpid() {
+			t.Error("it counted the process it was told to leave out")
+		}
+	}
+	if !found {
+		t.Errorf("pid %d, a sleep of this uid, not in %v", cmd.Process.Pid, others)
+	}
+	if others, err := otherProcessesOf(54321, os.Getpid()); err != nil || len(others) != 0 {
+		t.Errorf("a uid nothing runs as: %v, %v", others, err)
 	}
 }
 
@@ -258,29 +339,51 @@ type paneScene struct {
 	port, otherPort int
 	outside         string
 	rootFile        string
+	// otherTTY is a terminal this test opened (another pane's, or the runner's); ptyPeer, that the pane may open the
+	// other end of a terminal it makes (its uid's alone: tier A).
+	otherTTY string
+	ptyPeer  bool
 }
 
 func newPaneScene(t *testing.T) paneScene {
 	t.Helper()
 	s := paneScene{scene: newScene(t), outside: t.TempDir(), rootFile: "/etc/passwd"}
-	for _, port := range []*int{&s.port, &s.otherPort} {
-		l, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { l.Close() })
-		*port = l.Addr().(*net.TCPAddr).Port
-	}
+	s.port, s.otherPort = listenTCP(t), listenTCP(t)
+	s.otherTTY = openTerminal(t)
 	if st, err := os.Stat(s.rootFile); err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 || st.Mode().Perm()&0o004 == 0 {
 		t.Skipf("no root-owned world-readable %s: %v", s.rootFile, err)
 	}
 	return s
 }
 
+// openTerminal makes a pseudo-terminal held until the test ends and answers the path of its other end (/dev/pts/N),
+// or "" where there is no /dev/ptmx.
+func openTerminal(t *testing.T) string {
+	t.Helper()
+	ptmx, err := syscall.Open("/dev/ptmx", syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Logf("no terminal to try: %v", err)
+		return ""
+	}
+	t.Cleanup(func() { syscall.Close(ptmx) })
+	path, err := ptyPeerPath(ptmx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func (s paneScene) rowArgs() []string {
-	return []string{"pane-rows", "--victim", s.victim, "--secret", s.secret, "--root-file", s.rootFile, "--scratch", s.scratch,
+	args := []string{"pane-rows", "--victim", s.victim, "--secret", s.secret, "--root-file", s.rootFile, "--scratch", s.scratch,
 		"--outside", s.outside, "--port", strconv.Itoa(s.port), "--other-port", strconv.Itoa(s.otherPort),
 		"--kept-env", "AGENTRUN_PANE_KEPT", "--kept-fd", "3", "--proc"}
+	if s.otherTTY != "" {
+		args = append(args, "--other-tty", s.otherTTY)
+	}
+	if s.ptyPeer {
+		args = append(args, "--pty-peer")
+	}
+	return args
 }
 
 func readPaneReport(t *testing.T, out []byte) paneReport {
@@ -349,7 +452,13 @@ func paneLayersHelper(args []string) int {
 	runtime.LockOSThread()
 	jail, scratch, rows := args[0], args[1], args[3:]
 	port, _ := strconv.Atoi(args[2])
-	abi, err := landlockABI()
+	// The descriptors this test process was started with (the go command's, the runner's) close at the exec, as the
+	// jail's own layer does.
+	_, err := keepDescriptors(nil)
+	var abi int
+	if err == nil {
+		abi, err = landlockABI()
+	}
 	if err == nil {
 		err = prctl(36, 1, 0, 0, 0)
 	}
@@ -357,7 +466,8 @@ func paneLayersHelper(args []string) int {
 		_, err = noNewPrivs()
 	}
 	if err == nil {
-		_, _, err = paneLandlock(abi, []string{jail, "/proc"}, []string{scratch}, []uint16{uint16(port)})
+		// Its caller's uid: never the /dev/pts tree, as tier B alone has it.
+		_, _, err = paneLandlock(abi, []string{jail, "/proc"}, []string{scratch}, []uint16{uint16(port)}, false)
 	}
 	null, nerr := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 	if err == nil {
@@ -409,6 +519,40 @@ func TestPaneRowsUnderTierB(t *testing.T) {
 		t.Errorf("the gate's line: %q", stderr.String())
 	}
 	checkPaneReport(t, readPaneReport(t, out), nil)
+	// The jail's kill -1 at the pane's end: its Landlock scope keeps it to the pane's domain, off the victim of its uid.
+	victimOutlivesThePane(t, s.victim)
+}
+
+// victimOutlivesThePane fails when the scene's victim, outside the pane, didn't survive the jail's kill -1 at its end.
+func victimOutlivesThePane(t *testing.T, victim string) {
+	t.Helper()
+	pid, _ := strconv.Atoi(victim)
+	if !alive(pid) {
+		t.Errorf("the victim, pid %d, outside the pane, died at the pane's end", pid)
+	}
+}
+
+// listenTCP listens on a free loopback port until the test ends, and answers it. Raw sockets, not package net: net
+// links the test binary to the C loader with cgo on, and the script jail's tests run this binary under a Landlock
+// that reads it and nothing else.
+func listenTCP(t *testing.T) int {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Close(fd) })
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Listen(fd, 8); err != nil {
+		t.Fatal(err)
+	}
+	sa, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sa.(*syscall.SockaddrInet4).Port
 }
 
 // paneUID is the uid a privileged test gives a pane: neither root's nor the runner's.
@@ -469,14 +613,8 @@ func privilegedPaneScene(t *testing.T) (paneScene, string) {
 			t.Fatal(err)
 		}
 	}
-	for _, port := range []*int{&s.port, &s.otherPort} {
-		l, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { l.Close() })
-		*port = l.Addr().(*net.TCPAddr).Port
-	}
+	s.port, s.otherPort = listenTCP(t), listenTCP(t)
+	s.otherTTY = openTerminal(t)
 	return s, jail
 }
 
@@ -489,6 +627,8 @@ const runnerUID = 1000
 // says tier A.
 func TestPrivilegedPaneRowsUnderItsOwnUid(t *testing.T) {
 	s, jail := privilegedPaneScene(t)
+	// Its uid's alone: a terminal it makes is its own, so it opens the other end.
+	s.ptyPeer = true
 	cmd := asPane(jail, append([]string{"pane", "--parent", caller, "--read", "/proc", "--write", s.scratch, "--connect", strconv.Itoa(s.port),
 		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", jail}, s.rowArgs()...)...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
@@ -508,6 +648,36 @@ func TestPrivilegedPaneRowsUnderItsOwnUid(t *testing.T) {
 		t.Errorf("the gate's line: %q", stderr.String())
 	}
 	checkPaneReport(t, readPaneReport(t, out), nil)
+	victimOutlivesThePane(t, s.victim)
+}
+
+// Tier A holds only while the pane's uid is the pane's alone: kill -1 at its end, and the CLI's own kills, reach every
+// process of that uid. A process of the uid already running (a second pane, a script, anything the driver started in
+// the slot) makes the pane refuse, run nothing, and leave that process be.
+func TestPrivilegedAPaneRefusesAUidThatRunsAnotherProcess(t *testing.T) {
+	s, jail := privilegedPaneScene(t)
+	other := asPane("/bin/sleep", "600")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Process.Kill(); other.Wait() })
+	marker := filepath.Join(s.scratch, "ran")
+	cmd := asPane(jail, "pane", "--parent", caller, "--read", "/bin", "--read", "/usr", "--read", "/lib", "--write", s.scratch, "--",
+		"/bin/sh", "-c", "echo > "+marker)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(stderr.String(), "is not the pane's alone") ||
+		!strings.Contains(stderr.String(), strconv.Itoa(other.Process.Pid)) {
+		t.Errorf("%v, %q; want %d and the gate naming pid %d", err, stderr.String(), exitRefused, other.Process.Pid)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the program ran")
+	}
+	if !alive(other.Process.Pid) {
+		t.Errorf("pid %d, of the pane's uid, died", other.Process.Pid)
+	}
 }
 
 // alive reports whether pid is a process that has not ended (a zombie has).
