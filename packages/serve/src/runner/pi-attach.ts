@@ -73,7 +73,7 @@ export type PiAttachOptions = {
   /** A private folder of this claim's: the bridge's token, pi's HOME. Removed at the stop. */
   readonly dir: string;
   /** The run's model route (model-route.ts), as a native pi run reaches it. */
-  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch"> & { readonly like?: SessionLike };
+  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch" | "cost" | "unpriced"> & { readonly like?: SessionLike };
   /** The pane's booking of each model request. */
   readonly hooks: ModelProxyHooks;
   /** The run's effort (low, medium, high): pi's thinking level at the start of a new session. */
@@ -168,7 +168,11 @@ function bearerIs(header: unknown, token: string): boolean {
 
 /** pi's models.json: the run's model as its one model, under PI_PROVIDER at the proxy, its key from `keyEnv`. */
 export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyEnv: string): unknown {
-  const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, ...(route.like ? { like: route.like } : {}), reasoning: route.like?.reasoning ?? false }) as unknown as Record<string, unknown>;
+  // The model's price as the route has it (input, output, cache read and write, its tiers), as a native pi run's session
+  // has it (adapter-run-spec.ts), so pi's own count of a session's cost is the run's; a model with no known price, none.
+  const cost = route.unpriced ? undefined : route.cost;
+  const like = { ...route.like, ...(cost ? { cost: cost as NonNullable<SessionLike["cost"]> } : {}) };
+  const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, like, reasoning: route.like?.reasoning ?? false }) as unknown as Record<string, unknown>;
   const pick = (keys: readonly string[]) => Object.fromEntries(keys.filter((key) => model[key] !== undefined).map((key) => [key, model[key]]));
   return {
     providers: {
