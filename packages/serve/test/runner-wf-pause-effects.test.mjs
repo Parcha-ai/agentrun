@@ -121,6 +121,59 @@ test("a model node that starts once the engine has taken the pause is refused it
   assert.equal(driver.holds, 0);
 });
 
+/** The engine's pause as the DSL driver keeps it: `stop()` asks for it, and it is taken once nothing is held; its seam
+ *  waits while it is asked and not taken, then throws it, as does a hold asked after it. */
+const engineOf = () => {
+  const paused = () => Object.assign(new Error("Frozen run paused"), { code: "FROZEN_PAUSED" });
+  let asked = false;
+  let taken = false;
+  let holds = 0;
+  const waiting = [];
+  const take = () => {
+    if (!asked || taken || holds > 0) return;
+    taken = true;
+    for (const wake of waiting.splice(0)) wake();
+  };
+  return {
+    get holds() { return holds; },
+    stop: () => { asked = true; take(); },
+    seam: async () => {
+      while (asked && !taken) await new Promise((resolve) => waiting.push(resolve));
+      if (taken) throw paused();
+    },
+    hold: () => {
+      if (taken) throw paused();
+      holds += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        holds -= 1;
+        take();
+      };
+    },
+  };
+};
+
+test("a model node whose verify clause's review asks a decision while a pause is due does not hold that pause: the review ends in it", async () => {
+  const engine = engineOf();
+  const hooks = { pauses: 0, paused: () => true, pause: () => ((hooks.pauses += 1), engine.stop(), Promise.resolve()), park: () => {} };
+  const pause = fn("runPause")(hooks);
+  const cap = fn("pauseAtEffects")(passing, hooks, { count: 0 }, pause);
+  cap.opened(engine);
+  // The review's decision, as the engine asks it: through the pause's gate, then the engine's seam.
+  const decision = async () => {
+    if (pause.due()) await pause.atStep();
+    await engine.seam();
+    return { accepted: true };
+  };
+  const node = cap.running(async (params) => params.review({ n: 1 }));
+  const reviewed = node({ review: decision }).then(() => "accepted", (error) => error.code ?? error.message);
+  const bound = new Promise((resolve) => setTimeout(() => resolve("still waiting: the node holds the pause its review waits for"), 2_000));
+  assert.equal(await Promise.race([reviewed, bound]), "FROZEN_PAUSED");
+  assert.equal(engine.holds, 0, "nothing is held after the pause");
+});
+
 test("with no pause in force the effect runs once, and pause() never fires", async () => {
   const hooks = hooksOf(false);
   let called = 0;

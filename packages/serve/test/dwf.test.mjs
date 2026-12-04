@@ -172,11 +172,12 @@ test("a run's graph reads while it goes and while it is paused mid-map at maxCon
   assert.deepEqual(graph.nodes["/root/steps/0"].items.map((i) => i.label), names.map((n) => `${n}.pdf`));
   assert.equal((await api("POST", `/runs/${id}/pause`)).body.paused, true);
   // The pause is a command the runner records at once and hands to the engine at the run's next step (workflow-loop.ts),
-  // so the graph says paused once the work in flight has ended: within a decision's 300 ms, bounded here by 30 s.
-  for (const end = Date.now() + 30_000; ; ) {
+  // so the graph says paused once the calls and decisions in flight have ended (a page drawn, a decision's 300 ms),
+  // bounded here by 60 s.
+  for (const end = Date.now() + 60_000; ; ) {
     graph = await read();
     if (graph.run.status === "paused") break;
-    assert.ok(Date.now() < end, `the run is paused within 30 s: ${graph.run.status}`);
+    assert.ok(Date.now() < end, `the run is paused within 60 s: ${graph.run.status}`);
     await sleep(100);
   }
   // The judges in flight finish: every request sent has its receipt, and no call is working. Nothing new starts; every

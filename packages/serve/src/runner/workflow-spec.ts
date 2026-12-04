@@ -636,8 +636,9 @@ export function pauseAtEffects(cap: WorkflowCap, hooks: Pick<WorkflowHostHooks, 
  *  engine) hands it to the engine (hooks.pause, the task's stop) and waits at the driver's seam: the engine starts no new
  *  work, waits for its effects and decisions in flight, and for the model nodes this counts, then takes the pause, and the
  *  step ends in it (FROZEN_PAUSED), never sent. A model node is in flight from its start until it waits here at its next
- *  request (atRequest) or ends: its request in flight, and any tool it runs before the next one, finish first. With no
- *  driver (a gate used on its own), a due step hands the pause on and is refused in the pause's words at once. */
+ *  request (atRequest) or ends, except while its verify clause's review runs: its request in flight, and any tool it runs
+ *  before the next one, finish first. With no driver (a gate used on its own), a due step hands the pause on and is
+ *  refused in the pause's words at once. */
 export interface RunPause {
   /** The driver of the task invocation the host now runs, before any step of it. */
   opened(driver: PauseDriver): void;
@@ -648,7 +649,8 @@ export interface RunPause {
   /** A model node's request while a pause is due: as atStep, with the node no longer counted in flight while it waits, and
    *  once the pause is taken, held unanswered until the claim has closed its Harness. */
   atRequest(): Promise<never>;
-  /** A model node's runner (inside the driver's step, past its seam), counted in flight while it runs. */
+  /** A model node's runner (inside the driver's step, past its seam), counted in flight while it runs, except while it
+   *  waits at a request or its verify clause's review runs. */
   running<F>(fn: F): F;
 }
 export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): RunPause {
@@ -703,9 +705,10 @@ export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): Ru
         try { held(at); } catch { /* the engine took the pause */ }
       }
     },
-    running: <F>(fn: F): F => (async (...args: unknown[]) => {
+    running: <F>(fn: F): F => (async (params: { review?: (candidate: unknown) => Promise<unknown> } | undefined) => {
+      const run = fn as unknown as (params: unknown) => Promise<unknown>;
       const at = now;
-      if (!at) return (fn as (...a: unknown[]) => Promise<unknown>)(...args);
+      if (!at) return run(params);
       at.running += 1;
       try {
         held(at);
@@ -713,8 +716,22 @@ export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): Ru
         at.running -= 1;
         throw error;
       }
+      // Its verify clause's review asks a decision through the engine, which waits at its seam for a pause: while the
+      // review runs the node is not counted (the engine counts the decision once it admits it), or the node would hold
+      // the very pause its review waits for.
+      const review = params?.review;
+      const reviewed = review ? { ...params, review: async (candidate: unknown) => {
+        at.waiting += 1;
+        try {
+          held(at);
+          return await review(candidate);
+        } finally {
+          at.waiting -= 1;
+          try { held(at); } catch { /* the engine took the pause */ }
+        }
+      } } : params;
       try {
-        return await (fn as (...a: unknown[]) => Promise<unknown>)(...args);
+        return await run(reviewed);
       } finally {
         at.running -= 1;
         try { held(at); } catch { /* the engine took the pause */ }
