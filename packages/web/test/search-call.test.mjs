@@ -24,7 +24,7 @@ test("a provider's search takes the call as one object: its ask, its deadline", 
 });
 
 test("a keyed provider's search stops at the call's deadline (TIMEOUT), not at the caller's later stop (STOPPED)", async () => {
-  const words = { parallel: "Parallel's search did not answer within 60 s", exa: "Exa's search did not answer in time", firecrawl: "Firecrawl's search did not answer in time" };
+  const words = { parallel: "Parallel's search did not answer before the search's time ran out", exa: "Exa's search did not answer in time", firecrawl: "Firecrawl's search did not answer in time" };
   for (const [provider, timeout] of Object.entries(words)) {
     const stop = new AbortController();
     const w = web.createWeb({ order: { search: [provider], fetch: [] }, keys: { [provider]: KEY }, send: { [provider]: untilStopped(stop) } });
