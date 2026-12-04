@@ -23,7 +23,9 @@
 //     run on the runner (Claude Code's, agy's): pi's own tool definitions (their schema, words and limits, as a pi pane's
 //     and a headless pi run's), each operation run in the sandbox through the pane's tool bridge (pane-bridge.ts). A path
 //     under the CLI's own working directory on the runner, when that is not /workspace, is read as the same path under
-//     /workspace. Never journaled here: they are the CLI's own tools, in its own conversation files.
+//     /workspace. Each call is journaled on the run as `sandbox.<tool>` (a read replay-safe, the rest not), its input
+//     redacted, its output redacted and cut at JOURNAL_OUTPUT_MAX characters (pty-events.ts), with how long it took (`ms`).
+// Each call of either kind is told to `events` (pty-events.ts) as it starts and ends, for a pane's turn and its viewers.
 // Stateless Streamable HTTP through the official SDK (one McpServer per request), as computer-mcp.ts serves.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -32,9 +34,13 @@ import { createMcpHandler, fromJsonSchema, McpServer } from "@modelcontextprotoc
 import { WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, WEB_SEARCH_DESCRIPTION, WEB_SEARCH_PARAMETERS } from "@parcha/agentrun-web";
 import { openPullRequest, pushBranch, type PushOptions } from "./agent-repo.js";
 import { KINDS } from "./journal-kinds.js";
+import { journalCut, type ToolEvents } from "./pty-events.js";
 
 /** The server's name: Codex's `[mcp_servers.agentrun]`, and the prefix of each tool's name in the run's journal. */
 export const PANE_MCP_NAME = "agentrun";
+/** The prefix of a sandbox tool's name in the run's journal: the session's sandbox MCP server's name (pty-pane.ts). */
+export const SANDBOX_MCP_NAME = "sandbox";
+
 /** The environment variable Codex reads the bearer token from (its `bearer_token_env_var`). */
 export const PANE_MCP_TOKEN_ENV = "AGENTRUN_PANE_MCP_TOKEN";
 /** Where the server listens: this machine's loopback. */
@@ -97,6 +103,8 @@ export interface PaneMcpOptions {
   /** The bearer token handed to the run's redactor before it is handed to Codex. */
   readonly hold?: (secrets: readonly string[]) => void;
   readonly log?: (line: string) => void;
+  /** Told of each call as it starts and ends (pty-events.ts). */
+  readonly events?: ToolEvents;
   /** For tests: the clock the journal dates its entries by. */
   readonly now?: () => number;
 }
@@ -163,12 +171,14 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
     const next = (read ? Promise.resolve() : queue).then(async () => {
       const callId = `${PANE_MCP_NAME}-${tool}-${now()}-${++calls}`;
       await opts.journal(KINDS.callStart, { callId, tool: `${PANE_MCP_NAME}.${tool}`, input: redactDeep(input, opts.redact), replaySafe: read, at: now() });
+      const told = opts.events?.toolStart(callId, `${PANE_MCP_NAME}.${tool}`);
       let answer: Answer;
       try {
         answer = await run();
       } catch (error) {
         answer = { ok: false, text: signal.aborted ? "The call was stopped." : `The call failed: ${(error as Error)?.message ?? error}` };
       }
+      told?.(answer.ok);
       const text = opts.redact(answer.text);
       await opts.journal(KINDS.callEnd, { callId, status: answer.ok ? "done" : answer.refused ? "refused" : "failed", output: text, at: now() });
       opts.log?.(`${PANE_MCP_NAME}.${tool}: ${answer.ok ? "done" : "not done"}: ${text.slice(0, 300)}`);
@@ -197,13 +207,24 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       server.registerTool(tool, { description: shown.description, inputSchema: fromJsonSchema(shown.parameters as never) }, async (args: unknown, ctx) => {
         const given = inBox((args ?? {}) as Record<string, unknown>, sandbox!.cwd);
         const env = { ...process.env, ...sandbox!.env };
+        const name = `${SANDBOX_MCP_NAME}.${tool}`;
+        const callId = `${SANDBOX_MCP_NAME}-${tool}-${now()}-${++calls}`;
+        const started = now();
+        await opts.journal(KINDS.callStart, { callId, tool: name, input: redactDeep(given, opts.redact), replaySafe: tool === "read", at: started });
+        const told = opts.events?.toolStart(callId, name);
+        let answer: { content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; isError?: true };
         try {
           const definition = await sandboxDefinition(tool, env, ctx.mcpReq.signal);
-          const result = await definition.execute(`${PANE_MCP_NAME}-${tool}-${++calls}`, given, ctx.mcpReq.signal, undefined, { cwd: BOX_CWD });
-          return { content: result.content.map((part) => (part.type === "image" ? { type: "image" as const, data: part.data, mimeType: part.mimeType } : { type: "text" as const, text: part.text })) } as never;
+          const result = await definition.execute(callId, given, ctx.mcpReq.signal, undefined, { cwd: BOX_CWD });
+          answer = { content: result.content.map((part) => (part.type === "image" ? { type: "image" as const, data: part.data, mimeType: part.mimeType } : { type: "text" as const, text: part.text })) };
         } catch (error) {
-          return { content: [{ type: "text" as const, text: ctx.mcpReq.signal.aborted ? "The call was stopped." : (error as Error)?.message ?? String(error) }], isError: true } as never;
+          answer = { content: [{ type: "text" as const, text: ctx.mcpReq.signal.aborted ? "The call was stopped." : (error as Error)?.message ?? String(error) }], isError: true };
         }
+        told?.(!answer.isError);
+        const output = answer.content.map((part) => (part.type === "text" ? part.text : `[an image, ${part.mimeType}]`)).join("\n");
+        // The call has run: an end entry that fails to write doesn't turn its answer into an error.
+        await opts.journal(KINDS.callEnd, { callId, status: answer.isError ? "failed" : "done", output: journalCut(opts.redact(output)), ms: now() - started, at: now() }).catch(() => undefined);
+        return answer as never;
       });
     }
     const repo = opts.repo;

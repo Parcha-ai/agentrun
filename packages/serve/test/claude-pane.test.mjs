@@ -92,6 +92,9 @@ function script() {
   };
 }
 
+// Set by the test below: whether an @ path to a runner's file (outside the CLI's folder) reached the model.
+let atPathLeaked;
+
 test("the pinned Claude Code runs whole under the terminal host: a person's prompt reaches it, its Bash runs in the sandbox and its read through the sandbox MCP server, its requests through the run's proxy, and a new terminal goes on with the conversation", { skip, timeout: 240_000 }, async (t) => {
   const root = scratch(t, "claude-pane-box");
   const base = scratch(t, "claude-pane");
@@ -104,6 +107,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const handed = [];
   const booked = [];
   const lines = [];
+  const journal = [];
   const session = await startClaudeAttach({
     runId: "run-claude-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -115,6 +119,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary: cli,
     path: process.env.PATH,
+    journal: async (kind, data) => void journal.push({ kind, data }),
     log: (line) => lines.push(line),
   });
   t.after(() => session.stop());
@@ -159,6 +164,14 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.ok(answers.some((r) => (r.headers["anthropic-beta"] ?? "").includes(CLAUDE_PANE_BETA)), "the terminal UI's beta passed the policy");
   assert.ok(model.messages().every((r) => r.status === 200), JSON.stringify(model.messages().map((r) => [r.status, r.refused])));
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
+  // Its Bash (through the bridge, as Claude names it) and its read (the sandbox MCP server's) journaled on the run.
+  const ran = journal.filter((e) => e.kind === "agentrun.call.start").map((e) => e.data.tool);
+  assert.ok(ran.includes("Bash") && ran.includes("sandbox.read"), JSON.stringify(ran));
+  const bash = journal.find((e) => e.kind === "agentrun.call.start" && e.data.tool === "Bash" && e.data.input.command.includes("made.txt"));
+  assert.ok(bash, `the Bash call journaled with its command: ${JSON.stringify(journal).slice(0, 1500)}`);
+  const end = journal.find((e) => e.kind === "agentrun.call.end" && e.data.callId === bash.data.callId);
+  assert.equal(end.data.status, "done");
+  assert.match(end.data.output, /from-box/);
   const last = answers.at(-1);
   const results = toolResults(last.messages);
   // The stand-in sandbox runs /workspace as the folder bound there: its pwd is that folder, the runner's never.
@@ -170,6 +183,20 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const conversations = readdirSync(folder).filter((name) => name.endsWith(".jsonl"));
   assert.equal(conversations.length, 1, "one conversation, under the pane's working directory");
   const id = conversations[0].slice(0, -".jsonl".length);
+
+  // A person's `!` line runs in the sandbox. An @ path is Claude Code's own read of a runner's file (the todo test below).
+  const typed = async (text, done) => {
+    for (const ch of text) term.type(ch);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    term.type("\r");
+    await until(done, `${text} handled`, 60_000);
+  };
+  await typed("!echo BANG > bang.txt", () => existsSync(join(root, "bang.txt")) && readFileSync(join(root, "bang.txt"), "utf8") === "BANG\n");
+  assert.equal(readFileSync(join(root, "bang.txt"), "utf8"), "BANG\n", "a ! line ran in the sandbox");
+  assert.ok(!existsSync(join(cwd, "bang.txt")), "and not on the runner");
+  writeFileSync(join(base, "runner-only.txt"), "RUNNER-ONLY-7f3a\n");
+  await typed(`@${join(base, "runner-only.txt")} what does it say`, () => JSON.stringify(model.requests).includes("what does it say"));
+  atPathLeaked = JSON.stringify(model.requests).includes("RUNNER-ONLY-7f3a");
 
   // Ctrl-] leaves; the CLI goes on.
   term.type("\x1d");
@@ -210,4 +237,12 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   await attach({ pty: "new", pick: true }, (text) => text.includes("Pane title") || /Resume|Search/.test(text));
   const picker = session.host.terminals().find((view) => view.id !== third.id);
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
+});
+
+// KNOWN GAP: Claude Code reads an @ path itself, on the runner, as the runner's user, and sends the file to the model.
+// Its permission rules cannot deny it without denying its Bash's own paths (a deny of every absolute path blocks
+// `cat made.txt`). Closed only by running the CLI where the runner's files are not (its own user, or a sandbox of the
+// runner's own).
+test("an @ path to a runner's file in a prompt never reaches the model", { skip, todo: "the CLI runs as the runner's user: needs it isolated from the runner's files" }, () => {
+  assert.equal(atPathLeaked, false);
 });

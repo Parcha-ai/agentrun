@@ -17,7 +17,8 @@
 //     its own picker, for the program of a new terminal. The host answers `ready`
 //     {pty, cols, rows, viewers}, then the screen as it is now (one binary frame), then the live stream. Later:
 //     `resize` {cols, rows} and `ping` {n} from the viewer; `pong` {n} and `exit` {code, signal} (the CLI ended) from the
-//     host.
+//     host. A hello with `events: true` is also sent the session's events (pty-events.ts): `turn` as it is, right after
+//     `ready`, then each `model`, `tool` and `turn` as it comes. A viewer that does not ask is sent none.
 //
 // The screen at an attach comes from a headless terminal fed every byte the CLI wrote (@xterm/headless, serialized), so
 // a viewer who attaches sees the screen in one frame, as tmux and mosh redraw, without waiting for the CLI to repaint.
@@ -35,6 +36,7 @@ import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
+import type { PtyEventSource } from "./pty-events.js";
 
 /** The wire's version, said in `hello` and `ready`. */
 export const PTY_WIRE = 1;
@@ -78,6 +80,8 @@ export type PtyHostOptions = {
   /** Where the host listens: loopback unless the runner is reached on its live host (live-reach.ts). */
   readonly bind?: string;
   readonly touch?: PtyTouch;
+  /** The session's events, sent to a viewer that asks for them in its hello. */
+  readonly events?: PtyEventSource;
   readonly log?: (line: string) => void;
   /** For tests: the token (else minted), the spawn (else node-pty's), the bounds. */
   readonly token?: string;
@@ -275,8 +279,10 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     let touched = false;
     const helloBy = setTimeout(() => ws.close(4400, "no hello"), HELLO_MS);
     helloBy.unref?.();
+    let unlisten: (() => void) | undefined;
     ws.on("close", () => {
       clearTimeout(helloBy);
+      unlisten?.();
       t?.viewers.delete(viewer);
       if (touched) opts.touch?.end(Date.now());
     });
@@ -295,7 +301,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
         t.proc.write(text);
         return;
       }
-      let message: { t?: unknown; n?: unknown; pty?: unknown; resume?: unknown; pick?: unknown; cols?: unknown; rows?: unknown; v?: unknown };
+      let message: { t?: unknown; n?: unknown; pty?: unknown; resume?: unknown; pick?: unknown; cols?: unknown; rows?: unknown; v?: unknown; events?: unknown };
       try {
         message = JSON.parse(bytes.toString("utf8"));
       } catch {
@@ -337,6 +343,11 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
         touched = true;
         opts.touch?.start();
         control(viewer, { t: "ready", v: PTY_WIRE, pty: t.id, cols: t.size.cols, rows: t.size.rows, viewers: t.viewers.size }, t);
+        if (message.events === true && opts.events) {
+          const on = t;
+          control(viewer, { ...opts.events.turn() }, on);
+          unlisten = opts.events.on((event) => control(viewer, { ...event }, on));
+        }
         // The screen as it is, after a full reset of the viewer's terminal, so what it showed before is not under it.
         const frame = Buffer.from(`\x1bc${t.screen.serialize()}`, "utf8");
         keep(snapshotBytes, frame.length);

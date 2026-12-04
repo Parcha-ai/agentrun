@@ -47,6 +47,7 @@ import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { PaneActivity } from "./pane-activity.js";
 import { PANE_STATE, PANE_STATE_BUDGET, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
+import { PtyEvents } from "./pty-events.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -272,12 +273,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The agentrun MCP server: web_search and web_fetch, the server's own reach of the web past the sandbox's egress, on
             // the claim's keys (modelEnv, as a headless run's web tools read its claimed env); and, with a repository,
             // push_branch and open_pull_request, the server's git and GitHub on the agent's behalf.
+            // The session's events (pty-events.ts): a terminal-UI pane's viewers read its turns from them. The web calls
+            // here count, so a long fetch keeps the turn busy.
+            const events = new PtyEvents();
             paneMcp = await startPaneMcp({
               ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
               web: (host.paneWeb ?? serverWeb)(modelEnv),
               journal: (kind, data) => append(kind, data),
               redact,
+              events,
               hold: (secrets) => deps.redact.hold(secrets),
               log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
             });
@@ -336,6 +341,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(host.paneTimes?.boxIdleMs !== undefined ? { boxIdleMs: host.paneTimes.boxIdleMs } : {}),
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
               redact,
+              journal: (kind: string, data: unknown) => append(kind, data),
+              events,
               log: paneLog,
               instructions: repoNote.note,
             };

@@ -7,6 +7,7 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { WebSocket } from "ws";
+import { PtyEvents } from "../dist/runner/pty-events.js";
 import { PTY_WIRE, startPtyHost } from "../dist/runner/pty-host.js";
 
 const ENV = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
@@ -223,4 +224,25 @@ test("what a new terminal's program is asked: `last` with none running goes on w
   await again.control("ready");
   assert.deepEqual(asks, [{ continue: true }, {}, { pick: true }, { resume: "conv-9" }], "a `last` with a terminal running attaches it, asking nothing");
   for (const v of [first, fresh, picker, named, again]) v.ws.close();
+});
+
+test("a viewer that says events in its hello is sent the session's events as control frames, the turn as it is first; one that does not is sent none", async (t) => {
+  const events = new PtyEvents(30);
+  t.after(() => events.close());
+  const { h } = await host(t, "echo UP; exec cat", { events });
+  const plain = await viewer(h);
+  await plain.control("ready");
+  const model = events.modelStart();
+  const watching = await viewer(h, { pty: "last", events: true });
+  const ready = await watching.control("ready");
+  const turn = await watching.control("turn");
+  assert.equal(watching.controls.indexOf(turn), watching.controls.indexOf(ready) + 1, "the turn right after ready");
+  assert.equal(turn.state, "busy", "a request runs: the turn is busy");
+  const done = events.toolStart("c1", "sandbox.read");
+  done(true);
+  events.modelEnd(model, "answered");
+  await watching.until((v) => v.controls.some((c) => c.t === "turn" && c.state === "idle"), "the idle turn");
+  const told = watching.controls.filter((c) => c.t !== "ready").map((c) => `${c.t}:${c.phase ?? c.state}${c.name ? `:${c.name}` : ""}`);
+  assert.deepEqual(told, ["turn:busy", "tool:start:sandbox.read", "tool:end:sandbox.read", "model:end", "turn:idle"]);
+  assert.deepEqual(plain.controls.map((c) => c.t), ["ready"], "no event without asking");
 });

@@ -26,7 +26,6 @@
 // Claude Code holds no provider credential, only the proxy's key.
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_CLI } from "../attach-clis.js";
 import { BOX_CWD } from "./codex-attach.js";
@@ -50,7 +49,6 @@ export const claudeMcpToolName = (server: string, tool: string) => `mcp__${serve
 const SESSION_ID = /^[A-Za-z0-9-]{1,100}$/;
 
 /** The shell prefix's program: this package's own, beside this file. */
-export const PANE_SH = fileURLToPath(new URL("./pane-sh.js", import.meta.url));
 
 export type ClaudeAttachOptions = PtyPaneCommon & {
   /** Claude Code's home (HOME): its conversations under claudeProjectFolder(cwd), kept by the caller. Its settings are
@@ -150,7 +148,7 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
       ];
       return (await import("@parcha/agentrun-harness-claude")).anthropicPolicy({ model: opts.route.model, tools: [], builtins: offered, ...(opts.route.provider.auth ? { auth: opts.route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA] });
     },
-    configure: async ({ bridge, sandbox, proxy }) => {
+    configure: async ({ bridge, shell, sandbox, proxy }) => {
       await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...(opts.mcp ? [opts.mcp.name] : [])]);
       const conversations = join(opts.home, claudeProjectFolder(opts.cwd));
       await mkdir(conversations, { recursive: true, mode: 0o700 });
@@ -165,9 +163,9 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         ...(opts.instructions ? [opts.instructions] : []),
       ].join("\n\n");
       await writeFile(instructions, told, { mode: 0o600 });
-      // The shell prefix: one program, a word Claude Code's shell runs before each command (its whole text as one argument).
-      const prefix = join(opts.dir, "pane-sh");
-      await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o700 });
+      // The shell prefix: the sandbox's shell (pty-pane.ts), a word Claude Code's shell runs before each command (its whole
+      // text as one argument).
+      const prefix = shell;
 
       const env: Record<string, string> = {
         PATH: opts.path ?? "/usr/bin:/bin",

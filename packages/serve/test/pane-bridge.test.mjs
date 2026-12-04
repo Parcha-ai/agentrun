@@ -57,6 +57,8 @@ test("the shell prefix: Claude Code's invocation is its one argument (or a shell
   assert.equal(commandOf(["source ~/.snapshot && eval 'ls' < /dev/null"]), "source ~/.snapshot && eval 'ls' < /dev/null");
   assert.equal(commandOf(["-c", "ls -la"]), "ls -la");
   assert.equal(commandOf(["ls", "-la"]), "ls -la");
+  assert.equal(commandOf(["-l", "-c", "echo hi"]), "echo hi", "a shell's call with its options before -c (a CLI's $SHELL)");
+  assert.equal(commandOf(["-c", "echo hi", "sh", "x"]), "echo hi");
 
   const none = await sh({}, "true");
   assert.equal(none.code, 126);
@@ -133,7 +135,7 @@ test("the MCP server's sandbox tools are pi's read, write and edit (bash only wh
   const missing = await client.callTool({ name: "read", arguments: { path: `${cwd}/nope.txt` } });
   assert.equal(missing.isError, true);
   assert.match(missing.content[0].text, /nope\.txt/);
-  assert.deepEqual(journal, [], "the sandbox's tools are the session's own work, in its conversation: none journaled as a server call");
+  assert.deepEqual(journal.filter((e) => e.kind === "agentrun.call.start").map((e) => e.data.tool), ["sandbox.write", "sandbox.edit", "sandbox.read", "sandbox.read"], "each sandbox call journaled on the run, as the server's web calls are");
 
   const withBash = await startPaneMcp({ sandbox: { env: bridge.env, bash: true }, journal: async () => undefined, redact: (text) => text });
   t.after(() => withBash.close());
@@ -141,4 +143,62 @@ test("the MCP server's sandbox tools are pi's read, write and edit (bash only wh
   assert.deepEqual((await second.listTools()).tools.map((tool) => tool.name).sort(), ["bash", "edit", "read", "write"]);
   const ran = await second.callTool({ name: "bash", arguments: { command: "cat src/new.txt | wc -l" } });
   assert.match(ran.content[0].text, /^\s*2\s*$/m);
+});
+
+test("the sandbox's calls are journaled on the run (input and output redacted, output cut at its bound, how long it took) and told as events; Claude Code's own Bash through the bridge is too, a pi tool's is not", { timeout: 120_000 }, async (t) => {
+  const journal = [];
+  const events = [];
+  const tools = (name) => (events.push({ name, phase: "start" }), (ok) => events.push({ name, phase: "end", ok }));
+  const { root, bridge } = await bridged(t, { journal: async (kind, data) => void journal.push({ kind, data }), redact: (text) => text.replaceAll("SECRET-1", "[redacted]"), events: { toolStart: (_id, name) => tools(name) } });
+  writeFileSync(join(root, "big.txt"), `SECRET-1\n${"x".repeat(20_000)}\n`);
+  const mcp = await startPaneMcp({ sandbox: { env: bridge.env, bash: true }, journal: async (kind, data) => void journal.push({ kind, data }), redact: (text) => text.replaceAll("SECRET-1", "[redacted]"), events: { toolStart: (_id, name) => tools(name) } });
+  t.after(() => mcp.close());
+  const client = await connect(t, mcp);
+  await client.callTool({ name: "read", arguments: { path: "big.txt" } });
+  await client.callTool({ name: "read", arguments: { path: "nope.txt" } });
+  await client.callTool({ name: "bash", arguments: { command: "echo SECRET-1 >/dev/null; echo ran" } });
+
+  const starts = journal.filter((e) => e.kind === "agentrun.call.start");
+  const ends = journal.filter((e) => e.kind === "agentrun.call.end");
+  assert.deepEqual(starts.map((e) => [e.data.tool, e.data.replaySafe]), [["sandbox.read", true], ["sandbox.read", true], ["sandbox.bash", false]], "a read is safe to run again, a command is not");
+  assert.deepEqual(ends.map((e) => e.data.callId), starts.map((e) => e.data.callId));
+  assert.deepEqual(ends.map((e) => e.data.status), ["done", "failed", "done"]);
+  for (const end of ends) assert.ok(Number.isInteger(end.data.ms) && end.data.ms >= 0, `${end.data.callId}: how long it took`);
+  assert.ok(ends[0].data.output.length < 5_000, `the output journaled is cut: ${ends[0].data.output.length}`);
+  assert.match(ends[0].data.output, /^\[redacted\]/);
+  assert.match(ends[0].data.output, /more characters not journaled\)$/);
+  assert.match(starts[2].data.input.command, /echo \[redacted\] >/);
+  assert.deepEqual(events, [
+    { name: "sandbox.read", phase: "start" }, { name: "sandbox.read", phase: "end", ok: true },
+    { name: "sandbox.read", phase: "start" }, { name: "sandbox.read", phase: "end", ok: false },
+    { name: "sandbox.bash", phase: "start" }, { name: "sandbox.bash", phase: "end", ok: true },
+  ], "the MCP server's calls alone: the bridge operations under them are not told again");
+
+  journal.length = 0;
+  events.length = 0;
+  const ran = await sh(bridge.env, "echo SECRET-1; exit 3");
+  assert.equal(ran.code, 3);
+  assert.deepEqual(journal.map((e) => [e.kind, e.data.tool ?? e.data.status]), [["agentrun.call.start", "Bash"], ["agentrun.call.end", "failed"]], "Claude Code's Bash, as Claude names it; a non-zero exit is a failed call");
+  assert.equal(journal[0].data.input.command, "echo [redacted]; exit 3");
+  assert.equal(journal[1].data.output, "[redacted]\n");
+  assert.equal(journal[1].data.exitCode, 3);
+  assert.deepEqual(events, [{ name: "Bash", phase: "start" }, { name: "Bash", phase: "end", ok: false }]);
+});
+
+test("a sandbox call is journaled before it runs: a start entry that can't be written stops it; an end entry that can't be written leaves its answer as it was", { timeout: 120_000 }, async (t) => {
+  const { root, bridge } = await bridged(t);
+  const failing = (kind) => async (k) => {
+    if (k === kind) throw new Error("the journal is down");
+  };
+  const noStart = await startPaneMcp({ sandbox: { env: bridge.env }, journal: failing("agentrun.call.start"), redact: (text) => text });
+  t.after(() => noStart.close());
+  const stopped = await (await connect(t, noStart)).callTool({ name: "write", arguments: { path: "never.txt", content: "x" } });
+  assert.equal(stopped.isError, true);
+  assert.throws(() => readFileSync(join(root, "never.txt")), /ENOENT/, "not journaled, not run");
+
+  const noEnd = await startPaneMcp({ sandbox: { env: bridge.env }, journal: failing("agentrun.call.end"), redact: (text) => text });
+  t.after(() => noEnd.close());
+  const wrote = await (await connect(t, noEnd)).callTool({ name: "write", arguments: { path: "made.txt", content: "y" } });
+  assert.ok(!wrote.isError, `the call ran, so its answer is the call's: ${JSON.stringify(wrote.content)}`);
+  assert.equal(readFileSync(join(root, "made.txt"), "utf8"), "y");
 });

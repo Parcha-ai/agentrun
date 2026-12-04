@@ -33,6 +33,7 @@ import { AGY_CLI } from "../attach-clis.js";
 import { linkScript } from "./claude-attach.js";
 import { BOX_CWD } from "./codex-attach.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
+import { CALL_ENV, RUNNER_CWD_ENV } from "./pane-sh.js";
 import type { PtyPane, PtyPaneCommon } from "./pty-pane.js";
 
 /** The custom agent the pane's agy runs (`--agent`). */
@@ -173,7 +174,7 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         sideModels: [acp.AGY_SIDE_MODEL, acp.AGY_RATER_MODEL],
         ...(opts.route.provider.auth === "x-api-key" ? { auth: "x-goog-api-key" as const } : {}),
       }),
-    configure: async ({ sandbox, proxy }) => {
+    configure: async ({ bridge, shell, sandbox, proxy }) => {
       await agyHomeFiles(opts.home, opts.cwd);
       const told = [
         "You are a coding agent in a terminal, working on the agent's workspace with the person at the keyboard.",
@@ -193,7 +194,11 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
         PATH: opts.path ?? "/usr/bin:/bin",
         HOME: opts.home,
         LANG: "C.UTF-8",
-        SHELL: "/bin/bash",
+        // agy's `!` lines run in $SHELL: the sandbox's shell, never the runner's, each journaled as a `shell` call.
+        SHELL: shell,
+        [RUNNER_CWD_ENV]: opts.cwd,
+        [CALL_ENV]: "shell",
+        ...bridge.env,
         GEMINI_API_KEY: proxy.key,
         GOOGLE_GEMINI_BASE_URL: proxy.url,
         // agy reads only "true" here: "1" leaves its updater on, which replaces its own binary in place.

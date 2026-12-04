@@ -1,5 +1,5 @@
-// EXPERIMENTAL (a Claude Code pane, claude-attach.ts): the shell Claude Code's Bash runs its commands through on the
-// runner (its CLAUDE_CODE_SHELL_PREFIX), so each one runs in the agent's sandbox. Claude Code calls the prefix with its
+// EXPERIMENTAL (a PTY pane, pty-pane.ts): the shell a pane's CLI runs its commands through on the runner, so each one
+// runs in the agent's sandbox: Claude Code's Bash (its CLAUDE_CODE_SHELL_PREFIX) and agy's `!` lines (its SHELL). Claude Code calls the prefix with its
 // whole assembled invocation as one argument; this sends it to the pane's tool bridge (pane-bridge.ts `/exec`), writes the
 // command's output to stdout as it comes (Claude reads it there, a background command's too), and exits with the
 // command's exit code. A TERM, INT or HUP (Claude's Esc, a timeout's kill, the session's end) ends the request, and the
@@ -13,6 +13,8 @@ const BRIDGE_TOKEN_ENV = "AGENTRUN_PANE_BRIDGE_TOKEN_FILE";
 /** The CLI's own working directory on the runner, the workspace's stand-in there: a command run in it, or a folder under
  *  it, runs in the same folder under /workspace. */
 export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
+/** The name a command is journaled under, as its CLI names the tool that ran it (absent: "Bash", Claude Code's). */
+export const CALL_ENV = "AGENTRUN_PANE_CALL";
 const BOX_CWD = "/workspace";
 
 /** The sandbox's folder for `here`, the runner's folder a command was started in: the same under /workspace when it is
@@ -22,10 +24,12 @@ export function boxCwdOf(here: string, root: string | undefined): string {
   return here.startsWith(`${root}/`) ? `${BOX_CWD}${here.slice(root.length)}` : BOX_CWD;
 }
 
-/** The command Claude Code handed the prefix: its one argument, or a shell's `-c <command>`, or its words joined. */
+/** The command a CLI handed this program: Claude Code's prefix call, its one argument; a shell's call (a CLI that runs
+ *  `$SHELL`), the word after `-c`, its options before it (`-l -c <command>`) left out; else its words joined. */
 export function commandOf(args: readonly string[]): string {
   if (args.length === 1) return args[0]!;
-  if (args[0] === "-c" && args.length >= 2) return args[1]!;
+  const at = args.indexOf("-c");
+  if (at >= 0 && at + 1 < args.length && args.slice(0, at).every((arg) => arg.startsWith("-"))) return args[at + 1]!;
   return args.join(" ");
 }
 
@@ -40,7 +44,7 @@ export async function runInBox(command: string, env: NodeJS.ProcessEnv, write: (
   }
   try {
     const token = readFileSync(tokenFile, "utf8").trim();
-    const response = await fetch(`${base}/exec`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ command, cwd: boxCwdOf(here, env[RUNNER_CWD_ENV]) }), signal });
+    const response = await fetch(`${base}/exec`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ command, cwd: boxCwdOf(here, env[RUNNER_CWD_ENV]), call: env[CALL_ENV] || "Bash" }), signal });
     if (!response.ok || !response.body) {
       warn(`agentrun: the pane's tool bridge answered ${response.status}\n`);
       return 126;

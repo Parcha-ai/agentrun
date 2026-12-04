@@ -6,7 +6,8 @@
 // failure keeps Node's code). A client gone stops its program (the sandbox's process killed).
 //
 // Its clients: a pi pane's extension (pi-pane-extension.ts, inside pi), the pane MCP server's file tools (pane-mcp.ts,
-// pi's same definitions, for a CLI that takes its tools from MCP), and Claude's shell prefix (pane-sh.ts).
+// pi's same definitions, for a CLI that takes its tools from MCP), and Claude's shell prefix (pane-sh.ts), whose commands
+// are Claude's own Bash calls and are journaled here as such (`call` in the body).
 //
 // The sandbox is the session's (sharedBox): got when an operation first needs it, kept busy while one runs, and the pane
 // in use (`touch`) for as long.
@@ -17,6 +18,8 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { type AttachTouch, BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
+import { KINDS } from "./journal-kinds.js";
+import { journalCut, type ToolEvents } from "./pty-events.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
 
 /** Whether `header` is `Bearer <token>`, compared in constant time. */
@@ -33,6 +36,14 @@ export type PaneBridgeOptions = {
   readonly touch?: AttachTouch;
   /** A command's text as the sandbox runs it (a CLI's own working directory linked there first, pane-sh.ts). */
   readonly command?: (command: string) => string;
+  /** One journal entry on the run: a command a CLI sends as its own tool call (`call`, pane-sh.ts's "Bash") is journaled
+   *  as that call, its command and output redacted (`redact`), its output cut (pty-events.ts journalCut). The other
+   *  operations are a client's parts of a call journaled where it is made (the sandbox MCP server's) or kept in the CLI's
+   *  own session (pi's), so never here. */
+  readonly journal?: (kind: string, data: unknown) => Promise<unknown>;
+  readonly redact?: (text: string) => string;
+  /** Told of each journaled call as it starts and ends (pty-events.ts). */
+  readonly events?: ToolEvents;
 };
 
 /** The bridge, listening: where it answers, its token's file, the environment a client reads both from, and its close. */
@@ -40,8 +51,14 @@ export type PaneBridge = { readonly url: string; readonly tokenFile: string; rea
 
 type Operation = (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>;
 
+/** A CLI's name for its own call (`call` in an exec's body): "Bash". */
+const CALL_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/;
+/** The most bytes of a journaled command's output kept for its journal entry (cut again at its characters' bound). */
+const KEEP_BYTES = 64 * 1024;
+
 export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBridge> {
   const { box } = opts;
+  let calls = 0;
   /** `work` on the sandbox's client, the sandbox busy and the pane in use while it runs. */
   const inBox = async <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => {
     box.busy();
@@ -74,7 +91,36 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
     "/exec": (body, output, signal) => inBox(async (client) => {
       if (typeof body.command !== "string") throw new Error("exec takes a command");
       const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
-      return { exitCode: await boxExec(client, opts.command ? opts.command(body.command) : body.command, cwd, output, signal) };
+      const command = body.command;
+      const run = (out: (data: Buffer) => void) => boxExec(client, opts.command ? opts.command(command) : command, cwd, out, signal);
+      const name = typeof body.call === "string" && CALL_NAME.test(body.call) ? body.call : undefined;
+      if (!name || !opts.journal) return { exitCode: await run(output) };
+      // A CLI's own call: journaled, its output kept up to the journal's bound as it streams.
+      const redact = opts.redact ?? ((text: string) => text);
+      const callId = `bridge-${name}-${Date.now()}-${++calls}`;
+      const started = Date.now();
+      await opts.journal(KINDS.callStart, { callId, tool: name, input: { command: redact(command), cwd }, replaySafe: false, at: started });
+      const told = opts.events?.toolStart(callId, name);
+      const kept: Buffer[] = [];
+      let size = 0;
+      let exitCode: number | null | undefined;
+      let failed: string | undefined;
+      try {
+        exitCode = await run((data) => {
+          if (size <= KEEP_BYTES) kept.push(data);
+          size += data.length;
+          output(data);
+        });
+      } catch (error) {
+        failed = (error as Error)?.message ?? String(error);
+        throw error;
+      } finally {
+        const ok = failed === undefined && exitCode === 0;
+        told?.(ok);
+        const text = Buffer.concat(kept).toString("utf8") + (failed !== undefined ? `\n${failed}` : "");
+        await opts.journal(KINDS.callEnd, { callId, status: ok ? "done" : "failed", output: journalCut(redact(text)), ...(exitCode !== undefined ? { exitCode } : {}), ms: Date.now() - started, at: Date.now() }).catch(() => undefined);
+      }
+      return { exitCode };
     }),
   };
   const bridge = createServer((req, res) => {

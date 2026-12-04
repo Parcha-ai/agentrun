@@ -136,6 +136,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   const handed = [];
   const booked = [];
   const lines = [];
+  const journal = [];
   const session = await startAgyAttach({
     runId: "run-agy-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -147,6 +148,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary,
     path: process.env.PATH,
+    journal: async (kind, data) => void journal.push({ kind, data }),
     log: (line) => lines.push(line),
   });
   let stopped = false;
@@ -172,6 +174,13 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   const fail = (error) => new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-3000))}\nrequests: ${JSON.stringify(model.requests).slice(0, 3000)}\nlog: ${lines.slice(-30).join("\n")}\nagy's log: ${(() => { try { return readFileSync(join(home, ".gemini", "antigravity-cli", "cli.log"), "utf8").split("\n").slice(-80).join("\n"); } catch { return "none"; } })()}`);
   // agy's prompt: its input box, ready once the agent and its MCP servers are loaded.
   await until(() => session.host.terminals().length === 1 && term.written.length > 200, "agy's first screen", 60_000).catch((error) => { throw fail(error); });
+  // A second viewer that asks for the session's events: what a client measuring the pane reads instead of the screen.
+  const watcher = new WebSocket(url, { headers: { authorization: `Bearer ${handed[0].token}` } });
+  const told = [];
+  watcher.on("message", (data, binary) => void (binary ? undefined : told.push(JSON.parse(data.toString("utf8")))));
+  await new Promise((resolve) => watcher.once("open", resolve));
+  t.after(() => watcher.terminate());
+  watcher.send(JSON.stringify({ t: "hello", v: 1, cols: 120, rows: 40, pty: "last", events: true }));
   await new Promise((resolve) => setTimeout(resolve, 3000));
   for (const ch of "RUN-IT please") term.type(ch);
   await new Promise((resolve) => setTimeout(resolve, 300));
@@ -193,6 +202,28 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   assert.match(JSON.stringify(last.responses[0]), new RegExp(`from-box\\\\n${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), "the command's output, and the sandbox's /workspace its working directory");
   assert.match(JSON.stringify(last.responses[1]), /from-box/, "the read through the sandbox MCP server found the file bash made");
   assert.ok(booked.length >= turns.length && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
+
+  // The sandbox's calls journaled on the run, and the turn told on the wire: busy, the calls and requests, then idle.
+  const calls = journal.filter((e) => e.kind === "agentrun.call.end").map((e) => [journal.find((s) => s.kind === "agentrun.call.start" && s.data.callId === e.data.callId).data.tool, e.data.status]);
+  assert.deepEqual(calls, [["sandbox.bash", "done"], ["sandbox.read", "done"]], JSON.stringify(journal).slice(0, 2000));
+  await until(() => told.some((c) => c.t === "turn" && c.state === "idle" && c.ms > 0), "the turn's end on the wire", 30_000).catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(told)}`); });
+  assert.equal(told[0].t, "ready");
+  assert.deepEqual(told.filter((c) => c.t === "tool").map((c) => `${c.name}:${c.phase}${c.phase === "end" ? `:${c.ok}` : ""}`), ["sandbox.bash:start", "sandbox.bash:end:true", "sandbox.read:start", "sandbox.read:end:true"]);
+  const requests = told.filter((c) => c.t === "model" && c.phase === "end");
+  assert.ok(requests.length >= turns.length && requests.every((c) => c.end === "answered" && c.ms >= 0), JSON.stringify(requests));
+  const busy = told.findIndex((c) => c.t === "turn" && c.state === "busy");
+  const firstTool = told.findIndex((c) => c.t === "tool");
+  assert.ok(busy > 0 && busy < firstTool, `busy before the first call: ${JSON.stringify(told.slice(0, 8))}`);
+
+  // A person's `!` line (agy's bash mode) runs in $SHELL: the sandbox's, journaled as a `shell` call; never the runner's.
+  for (const ch of "!echo BANG > bang.txt") term.type(ch);
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  term.type("\r");
+  await until(() => existsSync(join(root, "bang.txt")) && readFileSync(join(root, "bang.txt"), "utf8").length > 0, "the ! line in the sandbox", 30_000).catch((error) => { throw fail(error); });
+  assert.equal(readFileSync(join(root, "bang.txt"), "utf8"), "BANG\n");
+  assert.ok(!existsSync(join(cwd, "bang.txt")), "nothing written on the runner");
+  await until(() => journal.some((e) => e.kind === "agentrun.call.end" && e.data.callId.startsWith("bridge-shell-")), "the shell call's end", 10_000);
+  assert.ok(journal.some((e) => e.kind === "agentrun.call.start" && e.data.tool === "shell" && e.data.input.command.includes("echo BANG")), JSON.stringify(journal).slice(-1500));
 
   const conversations = () => readdirSync(join(home, ".gemini", "antigravity-cli", "conversations")).filter((name) => name.endsWith(".db"));
   assert.equal(conversations().length, 1);
