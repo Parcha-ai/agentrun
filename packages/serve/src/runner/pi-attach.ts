@@ -30,7 +30,8 @@
 // private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
@@ -64,6 +65,48 @@ export const PI_SPILL_NAME = /^pi-[a-z]+-[0-9a-f]{16}(\.[A-Za-z0-9]{1,16})?$/;
 export const BOX_SPILL_DIR = "/tmp";
 /** The largest output file kept in the sandbox; a larger one is not kept, and the model is told so. */
 export const SPILL_MAX_BYTES = 64 * 1024 * 1024;
+/** How long a keep waits for pi to close an output file it named while still writing it; past that, the file is not
+ *  kept, and the keep says why. */
+export const SPILL_CLOSE_MS = 10_000;
+/** How often a keep looks whether pi has closed the file. */
+const SPILL_LOOK_MS = 25;
+
+/** Whether process `pid` holds `path` open: one of its file descriptors (Linux's /proc/<pid>/fd) resolves to it. False
+ *  once the process is gone; undefined where its descriptors cannot be read (no /proc, another OS). */
+export async function heldOpen(pid: number, path: string): Promise<boolean | undefined> {
+  if (!existsSync("/proc/self/fd")) return undefined;
+  let fds: string[];
+  try {
+    fds = await readdir(`/proc/${pid}/fd`);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? false : undefined;
+  }
+  // A descriptor's link names the file by its real path, links resolved.
+  const real = await realpath(path).catch(() => path);
+  for (const fd of fds) if ((await readlink(`/proc/${pid}/fd/${fd}`).catch(() => "")) === real) return true;
+  return false;
+}
+
+/** Resolves once process `pid` (pi) has closed `path`: none of its descriptors resolves to it. pi answers a person's
+ *  `!command` before the output file it names is closed (pi 1.5.2's executor ends the file's stream and returns without
+ *  waiting for it to finish) and says nothing when it is, so the file is read only after this. Where pi's descriptors
+ *  cannot be read, the file's size unchanged across two looks 100 ms apart. Rejects, saying so, when pi still writes it
+ *  after `ms`, or at `signal`. */
+export async function whenClosed(path: string, pid: number | undefined, ms: number = SPILL_CLOSE_MS, signal?: AbortSignal): Promise<void> {
+  const until = Date.now() + ms;
+  const pause = (wait: number) => new Promise<void>((resolve) => setTimeout(resolve, wait));
+  while (Date.now() < until) {
+    if (signal?.aborted) throw new Error(`${basename(path)} was not kept: its keep was called off`);
+    const held = pid === undefined ? undefined : await heldOpen(pid, path);
+    if (held === false) return;
+    if (held === undefined) {
+      const before = (await lstat(path)).size;
+      await pause(SPILL_LOOK_MS * 4);
+      if ((await lstat(path)).size === before) return;
+    } else await pause(SPILL_LOOK_MS);
+  }
+  throw new Error(`pi was still writing ${basename(path)} after ${ms / 1000} s: not kept`);
+}
 
 /** Where the runner's bridge listens, for pi alone (its child). */
 const LOOPBACK = "127.0.0.1";
@@ -360,24 +403,32 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // An output file of pi's (its TMPDIR's, by pi's name for one) copied into the sandbox's BOX_SPILL_DIR, then let go
     // here: the path the model (pi-pane-extension.ts) and a client (withSandboxOutputs) are told is the sandbox's.
     // Checked before any sandbox is got. Each file once, whoever asks first (the extension's hooks, the relay below):
-    // a second copy would find this one gone. One not kept is asked anew.
+    // a second copy would find this one gone. One not kept is asked anew. It is read once pi has closed it (whenClosed),
+    // and let go here only when what was copied is the whole of it: its size then, and pi not holding it.
+    let piPid: number | undefined;
     const kept = new Map<string, Promise<string>>();
     const keepOutput = (from: string, signal?: AbortSignal): Promise<string> => {
       let asked = kept.get(from);
       if (asked) return asked;
       asked = (async () => {
         if (dirname(from) !== spill || !PI_SPILL_NAME.test(basename(from))) throw new Error("only an output file of this pi's is kept");
+        await whenClosed(from, piPid, SPILL_CLOSE_MS, signal);
         const info = await lstat(from);
         if (!info.isFile()) throw new Error("only an output file of this pi's is kept");
         if (info.size > SPILL_MAX_BYTES) throw new Error(`the output is ${info.size} bytes, over the ${SPILL_MAX_BYTES} kept`);
         const bytes = await readFile(from);
         const to = `${BOX_SPILL_DIR}/${basename(from)}`;
         await inBox((client) => boxWrite(client, to, bytes, signal));
+        const after = await lstat(from);
+        if (after.size !== bytes.length || (piPid !== undefined && (await heldOpen(piPid, from)) === true)) throw new Error(`${basename(from)} changed while it was copied: not let go, asked anew`);
         await rm(from, { force: true });
         return to;
       })();
       kept.set(from, asked);
-      asked.catch(() => kept.delete(from));
+      asked.catch((error: unknown) => {
+        kept.delete(from);
+        log?.(`pi-attach: ${basename(from)} not kept: ${redact((error as Error)?.message ?? String(error))}`);
+      });
       return asked;
     };
     const pathOf = (body: Record<string, unknown>) => {
@@ -482,6 +533,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
+    piPid = pi.pid;
     stops.push(async () => {
       if (pi.exitCode !== null || pi.signalCode !== null) return;
       const gone = new Promise<void>((resolve) => pi.once("exit", () => resolve()));
