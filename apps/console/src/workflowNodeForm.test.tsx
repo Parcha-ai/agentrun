@@ -579,6 +579,73 @@ describe("NodeForm, a node's schema among its workflow's", () => {
   });
 });
 
+describe("NodeForm, a decision node's rule on its answers", () => {
+  const ROUTE = "/root/steps/7";
+  const SIFT = "/root/steps/6";
+  const gteOf = (host: Element, name: string) => fieldOf(host, name).querySelector<HTMLInputElement>("input")!;
+  it("edits a judged route's unsure as its branch, among the route's, and the confidence below which it is taken", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, ROUTE, { onDoc });
+    expect(fieldOf(host, "unsure").getAttribute("data-choice")).toBe("rule");
+    const branch = picker(fieldOf(host, "unsure"), "unsure branch")!;
+    expect((await optionsOf(branch)).map((option) => option.value)).toEqual(["", "deep", "quick"]);
+    await pick(branch, "quick");
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(fieldOf(host, "unsure").textContent).toContain("Written once it has a gte.");
+    await type(gteOf(host, "unsure"), "0.6");
+    await enter(gteOf(host, "unsure"));
+    const written = setField(allKinds, ROUTE, "unsure", { branch: "quick", gte: 0.6 });
+    expect(onDoc.mock.calls[0]).toEqual([written.doc, written]);
+    await pick(picker(fieldOf(host, "unsure"), "unsure branch")!, "deep");
+    const moved = setField(written.doc, ROUTE, "unsure", { branch: "deep", gte: 0.6 });
+    expect(onDoc.mock.calls[1]).toEqual([moved.doc, moved]);
+    await pick(picker(fieldOf(host, "unsure"), "unsure branch")!, "");
+    const removed = setField(moved.doc, ROUTE, "unsure", undefined);
+    expect(onDoc.mock.calls[2]).toEqual([removed.doc, removed]);
+  });
+  it("refuses a gte that is no number, there, and one with no branch to go with", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, ROUTE, { onDoc });
+    await type(gteOf(host, "unsure"), "0.6");
+    await leave(gteOf(host, "unsure"));
+    expect(errorOf(host, "unsure")).toBe("Pick the branch first.");
+    await type(gteOf(host, "unsure"), "most");
+    await leave(gteOf(host, "unsure"));
+    expect(errorOf(host, "unsure")).toBe("gte takes a number.");
+    expect(onDoc).not.toHaveBeenCalled();
+  });
+  it("edits a sift's keep as the question it keeps on, among its schema's, and the least answer kept", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, SIFT, { onDoc });
+    expect(fieldOf(host, "keep").getAttribute("data-choice")).toBe("rule");
+    const path = picker(fieldOf(host, "keep"), "keep path")!;
+    const options = await optionsOf(path);
+    expect(options.map((option) => option.value)).toEqual(["", "valid", "valid.confidence"]);
+    expect(options.find((option) => option.value === "valid")!.text).toContain("Does the text name a real thing?");
+    await pick(path, "valid");
+    const kept = setField(allKinds, SIFT, "keep", { path: "valid" });
+    expect(onDoc.mock.calls[0]).toEqual([kept.doc, kept]);
+    await type(gteOf(host, "keep"), "0.8");
+    await leave(gteOf(host, "keep"));
+    const least = setField(kept.doc, SIFT, "keep", { path: "valid", gte: 0.8 });
+    expect(onDoc.mock.calls[1]).toEqual([least.doc, least]);
+    await type(gteOf(host, "keep"), "");
+    await leave(gteOf(host, "keep"));
+    const any = setField(least.doc, SIFT, "keep", { path: "valid" });
+    expect(onDoc.mock.calls[2]).toEqual([any.doc, any]);
+  });
+  it("keeps a rule's part that names nothing the node has, picked", async () => {
+    const doc = setField(setField(allKinds, SIFT, "keep", { path: "gone", gte: 2 }).doc, ROUTE, "unsure", { branch: "lost", gte: 0.5 }).doc;
+    const keep = picker(fieldOf(mount(doc, SIFT), "keep"), "keep path")!;
+    expect(keep.getAttribute("data-value")).toBe("gone");
+    expect((await optionsOf(keep)).map((option) => option.value)).toEqual(["", "valid", "valid.confidence", "gone"]);
+    drop(document.querySelector("[data-node-form]")!.parentElement!);
+    const host = mount(doc, ROUTE);
+    expect(picker(fieldOf(host, "unsure"), "unsure branch")!.getAttribute("data-value")).toBe("lost");
+    expect(gteOf(host, "unsure").value).toBe("0.5");
+  });
+});
+
 describe("NodeForm, read only", () => {
   it("shows the node's values with no control to change them", () => {
     const host = mount(allKinds, "/root/steps/1", { readOnly: true });

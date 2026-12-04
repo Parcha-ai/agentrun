@@ -1,7 +1,7 @@
 import { EditError, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import * as React from "react";
 import { cn } from "../lib/cn";
-import { type FieldChoices, fieldChoices, type NodeFormCapabilities } from "../lib/nodeChoices";
+import { type AnswerRule, answerRule, type FieldChoices, fieldChoices, type NodeFormCapabilities } from "../lib/nodeChoices";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Chip } from "../ui/chip";
 import { Checkbox, Field, Input, Textarea } from "../ui/field";
@@ -124,10 +124,11 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const locked = field.name === "as" && underLabel;
           const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities);
           const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
+          const rule = answerRule(doc, path, field.name, value);
           return (
             <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
-              {...(choices ? { "data-choice": choices.many ? "many" : "one" } : {})}>
-              <Field label={field.name} required={field.required} note={field.description} group={choices?.many ? true : input.kind === "boolean" ? "heading" : undefined}
+              {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : {})}>
+              <Field label={field.name} required={field.required} note={field.description} group={choices?.many || rule ? true : input.kind === "boolean" ? "heading" : undefined}
                 hint={locked ? LABEL_KEY_HINT : undefined}
                 error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                 warning={mentions ? <MentionsNotice doc={doc} renamed={mentions} /> : undefined}>
@@ -135,7 +136,10 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                   ? <Input disabled readOnly value="" placeholder={String(node.label)} />
                   : choices
                     ? <ChoiceControl field={field} choices={choices} value={value} onValue={(next) => write(field, next)} />
-                    : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
+                    : rule
+                      ? <RuleControl field={field} rule={rule} value={value} onValue={(next) => write(field, next)}
+                        onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
+                      : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
                       onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
                       onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
               </Field>
@@ -202,6 +206,48 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
   }
   return <Picker label={field.name} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
     options={field.required ? choices.options : [{ value: "", label: "Not set" }, ...choices.options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
+}
+
+/** A decision node's rule on its answers: a picker of its part among what the node has, and its gte. A part picked
+ *  writes at once, with the gte the rule has; one picked for a rule that needs a gte it lacks waits for it. The gte
+ *  writes once the focus leaves it or Enter is pressed, with the part picked; empty removes it where the rule may
+ *  leave it out. Not set removes the rule. */
+function RuleControl({ field, rule, value, onValue, onError }: {
+  field: NodeField; rule: AnswerRule; value: unknown; onValue: (value: unknown) => void; onError: (message?: string) => void;
+}) {
+  const [held, setHeld] = React.useState<string>();
+  const [text, setText] = React.useState<string>();
+  const current = value as { [part: string]: unknown; gte?: number } | undefined;
+  const named = held ?? (typeof current?.[rule.pick] === "string" ? current[rule.pick] as string : "");
+  const done = (next: unknown) => { setHeld(undefined); setText(undefined); onValue(next); };
+  const choose = (part: string) => {
+    if (part === "") return done(undefined);
+    if (rule.gteNeeded && current?.gte === undefined) { setHeld(part); return onError(); }
+    done({ [rule.pick]: part, ...(current?.gte !== undefined ? { gte: current.gte } : {}) });
+  };
+  const commit = () => {
+    if (text === undefined) return;
+    const read = readDraft("gte", { kind: "number", integer: false }, text);
+    if (!read.ok) return onError(read.message);
+    if (!named) return onError(`Pick the ${rule.pick} first.`);
+    if (read.value === undefined && rule.gteNeeded) return onError(`${field.name} needs a gte.`);
+    done({ [rule.pick]: named, ...(read.value !== undefined ? { gte: read.value } : {}) });
+  };
+  return (
+    <div className="space-y-1.5">
+      <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-2">
+        <Picker label={`${field.name} ${rule.pick}`} value={named} placeholder="Not set" className="w-full"
+          options={[{ value: "", label: "Not set" }, ...rule.options]} onChange={choose} />
+        <Input aria-label={`${field.name} gte`} inputMode="decimal" placeholder="gte" spellCheck={false}
+          value={text ?? (current?.gte !== undefined ? String(current.gte) : "")} onChange={(event) => setText(event.target.value)} onBlur={commit}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") { event.preventDefault(); setHeld(undefined); setText(undefined); onError(); }
+            else if (event.key === "Enter") { event.preventDefault(); commit(); }
+          }} />
+      </div>
+      {held !== undefined && <p className="text-small text-muted-foreground">Written once it has a gte.</p>}
+    </div>
+  );
 }
 
 /** The code a rename did not rewrite: each node whose code or command still names the old key. */

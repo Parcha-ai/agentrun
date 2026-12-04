@@ -5,6 +5,7 @@
 // field with no such set, or a host that hands on none, keeps its plain input.
 
 import { locate, type WorkflowDocument } from "@dsl/edit";
+import { workflowGraph } from "@dsl/graph";
 import { type NodeField, nodeAt } from "./nodeFields";
 
 /** What the form reads of the server's GET /v2/capabilities answer. The console's `Capabilities` (lib/v2.ts) is one, so
@@ -91,4 +92,32 @@ function keep(value: unknown, options: Choice[], note: string): FieldChoices {
 /** `options`, with each of the document's values they lack added. */
 function keepAll(values: readonly string[], options: Choice[], note: string): FieldChoices {
   return { many: true, options: [...options, ...values.filter((value) => !options.some((option) => option.value === value)).map((value) => ({ value, label: value, description: note }))] };
+}
+
+/** A decision node's rule on its answers, an object of two parts: one picked among what the node has (`pick`), and the
+ *  number `gte`. A judged route's unsure: the branch taken when the answer is less sure than gte, both needed. A sift's
+ *  keep: the question it keeps on (a yes-or-no or score question of its schema, or how sure any answer is), and the
+ *  least answer kept, which it may leave out. Read off the node's questions as the DSL's graph gives them. */
+export type AnswerRule = { pick: "branch" | "path"; options: Choice[]; gteNeeded: boolean };
+
+/** The rule of `field` (a judged route's `unsure`, a sift's `keep`) valued `value`, or undefined for any other field,
+ *  and for a value that is not such a rule, which the form shows as the JSON it is. */
+export function answerRule(doc: WorkflowDocument, path: string, field: string, value: unknown): AnswerRule | undefined {
+  const pick = field === "unsure" ? "branch" : field === "keep" ? "path" : undefined;
+  if (!pick) return undefined;
+  if (value !== undefined && !(isObject(value) && Object.keys(value).every((key) => key === pick || key === "gte")
+    && (value[pick] === undefined || typeof value[pick] === "string") && (value.gte === undefined || typeof value.gte === "number"))) return undefined;
+  const questions = workflowGraph(doc).nodes.find((node) => node.path === path)?.questions ?? [];
+  const named = isObject(value) ? value[pick] : undefined;
+  if (pick === "branch") {
+    const branches = questions.find((question) => question.id === "branch")?.options ?? [];
+    return { pick, gteNeeded: true, options: keep(named, branches.map((branch) => ({ value: branch, label: branch })), "Not a branch of this route.").options };
+  }
+  return {
+    pick, gteNeeded: false,
+    options: keep(named, questions.flatMap((question) => [
+      ...(question.type === "noul" || question.type === "score" ? [{ value: question.id, label: question.id, ...(question.instructions ? { description: question.instructions } : {}) }] : []),
+      { value: `${question.id}.confidence`, label: `${question.id}.confidence`, description: `How sure the answer to ${question.id} is.` },
+    ]), "Not a question of this sift's schema.").options,
+  };
 }
