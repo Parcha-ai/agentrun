@@ -24,6 +24,8 @@ const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 const { clientCommand, clientLine, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION } = await import("../dist/runner/pi-attach.js");
+const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
+const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { CODEX_TUI_FLAG, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { runReadState } = await import("../dist/store-reads/runs.js");
@@ -530,6 +532,26 @@ test("a pi pane of an agent with an MCP server: pi is given the server under its
     assert.ok(!text.includes(handover.token), "nor the pane's token");
     assert.equal(statSync(path).mode & 0o777, 0o600);
   }
+
+  // The server's credential reaches nothing pi holds or sends: pi's environment (which holds the pane's token, by its
+  // variable), any file of the pane's data, a model request, the run's journal.
+  const envs = descendantEnvs("PI_CODING_AGENT_DIR=");
+  if (envs !== undefined) {
+    assert.ok(envs.length >= 1, "pi's process is this test's");
+    assert.ok(envs.some((env) => env.includes(`${PANE_MCP_TOKEN_ENV}=`)), "pi holds the pane's token");
+    for (const env of envs) assert.ok(!env.includes(token), "pi's environment holds no server credential");
+  }
+  for (const path of filesUnder(data)) {
+    let bytes;
+    try {
+      bytes = readFileSync(path);
+    } catch {
+      continue;
+    }
+    assert.ok(!bytes.includes(token), `${path} holds the server's credential`);
+  }
+  assert.ok(!JSON.stringify(requests).includes(token), "no model request carries it");
+  assert.ok(!JSON.stringify(await entries()).includes(token), "nor the run's journal");
 });
 
 test("the front's commands: deny by default, read against the pinned pi; a new RPC command of pi's fails this until looked at", () => {

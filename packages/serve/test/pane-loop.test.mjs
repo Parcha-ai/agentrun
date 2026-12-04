@@ -34,6 +34,7 @@ const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
+const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
@@ -630,12 +631,12 @@ async function agentMcp(t, name = "calc", body = { approvals: "never" }) {
     return { body: { tools: [`mcp:${name}/add`], ...body }, mcpPin };
   };
   const calls = () => fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "add");
-  return { fake, revised, calls };
+  return { fake, revised, calls, token };
 }
 
 test("a Codex pane of an agent with an MCP server: Codex is given the server under its own name, on the pane's token, and a call of its tool reaches it through the run's gateway, the call journaled", { timeout: 120_000 }, async (t) => {
-  const { revised, calls } = await agentMcp(t);
-  const { entries, logged } = await paneRun(t, { revised, hosted: { mcpLoopback: true } });
+  const { revised, calls, token } = await agentMcp(t);
+  const { entries, logged, dir } = await paneRun(t, { revised, hosted: { mcpLoopback: true } });
   const said = () => logged.join("\n");
   const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${said()}`);
@@ -646,6 +647,25 @@ test("a Codex pane of an agent with an MCP server: Codex is given the server und
   const start = journal.find((e) => e.data?.tool === "calc.add");
   assert.deepEqual(start?.data.input, { a: 2, b: 3 }, `the call is journaled: ${journal.map((e) => e.kind).join(",")}`);
   assert.deepEqual(journal.filter((e) => e.data?.callId === start.data.callId).map((e) => e.data.status ?? "started"), ["started", "done"]);
+
+  // The server's credential reaches nothing Codex holds: app-server's environment (which holds the pane's token, by its
+  // variable), its config or any file of the pane's data, the run's journal.
+  const envs = descendantEnvs("fake-codex-app-server.mjs");
+  if (envs !== undefined) {
+    assert.ok(envs.length >= 1, "app-server's process is this test's");
+    assert.ok(envs.some((env) => env.includes("AGENTRUN_PANE_MCP_TOKEN=")), "app-server holds the pane's token");
+    for (const env of envs) assert.ok(!env.includes(token), "app-server's environment holds no server credential");
+  }
+  for (const path of filesUnder(dir)) {
+    let bytes;
+    try {
+      bytes = readFileSync(path);
+    } catch {
+      continue;
+    }
+    assert.ok(!bytes.includes(token), `${path} holds the server's credential`);
+  }
+  assert.ok(!JSON.stringify(journal).includes(token), "nor the run's journal");
 });
 
 /** A Codex pane of an agent with an MCP server (agentMcp's `body`) whose session calls its add, on `launched`: what the call
