@@ -17,6 +17,11 @@ it("routes #/workflows, a new workflow and one workflow's editor, and leaves the
   expect(route("#/agents/kyb-check/workflow")).toEqual({ section: "agents", agent: "kyb-check", tab: "workflow" });
 });
 
+it("opens the Workflows list for an address whose id is a malformed escape, and throws nothing", () => {
+  expect(route("#/workflows/%E0/edit")).toEqual({ section: "workflows" });
+  expect(route("#/workflows/%/edit")).toEqual({ section: "workflows" });
+});
+
 it("opens the editor of an agent whose id is new at its own address, never the new workflow's form", () => {
   expect(route(workflowsHash("new"))).toEqual({ section: "workflows", workflow: "new" });
   expect(route(workflowsHash(null))).toEqual({ section: "workflows", workflow: null });

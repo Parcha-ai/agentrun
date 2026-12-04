@@ -2,9 +2,9 @@
 // each through the run's gate (RunGate's extension, which parks no workflow call: tool-gate.ts), so a tool set to deny is
 // refused in deniedText's words and one set to ask in the model-node words (a model node cannot wait for a person),
 // neither run nor booked; one allowed is offered, called once and booked once on the run's one ledger, on the run's own
-// keys (its claim's secrets and its tool plane). Main's NODE_TOOLS beyond the web tools (read, write, edit, browser) need
-// the run's Workspace and computer, which the workflow loop does not claim yet: a node naming one is refused at the claim
-// in words that name it, never offered or dropped silently.
+// keys (its claim's secrets and its tool plane). The tools beyond NODE_TOOLS' web tools (read, write, edit, browser) need
+// the run's Workspace and computer, which the workflow loop does not claim yet: a save refuses a node naming one, and a
+// revision stored before that is refused at the claim in words that name it, never offered or dropped silently.
 //
 // Through the real loop (startRunner over createWorkflowLoop and workflowSpecOf) on a real store; the shared scripted
 // origin calls a tool only when the request offers it (conformance-pi-adapter.mjs), and Parallel's search is the faux

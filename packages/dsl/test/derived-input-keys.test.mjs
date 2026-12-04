@@ -4,7 +4,7 @@
 // real input, refuses as before.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateWorkflow } from '../dist/index.js';
+import { formatPointerWarning, parsePointerWarning, validateWorkflow } from '../dist/index.js';
 
 const schemas = {
   A: { type: 'object' },
@@ -116,4 +116,51 @@ test('derived warnings come after the validator\'s own, and a refused document k
   assert.equal(refused.ok, false);
   assert.deepEqual(refused.issues.map(({ code }) => code), ['NODE_FIELD_INVALID']);
   assert.deepEqual(refused.warnings, ['STATE_PATH_UNPRODUCED at /root/steps/0: root.steps[0] (a): requires "nowhere" but no upstream node produces it; state here has only: question, doc']);
+});
+
+test('each derived warning is formatPointerWarning of the error it would be, and parsePointerWarning gives that error back', () => {
+  for (const [name, document] of breaks) {
+    const issues = validateWorkflow(document, { inputKeys: KEYS }).issues;
+    const { warnings } = validateWorkflow(document);
+    assert.deepEqual(warnings, issues.map(({ code, path, message }) => formatPointerWarning(code, path, message)), name);
+    assert.deepEqual(warnings.map(parsePointerWarning), issues.map(({ code, path, message }) => ({ code, pointer: path, message })), name);
+  }
+});
+
+test('a break in a route branch whose name holds ": " or "%" parses back to the node\'s own pointer', () => {
+  for (const branch of ['a: b', 'x:y', '50%', '%3A']) {
+    const route = { node: 'route', label: 'r', valuePath: 'question', branches: { [branch]: { body: agent('x', { state: { q: '{nowhere}' } }) }, other: { body: agent('y') } } };
+    const document = flow([agent('one'), route]);
+    const [issue] = validateWorkflow(document, { inputKeys: KEYS }).issues;
+    assert.equal(issue.path, `/root/steps/1/branches/${branch}/body`, branch);
+    const [warning] = validateWorkflow(document).warnings;
+    assert.deepEqual(parsePointerWarning(warning), { code: issue.code, pointer: issue.path, message: issue.message }, `${branch}: ${warning}`);
+  }
+});
+
+test('parsePointerWarning answers null for any other text, the validator\'s own advice among them, and never throws', () => {
+  const big = { node: 'map', label: 'each', itemsPath: 'question', as: 'rows', body: { node: 'extract', label: 'row', instructions: 'Row.', out: 'A' } };
+  const { input: _none, ...noInput } = flow([big]);
+  const [advice] = validateWorkflow(noInput).warnings;
+  assert.match(advice, /^map "each": /);
+  for (const text of [advice, '', 'warning', 'state_path_unproduced at /root: x', 'STATE_PATH_UNPRODUCED at /root', 'STATE_PATH_UNPRODUCED /root: x', undefined, null, 7, {}]) {
+    assert.equal(parsePointerWarning(text), null, JSON.stringify(text));
+  }
+});
+
+// The text itself: `CODE at <pointer>: <message>`, or `CODE: <message>` for the document. formatPointerWarning writes it
+// and parsePointerWarning reads it back, so a reader never splits it with a pattern of its own.
+test('the text reads as before for a pointer with no ":" or "%" in it, and "CODE: message" for the document', () => {
+  assert.equal(formatPointerWarning('STATE_PATH_UNPRODUCED', '/root/steps/1', 'root.steps[1] (two): interpolates {answer}'), 'STATE_PATH_UNPRODUCED at /root/steps/1: root.steps[1] (two): interpolates {answer}');
+  assert.equal(formatPointerWarning('STATE_PATH_EXCLUDED', '', 'output: never emits y'), 'STATE_PATH_EXCLUDED: output: never emits y');
+  assert.equal(formatPointerWarning('STATE_PATH_UNPRODUCED', '/root/branches/a~1b/body', 'm'), 'STATE_PATH_UNPRODUCED at /root/branches/a~1b/body: m');
+});
+
+test('every code, pointer and message round-trips, a pointer holding ": ", "%", " at " or a line break among them', () => {
+  const pointers = ['', '/root', '/root/steps/0', '/root/branches/a: b/body', '/root/branches/x:y/body', '/50%', '/%3A', '/%253A', '/ at /', '/a\n: b', '/~0~1', '/:'];
+  const messages = ['', 'x', 'root.steps[1].branches.a: b (x): interpolates {nowhere}', 'a: b: c', 'line\nbreak', ' at /root: y'];
+  for (const code of ['STATE_PATH_UNPRODUCED', 'STATE_PATH_EXCLUDED', 'X', 'A1_B']) for (const pointer of pointers) for (const message of messages) {
+    const text = formatPointerWarning(code, pointer, message);
+    assert.deepEqual(parsePointerWarning(text), { code, pointer, message }, JSON.stringify(text));
+  }
 });

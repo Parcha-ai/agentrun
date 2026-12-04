@@ -55,10 +55,10 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
   // Unsaved: the text is not the saved workflow, as JSON (a save compares the same way, editBody). Reformatted or with
   // its keys in another order it is the same workflow; text that does not parse is an edit in progress.
   const dirty = !!agent && !(workflow !== undefined && same(workflow, agent.definition.workflow));
-  // The workflow a save on its way sends: leaving then loses nothing, as that save goes on without the page. An edit typed
-  // since is not in it, so a move away still asks (the same workflow reformatted is no edit, as above).
-  const sending = useRef<unknown>(undefined);
-  const guard = useUnsavedChangesGuard(dirty && !(saving && workflow !== undefined && same(workflow, sending.current)));
+  // A save on its way holds as unsaved edits do, until it lands: one that fails (another tab saved first, the network) has
+  // only this page to say so. It holds even when the text reads as the saved workflow again (an edit undone after Save):
+  // the save still carries the edit, so what is on screen is what it would drop.
+  const guard = useUnsavedChangesGuard(dirty || saving);
   const onText = (t: string) => { setText(t); setSaved(null); };
 
   const save = async () => {
@@ -69,8 +69,8 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
     const body = editBody(agent, { workflow: next }, note);
     if (body.unchanged) { setProblem({ kind: "other", message: "Nothing to save: this is the saved workflow, and a note alone makes no new revision." }); return; }
     const { unchanged: _unchanged, ...send } = body;
-    sending.current = next;
-    setSaving(true); setProblem(null); setSaved(null);
+    // A read that failed before (a Reload) is not this save's: its answer takes the banner.
+    setSaving(true); setProblem(null); setSaved(null); setLoadError(null);
     try {
       const r = await v2.updateDefinition(agent.agent_id, send, etag);
       if (!shown.current) return;
@@ -113,7 +113,9 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
       </header>
       <div data-page-body className={cn(pageBodyClass, "space-y-4 p-5 md:p-6")}>
         {saved && <p className="font-mono text-small text-success-text" role="status">{saved}</p>}
-        {problem && !issues && (problem.kind === "conflict"
+        {/* A reload that could not read the current revision says so in place of the problem it was meant to clear. */}
+        {loadError ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Try again</Button>}>The current revision could not be read: <span className="font-mono">{loadError}</span> Your edits stay here, not saved.</Banner>
+          : problem && !issues && (problem.kind === "conflict"
           ? <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setTries((n) => n + 1)}>Reload</Button>}>Not saved: {problem.message} Another save landed first. Reload to edit the current revision; your edits here are dropped.</Banner>
           : <Banner tone="error" role="alert">Not saved: {problem.message}</Banner>)}
         <div className="flex min-h-0 flex-col gap-4 2xl:flex-row">
@@ -127,7 +129,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
       </div>
       {running && <WorkflowRunDialog agent={agent} v2={v2} go={go} onClose={() => setRunning(false)} upload={upload} limits={limits} />}
       <ConfirmDialog open={guard.asking} title="Leave without saving?" confirm="Leave" cancel="Stay" onConfirm={guard.leave} onCancel={guard.stay}>
-        The workflow's edits are not saved. Leaving drops them.
+        {saving ? "A save is on its way. Leaving now drops any edit it does not carry, and every edit if it fails." : dirty ? "The workflow's edits are not saved. Leaving drops them." : "The edits are saved now: leaving drops nothing."}
       </ConfirmDialog>
     </section>
   );

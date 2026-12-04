@@ -4,7 +4,7 @@
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { TSchema } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
-import { askedUrl, type FetchOptions, type FoundPage, type Page, type Part, partProblem, WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, webFetchText, type WebPage } from "@parcha/agentrun-web";
+import { askedUrl, type FetchAsk, type FetchOptions, type FoundPage, type Page, type Part, partProblem, WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, webFetchText, type WebPage } from "@parcha/agentrun-web";
 import { fetchOptions, logReceipt, webOf } from "./web-run.js";
 import { FAUX_ENV } from "./model.js";
 import { forModel, valueDetails } from "./result.js";
@@ -12,12 +12,19 @@ import { isUnavailable, planeOf, whyUnavailable } from "./tool-plane.js";
 
 export const WEB_FETCH_TOOL = "web_fetch";
 
-/** The part `options` names of the page at `url`, through the run's Web (where `options.objective` is given and a
- *  decider runs, the page's likeliest chunks), its receipt on the server's log (web-run.ts logReceipt); a failed Page
- *  saying why where web_fetch does not run here. A part a call may not ask for is refused first. */
+/** web_fetch's arguments as the run's Web asks them (FetchAsk): with an objective (a string), what it finds, the part
+ *  they name answered where nothing can be found; else that part. */
+export function fetchAskOf(args: { offset?: number | undefined; maxChars?: number | undefined; objective?: unknown }): FetchAsk {
+  const part: Part = { ...(args.offset === undefined ? {} : { offset: args.offset }), ...(args.maxChars === undefined ? {} : { maxChars: args.maxChars }) };
+  return typeof args.objective === "string" ? { find: args.objective, fallback: part } : { part };
+}
+
+/** What `options` asks of the page at `url`, through the run's Web (where it finds and a decider runs, the page's
+ *  likeliest chunks), its receipt on the server's log (web-run.ts logReceipt); a failed Page saying why where web_fetch
+ *  does not run here. A part a call may not ask for is refused first. */
 export async function fetchFor(env: NodeJS.ProcessEnv, url: unknown, options: FetchOptions = {}): Promise<WebPage | Page | FoundPage> {
   const resolved = planeOf(env).web_fetch;
-  if (isUnavailable(resolved) && !partProblem(options)) return { ok: false, url: askedUrl(url), status: 0, title: "", text: "", links: [], error: `web_fetch does not run here: ${whyUnavailable(resolved)}` };
+  if (isUnavailable(resolved) && !partProblem(options.part ?? options.fallback ?? {})) return { ok: false, url: askedUrl(url), status: 0, title: "", text: "", links: [], error: `web_fetch does not run here: ${whyUnavailable(resolved)}` };
   const { answer, receipt } = await webOf(env).fetch(url, options);
   logReceipt(receipt);
   return answer;
@@ -37,7 +44,7 @@ export function webFetchTool(env: NodeJS.ProcessEnv, name = WEB_FETCH_TOOL, fake
     execute: async (args, _api, context) => {
       const { url, offset, max_chars, objective } = args as { url?: unknown; offset?: number; max_chars?: number; objective?: unknown };
       const signal = context?.abortSignal ? { signal: context.abortSignal } : {};
-      const page = fake ? await fake(url, { offset, maxChars: max_chars, ...signal }) : await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), offset, maxChars: max_chars, ...(typeof objective === "string" ? { objective } : {}), ...signal });
+      const page = fake ? await fake(url, { offset, maxChars: max_chars, ...signal }) : await fetchFor(env, url, { ...(await fetchOptions(env, FAUX_ENV)), ...fetchAskOf({ offset, maxChars: max_chars, objective }), ...signal });
       // The model reads the text; a script's nested call reads the page itself (TOOL_VALUE, hostToolOf).
       return forModel(webFetchText(page, name, save), { details: valueDetails(page) });
     },
