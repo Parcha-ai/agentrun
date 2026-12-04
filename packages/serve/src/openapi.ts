@@ -5236,22 +5236,21 @@ export const REQUEST_EXAMPLES: Record<string, Record<string, { summary: string; 
     },
   },
   createRun: {
-    agentic: { summary: "An agentic agent's run, capped at $1", value: { input: { content: "Research https://stripe.com and write the brief." }, max_cost_usd: 1 } },
+    agentic: { summary: "An agentic agent's run", value: { input: { content: "Research https://stripe.com and write the brief." } } },
   },
   createInlineRun: {
     agentic: {
-      summary: "A run, capped at $1, of version 3 of an agent another system owns, given inline",
+      summary: "A run of version 3 of an agent another system owns, given inline",
       value: {
         external: { source: "acme", kind: "agent", id: "due-diligence", version: 3 },
         definition: { name: "Due diligence", instructions: "Research the company you are given on the web and write a short brief: what it does, who runs it, red flags, and the sources you read.", tools: ["web_search", "web_fetch"] },
         input: { content: "Research https://stripe.com and write the brief." },
-        max_cost_usd: 1,
       },
     },
   },
   createTrigger: {
     schedule: {
-      summary: "A capped run of an agent every Monday at 09:00 UTC",
+      summary: "A run of an agent every Monday at 09:00 UTC, at $1: a trigger's runs need a cap, the target's or the agent's default",
       value: { name: "Weekly brief", source: { kind: "schedule", cron: "0 9 * * 1" }, target: { kind: "start_run", agent_id: "due-diligence", input: { content: "Research https://stripe.com again and say what changed this week." }, max_cost_usd: 1 } },
     },
   },

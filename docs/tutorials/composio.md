@@ -120,7 +120,7 @@ Try it:
 
 ```sh
 curl -sS -X POST "$BASE/v2/agents/hn-scout/runs" -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
-  -d '{"input": {"content": "Find the most discussed Hacker News post about SQLite and give its title and link."}, "max_cost_usd": 0.5}'
+  -d '{"input": {"content": "Find the most discussed Hacker News post about SQLite and give its title and link."}}'
 ```
 
 The run's Timeline shows each call as `hackernews · HACKERNEWS_SEARCH_POSTS`.
@@ -134,8 +134,9 @@ An app trigger needs your server's public address, since Composio sends each eve
 trigger** is off, with the line "App triggers need this server's public address: set AGENTRUN_PUBLIC_URL and restart."
 
 In **Triggers → New app trigger**, pick the saved `github` server and its event `GITHUB_ISSUE_CREATED_TRIGGER`, fill in
-the event's config (your repository's `owner` and `repo`), then the agent, what each run is asked and a cost cap, and
-press **Create app trigger**. This event polls GitHub, so it needs no webhook on the repository.
+the event's config (your repository's `owner` and `repo`), then the agent, what each run is asked and a cost cap (a
+trigger's runs need one, the trigger's own or the agent's default), and press **Create app trigger**. This event polls
+GitHub, so it needs no webhook on the repository.
 
 The server does the Composio side with the saved server's key:
 
