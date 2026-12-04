@@ -343,7 +343,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code." } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -351,7 +351,9 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     await store.close().catch(() => {});
     await server.close().catch(() => {});
   });
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" } } });
+  // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
+  const { body: more = {}, ...pinned } = revised ? await revised(server, dir) : {};
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
@@ -607,6 +609,77 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
   assert.equal(git(workspace, "remote", "get-url", "origin"), `${site.url}/acme/widgets.git`);
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+/** An MCP server on loopback (fixtures/fake-mcp-server.mjs) saved on the server as `name`, and a revision granted its add,
+ *  pinned as a save pins it, with `body` beside (unattended by default: its calls need no person's approval). `fake.log`
+ *  holds what reached it. */
+async function agentMcp(t, name = "calc", body = { approvals: "never" }) {
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { mcpServersOverStore } = await import("../dist/mcp-servers-store.js");
+  const token = `not-a-secret-${"pane-agent-mcp-bearer"}`;
+  const fake = await startFakeMcp({ token });
+  t.after(() => fake.close());
+  const revised = async (server) => {
+    const registry = mcpServersOverStore(server, { AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64") }, "test");
+    registry.attach("http://127.0.0.1:9", "http://127.0.0.1:9", true); // key-gate: loopback-rule a local install's own address in a test, never an endpoint
+    t.after(() => registry.close());
+    await registry.save(name, { url: fake.url, auth: { type: "bearer", token } });
+    const row = await server.mcp.server(name);
+    const mcpPin = { [name]: { url: row.url, tools: row.tools.map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema })) } };
+    return { body: { tools: [`mcp:${name}/add`], ...body }, mcpPin };
+  };
+  const calls = () => fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "add");
+  return { fake, revised, calls };
+}
+
+test("a Codex pane of an agent with an MCP server: Codex is given the server under its own name, on the pane's token, and a call of its tool reaches it through the run's gateway, the call journaled", { timeout: 120_000 }, async (t) => {
+  const { revised, calls } = await agentMcp(t);
+  const { entries, logged } = await paneRun(t, { revised, hosted: { mcpLoopback: true } });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${said()}`);
+  assert.deepEqual(told, { server: "calc", tools: ["add"], add: "5" }, "listed under its name, only what the agent is granted, and its call answered by the server");
+  assert.equal(calls().length, 1, "the call reached the agent's server once");
+  assert.ok(calls().every((call) => call.authorization), "with the server's own credential, which the session never held");
+  const journal = await entries();
+  const start = journal.find((e) => e.data?.tool === "calc.add");
+  assert.deepEqual(start?.data.input, { a: 2, b: 3 }, `the call is journaled: ${journal.map((e) => e.kind).join(",")}`);
+  assert.deepEqual(journal.filter((e) => e.data?.callId === start.data.callId).map((e) => e.data.status ?? "started"), ["started", "done"]);
+});
+
+/** A Codex pane of an agent with an MCP server (agentMcp's `body`) whose session calls its add, on `launched`: what the call
+ *  answered, how many calls reached the server, and the call's journal records. */
+async function agentMcpCall(t, body, launched = {}) {
+  const { revised, calls } = await agentMcp(t, "calc", body);
+  const { entries, logged } = await paneRun(t, { revised, launched, hosted: { mcpLoopback: true } });
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const told = await until(async () => (await lines()).find((line) => line.server), `the agent's MCP server reached through the pane: ${logged.join("\n")}`);
+  const journal = await entries();
+  const start = journal.find((e) => e.data?.tool === "calc.add");
+  return { answer: told.add, sent: calls().length, statuses: journal.filter((e) => e.data?.callId === start?.data.callId).map((e) => e.data.status ?? "started") };
+}
+
+test("a Codex pane's call of an agent's MCP tool passes the run's one gate first, the web tools' own: one that asks a person is refused in words, since a pane's call has no one to ask, journaled refused, nothing sent", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, statuses } = await agentMcpCall(t, {});
+  assert.match(answer, /^mcp:calc\/add is set to ask a person first.*a pane's call has no one to ask: it was not run\.$/);
+  assert.equal(sent, 0, "nothing sent");
+  assert.deepEqual(statuses, ["started", "refused"]);
+});
+
+test("a Codex pane's call of an agent's MCP tool a setting denies is refused in the deny's words, nothing sent", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, statuses } = await agentMcpCall(t, { approvals: "never", toolSettings: { "mcp:calc/add": { permission: "deny" } } });
+  assert.match(answer, /mcp:calc\/add/);
+  assert.doesNotMatch(answer, /^5$/);
+  assert.equal(sent, 0, "nothing sent");
+  assert.deepEqual(statuses, ["started", "refused"]);
+});
+
+test("a Codex pane's calls of an agent's MCP tool count against the run's tool quotas, as its web calls do: one past the quota is refused in the quota's words, nothing sent", { timeout: 120_000 }, async (t) => {
+  const { answer, sent, statuses } = await agentMcpCall(t, { approvals: "never" }, { tool_quotas: [{ tools: ["mcp:calc/add"], most: 0 }] });
+  assert.match(answer, /tool quota of at most/);
+  assert.equal(sent, 0, "nothing sent");
+  assert.deepEqual(statuses, ["started", "refused"]);
 });
 
 test("the runner's Codex is fetched into the server's data directory while the agent's repository is cloned, not after", { timeout: 120_000 }, async (t) => {

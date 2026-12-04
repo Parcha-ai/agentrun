@@ -36,7 +36,9 @@ import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { adapterRunGate, capModelOf, claimLiveAt, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { adapterRunGate, capModelOf, claimLiveAt, mcpReachOf, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
+import { mcpNameOf } from "../tool-names.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
@@ -50,7 +52,7 @@ import type { ModelRoute } from "./model-route.js";
 import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { deniedText } from "../refusal-words.js";
-import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
+import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -339,6 +341,57 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
+            // The agent's own MCP servers (its revision's `mcp:` grants), opened for the claim as a headless run's are
+            // (adapter-run-spec.ts, mcpWhereHeld): their credentials stay in the claim's gateway, here on the runner, and the
+            // session reaches each through the pane's MCP server, under the server's own name. Each call passes the run's
+            // one gate first, the web tools' (paneGated below). A per_run server the run was handed no credential for is
+            // left out, said in the run's log.
+            const body0 = revision.body as { tools?: readonly string[]; toolSettings?: unknown };
+            const claimMcp = grants.some((grant) => grant.startsWith("mcp:"))
+              ? await mcpWhereHeld({
+                  claim,
+                  store: host.store,
+                  sealKey: host.sealKey,
+                  grants,
+                  // The gateway's one record on the run's root (an unpriced call's "not metered") goes in the pane's journal.
+                  harness: { commit: ((change: (tx: unknown) => Promise<unknown>) => change({ appendEntry: async (_conversation: number, entry: { kind: string; data: unknown }) => void (await append(entry.kind, entry.data)) })) as never },
+                  toolSettings: body0.toolSettings,
+                  work: async () => ws.workspace,
+                  launchInput: launch.input,
+                  hold: (values) => deps.redact.hold(values),
+                  redact,
+                  githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
+                  ...(host.githubMcpOrigin ? { githubMcpOrigin: host.githubMcpOrigin } : {}),
+                  ...(host.composioMcpOrigin ? { composioMcpOrigin: host.composioMcpOrigin } : {}),
+                  ...(await mcpReachOf(host)),
+                  say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
+                  ...claimMetering(host, undefined, launch),
+                })
+              : undefined;
+            holds.hold({ passed: claimMcp });
+            // Each served tool by the name the pane's journal records it under (<server>.<tool>), to its catalog name.
+            const servedCatalog = new Map<string, string>();
+            const agentServers = new Map<string, PaneServerTool[]>();
+            for (const tool of claimMcp?.tools ?? []) {
+              const catalog = claimMcp!.catalogOf(tool.name);
+              const named = catalog === undefined ? undefined : mcpNameOf(catalog);
+              if (!catalog || !named) continue;
+              const served: PaneServerTool = {
+                name: named.tool,
+                description: tool.description,
+                input: tool.inputSchema,
+                replaySafe: tool.replay === "safe",
+                catalog,
+                call: async (args, signal, callId) => {
+                  const answer = await tool.call(args, { callId, signal } as never);
+                  return { ok: answer.isError !== true, text: answer.text };
+                },
+              };
+              servedCatalog.set(`${named.server}.${named.tool}`, catalog);
+              agentServers.set(named.server, [...(agentServers.get(named.server) ?? []), served]);
+            }
+            const servers: PaneServer[] = [...agentServers].map(([name, tools]) => ({ name, tools }));
+
             // The agentrun MCP server: web_search and web_fetch, the server's own reach of the web past the sandbox's egress, on
             // the claim's keys (the tools' env, Settings-saved web keys among them, as a headless run's web tools read it, with
             // the model's env over it and the run's plane); and, with a repository, push_branch and open_pull_request, the
@@ -346,23 +399,26 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // a getter), and modelEnv itself stays the model's alone.
             const webEnv: NodeJS.ProcessEnv = { ...toolEnv };
             Object.defineProperties(webEnv, Object.getOwnPropertyDescriptors(modelEnv));
-            // Each web call asked of the run's gate first, as a headless run's is (adapter-run-spec.ts adapterRunGate): the
-            // tool settings read at each call (a deny saved since stops it), then the run's tool quotas, counted over the
-            // calls the run's journal shows (the pane's are journaled as agentrun.<tool>), asked as of webRevision. A call the
-            // gate would put to a person is refused: a pane's call has no card to wait on.
-            const webGate = await adapterRunGate(host.store, claim, webRevision as never, ws.workspace, undefined, {
+            // Each web call and each call of an agent's server asked of the run's one gate first, as a headless run's is
+            // (adapter-run-spec.ts adapterRunGate): the tool settings read at each call (a deny saved since stops it; an MCP
+            // tool's pin effect and arguments as the claim's MCP reads them), then the run's tool quotas, counted over the
+            // calls the run's journal shows (the pane's are journaled as agentrun.<tool>, a server's as <server>.<tool>),
+            // asked as of webRevision. A call the gate would put to a person is refused: a pane's call has no card to wait on.
+            const catalogOf = (wire: string) => (wire.startsWith(`${PANE_MCP_NAME}.`) ? wire.slice(PANE_MCP_NAME.length + 1) : servedCatalog.get(wire));
+            const paneGate = await adapterRunGate(host.store, claim, webRevision as never, ws.workspace, undefined, {
               facts: undefined,
               ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}),
-              catalogOf: (wire: string) => (wire.startsWith(`${PANE_MCP_NAME}.`) ? wire.slice(PANE_MCP_NAME.length + 1) : undefined),
+              ...(claimMcp ? { effectOf: (name: string) => claimMcp.effectOf(name), argumentsOf: (name: string) => claimMcp.argumentsOf(name) } : {}),
+              catalogOf,
             });
-            const paneCalls = async (tool: string | ((name: string, args: unknown) => boolean)) => toolCalls(await journalEntries(journal, writeCtx), typeof tool === "string" ? (name: string) => name === tool || name === `${PANE_MCP_NAME}.${tool}` : tool);
-            const webGated: PaneMcpOptions["gate"] = async (tool, input, callId) => {
-              const answer = await webGate({ tool, args: input, callId } as never, { ran: paneCalls });
+            const paneCalls = async (tool: string | ((name: string, args: unknown) => boolean)) => toolCalls(await journalEntries(journal, writeCtx), typeof tool === "string" ? (name: string) => name === tool || catalogOf(name) === tool : tool);
+            const paneGated: PaneMcpOptions["gate"] = async (tool, input, callId) => {
+              const answer = await paneGate({ tool, args: input, callId } as never, { ran: paneCalls });
               if (answer === "allow") return undefined;
-              if (answer === "deny") return deniedText(tool, undefined, webGate.permissions.denyFrom(tool));
+              if (answer === "deny") return deniedText(tool, undefined, paneGate.permissions.denyFrom(tool));
               if (typeof answer === "object" && "deny" in answer) return answer.deny;
               const because = typeof answer === "object" && answer.because ? ` (${answer.because})` : "";
-              return `${webGate.askedAs?.(tool, input) ?? tool} is set to ask a person first${because}, and a pane's call has no one to ask: it was not run.`;
+              return `${paneGate.askedAs?.(tool, input) ?? tool} is set to ask a person first${because}, and a pane's call has no one to ask: it was not run.`;
             };
             paneMcp = await startPaneMcp({
               ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
@@ -375,7 +431,8 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
               web: (host.paneWeb ?? serverWeb)(webEnv),
-              gate: webGated,
+              gate: paneGated,
+              ...(servers.length ? { servers } : {}),
               journal: (kind, data) => append(kind, data),
               redact,
               hold: (secrets) => deps.redact.hold(secrets),
@@ -474,7 +531,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 ...(resume ? { session: resume } : {}),
                 route: model.route,
                 ...(host.panePi?.binary ? { binary: host.panePi.binary } : {}),
-                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec } } : {}),
+                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec, servers: paneMcp.servers } } : {}),
               });
             } else {
               const { startCodexAttach } = await import("./codex-attach.js");
@@ -485,7 +542,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 model: model.codex,
                 ...(binary !== undefined ? { binary } : {}),
                 ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
-                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: paneMcp.token, toolTimeoutSec: mcpTimeoutSec } } : {}),
+                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: paneMcp.token, toolTimeoutSec: mcpTimeoutSec, servers: paneMcp.servers } } : {}),
               });
             }
             clock.touched(Date.now());

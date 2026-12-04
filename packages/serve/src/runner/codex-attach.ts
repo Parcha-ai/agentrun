@@ -96,7 +96,7 @@ export type CodexAttachOptions = {
   readonly instructions?: string;
   /** EXPERIMENTAL: the agentrun MCP server (pane-mcp.ts) Codex is given as `[mcp_servers.agentrun]`: its URL, and its
    *  bearer token, handed to app-server in `tokenEnv` (never written to its config). */
-  readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number };
+  readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number; /** The agent's own MCP servers the pane serves (PaneMcp.servers), each its own `[mcp_servers.<name>]`, behind the same token. */ readonly servers?: readonly { readonly name: string; readonly url: string }[] };
 };
 
 /** A started session: its stop, and its end of its own (app-server exited when nobody stopped it), with why. */
@@ -377,7 +377,7 @@ export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remo
 
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number } }): string {
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
@@ -419,8 +419,9 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     'trust_level = "trusted"',
     "",
     // Streamable HTTP, its bearer token read from the environment app-server is started with (bearer_token_env_var).
+    // The agent's own servers the pane serves, each under its name, on the same token.
     ...(opts.mcp
-      ? [`[mcp_servers.${toml(opts.mcp.name)}]`, `url = ${toml(opts.mcp.url)}`, `bearer_token_env_var = ${toml(opts.mcp.tokenEnv)}`, "startup_timeout_sec = 30", `tool_timeout_sec = ${opts.mcp.toolTimeoutSec ?? 600}`, ""]
+      ? [opts.mcp, ...(opts.mcp.servers ?? [])].flatMap((server) => [`[mcp_servers.${toml(server.name)}]`, `url = ${toml(server.url)}`, `bearer_token_env_var = ${toml(opts.mcp!.tokenEnv)}`, "startup_timeout_sec = 30", `tool_timeout_sec = ${opts.mcp!.toolTimeoutSec ?? 600}`, ""])
       : []),
   ].join("\n");
 }

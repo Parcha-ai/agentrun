@@ -91,7 +91,7 @@ export type PiAttachOptions = {
   readonly instructions?: string;
   /** The pane's MCP server (pane-mcp.ts): its URL, the bearer token pi sends it (from pi's environment, never in a file),
    *  its tools' names, and how long pi waits on a call. */
-  readonly mcp?: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number };
+  readonly mcp?: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number; /** The agent's own MCP servers the pane serves (PaneMcp.servers), behind the same token. */ readonly servers?: readonly { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] };
   /** Where the front listens: the runner's live bind and host when it is on another host than its server. */
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
@@ -317,7 +317,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // The run's model proxy: the pane's booking admits and books each request, under the policy that admits the tools
     // the session offers (pi's four, and the pane's MCP server's by pi's names for them).
     const { policyFor } = await import("./adapters/pi.js");
-    const offered = [...PI_PANE_TOOLS, ...(opts.mcp?.tools ?? []).map((tool) => piMcpToolName(opts.mcp!.name, tool))];
+    const offered = [...PI_PANE_TOOLS, ...(opts.mcp?.tools ?? []).map((tool) => piMcpToolName(opts.mcp!.name, tool)), ...(opts.mcp?.servers ?? []).flatMap((server) => server.tools.map((tool) => piMcpToolName(server.name, tool)))];
     const proxyKey = randomBytes(32).toString("base64url");
     const proxy = await startModelProxy(
       {
@@ -344,13 +344,16 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     await mkdir(sessions, { recursive: true, mode: 0o700 });
     await writeFile(join(opts.agentDir, "models.json"), JSON.stringify(piModels(opts.route, proxy.url, keyEnv), null, 2), { mode: 0o600 });
     await writeFile(join(opts.agentDir, "settings.json"), JSON.stringify({ defaultProvider: PI_PROVIDER, defaultModel: opts.route.model, ...(opts.effort ? { defaultThinkingLevel: opts.effort } : {}), enableInstallTelemetry: false, quietStartup: true }, null, 2), { mode: 0o600 });
-    // Its MCP servers: the pane's alone, its tools declared to the model as pi's own are (`direct`), its token from pi's
-    // environment. Written fresh, or removed, at each start: the server is this claim's.
+    // Its MCP servers: the pane's own and the agent's it serves (pane-mcp.ts `servers`), their tools declared to the model
+    // as pi's own are (`direct`), the token from pi's environment. Written fresh, or removed, at each start: the servers
+    // are this claim's.
     const mcpTokenEnv = PANE_MCP_TOKEN_ENV;
     const mcpConfig = join(opts.agentDir, "mcp.json");
     if (opts.mcp) {
-      const server = { url: opts.mcp.url, headers: { Authorization: `Bearer \${${mcpTokenEnv}}` }, exposure: "direct", ...(opts.mcp.timeoutSec ? { timeout: opts.mcp.timeoutSec } : {}) };
-      await writeFile(mcpConfig, JSON.stringify({ mcpServers: { [opts.mcp.name]: server } }, null, 2), { mode: 0o600 });
+      // Each server's bearer token is read from pi's environment (the one token for all: they are the pane's), never written.
+      const at = (url: string) => ({ url, headers: { Authorization: `Bearer \${${mcpTokenEnv}}` }, exposure: "direct", ...(opts.mcp!.timeoutSec ? { timeout: opts.mcp!.timeoutSec } : {}) });
+      const servers = Object.fromEntries([[opts.mcp.name, at(opts.mcp.url)], ...(opts.mcp.servers ?? []).map((server) => [server.name, at(server.url)])]);
+      await writeFile(mcpConfig, JSON.stringify({ mcpServers: servers }, null, 2), { mode: 0o600 });
     } else await rm(mcpConfig, { force: true });
     const work = join(opts.dir, "work");
     await mkdir(work, { recursive: true, mode: 0o700 });

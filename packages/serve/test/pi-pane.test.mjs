@@ -9,7 +9,7 @@
 // workspace). The model is a loopback gateway. Nothing is rented, and nothing leaves this machine.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -162,7 +162,7 @@ async function messagesGateway(t) {
 }
 
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
-async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp } = {}) {
+async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {} } = {}) {
   const dir = scratch(t, "pi-pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -170,7 +170,9 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp 
     await store.close().catch(() => {});
     await server.close().catch(() => {});
   });
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" } } });
+  // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
+  const { body: more = {}, ...pinned } = revised ? await revised(server) : {};
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
   // The run's resolved tool plane, as the server lays it at launch: its web tools on keyless Firecrawl (a fake of it here).
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane };
@@ -200,6 +202,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp 
       web_search: (args, signal) => paneSearch(env, args, signal),
       web_fetch: async (args) => (fetched.push(args), { ok: true, text: `the page at ${args.url}` }),
     }),
+    ...hosted,
   };
   const runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
@@ -472,6 +475,61 @@ test("a pi pane's cut output: pi writes the whole of it in the claim's folder, w
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).runner === null, `the stop ends the pane: ${said()}`);
   assert.deepEqual(spills(), [], "no output file of pi's left on the runner");
+});
+
+test("a pi pane of an agent with an MCP server: pi is given the server under its own name, on the pane's token by name in a 0600 file, offered its granted tool, and a call reaches the server through the run's gateway, journaled", { timeout: 120_000 }, async (t) => {
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const { mcpServersOverStore } = await import("../dist/mcp-servers-store.js");
+  const token = `not-a-secret-${"pi-pane-agent-mcp-bearer"}`;
+  const fake = await startFakeMcp({ token });
+  t.after(() => fake.close());
+  const revised = async (server) => {
+    const registry = mcpServersOverStore(server, { AGENTRUN_SEAL_KEY: SEAL_KEY.toString("base64") }, "test");
+    registry.attach("http://127.0.0.1:9", "http://127.0.0.1:9", true); // key-gate: loopback-rule a local install's own address in a test, never an endpoint
+    t.after(() => registry.close());
+    await registry.save("calc", { url: fake.url, auth: { type: "bearer", token } });
+    const row = await server.mcp.server("calc");
+    // Unattended: its calls need no person's approval (a pane asks none yet).
+    return { body: { tools: ["mcp:calc/add"], approvals: "never" }, mcpPin: { calc: { url: row.url, tools: row.tools.map(({ input_schema, ...tool }) => ({ ...tool, inputSchema: input_schema })) } } };
+  };
+  const { server, logged, requests, plan, entries, data } = await piPaneRun(t, { revised, hosted: { mcpLoopback: true } });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+  const client = await rpcClient(t, handover);
+
+  plan.push({ name: "mcp__calc__add", arguments: { a: 2, b: 3 } });
+  await client.send({ type: "prompt", message: "add" });
+  await until(() => client.seen.some((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+  assert.deepEqual(requests[0].tools.map((tool) => tool.name).sort(), ["bash", "edit", "mcp__agentrun__web_fetch", "mcp__agentrun__web_search", "mcp__calc__add", "read", "write"], "pi offered the agent's granted tool beside its own and the agentrun server's");
+  const end = client.seen.find((m) => m.type === "tool_execution_end");
+  assert.equal(end?.isError, false, JSON.stringify(end));
+  assert.match(JSON.stringify(end.result), /"text":"5"/, "the agent's server answered");
+  const calls = fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "add");
+  assert.equal(calls.length, 1, "the call reached the agent's server once");
+  assert.ok(calls[0].authorization, "with the server's own credential");
+  const journal = await entries();
+  const start = journal.find((e) => e.data?.tool === "calc.add");
+  assert.deepEqual(start?.data.input, { a: 2, b: 3 }, "the call is journaled");
+  assert.deepEqual(journal.filter((e) => e.data?.callId === start.data.callId).map((e) => e.data.status ?? "started"), ["started", "done"]);
+
+  // pi's MCP config names each server and the pane's token by its variable, never the token or the server's credential.
+  const configs = [];
+  const look = (dir, depth = 0) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory() && depth < 6) look(path, depth + 1);
+      else if (entry.name === "mcp.json") configs.push(path);
+    }
+  };
+  look(data);
+  assert.ok(configs.length >= 1, "pi's mcp.json is written");
+  for (const path of configs) {
+    const text = readFileSync(path, "utf8");
+    assert.deepEqual(Object.keys(JSON.parse(text).mcpServers).sort(), ["agentrun", "calc"]);
+    assert.ok(!text.includes(token), "the server's credential is never in it");
+    assert.ok(!text.includes(handover.token), "nor the pane's token");
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+  }
 });
 
 test("the front's commands: deny by default, read against the pinned pi; a new RPC command of pi's fails this until looked at", () => {

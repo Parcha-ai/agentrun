@@ -64,4 +64,18 @@ if (mcp) {
     appendFileSync(thread, `${JSON.stringify({ called: asked[1], answer: called.slice(0, 2000) })}\n`);
   }
 }
+// The agent's own MCP servers the pane serves (pane-mcp.ts `servers`), each its own [mcp_servers."<name>"] on the same
+// token: listed, and its add called once with {a: 2, b: 3} where it offers one, kept as a thread line of its own.
+for (const [, name, url, tokenEnv] of config.matchAll(/^\[mcp_servers\."([^"]+)"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/gm)) {
+  if (name === "agentrun") continue;
+  const rpc = (id, method, params) => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${process.env[tokenEnv]}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
+  const listed = await rpc(1, "tools/list", {});
+  const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
+  const added = tools.includes("add") ? await rpc(2, "tools/call", { name: "add", arguments: { a: 2, b: 3 } }) : undefined;
+  appendFileSync(thread, `${JSON.stringify({ server: name, tools, add: added === undefined ? null : (/"text":"([^"]*)"/.exec(added)?.[1] ?? added.slice(0, 200)) })}\n`);
+}
 writeFileSync(join(home, "stand-in.ready"), "1");
