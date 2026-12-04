@@ -137,8 +137,9 @@ function daemonAt(path: string): { daemon: Buffer; sha256: string } {
 }
 
 /**
- * A pause that ends early when signal aborts, never rejects, and holds no process open (its timer unref'd): the
- * listing's check after create answers (#untilListed), which no caller's signal stops, never keeps a script running.
+ * A pause that ends early when signal aborts, never rejects, and holds no process open (its timer unref'd): between
+ * its polls, the listing's check after create answers (#untilListed), which no caller's signal stops, keeps no script
+ * running. A listing call in flight still does until it returns, within listMs; no new one starts after listedMs.
  */
 const idle = (ms: number, signal: AbortSignal) =>
 	new Promise<void>((done) => {
