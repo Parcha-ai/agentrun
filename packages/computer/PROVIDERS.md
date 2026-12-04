@@ -949,12 +949,38 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   sha256, so a retried create finds the machine it already made. It deletes a machine whose create landed after the
   caller gave up. When two creates race, it keeps the oldest machine and deletes the rest. A GPU computer's GPUs go in
   the label `agentrun.computer.gpu` (`<type>:<count>`), which a retry and `attach` read back. Then it waits for the
-  machine to run, checks the labels `get` reads back, closes the session buses in `/tmp` (`/tmp/dbus-*`) to the
-  computer's user on a `child` host, uploads the daemon and checks its sha256, starts it, and probes from inside that
+  machine to run, checks the labels `get` reads back, uploads the daemon and checks its sha256, then starts it. On a
+  `child` host, one command after the upload installs it (moved into place only once it reads the uploaded sha256),
+  closes the session buses in `/tmp` (`/tmp/dbus-*`) to the computer's user and starts init; it starts nothing if the
+  install fails or a bus stays open, and each failure keeps its own words. An Archil computer's install is a command of
+  its own, with its folder mounted before init starts. Then create probes from inside that
   nothing answers directly and the kernel is the runtime you declare. Under `open` or a list, init starts the egress
   proxy before it leaves the machine's network, and the probe also checks that init's relay answers and that the
   proxy serves the spec's form. If any step fails after the machine exists, it
   deletes the machine and waits until `get` answers none, twice running.
+- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot(id, name, ctx), find?(name, ctx),
+  forget(image, ctx), images?(prefix, ctx) }`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
+  that `create` takes as `MachineRequest.image`, and answers a `BakedImage`: its ref and, where your API drops it, when.
+  `forget` deletes the image. The name is
+  `<prefix>-<the scope, host and image, 8 hex>-<the daemon's sha256, 12>`, the same in every process, so where your
+  images outlive the process, give `find`: it answers the image of that name, or none. A process that starts again asks
+  `find` first and makes no other; your `snapshot` of a name you already hold should replace it, never add one beside.
+  After the first create of an image, AgentRun bakes once per scope, image and daemon build in the process
+  (`src/hosted/bake.ts`). It makes a seed machine for that alone: its one label `agentrun.seed`, no network, at most
+  300 s to live, a `sleep` as a `pid1` host's command. It installs the daemon in the seed, snapshots it and deletes it
+  by its id. The creates after that start a new machine from the image with no upload and no install. One command
+  (`verify` on `pid1`, `ready` on `child`) reads the daemon back and checks it against the create's sha256 before
+  init starts. If the daemon reads another sha256, the create is refused, its machine deleted and the image dropped.
+  The process never takes that image again, even when `forget` failed and `find` still answers it: the next bake
+  snapshots the same name anew, over it.
+  Archil computers, GPU computers and dial machines always install. A failed bake is said once on `onNote` and tried
+  again after 10 minutes; until then, creates install. Where your API keeps images until they are deleted, give
+  `images`: the scope's images whose names start with a prefix, each `{ image, name, lastUsedAt? }`, its id as your
+  listing gives it and its last use, or its making where your API reports no use (E2B's does not: a sandbox made from
+  a snapshot leaves its template's `lastSpawnedAt` null, so an E2B snapshot's age counts from its `createdAt`). After
+  each bake AgentRun lists the bake's own prefix (the name less the daemon's 12 hex) and deletes with `forget`, by that
+  id, every image of another daemon build last used more than `bake.sweepAfterMs` ago (`HostedOptions`, 7 days by
+  default); never the current build's, never one with no last use, never another name.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.

@@ -17,7 +17,7 @@ const { piAdapter, PI_BASE_INPUT_TOKENS } = await import("../dist/runner/adapter
 const { heldRedactor } = await import("../dist/runner/redact.js");
 after(closeOpenSessions);
 
-const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "AGENT_THINKING", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN", "AGENTRUN_OPENCODE_STANDIN", "AGENTRUN_SERVE_OPENCODE_STANDIN"];
+const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PI", "AGENT_MODEL_PI_PRICE", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "AGENT_THINKING", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN", "AGENTRUN_OPENCODE_STANDIN", "AGENTRUN_SERVE_OPENCODE_STANDIN"];
 const CODEX_STAND_IN_FILE = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
 const CODEX_STAND_IN = { AGENTRUN_CODEX_STANDIN: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [CODEX_STAND_IN_FILE], env: { FAKE_CODEX_MODEL: "remote" } }) };
 const SOL = "openai/gpt-6.1-sol";
@@ -76,6 +76,18 @@ test("pi on Claude Sonnet 5.5 through a gateway thinks with a budget, so its lea
   const held = await api("POST", "/agents", agent("sonnet-held", { thinking: "medium", max_cost_usd: 0.09 }));
   assert.equal(held.status, 201, JSON.stringify(held.body));
   assert.deepEqual(capWarnings(held.body), [], JSON.stringify(held.body.warnings));
+});
+
+test("a pi agent naming no model is warned on pi's own default (AGENT_MODEL_PI), never the host's model", { timeout: 60_000 }, async (t) => {
+  // The host's model is Claude Sonnet 5.5; pi's own is GPT-6.1 Sol. A cap far below either warns, and the words name the
+  // model the agent's runs run on.
+  withEnv(t, { AGENT_MODEL_BASE_URL: "https://gateway.invalid/api/v1", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL: "anthropic/claude-sonnet-5.5", AGENT_MODEL_PI: SOL }, NAMES);
+  const { api } = await serve(t, { faux: undefined });
+  const saved = await api("POST", "/agents", agent("pi-own", { harness: "pi", max_cost_usd: 0.001 }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const [warning, ...more] = capWarnings(saved.body).map((w) => w.message);
+  assert.equal(more.length, 0, JSON.stringify(saved.body.warnings));
+  assert.match(warning ?? "", /below what openai\/gpt-6\.1-sol (at \w+ effort )?needs/, JSON.stringify(saved.body.warnings));
 });
 
 const sse = (events) => new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });

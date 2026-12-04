@@ -45,6 +45,15 @@
 // removes a credential for, so one marked ended first would leave it valid for its ttl with no machine. A remove that
 // fails, or an end composed without the runs' environment, leaves the row ending, and the janitor's kept pass removes the
 // credential and ends it.
+//
+// The plane's browser sessions go here too (runner/plane-browser.ts): a run whose revision binds the browser and whose
+// claim had no browser computer had its runner open them at the plane's vendor (Browserbase, Kernel), on the keys the
+// runner reads for it, under the run's labels. A claim ends the ones it made at its release, but a runner that died
+// first ended none, and the janitor skips those vendors (they end their own: Kernel only once a session sits idle, which
+// a holder of its CDP URL can put off without end). So once the run is final, each such vendor whose keys this runner
+// reads for the run lists the run's sessions by its label, and every one at or below the ending claim's epoch is deleted
+// (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
+// claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
 import { type ComputerProvider, epochOf, ok, releaseOlder } from "@parcha/agentrun-computer";
 import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
@@ -162,6 +171,9 @@ export interface RunEndComputersDeps {
   readonly timeoutMs?: number;
   /** The pause between tries. Default RUN_END_RETRY_MS. */
   readonly retryMs?: number;
+  /** The plane vendor `vendor`'s provider over `env` (the runner's environment with the run's browser keys): the
+   *  registry's (browser-computer.ts planeComputer), unless a test stands in for it. */
+  readonly planeVendor?: (vendor: string, env: NodeJS.ProcessEnv) => Promise<ComputerProvider>;
 }
 
 /** The run's end for its computers (RunEndComputersDeps): given the claim that ended the run, every computer of the run
@@ -197,7 +209,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
    *  (that end moved the run's epoch once past the claim's, run-patch.ts, and only a claim or its release moves it
    *  again), or the run can't be read to tell (the read failed, or found no run). A machine a later claim took back keeps
    *  its maker's label, at or below `epoch`, so only this read keeps the deletes off it. Said once in the log when so. */
-  const movedOn = async (runId: string, epoch: number): Promise<boolean> => {
+  const movedOn = async (runId: string, epoch: number, seen?: (run: { readonly revisionId: string; readonly epoch: number }) => void): Promise<boolean> => {
     const read = await store.runs.get(runId).then(
       (run) => (run ? { run } : { why: "no such run" }),
       (error: unknown) => ({ why: error instanceof Error ? error.message : String(error) }),
@@ -206,13 +218,85 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or the computer janitor (on ${VENDOR_ENDS_ITS_OWN} it ends only a machine a park kept: any other there runs until the vendor's own lifetime ends it)`);
       return true;
     }
-    if (read.run.epoch <= epoch + 1) return false;
+    if (read.run.epoch <= epoch + 1) {
+      seen?.(read.run);
+      return false;
+    }
     log(`run ${runId}'s end at claim ${epoch} lets no computer go: a later claim took the run again and may hold one of them, so they are that claim's to let go`);
     return true;
   };
+  /** Run `run`'s plane browser sessions at or below `epoch`, deleted at each vendor whose keys this runner reads for the
+   *  run (the file's header), `run` as the end read it. Never throws. */
+  const endPlaneBrowsers = async (runId: string, epoch: number, run: { readonly revisionId: string; readonly epoch: number }): Promise<void> => {
+    if (computers.launch || run.epoch > epoch + 1) return;
+    // A vendor's delete takes no signal and sets no timeout of its own: at the bound the run's end is answered whatever
+    // the vendor is doing (its call is left to finish on its own), as the computers' end is, said once.
+    const bound = deps.timeoutMs ?? RUN_END_COMPUTERS_MS;
+    const signal = AbortSignal.timeout(bound);
+    let stop = () => {};
+    const cut = new Promise<void>((resolve) => {
+      stop = () => {
+        log(`run ${runId} is over, but its browser sessions could not be let go: their vendor did not answer within ${bound / 1000} s, so they are left to it`);
+        resolve();
+      };
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    try {
+      await Promise.race([planeBrowsersEnd(runId, epoch, run, signal), cut]);
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  };
+  /** endPlaneBrowsers' reads and deletes, each vendor's under `signal`. Never throws. */
+  const planeBrowsersEnd = async (runId: string, epoch: number, run: { readonly revisionId: string; readonly epoch: number }, signal: AbortSignal): Promise<void> => {
+    try {
+      const { FAUX_ENV } = await import("../model.js");
+      if (deps.env?.[FAUX_ENV]) return;
+      const revision = await store.agents.revision(run.revisionId);
+      if (!revision) return;
+      const { PLANE_BROWSER_KEYS, planeBrowserKeys } = await import("../runner/plane-browser.js");
+      const { BROWSER_KEYS } = await import("../tool-plane.js");
+      const { planeComputer } = await import("../browser-computer.js");
+      const keys = await planeBrowserKeys({ store: { sealedKeys: store.sealedKeys, runs: store.runs }, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}) }, revision as never, runId);
+      const vendors = Object.entries(BROWSER_KEYS).filter(([, names]) => names.every((name) => Boolean(keys[name])));
+      if (vendors.length === 0) return;
+      const base: NodeJS.ProcessEnv = {};
+      for (const [name, value] of Object.entries(deps.env ?? {})) if (!PLANE_BROWSER_KEYS.includes(name)) base[name] = value;
+      for (const [vendor] of vendors) {
+        try {
+          const released = await releaseOlder(await (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys }), runId, epoch + 1, { signal });
+          if (!released.ok) log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${released.error.message}`);
+          else if (released.value.released.length > 0) log(`run ${runId} is over: let go of ${released.value.released.length === 1 ? "the browser session" : "the browser sessions"} its claims left on ${vendor}, ${released.value.released.map((ref) => ref.id).join(", ")}`);
+        } catch (error) {
+          log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    } catch (error) {
+      log(`run ${runId} is over, but its browser sessions could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   return async ({ runId, epoch }) => {
-    if (epoch <= 1) return;
-    if (await movedOn(runId, epoch)) return;
+    // A run whose last claim was its first: no earlier claim's computer to find, but its plane browser sessions, read
+    // once here (a read that fails leaves them to their vendor, said).
+    if (epoch <= 1) {
+      const run = await store.runs.get(runId).catch((error: unknown) => void log(`run ${runId} is over, but its browser sessions could not be let go: the run could not be read (${error instanceof Error ? error.message : String(error)})`));
+      if (run) await endPlaneBrowsers(runId, epoch, run);
+      return;
+    }
+    // The run as this end last read it, where no later claim had taken it: its plane browser sessions go once the
+    // computers' end is done.
+    let read: { readonly revisionId: string; readonly epoch: number } | undefined;
+    const seen = (run: { readonly revisionId: string; readonly epoch: number }) => void (read = run);
+    if (await movedOn(runId, epoch, seen)) return;
+    try {
+      await endComputers(runId, epoch, () => (read = undefined), seen);
+    } finally {
+      if (read) await endPlaneBrowsers(runId, epoch, read);
+    }
+  };
+  /** The computers' end for the claim at `epoch` (the file's header), once a first read found no later claim. `movedOnNow`:
+   *  told when the second read finds one. */
+  async function endComputers(runId: string, epoch: number, movedOnNow: () => void, readRun: (run: { readonly revisionId: string; readonly epoch: number }) => void): Promise<void> {
     const bound = deps.timeoutMs ?? RUN_END_COMPUTERS_MS;
     const signal = AbortSignal.timeout(bound);
     let said = false;
@@ -231,7 +315,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       log(`run ${runId} is over, but its kept computer's row could not be marked ending (${marked.why}): ${marked.id === undefined ? "no computer of the run is let go here, and the computer janitor's next sweep ends them" : `${marked.id} is left for its row's time, which ends it`}`);
       if (marked.id === undefined) return;
     }
-    if (await movedOn(runId, epoch)) return;
+    if (await movedOn(runId, epoch, readRun)) return movedOnNow();
     /** The kept machine this end leaves: a later claim's, or one whose row no try marked. */
     const spared = marked.kind === "marked" ? undefined : marked.id;
     /** The kept row this end marked ending: ended as soon as its own machine is gone (finishing), so a follow-up's park
@@ -294,5 +378,5 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     }
     // Its row, where it reads ended now (this end finished it, or it was ended before): the run's no more.
     await forgetEnded(store.settings, runId, epoch);
-  };
+  }
 }

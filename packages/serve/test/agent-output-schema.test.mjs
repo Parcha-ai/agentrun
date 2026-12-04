@@ -8,8 +8,10 @@
 // fit is trigger-targets.test.mjs's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { agent, flowAgent, follow, serve, withEnv } from "./support.mjs";
+import { agent, flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { fakeClock, schedule } from "./trigger-support.mjs";
 
 const { previousCarriedWords, previousResultTooLarge } = await import("../dist/trigger-targets.js");
@@ -128,7 +130,14 @@ test("the structured answer is read off the answer as written, then cut: a held 
   const { api } = await serve(t);
   assert.equal((await api("POST", "/agents", agent("digest", { output_schema: DIGEST }))).status, 201);
   const quoting = { quiet: false, items: [{ claim: `Acme's key ${held} leaked`, amount: Number(digits) }] };
-  const run = await answered(api, "digest", quoting);
+  // The model writes the held values without its request carrying them (a run's model requests are cut of them): the
+  // faux model reads the answer from a file.
+  const file = join(await scratch(t), "answer.json");
+  writeFileSync(file, JSON.stringify(quoting));
+  const started = await api("POST", "/agents/digest/runs", { input: { content: `Answer with the json in ${file}` } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  await follow(api, started.body.run_id, ["completed"]);
+  const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
   assert.deepEqual(run.result.output, { quiet: false, items: [{ claim: "Acme's key [redacted] leaked", amount: "[redacted]" }] }, "each held value is cut inside the output, its shape kept");
   assert.ok(!JSON.stringify(run.result).includes(held) && !JSON.stringify(run.result).includes(digits), "no held value anywhere in the result");
 });

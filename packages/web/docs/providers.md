@@ -158,7 +158,7 @@ The smoke's description snippets were 142 to 839 characters, with highlights on.
 
 A search's hold is 2 credits per 10 of its limit, rounded up: 2 credits for a limit of 4 or 10. It is charged the
 `creditsUsed` Firecrawl's answer reports, never above the hold. Measured on 2026-11-28: with each result scraped, a
-limit-4 search whose results were PDFs reported up to 162 credits, and one Seal-0 search 2,038 (a 1,024-page PDF among
+limit-4 search whose results were PDFs reported up to 162 credits, and one search 2,038 (a 1,024-page PDF among
 its results); the same searches without a scrape reported 2.
 
 ### Scrape, `POST /v2/scrape` (web_fetch)
@@ -211,8 +211,8 @@ through keyed Firecrawl: nothing is sent. Parallel, the default, is unaffected.
 
 ## Best and cheapest configurations
 
-These are the configurations used in the benchmark hand-off (B0 and C1). Where an option does not change the price, it
-is the same in both.
+Each provider's best configuration, and its cheapest, as priced here. Where an option does not change the price, it is
+the same in both.
 
 | Provider | Tool | Best | Cheapest | Price, best vs cheapest |
 |---|---|---|---|---|

@@ -108,6 +108,13 @@ def provider_request(url, body=None, timeout=10):
         raise ValueError("device_invalid_response") from None
 
 
+# The scope sets a device login takes: AgentRun's own, or the one servers before the runs:* rename grant.
+DEVICE_SCOPES = (
+    frozenset({"runs:read", "runs:write"}),
+    frozenset({"research:read", "research:write"}),
+)
+
+
 def authorization_error(error):
     code = error.payload.get("error")
     if code == "access_denied":
@@ -129,7 +136,7 @@ def authenticate(api_origin):
 def authorize(api_origin):
     try:
         metadata = validated(Metadata, provider_request(api_origin + "/api/v2/control/auth/device"))
-        if set(metadata["scope"].split()) != {"research:read", "research:write"}:
+        if frozenset(metadata["scope"].split()) not in DEVICE_SCOPES:
             raise ValueError("device_invalid_response")
         issuer = checked_url(metadata["issuer"], api_origin)
         if any(checked_url(metadata[key], api_origin) != issuer for key in ["device_authorization_endpoint", "token_endpoint"]):

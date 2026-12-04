@@ -38,10 +38,11 @@ export function messages(res, body, text, usage, stream) {
   ], { named: true });
 }
 
-/** A Responses answer that is one function call: `call.name` with `call.input` as its arguments. */
+/** A Responses answer that is one function call: `call.name` with `call.input` as its arguments, under `call.id` when it
+ *  names one (a run's second call needs its own). */
 export function responsesCall(res, body, call, usage, stream) {
   const args = JSON.stringify(call.input ?? {});
-  const item = { type: "function_call", id: "fc_faux_1", call_id: "call_faux_1", name: call.name, arguments: args, status: "completed" };
+  const item = { type: "function_call", id: `fc_${call.id ?? "faux_1"}`, call_id: call.id ?? "call_faux_1", name: call.name, arguments: args, status: "completed" };
   const response = { id: "resp_faux_1", object: "response", status: "completed", model: body?.model, output: [item], usage: { input_tokens: usage.input, output_tokens: usage.output, total_tokens: usage.input + usage.output, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
   if (!stream) return json(res, response);
   sse(res, [
@@ -57,7 +58,8 @@ export function responsesCall(res, body, call, usage, stream) {
 /** A Messages answer that is one tool_use block: `call.name` with `call.input`. */
 export function messagesCall(res, body, call, usage, stream) {
   const counts = messagesCounts(usage);
-  const block = { type: "tool_use", id: "toolu_faux_1", name: call.name, input: call.input ?? {} };
+  // A call may name its id: the CLI answers each id once, so a second call in a run needs its own.
+  const block = { type: "tool_use", id: call.id ?? "toolu_faux_1", name: call.name, input: call.input ?? {} };
   const message = { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [block], stop_reason: "tool_use", stop_sequence: null, usage: counts };
   if (!stream) return json(res, message);
   sse(res, [

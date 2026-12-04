@@ -8,7 +8,7 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
 /** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
-export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id"] as const;
+export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
@@ -33,7 +33,7 @@ export const BODY_FIELDS = {
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
   createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision"), ...HANDED_SECRET_FIELDS],
   sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS],
-  raiseRunCap: ["max_cost_usd", "limits"],
+  raiseRunCap: ["max_cost_usd", "limits", "ceiling_usd"],
   createFile: ["path", "size_bytes", "content_type", "sha256"],
   setCurrent: ["revision"],
   gradeRun: ["correct", "expected", "source", "label"],

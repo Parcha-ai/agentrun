@@ -9,6 +9,7 @@ import test from "node:test";
 import { createBrowserExtension } from "../dist/durable.js";
 import { FakeBackend, fakeDriver } from "../dist/testing/index.js";
 import { MAX_UPLOAD_BYTES, createRedactor, pageTools, workspaceFiles } from "../dist/index.js";
+import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
 import { startSite, totp } from "./fixtures/site.mjs";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -38,7 +39,7 @@ function rig(t, { downloads = null, interrupted = null } = {}) {
     settle: async (callId) => { opened.custody.push(["settle", callId]); if (cut?.callId === callId) cut = null; },
     ended: async () => false, dropped: async () => { opened.custody.push(["dropped"]); },
   };
-  const call = { callId: "c1", conversationId: 1, signal: undefined, label: "node", redact: (text) => text, evidence: { file: async () => null }, workspace, files: workspaceFiles(workspace) };
+  const call = { callId: "c1", conversationId: 1, signal: undefined, label: "node", redact: (text) => text, evidence: { file: async () => null }, workspace: folderWorkspace(workspace), files: workspaceFiles(workspace) };
   return { workspace, outside, driven, opened, port, call, tools: pageTools() };
 }
 
@@ -350,7 +351,7 @@ test("browser_downloads on a provider that keeps no downloads, or with no worksp
 
 test("the browser section names upload and downloads only for an agent offered them", async (t) => {
   const backend = new FakeBackend();
-  const { extension } = createBrowserExtension({ provider: () => backend.provider, driver: fakeDriver(backend), evidence: { file: async () => null }, workspace: () => scratchSync(t, "files-section-") });
+  const { extension } = createBrowserExtension({ provider: () => backend.provider, driver: fakeDriver(backend), evidence: { file: async () => null }, workspace: () => folderWorkspace(scratchSync(t, "files-section-")), files: workspaceFiles(scratchSync(t, "files-section-up-")) });
   const render = (tools) => extension.sections[0].render({ agent: { tools: tools.map((name) => ({ name })) }, read: { snapshot: async () => undefined }, conversationId: 1 }, {});
   const all = await render(["snapshot", "browser_downloads", "browser_upload"]);
   assert.match(all, /- browser_downloads: /);
@@ -363,7 +364,7 @@ test("the browser section names upload and downloads only for an agent offered t
 test("the browser section tells the model the browser opens with its agent's saved profile only when it does", async (t) => {
   const backend = new FakeBackend();
   const section = async (options) => {
-    const { extension } = createBrowserExtension({ provider: () => backend.provider, driver: fakeDriver(backend), evidence: { file: async () => null }, workspace: () => scratchSync(t, "signin-section-"), ...options });
+    const { extension } = createBrowserExtension({ provider: () => backend.provider, driver: fakeDriver(backend), evidence: { file: async () => null }, workspace: () => folderWorkspace(scratchSync(t, "signin-section-")), ...options });
     return extension.sections[0].render({ agent: { tools: [{ name: "snapshot" }, { name: "run" }] }, read: { snapshot: async () => undefined }, conversationId: 1 }, {});
   };
   const signedIn = await section({ signIns: true });
@@ -384,12 +385,12 @@ test("the fixture's code step signs in only after the password step, never on a 
   assert.match(await direct.text(), /Sign in with your password first/);
 });
 
-test("the durable extension lists browser_upload and browser_downloads only for a host with a workspace or a files port", (t) => {
+test("the durable extension lists browser_downloads only for a host with a workspace, and browser_upload only for one with a files port", (t) => {
   const backend = new FakeBackend();
   const base = { provider: () => backend.provider, driver: fakeDriver(backend), evidence: { file: async () => null } };
   const names = (options) => createBrowserExtension({ ...base, ...options }).tools.map((tool) => tool.name).filter((name) => name === "browser_upload" || name === "browser_downloads");
   assert.deepEqual(names({}), []);
-  assert.deepEqual(names({ workspace: () => scratchSync(t, "files-list-") }), ["browser_downloads", "browser_upload"]);
+  assert.deepEqual(names({ workspace: () => folderWorkspace(scratchSync(t, "files-list-")) }), ["browser_downloads"]);
   assert.deepEqual(names({ files: { resolve: async () => ({ refused: "no" }) } }), ["browser_upload"]);
 });
 

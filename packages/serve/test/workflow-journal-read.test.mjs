@@ -67,3 +67,21 @@ test("workflowCarry reads the state and the completed node's label from the one 
 
   await harness.close(BACKGROUND_CONTEXT);
 });
+
+test("workflowCarry says why a failed run's node failed: the failure's own words follow the node it failed at", async (t) => {
+  // The faux model answers 42; a node whose schema asks for a string fails its output check, the run's only failure.
+  const workflow = answerFlow();
+  workflow.schemas.Answer.properties.answer = { type: "string" };
+  workflow.root.steps[0].label = "complete";
+  const { store, claim } = await claimedWorkflow(t, workflow);
+  const { harness, outcome } = await runWorkflowOnJournal(store, claim, { workflow, input: { question: "What is six times seven?" } });
+  assert.equal(outcome.status, "refused", JSON.stringify(outcome));
+
+  const carry = await workflowCarry({ runId: "run-1", storage: store.readJournal("run-1"), revision: { body: { workflow } } }, outcome, { context: BACKGROUND_CONTEXT });
+  assert.equal(carry.state, "failed");
+  assert.ok(carry.summary.startsWith("failed at complete: "), carry.summary);
+  assert.notEqual(carry.summary, "failed at complete", "never the node's label alone");
+  assert.match(carry.summary, /^failed at complete: complete did not submit \(its delivery attempts are spent; the last was refused: submission does not satisfy the schema: \/answer: must be string\)$/, "the summary names the field the node's output missed");
+
+  await harness.close(BACKGROUND_CONTEXT);
+});

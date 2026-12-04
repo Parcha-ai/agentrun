@@ -389,6 +389,13 @@ export class Webhooks {
     return { attempts: (await this.store.channels.attempts(this.outbound.channel, ATTEMPTS_KEPT)).map(attemptView) };
   }
 
+  /** Whether a run's `type` notice would be queued now: a webhook set and on. The server's follower reads a run held in its
+   *  claim waiting on its person only while something hears it (held-waits.ts); read at each of its passes, so a webhook
+   *  set, set again after a 410 turned it off, or removed counts from the next. */
+  hears(_type: (typeof RUN_EVENTS)[number]): boolean {
+    return !this.closed && this.config !== undefined && !this.config.disabled;
+  }
+
   /** A run's moment, told by the server each time it sees it (a wait reached, an end the store has): queued once, when a
    *  webhook is set and on, with its ledger row in the same transaction. `marker` makes its webhook-id: the same moment,
    *  seen again after a restart, has the same id, which is a receiver's idempotency key. An end before the webhook was

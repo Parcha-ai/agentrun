@@ -18,6 +18,9 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore, sealRunMcpAuth } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -106,7 +109,7 @@ async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE]
   const seed = await landWorkflows(dir, "agent-1", FLOWS);
   const handed = (id) => sealRunMcpAuth(SEAL_KEY, id, { fake: { headers: { authorization: `Bearer ${TOKEN}` }, origin: new URL(fake.url).origin } });
   const inputOf = (n, id) => ({ content: `job ${n}: delete ${id}, then say the sum ${n + n + 1}`, a: n, b: n + 1, id });
-  const launchOf = (n, id, learning) => ({ input: inputOf(n, id), title: `job ${n}`, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...(learning ? { learning: startAt(learning) } : {}) });
+  const launchOf = (n, id, learning) => ({ input: inputOf(n, id), title: `job ${n}`, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learning ? { learning: startAt(learning) } : {}) });
   const logs = [];
   const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
   const route = { model: MODEL, provider: { api: "anthropic-messages", origin: gw.url, credential: () => `not-a-secret-${"pi"}` }, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, outputCeiling: 8_192, price, fetch: globalThis.fetch };

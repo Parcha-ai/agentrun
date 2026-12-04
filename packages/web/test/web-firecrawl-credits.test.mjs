@@ -81,7 +81,7 @@ test("the scrape hold: the PDF pages asked, the 200 Firecrawl's timeout reads un
   assert.equal(web.firecrawlFeeOf("/v2/scrape", { ...firecrawlScrapeBody(PUBLIC, { pdfMaxPages: 100 }), formats: ["markdown", { type: "json", prompt: "p" }] }).usd, credits(104));
 });
 
-test("a body asking for a proxy other than basic, or leaving it to Firecrawl, has no price here and is never sent", () => {
+test("a body asking for a proxy other than basic, or leaving it to Firecrawl, has no price here", () => {
   for (const proxy of ["enhanced", "auto", "stealth", undefined]) {
     const scrape = { ...firecrawlScrapeBody(PUBLIC), proxy };
     if (proxy === undefined) delete scrape.proxy;

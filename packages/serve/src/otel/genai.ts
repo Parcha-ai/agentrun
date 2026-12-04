@@ -8,11 +8,14 @@
 //   └─ execute_tool {tool.name}  INTERNAL  one per tool call (a nested call under the call that made it)
 // A plan-billed harness (its wire `plan`: its requests never reach the host) has a chat span per turn, with no usage
 // attributes at all and agentrun.billing=plan, never zeros; so does a request a plan billed (ModelUsage.billing).
-// Content (messages, prompts, tool arguments and results) is never on a span here: no attribute below carries any. Nor
-// is a name the model wrote, as written: a refused call is unnamed, and any other name is cut (tracedEvent, tracedModel).
+// Content (messages, prompts, tool arguments and results) is on no span here unless the runner opts in (content.ts:
+// off by default, and then on the agent's and tools' spans alone, redacted and capped); no attribute below carries any.
+// Nor is a name the model wrote, as written: a refused call is unnamed, and any other name is cut (tracedEvent,
+// tracedModel).
 import { normalizeUsage, otelUsage, type OtelUsage } from "@parcha/agentrun-import";
 import type { AdapterEvent, Ended, ModelUsage } from "@parcha/agentrun-kernel";
 import { redactSecrets } from "../learn/secrets.js";
+import { argumentsText, held } from "./content.js";
 
 /** The GenAI semantic conventions this mapping follows, stamped on every span until the spec has a schema URL. */
 export const SEMCONV_VERSION = "genai-0.1.0";
@@ -80,15 +83,25 @@ export function routeTrace(route: { readonly named?: string; readonly origin?: s
 
 /** What a run's trace hears of its session's events: a tool call's start, by the name its span carries (none: unnamed),
  *  whether it is an MCP server's, and whether its harness refused it (a tool the session does not have: never named); a
- *  call's end; a turn's end; any other event, only as the fact that one came. No content: no text, no argument, no
- *  result, and no name the model wrote that the session does not have. A call's `callId` matches its end and its
- *  children (`parent`); `shownId`, where given, is the id its span carries in its place (a run's process's post: its
- *  id cut, the raw one kept only to match). */
+ *  call's end; a turn's end; any other event, only as the fact that one came. No content, unless the runner captures
+ *  it (content.ts; then `args`, `result`, `text`, `text_end`, `input` and `instructions`, which a trace that does not
+ *  capture drops): else no text, no argument, no result, and never a name the model wrote that the session does not
+ *  have. A call's `callId` matches its end and its children (`parent`); `shownId`, where given, is the id its span
+ *  carries in its place (a run's process's post: its id cut, the raw one kept only to match). */
 export type TraceEvent =
-  | { readonly type: "tool_start"; readonly callId: string; readonly shownId?: string; readonly name?: string; readonly mcp?: boolean; readonly refused?: boolean; readonly parent?: string }
-  | { readonly type: "tool_end"; readonly callId: string; readonly isError: boolean }
+  | { readonly type: "tool_start"; readonly callId: string; readonly shownId?: string; readonly name?: string; readonly mcp?: boolean; readonly refused?: boolean; readonly parent?: string; readonly args?: string }
+  | { readonly type: "tool_end"; readonly callId: string; readonly isError: boolean; readonly result?: string }
   | { readonly type: "turn_end"; readonly status: string }
+  /** Content: a piece of the model's text, and its message's end. */
+  | { readonly type: "text"; readonly delta: string }
+  | { readonly type: "text_end" }
+  /** Content: a message the run's model was given, and the session's system prompt. Neither is the model's own event. */
+  | { readonly type: "input"; readonly text: string }
+  | { readonly type: "instructions"; readonly parts: readonly string[] }
   | { readonly type: "other" };
+
+/** A TraceEvent that is content alone: dropped by a trace that does not capture it. */
+export const contentEvent = (event: TraceEvent): boolean => event.type === "text" || event.type === "text_end" || event.type === "input" || event.type === "instructions";
 
 /** The longest name the model wrote that a span carries (a tool's, a model's): cut past it. */
 export const WRITTEN_MAX = 64;
@@ -131,22 +144,31 @@ export function tracedAgent(agent: AgentOfRun, redact?: (text: string) => string
 }
 
 /** How a trace names what its session's events name: `mcp`, whether a tool of that name is an MCP server's; `redact`, the
- *  runner's redactor. */
+ *  runner's redactor; `content`, whether its trace captures content (GenAiTracing.content): only then does an event
+ *  carry any. */
 export interface EventNaming {
   readonly mcp: (name: string) => boolean;
   readonly redact?: (text: string) => string;
+  readonly content?: boolean;
 }
 
 /** A session's event as its trace hears it (TraceEvent). A call its harness refused (a tool the session does not have)
- *  is never named: the name is the model's own words. Any other is named through the runner's redactor (written). */
+ *  is never named: the name is the model's own words. Any other is named through the runner's redactor (written). With
+ *  `naming.content`, a call's arguments (as JSON) and result and the model's text come too, held to HELD_MAX and not
+ *  yet redacted: the trace redacts content as it keeps it, with the run's redactor (tracer.ts). */
 export function tracedEvent(event: AdapterEvent, naming: EventNaming): TraceEvent {
   if (event.type === "tool_start") {
     const parent = event.parent === undefined ? {} : { parent: event.parent };
+    const args = naming.content ? argumentsText(event.args) : undefined;
+    const given = args === undefined ? {} : { args };
+    // A refused call's arguments are the model's words for a tool the session does not have: never kept.
     if (event.refused) return { type: "tool_start", callId: event.callId, refused: true, ...parent };
-    return { type: "tool_start", callId: event.callId, name: written(event.name, naming.redact), ...(naming.mcp(event.name) ? { mcp: true } : {}), ...parent };
+    return { type: "tool_start", callId: event.callId, name: written(event.name, naming.redact), ...(naming.mcp(event.name) ? { mcp: true } : {}), ...parent, ...given };
   }
-  if (event.type === "tool_end") return { type: "tool_end", callId: event.callId, isError: event.isError };
+  if (event.type === "tool_end") return { type: "tool_end", callId: event.callId, isError: event.isError, ...(naming.content && typeof event.result === "string" ? { result: held(event.result) } : {}) };
   if (event.type === "turn_end") return { type: "turn_end", status: event.status };
+  if (naming.content && event.type === "text") return { type: "text", delta: event.delta };
+  if (naming.content && event.type === "text_end") return { type: "text_end" };
   return { type: "other" };
 }
 
@@ -157,6 +179,29 @@ export function tracedEvent(event: AdapterEvent, naming: EventNaming): TraceEven
 export function tracedModel(asked: string | undefined, rule: { readonly known: (model: string) => boolean; readonly routed?: string; readonly redact?: (text: string) => string }): string | undefined {
   if (asked === undefined) return undefined;
   return written(rule.known(asked) ? asked : (rule.routed ?? asked), rule.redact);
+}
+
+/** What a run's spec says its trace names (AdapterRunSpec.trace, WorkflowRunSpec.trace): its route (the provider id its
+ *  model is named by, its host, its model), its other routes by the name its requests carry (ModelRequest.route), and the
+ *  agent it is a run of (its id and name as its row has them; the loop cuts them: tracedAgent). */
+export type SpecTrace = RouteTrace & { readonly routes?: ReadonlyMap<string, RouteTrace>; readonly agent?: AgentOfRun };
+
+/** How a loop names its requests' models: by its spec's trace (`trace`), its price table's model of an id (`priced`:
+ *  the id it prices a model by, where it has one), and the runner's redactor. */
+export interface RequestNaming {
+  readonly trace?: SpecTrace;
+  readonly priced?: (model: string) => string | undefined;
+  readonly redact?: (text: string) => string;
+}
+
+/** The model a request's chat span names (tracedModel): the one asked (`asked`, its body's) when the run knows it (its
+ *  route's model, another route's, or one its price table names by that same id: a CLI's table prices every id as the
+ *  session's model, so a priced id alone proves nothing), else the model of the route it came by (`route`: its name). */
+export function requestModel(asked: string | undefined, route: string | undefined, naming: RequestNaming): string | undefined {
+  const traced = naming.trace;
+  const routed = route === undefined ? traced?.model : traced?.routes?.get(route)?.model;
+  const known = (model: string) => model === traced?.model || [...(traced?.routes?.values() ?? [])].some((via) => via.model === model) || naming.priced?.(model) === model;
+  return tracedModel(asked, { known, ...(routed ? { routed } : {}), ...(naming.redact ? { redact: naming.redact } : {}) });
 }
 
 /** Span names: low-cardinality, never an id, a command or an argument. The run's span is named by its agent's name, else
@@ -182,7 +227,9 @@ function common(run: TracedRun, operation: "invoke_agent" | "chat" | "execute_to
   };
 }
 
-export const agentAttributes = (run: TracedRun): Attributes => common(run, "invoke_agent");
+/** The run's own span (invoke_agent): what every span carries, and `agentrun.billing=plan` when its harness is billed to
+ *  a plan (its wire `plan`). A run whose request a plan billed says so too, once that request ends (tracer.ts). */
+export const agentAttributes = (run: TracedRun): Attributes => ({ ...common(run, "invoke_agent"), ...(run.plan ? { "agentrun.billing": "plan" } : {}) });
 
 /** A request's counts on its span, by the rename table: gen_ai.usage.input_tokens INCLUSIVE of the cache (otelUsage, the
  *  import package's one reading of usage), never Anthropic's raw input. A request whose counts are not all counts has
@@ -208,9 +255,10 @@ export function requestError(ended: Ended | undefined, usage: Pick<ModelUsage, "
 }
 
 /** A model request's span: its route (the run's, or the one it came by: `route`, a name the run does not know naming
- *  none), the model asked, how it ended and, when it answered and is billed by the token, its counts. A plan's request
+ *  none), the model asked, the model that answered where its harness reports it (`answered`: a native job's turn, a
+ *  backend SDK run's job), how it ended and, when it answered and is billed by the token, its counts. A plan's request
  *  has no counts at all, and says it is the plan's. */
-export function chatAttributes(run: TracedRun, request: { readonly model?: string; readonly route?: string }, usage?: ModelUsage, ended?: Ended): Attributes {
+export function chatAttributes(run: TracedRun, request: { readonly model?: string; readonly route?: string }, usage?: ModelUsage, ended?: Ended, answered?: string): Attributes {
   const model = request.model ?? run.model;
   const via: RouteTrace = request.route === undefined ? run : (run.routes?.get(request.route) ?? {});
   const plan = run.plan === true || usage?.billing === "plan";
@@ -218,8 +266,9 @@ export function chatAttributes(run: TracedRun, request: { readonly model?: strin
   return {
     ...common(run, "chat"),
     ...(via.provider ? { "gen_ai.provider.name": providerName(via.provider) } : {}),
-    // The model asked for. gen_ai.response.model is never set: no usage the host reads names the model that answered.
+    // The model asked for; and the model that answered only where the harness says it (no usage the host reads names it).
     ...(model ? { "gen_ai.request.model": model } : {}),
+    ...(answered ? { "gen_ai.response.model": answered } : {}),
     ...(via.serverAddress ? { "server.address": via.serverAddress } : {}),
     ...(ended?.end === "answered" && ended.label === "filtered" ? { "gen_ai.response.finish_reasons": ["content_filter"] } : {}),
     ...(plan ? { "agentrun.billing": "plan" } : usage && error === undefined ? usageAttributes(usage) : {}),

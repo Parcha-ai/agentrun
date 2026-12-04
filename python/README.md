@@ -56,17 +56,17 @@ with `body_type=` as its content type.
 
 ## Examples
 
-Create an agent, start a run with a spend cap and wait for it:
+Create an agent, start a run and wait for it:
 
 ```python
 client.agents.create({"definition": {"id": "notes", "version": 1, "name": "Notes", "instructions": "Write what you are asked to a file.", "skills": [], "tools": ["write", "ask_person"]}})
-started = client.runs.start("notes", {"input": {"content": "Write notes.md about the Moon."}, "max_cost_usd": 0.5})
+started = client.runs.start("notes", {"input": {"content": "Write notes.md about the Moon."}})
 run = client.runs.wait(started["run_id"], timeout=120)
 print(run["status"], run["cost"]["usd"])
 ```
 
 `runs.wait` returns once the run ends (`completed`, `failed`, `cancelled`) or waits on a person (`input_required`,
-`paused`). Answer a question, or raise the cap of a run stopped at it, then wait again:
+`paused`). Answer a question, or raise the cap of a run paused at it (a cap the person asked for), then wait again:
 
 ```python
 pending = run.get("pending")

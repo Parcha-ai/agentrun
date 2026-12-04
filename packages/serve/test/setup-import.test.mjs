@@ -20,7 +20,7 @@ import { StoreBusy, StoreConstraint } from "../dist/store/index.js";
 import { launchBody } from "../dist/run-launch.js";
 import { at as minute, claudeSession, claudeSubagent, codexSession, piSession } from "./fixtures/import-sessions.mjs";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { call, client, cookieOf, FAUX, LAUNCH_HOOK_URL, scratch, serve, startServe, withEnv } from "./support.mjs";
+import { call, client, cookieOf, FAUX, LAUNCH_HOOK_URL, relaySigningCanary, scratch, serve, startServe, withEnv } from "./support.mjs";
 
 // The import finds each source's folders where the environment puts them: none of this machine's, for a server started
 // with this process's environment, so its scratch home is all it reads.
@@ -517,9 +517,9 @@ test("under its launcher, setup's import cuts each of the server's own secrets o
   // secret-custody.test.mjs's. The token list's is one id:secret entry, the only form the server takes. Each value is told
   // apart by its random part, not its name, and is as long as a provider's real key (109 characters, about an Anthropic
   // key's): with every name set, several times the page a pipe holds unread. The launch hook's secret is a whsec_ one, as
-  // the server takes it, with the hook's URL beside it (a secret alone is refused at start).
+  // the server takes it, with the hook's URL beside it (a secret alone is refused at start). The relay signing key's is an Ed25519 PEM led by its random part, the only key the server signs with.
   const names = /^SECRETS='([A-Z0-9_ ]+)'$/m.exec(readFileSync(LAUNCHER, "utf8"))[1].split(" ").filter((name) => name && name !== "AGENTRUN_STORE_URL");
-  const keys = Object.fromEntries(names.map((name) => [name, name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_TOKENS" ? `import:not-a-secret-${randomBytes(48).toString("hex")}` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? `whsec_${randomBytes(48).toString("base64")}` : `not-a-secret-${randomBytes(48).toString("hex")}`]));
+  const keys = Object.fromEntries(names.map((name) => [name, name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_TOKENS" ? `import:not-a-secret-${randomBytes(48).toString("hex")}` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? `whsec_${randomBytes(48).toString("base64")}` : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`not-a-secret-${randomBytes(48).toString("hex")}`) : `not-a-secret-${randomBytes(48).toString("hex")}`]));
   const KEY = Object.values(keys).join(" ");
   const root = await scratch(t);
   const home = join(root, "home");

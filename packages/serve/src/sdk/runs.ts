@@ -27,6 +27,7 @@ import type { SdkWorkflowCheckEvent } from "./check.js";
 import { promotionOf, promotionsOf, resetAtOf } from "../learn/promote.js";
 import { championTextOf, releaseSdkCheck, reserveSdkCheck, type SdkWorkflowCheck } from "../runner/promotion.js";
 import { sdkTakes, workflowDigest } from "../runner/workflow-first.js";
+import { callerNow } from "../run-caller.js";
 
 import { SDK_WORKFLOW_RUNTIMES, sdkBindingOf, type SdkBinding } from "./runtimes.js";
 import { BODY_FIELDS } from "../body-fields.js";
@@ -444,6 +445,7 @@ export class SdkRuns {
       // A shadow check needs the original agent's own answer, not an answer produced by its existing champion.
       const workflows = check ? [] : selected.workflows;
       const writers = [...new Set([...workflows.flatMap((flow) => selected.writers.get(flow) ?? []), ...(check ? (selected.drafts[check.workflow.name] ?? []) : [])])];
+      const caller = callerNow();
       const launch: RunLaunch = {
         input: { content: cleanedInput },
         title: title === undefined ? cleanedInput.trim().replace(/\s+/g, " ").slice(0, 80) : this.clean({ title }).title,
@@ -456,6 +458,8 @@ export class SdkRuns {
           sdk: { ...binding!, ...workflow, instructions: cleaned.instructions, ...(cleaned.model ? { model: cleaned.model } : {}) },
         }),
         ...(learning ? { learning: { ...learning, workflows: workflows.map((flow) => flow.name) } } : {}),
+        // Who it is started for (run-caller.ts): its learning reads only that caller's runs.
+        ...(caller !== undefined ? { caller } : {}),
       };
       const now = Date.now();
       try {

@@ -187,6 +187,11 @@ export class SlackPosts extends Webhooks {
     return { created: !was, view: this.slackView() };
   }
 
+  /** Whether a run's `type` notice would be posted now: Slack set and on, with the event on. */
+  override hears(type: (typeof RUN_EVENTS)[number]): boolean {
+    return super.hears(type) && this.wants(type);
+  }
+
   /** A run's notice, queued when its event is on. */
   override async emit(type: (typeof RUN_EVENTS)[number], run: RunNotice, marker: string): Promise<Emitted> {
     if (!this.wants(type)) return "off";

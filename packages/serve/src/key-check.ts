@@ -37,6 +37,9 @@ export const KEY_CHECKS: Record<string, (key: string, env: NodeJS.ProcessEnv) =>
   // One endpoint of monid's listing, the read a save pins grants from (monid.ts pinMonid): monid prices running an
   // endpoint, never its listing (https://docs.monid.ai/guide/pricing.html).
   monid: (key) => ({ url: `${MONID_API}/v1/endpoints?limit=1`, headers: { authorization: `Bearer ${key}` } }),
+  // The team's credit usage: Firecrawl bills a scrape, search, crawl or extract in credits, never a read of its usage
+  // (https://docs.firecrawl.dev/api-reference/endpoint/credit-usage, https://www.firecrawl.dev/pricing).
+  firecrawl: (key) => ({ url: "https://api.firecrawl.dev/v2/team/credit-usage", headers: { authorization: `Bearer ${key}` } }),
   // A list of the key's monitors: Parallel prices searches, extracts, decisions, task runs and a monitor's executions,
   // never a list (https://docs.parallel.ai/api-reference/monitor/list-monitors, https://docs.parallel.ai/getting-started/pricing).
   parallel: (key) => ({ url: "https://api.parallel.ai/v1/monitors?limit=1", headers: { "x-api-key": key } }),
@@ -49,6 +52,9 @@ export const KEY_CHECKS: Record<string, (key: string, env: NodeJS.ProcessEnv) =>
   // A list of the account's models: TypeSafe prices a System One request's input tokens
   // (https://docs.typesafe.ai/api/list-models, https://docs.typesafe.ai/models).
   typesafe: (key, env) => ({ url: `${typesafeBase(env)}/v1/models`, headers: { authorization: `Bearer ${key}` } }),
+  // fal's price of one model, a platform read that makes no job and bills nothing; it answers 401 to a key fal does not
+  // know (https://docs.fal.ai/platform-apis/v1/models/pricing).
+  fal: (key) => ({ url: "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux/schnell", headers: { authorization: `Key ${key}` } }),
   // A model provider's key: its list of models, or OpenRouter's record of the key; each prices tokens, and these use none
   // (https://platform.claude.com/docs/en/api/models/list, https://openrouter.ai/docs/api-reference/limits). OpenAI's is
   // in NOT_CHECKED. ANTHROPIC_BASE_URL is the gateway the model path sends Anthropic's key to, under that path's rule

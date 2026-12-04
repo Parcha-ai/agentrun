@@ -239,9 +239,13 @@ test("two builds of one recipe at once: the save that finds the name taken (409 
 	assert.deepEqual([cancelled.vendor.live(), cancelled.vendor.saved()], [[], []]);
 });
 
+/** Whether a file request is in flight: fs's own resources, FSReqPromise and FSReqCallback, and a file handle's CloseReq. */
+const fileInFlight = () => process.getActiveResourcesInfo().some((resource) => resource.startsWith("FSReq") || resource === "CloseReq");
 /**
  * `work` on node:test's fake setTimeout and Date, the clock moved a second at a time between turns of the event loop:
- * its answer, and the fake time it took.
+ * its answer, and the fake time it took. The clock holds while a file request is in flight (the build reads its recipe
+ * from box/): that read takes real time, and a loaded machine stretches it over thousands of turns, which would
+ * otherwise each be a fake second.
  */
 async function onFakeClock(t, work) {
 	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-01T00:00:00.000Z") });
@@ -253,7 +257,7 @@ async function onFakeClock(t, work) {
 		});
 		while (!done) {
 			await new Promise((resolve) => setImmediate(resolve));
-			if (!done) t.mock.timers.tick(1_000);
+			if (!done && !fileInFlight()) t.mock.timers.tick(1_000);
 		}
 		return { value: await running, tookMs: Date.now() - start };
 	} finally {

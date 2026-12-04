@@ -16,6 +16,7 @@ import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
 import type { RunTrigger, Target } from "./triggers.js";
+import { DEFAULT_HARNESS } from "./harness.js";
 
 /** Why a trigger may not message a run with no cap (server.ts NO_CAP). */
 const NO_CAP = "The run has no spend cap: a trigger only messages a run with one, as every turn it drives is capped.";
@@ -43,6 +44,9 @@ export interface TriggerTargetDeps {
   /** Whether `harness` is a harness recipe billed to its vendor's plan in this server's table (harness-table.ts
    *  recipeHarness) whose keys are not all saved (harness-keys.ts): a trigger never messages a run on one. Absent: none is. */
   planRecipe?(harness: string): boolean;
+  /** Refuses a harness this server does not offer (harness-allow.ts): 409 harness_not_allowed, before a firing's message
+   *  is queued. Absent: every one is offered. */
+  refuseHarness?(harness: string): Promise<void>;
   /** `work`, a write that may open run `runId` of agent `agentId` again, done in the agent's delete turn (server.ts
    *  runWrite): never under a purge of the run, and 410 purged after one. */
   runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
@@ -176,7 +180,7 @@ function carriedEntryBytes(entry: unknown): number {
  *  max_cost_usd: handedCap), the cap the hook told it for the firing (`told`: HandedStart's), and the launch secrets it
  *  carries (`sealed`: its model_key, keys and mcp_auth, sealed for the run; `keys`: the keys' names). Its effort is
  *  taken only when the target sets none. */
-export type HostStart = { readonly body: Json; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"] };
+export type HostStart = { readonly body: Json; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"] };
 
 /** A handed run's cap: its bound (the target's cap, else the agent's default on the revision the run starts on), which a
  *  host's own may lower and never raise; with no bound, the host's. A host's value that is no number is passed on, for
@@ -227,7 +231,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const pinned = await deps.start.pinnedOf(entry, { input: target.input });
       const revision = pinned?.revision;
       const defaultCap = (revision?.body as { maxCostUsd?: number } | undefined)?.maxCostUsd;
-      // A native run takes no cap and none of nativeRunOverrides, which its start refuses: so does a trigger on one.
+      // A native run takes no cap and none of nativeRunOverrides, which its start refuses: so does a trigger on one. Any
+      // other target needs no cap: with none of its own and none on the agent, its runs start with none, as a run
+      // started directly with none does (a hosted install may apply its own default).
       const native = revision !== undefined && nativeOf(revision.body) !== undefined;
       const start = native
         ? [
@@ -235,9 +241,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
             ...(defaultCap !== undefined ? [{ field: "target.agent_id", reason: "not_allowed", message: NATIVE_CAP_UNSUPPORTED }] : []),
             ...nativeRunOverrides(target).map((field) => ({ field: `target.${field}`, reason: "not_allowed", message: NATIVE_RUN_OVERRIDES_UNSUPPORTED })),
           ]
-        : target.max_cost_usd === undefined && defaultCap === undefined
-          ? [{ field: "target.max_cost_usd", reason: "missing", message: `Every run a trigger starts is capped: give the target a max_cost_usd or set the agent's (the agent ${target.agent_id} has none).` }]
-          : [];
+        : [];
       const wrong = revision ? await deps.start.explainRun(await deps.start.inputIssuesOf(revision, target.input), { input: target.input }, revision) : [];
       return [...start, ...wrong.map((issue) => ({ ...issue, field: `target.${issue.field}` }))];
     },
@@ -250,11 +254,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const handed = previous && entry.revision?.kind === "agentic" && typeof content === "string" ? await previousResultOf(store, deps, trigger) : "";
       const input = handed ? { ...(given as Json), content: `${content}${handed}` } : given;
       // The target's cap (for a handed firing, the lower of it and the cap the hook told: toldCap), else the agent's default
-      // as it stands now on the revision the run starts on, either of which a host's may lower and never raise: a run a
-      // trigger starts is never uncapped (capped), but a connected agent's, which its own CLI's limits keep and AgentRun
-      // can't cap (NATIVE_CAP_UNSUPPORTED). A told null was the agent's default, so a cap told or set since runs under
-      // that default too (`under_default`). The effort is the target's when it sets one, else the host's, else the agent's.
-      const native = Boolean(nativeOf(entry.revision?.body));
+      // as it stands now on the revision the run starts on, either of which a host's may lower and never raise; with
+      // neither, the host's, else none, as a run started directly with none. A connected agent's run is never capped: its
+      // own CLI's limits keep it (NATIVE_CAP_UNSUPPORTED). A told null was the agent's default, so a cap told or set since
+      // runs under that default too (`under_default`). The effort is the target's when it sets one, else the host's, else
+      // the agent's.
       const { max_cost_usd: hostCap, ...overlay } = host?.body ?? {};
       const body = { ...overlay, ...(input !== undefined ? { input } : {}) };
       const told = host?.told;
@@ -273,7 +277,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
-        { trigger, origin: { key: trigger.firing_key }, capped: !native, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
       );
       return { run_id: run.id };
     },
@@ -281,6 +285,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const run = await deps.momentOf(target.run_id);
       if (!run) throw new ApiError("not_found", `There is no run ${target.run_id}.`);
       if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here.");
+      // Never a turn on a harness this server does not offer (harness-allow.ts): refused at each firing, never queued.
+      await deps.refuseHarness?.(run.harness ?? DEFAULT_HARNESS);
       // Never a turn on a plan-billed recipe (its owner's own sign-in, a person's alone): checked again at each firing, as
       // the server may since have been started with that recipe; skipped in words, never queued.
       if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return { skipped: RECIPE_MESSAGE_PERSON_ONLY };

@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.81 (2026-12-01)
+
+- The loopback model proxy can now check who sends the session's key, not only the key (`ModelProxyOptions.peers`, Linux). Before, any process of the same user could read the key from the harness's environment and use the session's model credential. Now every process that holds the client's socket must be one the host named with `ModelProxy.admitProcess`: the exact process, pinned by its pid and start time, never one of its children and never the host itself. A connection with no holder, or one that is gone, is refused. The check only logs by default: each connection it would refuse is logged once as `would_refuse`, with the session, the reason and the holders' pids, never a key. Setting `AGENTRUN_MODEL_PROXY_PEER_CHECK=enforce` refuses them with a 403. The key is still required either way. The Codex and Claude Agent local machines, OpenCode and Goose turn the check on and name the process they spawn. A socket of another user is refused, unless that user is the one the host says the session runs as (`peers.runUid`), which is admitted on the key alone. A host whose `/proc` can't be read: under `enforce` on Linux the proxy refuses to start (`PROC_UNREADABLE`); otherwise it logs once that the check is off and admits on the key alone. <!-- changes/model-proxy-peer-check.md -->
+  - `ModelProxy` has a new method, `admitProcess(pid)`. A host that implements `ModelProxy` itself adds it.
+  - `AcpProxy`'s result may carry `admit(pid)`. The ACP harness calls it with the agent's pid once the agent is spawned.
+  - `@parcha/agentrun-kernel/host` exports `PEER_CHECK_ENV` and `peerModeOf(env)`.
+
+## 0.1.0-beta.80 (2026-12-01)
+
+- A skill's text no longer makes the claude-agent CLI read files from its host. The CLI reads every `@path` it finds in a skill as the skill loads, both in the SKILL.md and in the arguments the model hands the Skill tool, and puts the file into the model's context. The harness now hands the CLI a Read deny for every path (`permissions.deny: ["Read(//**)"]`), so none of those reads happen. Skills are still listed and still load, and their other files are read with `read_skill_file` as before. <!-- changes/claude-agent-skill-reads.md -->
+  - The model's Skill arguments are dropped by default: a call loads the skill by name. A skill written for `$ARGUMENTS` gets an empty value. A host whose disk belongs only to its owner can keep the arguments with the adapter's new `skillArgs` option. The Read deny applies either way.
+  - The deny covers the session's own folder too. On the pinned CLI a deny wins over any allow, so an `@./file` in a skill is not read either.
+  - Live tests on the pinned CLI cover each case and run in CI under `AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY=1`, so a CLI pin bump reruns them, and they fail rather than skip when the CLI is missing or different.
+
+## 0.1.0-beta.79 (2026-12-01)
+
+- The claude-agent harness hands the CLI every user message as written: a run's prompt, a follow-up, a steer and a recovery's turn. A message that starts with "/" is no longer run as one of the CLI's own commands, and an "@" mention in it is no longer expanded by the CLI. The model receives the text as the run sent it. <!-- changes/claude-agent-verbatim-input.md -->
+  - The CLI adds no per-turn context of its own at a follow-up's start (its token-budget line). The session's first request still carries the CLI's environment note, and the host's skills are listed to the model on its first step.
+  - One test now pins the options the harness hands the SDK's `query()`: no built-in tools, `permissionMode: 'dontAsk'`, `allowedTools` limited to the session's bridged tools, `settingSources: []`, `strictMcpConfig`, hooks and skill shell commands off, the CLI's environment built from the harness's list, a fresh 0700 config directory per drive, and the model reached through the session's proxy.
+
+## 0.1.0-beta.78 (2026-12-01)
+
+- The Claude CLI never runs a skill's own commands on the host. A skill's inline `` !`command` `` and a command hook in its front matter would each run in the CLI's own process, outside the session's tools, and a model that edits its run's skills could write either. <!-- changes/claude-skill-shell-off.md -->
+  - Every session starts the CLI with the `disableSkillShellExecution` and `disableAllHooks` settings. An inline command is replaced with `[shell command execution disabled by policy]` when the skill loads; before, the pinned CLI refused it at its Bash permission check, which failed the whole load. No command hook runs. The adapter's own hooks (its SDK callbacks) run as before.
+  - The CLI is handed each `SKILL.md` with a front matter of its `name` and `description` alone, then its body as written. Every other key (`hooks`, `allowed-tools`, `model`, `context` and the rest) is dropped. The skill's other files are handed over unchanged. The description is read with a strict YAML parse: core schema, no tags, no aliases, no duplicate keys, at most 64 KiB. A front matter that does not parse cleanly, or whose `name` and `description` are not both strings, gives an empty description; the original front matter never reaches the CLI.
+
 ## 0.1.0-beta.75 (2026-11-30)
 
 - A Claude Agent session resumed after a tool call waited for approval no longer tells the model the call's output is missing. The recovery note marks each completed or failed call whose result the resumed transcript already holds, including calls made inside codemode or tools_call, as being in the conversation above. Before, the note said the output of every call "is not shown here", so the model reported running the approved calls again. <!-- changes/claude-recovery-note-shown-results.md -->

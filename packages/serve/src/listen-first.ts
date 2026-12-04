@@ -2,13 +2,15 @@
 // start, a loaded machine), loading the server's modules is most of a start, and the store, the harness probes and Docker
 // come after it. Until the server takes this socket over (ServeOptions.listener), every request is answered here: the
 // server is warming. GET /v2/health says so (503, status "warming", the store "opening"), the API answers 503
-// `unavailable` with a Retry-After, and a browser gets a page that reloads itself. Only node's own modules load here.
+// `unavailable` with a Retry-After, and a browser gets a page that reloads itself. GET /v2/live answers 200: the process is
+// up, and a start is no reason to restart it (liveness.ts). Only node's own modules load here.
 import { randomBytes } from "node:crypto";
 import { statfs } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { networkInterfaces } from "node:os";
 import type { Duplex } from "node:stream";
+import { LIVE_OK } from "./liveness.js";
 
 /** The port a server takes when none is named: the first free one from here (cli.ts). */
 export const DEFAULT_PORT = 7340;
@@ -18,6 +20,18 @@ export const DEFAULT_HOST = "127.0.0.1";
 export const MIN_FREE_MIB = 64;
 /** How long a warming answer asks its caller to wait before it asks again (Retry-After), and the page's reload. */
 export const WARMING_RETRY_S = 2;
+
+/** An inbound X-Request-Id this server adopts as its own: letters, digits, `_` and `-`, at most 64 (a UUID a proxy in front
+ *  of it sends, say), so the id a caller sees in the header is the one its error names. */
+const CALLER_REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The id of request `req`, set as its X-Request-Id and named in its error's `request_id`: the caller's own X-Request-Id
+ *  when it sent one, once, that CALLER_REQUEST_ID takes; else a new one, `req_` and 16 hex digits. A header sent twice
+ *  (node joins its values into one, `first, second`), or one with any other character, is never adopted. */
+export function requestIdOf(req: IncomingMessage): string {
+  const sent = req.headers["x-request-id"];
+  return typeof sent === "string" && CALLER_REQUEST_ID.test(sent) ? sent : `req_${randomBytes(8).toString("hex")}`;
+}
 
 /** AGENTRUN_MIN_FREE_MB as MiB (MIN_FREE_MIB when unset), or undefined when it is no number of MiB, 0 or more. */
 export function minFreeMibOf(env: NodeJS.ProcessEnv): number | undefined {
@@ -89,7 +103,7 @@ const PAGE = `<!doctype html>
  *  token, no data, so it needs no Host check. */
 function warming(data: string, minFreeBytes: number | undefined) {
   return (req: IncomingMessage, res: ServerResponse): void => {
-    res.setHeader("x-request-id", `req_${randomBytes(8).toString("hex")}`);
+    res.setHeader("x-request-id", requestIdOf(req));
     res.setHeader("retry-after", String(WARMING_RETRY_S));
     res.setHeader("cache-control", "no-store");
     const path = (req.url ?? "/").split("?")[0]!;
@@ -98,6 +112,12 @@ function warming(data: string, minFreeBytes: number | undefined) {
       res.end(JSON.stringify(body));
     };
     req.resume();
+    if (path === "/v2/live") {
+      res.removeHeader("retry-after");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(LIVE_OK));
+      return;
+    }
     if (path === "/v2/health") {
       void statfs(data).then((fs) => fs.bavail * fs.bsize, () => undefined).then((free) => {
         const disk = free === undefined || minFreeBytes === undefined ? "cannot_check" : free >= minFreeBytes ? "ok" : "below_floor";

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { codexHookLocation, readConfigText } from './codex-worktree.js';
 import { takeHold, releaseHold } from '../harness-install.js';
+import { serveFile } from "../serve-file.js";
 
 export type CliLearningRuntime = 'codex' | 'claude-code';
 type ObjectValue = Record<string, unknown>;
@@ -252,7 +253,7 @@ async function unchangedLocation(options: CliLearningLocation, expected: Awaited
 export async function installCliLearning(options: CliLearningInstallOptions): Promise<CliLearningInstallStatus> {
   const url = cliLearningUrl(options.url);
   const paths = await location(options);
-  const command = options.command ?? [process.execPath, fileURLToPath(new URL('./entry.js', import.meta.url))];
+  const command = options.command ?? [process.execPath, fileURLToPath(serveFile('dist/cli-learning/entry.js'))];
   if (!command.length || command.some((part) => !part || /[\0\r\n]/.test(part))) throw new Error('Invalid hook executable arguments.');
   const dataDir = resolve(options.dataDir);
   const line = [...command, 'learning', 'hook', '--runtime', options.runtime, '--project', paths.project, '--data', dataDir, '--url', url].map(quote).join(' ');

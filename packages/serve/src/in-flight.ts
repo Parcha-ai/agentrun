@@ -1,43 +1,75 @@
-// What a live run is waiting on now (GRE-4835): every request it has sent and not had back, from the moment it was sent,
+// What a live run is waiting on now: every request it has sent and not had back, from the moment it was sent,
 // on every harness. A model request is its booking's record (the kernel's `runner.request`, written and stamped `at`
 // before the request leaves) with no `runner.turn` yet: the booking writes both for pi and for every CLI harness, in each
 // model session's conversation. A tool call (MCP, web, a subagent's, a sandbox command, one held for approval) is its
 // Timeline `tool_use` row with no `tool_result` row yet. A timeline page carries the list beside its rows
 // (run-reads-over-store.ts), so a run page shows "inkling-2-mini · 2:13" while a slow local model reads its prompt, where
-// before nothing showed until the answer came back.
+// before nothing showed until the answer came back. A workflow's decision is booked the same way under its receipt's id
+// (`decision:<id>`, a sha256 of what it asks), which names no model: it is listed as a decision, at the execution path its
+// run's saved progress asks it at, and a reader names it by that path's node in the run's graph.
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import type { EntryLike, TimelineEvent } from "./timeline/index.js";
 
-/** One request in flight. `name`: the model, by the id its request names (`inkling-2-mini`), or the tool. `started_at`: when it was sent (null for a model request a
- *  booking recorded before requests were stamped). `for_tool`: a tool's own model request (a web search's, a learned
- *  node's), which runs inside that call. `input_tokens_max`: the input a model request was admitted with, at most. */
-export type InFlight = { kind: "model" | "tool"; name: string; started_at: string | null; tool_use_id?: string; for_tool?: string; input_tokens_max?: number };
+/** One request in flight. `name`: the model, by the id its request names (`inkling-2-mini`), the tool, or `decision` for
+ *  a workflow decision's request. `started_at`: when it was sent (null for a model request a booking recorded before
+ *  requests were stamped). `for_tool`: a tool's own model request (a web search's, a learned node's), which runs inside
+ *  that call. `execution_path`: where the run keeps a decision's request, its node's execution path (a map's item's node:
+ *  `/root/steps/0/items/1/body`), or for a loop's `until` the loop's own; absent when its saved progress does not say.
+ *  `input_tokens_max`: the input a model request was admitted with, at most. */
+export type InFlight = { kind: "model" | "tool"; name: string; started_at: string | null; tool_use_id?: string; for_tool?: string; execution_path?: string; input_tokens_max?: number };
+
+/** The prefix a workflow decision's booking names its request by: `decision:<receipt id>` (the kernel's DECISION_KEY). */
+const DECISION = "decision:";
 
 const turnKey = (conversation: number | undefined, turn: number) => `${conversation ?? 0}:${turn}`;
 
-/** The model requests a run's sessions sent and have not had answered: each `runner.request` with no `runner.turn` of its
- *  turn in its conversation. A paid tool's charge (`paid`, its model `paid:<tool>`) is no model request: its call's row
- *  says it. A decision's request (`decision:<model>`) is its model's. */
-export function modelsInFlight(entries: readonly EntryLike[]): InFlight[] {
+type RequestData = { turn?: unknown; model?: unknown; at?: unknown; inputTokensMax?: unknown; host?: unknown; paid?: unknown };
+
+/** Each `runner.request` with no `runner.turn` of its turn in its conversation, but a paid tool's charge (`paid`, its
+ *  model `paid:<tool>`), which is no model request: its call's row says it. */
+function unanswered(entries: readonly EntryLike[]): (RequestData & { turn: number; model: string })[] {
   const answered = new Set<string>();
   for (const e of entries) {
     const turn = e.kind === RUNNER_RECORDS.turn ? (e.data as { turn?: unknown } | undefined)?.turn : undefined;
     if (typeof turn === "number") answered.add(turnKey(e.conversationId, turn));
   }
-  const out: InFlight[] = [];
+  const out: (RequestData & { turn: number; model: string })[] = [];
   for (const e of entries) {
     if (e.kind !== RUNNER_RECORDS.request) continue;
-    const d = (e.data ?? {}) as { turn?: unknown; model?: unknown; at?: unknown; inputTokensMax?: unknown; host?: unknown; paid?: unknown };
+    const d = (e.data ?? {}) as RequestData;
     if (typeof d.turn !== "number" || typeof d.model !== "string" || d.paid === true || d.model.startsWith("paid:")) continue;
-    if (answered.has(turnKey(e.conversationId, d.turn))) continue;
-    out.push({
-      kind: "model", name: d.model.startsWith("decision:") ? d.model.slice("decision:".length) : d.model,
+    if (!answered.has(turnKey(e.conversationId, d.turn))) out.push(d as RequestData & { turn: number; model: string });
+  }
+  return out;
+}
+
+/** Whether a run has a workflow decision in flight: only then is its saved progress read for where each is asked. */
+export const decidingNow = (entries: readonly EntryLike[]): boolean => unanswered(entries).some((d) => d.model.startsWith(DECISION));
+
+/** Where each decision a run asked and has not had answered is asked, by its receipt id: its saved progress's (the DSL
+ *  driver's pin, as graph-view.ts driverPin reads it) requests still `requested`, under the execution path each is kept at. */
+export function decisionPlaces(pin: { decisions?: Record<string, Record<string, { status?: string }> | undefined> }): Map<string, string> {
+  const places = new Map<string, string>();
+  for (const [at, requests] of Object.entries(pin.decisions ?? {})) {
+    for (const [id, request] of Object.entries(requests ?? {})) if (request?.status === "requested") places.set(id, at);
+  }
+  return places;
+}
+
+/** The model requests a run's sessions sent and have not had answered (unanswered). A workflow decision's (`decision:<id>`)
+ *  is named `decision`, never by its id, at the execution path `places` gives its id (decisionPlaces), if any. */
+export function modelsInFlight(entries: readonly EntryLike[], places: ReadonlyMap<string, string> = new Map()): InFlight[] {
+  return unanswered(entries).map((d) => {
+    const decision = d.model.startsWith(DECISION) ? d.model.slice(DECISION.length) : undefined;
+    const at = decision === undefined ? undefined : places.get(decision);
+    return {
+      kind: "model" as const, name: decision === undefined ? d.model : "decision",
+      ...(at ? { execution_path: at } : {}),
       started_at: typeof d.at === "string" ? d.at : null,
       ...(typeof d.host === "string" && d.host ? { for_tool: d.host } : {}),
       ...(typeof d.inputTokensMax === "number" && Number.isFinite(d.inputTokensMax) ? { input_tokens_max: d.inputTokensMax } : {}),
-    });
-  }
-  return out;
+    };
+  });
 }
 
 /** The tool calls a run made and has not had back: each `tool_use` row with no `tool_result` row of its id in its
@@ -54,5 +86,5 @@ export function toolsInFlight(rows: readonly TimelineEvent[]): InFlight[] {
  *  answered is a change of the page, so a reader waiting on the page wakes for it, as for a new row. */
 export function inFlightOf(models: readonly InFlight[], tools: readonly InFlight[]): { list: InFlight[]; key: string } {
   const list = [...models, ...tools].sort((a, b) => (a.started_at ?? "￿").localeCompare(b.started_at ?? "￿"));
-  return { list, key: list.map((f) => `${f.kind}:${f.tool_use_id ?? f.name}@${f.started_at ?? ""}`).join(",") };
+  return { list, key: list.map((f) => `${f.kind}:${f.tool_use_id ?? f.execution_path ?? f.name}@${f.started_at ?? ""}`).join(",") };
 }
