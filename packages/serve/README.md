@@ -1308,6 +1308,17 @@ of its own, so the jail holds Claude Code only where the host gives tier A. Unde
 `pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, but an `@path` in a
 prompt reads that file on the server.
 
+An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy runs
+unconfined everywhere. It starts no terminal UI without its language server, which listens on a loopback port, and the
+jail takes no listening socket, so the server's log says `pane_isolation: none` with that reason wherever the jail would
+otherwise hold. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
+are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
+picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
+address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
+`AGENTRUN_SERVE_HARNESSES` names it; a list, once set, is the whole offer, so it names every harness the server offers.
+The start's `harness_offers` log line names the harnesses off for serving others and that setting, which the API's
+`harness_not_allowed` refusal never names.
+
 The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
 nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
 those ports is not.

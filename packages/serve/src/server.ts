@@ -76,7 +76,7 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
-import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
+import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
@@ -2044,9 +2044,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (mine === probes) probing = from;
       const started = performance.now();
       const next = await harnessOffers(offersEnvOf(env));
-      log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started) }));
       // Only the harnesses this server offers (harness-allow.ts): one it does not is in no list it shows.
       const allowed = await harnessesAllowed();
+      // The operator's log says which are off for serving others and the setting that offers them: the API's refusal
+      // names neither (harnessRefusal).
+      const off = "dropped" in allowed ? [...allowed.dropped] : [];
+      log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started), ...(off.length ? { off_serving_others: off.join(","), offered_by: SERVE_HARNESSES_ENV } : {}) }));
       if (mine !== probes) return;
       [offers, offersFrom, offeredNow] = [allowedOnly(allowed, next, (offer) => offer.id), from, allowed];
       recompose();

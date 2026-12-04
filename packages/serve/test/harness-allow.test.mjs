@@ -202,6 +202,28 @@ test(`a public-URL server whose list names opencode and antigravity makes agents
   refused(await api("POST", "/agents", agent("a-goose", { harness: "goose" })), "goose");
 });
 
+/** The fields of the first harness_offers line a server started with `options` logs. */
+async function offersLine(options) {
+  const lines = [];
+  await serve(options.t, { ...options.serve, runner: false, log: (line) => lines.push(line) });
+  for (let i = 0; i < 250 && !lines.some((line) => line.includes("event=harness_offers")); i++) await sleep(20);
+  const line = lines.find((line) => line.includes("event=harness_offers"));
+  assert.ok(line, "a harness_offers line");
+  return Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+}
+
+test("the operator's log names the harnesses off for serving others and the setting that offers them, which the API's refusal never names; with the list set, or serving its owner, it names none", { timeout: 90_000 }, async (t) => {
+  withEnv(t, {}, [LIST]);
+  const off = await offersLine({ t, serve: { publicUrl: PUBLIC } });
+  assert.deepEqual(off.off_serving_others.split(","), OFF);
+  assert.equal(off.offered_by, LIST);
+  const own = await offersLine({ t, serve: {} });
+  assert.equal(own.off_serving_others, undefined, "a server of its owner drops none");
+  process.env[LIST] = `${HOSTED},agy`;
+  const listed = await offersLine({ t, serve: { publicUrl: PUBLIC } });
+  assert.equal(listed.off_serving_others, undefined, "a list replaces the drop");
+});
+
 test("a public-URL server, the list unset: an SDK agent naming opencode is refused at its save like any other agent; one naming no harness is made", { timeout: 60_000 }, async (t) => {
   const { api } = await serve(t, { publicUrl: PUBLIC, runner: false });
   const sdkAgent = (id, extra = {}) => ({ definition: { id, name: id, instructions: "Keep the policy.", sdk: { runtime: "claude-agent-sdk" }, tools: [], ...extra } });
