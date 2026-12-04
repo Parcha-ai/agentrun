@@ -9,8 +9,8 @@
 //     list;
 //   both are offered wherever the pane is given them (PaneMcpOptions.web), with or without a repository;
 //   - push_branch {branch?}: the workspace's HEAD pushed to refs/heads/<branch> of the run's repository (agent-repo.ts
-//     pushBranch: copied out of the workspace, pushed from the copy with a token for that one repository, never to the
-//     default branch);
+//     pushBranch: copied out of the workspace, through the session's sandbox while one holds it, pushed from the copy
+//     with a token for that one repository, never to the default branch);
 //   - open_pull_request {title, body, base?}: EXPERIMENTAL, a pull request from the branch this claim last pushed, into
 //     `base` (absent: the repository's default branch), through GitHub's REST API (agent-repo.ts openPullRequest).
 // It listens on this machine's loopback alone (app-server, its one client, is the runner's own child), on a port the
@@ -70,9 +70,16 @@ type WebTool = (typeof WEB_TOOLS)[number];
 export interface PaneMcpOptions {
   /** The run's repository, its workspace and GitHub: what each push reads (agent-repo.ts PushOptions, its branch aside). */
   readonly repo?: Omit<PushOptions, "branch">;
+  /** Where a push reads the workspace, asked at each push: the session's live sandbox, whose mount holds the folder
+   *  (pane-loop.ts), so its git is read through it rather than over a disk its mount holds. Undefined, or absent: `repo`'s. */
+  readonly pushFrom?: () => Promise<Pick<PushOptions, "workspace" | "where"> | undefined>;
   /** The web, reached by the server: a search (web_search's arguments) and one page read (web_fetch's), each answering
    *  the text the model reads and whether it was done. Absent: neither tool is offered. */
   readonly web?: { readonly [tool in WebTool]: (args: Record<string, unknown>, signal: AbortSignal) => Promise<{ ok: boolean; text: string }> };
+  /** Asked before each web call runs, once its start is journaled: undefined runs it; words refuse it, in those words,
+   *  nothing sent (the run's tool settings read now, a deny saved since among them, and its tool quotas: pane-loop.ts).
+   *  Absent: every call runs. */
+  readonly gate?: (tool: WebTool, input: Record<string, unknown>, callId: string) => Promise<string | undefined>;
   /** GitHub's REST API (a test's own); absent, api.github.com. */
   readonly api?: string;
   /** One journal entry on the run, written before the call goes on. */
@@ -111,7 +118,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
   let queue: Promise<unknown> = Promise.resolve();
 
   type Answer = { ok: boolean; text: string; refused?: true };
-  const call = (tool: keyof typeof PANE_MCP_TOOLS, input: Record<string, unknown>, signal: AbortSignal, run: () => Promise<Answer>) => {
+  const call = (tool: keyof typeof PANE_MCP_TOOLS, input: Record<string, unknown>, signal: AbortSignal, run: (callId: string) => Promise<Answer>) => {
     // A read is safe to run again and waits for nothing; a push or a pull request waits for the one before it.
     const read = WEB_TOOLS.includes(tool as WebTool);
     const next = (read ? Promise.resolve() : queue).then(async () => {
@@ -119,7 +126,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       await opts.journal(KINDS.callStart, { callId, tool: `${PANE_MCP_NAME}.${tool}`, input: redactDeep(input, opts.redact), replaySafe: read, at: now() });
       let answer: Answer;
       try {
-        answer = await run();
+        answer = await run(callId);
       } catch (error) {
         answer = { ok: false, text: signal.aborted ? "The call was stopped." : `The call failed: ${(error as Error)?.message ?? error}` };
       }
@@ -141,7 +148,11 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
     for (const tool of web ? WEB_TOOLS : []) {
       server.registerTool(tool, { description: PANE_MCP_TOOLS[tool].description, inputSchema: fromJsonSchema(PANE_MCP_TOOLS[tool].input as never) }, (args: unknown, ctx) => {
         const given = (args ?? {}) as Record<string, unknown>;
-        return call(tool, given, ctx.mcpReq.signal, () => web![tool](given, ctx.mcpReq.signal)) as never;
+        return call(tool, given, ctx.mcpReq.signal, async (callId) => {
+          const refused = await opts.gate?.(tool, given, callId);
+          if (refused !== undefined) return { ok: false, refused: true, text: refused };
+          return web![tool](given, ctx.mcpReq.signal);
+        }) as never;
       });
     }
     const repo = opts.repo;
@@ -150,7 +161,8 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       const given = (args ?? {}) as { branch?: unknown };
       return call("push_branch", given as Record<string, unknown>, ctx.mcpReq.signal, async () => {
         if (given.branch !== undefined && typeof given.branch !== "string") return { ok: false, refused: true, text: "Nothing was pushed: branch is a branch's name, a string." };
-        const answer = await pushBranch({ ...repo, signal: ctx.mcpReq.signal, ...(given.branch !== undefined ? { branch: given.branch } : {}) });
+        const from = await opts.pushFrom?.();
+        const answer = await pushBranch({ ...repo, ...from, signal: ctx.mcpReq.signal, ...(given.branch !== undefined ? { branch: given.branch } : {}) });
         if (answer.ok) pushed = { branch: answer.branch, base: answer.base };
         return answer;
       }) as never;

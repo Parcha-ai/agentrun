@@ -58,8 +58,10 @@ export type CodexBox = { readonly client: ComputerClient; release(): Promise<voi
 
 export type CodexAttachOptions = {
   readonly runId: string;
-  /** A new sandbox, made now, the run's folder mounted at BOX_CWD: asked when the session needs one and has none. */
-  readonly makeBox: () => Promise<CodexBox>;
+  /** A new sandbox, made now, the run's folder mounted at BOX_CWD: asked when the session needs one and has none. `lost`
+   *  is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the next
+   *  need makes a new one (nothing found the loss inside a tool call of the run's, where one is started in its place). */
+  readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** Codex's home on the runner (CODEX_HOME): its threads under sessions/, kept by the caller. Never removed here. */
   readonly home: string;
   /** A private folder of this claim's: the token file. Removed at the stop. */
@@ -88,8 +90,9 @@ export type CodexAttachOptions = {
   readonly boxBinary?: string;
   /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
   readonly policy?: (tools: readonly string[]) => ProviderPolicy;
-  /** EXPERIMENTAL: words every thread of the session is given (Codex's developer_instructions): what the pane's claim
-   *  found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and how work leaves it. */
+  /** EXPERIMENTAL: words every thread of the session is given (Codex's developer_instructions): the agent's own
+   *  instructions, then what the pane's claim found or made of the agent's repository (agent-repo.ts cloneAgentRepo), and
+   *  how work leaves it. */
   readonly instructions?: string;
   /** EXPERIMENTAL: the agentrun MCP server (pane-mcp.ts) Codex is given as `[mcp_servers.agentrun]`: its URL, and its
    *  bearer token, handed to app-server in `tokenEnv` (never written to its config). */
@@ -185,11 +188,15 @@ type Held = { readonly client: ComputerClient; readonly codex: string };
  *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused. */
 export type SharedBox = {
   get(gone: () => void): Promise<Held>;
-  drop(why: string): Promise<void>;
+  /** Lets the sandbox go. `only`: only while that one is the current one (a loss found on one already let go drops
+   *  nothing). */
+  drop(why: string, only?: Held): Promise<void>;
 };
 
 export function sharedBox(make: () => Promise<Held & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox {
   let current: Promise<Held & { release(): Promise<void> }> | undefined;
+  // The current one once it is made.
+  let settled: Held | undefined;
   // The last sandbox's release while it runs: the next make waits for it, whatever it answers.
   let releasing: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -212,14 +219,19 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
         const before = releasing;
         const making = before ? before.then(make) : make();
         current = making;
-        making.then(arm, () => {
+        making.then((made) => {
+          if (current === making) settled = made;
+          arm();
+        }, () => {
           if (current === making) current = undefined;
         });
       }
       users.add(gone);
       return current;
     },
-    async drop(why) {
+    async drop(why, only) {
+      if (only !== undefined && settled !== only) return;
+      settled = undefined;
       clearTimeout(timer);
       timer = undefined;
       const was = current;
@@ -483,11 +495,15 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // The session's sandbox, made when first needed, its Codex found in it, let go on the session's one clock.
     const clock = opts.clock ?? activityClock();
     const box = sharedBox(async () => {
-      const made = await opts.makeBox();
+      let self: (Held & { release(): Promise<void> }) | undefined;
+      const made = await opts.makeBox((words) => {
+        if (self) void box.drop(`it was lost: ${words}`, self);
+      });
       try {
         const found = opts.boxBinary ?? (await boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY));
         log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
-        return { client: made.client, codex: found, release: () => made.release() };
+        self = { client: made.client, codex: found, release: () => made.release() };
+        return self;
       } catch (error) {
         await made.release().catch(() => undefined);
         throw error;

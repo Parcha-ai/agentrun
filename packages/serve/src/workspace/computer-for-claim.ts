@@ -229,6 +229,10 @@ export interface ComputerForClaimDeps {
    *  a new one started in its place (computer-lost.ts lostRecreatedWords). The run's caller says it on the run's
    *  timeline. */
   readonly onComputerNote?: (words: string) => void;
+  /** Told each time the claim's current sandbox is found lost, with serve's words for the loss (never the provider's).
+   *  A caller whose calls come from outside the run's tool calls, where no new one is started in its place (lostAware), lets
+   *  the claim go here and makes another: a Codex pane's sandbox (pane-loop.ts). Absent: nothing is told. */
+  readonly onLost?: (words: string) => void;
   /** The most new sandboxes the claim starts in place of ones its provider lost mid-run (lostAware); the next loss past
    *  them ends the run, code computer_unavailable. Default LOST_RECREATES (2). */
   readonly recreates?: number;
@@ -915,6 +919,8 @@ type Renewal = {
   said(error: unknown, site: string): string;
   /** Serve's sentence for `error`'s class, with nothing logged: a call cut by a loss another call said already. */
   words(error: unknown): string;
+  /** Told once per loss, its words serve's (ComputerForClaimDeps.onLost). */
+  lost?(words: string): void;
 };
 
 /**
@@ -1001,6 +1007,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  The provider's words go to the runner's log once, here (renewal.said); every answer of the loss is serve's. */
   const lose = async (held: ProviderComputer, why: ComputerError): Promise<ComputerError> => {
     const words = renewal.said(why, "lost");
+    renewal.lost?.(words);
     if (made < renewal.max) {
       lost = { code: why.code, message: words };
       letGo = false;
@@ -1559,6 +1566,7 @@ export async function computerForClaim(
     may: () => inToolCall() && deps.signal?.aborted !== true,
     said: (error, site) => providerFailed(error, { provider: entry.label, kind: "sandbox", site }, { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] }).words,
     words: (error) => providerErrorWords(error, { provider: entry.label, kind: "sandbox" }).words,
+    ...(deps.onLost ? { lost: deps.onLost } : {}),
   });
   /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
    *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for

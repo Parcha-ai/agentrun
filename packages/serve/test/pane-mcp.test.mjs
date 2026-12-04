@@ -42,7 +42,7 @@ async function scratch(t) {
 
 /** acme/private on git's HTTP server (its token alone), cloned into a workspace; a fake REST API for its pull requests;
  *  a redactor that holds what it is handed; and the pane's MCP server over all of it, journaling into `journal`. */
-async function paneServer(t) {
+async function paneServer(t, { where = "copy", disk, pushFrom } = {}) {
   const dir = await scratch(t);
   const gh = join(dir, "gh");
   const pull = pullRepo(gh, "acme/private");
@@ -70,7 +70,7 @@ async function paneServer(t) {
   const cloned = await cloneAgentRepo(access);
   assert.equal(cloned.cloned, true, cloned.note);
   const journal = [];
-  const mcp = await startPaneMcp({ repo: { ...access, where: "copy" }, api: `http://127.0.0.1:${api.address().port}`, journal: async (kind, data) => void journal.push({ kind, data }), redact, hold });
+  const mcp = await startPaneMcp({ repo: { ...access, ...(disk ? { workspace: disk(workspace) } : {}), where }, ...(pushFrom ? { pushFrom: () => pushFrom(workspace) } : {}), api: `http://127.0.0.1:${api.address().port}`, journal: async (kind, data) => void journal.push({ kind, data }), redact, hold });
   t.after(() => mcp.close());
   return { dir, folder, pull, token, mcp, journal, pulls, held };
 }
@@ -191,4 +191,28 @@ test("a pane's web_fetch is the run's own, its public-host guard included: a loo
   } finally {
     await new Promise((resolve) => local.close(resolve));
   }
+});
+
+test("a push asks where to read the workspace at each push: through the session's live sandbox (a copy), never over a disk its mount holds; with none live, the repository's own way", { timeout: 120_000 }, async (t) => {
+  // The disk, held by the sandbox's mount: a command on it never comes back in a push's time.
+  const execs = [];
+  const disk = (workspace) => new Proxy(workspace, { get: (target, key) => (key === "exec" ? async (argv) => (execs.push(argv[0]), Promise.reject(new Error("the disk is held by the sandbox's mount"))) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  let live = true;
+  const asked = [];
+  const pushFrom = async (workspace) => (asked.push(live), live ? { workspace, where: "copy" } : undefined);
+  const { folder, pull, mcp } = await paneServer(t, { where: "disk", disk, pushFrom });
+  const client = await connect(t, mcp.url, `Bearer ${mcp.token}`);
+  git(folder, "switch", "-q", "-c", "fix-live");
+  writeFileSync(join(folder, "live.txt"), "live\n");
+  git(folder, "add", "live.txt");
+  git(folder, "commit", "-q", "-m", "live", `--author=t <t@example.com>`);
+  const pushed = await client.callTool({ name: "push_branch", arguments: {} });
+  assert.notEqual(pushed.isError, true, pushed.content[0].text);
+  assert.equal(git(pull.bare, "rev-parse", "refs/heads/fix-live"), git(folder, "rev-parse", "HEAD"), "pushed from the copy read through the live sandbox");
+  assert.deepEqual(execs, [], "nothing ran on the disk");
+  live = false;
+  const held = await client.callTool({ name: "push_branch", arguments: { branch: "fix-later" } });
+  assert.equal(held.isError, true, "with no sandbox live, the push runs on the disk, as the repository says");
+  assert.deepEqual(execs, ["sh"]);
+  assert.deepEqual(asked, [true, false], "asked at each push");
 });

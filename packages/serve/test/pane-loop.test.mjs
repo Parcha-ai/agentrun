@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parse as parseToml } from "smol-toml";
 import { fileURLToPath } from "node:url";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -25,11 +26,14 @@ const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
@@ -168,6 +172,28 @@ test("the shared sandbox: a need that comes while the last one is still being le
   await box.drop("test");
 });
 
+test("the shared sandbox: a drop for one sandbox (`only`) lets it go while it is the current one, and the next need makes a new one; for one already let go it drops nothing", async () => {
+  let makes = 0;
+  const released = [];
+  const box = sharedBox(async () => {
+    makes += 1;
+    const n = makes;
+    return { client: { n }, codex: "/c", release: async () => void released.push(n) };
+  }, 60_000, activityClock());
+  const told = [];
+  const first = await box.get(() => told.push("gone"));
+  await box.drop("lost", first);
+  assert.deepEqual(released, [1], "the lost one let go");
+  assert.deepEqual(told, ["gone"], "its user told");
+  const second = await box.get(() => {});
+  assert.equal(second.client.n, 2, "the next need made a new one");
+  await box.drop("lost again", first);
+  assert.deepEqual(released, [1], "a loss of the one already let go drops nothing");
+  assert.equal(await box.get(() => {}), second, "the new one serves on");
+  await box.drop("test");
+  assert.deepEqual(released, [1, 2]);
+});
+
 /** A WebSocket's stand-in for the bridge: frames in by emit, out into `sent`. */
 const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, sent: [], send(frame) { this.sent.push(frame); }, close() { this.readyState = 3; this.emit("close"); } });
 
@@ -218,7 +244,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
 function localSandbox() {
   const procs = new Map();
   let next = 0;
-  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [] };
+  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -253,6 +279,8 @@ function localSandbox() {
     made.workspaces.push(localFolderOf(deps.workspace));
     // The provider settings it was made with (Archil's region among them in Mode 2).
     made.settings.push(deps.settings);
+    // What the claim tells when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
+    made.lost.push(deps.onLost);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
     return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
@@ -260,7 +288,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code." } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -268,7 +296,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     await store.close().catch(() => {});
     await server.close().catch(() => {});
   });
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" } } });
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" } } });
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
@@ -310,8 +338,10 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex" },
     ...hosted,
   };
+  // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
+  const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   const runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
@@ -337,6 +367,7 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   await until(async () => (await lines()).length === 2, `its first thread lines mirrored: ${said()}`);
   assert.deepEqual((await rollouts()).map((r) => r.path), (await rollouts()).map(() => "2026/11/30/rollout-pane.jsonl"));
   assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "a pane with no repository is given the agentrun MCP server for its web tools alone");
+  assert.match((await lines())[1].instructions, /^Code\.\n\n.*names no repository/s, "every thread is given its agent's instructions, then what the claim made of the repository");
   await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
   assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
@@ -371,6 +402,52 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
 });
 
+test("a mirror whose journal write failed is tried again at the next tick: the thread's lines land once, none lost or doubled", { timeout: 120_000 }, async (t) => {
+  let failed = 0;
+  // The first write of a thread's lines refused, as a store's blip would; every other write goes through.
+  const journalOf = (real) => new Proxy(real, {
+    get(target, key) {
+      if (key === "commit") {
+        return async (batches, ...rest) => {
+          if (failed === 0 && batches.flat().some((w) => w.type === "entry" && w.value.kind === ROLLOUT)) {
+            failed += 1;
+            throw new Error("the store refused the write");
+          }
+          return target.commit(batches, ...rest);
+        };
+      }
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const { server, entries, logged } = await paneRun(t, { journalOf });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  await until(async () => (await lines()).length === 2, `the thread's lines mirrored after the failed write: ${said()}`);
+  assert.equal(failed, 1, "one write was refused");
+  assert.match(said(), /its threads could not be mirrored: the store refused the write/);
+  assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "each line once, in order");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a pane's sandbox found lost is let go, so the session's next need makes a new one rather than every command answering the loss; a loss told again for the one let go drops nothing", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged } = await paneRun(t);
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  assert.equal(typeof sandbox.made.lost[0], "function", "the pane's claim is told of a loss");
+  sandbox.made.lost[0]("the sandbox was lost");
+  await until(() => sandbox.made.released === 1, `the lost sandbox let go: ${said()}`);
+  assert.match(said(), /the sandbox goes \(it was lost: the sandbox was lost\)/);
+  sandbox.made.lost[0]("the sandbox was lost");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(sandbox.made.released, 1, "a loss told again for the one already let go drops nothing");
+  assert.equal((await server.runs.get(RUN)).state, "running", "the pane goes on");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
   const envs = [];
@@ -378,6 +455,68 @@ test("a pane's web tools run on the server with the run's resolved tool plane, a
   await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
   assert.equal(envs.length, 1);
   assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), plane, "the launch's plane is the web tools' env's");
+});
+
+test("a pane's web tools get the web keys saved in Settings, as a headless run's web tools do", { timeout: 120_000 }, async (t) => {
+  const envs = [];
+  const setup = async (server) => {
+    await putSealedKey(server, SEAL_KEY, "FIRECRAWL_API_KEY", "fc-saved-not-a-secret");
+    await putSealedKey(server, SEAL_KEY, "PARALLEL_API_KEY", "parallel-saved-not-a-secret");
+  };
+  const { logged, entries } = await paneRun(t, { setup, launched: { plane: { web_search: "parallel", web_fetch: "firecrawl" } }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
+  assert.equal(envs.length, 1);
+  assert.equal(envs[0].FIRECRAWL_API_KEY, "fc-saved-not-a-secret", "the Firecrawl key saved in Settings reaches web_search and web_fetch");
+  assert.equal(envs[0].PARALLEL_API_KEY, "parallel-saved-not-a-secret", "and Parallel's, where the plane hands it a tool, as a headless claim lays it");
+  assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), { web_search: "parallel", web_fetch: "firecrawl" });
+});
+
+/** A pane whose stand-in calls `tool` once through the agentrun MCP server, the server's settings `settings` and the
+ *  launch's `quotas`: what the call answered, the web stub's calls, and the call's journal records. */
+async function gatedCall(t, tool, { settings, quotas } = {}) {
+  const ran = [];
+  const stub = { web_search: async () => (ran.push("web_search"), { ok: true, text: "found" }), web_fetch: async () => (ran.push("web_fetch"), { ok: true, text: "page" }) };
+  const { server, entries, logged } = await paneRun(t, {
+    instructions: `Code. Then call ${tool}.`,
+    setup: async (store) => void (settings && (await saveToolSettings(store, settings))),
+    ...(quotas ? { launched: { tool_quotas: quotas } } : {}),
+    hosted: { paneWeb: () => stub },
+  });
+  const said = () => logged.join("\n");
+  const line = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
+  const records = (await entries()).filter((e) => e.kind === KINDS.callStart || e.kind === KINDS.callEnd).map((e) => e.data);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  return { answer: line.answer, ran, records };
+}
+
+test("a pane's web call runs when the run's settings allow it, journaled done", { timeout: 120_000 }, async (t) => {
+  const { answer, ran, records } = await gatedCall(t, "web_search");
+  assert.deepEqual(ran, ["web_search"]);
+  assert.match(answer, /found/);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "done"]);
+});
+
+test("a pane's web call the server's settings deny is refused in the gate's words and never sent", { timeout: 120_000 }, async (t) => {
+  const { answer, ran, records } = await gatedCall(t, "web_fetch", { settings: { web_fetch: { permission: "deny" } } });
+  assert.deepEqual(ran, [], "the page was never read");
+  assert.match(answer, /isError/);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_fetch", "refused"]);
+  assert.match(records[1].output, /web_fetch/);
+});
+
+test("a pane's web call a setting puts to a person is refused, nothing sent: a pane's call has no one to ask", { timeout: 120_000 }, async (t) => {
+  const { ran, records } = await gatedCall(t, "web_search", { settings: { web_search: { permission: "ask" } } });
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "refused"]);
+  assert.match(records[1].output, /no one to ask/);
+});
+
+test("a pane's web call past the run's tool quota is refused in the quota's words, never sent", { timeout: 120_000 }, async (t) => {
+  const { ran, records } = await gatedCall(t, "web_search", { quotas: [{ tools: ["web_search"], most: 0 }] });
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "refused"]);
+  assert.match(records[1].output, /tool quota of at most/);
 });
 
 test("a pane of an agent with a repository: cloned into the agent's workspace at the claim, every thread told so, and Codex given the agentrun MCP server with its tools", { timeout: 120_000 }, async (t) => {
@@ -391,6 +530,7 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
   const said = () => logged.join("\n");
   const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
   assert.deepEqual(told.mcp, ["open_pull_request", "push_branch", "web_fetch", "web_search"], "Codex reached the server with the token its environment holds");
+  assert.ok(told.instructions.startsWith("Code.\n\n"), `every thread is given the agent's own instructions first: ${JSON.stringify(told.instructions).slice(0, 120)}`);
   assert.match(told.instructions, /cloned the repository acme\/widgets/, "every thread is told what the claim made of the repository");
   assert.match(told.instructions, /push_branch/);
   const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
@@ -460,6 +600,24 @@ test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as ev
   await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${logged.join("\n")}`);
   await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
   assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
+});
+
+test("the session's environments.toml names the box alone: default = \"box\", include_local = false, its one environment the bridge on loopback, so Codex's model shell never runs on the runner", { timeout: 120_000 }, async (t) => {
+  // With the pinned Codex's unified exec on, this file is what keeps the model's commands off the runner: Codex offers a
+  // "local" environment (app-server's own host) unless include_local is false. The front drops every environment a TUI
+  // names (codex-front-methods.test.mjs, "a turn's overrides that name a place").
+  const { server, dir, logged } = await paneRun(t);
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  const panes = join(scratchFolder(dir, "agent-1", RUN), "pane");
+  const file = await until(() => existsSync(panes) && readdirSync(panes).map((epoch) => join(panes, epoch, "codex-home", "environments.toml")).find((one) => existsSync(one)), `the session's environments.toml written: ${said()}`);
+  const environments = parseToml(readFileSync(file, "utf8"));
+  assert.equal(environments.default, "box");
+  assert.equal(environments.include_local, false, "no environment on the runner's own host");
+  assert.deepEqual(environments.environments.map((one) => one.id), ["box"], "the box alone");
+  assert.match(environments.environments[0].url, /^ws:\/\/127\.0\.0\.1:\d+$/, "the bridge to the sandbox's exec-server, on loopback");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
 test("a runner's stop mirrors what the thread gained since the last mirror before the home goes, so the next claim restores it whole", { timeout: 120_000 }, async (t) => {

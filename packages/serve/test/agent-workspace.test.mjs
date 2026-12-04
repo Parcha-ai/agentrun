@@ -88,6 +88,23 @@ test("an agent's definition names its repository: kept by an edit that leaves it
   }
 });
 
+test("a pane on an inline agent's run (POST /runs) is refused, 422 on its pane field, and starts nothing: an inline start takes no one-live-pane hold, so its panes would share the agent's checkout", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  const server = await serve(t, { runner: false });
+  const inline = (pane) => server.api("POST", "/runs", {
+    external: { source: "src", kind: "coder", id: "7", version: 1 },
+    definition: { name: "Coder 7", instructions: "Code.", skills: [], tools: [], computer: { kind: "sandbox", provider: "docker" } },
+    input: { content: "" },
+    ...(pane ? { pane } : {}),
+  });
+  const refused = await inline("codex");
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.ok(JSON.stringify(refused.body).includes("pane"), JSON.stringify(refused.body));
+  assert.deepEqual((await server.api("GET", "/runs")).body.runs, [], "nothing started");
+  const plain = await inline();
+  assert.equal(plain.status, 202, `the same inline agent's run that is no pane starts: ${JSON.stringify(plain.body)}`);
+});
+
 test("one live pane per agent: a second pane start answers the live one (200, existing), a run that is no pane is untouched, and an ended pane makes room", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
   const server = await serve(t, { runner: false });

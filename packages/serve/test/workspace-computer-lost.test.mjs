@@ -86,7 +86,7 @@ function syncedComputer() {
  * lines are `record.said`, each kind told to the run's journal `record.made`, and every call the provider's machines
  * were sent `record.calls` (method names).
  */
-async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec } = {}) {
+async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -198,6 +198,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     ...(recreates === undefined ? {} : { recreates }),
     launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
     ...(noExec === undefined ? {} : { noExec }),
+    ...(onLost === undefined ? {} : { onLost }),
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
@@ -358,6 +359,21 @@ test("a call outside the run's tool calls (the run's end, the owner's channel) g
   assert.deepEqual(await client.call(...STAT), gone, "the call that found the loss answers in serve's words");
   assert.deepEqual(await client.call(...STAT), gone, "and so does the next one");
   assert.equal(record.created.length, 1);
+  await answer.release();
+});
+
+test("a loss found outside the run's tool calls tells onLost once, in serve's words, so a caller with no tool calls (a pane) can let the claim go and make another; a loss inside one tells it too", async () => {
+  const told = [];
+  const { record, client, inCall, answer } = await claim({ onLost: (words) => void told.push(words) });
+  record.lose = (id) => id === "c1";
+  const gone = { ok: false, error: { code: "gone", message: MACHINE("Modal") } };
+  assert.deepEqual(await client.call(...STAT), gone);
+  assert.deepEqual(await client.call(...STAT), gone, "a later call outside one answers the same loss");
+  assert.deepEqual(told, [MACHINE("Modal")], "told once, for the one loss, never the provider's words");
+  assert.equal((await inCall(...STAT)).ok, true, "a tool call still starts the new one");
+  record.lose = (id) => id === "c2";
+  await inCall(...STAT);
+  assert.equal(told.length, 2, "the new one's loss is told as well");
   await answer.release();
 });
 

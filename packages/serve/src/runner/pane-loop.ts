@@ -33,18 +33,19 @@ import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { capModelOf, claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { adapterRunGate, capModelOf, claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { cloneAgentRepo } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock } from "./activity-clock.js";
 import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
-import { KINDS } from "./journal-kinds.js";
+import { KINDS, toolCalls } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
 import type { ModelRoute } from "./model-route.js";
 import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -215,7 +216,12 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             runnerBinary.catch(() => undefined);
 
             // The run's model route, as any claim of the run reads it (adapter-run-spec.ts).
-            const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, revision as never, launch, claim.runId);
+            // A pane offers the server's web_search and web_fetch whatever its agent grants (runs-over-store.ts resolves them
+            // on its plane), so its keys and its gate are read as of a revision that grants both: the web keys saved in
+            // Settings are scoped to the tools that use them (run-secrets.ts keysFor).
+            const grants = (revision.body as { tools?: readonly string[] }).tools ?? [];
+            const webRevision = { ...revision, body: { ...(revision.body as object), tools: [...new Set([...grants, "web_search", "web_fetch"])] } };
+            const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
             const runKey = await claimModelKey({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId);
             if (keyedAtClaim(runKey)) withoutModelKeys(toolEnv);
             if (runKey) holdRunKey(deps.redact, runKey);
@@ -225,7 +231,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // (cli-run-spec.ts cliRunEnv), never the runner's own: the pane's web_search and web_fetch read it there.
             delete modelEnv[TOOL_PLANE_ENV];
             if (launch.plane && Object.keys(launch.plane).length) Object.defineProperty(modelEnv, TOOL_PLANE_ENV, { value: JSON.stringify(launch.plane), enumerable: true, writable: true, configurable: true });
-            const body = revision.body as { model?: string };
+            const body = revision.body as { model?: string; instructions?: unknown };
             let route: ModelRoute | undefined;
             const model = await paneModel(launch.model, body.model, modelEnv, async (named) => (route = await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price);
             // The session's one model as the cap prices it: Codex's requests all go on it (the session's policy).
@@ -252,12 +258,12 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // Started now (startNow): a sandbox left for later is made at the run's first tool call of it, and a pane's
             // commands come from its Codex session, never from a tool call of the run's.
             let made = 0;
-            const claimBox = async () => {
+            const claimBox = async (lost?: (words: string) => void) => {
               const again = made++;
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
               const box = computer.computer;
               if (!box || box.kind !== "sandbox") {
@@ -266,9 +272,20 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               }
               return { box, fresh: computer.fresh === true, release: () => computer.release("ended") };
             };
-            const makeBox = async (): Promise<CodexBox> => {
-              const { box, release } = await claimBox();
-              return { client: box.computer.client, release };
+            // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom).
+            let liveBox: Awaited<ReturnType<typeof claimBox>>["box"] | undefined;
+            // A sandbox its provider lost is let go (the session's sharedBox), and the next need makes a new one: its commands
+            // come from outside the run's tool calls, where the claim starts none in place of a lost one (lostAware).
+            const makeBox = async (lost: (words: string) => void): Promise<CodexBox> => {
+              const { box, release } = await claimBox(lost);
+              liveBox = box;
+              return {
+                client: box.computer.client,
+                release: () => {
+                  if (liveBox === box) liveBox = undefined;
+                  return release();
+                },
+              };
             };
 
             // The agent's repository (agent-repo.ts): cloned into the workspace once, when it has no .git, with a token
@@ -302,12 +319,47 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
             // The agentrun MCP server: web_search and web_fetch, the server's own reach of the web past the sandbox's egress, on
-            // the claim's keys (modelEnv, as a headless run's web tools read its claimed env); and, with a repository,
-            // push_branch and open_pull_request, the server's git and GitHub on the agent's behalf.
+            // the claim's keys (the tools' env, Settings-saved web keys among them, as a headless run's web tools read it, with
+            // the model's env over it and the run's plane); and, with a repository, push_branch and open_pull_request, the
+            // server's git and GitHub on the agent's behalf. modelEnv's own properties are copied whole (a key read later is
+            // a getter), and modelEnv itself stays the model's alone.
+            const webEnv: NodeJS.ProcessEnv = { ...toolEnv };
+            Object.defineProperties(webEnv, Object.getOwnPropertyDescriptors(modelEnv));
+            // Each web call asked of the run's gate first, as a headless run's is (adapter-run-spec.ts adapterRunGate): the
+            // tool settings read at each call (a deny saved since stops it), then the run's tool quotas, counted over the
+            // calls the run's journal shows (the pane's are journaled as agentrun.<tool>), asked as of webRevision. A call the
+            // gate would put to a person is refused: a pane's call has no card to wait on.
+            const webGate = await adapterRunGate(host.store, claim, webRevision as never, ws.workspace, undefined, {
+              facts: undefined,
+              ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}),
+              catalogOf: (wire: string) => (wire.startsWith(`${PANE_MCP_NAME}.`) ? wire.slice(PANE_MCP_NAME.length + 1) : undefined),
+            });
+            const paneCalls = async (tool: string | ((name: string, args: unknown) => boolean)) => toolCalls(await journalEntries(journal, writeCtx), typeof tool === "string" ? (name: string) => name === tool || name === `${PANE_MCP_NAME}.${tool}` : tool);
+            const webGated: PaneMcpOptions["gate"] = async (tool, input, callId) => {
+              const answer = await webGate({ tool, args: input, callId } as never, { ran: paneCalls });
+              if (answer === "allow") return undefined;
+              if (answer === "deny") return deniedText(tool, undefined, webGate.permissions.denyFrom(tool));
+              if (typeof answer === "object" && "deny" in answer) return answer.deny;
+              const because = typeof answer === "object" && answer.because ? ` (${answer.because})` : "";
+              return `${webGate.askedAs?.(tool, input) ?? tool} is set to ask a person first${because}, and a pane's call has no one to ask: it was not run.`;
+            };
             paneMcp = await startPaneMcp({
               ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
+              // In Mode 2 the session's sandbox mounts the agent's disk exclusively while it lives: a command on the disk waits
+              // behind that mount (archil-exec.ts, past a push's time), and the disk's file API may not have what the sandbox
+              // wrote. So a push while it lives copies the git folder out through the sandbox itself, and pushes from the copy
+              // here; with none live, the disk is free and the push runs as before.
+              ...(launch.repo !== undefined && mode === 2
+                ? {
+                    pushFrom: async () => {
+                      const live = liveBox;
+                      return live ? { workspace: await ws.workspace.attach(live.computer, live.check), where: "copy" as const } : undefined;
+                    },
+                  }
+                : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              web: (host.paneWeb ?? serverWeb)(modelEnv),
+              web: (host.paneWeb ?? serverWeb)(webEnv),
+              gate: webGated,
               journal: (kind, data) => append(kind, data),
               redact,
               hold: (secrets) => deps.redact.hold(secrets),
@@ -393,14 +445,20 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
               redact,
               log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
-              instructions: repoNote.note,
+              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository.
+              instructions: [typeof body.instructions === "string" ? body.instructions.trim() : "", repoNote.note].filter(Boolean).join("\n\n"),
               ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: paneMcp.token, toolTimeoutSec: Math.ceil(CHECKOUT_MS / 1000) * 2 + 30 } } : {}),
             });
             clock.touched(Date.now());
 
-            // The threads mirrored as they grow; one read at a time.
+            // The threads mirrored as they grow; one read at a time. A mirror that failed (its caller said why) holds up none
+            // after it: `sizes` moves only past what was written, so the next one writes what it did not.
             let mirroring = Promise.resolve();
-            mirror = () => (mirroring = mirroring.then(() => mirrorThreads(codexHome, sizes, (path, text) => append(ROLLOUT, { path, text }))));
+            mirror = () => {
+              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(codexHome, sizes, (path, text) => append(ROLLOUT, { path, text })));
+              mirroring = attempt;
+              return attempt;
+            };
 
             // Until a stop, the session's own end, or idleMs with nothing using it.
             const ended = session.ended.then((why) => `Codex's session ended: ${why}`);

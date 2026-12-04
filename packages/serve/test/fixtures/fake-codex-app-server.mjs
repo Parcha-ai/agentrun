@@ -3,7 +3,8 @@
 // does, takes WebSocket clients, and keeps one thread file in its home's sessions/. At start it writes a line saying how
 // many lines the file had (a restored home has the earlier claims' lines), connects once to its environment (the
 // environments.toml url) with an initialize, and sends one model request through the provider config.toml names. Given
-// the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line.
+// the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line,
+// and calls a web tool its instructions name.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
@@ -50,5 +51,17 @@ if (mcp) {
   }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
   const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
   appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null })}\n`);
+  // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
+  // model's call, and keeps what it answered as a thread line.
+  const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;
+  if (asked) {
+    const args = asked[1] === "web_search" ? { objective: "pane gate" } : { url: "https://example.com/" };
+    const called = await fetch(mcp[1], {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${process.env[mcp[2]]}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: asked[1], arguments: args } }),
+    }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
+    appendFileSync(thread, `${JSON.stringify({ called: asked[1], answer: called.slice(0, 2000) })}\n`);
+  }
 }
 writeFileSync(join(home, "stand-in.ready"), "1");
