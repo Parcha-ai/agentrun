@@ -902,14 +902,6 @@ so `capabilities()` and `check()` read it. Daytona declares `unmounted: { archil
 Daytona's hosted cloud, ..." }` and `mountsWith: { archil: "DAYTONA_ARCHIL_EGRESS" }`: a self-hosted Daytona target
 whose sandboxes reach Archil through an Archil egress relay takes the mount.
 
-A provider whose vendor mounts an Archil disk in its machines itself declares the `disk` kind,
-`{ kind: "disk", disk, region, folder }`, with no token: the vendor's own account reaches the disk. Your create gets it
-as `req.disk` and asks your vendor to mount that folder at `/workspace`, exclusive, from the machine's first boot;
-AgentRun runs no helper and no Archil client in the machine. `get` reads back what your vendor says it mounted, as
-`Machine.mounts`, and AgentRun checks it beside the mount table inside. Refuse a disk in another region than your
-machines' in `check()`, in words, before any call to your vendor. Archil's own sandboxes are the one provider that
-takes it ([`src/archil.ts`](src/archil.ts)).
-
 A provider whose computers run computerd with files and exec takes the synced folder (`sync`) with no work of yours:
 the computer holds a plain /workspace, and the server pushes the run's folder in at the claim and syncs each change
 back before the call that made it answers. In Mode 2 a server gives a run the Archil mount where the provider takes
