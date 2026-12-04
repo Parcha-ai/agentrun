@@ -33,7 +33,9 @@
 //   - network: TCP connect to the --connect ports alone (Landlock ABI 4): so never a port below 1024 (the cloud's
 //     metadata service, the web). Each TCP socket is the jail's, made for the CLI and held to the loopback device
 //     (pane_sockets.go), so those ports are loopback's alone: no other host, and none of the runner's own addresses
-//     but loopback. socket() takes TCP alone, socketpair() AF_UNIX alone; UDP, raw, netlink,
+//     but loopback. A host that can't give the jail that hold (listenerGate) is refused at the gate, as one without
+//     Landlock's TCP rule is; a hold that fails while the pane runs ends the pane. socket() takes TCP alone,
+//     socketpair() AF_UNIX alone; UDP, raw, netlink,
 //     SCTP, MPTCP, a pathname or abstract UNIX socket, bind, listen, accept and TCP Fast Open (a connect past Landlock's
 //     check) are refused. No DNS: a pane's URLs are IP literals.
 //   - signals: to the pane's own processes, confined by the kernel, never by this filter (signalGate): the pane runs
@@ -234,12 +236,12 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, err := startPaneChild(self, program, env, childFiles(p.keepFds), stderr)
+	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
 	}
-	return reapPane(child, callerFd, sigs, stderr)
+	return reapPane(child, callerFd, sigs, died, stderr)
 }
 
 // childFiles is the child's descriptor table: stdio, and each kept descriptor at its own number; every other closed.
@@ -258,9 +260,9 @@ func childFiles(keep []int) []uintptr {
 	return files
 }
 
-// reapPane waits for the CLI to end, or for a signal that ends the pane, then kills what the pane left and reaps it
-// all. It answers the CLI's exit status (128 + its signal), or 128 + the signal that ended the pane first.
-func reapPane(cli, callerFd int, sigs chan os.Signal, stderr io.Writer) int {
+// reapPane waits for the CLI to end, for a signal that ends the pane, or for its sockets' listener to fail (`died`),
+// then kills what the pane left and reaps it all. It answers firstEnd's code.
+func reapPane(cli, callerFd int, sigs chan os.Signal, died <-chan struct{}, stderr io.Writer) int {
 	exited := make(chan syscall.WaitStatus, 1)
 	gone := make(chan struct{})
 	// Any thread reaps: wait4 takes the children of every thread of the process, the orphans it adopts included.
@@ -280,17 +282,7 @@ func reapPane(cli, callerFd int, sigs chan os.Signal, stderr io.Writer) int {
 			}
 		}
 	}()
-	code := -1
-	for code < 0 {
-		select {
-		case st := <-exited:
-			code = exitCode(st)
-		case s := <-sigs:
-			if s == syscall.SIGTERM || s == syscall.SIGHUP {
-				code = 128 + int(s.(syscall.Signal))
-			}
-		}
-	}
+	code := firstEnd(exited, sigs, died)
 	// On the main goroutine, so on the main thread: the one the layers hold (kill -1 from another thread would reach
 	// past the pane).
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -304,6 +296,24 @@ func reapPane(cli, callerFd int, sigs chan os.Signal, stderr io.Writer) int {
 		case <-gone:
 			return code
 		case <-tick.C:
+		}
+	}
+}
+
+// firstEnd waits for the first end of a pane: its CLI's exit (its status, 128 + its signal), a signal that ends it
+// (128 + that signal), or its sockets' listener failing (exitRefused: a pane whose sockets the jail no longer holds
+// to loopback doesn't run on).
+func firstEnd(exited <-chan syscall.WaitStatus, sigs <-chan os.Signal, died <-chan struct{}) int {
+	for {
+		select {
+		case st := <-exited:
+			return exitCode(st)
+		case s := <-sigs:
+			if s == syscall.SIGTERM || s == syscall.SIGHUP {
+				return 128 + int(s.(syscall.Signal))
+			}
+		case <-died:
+			return exitRefused
 		}
 	}
 }
@@ -598,6 +608,9 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 				return "", err
 			}
 			if err := netGate(abi); err != nil {
+				return "", err
+			}
+			if err := listenerGate(); err != nil {
 				return "", err
 			}
 			// Held by a pidfd from here, then checked still its parent: the pidfd is that process, never a later one.

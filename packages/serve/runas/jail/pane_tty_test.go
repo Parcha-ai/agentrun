@@ -231,7 +231,7 @@ func paneTtyHelper(args []string) int {
 		os.Stderr.WriteString("panetty: " + err.Error() + "; nothing ran\n")
 		return exitRefused
 	}
-	pid, err := startPaneChild(jail, []string{jail, "pane-tty"}, []string{}, childFiles(keep), os.Stderr)
+	pid, _, err := startPaneChild(jail, []string{jail, "pane-tty"}, []string{}, childFiles(keep), os.Stderr)
 	if err != nil {
 		os.Stderr.WriteString("panetty: " + err.Error() + "\n")
 		return 3

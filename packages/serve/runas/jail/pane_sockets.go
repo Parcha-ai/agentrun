@@ -12,14 +12,18 @@
 // holds every connect.
 //
 // The jail needs nothing new for this: no capability, and calls Linux 5.19 has (a pane needs 6.7 for Landlock's TCP
-// rule). Every step fails closed: a pane-child that can't hand its listener over refuses the pane, and a socket the
-// jail can't make or bind is refused to the CLI with that error.
+// rule). A host that refuses the listener (a container profile without seccomp(), a filter above the jail with a
+// listener of its own) is one the gate refuses, in the words of the network gate (listenerGate): a host that can't
+// hold a pane's network, as one below Landlock ABI 4 is. Past the gate every step fails closed: a pane-child that can't
+// hand its listener over refuses the pane, a socket the jail can't make or bind is refused to the CLI with that error,
+// and a listener that fails while the pane runs ends the pane (exit 126) and leaves the CLI's socket() ENOSYS.
 package main
 
 import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -82,6 +86,39 @@ func installListener(ins []insn, flags uintptr) (int, error) {
 	return int(fd), nil
 }
 
+// listenerGate refuses a host that won't give a pane's filter its listener, or the jail a socket held to loopback: it
+// loads a listener, as pane-child will (with no_new_privs, SECCOMP_FILTER_FLAG_NEW_LISTENER and WAIT_KILLABLE_RECV), on
+// a thread of its own that ends with the check, so nothing else here is filtered; and makes one socket as
+// answerSocket does. The refusal starts as netGate's does: the runner reads both as a host that can't hold a pane's
+// network.
+func listenerGate() error {
+	done := make(chan error, 1)
+	go func() {
+		// Never unlocked: the thread ends with this goroutine, and its no_new_privs and filter with it. Go starts no
+		// thread from a locked one (its template thread does), so nothing inherits them.
+		runtime.LockOSThread()
+		err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS, this thread's alone
+		if err == nil {
+			var fd int
+			if fd, err = installListener([]insn{{Code: bpfRet, K: retAllow}}, seccompFilterFlagWaitKillableRecv); err == nil {
+				syscall.Close(fd)
+			}
+		}
+		done <- err
+	}()
+	err := <-done
+	if err == nil {
+		var fd int
+		if fd, err = loopbackSocket(syscall.AF_INET, syscall.SOCK_STREAM, 0); err == nil {
+			syscall.Close(fd)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("a pane's network is held by Landlock's TCP rules and a seccomp listener (Linux 5.19) whose sockets the jail holds to loopback, which this host refuses: %v", err)
+	}
+	return nil
+}
+
 func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
 	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
 		return e
@@ -91,31 +128,33 @@ func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
 
 // startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles),
 // takes the listener for its filter's sockets from it, and serves that listener for the life of the jail. The child
-// dies with this thread (SIGKILL). If the listener doesn't come, the child is killed and nothing runs.
-func startPaneChild(jail string, program, env []string, files []uintptr, stderr io.Writer) (int, error) {
+// dies with this thread (SIGKILL). If the listener doesn't come, the child is killed and nothing runs. `died` closes if
+// the listener fails while the pane runs: the pane must end then (reapPane).
+func startPaneChild(jail string, program, env []string, files []uintptr, stderr io.Writer) (child int, died <-chan struct{}, err error) {
 	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return -1, fmt.Errorf("the sockets' handover: %w", err)
+		return -1, nil, fmt.Errorf("the sockets' handover: %w", err)
 	}
 	defer syscall.Close(pair[0])
 	handover := len(files)
 	files = append(append([]uintptr{}, files...), uintptr(pair[1]))
-	child, err := syscall.ForkExec(jail, append([]string{jail, "pane-child", "--sockets", strconv.Itoa(handover), "--"}, program...), &syscall.ProcAttr{
+	child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--sockets", strconv.Itoa(handover), "--"}, program...), &syscall.ProcAttr{
 		Env:   env,
 		Files: files,
 		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
 	})
 	syscall.Close(pair[1])
 	if err != nil {
-		return -1, err
+		return -1, nil, err
 	}
 	listener, err := receiveListener(pair[0])
 	if err != nil {
 		syscall.Kill(child, syscall.SIGKILL)
-		return -1, fmt.Errorf("the pane's sockets: %w", err)
+		return -1, nil, fmt.Errorf("the pane's sockets: %w", err)
 	}
-	go servePaneSockets(listener, stderr)
-	return child, nil
+	ended := make(chan struct{})
+	go servePaneSockets(listener, stderr, ended)
+	return child, ended, nil
 }
 
 // receiveListener takes the one descriptor a message on `fd` carries, within listenerWait. A pane-child that ends first
@@ -157,16 +196,20 @@ func sendListener(handover, listener int) error {
 	return err
 }
 
-// servePaneSockets answers each call the pane's filter hands the jail, until the listener fails (the jail is ending).
-// It runs on a thread of its own: an answer waits on nothing else the jail does.
-func servePaneSockets(listener int, stderr io.Writer) {
+// servePaneSockets answers each call the pane's filter hands the jail, one at a time, for the life of the jail. If the
+// listener fails, it closes it, so every socket() the filter hands over from then on is ENOSYS (the kernel's answer
+// for a filter with no listener), and closes `died`. Each pane has its own jail and its own listener: a pane's sockets
+// wait on its own calls alone.
+func servePaneSockets(listener int, stderr io.Writer, died chan<- struct{}) {
 	for {
 		var n seccompNotif
 		if err := ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&n)); err != nil {
 			if err == syscall.EINTR || err == syscall.ENOENT { // ENOENT: the caller went before the jail took the call
 				continue
 			}
-			say(stderr, "pane: the sockets' listener: %v", err)
+			syscall.Close(listener)
+			say(stderr, "pane: the sockets' listener failed (%v): the pane ends", err)
+			close(died)
 			return
 		}
 		answerSocket(listener, n)

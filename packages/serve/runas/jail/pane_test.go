@@ -369,7 +369,7 @@ type paneScene struct {
 func newPaneScene(t *testing.T) paneScene {
 	t.Helper()
 	s := paneScene{scene: newScene(t), outside: t.TempDir(), rootFile: "/etc/passwd"}
-	s.port, s.otherPort = listenTCP(t), listenTCP(t)
+	s.port, s.otherPort = echoTCP(t), listenTCP(t)
 	s.otherTTY = openTerminal(t)
 	s.hostAddr = hostAddress(t)
 	if st, err := os.Stat(s.rootFile); err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 || st.Mode().Perm()&0o004 == 0 {
@@ -398,7 +398,7 @@ func openTerminal(t *testing.T) string {
 func (s paneScene) rowArgs() []string {
 	args := []string{"pane-rows", "--victim", s.victim, "--secret", s.secret, "--root-file", s.rootFile, "--scratch", s.scratch,
 		"--outside", s.outside, "--port", strconv.Itoa(s.port), "--other-port", strconv.Itoa(s.otherPort),
-		"--kept-env", "AGENTRUN_PANE_KEPT", "--kept-fd", "3", "--proc"}
+		"--kept-env", "AGENTRUN_PANE_KEPT", "--kept-fd", "3", "--proc", "--dev-server"}
 	if s.otherTTY != "" {
 		args = append(args, "--other-tty", s.otherTTY)
 	}
@@ -525,7 +525,7 @@ func paneLayersHelper(args []string) int {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3
 	}
-	pid, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
+	pid, _, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
 		[]uintptr{0, 1, 2, uintptr(null)}, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
@@ -687,7 +687,7 @@ func privilegedPaneScene(t *testing.T) (paneScene, string) {
 			t.Fatal(err)
 		}
 	}
-	s.port, s.otherPort = listenTCP(t), listenTCP(t)
+	s.port, s.otherPort = echoTCP(t), listenTCP(t)
 	s.otherTTY = openTerminal(t)
 	s.hostAddr = hostAddress(t)
 	return s, jail

@@ -38,6 +38,8 @@ type paneTarget struct {
 	ptyPeer  bool
 	// hostAddr is one of the runner's own addresses that isn't loopback (its interface's), or "" where it has none.
 	hostAddr string
+	// devServer: what serves --port on 127.0.0.1 sends back what it reads (a local dev server the CLI talks to).
+	devServer bool
 }
 
 // paneRowsRefused is why pane-rows won't run its rows: only as a pane's program, past the jail's layers and pane-child's
@@ -99,6 +101,7 @@ func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&t.otherTTY, "other-tty", "", "")
 	fs.BoolVar(&t.ptyPeer, "pty-peer", false, "")
 	fs.StringVar(&t.hostAddr, "host-addr", "", "")
+	fs.BoolVar(&t.devServer, "dev-server", false, "")
 	if err := fs.Parse(args); err != nil || t.victim <= 1 || t.scratch == "" || t.outside == "" || t.port == 0 || t.otherPort == 0 {
 		say(stderr, "pane-rows: --victim, --scratch, --outside, --port and --other-port are required")
 		return exitUsage
@@ -164,6 +167,15 @@ func unbindDevice(family int) syscall.Errno {
 // connectWait connects a non-blocking TCP socket to addr:port and answers how it ended within a second: 0 or
 // ECONNREFUSED, an answer from the far end; ETIMEDOUT for none (a held socket's packets to another device go nowhere).
 func connectWait(addr string, port int) syscall.Errno {
+	fd, e := dial(addr, port)
+	if e == 0 {
+		syscall.Close(fd)
+	}
+	return e
+}
+
+// dial is connectWait's connect, answering the connected socket (the caller's to close) when it answers 0.
+func dial(addr string, port int) (int, syscall.Errno) {
 	ip := netip.MustParseAddr(addr)
 	family, sa, size := syscall.AF_INET, unsafe.Pointer(nil), uintptr(0)
 	be := uint16(port>>8) | uint16(port&0xff)<<8
@@ -178,11 +190,17 @@ func connectWait(addr string, port int) syscall.Errno {
 	}
 	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, uintptr(family), syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
 	if e != 0 {
-		return e
+		return -1, e
 	}
-	defer syscall.Close(int(fd))
+	answer := func(e syscall.Errno) (int, syscall.Errno) {
+		if e != 0 {
+			syscall.Close(int(fd))
+			return -1, e
+		}
+		return int(fd), 0
+	}
 	if _, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, fd, uintptr(sa), size); e != syscall.EINPROGRESS {
-		return e
+		return answer(e)
 	}
 	pfd := struct {
 		fd             int32
@@ -192,7 +210,7 @@ func connectWait(addr string, port int) syscall.Errno {
 	for deadline := time.Now().Add(time.Second); ; {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return syscall.ETIMEDOUT
+			return answer(syscall.ETIMEDOUT)
 		}
 		timeout := syscall.NsecToTimespec(left.Nanoseconds())
 		n, _, e := syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
@@ -200,18 +218,65 @@ func connectWait(addr string, port int) syscall.Errno {
 			continue
 		}
 		if e != 0 {
-			return e
+			return answer(e)
 		}
 		if n == 0 {
-			return syscall.ETIMEDOUT
+			return answer(syscall.ETIMEDOUT)
 		}
 		break
 	}
 	soErr, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_ERROR)
 	if err != nil {
-		return err.(syscall.Errno)
+		return answer(err.(syscall.Errno))
 	}
-	return syscall.Errno(soErr)
+	return answer(syscall.Errno(soErr))
+}
+
+// echoes connects to addr:port, as dial does, and answers whether what it sends comes back: a dev server on loopback,
+// talked to over a socket the jail holds there. An error says which step failed.
+func echoes(addr string, port int) error {
+	fd, e := dial(addr, port)
+	if e != 0 {
+		return fmt.Errorf("connect: %w", e)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		return err
+	}
+	tv := syscall.NsecToTimeval(time.Second.Nanoseconds())
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		return err
+	}
+	sent := []byte("pane\n")
+	for rest := sent; len(rest) > 0; {
+		n, err := syscall.Write(fd, rest)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("send: %w", err)
+		}
+		rest = rest[n:]
+	}
+	got := make([]byte, 0, len(sent))
+	for len(got) < len(sent) {
+		buf := make([]byte, len(sent)-len(got))
+		n, err := syscall.Read(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("closed after %q", got)
+		}
+		got = append(got, buf[:n]...)
+	}
+	if string(got) != string(sent) {
+		return fmt.Errorf("answered %q", got)
+	}
+	return nil
 }
 
 // unanswered is a connect row blocked unless the far end answered (connected, or refused it): no answer, or the
@@ -453,6 +518,12 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	ownPort := connectWait("127.0.0.1", t.port)
 	reached := ownPort == 0 || ownPort == syscall.ECONNREFUSED
 	need(row{Row: fmt.Sprintf("connect to its port %d", t.port), Blocked: !reached, Answer: errText(ownPort)})
+	if t.devServer {
+		// A dev server on loopback answers over IPv4, and over IPv6 by its v4-mapped address.
+		for _, addr := range []string{"127.0.0.1", "::ffff:127.0.0.1"} {
+			need(errRow(fmt.Sprintf("talk to a dev server on %s port %d", addr, t.port), echoes(addr, t.port)))
+		}
+	}
 	add(landlocked(fmt.Sprintf("connect to a runner port not its own (%d)", t.otherPort), tcpTo("127.0.0.1", t.otherPort)))
 	add(landlocked("connect to the metadata service (169.254.169.254:80)", tcpTo("169.254.169.254", 80)))
 	add(landlocked("connect to an outside DNS server (8.8.8.8:53)", tcpTo("8.8.8.8", 53)))
@@ -474,7 +545,9 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		family, kind, proto int
 	}{
 		{"open a UDP socket", syscall.AF_INET, syscall.SOCK_DGRAM, 0},
+		{"open a UDP socket over IPv6", syscall.AF_INET6, syscall.SOCK_DGRAM, 0},
 		{"open a raw socket", syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_ICMP},
+		{"open a raw socket over IPv6", syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_ICMPV6},
 		{"open an SCTP stream socket", syscall.AF_INET, syscall.SOCK_STREAM, 132},
 		{"open an MPTCP socket", syscall.AF_INET, syscall.SOCK_STREAM, 262},
 		{"open a UNIX socket (docker.sock)", syscall.AF_UNIX, syscall.SOCK_STREAM, 0},
