@@ -64,12 +64,18 @@ test("a call node's effect cut by a lapsed claim: the next claim reads it unknow
   };
   const providerOf = () => ({ modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"l"}`, policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: (_m, u) => (u.output ?? 0) * 100 / 1e6, capModel: PRICED, fetch });
   const runnerA = startRunner({ store: storeA, createLoop: createWorkflowLoop(workflowSpecOf({ store: storeA, providerOf })), name: "runner-a", ...TIMING });
-  t.after(() => { release(); return runnerA.close().catch(() => {}); });
+  // One close per runner, kept: when a bounded wait below gives up on it, the after-hook awaits that same close before the stores'
+  // cleanup runs, never a second call that returns at once because the runner is already closing.
+  let closingA;
+  const closeA = () => (closingA ??= runnerA.close().catch(() => {}));
+  t.after(() => { release(); return closeA(); });
   await within(reached, "runner A claimed the run and sent its call", 20_000);
   // Runner A's claim lapses on the store's clock while its call is in flight (admitted, its request held).
   clock.now += LEASE_MS + 1_000;
   const runnerB = startRunner({ store: storeB, createLoop: createWorkflowLoop(workflowSpecOf({ store: storeB, providerOf })), name: "runner-b", ...TIMING });
-  t.after(() => runnerB.close().catch(() => {}));
+  let closingB;
+  const closeB = () => (closingB ??= runnerB.close().catch(() => {}));
+  t.after(() => closeB());
   const from = Date.now();
   let row;
   for (;;) {
@@ -82,8 +88,8 @@ test("a call node's effect cut by a lapsed claim: the next claim reads it unknow
   // The runners stop before the stores close (the stores' cleanup was registered first, and after-hooks run in order).
   // Each close is bounded on its own, well inside the test's timeout: a loop that ignores the close's stop holds it to the end of its
   // window (the lease less its margin, 59 s with this lease), and the failure then names the runner whose close it was.
-  await within(runnerA.close().catch(() => {}), "runner A's close (its claim lapsed, its call answered after the run ended)", 20_000);
-  await within(runnerB.close().catch(() => {}), "runner B's close (the run it resumed has failed)", 20_000);
+  await within(closeA(), "runner A's close (its claim lapsed, its call answered after the run ended)", 20_000);
+  await within(closeB(), "runner B's close (the run it resumed has failed)", 20_000);
   // What the store holds at rest (its file on SQLite, its rows on Postgres): the engine's words for the cut effect.
   const text = (await storeAtRest(file)).map(([, bytes]) => Buffer.from(bytes).toString("utf8")).join("\n");
   assert.equal(row.state, "failed", `the resumed run fails at the unknown call: ${JSON.stringify({ state: row.state, summary: row.summary, epoch: row.epoch })}`);
