@@ -4,7 +4,8 @@
 // followed and stopped, with the API key through the typed client. Which run a thread has is the trigger's to keep: the
 // bridge reads it (GET /v2/triggers/{id}/conversations/{key}) and keeps no copy.
 import { createHmac } from "node:crypto";
-import { AgentRun, type GetTriggerConversationResponse } from "@parcha/agentrun-client";
+import { setTimeout as wait } from "node:timers/promises";
+import { AgentRun, AgentRunRefused, AgentRunTimeout, AgentRunUnreachable, type GetTriggerConversationResponse } from "@parcha/agentrun-client";
 import type { Inbound } from "./inbound.js";
 
 /** A thread's conversation, as the trigger keeps it: `open` with its run, `opening`, or `none`. */
@@ -44,11 +45,13 @@ export function signatureOf(secret: string, id: string, timestamp: string, body:
 export const bodyOf = (message: Inbound): string =>
   JSON.stringify({ conversation: message.conversation, opens: message.opens, text: message.text, user: message.user, channel: message.channel, team: message.team });
 
-const sleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
-  });
+/** Waits `ms`, or until `signal` aborts, whichever comes first; never throws. Node's own timer takes its abort listener
+ *  off when it fires, so a long wait made of many pauses holds no finished pause's callback. */
+export const pause = (ms: number, signal?: AbortSignal): Promise<void> => wait(ms, undefined, signal ? { signal } : undefined).catch(() => undefined);
+
+/** A read that may yet answer if tried again: the server unreachable or late, busy (429) or failing (5xx). */
+const passing = (error: unknown): boolean =>
+  error instanceof AgentRunUnreachable || error instanceof AgentRunTimeout || (error instanceof AgentRunRefused && (error.status === 429 || error.status >= 500));
 
 export class AgentRunLink {
   readonly client: AgentRun;
@@ -72,8 +75,14 @@ export class AgentRunLink {
     return `${this.#origin}/#/runs/${encodeURIComponent(runId)}`;
   }
 
-  /** `message` sent to the trigger, signed: the firing it made, or undefined for a request the trigger already took and
-   *  ignored (a duplicate). Throws with the server's words when it refuses the request. */
+  /** The trigger's page in the console: its firings, for a message whose run this bridge could not see. */
+  triggerUrl(): string {
+    return `${this.#origin}/#/triggers/${encodeURIComponent(this.#triggerId)}`;
+  }
+
+  /** `message` sent to the trigger, signed: the firing it made, or undefined for a request the trigger already took (a
+   *  duplicate it ignored, or one it answers again with its firing, `idempotent-replayed`: Slack sent the event again, and
+   *  the first delivery is the one followed). Throws with the server's words when it refuses the request. */
   async send(message: Inbound): Promise<Firing | undefined> {
     const body = bodyOf(message);
     const timestamp = String(Math.floor(Date.now() / 1000));
@@ -91,6 +100,7 @@ export class AgentRunLink {
     });
     const answer = (await response.json().catch(() => undefined)) as (Firing & { ok?: string; error?: { code?: string; message?: string } }) | undefined;
     if (!response.ok) throw new Error(`the trigger refused the message (${response.status}${answer?.error?.code ? ` ${answer.error.code}` : ""}${answer?.error?.message ? `: ${answer.error.message}` : ""})`);
+    if (response.headers.get("idempotent-replayed") === "true") return undefined;
     if (!answer || answer.ok === "duplicate" || typeof answer.key !== "string") return undefined;
     return answer;
   }
@@ -108,13 +118,20 @@ export class AgentRunLink {
   /** The run `firing` reached and how it settled, read again while it is due, for at most `timeoutMs` (default: until it
    *  settles; a firing past its trigger's max_active_runs waits for as long as a run of the trigger does), more slowly
    *  the longer it waits. A continuation's answer names its run at once but is still due: the run may yet refuse it
-   *  (skipped, in the run's words), so a run_id alone settles nothing; a firing still due is answered as it stands. */
+   *  (skipped, in the run's words), so a run_id alone settles nothing; a firing still due is answered as it stands. A
+   *  read that fails and may yet answer (the server unreachable, busy or restarting) is tried again on the same backoff,
+   *  since the firing was taken and its run may still start; any other failure is thrown. */
   async runOf(firing: Firing, { timeoutMs = Infinity, signal }: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ runId?: string; firing: Firing }> {
     let current = firing;
     for (let tries = 0, end = Date.now() + timeoutMs; current.status === "due" && Date.now() < end && !signal?.aborted; tries++) {
-      await sleep(Math.min(200 * 2 ** tries, 5_000), signal);
+      await pause(Math.min(200 * 2 ** tries, 5_000), signal);
       if (signal?.aborted) break;
-      current = await this.firing(current.key, signal);
+      try {
+        current = await this.firing(current.key, signal);
+      } catch (error) {
+        if (signal?.aborted) break;
+        if (!passing(error)) throw error;
+      }
     }
     return current.run_id ? { runId: current.run_id, firing: current } : { firing: current };
   }

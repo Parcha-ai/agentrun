@@ -10,7 +10,9 @@
 // shown only for a stretch that has rows: read again, a shown one has none left, while a reply or a follow-up brings its
 // own, so its wait or end shows even when no page between said the run was working. Rows from before `since` (a run the
 // bridge picks up after a restart, from the firing that reached it) and rows of a stretch already shown are never shown
-// again, so a reconnect or a server restart's `reset` repeats nothing.
+// again, so a reconnect or a server restart's `reset` repeats nothing. A shown row is known by its id: a server restart
+// numbers the timeline from 0 again, so a reset places the shown boundary at the shown rows' new seqs, and a reply's rows
+// under the old numbers still show.
 
 /** The fields of a timeline row this reads (TimelineRow). */
 export interface Row {
@@ -55,7 +57,10 @@ export class Projection {
   readonly #rows = new Map<string, Row>();
   /** Rows created before this (ms) are not shown. */
   readonly #since: number | undefined;
-  /** Rows at or below this seq belong to a stretch already shown. */
+  /** The rows of every stretch already shown, by id: the server keeps a row's id across its restarts, not its seq. */
+  readonly #shown = new Set<string>();
+  /** Rows at or below this seq belong to a stretch already shown, in the timeline's numbering now: a reset (a server
+   *  restart numbers its rows from 0) sets it again from the shown rows it holds. */
   #shownSeq = -1;
   /** The text this stretch has streamed (unescaped). */
   #streamed = "";
@@ -72,10 +77,11 @@ export class Projection {
     if (page.reset) this.#rows.clear();
     for (const id of page.drop) this.#rows.delete(id);
     for (const row of page.rows) this.#rows.set(row.id, row);
+    if (page.reset) this.#shownSeq = Math.max(-1, ...[...this.#rows.values()].filter((row) => this.#shown.has(row.id)).map((row) => row.seq));
     const actions: Action[] = [];
     // This stretch's rows, in order.
     const rows = [...this.#rows.values()]
-      .filter((row) => !BOOKKEEPING.has(row.kind) && row.seq > this.#shownSeq && (this.#since === undefined || !(Date.parse(row.created_at) < this.#since)))
+      .filter((row) => !BOOKKEEPING.has(row.kind) && row.seq > this.#shownSeq && !this.#shown.has(row.id) && (this.#since === undefined || !(Date.parse(row.created_at) < this.#since)))
       .sort((a, b) => a.seq - b.seq);
     for (const row of rows) {
       const id = row.tool_use_id;
@@ -112,6 +118,7 @@ export class Projection {
   /** The stretch is over: its rows are not shown again. */
   #close(rows: readonly Row[]): void {
     this.#shownSeq = Math.max(this.#shownSeq, ...rows.map((row) => row.seq));
+    for (const row of rows) this.#shown.add(row.id);
     this.#streamed = "";
   }
 }

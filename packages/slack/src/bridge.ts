@@ -109,14 +109,24 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
     }
     // Taken before (Slack sent it again): its run is already followed.
     if (!firing) return;
-    let reached = await link.runOf(firing, { timeoutMs: QUEUED_AFTER_MS, signal: closing.signal });
-    if (reached.firing.status === "due") {
-      // Still waiting: for room under the trigger's max_active_runs, or a try again after a busy server. Said once, and
-      // read until AgentRun settles it, for as long as that takes.
-      const why = oneLine(reached.firing.reason ?? "AgentRun has not started it yet", 300).replace(/\.+$/, "");
-      await thread.post(`Queued: ${slackSafe(why)}. It goes on once AgentRun has room, and shows here.`);
-      reached = await link.runOf(reached.firing, { signal: closing.signal });
-      if (reached.firing.status === "due") return;
+    let reached;
+    try {
+      reached = await link.runOf(firing, { timeoutMs: QUEUED_AFTER_MS, signal: closing.signal });
+      if (reached.firing.status === "due") {
+        // Still waiting: for room under the trigger's max_active_runs, or a try again after a busy server. Said once, and
+        // read until AgentRun settles it, for as long as that takes.
+        const why = oneLine(reached.firing.reason ?? "AgentRun has not started it yet", 300).replace(/\.+$/, "");
+        await thread.post(`Queued: ${slackSafe(why)}. It goes on once AgentRun has room, and shows here.`);
+        reached = await link.runOf(reached.firing, { signal: closing.signal });
+        if (reached.firing.status === "due") return;
+      }
+    } catch (error) {
+      // AgentRun took the message, but its firing can no longer be read (runOf rides out an unreachable or busy server):
+      // its run may still start, unseen here, so the thread is told once where to find it.
+      log(`${sent.conversation}: reading its firing failed: ${(error as Error).message}`);
+      const where = firing.run_id ? link.consoleUrl(firing.run_id) : link.triggerUrl();
+      await thread.post(`I lost track of that message (${slackSafe(oneLine((error as Error).message, 300))}). <${where}|Open it in the console>.`);
+      return;
     }
     // Skipped: a reply in a thread with no run ("no conversation") is no one's business; any other skip (the run waits on
     // an approval, or takes no messages now) is said, since the message did not reach the run.

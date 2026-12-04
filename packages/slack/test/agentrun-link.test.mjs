@@ -7,12 +7,14 @@ import { AgentRunLink } from "../dist/index.js";
 
 const firing = (over) => ({ key: "fir_1", status: "due", nominal_at: "2026-12-04T00:00:00Z", at: "2026-12-04T00:00:00.123Z", run_id: null, reason: null, error: null, ...over });
 
-/** A link whose firing reads answer `reads` in turn (the last one again after that), and the reads it made. */
+/** A link whose requests answer `reads` in turn (the last one again after that): a body, or a function that makes the
+ *  answer (a refusal, a thrown network error); and the requests it made. */
 function linkReading(reads) {
   const urls = [];
   const fetch = async (url) => {
     urls.push(String(url));
-    return Response.json(reads[Math.min(urls.length - 1, reads.length - 1)]);
+    const read = reads[Math.min(urls.length - 1, reads.length - 1)];
+    return typeof read === "function" ? read() : Response.json(read);
   };
   return { link: new AgentRunLink({ url: "https://agentrun.example", apiKey: "not-a-secret", triggerId: "trg_1", secret: "whsec_bm90LWEtc2VjcmV0", fetch }), urls };
 }
@@ -57,4 +59,27 @@ test("a thread's run is read from the trigger's conversation, its key escaped", 
   const { link, urls } = linkReading([kept]);
   assert.deepEqual(await link.conversation(kept.key), kept);
   assert.equal(urls[0], "https://agentrun.example/v2/triggers/trg_1/conversations/T1%3AC1%3A1700000100.000100");
+});
+
+test("a firing read that fails while the server is down or busy is read again, and the run it starts is still found; any other failure is thrown", async () => {
+  const busy = () => new Response(JSON.stringify({ error: { code: "busy", message: "Busy." } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "3600" } });
+  const down = () => Promise.reject(Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }));
+  const { link, urls } = linkReading([busy, busy, firing({}), firing({ status: "started", run_id: "run_1" })]);
+  const reached = await link.runOf(firing({}), { timeoutMs: 30_000 });
+  assert.deepEqual([reached.runId, reached.firing.status], ["run_1", "started"], "the run the taken firing started, found after the outage");
+  assert.ok(urls.length >= 4);
+  const gone = linkReading([() => new Response(JSON.stringify({ error: { code: "not_found", message: "No such firing." } }), { status: 404, headers: { "content-type": "application/json" } })]);
+  await assert.rejects(gone.link.runOf(firing({}), { timeoutMs: 30_000 }), /404/);
+  const unreachable = linkReading([down, firing({ status: "started", run_id: "run_2" })]);
+  assert.equal((await unreachable.link.runOf(firing({}), { timeoutMs: 60_000 })).runId, "run_2");
+});
+
+test("a message Slack sent again is not followed again: a duplicate, or the firing answered again (idempotent-replayed)", async () => {
+  const message = { conversation: "T1:C1:1700000100.000100", webhookId: "slack-T1:C1:1700000100.000100", opens: true, text: "say alpha", user: "U1", channel: "C1", team: "T1", stop: false };
+  const fresh = linkReading([() => Response.json(firing({}), { status: 202 })]);
+  assert.equal((await fresh.link.send(message))?.key, "fir_1");
+  const replayed = linkReading([() => Response.json(firing({ status: "started", run_id: "run_1" }), { headers: { "idempotent-replayed": "true" } })]);
+  assert.equal(await replayed.link.send(message), undefined, "the first delivery's run is the one followed");
+  const duplicate = linkReading([{ ok: "duplicate" }]);
+  assert.equal(await duplicate.link.send(message), undefined);
 });

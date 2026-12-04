@@ -6,7 +6,7 @@
 // run failed or was stopped, in one line. The follower ends with the run's timeline (the server ends the stream once a
 // run is over and every row is in); a message to a run that ended starts it again, from where it stopped.
 import { Actions, Card, CardText, LinkButton, type Thread } from "chat";
-import type { AgentRunLink } from "./agentrun.js";
+import { pause, type AgentRunLink } from "./agentrun.js";
 import { oneLine, safeDelta, slackSafe } from "./escape.js";
 import { Projection, rest, type Action, type Page } from "./projection.js";
 
@@ -68,12 +68,6 @@ interface Followed {
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 /** How long a message to a run that ended waits for the run to start its new stretch. */
 const AWAIT_MS = 30_000;
-
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
-  });
 
 export class Followers {
   readonly #runs = new Map<string, Followed>();
@@ -147,13 +141,13 @@ export class Followers {
           await this.#post(run, `I lost this run's timeline (${slackSafe(oneLine((error as Error).message))}). <${this.#link.consoleUrl(run.runId)}|Open it in the console>.`);
           return;
         }
-        await sleep(1_000 * failures, signal);
+        await pause(1_000 * failures, signal);
         continue;
       }
       // The run ended. A message sent to it a moment ago may not have reopened it yet: look again until its new stretch
       // starts, for a while.
       if (run.awaitUntil === undefined || Date.now() >= run.awaitUntil) break;
-      await sleep(300, signal);
+      await pause(300, signal);
     }
     this.#forget(run);
     await this.#close(run);

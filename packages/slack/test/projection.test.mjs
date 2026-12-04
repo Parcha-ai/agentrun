@@ -50,6 +50,17 @@ test("a wait closes the stretch; the reply's stretch streams anew; a follow-up a
   assert.deepEqual(p.apply(page("completed", [], { final: true })), [{ kind: "end", status: "completed", streamed: "Again.", answer: "Again." }]);
 });
 
+test("a server restart's reset numbers rows from zero: a reply's rows under the old numbers still show, the shown ones do not", () => {
+  const p = new Projection();
+  // Before the restart the usage row moved last and a live row was replaced, so the question's row is seq 7.
+  p.apply(page("working", [text("t1", 7, "Which region?"), row("usage", 8, "usage")], { reset: true }));
+  assert.deepEqual(p.apply(page("input_required", [])), [{ kind: "wait" }]);
+  // The server restarts: its timeline starts over from seq 0, and the reply's rows come in under seq 7.
+  assert.deepEqual(p.apply(page("input_required", [text("t1", 0, "Which region?"), row("usage", 1, "usage")], { reset: true })), [], "the shown stretch is not shown again");
+  assert.deepEqual(p.apply(page("working", [row("u1", 2, "user_message", { text: "eu" }), text("t2", 3, "Using eu.", "final_answer")])), [{ kind: "text", text: "Using eu." }]);
+  assert.deepEqual(p.apply(page("completed", [], { final: true })), [{ kind: "end", status: "completed", streamed: "Using eu.", answer: "Using eu." }]);
+});
+
 test("a final page with more rows behind it ends nothing until the last page is in", () => {
   const p = new Projection();
   assert.deepEqual(p.apply(page("completed", [text("t1", 1, "Step one.")], { reset: true, final: true, has_more: true })), [{ kind: "text", text: "Step one." }]);
