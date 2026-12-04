@@ -465,6 +465,11 @@ test("pty: a turn's first token, tools and end, an Esc and a ! line, from the se
   assert.equal(f.output, "absent");
   const p = await s.shell("printf 'busy\\n' || echo none");
   assert.equal(p.output, "busy");
+  const nl = await s.shell("printf 'abc'");
+  assert.deepEqual([nl.exitCode, nl.output], [0, "abc"], "output with no trailing newline keeps its last line");
+  // The wrapper puts the end sentinel on a line of its own: through the real shell, its line holds nothing else.
+  const endLine = s.lines().findLast((l) => /qa[a-z0-9]+-end-\d+/.test(l)) ?? "";
+  assert.match(endLine.replace(/^\s*⎿\s?/, "").trim(), /^qa[a-z0-9]+-end-0$/, `the end sentinel's line: ${JSON.stringify(endLine)}`);
   assert.doesNotMatch(p.output, /none/);
   s.close();
 });
@@ -479,6 +484,10 @@ test("a ! line's output is the lines between its sentinels, never the echoed com
   const wrapped = ["● ! printf '%s-%s\\n' " + tok + " begin; pgrep -f '[s]leep", " 45' || echo none; printf '%s-end-%s\\n'", ` ${tok} $?`, `  ⎿  ${tok}-end-1`];
   assert.deepEqual(shellOutput(wrapped, tok), { output: "", exitCode: 1 });
   assert.deepEqual(shellOutput(["> ! " + typed], tok), { output: "", exitCode: undefined }, "no end line yet: nothing");
+  // Output with no trailing newline (`cat` of a file without one), where the CLI folded the end sentinel's own newline
+  // away: the text before the sentinel on the end line is the output's last line.
+  assert.deepEqual(shellOutput([`${tok}-begin`, `abc${tok}-end-0`], tok), { output: "abc", exitCode: 0 });
+  assert.deepEqual(shellOutput(["> ! " + typed, `  ⎿  ${tok}-begin`, "     line one", `     line two${tok}-end-0`], tok), { output: "line one\nline two", exitCode: 0 });
 });
 
 test("pi: a prompt's timings, tools and end come from its RPC events", async () => {
@@ -620,5 +629,9 @@ test("pty: prompt, tool, abort, shell and ping against the fake CLI", { skip: !T
     assert.deepEqual([sh.exitCode, sh.output], [0, "hi"]);
     const f = await s.shell("test -e /nonexistent-autoqa && echo present || echo absent");
     assert.deepEqual([f.exitCode, f.output], [0, "absent"], "the echoed `echo present` is not the output");
+    const nl = await s.shell("printf 'one\\ntwo-edited'");
+    assert.deepEqual([nl.exitCode, nl.output], [0, "one\ntwo-edited"], "the last line of output with no trailing newline is kept");
+    const code = await s.shell("printf 'x'; false");
+    assert.deepEqual([code.exitCode, code.output], [1, "x"], "$? is still the command's");
   } finally { cli?.kill(); s.close(); }
 });

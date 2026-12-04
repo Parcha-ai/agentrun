@@ -187,12 +187,14 @@ export async function ptySession(ws, { Terminal, screen: marks, hello, cols = 12
   };
   /** A person's shell command, where the CLI has one (`marks.shell`: the prefix typed first, as Claude Code's `!`). Its
    *  output is only what the command printed: the line is wrapped in two sentinels the shell spells out (printf joins
-   *  the token and its word), so neither is in the echoed input, and `shellOutput` reads the lines between them. */
+   *  the token and its word), so neither is in the echoed input, and `shellOutput` reads the lines between them. The
+   *  end sentinel starts on a new line of its own, so output with no trailing newline (a file's last line) keeps its
+   *  last line; `$?` is expanded before that printf runs, so it is still the command's exit code. */
   s.shell = marks.shell ? async (command, { timeoutMs = 120_000 } = {}) => {
     const token = `qa${Math.random().toString(36).slice(2, 8)}`;
     s.type(marks.shell.prefix);
     await sleep(300);
-    const r = await s.prompt(`printf '%s-%s\\n' ${token} begin; ${command}; printf '%s-end-%s\\n' ${token} $?`, { timeoutMs, expect: `${token}-end-` });
+    const r = await s.prompt(`printf '%s-%s\\n' ${token} begin; ${command}; printf '\\n%s-end-%s\\n' ${token} $?`, { timeoutMs, expect: `${token}-end-` });
     const got = shellOutput(s.lines(), token);
     // The line ran in the sandbox through the bridge: its call's own time where the events carry it.
     const call = r.source === "events" ? r.tools.find((t) => /^(?:shell|Bash)$/.test(t.name)) : undefined;
@@ -230,8 +232,9 @@ export function turnOf(events) {
 
 /** What a sentinel-wrapped shell line printed, read from the screen's lines: the lines after the last one holding the
  *  token (the `begin` sentinel's output, or the echoed input where the CLI folded it away) up to the `end` sentinel's
- *  output, which carries the exit code. Neither sentinel's output is in the echoed input, so the command as typed is
- *  never read as its output. No end line: no output, no exit code. */
+ *  output, which carries the exit code, and the text before the sentinel on that end line (output with no trailing
+ *  newline, where the CLI folded the sentinel's own newline away). Neither sentinel's output is in the echoed input, so
+ *  the command as typed is never read as its output. No end line: no output, no exit code. */
 export function shellOutput(lines, token) {
   const endRe = new RegExp(`${token}-end-(\\d+)`);
   let end = -1;
@@ -239,8 +242,15 @@ export function shellOutput(lines, token) {
   if (end < 0) return { output: "", exitCode: undefined };
   let start = end - 1;
   while (start >= 0 && !lines[start].includes(token)) start--;
-  const body = lines.slice(start + 1, end).map((l) => l.replace(/^\s*⎿\s?/, "").trim()).filter(Boolean);
-  return { output: body.join("\n"), exitCode: Number(endRe.exec(lines[end])[1]) };
+  const strip = (l) => l.replace(/^\s*⎿\s?/, "").trim();
+  const body = lines.slice(start + 1, end).map(strip).filter(Boolean);
+  const m = endRe.exec(lines[end]);
+  // The end line's head: the begin sentinel's output, if the CLI drew it on the same line, is not the command's.
+  const head = lines[end].slice(0, m.index);
+  const begin = head.lastIndexOf(`${token}-begin`);
+  const tail = strip(begin >= 0 ? head.slice(begin + `${token}-begin`.length) : head);
+  if (tail) body.push(tail);
+  return { output: body.join("\n"), exitCode: Number(m[1]) };
 }
 
 /** The tool lines on a screen, in order, each with its name (the marker's first group that matched) and whether it is
