@@ -1,10 +1,9 @@
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { addBranch, duplicate, insert, move, remove, removeBranch, rename, unwrap, wrap } from "@dsl/edit";
+import { addBranch, duplicate, insert, move, placeholderNode, remove, removeBranch, rename, unwrap, wrap } from "@dsl/edit";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import type { WorkflowCheck } from "@/workflow-ui/client";
-import { minimalNode } from "@/workflow-ui/lib/palette";
 
 // Editing the workflow on its graph: every action on the canvas is one of the DSL's pure edits, and the text the editor
 // hands back is that edit's document, written as JSON.
@@ -124,7 +123,7 @@ describe("the canvas: the node an insert or a copy adds is the one selected", ()
     const { texts } = await mount(json(doc));
     await press(named("Insert after a"));
     await press(buttonWith("agent"));
-    expect(texts).toEqual([json(insert(doc, "", "root", 1, minimalNode("agent", doc)).doc)]);
+    expect(texts).toEqual([json(insert(doc, "", "root", 1, placeholderNode(doc, "agent")).doc)]);
     expect(selectedPath()).toBe("/root/steps/1");
     expect(box.querySelector("[data-node-form='/root/steps/1']")).toBeTruthy();
   });
@@ -181,7 +180,7 @@ describe("the canvas: inserting from the palette", () => {
     await press(named("Insert after b"));
     expect(box.querySelector("[aria-label='Node kinds']")).toBeTruthy();
     await press(buttonWith("agent"));
-    expect(texts).toEqual([json(insert(doc, "/root", "steps", 2, minimalNode("agent", doc)).doc)]);
+    expect(texts).toEqual([json(insert(doc, "/root", "steps", 2, placeholderNode(doc, "agent")).doc)]);
     expect(selectedPath()).toBe("/root/steps/2");
     expect(onSelectNode).toHaveBeenLastCalledWith("/root/steps/2");
   });
@@ -195,12 +194,41 @@ describe("the canvas: inserting from the palette", () => {
     expect(report.disabled).toBe(true);
     expect(report.title).toMatch(/terminal node \(report or artifact\) must be the last step/);
   });
+  it("names the node it inserts with no name the DSL's edits count as taken: a word of code, a read nothing writes, an output path's head", async () => {
+    // Each of `agent`, `agent_1` and `agent_2` is a name only @dsl/edit's set holds: a node named after one would be
+    // read by the code, answer the read, or become the workflow's answer.
+    const doc = { v: 2, name: "t", output: { schemaId: "Out", path: "agent_2$answers.0" },
+      root: { node: "chain", steps: [{ node: "code", label: "a", code: "(s) => s.agent" }, { node: "agent", label: "b", instructions: "Use {agent_1.text}", out: "B" }] } };
+    const { texts } = await mount(json(doc));
+    await press(named("Insert after b"));
+    await press(buttonWith("agent"));
+    expect(JSON.parse(texts[0]).root.steps[2]).toMatchObject({ node: "agent", label: "agent_3" });
+  });
+  it("names a child workflow's first node with no key its parent passes in", async () => {
+    const doc = flow({ node: "workflow", label: "sub", input: { agent: "{topic}" }, out: "o", workflow: { v: 2, name: "c" } });
+    const { texts } = await mount(json(doc));
+    // The point in the child's empty root, by its key (its label reads as SQL to the store's guard).
+    await press(box.querySelector<HTMLElement>("[data-point='in /root']"), "the point in sub");
+    await press(buttonWith("agent"));
+    expect(JSON.parse(texts[0]).root.workflow.root).toMatchObject({ node: "agent", label: "agent_2" });
+  });
   it("starts an empty document with its root node", async () => {
     const doc = { v: 2, name: "t" };
     const { texts } = await mount(json(doc));
     await press(buttonWith("Add the first node"));
     await press(buttonWith("code"));
-    expect(texts).toEqual([json(insert(doc, "", "root", 0, minimalNode("code", doc)).doc)]);
+    expect(texts).toEqual([json(insert(doc, "", "root", 0, placeholderNode(doc, "code")).doc)]);
+  });
+  it("holds back every kind, saying why, when the text is JSON but not a workflow object", async () => {
+    const { texts } = await mount("[]");
+    await press(buttonWith("Add the first node"));
+    const kinds = [...box.querySelectorAll<HTMLButtonElement>("[aria-label='Node kinds'] button")];
+    expect(kinds.length).toBeGreaterThan(0);
+    for (const kind of kinds) {
+      expect(kind.disabled, kind.textContent ?? "").toBe(true);
+      expect(kind.title).toMatch(/not a workflow object/);
+    }
+    expect(texts).toEqual([]);
   });
 });
 
@@ -250,7 +278,7 @@ describe("the canvas: the node menu", () => {
     const { texts } = await mount(json(doc));
     await menu("p", "Add branch");
     await press(buttonWith("code"));
-    expect(texts).toEqual([json(addBranch(doc, "/root/steps/1", minimalNode("code", doc)).doc)]);
+    expect(texts).toEqual([json(addBranch(doc, "/root/steps/1", placeholderNode(doc, "code")).doc)]);
     expect(selectedPath()).toBe("/root/steps/1/branches/2");
   });
   it("adds a route's branch under a fresh name, removes one, and holds back the one otherwise names", async () => {
@@ -259,7 +287,7 @@ describe("the canvas: the node menu", () => {
     const { texts } = await mount(json(doc));
     await menu("r", "Add branch");
     await press(buttonWith("code"));
-    const added = addBranch(doc, "/root/steps/1", minimalNode("code", doc), "branch_1").doc;
+    const added = addBranch(doc, "/root/steps/1", placeholderNode(doc, "code"), "branch_1").doc;
     expect(texts).toEqual([json(added)]);
     await menu("r", "Remove branch x");
     expect(texts[1]).toBe(json(removeBranch(added, "/root/steps/1", "x").doc));

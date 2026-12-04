@@ -1271,14 +1271,16 @@ export function openPlaceholderAt(text: string, offset: number): { start: number
 }
 
 /** `base`, or its stem (`base` without a `_<n>` ending) with the smallest `_<n>` from 2, so that no label, key,
- *  reference, input key or word of code of any scope of the document holds it, nor an engine key or a name
- *  `Object.prototype` has. `base` is a state key name. */
+ *  reference, input key or word of code of any scope of the document holds it (a child workflow's that holds no node
+ *  yet among them), nor an engine key or a name `Object.prototype` has. `base` is a state key name. */
 export function freshName(doc: WorkflowDocument, base: string): string {
   const before = documentOf(doc);
   if (typeof base !== "string" || !KEY_NAME.test(base)) throw new EditError("NAME_INVALID", "", `a name takes letters, digits and "_" only: ${JSON.stringify(base)}`);
   const entries = entriesOf(before);
   const used = new Set<string>([...Object.getOwnPropertyNames(Object.prototype), "prototype"]);
-  for (const scope of new Set(["", ...entries.map((entry) => entry.scope)])) for (const name of namesUsed(before, entries, scope)) used.add(name);
+  // Each workflow node's path is a scope, its child's first node not yet inserted included: that node is named here.
+  const scopes = ["", ...entries.filter((entry) => entry.node.node === "workflow").map((entry) => entry.path)];
+  for (const scope of scopes) for (const name of namesUsed(before, entries, scope)) used.add(name);
   // `base` itself when free, numbered or not; `fresh` alone numbers a numbered base from its stem even when it is free.
   if (!used.has(base) && !RESERVED_KEYS.has(base)) return base;
   return fresh(base, used);

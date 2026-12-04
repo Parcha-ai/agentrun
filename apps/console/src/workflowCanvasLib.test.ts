@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { insert, requiredFields } from "@dsl/edit";
+import { FIELD_PLACEHOLDERS, freshName, insert, placeholderNode, requiredFields } from "@dsl/edit";
 import { workflowGraph } from "@dsl/graph";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
 import { insertPoints, issueMarks } from "@/workflow-ui/lib/canvas";
 import { commit, observe, redo, startHistory, undo } from "@/workflow-ui/lib/history";
-import { minimalNode, PALETTE } from "@/workflow-ui/lib/palette";
+import { PALETTE } from "@/workflow-ui/lib/palette";
 
-// The canvas's pure parts: the history of the document's text, the palette's minimal nodes, the insert points of a
-// document, and the node each issue of the server's is drawn on.
+// The canvas's pure parts: the history of the document's text, the palette's kinds and the nodes it inserts, the insert
+// points of a document, and the node each issue of the server's is drawn on.
 
 describe("the canvas's history", () => {
   it("goes back and forth over the exact texts it was given", () => {
@@ -60,16 +60,19 @@ const code = (label: string) => ({ node: "code", label, code: "(s) => s" });
 const flow = (root: unknown) => ({ v: 2, name: "t", root });
 
 describe("the palette", () => {
+  // The palette inserts @dsl/edit's placeholderNode: these pin the names and fields the canvas gets from it.
   it("names a new node with no name a workflow already starts with, passes into a child, or ends on", () => {
     // The input's properties are the state the run starts with: an agent named after one would overwrite it.
-    const withInput = { v: 2, name: "t", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { agent_1: { type: "string" } } } }, root: code("a") };
-    expect(minimalNode("agent", withInput).label).toBe("agent_2");
-    // A child workflow starts with the keys its parent passes in, and its own input's properties.
-    const withChild = { v: 2, name: "t", root: { node: "workflow", label: "sub", input: { agent_1: "{a}" }, out: "o",
-      workflow: { v: 2, name: "c", input: { schemaId: "CIn" }, schemas: { CIn: { type: "object", properties: { agent_2: {} } } }, root: code("b") } } };
-    expect(minimalNode("agent", withChild).label).toBe("agent_3");
+    const withInput = { v: 2, name: "t", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { agent: { type: "string" } } } }, root: code("a") };
+    expect(placeholderNode(withInput, "agent").label).toBe("agent_2");
+    // A child workflow starts with the keys its parent passes in, and its own input's properties, whether or not it
+    // holds a node yet.
+    const child = (root?: unknown) => ({ v: 2, name: "t", root: { node: "workflow", label: "sub", input: { agent: "{a}" }, out: "o",
+      workflow: { v: 2, name: "c", input: { schemaId: "CIn" }, schemas: { CIn: { type: "object", properties: { agent_2: {} } } }, ...(root ? { root } : {}) } } });
+    expect(placeholderNode(child(code("b")), "agent").label).toBe("agent_3");
+    expect(placeholderNode(child(), "agent").label).toBe("agent_3");
     // The output path's head is the key the workflow answers with.
-    expect(minimalNode("agent", { v: 2, name: "t", output: { schemaId: "Out", path: "agent_1.text" }, root: code("a") }).label).toBe("agent_2");
+    expect(placeholderNode({ v: 2, name: "t", output: { schemaId: "Out", path: "agent.text" }, root: code("a") }, "agent").label).toBe("agent_2");
   });
   it("offers the vocabulary's kinds but the containers, which wrapping makes", () => {
     const offered = PALETTE.flatMap((g) => g.kinds);
@@ -78,15 +81,20 @@ describe("the palette", () => {
     for (const container of ["chain", "map", "parallel", "loop", "route", "workflow"]) expect(offered).not.toContain(container);
     expect([...offered, "chain", "map", "parallel", "loop", "route", "workflow"].sort()).toEqual([...WORKFLOW_NODE_KINDS].sort());
   });
-  it("makes each kind's node with its required fields only, fresh names, and room for the structure guard", () => {
-    const doc = flow({ node: "chain", steps: [code("code_1"), code("start")] });
+  it("makes each kind's node with its required fields only, a fresh name, each other field's placeholder, and room for the structure guard", () => {
+    const doc = flow({ node: "chain", steps: [code("code"), code("start")] });
     const kinds = PALETTE.flatMap((g) => g.kinds);
     expect(kinds.length).toBeGreaterThan(0);
     for (const kind of kinds) {
-      const node = minimalNode(kind, doc);
+      const node = placeholderNode(doc, kind);
       expect(Object.keys(node).sort(), kind).toEqual(requiredFields({ node: kind }).sort());
-      expect(node.label, kind).not.toBe("code_1");
-      expect(node.label, kind).toMatch(/^[A-Za-z0-9_]+$/);
+      expect(node.label, kind).toBe(freshName(doc, kind));
+      if (kind === "code") expect(node.label).toBe("code_2");
+      for (const [field, value] of Object.entries(node)) {
+        if (field === "node" || field === "label" || field === "as") continue;
+        expect(FIELD_PLACEHOLDERS[field], `${kind}.${field}`).toBeDefined();
+        expect(value, `${kind}.${field}`).toEqual(FIELD_PLACEHOLDERS[field]);
+      }
       // A report or an artifact is the root chain's last step; every other kind goes anywhere.
       expect(() => insert(doc, "/root", "steps", 2, node), kind).not.toThrow();
     }
