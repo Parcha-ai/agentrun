@@ -1031,15 +1031,53 @@ func TestCountingTheUidsTasksNeverLowersThisProcesssLimit(t *testing.T) {
 			}
 		}
 	}()
+	halt := sync.OnceFunc(func() {
+		close(stop)
+		<-watched
+	})
+	t.Cleanup(halt)
 	for i := 0; i < 10; i++ {
 		if _, err := kernelTasks(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	close(stop)
-	<-watched
+	halt()
 	if low := lowest.Load(); low < was.cur {
 		t.Fatalf("while it counted, this process's soft RLIMIT_NPROC went down to %d from %d: a thread the runtime starts then fails", low, was.cur)
+	}
+}
+
+// The child that counts starts under this process's hard RLIMIT_NPROC, not the soft one it inherited: the uid's other
+// processes can carry its task count past a soft limit below the hard one, and the fork of that child, checked against
+// the soft limit, would then fail and the jail refuse a script its hard limit allows. The count raises the soft limit to
+// the hard one first, and never lowers it. Here the soft limit goes down only to far above the uid's tasks, so no
+// thread of this test fails under it.
+func TestTheCountStartsItsChildUnderTheHardLimit(t *testing.T) {
+	var was rlimit
+	if e := prlimit(nil, &was); e != 0 {
+		t.Fatal(e)
+	}
+	n, err := kernelTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	soft := n + 4096
+	if soft >= was.max {
+		t.Skipf("the hard RLIMIT_NPROC (%d) leaves no room for a soft one below it above the uid's %d tasks", was.max, n)
+	}
+	if e := prlimit(&rlimit{soft, was.max}, nil); e != 0 {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { prlimit(&rlimit{max(was.cur, soft), was.max}, nil) })
+	if _, err := kernelTasks(); err != nil {
+		t.Fatal(err)
+	}
+	var now rlimit
+	if e := prlimit(nil, &now); e != 0 {
+		t.Fatal(e)
+	}
+	if now.cur != was.max {
+		t.Fatalf("after the count, the soft RLIMIT_NPROC is %d, not the hard one (%d)", now.cur, was.max)
 	}
 }
 

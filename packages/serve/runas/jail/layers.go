@@ -202,11 +202,19 @@ func capThreads(headroom uint64) (string, error) {
 // RLIMIT_NPROC holds every thread of the process it is set on: here, a thread the Go runtime starts on its own (a GC
 // worker, the hand-off after a preemption) would fail under it and, past the runtime's retries, end the process. The
 // child holds only the thread that forked it, so no thread of the runtime lives there to need starting, and this
-// process's limit never moves.
+// process's limit never goes down. Its soft limit goes up to its hard one first, so the fork of that child isn't held to
+// a soft limit the uid's other tasks have passed.
 func kernelTasks() (uint64, error) {
 	var was rlimit
 	if e := prlimit(nil, &was); e != 0 {
 		return 0, fmt.Errorf("RLIMIT_NPROC: %w", e)
+	}
+	if was.cur < was.max {
+		// The fork of the child that counts is held to this soft limit: the uid's other processes can carry its tasks
+		// past it, under the hard one. Raise it, never lower it; capThreads sets both next.
+		if e := prlimit(&rlimit{was.max, was.max}, nil); e != 0 {
+			return 0, fmt.Errorf("RLIMIT_NPROC: raising the soft limit to the hard one: %w", e)
+		}
 	}
 	top := min(was.max, 1<<22) // the kernel's highest pid_max
 	found, err := countInChild(top, was.max)
