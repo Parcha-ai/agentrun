@@ -6876,6 +6876,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
               const link = await liveViewerLink(store, sealKey, run.id, answers(run.id));
               return link === undefined ? undefined : { kind: "browser" as const, viewer: link.viewer };
             }
+            // A parked run takes no take-over: its desktop or phone is kept, its screen closed. Its row says parked before
+            // its runner lets the view go, so a viewer still up in that gap is not offered.
+            if (parked) return undefined;
             return computerViewerLink(store, sealKey, run.id, answers(run.id));
           },
           computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own)),
