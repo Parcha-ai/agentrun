@@ -726,6 +726,36 @@ describe("NodeForm, the names a node reads", () => {
   /** Types `text` with the cursor at its end, as a person does. */
   const options = () => [...document.querySelectorAll('[role="listbox"] [role="option"]')].map((option) => option.getAttribute("data-value"));
   const key = async (control: Element, name: string) => { await act(async () => { control.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true })); }); };
+  /** Types an open placeholder into the pick's describe with the view `view` px tall, the field's box spanning `top` to
+   *  `top + 30` and the list `list` px tall at most: where the list opens, and the height it is held to. */
+  const listPlaced = async (view: number, top: number, list: number) => {
+    vi.stubGlobal("innerHeight", view);
+    const rect = (y: number, h: number) => ({ top: y, bottom: y + h, height: h, left: 0, right: 300, width: 300, x: 0, y, toJSON: () => ({}) }) as DOMRect;
+    const rects = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute("role") === "listbox") return rect(top + 32, this.style.maxHeight ? Math.min(list, parseFloat(this.style.maxHeight)) : list);
+      if (this.querySelector(':scope > [role="listbox"]') || this.querySelector(":scope > textarea, :scope > input")) return rect(top, 30);
+      return rect(0, 0);
+    });
+    try {
+      const host = mount(allKinds, "/root/steps/5");
+      await type(textControl(host, "describe"), "{item.id} for {no");
+      const shown = document.querySelector<HTMLElement>('[role="listbox"]')!;
+      return { opens: shown.getAttribute("data-opens"), held: shown.style.maxHeight };
+    } finally {
+      rects.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  };
+  it("opens the list of names downward where the view has the room for it there", async () => {
+    expect(await listPlaced(900, 300, 240)).toEqual({ opens: "down", held: "" });
+  });
+  it("opens the list upward where the room below is short of it and the room above is not", async () => {
+    expect(await listPlaced(900, 820, 240)).toEqual({ opens: "up", held: "" });
+  });
+  it("with room for it on neither side, opens the list downward, held short to end inside the view", async () => {
+    // A 400 px view, the field's box from 150 to 180: 220 px below it, 150 above, for a list 240 px tall.
+    expect(await listPlaced(400, 150, 240)).toEqual({ opens: "down", held: `${400 - 180 - 8}px` });
+  });
   it("completes an open {placeholder} from the names set before the node, and writes nothing until the field is left", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/5", { onDoc });
