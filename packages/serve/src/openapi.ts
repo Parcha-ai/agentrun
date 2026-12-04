@@ -2971,7 +2971,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workflows/validate": {
     post: {
       operationId: "validateWorkflow", tags: ["agents"], summary: "Check a workflow definition without saving it",
-      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
+      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. One about a single node reads `CODE at <pointer>: <message>` (the DSL's `parsePointerWarning` reads it back), a `TOOL_NOT_LISTED` one's pointer that node's `tool`. A save of the workflow with the same tools answers the same warnings, each at its pointer under `definition.workflow`. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["workflow"], properties: { workflow: { type: "object" }, tools: { type: "array", items: { type: "string" } } } } } } },
       responses: { "200": json(VALIDATED, "The workflow's issues and warnings; ok when it has no issue."), ...errors(400, 401, 415, 422, 429, 500) },
     },
@@ -4671,7 +4671,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     ...RUN_PATH,
   },
   InputIssue: {
-    code: { type: "string", description: "A workflow definition's issue: the DSL's validation code (`STATE_PATH_UNPRODUCED`, say), with `field` the path to it under `definition.workflow`.", "x-agentrun-serve": "validate/1" },
+    code: { type: "string", description: "A workflow definition's issue, or a save's warning of one: its validation code (`STATE_PATH_UNPRODUCED`, `TOOL_NOT_LISTED`, say), with `field` the path to it under `definition.workflow`.", "x-agentrun-serve": "validate/1" },
     example: { description: "A value the field accepts, said in `message` too: the operation's documented request body's value there, else the schema's example, const or option, else one made from its type; each is suggested only once the route's own check of the body takes it in place (else the schema, for a value the document gives), so this server never suggests a value it refuses. Absent when there is none. For a field the body does not keep that an object inside it does, the body with the field where it belongs, as `fix` shows it: `{\"definition\": {\"name\": \"Due diligence\"}}`.", "x-agentrun-serve": "explain/1" },
   },
   RunSummary: {
@@ -4943,7 +4943,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On GET /agents/{agent_id} alone: what would refuse a run of the agent's current revision started now with no overrides (POST /agents/{agent_id}/runs' 409 agent_not_runnable), said before anyone starts one; null when nothing would. Always null for an archived agent, a native or SDK agent, and a revision whose MCP tools its first run pins. The read asks no other service: under the agent's own `max_cost_usd`, an OpenRouter decision model's missing price is named only once a save or a start has read OpenRouter's catalog, so null is no promise that a start is accepted. Absent from every other answer.",
       "x-agentrun-serve": "runblockers/1",
     },
-    warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, as a create (POST /agents) or a commit (PUT .../definition) answers it, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
+    warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, and a workflow agent's own warnings as POST /workflows/validate gives them for its tools (each at its pointer under `definition.workflow`, with its `code`), as a create (POST /agents) or a commit (PUT .../definition) answers them, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
     // hostedcaps/1: what a hosted backend's answer carries beside the contract's fields, declared here so a client
