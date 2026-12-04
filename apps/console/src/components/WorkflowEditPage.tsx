@@ -55,7 +55,10 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
   // Unsaved: the text is not the saved workflow, as JSON (a save compares the same way, editBody). Reformatted or with
   // its keys in another order it is the same workflow; text that does not parse is an edit in progress.
   const dirty = !!agent && !(workflow !== undefined && same(workflow, agent.definition.workflow));
-  const guard = useUnsavedChangesGuard(!saving && dirty);
+  // The workflow a save on its way sends: leaving then loses nothing, as that save goes on without the page. An edit typed
+  // since is not in it, so a move away still asks (the same workflow reformatted is no edit, as above).
+  const sending = useRef<unknown>(undefined);
+  const guard = useUnsavedChangesGuard(dirty && !(saving && workflow !== undefined && same(workflow, sending.current)));
   const onText = (t: string) => { setText(t); setSaved(null); };
 
   const save = async () => {
@@ -66,6 +69,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
     const body = editBody(agent, { workflow: next }, note);
     if (body.unchanged) { setProblem({ kind: "other", message: "Nothing to save: this is the saved workflow, and a note alone makes no new revision." }); return; }
     const { unchanged: _unchanged, ...send } = body;
+    sending.current = next;
     setSaving(true); setProblem(null); setSaved(null);
     try {
       const r = await v2.updateDefinition(agent.agent_id, send, etag);

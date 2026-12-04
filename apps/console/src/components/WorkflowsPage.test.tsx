@@ -42,12 +42,12 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
 const refusal = (status: number, code: string, message: string, fields?: { field: string; message: string }[]) => json({ error: { code, message, retryable: false, ...(fields ? { fields } : {}) } }, status);
 
 /** A client over a stubbed fetch: each request is kept, and `answer` says what the server answers (a 404 otherwise). */
-function server(answer: (c: Call) => Response | undefined) {
+function server(answer: (c: Call) => Response | Promise<Response> | undefined) {
   const calls: Call[] = [];
   const fetch = (async (url: string, init?: RequestInit) => {
     const c: Call = { method: init?.method ?? "GET", path: new URL(String(url), "http://serve.test").pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: new Headers(init?.headers) };
     calls.push(c);
-    return answer(c) ?? refusal(404, "not_found", c.path);
+    return (await answer(c)) ?? refusal(404, "not_found", c.path);
   }) as typeof globalThis.fetch;
   return { v2: createClient({ fetch }), calls, writes: () => calls.filter((c) => c.method !== "GET") };
 }
@@ -196,10 +196,12 @@ describe("Workflows, a new one", () => {
 
 describe("Workflows, the editor", () => {
   /** The editor's server: the agent at r1 (its ETag), a check that answers `check`, a save that answers r2. */
-  const editorServer = (check: unknown = { ok: true, issues: [], warnings: [] }, run?: (c: Call) => Response) => server((c) => {
+  /** `save`: what a save answers in place of the next revision (one that hangs, say). */
+  const editorServer = (check: unknown = { ok: true, issues: [], warnings: [] }, run?: (c: Call) => Response, save?: () => Promise<Response>) => server((c) => {
     if (c.method === "GET" && c.path === "/v2/agents/kyb-check") return json(KYB, 200, { etag: "\"kyb-r1\"" });
     if (c.method === "POST" && c.path === "/v2/workflows/validate") return json(check);
     if (c.method === "PUT" && c.path === "/v2/agents/kyb-check/definition") {
+      if (save) return save();
       const body = c.body as { definition: Record<string, unknown> };
       return json({ ...KYB, revision: "kyb-check-r2", revisions: 2, definition: body.definition }, 200, { etag: "\"kyb-r2\"" });
     }
@@ -220,6 +222,45 @@ describe("Workflows, the editor", () => {
     expect(put.headers.get("if-match")).toBe("\"kyb-r1\"");
     expect(put.body).toEqual({ definition: { ...KYB.definition, version: 2, workflow: edited }, note: "Name the registry" });
     expect(page.host.querySelector('[role="status"]')?.textContent).toMatch(/Saved/);
+  });
+
+  /** The workflow with its one step's instructions changed. */
+  const withInstructions = (instructions: string) => ({ ...WF, root: { ...WF.root, steps: [{ ...WF.root.steps[0], instructions }] } });
+
+  it("asks before leaving edits typed while a save is on its way, which that save does not carry", async () => {
+    const { v2, writes } = editorServer(undefined, undefined, () => new Promise<Response>(() => {}));
+    location.hash = "#/workflows/kyb-check/edit";
+    const page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    await page.type(box, JSON.stringify(withInstructions("First edit."), null, 2));
+    await page.click(/^Save revision$/);
+    expect(writes().filter((c) => c.method === "PUT")).toHaveLength(1);
+    await page.type(box, JSON.stringify(withInstructions("Second edit, typed while the save is on its way."), null, 2));
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows/kyb-check/edit");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Leave without saving?");
+  });
+
+  it("leaves without asking while a save of what is on screen is on its way, and once it has landed", async () => {
+    const hung = editorServer(undefined, undefined, () => new Promise<Response>(() => {}));
+    location.hash = "#/workflows/kyb-check/edit";
+    let page = await mount({ v2: hung.v2, go: consoleGo, workflow: "kyb-check" });
+    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    await page.click(/^Save revision$/);
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    const { v2 } = editorServer();
+    location.hash = "#/workflows/kyb-check/edit";
+    page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    await page.click(/^Save revision$/);
+    expect(page.host.querySelector('[role="status"]')?.textContent).toMatch(/Saved/);
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it("takes the saved workflow reformatted or with its keys reordered as no change: Save stays off and Run on", async () => {
