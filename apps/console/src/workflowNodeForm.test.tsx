@@ -103,6 +103,21 @@ describe("NodeForm, generated from the schema", () => {
     expect([...kinds].sort()).toEqual([...WORKFLOW_NODE_KINDS].sort());
     expect(byValue, "a route by value as well as a judged route").toBe(true);
   });
+  it("labels each field in words, the raw name being what the document says, not what a person reads", () => {
+    const labelOf = (host: Element, name: string) => fieldOf(host, name).querySelector("label, [id$='-label']")?.firstChild?.textContent ?? null;
+    const judge = mount(allKinds, "/root/steps/4");
+    expect(labelOf(judge, "timeoutMs")).toBe("Timeout (ms)");
+    expect(labelOf(judge, "state")).toBe("State");
+    drop(judge);
+    const map = mount(allKinds, "/root/steps/10");
+    expect(labelOf(map, "itemsPath")).toBe("Items path");
+    expect(labelOf(map, "failedAs")).toBe("Failed as");
+    drop(map);
+    expect(labelOf(mount(allKinds, "/root/steps/1"), "sopSection")).toBe("SOP section");
+    drop(document.querySelector("[data-node-form]")!.parentElement!);
+    const shown = mount(allKinds, "/root/steps/4", { readOnly: true });
+    expect(fieldOf(shown, "out").querySelector("dt")?.firstChild?.textContent).toBe("Out");
+  });
   it("gives each field the input its schema type calls for", () => {
     const agent = nodeFields(at(allKinds, "/root/steps/1"));
     const input = (name: string) => agent.find((field) => field.name === name)?.input;
@@ -122,7 +137,7 @@ describe("NodeForm, generated from the schema", () => {
     expect(fieldOf(host, "instructions").querySelector("textarea")).toBeTruthy();
     expect(fieldOf(host, "max_turns").querySelector('input[inputmode="numeric"]')).toBeTruthy();
     expect(fieldOf(host, "budget_usd").querySelector('input[inputmode="decimal"]')).toBeTruthy();
-    expect(picker(fieldOf(host, "effort"), "effort")).toBeTruthy();
+    expect(picker(fieldOf(host, "effort"), "Effort")).toBeTruthy();
     expect(fieldOf(host, "state").getAttribute("data-input")).toBe("json");
     expect(fieldOf(host, "state").querySelector("textarea")).toBeTruthy();
   });
@@ -153,7 +168,7 @@ describe("NodeForm, its edits", () => {
   it("writes an enum field from its picker, the vocabulary's order kept", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/1", { onDoc });
-    const effort = picker(fieldOf(host, "effort"), "effort")!;
+    const effort = picker(fieldOf(host, "effort"), "Effort")!;
     expect((await optionsOf(effort)).map((option) => option.value)).toEqual(["", "minimal", "low", "medium", "high"]);
     await pick(effort, "high");
     const expected = setField(allKinds, "/root/steps/1", "effort", "high");
@@ -376,21 +391,21 @@ describe("NodeForm, what it refuses", () => {
     await type(textControl(host, "state"), "[1, 2]");
     await leave(textControl(host, "state"));
     expect(onDoc).not.toHaveBeenCalled();
-    expect(errorOf(host, "state")).toBe("state takes a JSON object.");
+    expect(errorOf(host, "state")).toBe("State takes a JSON object.");
   });
   it("refuses a number its schema does not take, there", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/1", { onDoc });
     await type(textControl(host, "max_turns"), "2.5");
     await leave(textControl(host, "max_turns"));
-    expect(errorOf(host, "max_turns")).toBe("max_turns takes a whole number.");
+    expect(errorOf(host, "max_turns")).toBe("Max turns takes a whole number.");
     await type(textControl(host, "max_turns"), "0");
     await leave(textControl(host, "max_turns"));
-    expect(errorOf(host, "max_turns")).toBe("max_turns takes a number of at least 1.");
+    expect(errorOf(host, "max_turns")).toBe("Max turns takes a number of at least 1.");
     // Text half way to a number is refused, never read as an emptied field that removes it.
     await type(textControl(host, "budget_usd"), "1e");
     await leave(textControl(host, "budget_usd"));
-    expect(errorOf(host, "budget_usd")).toBe("budget_usd takes a number.");
+    expect(errorOf(host, "budget_usd")).toBe("Budget (USD) takes a number.");
     expect(textControl(host, "budget_usd").value).toBe("1e");
     expect(onDoc).not.toHaveBeenCalled();
   });
@@ -433,7 +448,7 @@ describe("NodeForm, choices from the server", () => {
     for (const path of DECISIONS) {
       const host = mount(allKinds, path, { options: { capabilities } });
       expect(fieldOf(host, "provider").getAttribute("data-choice"), path).toBe("one");
-      const options = await optionsOf(picker(fieldOf(host, "provider"), "provider")!);
+      const options = await optionsOf(picker(fieldOf(host, "provider"), "Provider")!);
       expect(options.map((option) => [option.value, option.disabled]), path).toEqual([["", false], ["jev", false], ["parallel", true], ["openrouter", false]]);
       expect(options.find((option) => option.value === "parallel")!.text).toContain("Needs PARALLEL_API_KEY.");
       expect(options.find((option) => option.value === "openrouter")!.text).toContain("Answers through OpenRouter.");
@@ -444,10 +459,10 @@ describe("NodeForm, choices from the server", () => {
   it("writes the provider picked through setField, and Not set removes it", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/4", { onDoc, options: { capabilities } });
-    await pick(picker(fieldOf(host, "provider"), "provider")!, "openrouter");
+    await pick(picker(fieldOf(host, "provider"), "Provider")!, "openrouter");
     const picked = setField(allKinds, "/root/steps/4", "provider", "openrouter");
     expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
-    await pick(picker(fieldOf(host, "provider"), "provider")!, "");
+    await pick(picker(fieldOf(host, "provider"), "Provider")!, "");
     const removed = setField(picked.doc, "/root/steps/4", "provider", undefined);
     expect(onDoc.mock.calls[1]).toEqual([removed.doc, removed]);
   });
@@ -455,7 +470,7 @@ describe("NodeForm, choices from the server", () => {
     for (const named of ["acme", "parallel"]) {
       const doc = setField(allKinds, "/root/steps/4", "provider", named).doc;
       const host = mount(doc, "/root/steps/4", { options: { capabilities } });
-      const provider = picker(fieldOf(host, "provider"), "provider")!;
+      const provider = picker(fieldOf(host, "provider"), "Provider")!;
       expect(provider.getAttribute("data-value"), named).toBe(named);
       expect((await optionsOf(provider)).find((option) => option.value === named), named).toMatchObject({ disabled: false });
       drop(host);
@@ -463,7 +478,7 @@ describe("NodeForm, choices from the server", () => {
   });
   it("names the model each tier of a model node runs on here", async () => {
     const host = mount(allKinds, "/root/steps/1", { options: { capabilities } });
-    const options = await optionsOf(picker(fieldOf(host, "tier"), "tier")!);
+    const options = await optionsOf(picker(fieldOf(host, "tier"), "Tier")!);
     expect(options.map((option) => option.value)).toEqual(["", "fast", "default", "strong"]);
     expect(options.find((option) => option.value === "fast")!.text).toContain("acme/small-1");
     expect(options.find((option) => option.value === "strong")!.text).toContain("acme/large-3");
@@ -515,7 +530,7 @@ describe("NodeForm, choices from the server", () => {
     const path = "/root/steps/9/branches/0";
     const host = mount(allKinds, path, { onDoc, options: { capabilities } });
     expect(fieldOf(host, "tool").getAttribute("data-choice")).toBe("one");
-    const tool = picker(fieldOf(host, "tool"), "tool")!;
+    const tool = picker(fieldOf(host, "tool"), "Tool")!;
     expect(tool.getAttribute("data-value")).toBe("lookup");
     const options = await optionsOf(tool);
     expect(options.map((option) => [option.value, option.disabled])).toEqual([["", false], ["web_fetch", false], ["llm", false], ["pdf_pages", true], ["lookup", false], ["*", false]]);
@@ -529,14 +544,14 @@ describe("NodeForm, choices from the server", () => {
     const path = "/root/steps/9/branches/0";
     const host = mount(allKinds, path, { onDoc, options: { capabilities } });
     expect(fieldOf(host, "tool").querySelector("input")).toBeNull();
-    await pick(picker(fieldOf(host, "tool"), "tool")!, "*");
+    await pick(picker(fieldOf(host, "tool"), "Tool")!, "*");
     const own = fieldOf(host, "tool").querySelector<HTMLInputElement>("input")!;
     expect(own.value).toBe("lookup");
     await type(own, "mcp:crm/find");
     await enter(own);
     const expected = setField(allKinds, path, "tool", "mcp:crm/find");
     expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
-    expect(picker(fieldOf(host, "tool"), "tool")!.getAttribute("data-value")).toBe("mcp:crm/find");
+    expect(picker(fieldOf(host, "tool"), "Tool")!.getAttribute("data-value")).toBe("mcp:crm/find");
   });
   it("keeps the plain field where the server offers nothing to choose", () => {
     const none: NonNullable<NodeFormOptions["capabilities"]> = { tools: [{ name: "read", available: true, calls: false }], workflows: { node_tools: [], decisions: { providers: [] } } };
@@ -561,7 +576,7 @@ describe("NodeForm, choices from the server", () => {
     expect(fieldOf(call, "tool").querySelector("input")).toBeTruthy();
     drop(call);
     const agent = mount(allKinds, "/root/steps/1");
-    expect((await optionsOf(picker(fieldOf(agent, "tier"), "tier")!)).map((option) => option.text)).toEqual(["Not set", "fast", "default", "strong"]);
+    expect((await optionsOf(picker(fieldOf(agent, "tier"), "Tier")!)).map((option) => option.text)).toEqual(["Not set", "fast", "default", "strong"]);
     expect(fieldOf(agent, "tools").getAttribute("data-input")).toBe("json");
     expect(fieldOf(agent, "tools").querySelector("textarea")).toBeTruthy();
   });
@@ -573,7 +588,7 @@ describe("NodeForm, a node's schema among its workflow's", () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, "/root/steps/1", { onDoc });
     expect(fieldOf(host, "out").getAttribute("data-choice")).toBe("one");
-    const out = picker(fieldOf(host, "out"), "out")!;
+    const out = picker(fieldOf(host, "out"), "Out")!;
     expect(out.getAttribute("data-value")).toBe("Notes");
     expect((await optionsOf(out)).map((option) => option.value)).toEqual(OWN);
     await pick(out, "Any");
@@ -581,16 +596,16 @@ describe("NodeForm, a node's schema among its workflow's", () => {
     expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
   });
   it("lets an out a node may leave out be Not set", async () => {
-    const out = picker(fieldOf(mount(allKinds, "/root/steps/9/branches/0"), "out"), "out")!;
+    const out = picker(fieldOf(mount(allKinds, "/root/steps/9/branches/0"), "out"), "Out")!;
     expect((await optionsOf(out)).map((option) => option.value)).toEqual(["", ...OWN]);
   });
   it("offers a node inside a child workflow its child's schemas, and the workflow node its own workflow's", async () => {
     const child = insert(allKinds, "/root/steps/10/body/workflow/root", "steps", 1, { node: "agent", label: "inner", instructions: "Look at {id}.", out: "ChildIn" }).doc;
     const inner = mount(child, "/root/steps/10/body/workflow/root/steps/1");
-    expect((await optionsOf(picker(fieldOf(inner, "out"), "out")!)).map((option) => option.value)).toEqual(["Any", "ChildIn"]);
+    expect((await optionsOf(picker(fieldOf(inner, "out"), "Out")!)).map((option) => option.value)).toEqual(["Any", "ChildIn"]);
     drop(inner);
     const node = mount(child, "/root/steps/10/body");
-    expect((await optionsOf(picker(fieldOf(node, "out"), "out")!)).map((option) => option.value)).toEqual(OWN);
+    expect((await optionsOf(picker(fieldOf(node, "out"), "Out")!)).map((option) => option.value)).toEqual(OWN);
   });
   it("keeps the out a text field in a workflow with no schemas", () => {
     const bare = { ...allKinds, schemas: {} } as WorkflowDocument;
@@ -600,7 +615,7 @@ describe("NodeForm, a node's schema among its workflow's", () => {
   });
   it("keeps an out that names no schema of the workflow, picked", async () => {
     const doc = setField(allKinds, "/root/steps/1", "out", "Gone").doc;
-    const out = picker(fieldOf(mount(doc, "/root/steps/1"), "out"), "out")!;
+    const out = picker(fieldOf(mount(doc, "/root/steps/1"), "out"), "Out")!;
     expect(out.getAttribute("data-value")).toBe("Gone");
     const options = await optionsOf(out);
     expect(options.map((option) => option.value)).toEqual([...OWN, "Gone"]);
@@ -616,7 +631,7 @@ describe("NodeForm, a decision node's rule on its answers", () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, ROUTE, { onDoc });
     expect(fieldOf(host, "unsure").getAttribute("data-choice")).toBe("rule");
-    const branch = picker(fieldOf(host, "unsure"), "unsure branch")!;
+    const branch = picker(fieldOf(host, "unsure"), "Unsure branch")!;
     expect((await optionsOf(branch)).map((option) => option.value)).toEqual(["", "deep", "quick"]);
     await pick(branch, "quick");
     expect(onDoc).not.toHaveBeenCalled();
@@ -625,10 +640,10 @@ describe("NodeForm, a decision node's rule on its answers", () => {
     await enter(gteOf(host, "unsure"));
     const written = setField(allKinds, ROUTE, "unsure", { branch: "quick", gte: 0.6 });
     expect(onDoc.mock.calls[0]).toEqual([written.doc, written]);
-    await pick(picker(fieldOf(host, "unsure"), "unsure branch")!, "deep");
+    await pick(picker(fieldOf(host, "unsure"), "Unsure branch")!, "deep");
     const moved = setField(written.doc, ROUTE, "unsure", { branch: "deep", gte: 0.6 });
     expect(onDoc.mock.calls[1]).toEqual([moved.doc, moved]);
-    await pick(picker(fieldOf(host, "unsure"), "unsure branch")!, "");
+    await pick(picker(fieldOf(host, "unsure"), "Unsure branch")!, "");
     const removed = setField(moved.doc, ROUTE, "unsure", undefined);
     expect(onDoc.mock.calls[2]).toEqual([removed.doc, removed]);
   });
@@ -648,7 +663,7 @@ describe("NodeForm, a decision node's rule on its answers", () => {
     const host = mount(allKinds, ROUTE, { onDoc });
     await type(gteOf(host, "unsure"), "0.4");
     await leave(gteOf(host, "unsure"));
-    await pick(picker(fieldOf(host, "unsure"), "unsure branch")!, "deep");
+    await pick(picker(fieldOf(host, "unsure"), "Unsure branch")!, "deep");
     const written = setField(allKinds, ROUTE, "unsure", { branch: "deep", gte: 0.4 });
     expect(onDoc.mock.calls).toEqual([[written.doc, written]]);
     expect(errorOf(host, "unsure")).toBeNull();
@@ -657,7 +672,7 @@ describe("NodeForm, a decision node's rule on its answers", () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(allKinds, SIFT, { onDoc });
     expect(fieldOf(host, "keep").getAttribute("data-choice")).toBe("rule");
-    const path = picker(fieldOf(host, "keep"), "keep path")!;
+    const path = picker(fieldOf(host, "keep"), "Keep path")!;
     const options = await optionsOf(path);
     expect(options.map((option) => option.value)).toEqual(["", "valid", "valid.confidence"]);
     expect(options.find((option) => option.value === "valid")!.text).toContain("Does the text name a real thing?");
@@ -675,12 +690,12 @@ describe("NodeForm, a decision node's rule on its answers", () => {
   });
   it("keeps a rule's part that names nothing the node has, picked", async () => {
     const doc = setField(setField(allKinds, SIFT, "keep", { path: "gone", gte: 2 }).doc, ROUTE, "unsure", { branch: "lost", gte: 0.5 }).doc;
-    const keep = picker(fieldOf(mount(doc, SIFT), "keep"), "keep path")!;
+    const keep = picker(fieldOf(mount(doc, SIFT), "keep"), "Keep path")!;
     expect(keep.getAttribute("data-value")).toBe("gone");
     expect((await optionsOf(keep)).map((option) => option.value)).toEqual(["", "valid", "valid.confidence", "gone"]);
     drop(document.querySelector("[data-node-form]")!.parentElement!);
     const host = mount(doc, ROUTE);
-    expect(picker(fieldOf(host, "unsure"), "unsure branch")!.getAttribute("data-value")).toBe("lost");
+    expect(picker(fieldOf(host, "unsure"), "Unsure branch")!.getAttribute("data-value")).toBe("lost");
     expect(gteOf(host, "unsure").value).toBe("0.5");
   });
 });

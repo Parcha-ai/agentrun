@@ -150,7 +150,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   const commit = (field: NodeField, input: FieldInput) => {
     const text = drafts[field.name];
     if (text === undefined) return;
-    const read = readDraft(field.name, input, text);
+    const read = readDraft(field.label, input, text);
     if (!read.ok) setErrors((all) => ({ ...all, [field.name]: read.message }));
     else write(field, read.value);
   };
@@ -197,7 +197,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
             <React.Fragment key={field.name}>
               <div data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
                 {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : {})}>
-                <Field label={field.name} required={field.required} note={field.description} group={choices?.many || rule ? true : input.kind === "boolean" ? "heading" : undefined}
+                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule ? true : input.kind === "boolean" ? "heading" : undefined}
                   hint={locked ? LABEL_KEY_HINT : undefined}
                   error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                   warning={unset || mentions ? <>
@@ -266,10 +266,10 @@ function FieldControl({ field, input, value, draft, complete, onDraft, onCommit,
   const listed = (control: React.ReactElement) => complete ? <div className="relative">{control}{names.list}</div> : control;
   switch (input.kind) {
     case "boolean":
-      return <Switch checked={value === true} onChange={onValue} label={field.name} />;
+      return <Switch checked={value === true} onChange={onValue} label={field.label} />;
     case "enum": {
       const options = input.options.map((option) => ({ value: option, label: option }));
-      return <Picker label={field.name} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      return <Picker label={field.label} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
         options={field.required ? options : [{ value: "", label: "Not set" }, ...options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
     }
     case "number":
@@ -314,11 +314,11 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
   const done = () => { if (typed !== undefined) { setTyped(undefined); onValue(typed.trim() === "" ? undefined : typed.trim()); } };
   return (
     <div className="space-y-2">
-      <Picker label={field.name} value={typed !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      <Picker label={field.label} value={typed !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
         options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
         onChange={(next) => next === OTHER ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
       {typed !== undefined && (
-        <Input aria-label={`${field.name}, typed`} value={typed} spellCheck={false} autoFocus onChange={(event) => setTyped(event.target.value)} onBlur={done}
+        <Input aria-label={`${field.label}, typed`} value={typed} spellCheck={false} autoFocus onChange={(event) => setTyped(event.target.value)} onBlur={done}
           onKeyDown={(event) => {
             if (event.key === "Escape") { event.preventDefault(); setTyped(undefined); }
             else if (event.key === "Enter") { event.preventDefault(); done(); }
@@ -354,15 +354,15 @@ function RuleControl({ field, rule, value, onValue, onError }: {
     const read = readDraft("gte", { kind: "number", integer: false }, text);
     if (!read.ok) return onError(read.message);
     if (!named) return onError(`Pick the ${rule.pick} first.`);
-    if (read.value === undefined && rule.gteNeeded) return onError(`${field.name} needs a gte.`);
+    if (read.value === undefined && rule.gteNeeded) return onError(`${field.label} needs a gte.`);
     done({ [rule.pick]: named, ...(read.value !== undefined ? { gte: read.value } : {}) });
   };
   return (
     <div className="space-y-1.5">
       <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-2">
-        <Picker label={`${field.name} ${rule.pick}`} value={named} placeholder="Not set" className="w-full"
+        <Picker label={`${field.label} ${rule.pick}`} value={named} placeholder="Not set" className="w-full"
           options={[{ value: "", label: "Not set" }, ...rule.options]} onChange={choose} />
-        <Input aria-label={`${field.name} gte`} inputMode="decimal" placeholder="gte" spellCheck={false}
+        <Input aria-label={`${field.label} gte`} inputMode="decimal" placeholder="gte" spellCheck={false}
           value={text ?? (current?.gte !== undefined ? String(current.gte) : "")} onChange={(event) => setText(event.target.value)} onBlur={commit}
           onKeyDown={(event) => {
             if (event.key === "Escape") { event.preventDefault(); setHeld(undefined); setText(undefined); onError(); }
@@ -400,7 +400,7 @@ function ReadOnlyField({ field, node, issues }: { field: NodeField; node: Workfl
         : <pre className="overflow-x-auto whitespace-pre text-small">{JSON.stringify(value, null, 2)}</pre>;
   return (
     <div data-field={field.name} data-input={fits(field.input, value) ? field.input.kind : "json"} {...(field.required ? { "data-required": "" } : {})}>
-      <dt className="caps text-small font-semibold">{field.name}{field.required && <span className="text-destructive-text" aria-hidden> *</span>}</dt>
+      <dt className="caps text-small font-semibold">{field.label}{field.required && <span className="text-destructive-text" aria-hidden> *</span>}</dt>
       <dd className="mt-1 font-mono text-body">{shown}</dd>
       {issues.map((message, i) => <dd key={i} className="mt-1 font-mono text-small text-destructive-text">{message}</dd>)}
     </div>
