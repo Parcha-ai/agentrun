@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PARALLEL_EXTRACT_USD } from "@parcha/agentrun-web";
+import { PARALLEL_EXTRACT_USD, Pages } from "@parcha/agentrun-web";
 import { fetchFor } from "../dist/web-fetch.js";
 import { parallelExtract, webFetch } from "./fixtures/serve-web.mjs";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -178,7 +178,7 @@ test("a page through Parallel is one booked extract a run, at $0.001: three part
   const long = `${"booked ".repeat(8_000)}end`;
   const { asked, send } = paging(() => ({ text: long }));
   const extract = parallelExtract(CANARY, send);
-  const held = new Map();
+  const held = new Pages();
   const paid = await toolLedger(1);
   const calls = ["c1", "c2", "c3"].map((call) => recording(paid, call));
   const parts = [];
@@ -199,7 +199,7 @@ test("two calls for one page at once: one extract, booked once, in the call whos
       return new Response(JSON.stringify({ results: [{ url: PUBLIC, title: "Shared", full_content: text }], errors: [] }), { status: 200, headers: { "content-type": "application/json" } });
     };
     const extract = parallelExtract(CANARY, send);
-    const held = new Map();
+    const held = new Pages();
     const paid = await toolLedger(1);
     const [first, second] = ["c1", "c2"].map((call) => recording(paid, call));
     const soon = new AbortController();
@@ -208,8 +208,9 @@ test("two calls for one page at once: one extract, booked once, in the call whos
       later(10).then(() => bookedIn(second.ledger, () => webFetch(PUBLIC, { ...network(), parallel: extract, pages: held }))),
       stopFirst ? later(40).then(() => soon.abort()) : undefined,
     ]);
-    // The first call's read settles after it returned when it stopped: wait for the read the run keeps.
-    await held.get(PUBLIC);
+    // The first call's read settles after it returned when it stopped: wait for the read the run keeps (a call answered
+    // from the run's pages, which sends nothing).
+    assert.equal((await webFetch(PUBLIC, { ...network(), parallel: extract, pages: held })).ok, true);
     const what = stopFirst ? "the first call stopped" : "both waited";
     assert.deepEqual([a.ok, b.ok], [!stopFirst, true], what);
     assert.deepEqual(asked, [1_000_001], `${what}: one extract`);
@@ -236,7 +237,7 @@ test("under a cap, a page's one Parallel extract is held on the run's ledger as 
   };
   const ledger = { call: "c1", paid };
   const extract = parallelExtract(CANARY, send);
-  const pages = new Map();
+  const pages = new Pages();
   const net = network();
   const first = bookedIn(ledger, () => webFetch(PUBLIC, { ...net, parallel: extract, pages: pages }));
   await reached;
