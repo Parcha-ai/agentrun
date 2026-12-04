@@ -1292,8 +1292,12 @@ export class Triggers {
         if (!(await this.store.triggers.claimConversation(triggerId, { key: talk.key, was, opener: key, at: this.clock.now() }))) return void (await this.behind(triggerId, key));
       }
       // A message to a run that has not ended takes no room. One that completed opens again with it, so with
-      // max_active_runs it takes the room check below, as a start would.
-      if (reach && !(reach.ended && trigger.maxActiveRuns !== null)) return void (await this.send(trigger, firing, reach));
+      // max_active_runs it takes the room check below, as a start would; unless the run holds its room already (a
+      // message the host took for it opens it again: the store's roomTaken), so this one adds no run.
+      const needsRoom = reach !== undefined && reach.ended && trigger.maxActiveRuns !== null
+        && !(await this.store.triggers.roomTaken(triggerId, this.clock.now())).some((one) => one.id === reach.runId);
+      if (this.closed) return;
+      if (reach && !needsRoom) return void (await this.send(trigger, firing, reach));
       // Room found is held (handing) until what came of it is written: a host start meanwhile counts this firing. The
       // firing is read again in the check: a host start may have started it since, or be writing its run. One being
       // written is left as it is (its retry kept, no wait written): that start starts it, or, writing no run, arms the

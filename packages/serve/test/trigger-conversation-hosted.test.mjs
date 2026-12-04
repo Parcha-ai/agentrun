@@ -364,7 +364,7 @@ test("a conversation's event that answers its run's question is delivered throug
   assert.equal((await api("GET", `/runs/${runId}`)).body.pending ?? null, null, "nothing waits on a person");
 });
 
-test("with max_active_runs, a message the host took for an ended run holds the trigger's room until it is delivered: another conversation's event that would open its ended run waits, and goes once the first run's turn has ended", { timeout: 240_000 }, async (t) => {
+test("with max_active_runs, a message the host took for an ended run holds the trigger's room until it is delivered: the same conversation's next event adds no run and is handed, another conversation's event that would open its ended run waits, and goes once the first run's turn has ended", { timeout: 240_000 }, async (t) => {
   withEnv(t, SEAL);
   const secret = mintSecret();
   let api;
@@ -399,6 +399,9 @@ test("with max_active_runs, a message the host took for an ended run holds the t
   const first = await say(A, "And the rollback?");
   const taken = await firingOnce(api, id, first, (f) => f.status === "sent", "the host took A's event");
   assert.equal(taken.run_id, runs[A]);
+  // A's next event goes to the run that already holds the room: it adds none, and is handed at once.
+  const again = await say(A, "And the alerts?");
+  assert.equal((await firingOnce(api, id, again, (f) => f.status !== "due", "A's next event handed")).status, "sent");
   const second = await say(B, "And prod?");
   const waits = await firingOnce(api, id, second, (f) => f.status === "due" && /max_active_runs 1/.test(f.reason ?? ""), "B's event waits for the room");
   assert.equal(hook.got.some((got) => got.sent.firing_id === second), false, `B's event is not handed while A's message holds the room: ${JSON.stringify(waits)}`);
@@ -406,7 +409,9 @@ test("with max_active_runs, a message the host took for an ended run holds the t
   // Delivered, A's run works its turn and ends; then B's event is handed and taken.
   const delivered = await api("POST", `/runs/${runs[A]}/messages`, { content: handOf(hook, first).sent.input.content, trigger_firing: { trigger_id: id, firing_id: first } });
   assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
-  await follow(api, runs[A], ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
+  const alerts = await api("POST", `/runs/${runs[A]}/messages`, { content: handOf(hook, again).sent.input.content, trigger_firing: { trigger_id: id, firing_id: again } });
+  assert.equal(alerts.status, 202, JSON.stringify(alerts.body));
+  await follow(api, runs[A], ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 && saying(rows, "And the alerts?").length > 0 });
   const handed = await firingOnce(api, id, second, (f) => f.status === "sent", "B's event handed once the room is free");
   assert.equal(handed.run_id, runs[B]);
 });
