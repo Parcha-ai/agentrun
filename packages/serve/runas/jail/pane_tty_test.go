@@ -233,9 +233,7 @@ func paneTtyHelper(args []string) int {
 // tierBTerminal runs `pane ... -- JAIL pane-tty` under its caller's uid on a terminal this test made.
 func tierBTerminal(t *testing.T, start ttyStart) (string, error) {
 	t.Helper()
-	if abi := abiHere(t); abi < 6 {
-		t.Skipf("Landlock ABI %d: tier B needs 6 (TestPrivilegedATerminalMadeOutsideIsThePanesUnderItsOwnUid covers tier A)", abi)
-	}
+	tierB(t, "TestPrivilegedATerminalMadeOutsideIsThePanesUnderItsOwnUid")
 	notAsRoot(t)
 	jail := jailBinary(t)
 	cmd := exec.Command(jail, "pane", "--parent", caller, "--read", "/proc", "--", jail, "pane-tty")
