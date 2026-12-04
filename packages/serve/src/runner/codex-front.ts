@@ -11,6 +11,11 @@
 // A `command/exec` runs as asked (its argv, folder, environment, time and output bounds) and is answered with its exit
 // and streams; one that streams its output or takes input (a terminal) is refused, said so.
 //
+// A resume app-server refuses because the thread has no rollout yet (no message was sent in it) is answered with a
+// thread started in its place, with the params the TUI started that one with. The TUI resumes its thread each time its
+// connection comes back, after a network drop or a server restart, and without this it pauses an empty conversation as
+// unavailable until it is relaunched.
+//
 // One answer is narrowed: the model list (`model/list`, /model's picker) names the session's model alone, with no
 // upgrade to offer. The run's model proxy sends every request on the run's model, so another one picked there would be
 // shown and never used.
@@ -114,6 +119,8 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
   const { log } = opts;
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 256 << 20 });
   const sockets = new Set<WebSocket>();
+  /** Each thread the TUI started, by its id: the params it was started with, for a fresh one in its place. */
+  const starts = new Map<string, Record<string, unknown>>();
   const http = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
   http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const headers: Record<string, string> = {};
@@ -136,6 +143,11 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
     const cwds = new Map<string, string>();
     /** The ids of the TUI's model/list requests still unanswered. */
     const lists = new Set<unknown>();
+    /** The TUI's thread/start and thread/resume requests still unanswered: a start's params, a resume's thread. */
+    const starting = new Map<unknown, Record<string, unknown>>();
+    const resuming = new Map<unknown, string>();
+    /** The front's own requests to app-server whose answers it waits for. */
+    const mine = new Map<string, (message: Record<string, unknown>) => void>();
     let own = 0;
     const toClient = (message: unknown) => client.readyState === WebSocket.OPEN && client.send(JSON.stringify(message));
     opts.touch?.start();
@@ -167,8 +179,24 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       if (!binary) {
         const message = parse(data);
         if (typeof message?.id === "string" && message.id.startsWith(OWN)) {
+          const waiter = mine.get(message.id);
+          if (waiter) return void (mine.delete(message.id), waiter(message));
           if (message.error) log?.(`codex-front: app-server refused the front's ${message.id}: ${JSON.stringify(message.error).slice(0, 300)}`);
           return;
+        }
+        if (message && message.id !== undefined && starting.has(message.id)) {
+          const id = (message.result as { thread?: { id?: unknown } } | undefined)?.thread?.id;
+          if (typeof id === "string") starts.set(id, starting.get(message.id)!);
+          starting.delete(message.id);
+        }
+        if (message && message.id !== undefined && resuming.has(message.id)) {
+          const threadId = resuming.get(message.id)!;
+          resuming.delete(message.id);
+          const error = message.error as { message?: unknown } | undefined;
+          // A thread with no message yet has no rollout to resume from, so the TUI's resume after its connection came
+          // back (a network drop, a server restart) fails, and the TUI pauses the conversation. Nothing was in it: the
+          // TUI goes on in a fresh one, started as that one was.
+          if (typeof error?.message === "string" && /^no rollout found for thread id /.test(error.message)) return void fresh(message.id, threadId, message);
         }
         // A thread's folder, from whichever of app-server's messages names the thread (thread/started, a start's or a
         // resume's answer).
@@ -191,6 +219,9 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         return;
       }
       if (message?.method === "model/list" && message.id !== undefined && opts.model) lists.add(message.id);
+      if (message?.method === "thread/start" && message.id !== undefined) starting.set(message.id, (message.params ?? {}) as Record<string, unknown>);
+      const resumed = (message?.params as { threadId?: unknown } | undefined)?.threadId;
+      if (message?.method === "thread/resume" && message.id !== undefined && typeof resumed === "string") resuming.set(message.id, resumed);
       if (message?.method === "command/exec" && message.id !== undefined) {
         void viewCommand(message.id, (message.params ?? {}) as ExecParams);
         return;
@@ -198,6 +229,21 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
 
       if (upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary });
     });
+
+    /** The answer to the TUI's resume of `threadId`, which app-server refused (`refused`): a thread started in its place. */
+    function fresh(id: unknown, threadId: string, refused: Record<string, unknown>): void {
+      if (upstream.readyState !== WebSocket.OPEN) return;
+      const ownId = `${OWN}${++own}`;
+      const params = starts.get(threadId) ?? { cwd: cwds.get(threadId) ?? opts.cwd };
+      mine.set(ownId, (answer) => {
+        const thread = (answer.result as { thread?: { id?: unknown } } | undefined)?.thread?.id;
+        if (typeof thread !== "string") return void toClient(refused);
+        starts.set(thread, params);
+        log?.(`codex-front: thread ${threadId} had no rollout to resume (no message yet); the TUI goes on in ${thread}`);
+        toClient({ ...answer, id });
+      });
+      upstream.send(JSON.stringify({ id: ownId, method: "thread/start", params }));
+    }
 
     async function userShell(id: unknown, params: { threadId?: unknown; command?: unknown; timeoutMs?: unknown }): Promise<void> {
       const { threadId, command } = params;
