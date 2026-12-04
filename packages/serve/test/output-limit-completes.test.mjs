@@ -101,3 +101,27 @@ test("a grade's feedback round on a run that ended on a cut answer keeps the cut
   assert.equal(opened?.round, "correction", JSON.stringify(opened));
   assert.deepEqual(reopened[0].command.body.feedback.kept, { state: "ended", stop: "output_limit", outputTokens: 7, endedAt: 1_000 }, "the round's kept end is the run's, its cut with it");
 });
+
+/** Runs pi on `script` to its end with a learning step that records the outcome it is told, and an end patch that gives
+ *  the run metrics: the run's row and the outcomes its step was told. */
+async function learnedOnce(t, script) {
+  const told = [];
+  const base = piAdapterSpec(setup(script), { price: () => PER_REQUEST });
+  const endOfRun = async (input) => (told.push(input.outcome), { also: [] });
+  const spec = async (claim, run) => ({ ...(await base(claim, run)), agentId: "agent-1", endOfRun, endPatch: async () => ({ metrics: { turns: 1 } }) });
+  const { row } = await runOnce(t, spec);
+  return { row, told };
+}
+
+test("pi: a run that ended on a cut answer is not a completed run to its learning: its step is told failed, its row keeps the cut", async (t) => {
+  const { row, told } = await learnedOnce(t, [{ say: "The answer is", cut: true }]);
+  assert.equal(row.state, "ended", "the run still ends completed on its cut answer");
+  assert.deepEqual(told, ["failed"], "its learning reads the cut end as failed, so it compiles nothing");
+  assert.deepEqual(row.metrics, { turns: 1, stop: "output_limit" }, "its end's metrics keep the cut, which compile reads off its row");
+});
+
+test("pi: a run that ended on an answer that was not cut is a completed run to its learning, its metrics as its end gave them", async (t) => {
+  const { row, told } = await learnedOnce(t, [{ say: "Done." }]);
+  assert.deepEqual([row.state, told], ["ended", ["completed"]]);
+  assert.deepEqual(row.metrics, { turns: 1 });
+});
