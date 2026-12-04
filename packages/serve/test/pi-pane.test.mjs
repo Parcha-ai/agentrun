@@ -364,6 +364,9 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   const pick = await until(() => again.seen.find((m) => m.type === "extension_ui_request" && m.method === "select"), "the resume's pick");
   const line = pick.options.find((option) => option.includes("RUN:echo made-in-box"));
   assert.ok(line, `the first session is offered: ${JSON.stringify(pick.options)}`);
+  // The session it is on is offered too, marked; the others not.
+  assert.deepEqual(pick.options.filter((option) => option.startsWith("* ")).map((option) => option.includes("a second session")), [true], JSON.stringify(pick.options));
+  assert.ok(!line.startsWith("* "), line);
   // A TUI that attaches while pi waits on the pick is given it too, and its answer is the one pi takes.
   const late = await rpcClient(t, woken);
   const repeated = await until(() => late.seen.find((m) => m.type === "extension_ui_request" && m.id === pick.id), "the open pick, sent again to a client that attached since");
@@ -371,6 +374,15 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   late.ws.send(JSON.stringify({ type: "extension_ui_response", id: pick.id, value: line }));
   assert.equal((await resumed).success, true);
   assert.equal((await again.send({ type: "get_state" })).data.sessionFile, first, "back on the first session");
+  // The mark follows the switch; picking the marked session stays on it.
+  const listed = again.send({ type: "prompt", message: "/resume" });
+  const repick = await until(() => again.seen.find((m) => m.type === "extension_ui_request" && m.method === "select" && m.id !== pick.id), "the resume's pick again");
+  const marked = repick.options.filter((option) => option.startsWith("* "));
+  assert.equal(marked.length, 1, JSON.stringify(repick.options));
+  assert.match(marked[0], /RUN:echo made-in-box/, "the first session marked now");
+  again.ws.send(JSON.stringify({ type: "extension_ui_response", id: repick.id, value: marked[0] }));
+  assert.equal((await listed).success, true);
+  assert.equal((await again.send({ type: "get_state" })).data.sessionFile, first, "still on the first session");
   const third = await rpcClient(t, woken);
   await third.send({ type: "get_state" });
   assert.equal(third.seen.filter((m) => m.type === "extension_ui_request" && m.method === "select").length, 0, "an answered pick is not sent again");
