@@ -653,9 +653,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       cwd: BOX_CWD,
       home,
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.
-      run: async ({ argv, cwd, timeoutMs, env, maxOutput }) => {
+      // A signal (a person's interrupt) cancels the call, and the computer stops the command's process group.
+      run: async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
         const { client } = await box.get(() => undefined);
-        const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) });
+        const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) }, signal ? { signal } : undefined);
         return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
       },
       clock,

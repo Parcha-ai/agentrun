@@ -1302,6 +1302,12 @@ the CLI sees it. Its file reads and connects are not confined then. As the serve
 server's keys (the server process's environment under /proc, the server's files), so on such a host a pane is for a
 server whose users all trust each other.
 
+A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
+jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
+of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says
+`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, but an `@path` in a
+prompt reads that file on the server.
+
 The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
 nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of
 those ports is not.

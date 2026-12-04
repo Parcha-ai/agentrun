@@ -15,11 +15,11 @@
 // the tier, as its provider bills it), and its cost is that catalog entry, tiers included, for the cap's judgement.
 import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
-import type { ThinkingLevelMap } from "../port-models.js";
+import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
-import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier } from "../model.js";
+import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, type Provider, providerFor } from "../provider.js";
@@ -170,11 +170,27 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // catalog), and its session also takes the model's window and ceiling and replays unsigned reasoning.
   // An Ollama model's session also takes its window, the context every request asks Ollama for (num_ctx), so pi compacts
   // before Ollama would cut the prompt.
+  // Every other model's session (OpenRouter's) takes its window as translatedWindow says, and so does its tool-result share.
   const local = target.provider === OLLAMA_PROVIDER;
-  const like = target.provider === "particle" ? { ...settings, ...TRANSLATED_THINKING, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? TRANSLATED_THINKING : {}) } : target.reasoning ? { ...sees, ...TRANSLATED_THINKING } : undefined;
+  const own = target.provider === "particle" || local ? undefined : translatedWindow(target);
+  const window = own === undefined ? {} : { contextWindow: own };
+  const like = target.provider === "particle" ? { ...settings, ...TRANSLATED_THINKING, translatedChatCompletions: true } : local ? { ...settings, ...(target.reasoning ? TRANSLATED_THINKING : {}) } : target.reasoning ? { ...sees, ...window, ...TRANSLATED_THINKING } : own === undefined ? undefined : { ...sees, ...window };
   // Where pi-ai sends the translated requests (its model's baseUrl), for the run's trace: none under the faux model.
   const upstreamOrigin = target.provider !== FAUX_PROVIDER && target.baseUrl ? { upstreamOrigin: target.baseUrl } : {};
-  return { ...route, ...heldOn(), ...(like ? { like } : {}), ...(local ? { local: true } : {}), ...upstreamOrigin, provider: { api: "anthropic-messages", origin: ROUTE_ORIGIN, credential: () => "model-route" }, fetch: messagesFetch(models as unknown as PiModels, target, redact ?? secretRedactor(runnerSecrets(env)), upstream, env) };
+  return { ...route, ...window, ...heldOn(), ...(like ? { like } : {}), ...(local ? { local: true } : {}), ...upstreamOrigin, provider: { api: "anthropic-messages", origin: ROUTE_ORIGIN, credential: () => "model-route" }, fetch: messagesFetch(models as unknown as PiModels, target, redact ?? secretRedactor(runnerSecrets(env)), upstream, env) };
+}
+
+/** The context window pi's session takes for `target`, a model the route translates (pi-ai's entry, its id `vendor/model`
+ *  on OpenRouter): its own, never past the stand-in pi takes for one that names none (STAND_IN_WINDOW), so no conversation
+ *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1, gpt-6.2) takes its own under its
+ *  first price tier, as there (272k). None when the entry names none. */
+function translatedWindow(target: PiModel): number | undefined {
+  const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  if (!whole(target.contextWindow)) return undefined;
+  const segments = target.id.split("/");
+  const raised = windowRaised(segments.length > 1 ? segments.at(-2) : undefined, segments.at(-1)!);
+  const tiers = (target.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter(whole);
+  return raised ? Math.min(target.contextWindow, ...tiers) : Math.min(target.contextWindow, STAND_IN_WINDOW);
 }
 
 /** `route` whose proxies tell `heard` what its provider says of the server's own key it sends (`provider.key`: a refusal, or

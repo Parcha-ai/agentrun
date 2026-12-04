@@ -228,4 +228,4 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
 });
 
-test("a runner file the CLI names itself (an @path in a prompt) stays out of its reach", { todo: "known-open: Claude Code reads an @path on the runner itself, as the server's user; closed where the pane's jail holds (tier A), which Render doesn't give" }, () => {});
+test("a runner file the CLI names itself (an @path in a prompt) stays out of its reach", { todo: "known-open: Claude Code reads an @path on the runner itself, as the server's user; closed where the pane's jail holds it (tier A), not on a host that gives tier B alone" }, () => {});

@@ -8,7 +8,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput } from '@parcha/agentrun-harness-acp';
+import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
@@ -56,7 +56,7 @@ const reservationOf = (body) => {
 };
 
 /** `fail`: the statuses the origin answers its next requests with, one each in order (null: answered as usual; 'reset':
- *  the connection dropped, no answer), with a Gemini error body whose words name the gateway's user, which must never
+ *  the connection dropped, no answer; 'stream-<status>' and 'stream-late-<status>': a 200 stream that ends in that error), with a Gemini error body whose words name the gateway's user, which must never
  *  reach the run's words. */
 async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget, fail = [] } = {}) {
   const requests = [];
@@ -81,6 +81,15 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
       const failing = fail.shift();
       if (failing === 'reset') {
         req.socket.destroy();
+        return;
+      }
+      // 'stream-<status>': a 200 stream whose one event is the error; 'stream-late-<status>': the model's words first.
+      const inStream = typeof failing === 'string' ? /^stream-(late-)?(\d{3})$/.exec(failing) : null;
+      if (inStream) {
+        const code = Number(inStream[2]);
+        const said = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'partial' }] } }] })}\r\n\r\n`;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(`${inStream[1] ? said : ''}data: ${JSON.stringify({ error: { code, message: `upstream failed for user=gateway-user-41 (${code})`, status: 'UNAVAILABLE' } })}\r\n\r\n`);
         return;
       }
       if (failing) {
@@ -564,6 +573,112 @@ test("an error on a side call (no tools) ends nothing: agy gets it as it came", 
   assert.equal((await post(turn, sideBody())).status, 500);
   for (let i = 0; i < AGY_TRIES; i++) assert.equal((await post(turn, sideBody())).status, 503);
   assert.equal(halted.length, 0);
+});
+
+// agy 1.5.14 on a turn's stream that began 200 and ends in an error event (measured on the binary, offline, against a
+// recording origin): with no words of the model's before it, as the status the error names (400 and 500 not asked again,
+// 429 and 503 asked 9 times); after the model's words, asked again whatever its code (500 and 503 alike, 9 times), its
+// answer then each try's words and the error. Either way it ends the turn (end_turn), and the run would complete on it.
+test("an error inside a turn's 200 stream, before the model's words, counts as the status it names", async (t) => {
+  for (const status of [400, 500]) {
+    const { post, turn, halted } = await started(t, { origin: { fail: [`stream-${status}`] } });
+    assert.equal((await post(turn, agyBody())).status, 200, 'agy gets the stream as it came');
+    assert.equal(halted.length, 1, `${status} in the stream: agy does not ask again`);
+    assert.match(String(halted[0]?.message), new RegExp(`^model_request_failed: .*\\(${status} inside its answer\\)`));
+    assert.doesNotMatch(String(halted[0]?.message), /gateway-user-41/);
+  }
+  for (const status of [429, 503]) {
+    const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill(`stream-${status}`) } });
+    for (let i = 1; i < AGY_TRIES; i++) {
+      assert.equal((await post(turn, agyBody())).status, 200);
+      assert.equal(halted.length, 0, `${status} in the stream #${i}: agy asks again`);
+    }
+    await post(turn, agyBody());
+    assert.equal(halted.length, 1, `${status} in the stream: the ${AGY_TRIES}th ends the run`);
+    assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(${status} inside its answer\\)`));
+  }
+});
+
+test("a stream's end read for its error: the error's code, else 500; whether the model's words came before it", () => {
+  const ev = (o) => `data: ${JSON.stringify(o)}`;
+  const words = ev({ candidates: [{ content: { role: 'model', parts: [{ text: 'partial' }] } }] });
+  const err = (error) => ev({ error });
+  assert.deepEqual(streamFailureOf(`${err({ code: 503, message: 'm', status: 'UNAVAILABLE' })}\n\n`), { status: 503, afterWords: false });
+  assert.deepEqual(streamFailureOf(`${words}\r\n\r\n${err({ code: 400 })}\r\n\r\n`), { status: 400, afterWords: true }, 'CRLF, words first');
+  assert.deepEqual(streamFailureOf(`${err({ code: 429 })}\n\ndata: [DONE]\n\n`), { status: 429, afterWords: false }, '[DONE] read past');
+  assert.deepEqual(streamFailureOf(`${err({ message: 'no code' })}\n\n`), { status: 500, afterWords: false }, 'no code: a 500');
+  assert.deepEqual(streamFailureOf(`${err({ code: 'UNAVAILABLE' })}\n\n`), { status: 500, afterWords: false }, 'a code that is no status: a 500');
+  assert.deepEqual(streamFailureOf(`${err({ code: 500 })}\n\n`, true), { status: 500, afterWords: true }, 'a stream longer than what was kept had words before');
+  assert.equal(streamFailureOf(`${words}\n\n`), undefined, 'an answer');
+  assert.equal(streamFailureOf(`${err({ code: 500 })}\n\n${words}\n\n`), undefined, 'only the last event says how it ended');
+  assert.equal(streamFailureOf(JSON.stringify({ error: { code: 500 } })), undefined, 'a whole JSON body is no stream');
+  assert.equal(streamFailureOf(''), undefined);
+});
+
+test(`an error after the model's words in a turn's stream is asked again whatever its code: the ${AGY_TRIES}th in a row ends the run`, async (t) => {
+  const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill('stream-late-500') } });
+  for (let i = 1; i < AGY_TRIES; i++) {
+    assert.equal((await post(turn, agyBody())).status, 200);
+    assert.equal(halted.length, 0, `#${i}: agy asks again`);
+  }
+  await post(turn, agyBody());
+  assert.equal(halted.length, 1);
+  assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(500 inside its answer\\)`));
+});
+
+test("a turn's stream that ends clean starts the count again; a side call's stream error ends nothing", async (t) => {
+  const fails = Array(AGY_TRIES - 1).fill('stream-503');
+  const { post, turn, halted } = await started(t, { origin: { fail: [...fails, null, ...fails, 'stream-500', 'stream-late-500'] } });
+  for (let i = 0; i < 2 * AGY_TRIES - 1; i++) await post(turn, agyBody());
+  assert.equal(halted.length, 0, 'an answer between two runs of failures resets the count');
+  assert.equal((await post(turn, sideBody())).status, 200);
+  assert.equal((await post(turn, sideBody())).status, 200);
+  assert.equal(halted.length, 0, "a side call's stream error is not the turn's");
+});
+
+// agy 1.5.14 writes a 400 or a 403 on its turn's request up as its answer, asks nothing again and ends the turn
+// (measured, as for the gateway's): a turn's request the runner refuses before it is sent would complete the run on it.
+test("a turn's request the proxy refuses before it is sent ends the run in the runner's words, with or without a gateway", async (t) => {
+  const refusedTurns = [
+    [agyBody({ extra: { tools: [{ googleSearch: {} }] } }), 403, /googleSearch/],
+    [agyBody({ extra: { cachedContent: 'cachedContents/abc' } }), 403, /outside the API's own/],
+    [agyBody({ extra: { contents: [{ role: 'user', parts: [{ fileData: { fileUri: 'gs://b/o', mimeType: 'text/plain' } }] }] } }), 403, /./],
+    [agyBody({ extra: { generationConfig: { thinkingConfig: { thinkingLevel: 'ULTRA' } } } }), 400, /thinkingLevel/],
+  ];
+  for (const auth of [undefined, 'x-goog-api-key']) {
+    for (const [body, status, why] of refusedTurns) {
+      const { origin, post, turn, halted, ends } = await started(t, { auth });
+      const answer = await post(turn, body);
+      assert.equal(answer.status, status, answer.text);
+      assert.equal(origin.requests.length, 0, 'never sent');
+      assert.equal(ends.length, 0, 'never booked');
+      assert.equal(halted.length, 1, `${auth ?? 'gateway'} ${status}: the run ends`);
+      assert.match(String(halted[0]?.message), new RegExp(`^model_request_refused: .*\\(${status}\\)`));
+      assert.match(String(halted[0]?.message), why);
+    }
+  }
+});
+
+test("a refusal that is no turn's ends nothing: a side call's body, agy's title on its side model, a key that is not the session's", async (t) => {
+  const { origin, post, turn, halted, headers } = await started(t);
+  assert.equal((await post(turn, { ...sideBody(), cachedContent: 'cachedContents/abc' })).status, 403);
+  assert.equal((await post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody())).status, 403);
+  assert.equal((await post(turn, agyBody(), headers(PROVIDER_KEY))).status, 401);
+  assert.equal(origin.requests.length, 0);
+  assert.equal(halted.length, 0);
+});
+
+test("under the enforced peer check, a turn's body refused from a process that is not agy ends nothing: it read the key, it is not the session", { skip: process.platform === 'linux' ? false : 'reads Linux /proc' }, async (t) => {
+  // This test's own process asks: the host, which the check never admits for the session's key.
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'enforce';
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  const { origin, post, turn, halted } = await started(t);
+  const answer = await post(turn, agyBody({ extra: { tools: [{ googleSearch: {} }] } }));
+  assert.equal(answer.status, 403);
+  assert.doesNotMatch(answer.text, /googleSearch/, "told only that it is not the session's");
+  assert.equal(origin.requests.length, 0);
+  assert.equal(halted.length, 0, 'the run goes on');
 });
 
 test("only a gateway's spent-budget refusal ends the run: another error answer goes to agy as it came, and Google's own API has no gateway rules", () => {
