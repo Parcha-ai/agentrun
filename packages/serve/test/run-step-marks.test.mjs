@@ -283,6 +283,18 @@ const FIXTURE = [
   "at=2026-12-02T10:00:01.300Z event=step run=run-a step=claim.secrets ms=bad",
 ].join("\n");
 
+test("a point reads 0 whatever ms its moment falls on: a step under a ms is never 1 by its two ends' rounding", async (t) => {
+  const { stepSpan } = await import("../dist/step-marks.js");
+  const origin = performance.timeOrigin;
+  // A start whose epoch ms ends in .4 and its end 0.2 ms later, in .6: each end rounded alone reads a ms apart.
+  const start = 1000 + 0.4 - (origin % 1);
+  const now = t.mock.method(performance, "now", () => start + 0.2);
+  assert.deepEqual(stepSpan(start), { ms: 0, at: Math.round(origin + start) }, "a point: 0, at its start's ms");
+  // A step past a ms keeps each end read to the ms, so steps begun at one moment share their start.
+  now.mock.mockImplementation(() => start + 5.3);
+  assert.deepEqual(stepSpan(start), { ms: Math.round(origin + start + 5.3) - Math.round(origin + start), at: Math.round(origin + start + 5.3) });
+});
+
 test("run-steps.mjs: each run's steps from a log, in the order they began, offsets from the create's start, as a table and as JSON", () => {
   const json = JSON.parse(execFileSync(process.execPath, [SCRIPT, "--json"], { input: FIXTURE, encoding: "utf8" }));
   assert.deepEqual(json.runs.map((run) => run.run), ["run-a", "run-b"]);
