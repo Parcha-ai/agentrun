@@ -1,6 +1,6 @@
 // A step that reads a key no earlier step writes (an `as` renamed under it, say), checked with no run input: validate
 // warns, naming the code and the node's JSON Pointer, from the keys the input schema declares; the save takes the
-// workflow, since an input schema that allows extra properties lets a real input carry the key; a run's start checks its
+// workflow with the same warning, since an input schema that allows extra properties lets a real input carry the key; a run's start checks its
 // real input and refuses one that does not carry it, as before.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -30,6 +30,8 @@ test("validate warns on a read of a key no earlier step writes, the save takes t
   assert.deepEqual((await api("POST", "/workflows/validate", { workflow: renamed() })).body.warnings, [WARNING]);
   const saved = await api("POST", "/agents", flowAgent("renamed", renamed(), { tools: ["llm"] }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  // The save answers validate's warning too, at its node under definition.workflow.
+  assert.deepEqual(saved.body.warnings.filter((w) => w.code), [{ field: "definition.workflow/root/steps/1", reason: "invalid", code: "STATE_PATH_UNPRODUCED", message: WARNING.slice(WARNING.indexOf(": ") + 2) }], JSON.stringify(saved.body.warnings));
   // The start checks the real input: one without `answer` is refused before anything runs, at the step that reads it.
   const refused = await api("POST", "/agents/renamed/runs", { input: { question: "What is it?" } });
   assert.equal(refused.status, 422, JSON.stringify(refused.body));

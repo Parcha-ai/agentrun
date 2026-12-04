@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import * as prebuilt from './release-prebuilt.mjs';
 
-const { adoptReceipts, artifactName, attestationArgs, attestedBy, checkArchive, findPrebuilt, JOB, queueBundles, RECEIPT_FILES, receiptName, SIGN_JOB, SMOKE_JOB, signatureSummary, timedChecks, trustArchives, waitMinutes, WORKFLOW } = prebuilt;
+const { adoptReceipts, artifactName, attestationArgs, attestedBy, checkArchive, findPrebuilt, JOB, queueBundles, RECEIPT_FILES, receiptName, SIGN_JOB, SMOKE_JOB, SMOKE_MINUTES, signatureSummary, timedChecks, trustArchives, waitMinutes, WORKFLOW } = prebuilt;
 
 const PARENT = 'a'.repeat(40);
 const TREE = 'b'.repeat(40);
@@ -53,7 +53,7 @@ function fake({ runs = [queueRun(1)], jobs = [passed], sign = [passed], smoke = 
   return { api, read };
 }
 
-const clock = () => { let at = 0; return { now: () => at, wait: async ms => { at += ms; } }; };
+const clock = (start = 0) => { let at = start; return { now: () => at, wait: async ms => { at += ms; } }; };
 
 test('the queue run of the tag\'s parent that built and smoked this tree\'s archives is the one taken', async () => {
   const { api, read } = fake();
@@ -143,13 +143,14 @@ test('release-sign and release-smoke not listed yet are waited for, and this tre
   assert.equal(time.now(), 45_000, 'three waits of 15 s: the receipts are kept on the fourth read');
   assert.equal(read.filter(path => path === 'actions/runs/1').length, 1, 'the run is read only while a job is not listed');
   assert.deepEqual(read.filter(path => path.includes('/artifacts?')), [
-    `actions/runs/1/artifacts?name=release-receipt-${TREE}&per_page=10`, `actions/runs/1/artifacts?name=release-receipt-${TREE}&per_page=10`,
     `actions/runs/1/artifacts?name=release-archives-${TREE}&per_page=10`,
-  ], 'no receipt is looked for until release-archives and release-sign passed');
+    `actions/runs/1/artifacts?name=release-receipt-${TREE}&per_page=10`, `actions/runs/1/artifacts?name=release-receipt-${TREE}&per_page=10`,
+  ], 'the archives once release-archives passed, read once; no receipt is looked for until release-sign passed too');
 });
 
+const SMOKE_START = Date.parse(SMOKING.started_at);
 test('while the smoke runs, a receipt made before it started, or two of one name, is refused; none by the deadline builds', async () => {
-  const early = artifacts => findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ smoke: [SMOKING], artifacts }).api, ...clock(), deadline: 60_000, every: 15_000 });
+  const early = artifacts => findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ smoke: [SMOKING], artifacts }).api, ...clock(SMOKE_START + 9 * 60_000), deadline: SMOKE_START + 10 * 60_000, every: 15_000 });
   assert.deepEqual(await early([kept, { ...receipts, created_at: '2026-12-02T07:20:59Z' }]), { found: false, reason: `release-receipt-${TREE} in the merge queue run 1 of ${PARENT} was made at 2026-12-02T07:20:59Z, not by ${SMOKE_JOB} (it started at ${SMOKING.started_at})` });
   assert.deepEqual(await early([kept, receipts, { ...receipts, id: 14 }]), { found: false, reason: `the merge queue run 1 of ${PARENT} kept 2 artifacts named release-receipt-${TREE}` });
   assert.deepEqual(await early([kept, { ...receipts, name: receiptName('f'.repeat(40)) }]), { found: false, reason: `${SMOKE_JOB} in the merge queue run 1 of ${PARENT} had kept no release-receipt-${TREE} yet at the deadline` }, 'another cut\'s receipts are not this tree\'s');
@@ -167,6 +168,56 @@ test('a job still not listed at the deadline while the run goes on leaves the ve
   // A job that is still running names itself first: the one it is waiting on.
   const late = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ jobs: [{ status: 'in_progress' }], sign: [null], smoke: [null], status: ['in_progress'] }).api, ...clock(), deadline: 60_000, every: 15_000 });
   assert.equal(late.reason, `${JOB} in the merge queue run 1 of ${PARENT} was still in_progress at the deadline`);
+});
+
+// beta.230: the queue's three cuts were all of other trees (a release was tagged after it cut), which the archives it kept said once
+// release-archives ended; the verify job still waited out its 6 minutes for the smoke of those other trees before it built.
+test('once release-archives passed, a run that kept no archives of this tree is not waited on: the verify job builds at once', async () => {
+  const { api, read } = fake({ sign: [{ status: 'in_progress' }], smoke: [null], status: ['in_progress'], artifacts: [{ ...kept, name: artifactName('f'.repeat(40)) }] });
+  const time = clock();
+  assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api, ...time, deadline: 6 * 60_000, every: 15_000 }), { found: false, reason: `the merge queue run 1 of ${PARENT} kept no release-archives-${TREE}: its cut was another tree` });
+  assert.equal(time.now(), 0, 'no wait');
+  assert.equal(read.filter(path => path.includes('/artifacts?')).length, 1);
+  // While release-archives still packs, nothing it keeps is read: what it has kept so far is not all it keeps.
+  const packing = fake({ jobs: [{ status: 'in_progress' }], sign: [null], smoke: [null], status: ['in_progress'], artifacts: [] });
+  assert.match((await findPrebuilt({ tree: TREE, parents: [PARENT], api: packing.api, ...clock(), deadline: 60_000, every: 15_000 })).reason, /release-archives in the merge queue run 1 of .* was still in_progress at the deadline/);
+  assert.ok(!packing.read.some(path => path.includes('/artifacts?')));
+});
+
+// beta.233: this tree was the run's third cut. Its archives were packed and signed, and the smoke kept its receipts at 6 min 21 s,
+// 33 s after the verify job's 6 minutes ended; the verify job then built them in 6 min 48 s.
+test('a smoke running on this tree\'s packed and signed archives is waited for past the deadline, up to SMOKE_MINUTES from its start', async () => {
+  assert.equal(SMOKE_MINUTES, 9);
+  const start = SMOKE_START + 68_000;
+  const { api } = fake({ smoke: [SMOKING], status: ['in_progress'], artifacts: [kept, { ...receipts, created_at: '2026-12-02T07:28:29Z' }], receiptFrom: 27 });
+  const time = clock(start);
+  assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api, ...time, deadline: start + 6 * 60_000, every: 15_000 }), FOUND);
+  assert.equal(time.now() - start, 390_000, 'the receipts on the 27th read, 30 s past the deadline');
+  // No receipts by then: it stops at the smoke's bound, not at the smoke's end.
+  const bound = clock(start);
+  const none = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ smoke: [SMOKING], status: ['in_progress'], artifacts: [kept] }).api, ...bound, deadline: start + 6 * 60_000, every: 15_000 });
+  assert.equal(none.reason, `${SMOKE_JOB} in the merge queue run 1 of ${PARENT} had kept no release-receipt-${TREE} yet at the deadline`);
+  assert.ok(bound.now() <= SMOKE_START + SMOKE_MINUTES * 60_000 && bound.now() > SMOKE_START + SMOKE_MINUTES * 60_000 - 15_000, 'it stops within one read of the bound');
+  // A smoke that fails meanwhile builds at once.
+  const failing = clock(start);
+  const failed = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ smoke: [...Array(26).fill(SMOKING), { status: 'completed', conclusion: 'failure' }], status: ['in_progress'], artifacts: [kept] }).api, ...failing, deadline: start + 6 * 60_000, every: 15_000 });
+  assert.equal(failed.reason, `${SMOKE_JOB} in the merge queue run 1 of ${PARENT} concluded failure`);
+  assert.equal(failing.now() - start, 390_000, 'the 27th read, past the deadline');
+});
+
+test('the deadline is not moved for a smoke that has not started, before release-sign passed, or to before itself', async () => {
+  const start = SMOKE_START + 68_000;
+  // release-smoke needs only release-archives: it can start before release-sign ends (beta.233's started 47 s before).
+  for (const states of [{ smoke: [{ status: 'in_progress' }] }, { smoke: [{ status: 'queued', started_at: SMOKING.started_at }] }, { sign: [{ status: 'in_progress' }], smoke: [null] }, { sign: [{ status: 'in_progress' }], smoke: [SMOKING] }]) {
+    const time = clock(start);
+    const late = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ ...states, status: ['in_progress'], artifacts: [kept] }).api, ...time, deadline: start + 6 * 60_000, every: 15_000 });
+    assert.equal(late.found, false);
+    assert.ok(time.now() <= start + 6 * 60_000, `${JSON.stringify(states)} waits only to the deadline`);
+  }
+  // A smoke whose bound passed before the deadline is still waited for to the deadline.
+  const time = clock(SMOKE_START + 9 * 60_000);
+  await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ smoke: [SMOKING], status: ['in_progress'], artifacts: [kept] }).api, ...time, deadline: SMOKE_START + 10 * 60_000, every: 15_000 });
+  assert.ok(time.now() > SMOKE_START + 10 * 60_000 - 15_000, 'to within one read of the deadline');
 });
 
 test('the archives are taken only as release-archives kept them: an artifact of that name made after it ended is refused', async () => {

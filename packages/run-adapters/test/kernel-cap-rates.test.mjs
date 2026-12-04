@@ -164,3 +164,56 @@ test("a turn its answer says a deployment served counts at that deployment's pro
   // A request held before its answer, served by openai: its hold counts at openai's rate once its answer names it.
   assert.deepEqual(ratedRecords(records, rateOf, servedBy).filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data.heldUsd), [2, 8]);
 });
+
+// The cap's readers beside the booking (serve's wrap-up note and its reserve read them as they go, no records read):
+// on a run with rates, each request at the rate of the provider that charged it, a turn its answer says a deployment
+// served at that deployment's provider's, the figure ratedRecords gives the session's records. Rates that differ by
+// provider make that no one multiplier of the booking's own figures.
+test("a model booking on a run with rates keeps the cap's reading beside its own: each request at its charger's rate, its served deployment's once answered", async () => {
+  const { modelPortFor, ratedRecords, sessionSpendOf } = await import("../dist/index.js");
+  const rateOf = rateOfMap(RATES);
+  const servedBy = (host) => (host === "eastus.openai.azure.com" ? "openai" : undefined);
+  const store = memorySessionStore();
+  // An earlier claim's request, charged by daytona: $0.50 of daytona's is $4 of the host's.
+  await (await store.open(MODEL_SESSION)).append([
+    { kind: RUNNER_RECORDS.request, data: { turn: 1, model: MODEL.id, heldUsd: 0.5, charged_by: "daytona" } },
+    { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 0.5 } },
+  ]);
+  const writer = await store.open(MODEL_SESSION);
+  const booking = await modelPortFor(writer, { key: MODEL_SESSION, rateOf, servedBy, beforeRequest: () => ({ holdUsd: 1, chargedBy: "daytona" }) });
+  near(booking.spentUsd(), 0.5, "its own reading: the providers' dollars");
+  near(booking.capSpentUsd(), 4, "the cap's: daytona's $0.50 at 8");
+  // Admitted naming daytona: held $1 of daytona's, $8 of the host's while it is out.
+  const ticket = await booking.models.beforeRequest({ model: MODEL.id });
+  near(booking.heldUsd(), 1, "held, the providers' dollars");
+  near(booking.capHeldUsd(), 8, "held, as the cap reads it: at daytona's rate");
+  assert.equal(booking.capRate(ticket.turn), 8);
+  // Answered by openai's deployment: $0.75 of openai's, $1.50 of the host's.
+  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: 0.75, servedHost: "eastus.openai.azure.com" }, ticket);
+  assert.equal(booking.capRate(ticket.turn), 2, "once its answer names the deployment, at its provider's rate");
+  near(booking.spentUsd(), 1.25, "its own reading");
+  near(booking.capSpentUsd(), 5.5, "$4 + $1.50: neither 2 x $1.25 nor 8 x $1.25");
+  near(booking.capHeldUsd(), 0, "nothing out");
+  // The same figure the cap's own booking reads from the records (ratedSessions).
+  near(sessionSpendOf(ratedRecords(await writer.read(), rateOf, servedBy)).spentUsd, booking.capSpentUsd(), "the records at their rates");
+});
+
+test("a run's paid calls keep the cap's reading too, each step at its provider's rate (its decisions are booked the same way)", async () => {
+  const store = memorySessionStore();
+  const run = capOf(store, 100, { rateOf: rateOfMap({ openai: 2, daytona: 8, anthropic: 1 }) });
+  const tools = await run.tools(await store.open(cap.TOOL_SESSION));
+  await tools.admit({ id: "d#1", name: "daytona's time", holdUsd: 1, basis: "its price", chargedBy: "daytona" });
+  await tools.admit({ id: "a#1", name: "anthropic's step", holdUsd: 2, basis: "its price", chargedBy: "anthropic" });
+  near(tools.heldUsd(), 3, "held, the providers' dollars");
+  near(tools.capHeldUsd(), 10, "$1 at 8 and $2 at 1");
+  await tools.settle("d#1", 0.5);
+  near(tools.spentUsd(), 0.5, "spent, the providers' dollars");
+  near(tools.capSpentUsd(), 4, "daytona's $0.50 at 8");
+  near(tools.capHeldUsd(), 2, "anthropic's $2 still out, at 1");
+  // Without rates the cap's reading is the booking's own.
+  const plainStore = memorySessionStore();
+  const plain = await capOf(plainStore, 100).tools(await plainStore.open(cap.TOOL_SESSION));
+  await plain.admit({ id: "d#1", name: "daytona's time", holdUsd: 1, basis: "its price", chargedBy: "daytona" });
+  near(plain.capHeldUsd(), plain.heldUsd(), "no rates: held as ever");
+  near(plain.capSpentUsd(), plain.spentUsd(), "no rates: spent as ever");
+});

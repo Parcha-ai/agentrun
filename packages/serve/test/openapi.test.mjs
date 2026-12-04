@@ -11,6 +11,8 @@ import { agentHomeFolder } from "../dist/workspace/index.js";
 import { ROUTES } from "../dist/server.js";
 import { CONSOLE_MOVED, PRE_ROUTES, preRouteOf, UNPUBLISHED } from "../dist/pre-routes.js";
 import { MCP_PATH } from "../dist/mcp.js";
+import { AUDIENCE, AUDIENCES, BROWSER_ONLY } from "../dist/audience.js";
+import { API_ONLY_ROUTES } from "../dist/api-only.js";
 import { DEFINITION_FIELDS } from "../dist/validate.js";
 import { AGENT_FIELDS_SENT, CAPABILITIES_SENT, DEFINITION_INPUT_OPTIONAL, DEFINITION_OPTIONAL, MCP_PREVIEW_SCOPE, NOT_SERVED, REQUEST_EXAMPLES, RUN_FIELDS_SENT, SIGN_IN_FIELDS_SENT, UNSUPPORTED } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
@@ -167,7 +169,8 @@ test("the contract's operations are as vendored; this server's own are added and
       own.push(`${method.toUpperCase()} ${path}`);
       continue;
     }
-    let { "x-agentrun-serve-unsupported": _, "x-agentrun-serve-changed": changes, ...rest } = op;
+    // x-agentrun-audience and x-agentrun-browser-only are server marks, as x-agentrun-serve-unsupported is (checked below).
+    let { "x-agentrun-serve-unsupported": _, "x-agentrun-serve-changed": changes, "x-agentrun-audience": _audience, "x-agentrun-browser-only": _browser, ...rest } = op;
     assert.equal(op["x-agentrun-serve"], undefined);
     // examples/1: the JSON body's working examples (REQUEST_EXAMPLES), added and listed; without them, the operation is
     // what its other marks say.
@@ -965,4 +968,31 @@ test("an MCP preview's tools are said to be the server's offer, not what the cre
   assert.match(MCP_PREVIEW_SCOPE, /refused by the MCP server/);
   assert.ok(preview.description.includes(MCP_PREVIEW_SCOPE), preview.description);
   assert.ok(preview.responses["200"].description.includes(MCP_PREVIEW_SCOPE), preview.responses["200"].description);
+});
+
+test("every operation says who it is for, from one table that names no other; only the owner's browser makes the browser-only ones", async (t) => {
+  const { doc } = await served(t);
+  const ops = operations(doc);
+  const ids = ops.map(({ op }) => op.operationId);
+  assert.deepEqual(ops.filter(({ op }) => !AUDIENCES.includes(op["x-agentrun-audience"])).map(({ op }) => op.operationId), [], "each has an audience of the four");
+  assert.deepEqual(Object.keys(AUDIENCE).filter((id) => !ids.includes(id)), [], "the table names only operations the document has");
+  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), [], "no operation of this server is an operator's");
+  for (const [id, reason] of Object.entries(BROWSER_ONLY)) {
+    const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
+    assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);
+    assert.equal(op?.["x-agentrun-browser-only"], reason, `${id} says why only the console's session makes it`);
+    // An API-only server has no owner and takes its backend's token on the routes it serves: a browser-only reason that
+    // said every token is refused would hide a call that server's backend makes.
+    if (API_ONLY_ROUTES.has(id)) assert.match(reason, /An API-only server has no owner: there its backend's own token/, `${id} says an API-only server's backend makes it`);
+    else assert.doesNotMatch(reason, /API-only/, `${id} is not an API-only server's route`);
+  }
+  // The browser-only marks: the table's, and the four written on their own operations (an MCP sign-in's start, Connect
+  // GitHub and its two returns).
+  assert.deepEqual(ops.filter(({ op }) => typeof op["x-agentrun-browser-only"] === "string").map(({ op }) => op.operationId).sort(),
+    [...Object.keys(BROWSER_ONLY), "connectGitHub", "gitHubCallback", "gitHubInstalled", "startMcpOAuth"].sort());
+  // The protocols of other programs: the source connector, the SDK's and CLI learning's run reports, computers' drivers,
+  // signed webhooks, the OAuth and GitHub returns and the health and liveness probes.
+  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth", "getLive"]) {
+    assert.equal(ops.find(({ op }) => op.operationId === id)?.op["x-agentrun-audience"], "machine", `${id} is a machine's`);
+  }
 });
