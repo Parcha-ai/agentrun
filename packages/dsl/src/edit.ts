@@ -96,7 +96,7 @@
 // - placeholderNode makes the smallest node of a kind that holds no nodes: wrap makes containers of nodes that exist.
 
 import { workflowGraph } from "./graph.js";
-import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
+import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, isPrototypeName, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
 
 type Json = Record<string, unknown>;
 /** A workflow document as JSON: an object whose `root` is a node. */
@@ -581,9 +581,9 @@ const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node =
 /** Whether `text` names `word` as a whole word, or one of its engine-owned `<word>$...` keys. */
 const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_])`).test(text);
 /** Refuse a name `Object.prototype` has (`constructor`, `toString`, `__proto__` and the rest), or `prototype`, as a
- *  label, an `as`, a `failedAs` or a route branch: a read of one that nothing wrote would find the prototype's value. */
+ *  label, an `as`, a `failedAs` or a route branch (vocabulary.ts isPrototypeName, the validator's rule too). */
 const refusePrototypeName = (name: unknown, path: string): void => {
-  if (typeof name === "string" && (name === "prototype" || Object.hasOwn(Object.prototype, name))) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
+  if (typeof name === "string" && isPrototypeName(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
 };
 
 /** A rewrite of state paths: given a path's head (its first dotted segment), the JSON Pointer, from the node, of the

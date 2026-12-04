@@ -2,7 +2,7 @@ import { observerSnapshot } from "./observer-snapshot.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual, types as utilTypes } from "node:util";
 import { predicateMatches, getPath, MECHANICAL_PREDICATE_NAMES, quoteCheck, type AcceptPredicate } from "./predicates.js";
-import { DECISION_NODE_FIELDS, DECISION_TIMEOUT_MAX_MS, WORKFLOW_NODE_KINDS, NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, WORKFLOW_PREDICATES, FIELD_TYPES, THINKING_LEVELS, MODEL_TIERS, AGENT_CONTEXTS, CALL_TRANSPORTS, CALL_RETRY_CLASSES, EFFECT_FAILURE_CODES, PROSE_ARTIFACT_TYPES, type WorkflowNodeKind } from "./vocabulary.js";
+import { DECISION_NODE_FIELDS, DECISION_TIMEOUT_MAX_MS, WORKFLOW_NODE_KINDS, NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, WORKFLOW_PREDICATES, FIELD_TYPES, THINKING_LEVELS, MODEL_TIERS, AGENT_CONTEXTS, CALL_TRANSPORTS, CALL_RETRY_CLASSES, EFFECT_FAILURE_CODES, PROSE_ARTIFACT_TYPES, isPrototypeName, type WorkflowNodeKind } from "./vocabulary.js";
 import { validateAnswers, answerConfidence, answersSidecar, answersToValue, compileQuestions, refusedQuestions, SYSTEM_ONE_LIMITS, type AnswersSidecar, type CompiledQuestions, type ConfidenceSource, type SystemOneAnswer, type SystemOneQuestion } from "./system-one.js";
 import { chargedCost, DecisionProviderError, type CostBasis, type DecisionEvidence, type DecisionProvider } from "./decision-provider.js";
 import { DECISION_ERROR_MAX, DECISION_RECEIPT_VERSION, DECISION_INTERRUPTED, DECISION_REFUSED, DECISION_STATE_MAX_BYTES, type DecisionImageDigest, type DecisionKind, type DecisionReceipt, type DecisionRule, type DecisionStateSent } from "./decision-receipts.js";
@@ -1113,6 +1113,16 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       // Only an unaliased generative or code node writes under its label; every other label is a name, not a key.
       const labelIsKey = ((node as any).node === "agent" || (node as any).node === "decide" || (node as any).node === "extract" || (node as any).node === "code") && (node as any).as === undefined;
       if (labelIsKey && typeof (node as any).label === "string" && holdsDollar((node as any).label)) fail("STATE_KEY_RESERVED", ptrOf(path), `${path} (${(node as any).label}): label must not contain "$" — an unaliased ${(node as any).node} node writes under its label, and "$" keys are engine-owned`);
+      // No label, `as`, `failedAs` or route branch is a name an object's prototype has (vocabulary.ts isPrototypeName): a read
+      // of one that nothing wrote would find the prototype's value. The editor refuses to write one (edit.ts); a document
+      // written by hand is refused here, a label that is only a name as well as one that is the node's key.
+      for (const field of ["label", "as", "failedAs"] as const) {
+        const name = (node as any)[field];
+        if (typeof name === "string" && isPrototypeName(name)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${(node as any).label || (node as any).node}): ${field} "${name}" is a name an object's prototype has; a read of it that nothing wrote finds the prototype's value`);
+      }
+      if ((node as any).node === "route" && isRecord((node as any).branches)) {
+        for (const name of Object.keys((node as any).branches)) if (isPrototypeName(name)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${(node as any).label || "route"}): branch "${name}" is a name an object's prototype has; a read of it that nothing wrote finds the prototype's value`);
+      }
       // A generative or code node's write key must be a real state key, never blank: the interpreter writes under
       // `as || label` (`as` wins when it is any non-empty string, whitespace included), so a blank or whitespace-only
       // `as`, or a label that is the key and is whitespace-only, would write under a key no other node can name and hide

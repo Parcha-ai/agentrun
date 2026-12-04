@@ -62,7 +62,7 @@ test('the route.chosen event names only the declared branch, never an unexpected
 });
 
 test('branch names are own properties, and escaped child paths survive recovery', async () => {
-  const node = { ...route, branches: JSON.parse('{"__proto__":{"body":{}},"team/a~b":{"body":{}}}') };
+  const node = { ...route, branches: JSON.parse('{"plain":{"body":{}},"team/a~b":{"body":{}}}') };
   for (const name of Object.keys(node.branches)) node.branches[name].body = effect(name);
   const stored = new Map(), calls = [];
   const deps = {
@@ -74,8 +74,16 @@ test('branch names are own properties, and escaped child paths survive recovery'
   assert.deepEqual(await runWorkflow(flow(node), { policy: { action: 'team/a~b' } }, deps), first);
   assert.deepEqual(calls, ['/root/branches/team~1a~0b/body'], 'the resumed run does not repeat the effect');
   assert(stored.has('/root'));
-  assert.equal((await runWorkflow(flow(node), { policy: { action: '__proto__' } }, { runEffect: async p => ({ called: p.node.tool }) })).output.called, '__proto__');
-  await assert.rejects(runWorkflow(flow(node), { policy: { action: 'toString' } }, { runEffect: async () => { throw new Error('must not run'); } }), e => e.reason === 'route_unknown');
+  assert.equal((await runWorkflow(flow(node), { policy: { action: 'plain' } }, { runEffect: async p => ({ called: p.node.tool }) })).output.called, 'plain');
+  // A value that names a property every object has is no branch: only the route's own are taken.
+  for (const action of ['toString', '__proto__', 'constructor']) {
+    await assert.rejects(runWorkflow(flow(node), { policy: { action } }, { runEffect: async () => { throw new Error('must not run'); } }), e => e.reason === 'route_unknown', action);
+  }
+  // A branch so named (JSON gives "__proto__" as an own key) is refused before anything runs: no branch, label, as or
+  // failedAs is a prototype's name.
+  const proto = { ...route, branches: JSON.parse('{"__proto__":{"body":{}},"plain":{"body":{}}}') };
+  for (const name of Object.keys(proto.branches)) proto.branches[name].body = effect(name === '__proto__' ? 'own' : name);
+  await assert.rejects(runWorkflow(flow(proto), { policy: { action: '__proto__' } }, { runEffect: async () => { throw new Error('must not run'); } }), /branch "__proto__" is a name an object's prototype has/);
 });
 
 test('a route by value needs no judge; policy, capability checks, writes and inspection still see every branch', async () => {
