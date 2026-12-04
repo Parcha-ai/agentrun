@@ -9,8 +9,9 @@ export const THRESHOLD = 0.8;
  *  the page. */
 export type Scored = { id: string; score: number | null; at?: [number, number] };
 
-/** What one call's classifier step did. `ran` false: the items passed unsifted, and `error` or `skipped` says why.
- *  `scored`: every item asked about, in order, kept or not; none when the step did not run. */
+/** What one call's classifier step did, as its receipt stores it (recordOf writes it from a Decision). `ran` false:
+ *  the items passed unsifted, and `error` or `skipped` says why. `scored`: every item asked about, in order, kept or
+ *  not; none when the step did not run. */
 export type DecisionRecord = {
   provider: string;
   op: "search" | "fetch";
@@ -34,6 +35,30 @@ export type DecisionRecord = {
   skipped?: "no results" | "no page" | "no task";
   scored: Scored[];
 };
+
+/** What one call's classifier step did, by status: `skipped` (nothing to sift, and why), `failed` (no verdicts: the
+ *  error, and the time, requests and cost spent), or `ran` (the decider's verdicts, the items kept and dropped, every
+ *  item scored). One that did not run kept every item. */
+export type Decision = Pick<DecisionRecord, "provider" | "op" | "items"> &
+  (
+    | { status: "skipped"; why: NonNullable<DecisionRecord["skipped"]> }
+    | ({ status: "failed"; error: NonNullable<DecisionRecord["error"]> } & Pick<DecisionRecord, "latency_ms" | "cost" | "requests">)
+    | ({ status: "ran" } & Omit<DecisionRecord, "provider" | "op" | "items" | "ran" | "error" | "skipped">)
+  );
+
+/** `decision` as its receipt stores it (DecisionRecord), each field in the order a stored receipt has it. */
+export function recordOf(decision: Decision): DecisionRecord {
+  const { provider, op, items } = decision;
+  if (decision.status === "ran") {
+    const { dropped, model, temperature_sent, temperature_applied, tokens, latency_ms, cost, requests, questions_sha256, trimmed, scored } = decision;
+    return { provider, op, ran: true, items, dropped, model, temperature_sent, temperature_applied, tokens, latency_ms, cost, requests, questions_sha256, ...(trimmed ? { trimmed } : {}), scored };
+  }
+  // Not run: no verdicts, so nothing dropped or scored, and no model, temperature or tokens.
+  const unrun: Pick<DecisionRecord, "provider" | "op" | "ran" | "items" | "dropped" | "model" | "temperature_sent"> = { provider, op, ran: false, items, dropped: [], model: null, temperature_sent: null };
+  if (decision.status === "skipped") return { ...unrun, temperature_applied: false, tokens: null, latency_ms: 0, cost: { usd: 0, basis: "none" }, requests: 0, questions_sha256: [], skipped: decision.why, scored: [] };
+  const { latency_ms, cost, requests, error } = decision;
+  return { ...unrun, temperature_applied: "unknown", tokens: null, latency_ms, cost, requests, questions_sha256: [], error: { code: error.code, message: error.message }, scored: [] };
+}
 
 export const DECIDE_MS = 30_000;
 export type StepOptions = { task?: string | undefined; signal?: AbortSignal | undefined; ms?: number | undefined; pay?: DecisionPay | undefined };
@@ -119,20 +144,17 @@ export async function bounded<T>(ask: (ctx: { signal: AbortSignal; deadlineMs: n
   }
 }
 
-export const skipped = (decider: WebDecider, op: DecisionRecord["op"], why: NonNullable<DecisionRecord["skipped"]>, n = 0): DecisionRecord => ({
-  provider: decider.id, op, ran: false, items: { in: n, kept: n }, dropped: [], model: null, temperature_sent: null, temperature_applied: false, tokens: null, latency_ms: 0, cost: { usd: 0, basis: "none" }, requests: 0, questions_sha256: [], skipped: why, scored: [],
-});
+export const skipped = (decider: WebDecider, op: DecisionRecord["op"], why: NonNullable<DecisionRecord["skipped"]>, n = 0): DecisionRecord =>
+  recordOf({ status: "skipped", provider: decider.id, op, items: { in: n, kept: n }, why });
 
 export function failed(decider: WebDecider, op: DecisionRecord["op"], n: number, ms: number, requests: number, failure: Failure): DecisionRecord {
   const { code, message, cost } = failure;
-  return { provider: decider.id, op, ran: false, items: { in: n, kept: n }, dropped: [], model: null, temperature_sent: null, temperature_applied: "unknown", tokens: null, latency_ms: ms, cost, requests, questions_sha256: [], error: { code, message }, scored: [] };
+  return recordOf({ status: "failed", provider: decider.id, op, items: { in: n, kept: n }, latency_ms: ms, cost, requests, error: { code, message } });
 }
 
 export function ran(decider: WebDecider, op: DecisionRecord["op"], got: Verdicts, ms: number, requests: number, scored: Scored[], dropped: DecisionRecord["dropped"], kept = got.verdicts.length - dropped.length): DecisionRecord {
-  const n = got.verdicts.length;
-  const record: Omit<DecisionRecord, "scored"> = { provider: decider.id, op, ran: true, items: { in: n, kept }, dropped, model: got.model, temperature_sent: got.temperature_sent, temperature_applied: got.temperature_applied, tokens: got.tokens, latency_ms: ms, cost: got.cost, requests, questions_sha256: got.questions_sha256 };
-  if (got.trimmed) record.trimmed = got.trimmed;
-  return { ...record, scored };
+  const { model, temperature_sent, temperature_applied, tokens, cost, questions_sha256, trimmed } = got;
+  return recordOf({ status: "ran", provider: decider.id, op, items: { in: got.verdicts.length, kept }, dropped, model, temperature_sent, temperature_applied, tokens, latency_ms: ms, cost, requests, questions_sha256, ...(trimmed ? { trimmed } : {}), scored });
 }
 
 export const since = (start: number) => Math.round(performance.now() - start);

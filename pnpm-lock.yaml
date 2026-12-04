@@ -582,6 +582,9 @@ importers:
         specifier: ^8.14.0
         version: 8.14.0
     devDependencies:
+      '@parcha/agentrun-jev':
+        specifier: 0.1.0-beta.83
+        version: link:../jev
       '@parcha/pi-browser':
         specifier: 0.1.0-beta.83
         version: link:../pi-browser

@@ -82,15 +82,17 @@ RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
  && (cd daemon && GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist/computerd-fixture-linux-amd64 ./cmd/fixture) \
  && chmod -R a+rX,go-w dist
 
-# agentrun-runas (packages/serve/runas), the helper that starts each run's process as a uid of its own, built for this
-# image's architecture alone, from its own folder; the final stage copies it.
+# agentrun-runas (packages/serve/runas), the helper that starts each run's process as a uid of its own, and agentrun-jail
+# (its jail/ folder), which starts a codemode script's host confined, each built for this image's architecture alone,
+# from their own folder; the final stage copies them.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runas
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
 WORKDIR /src/packages/serve/runas
 COPY packages/serve/runas/ ./
 RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
-    go build -trimpath -ldflags=-s -o /opt/runas/agentrun-runas .
+    go build -trimpath -ldflags=-s -o /opt/runas/agentrun-runas . \
+ && go build -trimpath -ldflags=-s -o /opt/runas/agentrun-jail ./jail
 
 # phoned, the phone's driver (dist/phoned.jar), which the phone provider pushes to each phone, from
 # packages/computer/daemon-android and the package's version alone, with a JDK 17 and the Android SDK's files (the android
@@ -139,6 +141,7 @@ RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-d
  && rm -rf /tmp/pnpm-store
 COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
+COPY packages/dsl/schema packages/dsl/schema
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/web/src/text-urls.ts packages/web/src/
@@ -373,6 +376,13 @@ RUN chown root:node /usr/local/bin/agentrun-runas && chmod 0750 /usr/local/bin/a
  && [ "$(stat -c '%U:%G %a' /usr/local/bin/agentrun-runas)" = "root:node 750" ] \
  && setpriv --reuid=node --regid=node --init-groups /usr/local/bin/agentrun-runas check \
  && flock --version >/dev/null
+# The script jail (the runas stage): root:root 0755 with no file capabilities, so a run's process starts it whatever uid
+# the run has, and it never holds a capability. The build fails unless getcap reads none and the mode is exactly that.
+COPY --from=runas /opt/runas/agentrun-jail /usr/local/bin/agentrun-jail
+RUN chown root:root /usr/local/bin/agentrun-jail && chmod 0755 /usr/local/bin/agentrun-jail \
+ && caps="$(getcap /usr/local/bin/agentrun-jail)" \
+ && { [ -z "$caps" ] || { echo "the script jail has capabilities: $caps" >&2; exit 1; }; } \
+ && [ "$(stat -c '%U:%G %a' /usr/local/bin/agentrun-jail)" = "root:root 755" ]
 # The workspace's dependencies (the runtime-deps stage), the tree's node_modules, by far the image's largest layer: it is
 # laid before the build's tree, so a source edit keeps it. One COPY, so the files pnpm linked to one inode stay one.
 COPY --from=runtime-deps --chown=root:root /src/node_modules /opt/agentrun/node_modules

@@ -7,6 +7,7 @@
 // for a runner with room. It is a pause, not a refusal (runner.ts claimPause): nothing goes on the runner's presence row,
 // so the server never fails the runs queued or refuses a launch for it.
 import { readdirSync, readFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { logLine } from "../print.js";
 
 /** A container's memory as its OOM kill reads it: what it holds (usage less inactive page cache) and its limit, bytes. */
@@ -169,10 +170,14 @@ export const MEMORY_END_EVERY_MS = 5_000;
 /** A process on this machine as its runner reads it for a run's memory (procRows): its pid, its parent's, its process
  *  group, its uid, and the memory it holds that a run's end frees, bytes (`memBytes`: its anonymous and shared memory, as
  *  its status says them; memOf reads its share of them for the processes of a run). */
-export interface ProcRow {
+/** A process's place in the tree: its pid, its parent's, its group's. */
+export interface TreeRow {
   readonly pid: number;
   readonly ppid: number;
   readonly pgid: number;
+}
+
+export interface ProcRow extends TreeRow {
   readonly uid: number;
   readonly memBytes: number;
 }
@@ -255,19 +260,24 @@ export type RunProcesses = { readonly root: number } | { readonly uid: number };
  *  the root itself has exited, its orphans are init's: only those in a group of a process still found are reached. */
 export function processesOf(scope: RunProcesses, rows: readonly ProcRow[]): ProcRow[] {
   if ("uid" in scope) return rows.filter((row) => row.uid === scope.uid);
-  const byPid = new Map<number, ProcRow>();
-  const under = new Map<number, ProcRow[]>();
-  const add = (key: number, row: ProcRow) => under.set(key, [...(under.get(key) ?? []), row]);
+  return treeUnder(scope.root, rows);
+}
+
+/** The tree under `root`, `root` among it (processesOf's): each process by its parent, a group's members under its leader
+ *  unless the leader is their parent already. */
+export function treeUnder<R extends TreeRow>(root: number, rows: readonly R[]): R[] {
+  const byPid = new Map<number, R>();
+  const under = new Map<number, R[]>();
+  const add = (key: number, row: R) => under.set(key, [...(under.get(key) ?? []), row]);
   for (const row of rows) {
     byPid.set(row.pid, row);
     add(row.ppid, row);
-    // A group's members under its leader too, unless the leader is their parent already.
     if (row.pgid !== row.ppid && row.pgid !== row.pid) add(row.pgid, row);
   }
-  const mine = new Map<number, ProcRow>();
-  const root = byPid.get(scope.root);
-  if (root) mine.set(root.pid, root);
-  const next = [scope.root];
+  const mine = new Map<number, R>();
+  const top = byPid.get(root);
+  if (top) mine.set(top.pid, top);
+  const next = [root];
   for (let pid = next.pop(); pid !== undefined; pid = next.pop()) {
     for (const row of under.get(pid) ?? []) {
       if (mine.has(row.pid)) continue;
@@ -276,6 +286,54 @@ export function processesOf(scope: RunProcesses, rows: readonly ProcRow[]): Proc
     }
   }
   return [...mine.values()];
+}
+
+/** How many /proc/<pid>/stat files treeRows reads at once. */
+const TREE_READS = 64;
+
+/** The read errors that mean the process is gone: any other (EMFILE, ENFILE, EACCES, EIO) leaves a live process unread. */
+const GONE = new Set(["ENOENT", "ESRCH"]);
+
+/** Every live process's parent and group, from its /proc/<pid>/stat alone, read off the event loop (a batch at a time):
+ *  what a kill needs of the tree (treeUnder), where procRows reads each process's status too and blocks the loop the
+ *  while (a second or so on a host of 3,000 processes). A vanished process is left out, and a zombie (state Z or X): it
+ *  is dead, and its parent (a run's process holds the orphans of its tree, never reaping them) may hold it for good. A
+ *  read refused for another reason (out of file descriptors) is tried once more after the rest; what still fails, and a
+ *  /proc that can't be listed, is said once in `warn`, as a kill that reads this may miss those processes. */
+export async function treeRows(
+  root: string = "/proc",
+  read: (path: string) => Promise<string> = (path) => readFile(path, "utf8"),
+  list: () => Promise<readonly string[]> = () => readdir(root),
+  warn: (line: string) => void = () => {},
+): Promise<TreeRow[]> {
+  let names: readonly string[];
+  try {
+    names = (await list()).filter((name) => /^\d+$/.test(name));
+  } catch (error) {
+    warn(`could not list ${root}: ${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  }
+  const rows: TreeRow[] = [];
+  const refused = new Map<string, string>();
+  const one = async (name: string): Promise<void> => {
+    try {
+      const stat = await read(`${root}/${name}/stat`);
+      const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const ppid = Number(after[1]);
+      const pgid = Number(after[2]);
+      refused.delete(name);
+      if (after[0] === "Z" || after[0] === "X") return;
+      if (Number.isInteger(ppid) && Number.isInteger(pgid)) rows.push({ pid: Number(name), ppid, pgid });
+    } catch (error) {
+      const code = String((error as { code?: unknown }).code ?? "");
+      if (GONE.has(code)) refused.delete(name);
+      else refused.set(name, code || (error instanceof Error ? error.message : String(error)));
+    }
+  };
+  for (let at = 0; at < names.length; at += TREE_READS) await Promise.all(names.slice(at, at + TREE_READS).map(one));
+  for (const name of [...refused.keys()]) await one(name);
+  if (refused.size > 0) warn(`${refused.size} of ${names.length} processes' /proc stat could not be read (${[...new Set(refused.values())].join(", ")})`);
+  return rows.sort((a, b) => a.pid - b.pid);
 }
 
 /** How a run its runner ended for memory ended (EndableRun.end): `failed`, in the cause's words; `stopped` or

@@ -123,7 +123,6 @@ export {
 export {
   type Admit,
   type FetchTry,
-  type Pages,
   type Readers,
   type Via,
   type WebFetchOptions,
@@ -134,6 +133,7 @@ export {
   ADMIT_MS,
   FETCH_ORDER,
   hostOf,
+  Pages,
   PAGES_HELD,
   webFetch,
   webFetchText,

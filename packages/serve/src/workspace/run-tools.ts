@@ -54,7 +54,7 @@ import type { HostTool } from "@parcha/agentrun-kernel";
 import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, withoutOps } from "@parcha/agentrun-kernel/kernel";
 import type { ComputerClient, HelloResult, Result } from "@parcha/agentrun-computer";
 import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
-import type { AttachableComputer, MountCheck, Processes } from "./attach.js";
+import type { AttachableComputer, AttachCaller, MountCheck, Processes, ReadBackOptions } from "./attach.js";
 import { claimCutClient } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
@@ -67,7 +67,7 @@ import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "
 import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
 import { readingSkills } from "./revision-skills.js";
 import type { SkillTexts } from "../skills.js";
-import { type StepMarks, stepNow } from "../step-marks.js";
+import { type StepMarks, stepEpoch, stepNow } from "../step-marks.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
@@ -96,10 +96,11 @@ export type RunComputer =
  *  of it is underway (at once when none is), never starting one. `setUp`: `step` run on it as part of its start, handed
  *  a computer of its own (the new one while the step runs): no other call reaches it until the step is done, each
  *  waiting for the start as it does for the create. A step that throws fails the start (the run ends in its words, code
- *  computer_unavailable, the sandbox let go). */
+ *  computer_unavailable, the sandbox let go). `askedAt`: when the run's process asked it (step-marks.ts stepEpoch), for
+ *  the hop's mark on the runner's side (computer.hop). */
 export type LazySandbox = {
   made(): boolean | Promise<boolean>;
-  make(): Promise<string>;
+  make(askedAt?: number): Promise<string>;
   starting(): Promise<void>;
   setUp(step: (computer: AttachableComputer) => Promise<void>): void | Promise<void>;
 };
@@ -141,7 +142,7 @@ export async function attachedIn(workspace: Workspace, claimed: RunComputer | un
   const cut = claimCut(claimed, signal);
   try {
     const mounted = mountedIn(cut.computer);
-    return mounted === undefined ? undefined : await workspace.attach(mounted.computer, mounted.check);
+    return mounted === undefined ? undefined : await workspace.attach(askedBy(mounted.computer, "attached_in"), mounted.check);
   } finally {
     cut.release();
   }
@@ -170,7 +171,7 @@ function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefi
   const cut = claimCutClient(claimed.computer.client, signal);
   const own = claimed.computer;
   // The mount's read-back (the provider's read of the machine, the attach's check) is cut by it too.
-  const readBack = "readBack" in own ? { readBack: (options?: { readonly signal?: AbortSignal }) => own.readBack({ signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : {};
+  const readBack = "readBack" in own ? { readBack: (options?: ReadBackOptions) => own.readBack({ ...options, signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : {};
   return { computer: { ...claimed, computer: { ...own, client: cut.client, ...readBack } } as RunComputer, release: cut.release };
 }
 
@@ -181,6 +182,19 @@ function mountedIn(computer: RunComputer | undefined): { readonly computer: Atta
   if (computer?.kind === "sandbox") return computer;
   if (computer?.kind === "desktop" && computer.check && computer.hello.groups.includes("files") && computer.hello.groups.includes("exec")) return { computer: computer.computer, check: computer.check };
   return undefined;
+}
+
+/** `computer` as attach takes it, its read-back asked by `caller` (its mark's, AttachCaller): its id and client its own. */
+function askedBy(computer: AttachableComputer, caller: AttachCaller): AttachableComputer {
+  return {
+    get id() {
+      return computer.id;
+    },
+    get client() {
+      return computer.client;
+    },
+    readBack: (options) => computer.readBack({ ...options, caller }),
+  };
 }
 
 /**
@@ -211,7 +225,9 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
     };
     try {
       let at = stepNow();
-      const attached = await workspace.attach({ id, client, readBack: (options) => now().readBack(options) }, mounted.check);
+      // Its read-back asked by the set-up (`during`), else by the run's tools' first call (`start`) or the runner's folder.
+      const caller: AttachCaller = during !== undefined ? "setup" : start ? "attach_to" : "following";
+      const attached = await workspace.attach({ id, client, readBack: (options) => now().readBack({ ...options, caller }) }, mounted.check);
       mark?.("computer.attach", at);
       at = stepNow();
       await attached.mkdir(TMP_DIR);
@@ -228,7 +244,7 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
   let live: Promise<Workspace> | undefined;
   const ensure = (): Promise<Workspace> =>
     (live ??= (async () => {
-      const id = await lazy.make();
+      const id = await lazy.make(stepEpoch());
       return setUp ?? (await attachTo(id));
     })().catch((error: unknown) => {
       live = undefined;
@@ -420,7 +436,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   // The attach (its mount's read-back) and the scratch folder's make, each a step mark (step-marks.ts) where one is given:
   // a lazy sandbox's at its start (lazyAttached).
   let at = stepNow();
-  const attached = lazy ? lazy.made : mounted === undefined ? workspace : await workspace.attach(mounted.computer, mounted.check);
+  const attached = lazy ? lazy.made : mounted === undefined ? workspace : await workspace.attach(askedBy(mounted.computer, "hands"), mounted.check);
   if (mounted !== undefined && !lazy) options.mark?.("computer.attach", at);
   // The folder's name: /workspace in a computer (and on Archil's exec, which has no path of this machine), its own path here.
   const cwd = mounted === undefined && here !== undefined ? here : COMPUTER_ROOT;
