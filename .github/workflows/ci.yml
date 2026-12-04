@@ -644,12 +644,15 @@ jobs:
         if: steps.paths.outputs.run == 'true'
         with:
           node-version: '24.22.3'
+      # Verbose, so the log names each test with its PASS, or its SKIP and why. The pane's tier B tests (Landlock's signal
+      # scope, ABI 6: a hosted pane's one path) must run on the x64 runner, whose kernel has ABI 8: there a skip fails.
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
         env:
           CGO_ENABLED: '0'
-        run: go vet ./... && go test ./...
+          AGENTRUN_JAIL_TIER_B: ${{ matrix.runner == 'ubuntu-latest' && 'required' || '' }}
+        run: go vet ./... && go test -v ./...
       # The real helper on real files, started as the runner (uid 1000) with the image's capabilities: a run as one slot
       # reaches neither another slot's folder nor, after its give-back, its own last run's (privileged_test.go). Root
       # starts it with those capabilities, so this step runs under sudo; the step above skips these tests.

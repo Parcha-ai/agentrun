@@ -509,9 +509,7 @@ func paneLayersHelper(args []string) int {
 // Where Landlock scopes signals (ABI 6), a pane runs under its caller's uid, unprivileged: every row blocked, every
 // need met, and the gate says tier B.
 func TestPaneRowsUnderTierB(t *testing.T) {
-	if abi := abiHere(t); abi < 6 {
-		t.Skipf("Landlock ABI %d: tier B needs 6 (TestPrivilegedPaneRowsUnderItsOwnUid covers tier A)", abi)
-	}
+	tierB(t, "TestPrivilegedPaneRowsUnderItsOwnUid")
 	notAsRoot(t)
 	s := newPaneScene(t)
 	jail := jailBinary(t)
@@ -793,5 +791,26 @@ func TestPrivilegedThePanesEndKillsEverythingItStarted(t *testing.T) {
 	if alive(left) {
 		syscall.Kill(left, syscall.SIGKILL)
 		t.Errorf("pid %d outlived the pane it was told to end", left)
+	}
+}
+
+// tierB skips a tier B test where the kernel can't run it (no Landlock signal scope, ABI below 6), naming the test that
+// covers tier A. Where AGENTRUN_JAIL_TIER_B=required (CI's x64 runner, whose kernel has ABI 8: hosted's one path), a
+// tier B test that skips, for that reason or any other, fails.
+func tierB(t *testing.T, tierA string) {
+	t.Helper()
+	if os.Getenv("AGENTRUN_JAIL_TIER_B") == "required" {
+		t.Cleanup(func() {
+			if t.Skipped() {
+				t.Errorf("skipped where tier B must run (AGENTRUN_JAIL_TIER_B=required)")
+			}
+		})
+	}
+	abi, err := landlockABI()
+	if err != nil {
+		t.Skipf("no Landlock here: %v", err)
+	}
+	if abi < 6 {
+		t.Skipf("Landlock ABI %d: tier B needs 6 (%s covers tier A)", abi, tierA)
 	}
 }
