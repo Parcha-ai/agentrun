@@ -146,3 +146,44 @@ test("the MCP server's sandbox tools are pi's read, write and edit (bash only wh
   const ran = await second.callTool({ name: "bash", arguments: { command: "cat src/new.txt | wc -l" } });
   assert.match(ran.content[0].text, /^\s*2\s*$/m);
 });
+
+/** A raw POST to the bridge: its body written in the pieces given, then ended, or the socket destroyed before the end. */
+async function rawPost(bridge, path, pieces, { destroy = false, length } = {}) {
+  const { request } = await import("node:http");
+  const token = readFileSync(bridge.tokenFile, "utf8");
+  const total = length ?? pieces.reduce((n, piece) => n + piece.length, 0);
+  return new Promise((resolve) => {
+    const req = request(`${bridge.url}${path}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "content-length": total } }, (res) => {
+      let text = "";
+      res.on("data", (data) => (text += data));
+      res.on("end", () => resolve({ status: res.statusCode, text }));
+    });
+    req.on("error", () => resolve({ error: true }));
+    // Each piece its own write, a pause apart, so the bridge reads them apart.
+    void (async () => {
+      for (const piece of pieces) {
+        req.write(piece);
+        await new Promise((next) => setTimeout(next, 50));
+      }
+      if (destroy) req.destroy(), resolve({ destroyed: true });
+      else req.end();
+    })();
+  });
+}
+
+test("the bridge: a request whose client goes while its body still arrives ends there, the runner unharmed; a body whose UTF-8 is split between pieces is read whole", async (t) => {
+  const { root, bridge } = await bridged(t);
+  const rejections = [];
+  const seen = (error) => rejections.push(error);
+  process.on("unhandledRejection", seen);
+  t.after(() => process.off("unhandledRejection", seen));
+  assert.deepEqual(await rawPost(bridge, "/write", [Buffer.from('{"path":"/workspace/half.txt","content":"')], { destroy: true, length: 1_000_000 }), { destroyed: true });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(rejections, [], "no rejection left unhandled");
+  const body = Buffer.from(JSON.stringify({ path: "/workspace/accent.txt", content: "café ñandú" }), "utf8");
+  const split = body.indexOf(Buffer.from("é", "utf8")) + 1;
+  const answer = await rawPost(bridge, "/write", [body.subarray(0, split), body.subarray(split)]);
+  assert.equal(answer.status, 200);
+  assert.match(answer.text, /"done"/);
+  assert.equal(readFileSync(join(root, "accent.txt"), "utf8"), "café ñandú", "the content as sent");
+});

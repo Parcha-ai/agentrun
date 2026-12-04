@@ -26,12 +26,11 @@
 // Claude Code holds no provider credential, only the proxy's key.
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_CLI } from "../attach-clis.js";
+import { servePath } from "../serve-file.js";
 import { BOX_CWD } from "./codex-attach.js";
 import { claudeProjectFolder } from "./pane-drivers.js";
-import { RUNNER_CWD_ENV } from "./pane-sh.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import { installOf, portOf } from "./pane-jail.js";
 import type { PtyPane, PtyPaneCommon, PtyPaneJailed } from "./pty-pane.js";
@@ -50,8 +49,13 @@ export const claudeMcpToolName = (server: string, tool: string) => `mcp__${serve
 /** A conversation's id as Claude Code names its file (`<id>.jsonl`): what a resume may name. */
 const SESSION_ID = /^[A-Za-z0-9-]{1,100}$/;
 
-/** The shell prefix's program: this package's own, beside this file. */
-export const PANE_SH = fileURLToPath(new URL("./pane-sh.js", import.meta.url));
+/** The shell prefix's program: this package's own, an entry of its packed bundle (pack-stage.mjs) that imports none of it,
+ *  so the jail's read of its folder holds all of it. Nothing in src/ imports it, or the bundle would share its code. */
+export const PANE_SH = servePath("dist/runner/pane-sh.js");
+
+/** The CLI's own working directory on the runner, in its environment: pane-sh.ts's RUNNER_CWD_ENV, kept apart so the
+ *  prefix's program imports nothing (a test holds the two equal). */
+export const RUNNER_CWD_ENV = "AGENTRUN_PANE_RUNNER_CWD";
 
 export type ClaudeAttachOptions = PtyPaneCommon & {
   /** Claude Code's home (HOME): its conversations under claudeProjectFolder(cwd), kept by the caller. Its settings are
@@ -66,8 +70,9 @@ export type ClaudeAttachOptions = PtyPaneCommon & {
   readonly effort?: string;
   /** What the model is told beside Claude Code's own system prompt (the agent's repository, as found or made). */
   readonly instructions?: string;
-  /** The pane's MCP server (pane-mcp.ts), its sandbox tools among its tools. */
-  readonly mcp?: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number };
+  /** The pane's MCP server (pane-mcp.ts), its sandbox tools among its tools, and the agent's own MCP servers it serves
+   *  (PaneMcp.servers), each under its name, behind the same token. */
+  readonly mcp?: ClaudeMcp;
   readonly path?: string;
   /** The pinned CLI (the driver's prepare: harness-install.ts claudeCliOf, checked). */
   readonly binary: string;
@@ -76,6 +81,31 @@ export type ClaudeAttachOptions = PtyPaneCommon & {
 };
 
 export type ClaudeAttach = PtyPane;
+
+/** The pane's MCP server as Claude Code is given it, with the agent's own servers it serves. */
+export type ClaudeMcp = { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] };
+
+/** Every MCP server Claude Code is given beside the session's `sandbox`: the pane's, then the agent's own, each with its
+ *  URL and the tools it offers. */
+export function claudeMcpServers(mcp: ClaudeMcp | undefined): { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] {
+  return mcp ? [{ name: mcp.name, url: mcp.url, tools: mcp.tools }, ...(mcp.servers ?? [])] : [];
+}
+
+/** What claude-agent's policy offers a pane's model: the built-ins it keeps, the sandbox tools, and every tool of each
+ *  MCP server it is given, by Claude Code's names for them. */
+export function claudeOffered(sandboxTools: readonly string[], sandboxName: string, mcp: ClaudeMcp | undefined): string[] {
+  return [
+    ...CLAUDE_PANE_BUILTINS,
+    ...sandboxTools.map((tool) => claudeMcpToolName(sandboxName, tool)),
+    ...claudeMcpServers(mcp).flatMap((server) => server.tools.map((tool) => claudeMcpToolName(server.name, tool))),
+  ];
+}
+
+/** Claude Code's --mcp-config: the session's sandbox server on its own token, and each of claudeMcpServers on the pane's. */
+export function claudeMcpConfig(sandbox: { readonly name: string; readonly url: string; readonly token: string }, mcp: ClaudeMcp | undefined): { mcpServers: Record<string, { type: "http"; url: string; headers: { Authorization: string } }> } {
+  const server = (url: string, token: string) => ({ type: "http" as const, url, headers: { Authorization: `Bearer ${token}` } });
+  return { mcpServers: Object.fromEntries([[sandbox.name, server(sandbox.url, sandbox.token)], ...claudeMcpServers(mcp).map((one) => [one.name, server(one.url, mcp!.token)])]) };
+}
 
 /** What the CLI reads beside its install where the pane's jail holds: the system's programs and libraries (the CLI is a
  *  dynamically linked binary, its Bash runs the system's shell), never /etc or a home; /proc only under tier A
@@ -93,7 +123,7 @@ export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" |
     // Bun, under it, aborts at its start without its own /proc/self/maps (glibc's stack bounds), statm and cgroup.
     proc: "Claude Code reads its own /proc/self at its start",
     write: [opts.home, opts.cwd],
-    ...(opts.mcp ? { connect: [portOf(opts.mcp.url)] } : {}),
+    ...(opts.mcp ? { connect: [...new Set(claudeMcpServers(opts.mcp).map((server) => portOf(server.url)))] } : {}),
   };
 }
 
@@ -165,22 +195,16 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
     ...(link ? { command: (command: string) => `${link}${command}` } : {}),
     policy: async (sandboxTools) => {
       if (opts.policy) return opts.policy;
-      const offered = [
-        ...CLAUDE_PANE_BUILTINS,
-        ...sandboxTools.map((tool) => claudeMcpToolName(SANDBOX_MCP, tool)),
-        ...(opts.mcp?.tools ?? []).map((tool) => claudeMcpToolName(opts.mcp!.name, tool)),
-      ];
+      const offered = claudeOffered(sandboxTools, SANDBOX_MCP, opts.mcp);
       return (await import("@parcha/agentrun-harness-claude")).anthropicPolicy({ model: opts.route.model, tools: [], builtins: offered, ...(opts.route.provider.auth ? { auth: opts.route.provider.auth } : {}), betas: [CLAUDE_PANE_BETA] });
     },
     configure: async ({ bridge, sandbox, proxy }) => {
-      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...(opts.mcp ? [opts.mcp.name] : [])]);
+      await claudeHomeFiles(opts.home, opts.cwd, [sandbox.name, ...claudeMcpServers(opts.mcp).map((server) => server.name)]);
       const conversations = join(opts.home, claudeProjectFolder(opts.cwd));
       await mkdir(conversations, { recursive: true, mode: 0o700 });
       // The MCP config, the servers' tokens in it: a file of the private folder (0700), readable by this user alone.
       const mcpConfig = join(opts.dir, "mcp.json");
-      const server = (url: string, token: string) => ({ type: "http", url, headers: { Authorization: `Bearer ${token}` } });
-      const servers = { [sandbox.name]: server(sandbox.url, sandbox.token), ...(opts.mcp ? { [opts.mcp.name]: server(opts.mcp.url, opts.mcp.token) } : {}) };
-      await writeFile(mcpConfig, JSON.stringify({ mcpServers: servers }), { mode: 0o600 });
+      await writeFile(mcpConfig, JSON.stringify(claudeMcpConfig(sandbox, opts.mcp)), { mode: 0o600 });
       const instructions = join(opts.dir, "instructions.md");
       const told = [
         `Your working directory, ${opts.cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${opts.cwd}).`,

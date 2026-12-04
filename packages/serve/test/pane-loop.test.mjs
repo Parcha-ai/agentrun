@@ -199,6 +199,18 @@ test("threads: on a host with no /proc/self/fd (macOS) a thread file is still re
   assert.equal(await noProc(join(via, "own.jsonl")), undefined, "a file reached through a link on the way: not read");
 });
 
+test("threads: one mirror reads a file to its last whole line, however far past one read it grew (the last mirror before the home goes)", async (t) => {
+  const home = scratch(t, "pane-threads-drain");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // 40 lines of 512 KiB: 20 MiB, past one read's 16 MiB; then half a line, which waits for its end.
+  const line = (n) => `{"n":${String(n).padStart(4, "0")},"pad":"${"y".repeat(512 * 1024 - 22)}"}\n`;
+  const whole = Array.from({ length: 40 }, (_, n) => line(n)).join("");
+  writeFileSync(join(home, "sessions", "rollout-drain.jsonl"), `${whole}{"half":`);
+  const out = [];
+  await mirrorThreads(home, new Map(), async (path, text) => void out.push(text));
+  assert.equal(out.join(""), whole, "every whole line in one mirror, the half line left");
+});
+
 test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
   const home = scratch(t, "pane-threads-long");
   mkdirSync(join(home, "sessions"), { recursive: true });

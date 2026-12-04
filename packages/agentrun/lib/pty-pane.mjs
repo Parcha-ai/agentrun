@@ -77,6 +77,8 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   let finished;
   const done = new Promise((resolve) => (finished = (result) => resolve({ ...result, stats })));
   let socket;
+  // The connection being opened, until its handshake lands or fails: closed at a leave.
+  let opening;
   let leaving = false;
   // The first attach's ask; then the terminal the host named in its ready, which an attach after a drop asks for.
   let ask = { pty: typeof hello.pty === "string" ? hello.pty : "last", ...(typeof hello.resume === "string" ? { resume: hello.resume } : hello.pick === true ? { pick: true } : {}) };
@@ -108,10 +110,15 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   const open = () =>
     new Promise((resolve) => {
       const ws = new WebSocketImpl(url, { headers: { authorization: `Bearer ${token}` } });
+      opening = ws;
+      const settle = (value) => {
+        if (opening === ws) opening = undefined;
+        resolve(value);
+      };
       ws.binaryType = "arraybuffer";
-      ws.onopen = () => resolve(ws);
-      ws.onerror = () => resolve(undefined);
-      ws.onclose = () => resolve(undefined);
+      ws.onopen = () => settle(ws);
+      ws.onerror = () => settle(undefined);
+      ws.onclose = () => settle(undefined);
     });
 
   const attach = (ws) => {
@@ -173,6 +180,8 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
         if (leaving) return;
       }
       const ws = await open();
+      // A leave while it opened: it is closed, never attached.
+      if (leaving) return void ws?.close(NORMAL);
       if (ws) return attach(ws);
       if (tries > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     }
@@ -195,6 +204,7 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   clearInterval(ping);
   for (const signal of signals) process.off(signal, onSignal);
   socket?.close(NORMAL);
+  opening?.close(NORMAL);
   terminal.stop();
   return result;
 }

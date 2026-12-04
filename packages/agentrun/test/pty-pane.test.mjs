@@ -166,3 +166,34 @@ test("the CLI's end ends this with its code; a run's end ends it too; a refused 
   const refused = await runPtyPane({ url: urlOf(h), token: "not-the-token", terminal: terminal(), WebSocketImpl: WebSocket, waitUp: async () => { throw new Error("The server refused this CLI's token for the run's session."); } });
   assert.match(refused.failed.message, /refused this CLI's token/);
 });
+
+test("leaving while the connection is still opening closes it, and nothing is sent on it when its handshake lands", async () => {
+  const made = [];
+  // A socket whose handshake lands only when the test says.
+  class Slow {
+    constructor() {
+      this.readyState = 0;
+      this.sent = [];
+      this.closed = false;
+      made.push(this);
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  const term = terminal();
+  const running = runPtyPane({ url: "ws://127.0.0.1:1", token: "t", terminal: term, WebSocketImpl: Slow });
+  await until(() => made.length === 1, "the open");
+  term.type(String.fromCharCode(ESCAPE));
+  assert.deepEqual((await running).left, "escape");
+  assert.equal(made[0].closed, true, "the connection still opening is closed at the leave");
+  made[0].readyState = 1;
+  made[0].onopen?.();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(made[0].sent, [], "no hello on a connection opened after the leave");
+  assert.equal(made.length, 1, "no new connection after the leave");
+});
