@@ -1030,6 +1030,33 @@ describe("NodeForm, the schema a node owns", () => {
     expect(schemaOf(onDoc.mock.calls[0]![0], "Check").properties).toEqual({ ...CHECK.properties, tone: { ...tone, enum: ["calm", "angry", "flat"] } });
     expect(alert()).toBeUndefined();
   });
+  it("lets a choice that holds a name twice already be edited and repaired, and refuses only an edit that adds a copy", async () => {
+    // Written so elsewhere (the workflow's JSON): two pairs.
+    const tone = { ...CHECK.properties.tone, enum: ["calm", "angry", "calm", "angry"] };
+    const doc = setField(setSchema(allKinds, "Check", { ...CHECK, properties: { ...CHECK.properties, tone } }).doc, JUDGE, "out", "Check").doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, JUDGE, { onDoc });
+    const enumOf = (call: number) => (schemaOf(onDoc.mock.calls[call]![0], "Check").properties as Record<string, { enum?: string[]; description?: string }>).tone!;
+    // Its instructions change as any question's do.
+    await type(control(host, "tone instructions"), "Which tone?");
+    await leave(control(host, "tone instructions"));
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    expect(enumOf(0)).toMatchObject({ enum: ["calm", "angry", "calm", "angry"], description: "Which tone?" });
+    // A copy renamed away: one pair left.
+    await type(control(host, "tone option 3"), "flat");
+    await enter(control(host, "tone option 3"));
+    expect(onDoc).toHaveBeenCalledTimes(2);
+    expect(enumOf(1).enum).toEqual(["calm", "angry", "flat", "angry"]);
+    // A name made a copy of another is still refused.
+    await type(control(host, "tone option 4"), "calm");
+    await enter(control(host, "tone option 4"));
+    expect(onDoc).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[data-schema] [role="alert"]')?.textContent).toBe("“tone” has an option named “calm” already.");
+    // The last copy removed: no name twice.
+    await click(button(host, "Remove option angry from tone"));
+    expect(onDoc).toHaveBeenCalledTimes(3);
+    expect(enumOf(2).enum).toEqual(["calm", "flat", "angry"]);
+  });
   it("edits a schema of another kind as JSON, and refuses text that is not JSON", async () => {
     const onDoc = vi.fn<Edit>();
     const path = "/root/steps/9/branches/0";

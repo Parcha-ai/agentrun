@@ -68,8 +68,10 @@ export function SchemaEditor({ doc, path, id, scope, asked, onDoc }: {
               }} put={(next) => {
                 if (!next.id) { setError("A question needs an id."); return false; }
                 if (next.id !== question.id && questions.some((other) => other.id === next.id)) { setError(`A question is named “${next.id}” already.`); return false; }
-                // A choice's options are its enum and its criteria's keys: a name twice would merge two options into one.
-                const twice = next.kind === "choice" ? next.rows.find((row, i) => next.rows.findIndex((other) => other.name === row.name) !== i) : undefined;
+                // A choice's options are its enum and its criteria's keys: a name twice would merge two options into one. Only
+                // an edit that adds a copy is refused, so a choice written with one twice (in its JSON) can be repaired here.
+                const copies = (rows: Question["rows"], name: string) => rows.filter((row) => row.name === name).length;
+                const twice = next.kind === "choice" ? next.rows.find((row) => copies(next.rows, row.name) > Math.max(1, copies(question.rows, row.name))) : undefined;
                 if (twice) { setError(`“${next.id}” has an option named “${twice.name}” already.`); return false; }
                 return write(putQuestion(schema, question.id, next), next.id !== question.id ? { from: question.id, to: next.id } : undefined);
               }} />
