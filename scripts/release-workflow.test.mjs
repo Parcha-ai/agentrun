@@ -509,7 +509,7 @@ test('release-sign signs every archive, packed.json and the tree of each cut, as
   }
   const keeps = queue.jobs[JOB].steps.filter(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
   assert.deepEqual(keeps.map(step => step.id), ['keep', 'keep-alone']);
-  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}' });
+  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', previous: '${{ steps.cut.outputs.previous }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}' });
 });
 const what = step => step.uses ? `uses ${step.uses.replace(/@.*$/, '')}${step.with?.stage ? ` ${step.with.stage}` : ''}` : `run ${step.run.trim().split('\n').at(-1)}`;
 
@@ -583,12 +583,12 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     'uses actions/checkout',
     'uses actions/setup-node',
     `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
-    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
     'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
     'uses actions/download-artifact',
     'uses ./.github/actions/release-archives smoke',
     'uses actions/upload-artifact',
-    'run node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
     'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
     'uses actions/download-artifact',
     'uses ./.github/actions/release-archives smoke',
@@ -599,6 +599,7 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     const at = index => steps[first === 0 ? index : index + 5];
     const when = first === 0 ? undefined : "needs.release-archives.outputs.alone-tree != ''";
     assert.equal(steps[cut].env.CUT_DATE, '${{ needs.release-archives.outputs.date }}', 'cut on the day release-archives cut it');
+    assert.equal(steps[cut].env.PREVIOUS, '${{ needs.release-archives.outputs.previous }}', 'and on the release it cut it on, though one was tagged since');
     assert.equal(at(4).env.PACKED_TREE, `\${{ needs.release-archives.outputs.${tree} }}`, 'the tree release-archives packed, or the job stops');
     assert.equal(at(4).env.RELEASE_TAG, `\${{ ${tag} }}`);
     assert.deepEqual(at(5).with, { 'artifact-ids': `\${{ needs.release-archives.outputs.${id} }}`, 'merge-multiple': true, path: '.release' }, 'the archives as release-archives kept them: by id');

@@ -44,6 +44,8 @@ jobs:
       contents: read
     outputs:
       date: ${{ steps.date.outputs.date }}
+      # The release both cuts are on, which release-smoke cuts them on again: one tagged since would give them other trees.
+      previous: ${{ steps.cut.outputs.previous }}
       tree: ${{ steps.cut.outputs.tree }}
       alone-tree: ${{ steps.alone.outputs.tree }}
       # The artifacts' ids, which release-sign and release-smoke download: by name it would take the newest of that name.
@@ -196,11 +198,14 @@ jobs:
         with:
           node-version: '24.22.3'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      # On the day and on the release release-archives cut it on: the tags made since are deleted in this checkout first, so a release
+      # tagged between the two jobs leaves both cuts as they were packed, and the release takes the one whose tree is its tag's.
       - name: Cut this commit again as release-archives did, tagged in this checkout only
         id: cut
         env:
           CUT_DATE: ${{ needs.release-archives.outputs.date }}
-        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"
+          PREVIOUS: ${{ needs.release-archives.outputs.previous }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
       - name: Check out the cut, the tree release-archives packed
         env:
           RELEASE_TAG: ${{ steps.cut.outputs.tag }}
@@ -239,9 +244,10 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.cut.outputs.tag }}
           CUT_DATE: ${{ needs.release-archives.outputs.date }}
+          PREVIOUS: ${{ needs.release-archives.outputs.previous }}
         run: |
           git tag -d "$RELEASE_TAG" > /dev/null
-          node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"
+          node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
       - name: Check out that cut in a clean tree, the tree release-archives packed
         if: needs.release-archives.outputs.alone-tree != ''
         env:
