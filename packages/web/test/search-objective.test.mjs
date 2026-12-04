@@ -1,9 +1,9 @@
 // web_search's objective and queries, and web_fetch's objective. A search is asked with a goal in plain words (the
 // objective) and 1 to 5 short keyword queries; each provider is sent what its own guidance asks for: Parallel the
 // objective and the queries, Exa (keyed and keyless) the objective as its query, Firecrawl (keyed and keyless) up to 3 of
-// the queries, each scraped, merged and deduped. A search asks { objective, queries?, n? } alone: a string or a query
-// alone is no objective. The classifier ranks a search against its objective, and a fetch's objective is what it finds
-// in the page.
+// the queries, each scraped, merged and deduped. A search asks { objective, queries?, n? }: an old shape (a string, a
+// query) throws, naming its new call. The classifier ranks a search against its objective, and a fetch's objective is
+// what it finds in the page.
 // Every provider here is a fake fetch the Web is handed: nothing leaves this machine, and the keys are literals.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -188,16 +188,24 @@ test("keyless Firecrawl answering data:{} is unreadable: it fails, typed, and ke
   assert.deepEqual([answer.provider, answer.results.map((hit) => hit.url)], ["exa-keyless", ["https://a.example/"]], "keyless Exa's results answer the call");
 });
 
-test("a search asks { objective, queries?, n? } alone: a string or the old {query} is no objective and sends nothing, a query beside an objective is not searched; the answer and the receipt carry objective and queries", async () => {
+test("a search asks { objective, queries?, n? }: each old shape throws a TypeError naming its new call, and nothing is sent; a blank objective answers an error, unsent; the answer and the receipt carry objective and queries", async () => {
   const fake = keyed(() => json({ results: [{ url: "https://a.example/", title: "A", excerpts: ["An excerpt."] }] }));
   const w = web.createWeb({ order: { search: ["parallel"], fetch: [] }, keys: { parallel: KEY }, send: { parallel: fake.send } });
-  for (const old of ["  widgets delaware ", { query: "widgets delaware" }, { queries: ["widgets"] }]) {
-    const { answer, receipt } = await w.search(old, { n: 2 });
-    assert.deepEqual([answer, receipt.tries], [{ error: "web_search needs an objective" }, []], `${JSON.stringify(old)} asks no objective`);
+  const old = [
+    ["widgets delaware", "web.search: a string is now the objective: web.search(text) is web.search({ objective: text })"],
+    [{ query: "widgets delaware" }, "web.search: query is now the objective: web.search({ query }) is web.search({ objective: query })"],
+    [{ objective: "widgets delaware", query: "widgets inc" }, "web.search: a query beside an objective is now one of its queries: { objective, query } is { objective, queries: [query] }"],
+    [{ queries: ["widgets"] }, "web.search: the objective is required: { objective, queries?, n? } (it was undefined)"],
+  ];
+  for (const [input, message] of old) await assert.rejects(w.search(input, { n: 2 }), { name: "TypeError", message }, JSON.stringify(input));
+  assert.equal(fake.sent.length, 0, "an old shape sends nothing");
+  for (const blank of ["", "   "]) {
+    const { answer, receipt } = await w.search({ objective: blank, queries: ["widgets"] });
+    assert.deepEqual([answer, receipt.tries], [{ error: "web_search needs an objective" }, []], `a blank objective (${JSON.stringify(blank)}) answers an error`);
   }
-  assert.equal(fake.sent.length, 0, "nothing is sent");
-  const { answer, receipt } = await w.search({ objective: "  widgets delaware ", query: "widgets inc" }, { n: 2 });
-  assert.deepEqual(fake.sent.map(({ body }) => [body.objective, body.search_queries]), [["widgets delaware", ["widgets delaware"]]], "the objective is searched as itself, the query beside it never");
+  assert.equal(fake.sent.length, 0, "a blank objective sends nothing");
+  const { answer, receipt } = await w.search({ objective: "  widgets delaware " }, { n: 2 });
+  assert.deepEqual(fake.sent.map(({ body }) => [body.objective, body.search_queries]), [["widgets delaware", ["widgets delaware"]]], "an objective alone is searched as itself");
   assert.deepEqual([answer.provider, answer.objective, answer.queries, "query" in answer], ["parallel", "widgets delaware", ["widgets delaware"], false], "the answer carries objective and queries, and no query");
   assert.deepEqual([receipt.asked, receipt.queries], ["widgets delaware", ["widgets delaware"]], "the receipt's asked is the objective, and its queries the queries");
 });
