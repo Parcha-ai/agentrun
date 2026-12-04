@@ -554,7 +554,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   };
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], skip, liveRow?.updatedAt ?? deps.now?.() ?? Date.now());
-  const working = !lookingBack && live && turns.open > 0;
+  // Working: a runner holds it and a turn is open. A workflow run takes no turns (its nodes are its work), so a runner
+  // holding it is its work going: it reads working, never queued, until it pauses or ends (statusOf reads those first).
+  const working = !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
   const progress = terminal || row.kind === "workflow" ? undefined : turns.progressAt();
   const lastProgressAt = progress === undefined ? null : iso(progress);
 
