@@ -3,7 +3,7 @@
 // within that time attaches the same one (no create, nothing of the run's let go, not called a new one), and a resume
 // after it makes a new one, said so with why. The janitor's pass over the rows (sweepKept) ends one past its time, or
 // whose run ended, whatever process parked it: a server's restart keeps it found, and ended, on time. A sandbox is kept
-// the same way; a paired computer and --faux's desktop are never kept. Every provider is a loopback fake that keeps its computers across
+// the same way, once the run's first tool call that uses it has made it; a paired computer and --faux's desktop are never kept. Every provider is a loopback fake that keeps its computers across
 // claims, as a vendor's account does; the clock is the test's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { AttachHub, readBackOf } from "@parcha/agentrun-computer";
 import { FakeUiDriver, serveUiSocket } from "@parcha/agentrun-computer/fake-ui-driver";
+import { bookedIn } from "../dist/paid-calls.js";
 import { getSealedKey, putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
 import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
@@ -32,6 +33,8 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
+/** A log line that is no step mark (step-marks.ts): the claim's computer says its steps on the same log. */
+const notStep = (line) => !/ event=step /.test(line);
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 function scratch() {
@@ -182,10 +185,15 @@ async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS
   const mounts = { revoked: 0, inherited: 0, steps: [] };
   const deps = { mode, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: workspace ?? localWorkspace(root), revokeMount: async () => void (mounts.revoked += 1, mounts.steps.push("revoke")), inheritMount: () => void (mounts.inherited += 1, mounts.steps.push("inherit")), ...(archil ? { mountDisk: () => DISK } : {}), now: () => clock.now };
   // `launch`: more of the claim's launch (its `holder`: the runner that claims and its incarnation). `runners`: who is
-  // there, as the claim reads it (its give-back of a kept row, its park's keep); absent, none is read.
-  const claim = (epoch, extra = {}, launch = {}, runners = undefined) => {
+  // there, as the claim reads it (its give-back of a kept row, its park's keep); absent, none is read. A sandbox starts at
+  // the run's first tool call that uses it: the claim's answer has it made so, inside a tool call, as the run's first call
+  // would. `made`: the kind the claim told the run's journal it made or took back (onMade), once it did.
+  const claim = async (epoch, extra = {}, launch = {}, runners = undefined) => {
     store.runs.take("run-1", epoch);
-    return computerForClaim({ runId: "run-1", epoch, computer: setting, ...launch }, runners ? { ...store, runners } : store, { ...deps, check: { readBackOf, epoch }, ...extra });
+    const told = [];
+    const answer = await computerForClaim({ runId: "run-1", epoch, computer: setting, ...launch }, runners ? { ...store, runners } : store, { ...deps, check: { readBackOf, epoch }, onMade: (kind) => void told.push(kind), ...extra });
+    if (answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    return Object.defineProperty(answer, "made", { get: () => told.at(-1), enumerable: true });
   };
   // `self` and `runners`: the janitor of a runner (its name and incarnation), reading which runners are there. `now`: its
   // process's own clock, where it is not the store's. `log`: where it says what it did. One start over the left removes
@@ -1659,7 +1667,7 @@ test("a kept Docker sandbox its provider refuses to attach again (its proxy made
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: it couldn't be taken back. It's a new sandbox: the one before is gone, with what was on it.");
   assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, refused: true });
-  assert.deepEqual(logged, [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${words}`], "the provider's words on the log alone");
+  assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${words}`], "the provider's words on the log alone");
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "its delete at the launch marked its row ended");
   await resumed.release();
 });
@@ -1684,7 +1692,7 @@ test("a kept Docker sandbox whose runner is gone and whose take-back its provide
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: the runner that kept it is gone. It's a new sandbox: the one before is gone, with what was on it.");
   assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lost: true, refused: true });
-  assert.deepEqual(logged, [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${DOCKER_MOUNTS_REFUSAL}`]);
+  assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${DOCKER_MOUNTS_REFUSAL}`]);
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "the launch's delete marked its row ended: nothing is left for a janitor");
   await resumed.release();
   // The run ends with the claim at epoch 5: its end removes the row.
@@ -1980,7 +1988,7 @@ test("an interval that can't be written never fails the claim: it is said on the
   const held = await one.claim(3, { log: (line) => void said.push(line) });
   assert.equal(held.computer.kind, "desktop");
   assert.equal(await held.park(), true, "its park keeps it as before");
-  assert.deepEqual(said, ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
+  assert.deepEqual(said.filter(notStep), ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
 });
 
 // A computer's time on the run's ledger (compute-cost.ts), priced by the operator's per-resource settings: its first

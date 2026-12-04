@@ -186,10 +186,15 @@ test("a token store that never answers a revoke holds a delete back no longer th
 	const notes = [];
 	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, requestMs: 300 }, dial, onNote: (note) => notes.push(note.note) });
 	const ref = made(await create(provider));
+	// Network none's tripwire, settled before the release: the outside addresses that accepted are said on onNote.
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
 	made(await provider.release(ref, "delete"));
 	assert.equal(hub.online(ref.name), false);
 	assert.deepEqual(fake.live(), []);
-	assert.deepEqual(notes, ["its machine token could not be revoked (the token store did not answer within 0.3 s): it is refused past the machine's backstop either way"]);
+	assert.deepEqual(notes, [
+		"network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443",
+		"its machine token could not be revoked (the token store did not answer within 0.3 s): it is refused past the machine's backstop either way",
+	]);
 });
 
 // A runner apart from the server (serve's dial-relay.ts): the server keeps its refusal to relay a machine's dial on the

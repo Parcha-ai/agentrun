@@ -3,7 +3,7 @@
 // the insert itself, so a run's last commit and a command never race.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Fenced, RunFinal } from "../dist/store/store.js";
+import { CommandRaced, Fenced, RunFinal } from "../dist/store/store.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 test("commands are read after a cursor, in id order, and marked taken once under the claim", async (t) => {
@@ -42,4 +42,18 @@ test("a command for a final run, or no run, is refused (RunFinal) and nothing is
   await assert.rejects(store.command("run-1", { kind: "steer", body: { text: "go on" } }), (error) => error instanceof RunFinal && error.runId === "run-1");
   await assert.rejects(store.command("run-none", { kind: "stop" }), RunFinal);
   assert.deepEqual(await store.commands("run-1", 0), []);
+});
+
+test("a command written on the newest of its kind the writer read: one read before another of that kind landed is CommandRaced, and nothing is written", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  // None of its kind yet: written on none (0).
+  const first = await store.command("run-1", { kind: "raise", body: { capUsd: 2 } }, { after: { kind: "raise", id: 0 } });
+  // A steer between changes nothing: only the kind named counts.
+  await store.command("run-1", { kind: "steer", body: { text: "go on" } });
+  const second = await store.command("run-1", { kind: "raise", body: { capUsd: 3 } }, { after: { kind: "raise", id: first.id } });
+  // Read before the second landed: refused, nothing written.
+  await assert.rejects(store.command("run-1", { kind: "raise", body: { capUsd: 4 } }, { after: { kind: "raise", id: first.id } }), (error) => error instanceof CommandRaced && error.runId === "run-1");
+  await assert.rejects(store.command("run-1", { kind: "raise", body: { capUsd: 4 } }, { after: { kind: "raise", id: 0 } }), CommandRaced);
+  assert.deepEqual((await store.commands("run-1", 0)).filter((c) => c.kind === "raise").map((c) => c.id), [first.id, second.id]);
 });

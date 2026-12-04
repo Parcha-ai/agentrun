@@ -41,6 +41,11 @@ export interface RestInit {
 	 * has that name, exists, which the adapter reads as the machine its listing by the name finds.
 	 */
 	named?: boolean;
+	/**
+	 * The most bytes an accepted answer's body may hold (call alone). A body past it, by its Content-Length or as it
+	 * comes, is cut off there and never held whole: the call fails limit and is never sent again.
+	 */
+	maxBytes?: number;
 }
 
 export interface RestOptions {
@@ -110,6 +115,47 @@ async function bytesOf(response: Response, cut: AbortSignal): Promise<Uint8Array
 		if (response.ok || cut.aborted) throw error;
 		return new Uint8Array();
 	}
+}
+
+/** An accepted answer's body that ran past RestInit.maxBytes. */
+class PastLimit extends Error {
+	constructor(readonly limit: number) {
+		super(`the answer is past ${limit} bytes`);
+	}
+}
+
+/**
+ * An accepted answer's body, at most limit bytes of it: one whose Content-Length is past it is refused unread, and one
+ * that runs past it as it comes is cancelled there, so no more than limit bytes and the piece that crossed it are held.
+ */
+async function boundedBytesOf(response: Response, limit: number): Promise<Uint8Array> {
+	const declared = Number(response.headers.get("content-length") ?? Number.NaN);
+	const body = response.body;
+	if (body === null) return new Uint8Array();
+	if (declared > limit) {
+		await body.cancel().catch(() => undefined);
+		throw new PastLimit(limit);
+	}
+	const reader = body.getReader();
+	const pieces: Uint8Array[] = [];
+	let held = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		held += value.byteLength;
+		if (held > limit) {
+			await reader.cancel().catch(() => undefined);
+			throw new PastLimit(limit);
+		}
+		pieces.push(value);
+	}
+	const bytes = new Uint8Array(held);
+	let at = 0;
+	for (const piece of pieces) {
+		bytes.set(piece, at);
+		at += piece.byteLength;
+	}
+	return bytes;
 }
 
 /** An accepted answer whose body is read as it comes: an event stream. */
@@ -212,6 +258,8 @@ export function rest(options: RestOptions): Rest {
 				failure = errorOf(said.code ?? httpCode(response.status, init.named), said.message ?? `${what}: ${response.status} ${text}`, options.vendor);
 			} catch (cause) {
 				if (signal?.aborted) return fail("aborted", `${what} was aborted`);
+				// A body past the caller's cap is an answer, not a lost one: sending again would fetch the same.
+				if (cause instanceof PastLimit) return { ok: false, error: { code: "limit", message: `${what}: ${cause.message}` } };
 				// No answer: the request may have reached the vendor, so only a call that may run twice is sent again.
 				retryable = init.retry === true;
 				if (timeout.signal.aborted) failure = { code: "timeout", message: `${what} did not answer within ${Math.round(timeoutMs / 100) / 10} s` };
@@ -236,7 +284,10 @@ export function rest(options: RestOptions): Rest {
 	}
 
 	const call = (method: string, url: string, init: RestInit = {}, signal?: AbortSignal) =>
-		exchange(method, url, init, signal, async (response, cut): Promise<RestAnswer> => ({ status: response.status, bytes: await bytesOf(response, cut) }));
+		exchange(method, url, init, signal, async (response, cut): Promise<RestAnswer> => ({
+			status: response.status,
+			bytes: init.maxBytes === undefined ? await bytesOf(response, cut) : await boundedBytesOf(response, init.maxBytes),
+		}));
 
 	return {
 		url: (path) => `${base}${path}`,

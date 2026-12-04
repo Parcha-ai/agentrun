@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli.adapters import candidates
-from agentrun_cli.state import State
+from agentrun_connector.adapters import candidates
+from agentrun_connector.state import State
 
 
 def rows(start, end):

@@ -21,6 +21,7 @@ const ALLOWED = {
   "provider.ts": "each wire's route (providerFor): reads the env it is given, as model.ts does",
   "runner/model-route.ts": "an Anthropic model's route credential: reads the env it is given",
   "decisions.ts": "Jev's OpenRouter route on an openrouter.ai gateway's key: a decision key, never a run's model route",
+  "model-gateway.ts": "a package's apply asks the gateway which models it lists (gatewayLists, GET /v1/models) on the gateway's key: a read that spends nothing, never a run's model route",
   "run-model-key.ts": "whether the server holds a key for a run's route (serverKeyMissing, noServerKeyFor)",
   "runner/claim-secrets.ts": "defines savedModelKeys, tierModelKeys and subagentTierKeys (tierModelKeys on the runner, its runner's answer in a run's process), and claimSpendOff's check of the server's key",
   "runner/harness-loops.ts": "an SDK run's compile turn: asked after its backend reported it complete, with no caller's key, on the server's key or skipped",

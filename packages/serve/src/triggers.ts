@@ -1,7 +1,7 @@
 // Triggers: what starts a run with no caller. A trigger is a source (one of the registry's adapters,
 // trigger-adapters.ts: a schedule on a clock, a signed webhook pushed to the server) and a target (a run of an agent,
-// always capped, or a message to one run). They live in the store (store.triggers): each trigger a row, and its firings
-// rows of their own, so a burst of firings for one trigger writes that trigger's rows only. Every change is one store
+// under its own or its agent's cap when it has one, or a message to one run). They live in the store (store.triggers):
+// each trigger a row, and its firings rows of their own, so a burst of firings for one trigger writes that trigger's rows only. Every change is one store
 // transaction.
 // A firing starts exactly once. Its key is fixed by what it fires for: the trigger and its nominal time (a schedule), or
 // the trigger and the caller's Idempotency-Key (run now) or the sender's id (a webhook). A key already recorded is not
@@ -36,10 +36,12 @@ import { EFFORTS } from "./model.js";
 import { AgentArchived, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
-import { type Handed, handToHost, HookFailed, type HookFiring, LAUNCH_HOOK_LATE_START_MS, type LaunchHook } from "./trigger-launch-hook.js";
+import { type Handed, handToHost, HookFailed, type HookFiring, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
+import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
+import { capOfBody, type KnownProviders, limitsBody, limitsIssues, runLimitsOf } from "./run-limits.js";
 import { outsideWorkspace } from "./workspace-scope.js";
 
 export { MAX_EVERY_S, MIN_EVERY_S } from "./trigger-schedule.js";
@@ -144,8 +146,9 @@ export type TriggerUpstream = {
 };
 
 /** `max_cost_usd`: each run's cap; absent, the agent's default as it stands when the firing starts (one of the two is
- *  required: server.ts targetIssues and start). */
-export type Target = { kind: "start_run"; agent_id: string; input: Json; max_cost_usd?: number; effort?: string } | { kind: "message_run"; run_id: string; input: Json };
+ *  required: server.ts targetIssues and start). `limits`: the budgets each run's cap is split into, as a run body takes
+ *  them (run-limits.ts); a target that names them and no cap is capped at their sum. */
+export type Target = { kind: "start_run"; agent_id: string; input: Json; max_cost_usd?: number; limits?: Json; effort?: string } | { kind: "message_run"; run_id: string; input: Json };
 /** A trigger as the engine reads its row. */
 type Trigger = Omit<TriggerRow, "source" | "target"> & { source: Source; target: Target };
 /** What the webhook did with a trigger.failed message (webhooks.ts emitTrigger). */
@@ -180,6 +183,8 @@ export type TriggerDeps = {
   credentials?(kind: string): Promise<unknown>;
   /** What keeps a target from starting runs here, by field (its agent, its kind, its input). */
   targetIssues(target: Target): Promise<InputIssue[]>;
+  /** The providers a target's allowance may name (`limits`, run-limits.ts KnownProviders). */
+  budgetProviders: KnownProviders;
   /** The refusal of a trigger aimed at `target` whose firings could never start or message a run that has what it needs
    *  (run-keys.ts firingsOwe), once its fields read; undefined, or no such dep, when there is none. */
   targetRefusal?(target: Target): Promise<ApiError | undefined>;
@@ -217,7 +222,15 @@ export type TriggerDeps = {
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL): set, a firing that would start a run here is handed to the host
    *  instead (trigger-launch-hook.ts); a message_run firing starts no run and is sent here as ever. */
   launchHook?: LaunchHook;
+  /** The server serves the run API only (AGENTRUN_API_ONLY=1, api-only.ts): its runs are its backend's to start. With no
+   *  launch hook, a firing that would start a run here fails in HOOKLESS words, never started: a trigger kept from before
+   *  the hook went (a restart without its settings) never starts a run on this server's own keys. */
+  hostOnly?: boolean;
 };
+
+/** Why a start_run firing failed on an API-only server with no launch hook (TriggerDeps.hostOnly): never retried, it
+ *  counts toward its trigger's streak, so the trigger turns itself off at FAILURES_TO_PAUSE. */
+export const HOOKLESS = `This server serves the run API only (${API_ONLY_ENV}=1) and has no launch hook, so its trigger firings have nowhere to go and start no run here: set ${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}, or start the runs through the API.`;
 
 const REAL_CLOCK: TriggerClock = {
   now: () => Date.now(),
@@ -255,9 +268,9 @@ function sourceOf(adapters: readonly TriggerAdapter[], value: unknown, now: numb
   return adapter.parse(value, now, bad, issues);
 }
 
-function targetOf(value: unknown, issues: InputIssue[]): Target | undefined {
+function targetOf(value: unknown, issues: InputIssue[], known: KnownProviders): Target | undefined {
   const bad = (field: string, reason: string, message: string) => void issues.push({ field: `target${field ? `.${field}` : ""}`, reason, message });
-  if (!isObject(value)) return bad("", value === undefined ? "missing" : "wrong_type", "target is an object: {kind: \"start_run\", agent_id, input, max_cost_usd?, effort?} or {kind: \"message_run\", run_id, input}"), undefined;
+  if (!isObject(value)) return bad("", value === undefined ? "missing" : "wrong_type", "target is an object: {kind: \"start_run\", agent_id, input, max_cost_usd?, limits?, effort?} or {kind: \"message_run\", run_id, input}"), undefined;
   const before = issues.length;
   if (value.kind === "message_run") {
     issues.push(...unknownFields(value, ["kind", "run_id", "input"]).map((i) => ({ ...i, field: `target.${i.field}` })));
@@ -266,13 +279,16 @@ function targetOf(value: unknown, issues: InputIssue[]): Target | undefined {
     return issues.length > before ? undefined : { kind: "message_run", run_id: value.run_id as string, input: { content: (value.input as Json).content } };
   }
   if (value.kind !== "start_run") return bad("kind", "not_an_option", `target.kind is one of ${TARGET_KINDS.join(", ")}`), undefined;
-  issues.push(...unknownFields(value, ["kind", "agent_id", "input", "max_cost_usd", "effort"]).map((i) => ({ ...i, field: `target.${i.field}` })));
+  issues.push(...unknownFields(value, ["kind", "agent_id", "input", "max_cost_usd", "limits", "effort"]).map((i) => ({ ...i, field: `target.${i.field}` })));
   if (typeof value.agent_id !== "string" || !ID.test(value.agent_id)) bad("agent_id", value.agent_id === undefined ? "missing" : "wrong_type", "agent_id is an agent's id");
   if (!isObject(value.input)) bad("input", value.input === undefined ? "missing" : "wrong_type", "input is the run's input, as POST /agents/{agent_id}/runs takes it: {content}");
   if (value.max_cost_usd !== undefined && !(typeof value.max_cost_usd === "number" && value.max_cost_usd > 0 && Number.isFinite(value.max_cost_usd))) bad("max_cost_usd", "wrong_type", "max_cost_usd is a number above 0");
   if (value.effort !== undefined && !(EFFORTS as readonly unknown[]).includes(value.effort)) bad("effort", "not_an_option", `effort is one of ${EFFORTS.join(", ")}`);
+  issues.push(...limitsIssues(value, known, "target.limits"));
   if (issues.length > before) return undefined;
-  return { kind: "start_run", agent_id: value.agent_id as string, input: value.input as Json, ...(typeof value.max_cost_usd === "number" ? { max_cost_usd: value.max_cost_usd } : {}), ...(typeof value.effort === "string" ? { effort: value.effort } : {}) };
+  const limits = runLimitsOf(value.limits);
+  const cap = capOfBody(value);
+  return { kind: "start_run", agent_id: value.agent_id as string, input: value.input as Json, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(limits ? { limits: limitsBody(limits) } : {}), ...(typeof value.effort === "string" ? { effort: value.effort } : {}) };
 }
 
 /** `catchup_window_s` and `max_active_runs`, as given (absent: undefined; `max_active_runs: null`, cleared). */
@@ -310,10 +326,10 @@ function givenSecretIssues(given: GivenSecret, secret: unknown): InputIssue[] {
 /** A POST /triggers body's own fields, read as create reads them with the sources of `adapters`: its source, target,
  *  settings, name and enabled, with every issue. What it names (the agent, the run) is create's own check
  *  (TriggerDeps.targetIssues). */
-function readBody(adapters: readonly TriggerAdapter[], body: Json, now: number) {
+function readBody(adapters: readonly TriggerAdapter[], body: Json, now: number, known: KnownProviders) {
   const issues = unknownFields(body, WRITABLE);
   const source = sourceOf(adapters, body.source, now, issues);
-  const target = targetOf(body.target, issues);
+  const target = targetOf(body.target, issues, known);
   const settings = settingsOf(body, issues);
   if (source && typeof settings.max_active_runs === "number") issues.push(...capIssues(adapters, source, target));
   if (body.name !== undefined && !(typeof body.name === "string" && body.name.trim() && body.name.length <= MAX_NAME)) issues.push({ field: "name", reason: "invalid", message: `name is a string of 1 to ${MAX_NAME} characters` });
@@ -323,7 +339,7 @@ function readBody(adapters: readonly TriggerAdapter[], body: Json, now: number) 
 
 /** What is wrong with a POST /triggers body by itself, as create refuses it with the sources of `adapters`, all but the
  *  agent or run its target names: a template package's triggers are checked with it before any apply (templates.ts). */
-export const triggerBodyIssues = (adapters: readonly TriggerAdapter[], body: Json, now: number): InputIssue[] => readBody(adapters, body, now).issues;
+export const triggerBodyIssues = (adapters: readonly TriggerAdapter[], body: Json, now: number, known: KnownProviders): InputIssue[] => readBody(adapters, body, now, known).issues;
 
 /** A trigger is named once per agent (the store's UNIQUE (agent_id, name)): a second of the same name, at a create or a
  *  rename, is `409 name_taken`; any other error as it is. */
@@ -468,7 +484,7 @@ export class Triggers {
 
   async create(body: Json, own: TriggerOwn = {}) {
     const now = this.clock.now();
-    const { issues, source, target, settings } = readBody(this.adapters, body, now);
+    const { issues, source, target, settings } = readBody(this.adapters, body, now, this.deps.budgetProviders);
     // Checked as its runs are given it: the input, then the line saying what fired it (a name the trigger may yet take).
     if (target) issues.push(...(await this.deps.targetIssues(this.given(typeof body.name === "string" ? body.name.trim() : `trg_${"0".repeat(24)}`, source, target, now))));
     if (issues.length || !source || !target) throw invalid(issues);
@@ -694,7 +710,7 @@ export class Triggers {
     const was = await this.need(id, own.onAgent);
     const issues = unknownFields(body, WRITABLE);
     let source = body.source === undefined ? undefined : sourceOf(this.adapters, body.source, this.clock.now(), issues);
-    const target = body.target === undefined ? undefined : targetOf(body.target, issues);
+    const target = body.target === undefined ? undefined : targetOf(body.target, issues, this.deps.budgetProviders);
     const settings = settingsOf(body, issues);
     // A cap kept, or set, needs a pushed source and a target that starts runs: a PATCH that aims a capped trigger at a run
     // is refused unless it also sends max_active_runs: null. Taking accept away keeps it.
@@ -1185,7 +1201,8 @@ export class Triggers {
   }
 
   /** A start_run firing drive found room for: its run started, or it handed to the launch hook's host, on the target as it
-   *  is now (an edit during the overlap check may have made it a message, sent instead). */
+   *  is now (an edit during the overlap check may have made it a message, sent instead). On an API-only server with no
+   *  hook (hostOnly) it fails in HOOKLESS words instead. */
   private async roomFound(triggerId: string, firing: FiringRow): Promise<void> {
     const { key } = firing;
     if (this.closed) return;
@@ -1193,6 +1210,8 @@ export class Triggers {
     if (!now) return;
     if (now.target.kind === "message_run") return void (await this.send(now, firing));
     if (this.deps.launchHook) return void (await this.handed(now, firing, this.deps.launchHook));
+    // An API-only server's runs are its backend's: with no hook to hand the firing to, it fails, never started here.
+    if (this.deps.hostOnly) return void (await this.answered(triggerId, key, new ApiError("unsupported_here", HOOKLESS)));
     let started: { run_id: string };
     try {
       const attrs = firing.attrs as Record<string, string> | null | undefined;

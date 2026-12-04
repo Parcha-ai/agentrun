@@ -6,7 +6,7 @@ import { decideFetch, type FetchAnswer, judgePart } from "./decide/fetch.js";
 import { guardPage, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
 import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, type StepOptions } from "./decide/record.js";
 import { type DecidePolicy, policyOf, siftSearch } from "./decide/search.js";
-import { missesOf, pageKey, type Pages, type Readers, sharedRead, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
+import { type Admit, missesOf, pageKey, type Pages, type Readers, sharedRead, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
 import { chargedSaid, type Fee, type Pay, unmetered, unsentOf } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
 import { askedUrl, type Page, type Part, partProblem } from "./page.js";
@@ -46,6 +46,10 @@ export type Receipt = {
 export type WebConfig = {
   order: { search: readonly SearchProvider[]; fetch: readonly FetchProvider[] };
   keys?: Partial<Record<KeyedProvider, string>>;
+  /** The keyed providers whose key in `keys` is the run owner's own, billed by the provider to that account, never the
+   *  host's (Firecrawl alone takes one): each request is booked through `pay` at $0, its receipt line saying the credits
+   *  the provider reported, and is never fitted smaller to a cap. A key the host holds is left out, and priced. */
+  ownerPaid?: readonly "firecrawl"[];
   settings?: ProviderSettings;
   native?: NativeSearch;
   guard?: Guard;
@@ -54,15 +58,17 @@ export type WebConfig = {
   send?: Partial<Record<ProviderId, typeof fetch>>;
   words?: Words;
   now?: () => number;
-  bounds?: SearchBounds & { checkMs?: number; decideMs?: number };
+  bounds?: SearchBounds & { checkMs?: number; decideMs?: number; admitMs?: number };
   log?: WebLog;
   /** Holds known before the Web is made (Hold): each holds its breaker from the start, the Web's and a call's own alike;
    *  one already over holds nothing. */
   holds?: readonly Hold[];
   /** Given each limit a breaker reads that leaves it holding (Hold): the tool's, or its key's. */
   onHold?: (hold: Hold) => void;
-  /** Sifts each search's results and judges each fetched part; none: nothing is sifted, as before the step. */
-  decider?: WebDecider;
+  /** Sifts each search's results and judges each fetched part; none: nothing is sifted, as before the step. A function is
+   *  asked at each call for the decider that call uses, or none (that call is not sifted, as with no decider): a host
+   *  whose decider can run only once something arrives later (a run's own key) keeps one Web, its pages and holds. */
+  decider?: WebDecider | (() => WebDecider | undefined);
   /** How a search's results reach the model once the decider has scored them ("drop" by default); checked when the
    *  web is made. */
   policy?: DecidePolicy;
@@ -71,6 +77,10 @@ export type WebConfig = {
   pageGuard?: boolean;
   /** The agent calling the web tools, as far as the run knows it: told to a provider that takes it (Parallel's search). */
   client?: WebClient;
+  /** Asked with its host and URL before a fetch reads a page the run's pages do not hold (Admit): words refuse the read,
+   *  unsent, and the fetch answers a failed page saying them; the host's own limits (a budget of new pages from one host,
+   *  what its robots.txt allows) are the caller's. None: every read is admitted. */
+  admit?: Admit;
 };
 /** `n`: how many results, where the search asked names none. `breakers`: the search breakers this call reads and trips
  *  (default the Web's own). `keyLimits`: where a quota of a provider's whole key goes (search.ts Failure.covers): the
@@ -171,8 +181,15 @@ export function createWeb(config: WebConfig): Web {
   const policy = policyOf(config.policy);
   if (config.pageGuard !== undefined && typeof config.pageGuard !== "boolean") throw new TypeError(`pageGuard must be true or false (it was ${kindOf(config.pageGuard)})`);
   if (config.pageGuard && !config.decider) throw new TypeError("pageGuard needs a decider: the page guard asks the run's decider about each page");
-  // The decider as this Web asks it: held for the Web's life once it refuses its key or its account.
-  const held = config.decider ? heldOnRefusal(config.decider) : undefined;
+  // The decider as this Web asks it now: each one held for the Web's life once it refuses its key or its account.
+  const watchedDeciders = new WeakMap<WebDecider, WebDecider>();
+  const deciderNow = (): WebDecider | undefined => {
+    const decider = typeof config.decider === "function" ? config.decider() : config.decider;
+    if (!decider) return undefined;
+    let held = watchedDeciders.get(decider);
+    if (!held) watchedDeciders.set(decider, (held = heldOnRefusal(decider)));
+    return held;
+  };
   /** The page guard's verdict on each read the run's pages hold, kept with the read: it goes when the page is evicted,
    *  and a page read again is asked about again, as is one whose guard failed. */
   const pageVerdicts = new WeakMap<WebRead, SharedGuard>();
@@ -191,7 +208,7 @@ export function createWeb(config: WebConfig): Web {
     return shared.wait(step.signal);
   };
   /** A receipt's `unsifted`, only in a run with a classifier. */
-  const unsifted = (text: () => string) => (config.decider ? { unsifted: text() } : {});
+  const unsifted = (text: () => string) => (deciderNow() ? { unsifted: text() } : {});
   const runBreakers = breakers(now);
   const fetchBreakers = breakers(now);
   // Each provider's own across both tools: a quota of the whole key holds web_search and web_fetch alike.
@@ -261,8 +278,10 @@ export function createWeb(config: WebConfig): Web {
       const endpoint = config.endpoints?.[id];
       const send = config.send?.[id];
       const settings = (config.settings as Partial<Record<string, unknown>> | undefined)?.[id];
+      const ownerPaid = key !== undefined && (config.ownerPaid as readonly string[] | undefined)?.includes(id) === true;
       run = providerOf(id).make({
         ...(key === undefined ? {} : { key }),
+        ...(ownerPaid ? { ownerPaid: true as const } : {}),
         ...(endpoint ? { endpoint } : {}),
         ...(send ? { send } : {}),
         ...(settings === undefined ? {} : { settings }),
@@ -306,6 +325,7 @@ export function createWeb(config: WebConfig): Web {
         : !order.length ? { error: "web_search has no provider to ask" }
         : await feesOfCall.run(lines, () => searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => runOf(id).search!(ask, deadline, signal, bounds, session ? { session } : undefined) })), breakerOf, signal, searchMs, tries));
       // Sifted before it is fitted, so the fit sees only the kept results; fitSearch keeps every other field.
+      const held = deciderNow();
       const sifted = held ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(config.pay ?? unmetered, lines), policy }) : { answer: found, classifier: "off" as const };
       const answer: Search & Sift = fitSearch(sifted.answer);
       const { classifier } = sifted;
@@ -329,6 +349,7 @@ export function createWeb(config: WebConfig): Web {
       const problem = partProblem({ offset, maxChars });
       if (problem) {
         const refused: Page = { ok: false, url: named, status: 0, title: "", text: "", links: [], error: problem };
+        const held = deciderNow();
         const classifier = held ? (await judgePart(held, asked, refused, {})).classifier : "off";
         return { answer: refused, receipt: { op: "fetch", asked: named, provider: null, tries, classifier, ...unjudged, out: outOf(webFetchText(refused)), cost: { usd: 0, lines }, ...unsifted(() => webFetchText(refused)) } };
       }
@@ -345,12 +366,14 @@ export function createWeb(config: WebConfig): Web {
           ...(config.guard ? { guard: config.guard } : {}),
           ...(config.bounds?.checkMs === undefined ? {} : { checkMs: config.bounds.checkMs }),
           ...(config.log ? { log: config.log } : {}),
+          ...(config.admit ? { admit: config.admit } : {}),
+          ...(config.bounds?.admitMs === undefined ? {} : { admitMs: config.bounds.admitMs }),
           tries,
         }),
       );
       const part = webPart(whole, { ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }) });
       const provider = part.ok && part.via !== "stopped" && part.via !== "none" ? part.via : null;
-      const decider = held;
+      const decider = deciderNow();
       const guard = config.pageGuard && decider && whole.ok ? (options: StepOptions) => guardOf(decider, asked, whole, options) : undefined;
       const decided = await decideFetch(decider, asked, whole, part, { task, objective: typeof objective === "string" && objective.trim() ? objective : lookingFor, ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }), signal, ms: config.bounds?.decideMs, pay: config.pay ?? unmetered, lines, guard });
       // What the objective found names each provider asked ahead that gave no page, as the part does.

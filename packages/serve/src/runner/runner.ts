@@ -23,18 +23,21 @@ import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, PlatformEnded, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { FrameTooLarge } from "./run-channel.js";
+import type { EndableRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { FINAL_STATES, type Fenced, RunFinal, type RunPatch, type RunState } from "../store/store.js";
+import { FINAL_STATES, type Fenced, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
+import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
-import { cutDeep, heldRedactor, processSecretRedactor, type Redact } from "./redact.js";
+import { cutDeep, heldRedactor, mustSeed, processSecretRedactor, type Redact } from "./redact.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
+import { type StepFields, stepNow, stepSpan } from "../step-marks.js";
 
 /** Tries of the re-read after a claim or release commit was answered Unanswered (the commit may have landed). */
 const UNKNOWN_READS = 5;
@@ -98,9 +101,15 @@ export const runnerName = (): string => `${hostname()}:${process.pid}:${randomUU
 
 /** A failed end's code when the claim was refused for good before any loop started (loop-contract's ClaimRefused). */
 const CLAIM_REFUSED = "claim-refused";
-/** A failed end's code when the run's records no longer cross the channel to its process (run-channel's FrameTooLarge):
- *  every try reads the same records, so none can go on. */
+/** A failed end's code when a record of the run does not cross the channel to its process (run-channel's FrameTooLarge:
+ *  its journal is read in pages that fit, so it is one record larger than a frame): every try reads the same record, so
+ *  none can go on. */
 const TOO_LARGE = "frame-too-large";
+/** The failed ends no resume can mend: a parked run that ends with one of these fails, never tries again. */
+/** A failed end's code when the runner ended the run for the machine's cause (PlatformEnded: memory-pressure.ts
+ *  memoryEnder): a resume would start the run the runner just ended. */
+const PLATFORM_ENDED = "platform-ended";
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, PLATFORM_ENDED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -118,6 +127,13 @@ class EndNotWithdrawn extends Error {
   }
 }
 
+/** What a census line says of why a count failed: the error's code or name, never its message, which may name a file of
+ *  the run's. */
+const causeOf = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : error instanceof Error ? error.name : "unknown";
+};
+
 /** The first wait after a stopped end that withdraws a call is refused; each later one doubles (RunnerOptions). */
 export const END_RETRY_BACKOFF_MS = 5_000;
 /** The command rows a row that cannot be delivered yet does not hold back (runner.ts deliver), beside a stop and a cancel:
@@ -131,6 +147,35 @@ export const END_RETRY_AT_CAP = 11;
 /** The most a run's end waits for its census (RunnerOptions.census): 60 s, for up to CENSUS_BYTES_MAX (64 MiB) read
  *  over the run's Workspace (an Archil disk's included). Past it the end goes on without one. */
 export const CENSUS_MS = 60_000;
+
+/** How many times in a row a run's turn may lose its runner before the next claim ends it failed (RunnerOptions
+ *  maxLostRunners). Three: one lost runner is a crash, two a coincidence; a third on the same turn is the turn. */
+export const MAX_LOST_RUNNERS = 3;
+/** The reads of a batch's lost runners (lostRunnersOf) before its lost claims are left unread, and the wait before the
+ *  first retry (doubled after each). */
+export const LOST_READS = 3;
+const LOST_READ_BACKOFF_MS = 200;
+
+/** How many claims in a row, ending with `claim`'s own (run_attempts rows by epoch), took `claim`'s turn over from a
+ *  runner that was lost: cause `crash` (its runner died) or `lease_lapse` (it could not renew). A cut it handed back
+ *  (`drain`, a deploy; `retry`) ends the count, as does another turn. 0 for a claim with no turn (a store keeping no
+ *  rows) or no row of its own. */
+export function lostInARow(rows: readonly RunAttemptRow[], claim: Pick<Claim, "epoch" | "turn">): number {
+  if (claim.turn === undefined) return 0;
+  const upTo = rows.filter((row) => row.epoch <= claim.epoch).sort((a, b) => a.epoch - b.epoch);
+  if (upTo.at(-1)?.epoch !== claim.epoch) return 0;
+  let lost = 0;
+  for (let i = upTo.length - 1; i >= 0; i--) {
+    const row = upTo[i]!;
+    if (row.turn !== claim.turn || (row.cause !== "crash" && row.cause !== "lease_lapse")) break;
+    lost += 1;
+  }
+  return lost;
+}
+
+/** The failed run's summary when its turn lost its runner `lost` times in a row (lostInARow). */
+export const lostTooOftenWords = (lost: number): string =>
+  `This run's turn lost its runner ${lost} times in a row (each runner stopped, or could not renew its hold, while working it), so it was not resumed again: something in the turn may take a runner down, such as running out of memory. Start the run again to retry.`;
 
 export interface RunnerOptions {
   store: RunnerStore;
@@ -179,6 +224,9 @@ export interface RunnerOptions {
    *  run's own process drained on the server's stop) before it stops the rest for a shutdown, to resume. Its commands
    *  still reach it meanwhile (a person's stop ends it at once). Default 0: every loop stopped at once. */
   drainMs?: number;
+  /** How many times in a row a run's turn may lose its runner before the claim that takes it over next ends it failed
+   *  instead of resuming it (lostInARow; default MAX_LOST_RUNNERS; 0: never). */
+  maxLostRunners?: number;
   /** A computer provider's own cleanup bound (its cleanupMs; default the providers' RECOVER_MS): each loop waits that and
    *  a margin for its tool hosts to let its run go (releaseBoundMs), and close() gives the loops' stop that long. */
   cleanupMs?: number;
@@ -197,8 +245,11 @@ export interface RunnerOptions {
    *  (run-census.ts; RunPatch.census): made just before each final patch this runner writes, while the run's launch
    *  still holds them, and undefined for a run that holds none. One not made within censusMs, or that fails, is left
    *  out, said as an error event (step "census", the run's id and why): the end then writes the marker "unscanned", and
-   *  the run's files are withheld from a cut read after it. Absent: no census (every such end writes the marker). */
-  census?: (runId: string) => Promise<RunPatch["census"] | undefined>;
+   *  the run's files are withheld from a cut read after it. Absent: no census (every such end writes the marker).
+   *  `watch` (run-census.ts CensusWatch) is filled as it goes: its tally (each census line's counts), the recoverable
+   *  marker the end writes in place of the bare one when none comes in time, and `retry`, which the runner runs once in
+   *  the background after that end (censusRetry). */
+  census?: (runId: string, watch: CensusWatch) => Promise<RunPatch["census"] | undefined>;
   /** The most a run's end waits for its census. Default CENSUS_MS. */
   censusMs?: number;
   /** A refused stopped end that withdraws a call (endRefused): the first wait, its cap, and the tries at the cap before
@@ -230,6 +281,13 @@ export interface RunnerOptions {
    *  the server reads it (presence.ts runnersRefused); a throw is said as an error and that poll claims nothing. Absent:
    *  always. */
   claimGate?: (fresh: boolean) => Promise<string | undefined>;
+  /** Whether this runner may claim now, for a while only: undefined while it may, else why not (runner/main.ts: its
+   *  container near its memory limit, memory-pressure.ts memoryGate). Asked as claimGate is, before it. While it answers,
+   *  the runner claims nothing and says why once at each change (a `pausing` event), but its presence row stays as it is:
+   *  a pause is no refusal, so the server neither refuses a launch nor fails the runs queued (presence.ts runnersRefused),
+   *  and messages to the runs it holds go on. The runs queued wait for a runner with room, this one once it has some. A
+   *  throw is said as an error and that poll claims nothing. Absent: never. */
+  claimPause?: (fresh: boolean) => Promise<string | undefined>;
   /** For tests: the claim deadline's clock (the deadline a claim not renewed in time is lost at, and the time its claimed
    *  until is reckoned from). Default: the real one. Nothing else in the runner reads it. */
   clock?: BoundTimer & { now(): number };
@@ -268,13 +326,31 @@ export type RunnerEvent =
   | { type: "refused"; runId: string; commandId: number; reason: string }
   /** The runner stopped claiming (`reason`, its claimGate's words) or claims again (null): said once at each change. */
   | { type: "refusing"; reason: string | null }
+  /** The runner stopped claiming for a while (`reason`, its claimPause's words) or claims again (null): said once at each
+   *  change. Not on its presence row. */
+  | { type: "pausing"; reason: string | null }
   /** A learning child (a check's replay run, an audit's shadow run) held at its deadline: its cancel is written. */
   | { type: "learning-deadline"; runId: string }
+  /** A claim that took over a turn which had lost its runner `lost` times in a row (lostInARow): the run ended failed,
+   *  its loop never started. */
+  | { type: "lost-too-often"; runId: string; epoch: number; lost: number }
   /** A run's end made no census (RunnerOptions.census failed, or none came within censusMs): its end writes "unscanned",
    *  and the run's files are withheld from a cut read after it. `cause`: the error's code or name, or "timeout". Said
    *  beside the error event (step "census"), as its metric line (runner-metrics.ts): a runner whose every end fails it
    *  withholds every run's files. */
-  | { type: "census-failed"; runId: string; cause: string }
+  | { type: "census-failed"; runId: string; cause: string; ms: number; files: number; bytes: number }
+  /** A census made: at a run's end, or (`retry`) by the one retry after an end that made none, written in the marker's
+   *  place. `ms` its time, `files` and `bytes` what it read, `capped` when a cap cut the walk short (run-census.ts
+   *  CensusTally). */
+  | { type: "census"; runId: string; ms: number; files: number; bytes: number; capped: boolean; retry?: true }
+  /** The one retry after an end that made no census made none either, or could not write it (`cause`: "timeout", an
+   *  error's code or name, or "moved": the launch's census is no longer the marker it was made for). The run's files stay
+   *  withheld until an operator's `agentrun-serve recensus` or a continued run's next end counts them. */
+  | { type: "census-retry-failed"; runId: string; cause: string; ms: number; files: number; bytes: number }
+  /** One of a run's step marks (step-marks.ts) the runner itself says: `runner.wake`, it heard the run queued in this
+   *  process; `runner.claim`, its claim of the run answered (`ms` from its poll's start); `runner.claim.reads`, the
+   *  reads between the claim and the run's loop start. Said as its line (runner-metrics.ts metricLine). */
+  | { type: "step"; runId: string; step: string; ms: number; at: number; fields?: StepFields }
   | { type: "error"; runId?: string; step: string; message: string };
 
 /** Why a runner handed a run back, still running, for another claim: `drain`, its close stopped the run's loop after the
@@ -293,6 +369,10 @@ export interface Runner {
   readonly incarnation?: string;
   /** The claims this runner holds and has not lost. */
   held(): Claim[];
+  /** The runs it holds that it may end for its machine's memory (memory-pressure.ts memoryEnder): each held run, not lost,
+   *  stopping or ending, whose loop knows its own processes (Loop.processes). A run's `end` resolves once its end is done, its
+   *  processes gone: true when it ended for the machine's cause, false when it ended on its own terms first. */
+  endable(): EndableRun[];
   /** Stops claiming, lets each held run go on to its own end for up to drainMs, then stops every loop left where it can
    *  resume, flushes and releases their runs. `loopsStopping`: told once, RUNNER_RENEWALS_SERVED_MS into the close or
    *  once the drain is over and every loop left has been told to stop, whichever comes first, with the end of a whole
@@ -331,6 +411,10 @@ interface Held {
   handingBack?: Promise<void>;
   /** start() has returned: the run's end (its sweep, flush and release) is under way. A Fenced answer now is no lost claim. */
   ending: boolean;
+  /** Its start threw PlatformEnded (the runner killed its processes for its machine's memory, endable) and its end was
+   *  written: `failed` in the cause's words, or `stopped`/`cancelled` for a person's stop or cancel that was waiting.
+   *  Unset when it ended on its own terms. */
+  platformEnded?: "failed" | "stopped" | "cancelled";
   /** The write that ends the run has landed (the loop's own end commit, or the runner's end of it): the claim is spent,
    *  and renewed no more. Until then an ending claim is still renewed, while its end waits (its census, censusMs). */
   landed: boolean;
@@ -362,8 +446,11 @@ interface Held {
   overdue?: boolean;
 }
 
-/** A claim that only ends its run, with no loop (endRetried): renewed with the held claims until its end lands. */
-type EndOnly = { claim: Claim; landed: boolean; renewing: boolean };
+/** A claim that only ends its run, with no loop (endRetried), or one a batch claimed and its loop has not taken up yet
+ *  (claimMore's `waiting`): renewed with the held claims until its end lands, or until it is taken up. A renew's answer
+ *  is kept for the one taken up: `renewedAt`, when that renew was asked, and `claim`, the renewed lease; `fenced`, the
+ *  claim was lost meanwhile. */
+type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean };
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 /** The run states a run patch makes final: a commit that lands one is the run's end, and its release. */
@@ -387,6 +474,7 @@ export function startRunner(options: RunnerOptions): Runner {
     unknownBackoffMs = 200,
     endWaitMs = 5_000,
     drainMs = 0,
+    maxLostRunners = MAX_LOST_RUNNERS,
     cleanupMs,
     releaseMarginMs = RELEASE_MARGIN_MS,
     memory,
@@ -437,6 +525,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // A listener's throw is its own.
     }
   };
+  /** Run `runId`'s step `step`, begun at `startedAt` (stepNow()) and ended now (step-marks.ts). */
+  const stepped = (runId: string, step: string, startedAt: number, fields?: StepFields) => emit({ type: "step", runId, step, ...stepSpan(startedAt), ...(fields ? { fields } : {}) });
   /** Each run's start line in flight, so its end line (announceEnd) never comes before it. */
   const startLines = new Map<string, Promise<void>>();
   /** A run's start, said once: only its first claim (from queued) says it, so a claim taken over after a lost one, or a
@@ -473,7 +563,8 @@ export function startRunner(options: RunnerOptions): Runner {
   /** A lost claim's loop that had not settled when its run was claimed again (its place in `runs` taken by the new one):
    *  still counted against `loops` until it settles, so a loop that ignores its stop never lets the runner hold more. */
   const replaced = new Set<Held>();
-  /** The refused stopped ends this runner is trying again (endRetried): close() waits for them. */
+  /** The ends this runner writes with no loop (endRetried, endLost): close() waits for them, and each holds one of `loops`
+   *  until it settles, as its reads and scans (what the run spent, its files) are work a claimed run would also do. */
   const endings = new Set<Promise<void>>();
   /** The claims those ends hold, renewed (renewAll) until each end lands. */
   const endOnly = new Set<EndOnly>();
@@ -495,28 +586,79 @@ export function startRunner(options: RunnerOptions): Runner {
    *  never its message, which may name a file of the run's. */
   const censusFor = async (runId: string): Promise<Pick<RunPatch, "census">> => {
     if (!census) return {};
+    const watch: CensusWatch = { files: 0, bytes: 0, capped: false };
+    const began = performance.now();
+    const counting = census(runId, watch);
+    const { made, cause } = await within(counting, censusMs);
+    const ms = Math.round(performance.now() - began);
+    if (made && !watch.refused) {
+      emit({ type: "census", runId, ms, files: watch.files, bytes: watch.bytes, capped: watch.capped });
+      return { census: made };
+    }
+    // No count could be made (run-census.ts countBase): an earlier end left the bare marker, or a marker of values this
+    // launch doesn't hold. The end writes the marker it answered (or the bare one), and no retry can do better.
+    const why = watch.refused !== undefined ? `no census can be made (${watch.refused})` : cause === "timeout" ? `none within ${censusMs} ms` : cause !== undefined ? `it failed (${cause})` : undefined;
+    if (why === undefined) return {};
+    emit({ type: "error", runId, step: "census", message: `${why}: the end writes "unscanned", and the run's files are withheld from a cut read after it` });
+    emit({ type: "census-failed", runId, cause: watch.refused ?? cause ?? "unknown", ms, files: watch.files, bytes: watch.bytes });
+    if (watch.refused !== undefined) return made ? { census: made } : {};
+    if (!watch.marker) return {};
+    if (cause === "timeout") censusRetry(runId, watch.marker, () => counting, watch);
+    else if (watch.retry) {
+      const tally: CensusTally = { files: 0, bytes: 0, capped: false };
+      const again = watch.retry;
+      censusRetry(runId, watch.marker, () => again(tally), tally);
+    }
+    return { census: watch.marker };
+  };
+
+  /** `counting`'s answer within `ms`, or none: `cause` "timeout" past it, or the error's code or name when it fails (never
+   *  its message, which may name a file of the run's). The count itself is left to go on. */
+  const within = async <T>(counting: Promise<T>, ms: number): Promise<{ made?: T; cause?: string }> => {
     let stop = () => {};
-    let why: string | undefined;
-    let cause = "timeout";
-    const late = new Promise<undefined>((resolve) => {
-      const timer = setTimeout(() => {
-        why = `none within ${censusMs} ms`;
-        resolve(undefined);
-      }, censusMs);
+    const late = new Promise<{ cause: string }>((resolve) => {
+      const timer = setTimeout(() => resolve({ cause: "timeout" }), ms);
       stop = () => clearTimeout(timer);
     });
-    const failed = (error: unknown): undefined => {
-      const code = (error as { code?: unknown } | null)?.code;
-      cause = typeof code === "string" ? code : error instanceof Error ? error.name : "unknown";
-      why = `it failed (${cause})`;
-      return undefined;
-    };
-    const made = await Promise.race([census(runId).catch(failed), late]).finally(() => stop());
-    if (!made && why !== undefined) {
-      emit({ type: "error", runId, step: "census", message: `${why}: the end writes "unscanned", and the run's files are withheld from a cut read after it` });
-      emit({ type: "census-failed", runId, cause });
-    }
-    return made ? { census: made } : {};
+    return Promise.race([counting.then((made) => ({ made }), (error: unknown) => ({ cause: causeOf(error) })), late]).finally(() => stop());
+  };
+
+  /** The runs whose one census retry is under way: never two for a run. */
+  const censusRetries = new Set<string>();
+
+  /**
+   * The one retry after run `runId`'s end wrote `marker` (run-census.ts CensusMarker) with no census, in the background,
+   * with its own censusMs. `count`: the end's count still going when it ran out of time (no second walk over the same
+   * files), else the same count again when the end's failed; `tally` fills as it reads. Its census is written in the
+   * marker's place (store.runs.recensus) only while the launch still holds that marker and no sealed secrets: until the
+   * end lands (the launch still holds `marker.sealed`) it tries again every 200 ms within its time; a message that seals
+   * secrets again, or any later census, leaves it nothing to write. Said as a census line (`retry`), or as
+   * census-retry-failed. The values it counts with are in this process alone, opened before the end erased them.
+   */
+  const censusRetry = (runId: string, marker: NonNullable<RunPatch["census"]>, count: () => Promise<RunPatch["census"] | undefined>, tally: CensusTally): void => {
+    if (!store.runs.recensus || censusRetries.has(runId) || closed || killed) return;
+    const recensus = store.runs.recensus;
+    censusRetries.add(runId);
+    const began = performance.now();
+    const deadline = began + censusMs;
+    const failed = (cause: string) => emit({ type: "census-retry-failed", runId, cause, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes });
+    void (async () => {
+      const { made, cause } = await within(count(), censusMs);
+      if (!made) return failed(cause ?? "empty");
+      for (;;) {
+        if (closed || killed) return failed("closed");
+        const wrote = await recensus(runId, made.json, marker);
+        if (wrote === "written") {
+          emit({ type: "census", runId, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes, capped: tally.capped, retry: true });
+          return;
+        }
+        if (wrote === "moved") return failed("moved");
+        if (performance.now() + 200 > deadline) return failed("timeout");
+        await new Promise((resolve) => setTimeout(resolve, 200).unref());
+      }
+    })()
+      .catch((error: unknown) => failed(causeOf(error)))
+      .finally(() => censusRetries.delete(runId));
   };
 
   /** The run's journal with this runner's fence on its one write: after the claim is lost, commit throws ClaimLost. A
@@ -718,6 +860,15 @@ export function startRunner(options: RunnerOptions): Runner {
         else {
           held.claim = result as Claim;
           armDeadline(held, deadlineOf(held.claim, sentAt));
+        }
+      });
+      // An end-only claim is never lost here (see above); its answer is kept for a batch claim its loop takes up later.
+      results.slice(due.length).forEach((result, i) => {
+        const only = ends[i]!;
+        if (isFenced(result)) only.fenced = true;
+        else {
+          only.claim = result as Claim;
+          only.renewedAt = sentAt;
         }
       });
     } catch (error) {
@@ -1020,6 +1171,72 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  /** How many runners in a row the turn of each lost claim in a batch lost (lostInARow), read for the whole batch in one
+   *  store call (runAttempts.forRuns) while the batch is renewed (claimMore's `waiting`): a read per claim, in turn, would
+   *  hold the batch's later claims past their lease. A failed read is tried again (LOST_READS in all); a claim still
+   *  unread after that is "unread", and is never started: its turn may be one that takes runners down. */
+  const lostRunnersOf = async (claims: readonly Claim[]): Promise<Map<string, number | "unread">> => {
+    const out = new Map<string, number | "unread">();
+    const attempts = store.runAttempts;
+    const lost = claims.filter((claim) => claim.lost && !liveHold(runs.get(claim.runId)));
+    if (maxLostRunners <= 0 || !attempts?.forRuns || lost.length === 0) return out;
+    for (let read = 1; ; read++) {
+      try {
+        const rows = await attempts.forRuns(lost.map((claim) => claim.runId));
+        for (const claim of lost) out.set(claim.runId, lostInARow(rows.get(claim.runId) ?? [], claim));
+        return out;
+      } catch (error) {
+        if (read >= LOST_READS || closed || killed) {
+          for (const claim of lost) {
+            emit({ type: "error", runId: claim.runId, step: "lost runners", message: message(error) });
+            out.set(claim.runId, "unread");
+          }
+          return out;
+        }
+        emit({ type: "error", step: "lost runners", message: message(error) });
+        await new Promise<void>((resolve) => setTimeout(resolve, LOST_READ_BACKOFF_MS * 2 ** (read - 1)));
+      }
+    }
+  };
+
+  /** A claim of a turn that lost its runner `lost` times in a row (lostInARow): it only ends the run failed, with no loop,
+   *  renewed with the held claims (renewAll) while its end waits for the run's census, its row keeping what its earlier
+ *  claims booked as its cost (bookedOf). Its end is said (announceEnd), so
+   *  what its earlier claims left (a computer, a browser session) is ended with it (runEnded). A failed write that does
+   *  not land gives nothing back: a release would leave the run running with no cut, and the next claim would start it as
+   *  a new turn. The claim lapses instead, and the runner that takes the run over next is one more lost runner, so it ends
+   *  the run again. */
+  /** Ends the run of `claim`, whose turn lost its runner `lost` times in a row, through lostEnded: said once, for its
+   *  metric line, and kept among the endings a close waits on. */
+  const endLost = (claim: Claim, lost: number) => {
+    emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
+    const key = `${claim.runId}:${claim.epoch}`;
+    endingClaims.add(key);
+    const ending = lostEnded(claim, lost);
+    endings.add(ending);
+    void ending.finally(() => {
+      endings.delete(ending);
+      endingClaims.delete(key);
+    });
+  };
+
+  const lostEnded = async (claim: Claim, lost: number) => {
+    const only: EndOnly = { claim, landed: false, renewing: false };
+    endOnly.add(only);
+    try {
+      // What its earlier claims spent, as their journal booked it (bookedOf): the failed row keeps it as the run's cost.
+      const cost = await bookedOf(claim);
+      await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...cost, ...(await censusFor(claim.runId)) });
+      only.landed = true;
+      await store.flush();
+      await announceEnd(claim);
+    } catch (error) {
+      emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "lost runners (fenced)" : "lost runners", message: message(error) });
+    } finally {
+      endOnly.delete(only);
+    }
+  };
+
   const finish = async (held: Held, end: LoopEnd, threw: boolean) => {
     // Whether the runner asked the loop to stop before it ended (only stopLoop sets this).
     const stoppedBefore = held.stopping;
@@ -1054,16 +1271,21 @@ export function startRunner(options: RunnerOptions): Runner {
       // A claim refused for good (CLAIM_REFUSED), or a run whose records no longer cross to its process (TOO_LARGE), is no
       // resume to try again: it fails the run below, parked or not, and the row that woke it (an approval already answered
       // 204) is refused as a failed run's, never left to wait.
-      if (threw && end.state === "failed" && claim.from === "parked" && end.error.code !== CLAIM_REFUSED && end.error.code !== TOO_LARGE) return await resumeFailed(held, end.error.message);
+      if (threw && end.state === "failed" && claim.from === "parked" && !FOR_GOOD.has(end.error.code)) return await resumeFailed(held, end.error.message);
       if (threw && end.state === "failed") {
         // A loop that failed with no end written: a person's stop waiting now is the run's end (stopped, its row taken),
         // never refused as a failed run's; else the run ends failed with why. Either way its end is in the journal.
         const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
+        // Ended for the platform's cause once that end is written; a person's stop or cancel waiting ends it as theirs,
+        // and says so.
+        const platform = end.error.code === PLATFORM_ENDED;
         if (stop) {
           if (!(await endStopped(claim, stop, landed))) return;
           end = { state: "stopped" };
+          if (platform) held.platformEnded = stop.kind === "cancel" ? "cancelled" : "stopped";
         } else {
           await endRun(claim, { state: "failed", summary: end.error.message }, [], "withdrawn", landed);
+          if (platform) held.platformEnded = "failed";
         }
       }
       if (end.state === "ended" || end.state === "stopped" || end.state === "failed") {
@@ -1259,14 +1481,17 @@ export function startRunner(options: RunnerOptions): Runner {
       try {
         // A claim lost, or stopped by the runner's close, while it waited starts nothing: its process would take the run's
         // folders back from under whoever holds the run now. Its end is a stopped loop's, with nothing written.
+        // A runner that holds secrets its redactor cuts none of (each shorter than MIN_SECRET) runs no claim: refused for
+        // good, in words (redact.ts mustSeed). A claim's spec checks again once it has opened the claim's own (holdClaimed).
+        if (!(settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed))) mustSeed(redact);
         end = settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed) ? { state: "interrupted" } : await loop.start(claim);
       } catch (error) {
         threw = true;
         // A claim refused before any loop could start (the dispatch's ClaimRefused: a harness this host never holds) is
         // for good: the run fails in its words, whatever woke it.
         end = error instanceof FrameTooLarge
-          ? { state: "failed", error: { code: TOO_LARGE, message: `the run's records no longer fit the channel to its process (${error.message}), so it cannot go on` } }
-          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : "loop-threw", message: message(error) } };
+          ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
+          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : "loop-threw", message: message(error) } };
       }
       await finish(held, end, threw);
     })();
@@ -1353,8 +1578,14 @@ export function startRunner(options: RunnerOptions): Runner {
   const claimMore = async () => {
     if (polling || closed || killed) return;
     polling = true;
+    // Each claimed run's `runner.claim` step runs from here: the gate's read, then the claim's.
+    const polledAt = stepNow();
+    // The batch's claims not yet taken up by the loop below, renewed with the held ones (renewAll) as claims that only end
+    // their run are: the batch's reads before any loop starts (its commands, deadlines and lost runners) never let a later
+    // claim's lease run out before it starts.
+    const waiting = new Map<Claim, EndOnly>();
     try {
-      const free = loops - runs.size - replaced.size;
+      const free = loops - runs.size - replaced.size - endings.size;
       if (free <= 0) return;
       if (!(await gateOpen(false))) return;
       // By count alone, one store call claims the batch, each run at its own epoch + 1 (store.runs.claimMany): filling 300
@@ -1374,6 +1605,13 @@ export function startRunner(options: RunnerOptions): Runner {
         if (error instanceof Unanswered) await giveBackUnknown([]);
         throw error;
       }
+      for (const claim of claims) stepped(claim.runId, "runner.claim", polledAt, { from: claim.from, epoch: claim.epoch });
+      for (const claim of claims) {
+        const only: EndOnly = { claim, landed: false, renewing: false };
+        waiting.set(claim, only);
+        endOnly.add(only);
+      }
+      const claimedAt = stepNow();
       // Asked again, fresh, before any loop starts on what this poll claimed: a run claimed as the gate's answer changed is
       // given back untouched (released at its epoch, as a closing runner gives back a batch), for a runner that can serve it.
       if (claims.length > 0 && !(await gateOpen(true))) {
@@ -1401,10 +1639,40 @@ export function startRunner(options: RunnerOptions): Runner {
       // its deadline on the learning clock only ends, cancelled as a person's cancel ends an unstarted run, so nothing of it
       // spends past the bound its run's caller was promised (learning_work.deadline_at).
       const deadlines = await learningDeadlinesOf(claims);
-      for (const claim of claims) {
+      const lostRunners = await lostRunnersOf(claims);
+      for (const claimed of claims) {
+        // Taken up here: from now on its hold, its ending or its release renews it, or nothing does. A renew while the
+        // batch was read moved its lease on: the claim is that renewed one, its deadline reckoned from that renew.
+        const only = waiting.get(claimed);
+        if (only) {
+          endOnly.delete(only);
+          waiting.delete(claimed);
+        }
+        const claim = only?.claim ?? claimed;
+        const leaseFrom = only?.renewedAt ?? sentAt;
+        if (only?.fenced) {
+          // Lost while the batch was read: another runner holds the run now, so nothing of it starts or is released here.
+          emit({ type: "error", runId: claim.runId, step: "claim", message: "claim lost before its loop started" });
+          continue;
+        }
+        // A turn that lost runners keeps its count of them (lostInARow) only while no claim of it is given back with nothing
+        // cut: a release starts the run's next claim on a new turn, its count at 0 again. So such a claim is never given
+        // back before its loop starts (a read that failed, a cancel not written): at maxLostRunners it ends the run as the
+        // guard below does; short of that it lapses, one more lost runner, as a claim whose count could not be read does.
+        const lost = lostRunners.get(claim.runId);
+        const keepsLost = (lost === "unread" || (typeof lost === "number" && lost > 0)) && !liveHold(runs.get(claim.runId));
+        const giveBack = async (said: boolean) => {
+          if (!keepsLost) {
+            await release(claim, {}).then(() => {
+              if (said) emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" });
+            }, () => {});
+            return;
+          }
+          if (typeof lost === "number" && lost >= maxLostRunners && !closed && !killed) endLost(claim, lost);
+        };
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
-          await release(claim, {}).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
+          await giveBack(true);
           continue;
         }
         const deadline = deadlines.get(claim.runId);
@@ -1417,12 +1685,12 @@ export function startRunner(options: RunnerOptions): Runner {
             return false;
           });
           if (!cancelled) {
-            await release(claim, {}).catch(() => {});
+            await giveBack(false);
             continue;
           }
           stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
           if (!stop) {
-            await release(claim, {}).catch(() => {});
+            await giveBack(false);
             continue;
           }
         }
@@ -1438,6 +1706,18 @@ export function startRunner(options: RunnerOptions): Runner {
           });
           continue;
         }
+        // A turn that lost its runner maxLostRunners times in a row (each died, or could not renew, while it held the
+        // run) is not resumed again: what in it takes a runner down (a turn that fills the runner's memory) would take
+        // this one down too, and every run held beside it. The run fails here, its loop never started, as a loop that
+        // could not be made fails below, so no runner claims it again.
+        // A claim whose lost runners could not be read is not started either, nor given back: a release would leave the run
+        // running with no cut, and the next claim would start it as a new turn. It lapses, and the runner that takes the
+        // run over next reads again, this claim one more lost runner.
+        if (lost === "unread" && !liveHold(runs.get(claim.runId))) continue;
+        if (typeof lost === "number" && !liveHold(runs.get(claim.runId)) && lost >= maxLostRunners && !closed && !killed) {
+          endLost(claim, lost);
+          continue;
+        }
         const before = runs.get(claim.runId);
         // A hold whose end landed holds nothing: that end commit released the run, and a message may have reopened it since.
         const holding = liveHold(before);
@@ -1447,6 +1727,7 @@ export function startRunner(options: RunnerOptions): Runner {
           await release(claim, {}).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
           continue;
         }
+        stepped(claim.runId, "runner.claim.reads", claimedAt);
         try {
           // An earlier hold of the run still settling (a lost claim's loop, or an end that landed before a reopen) keeps its
           // place until it settles, and this claim's loop starts only then: its process's cleanup of the run's folders
@@ -1455,7 +1736,7 @@ export function startRunner(options: RunnerOptions): Runner {
             replaced.add(before);
             void before.done.finally(() => replaced.delete(before));
           }
-          hold(claim, sentAt, weights.get(claim.runId) ?? 0, deadline, before?.done);
+          hold(claim, leaseFrom, weights.get(claim.runId) ?? 0, deadline, before?.done);
         } catch (error) {
           // The loop could not be made: the run fails here, so it is not claimed again and again.
           emit({ type: "error", runId: claim.runId, step: "create loop", message: message(error) });
@@ -1467,6 +1748,7 @@ export function startRunner(options: RunnerOptions): Runner {
     } catch (error) {
       emit({ type: "error", step: "poll", message: message(error) });
     } finally {
+      for (const only of waiting.values()) endOnly.delete(only);
       polling = false;
     }
   };
@@ -1509,7 +1791,34 @@ export function startRunner(options: RunnerOptions): Runner {
   let refusing: string | null = null;
   /** Whether this runner may claim now (claimGate), its presence row and its lines told at each change of answer. A gate
    *  that throws is said, and claims nothing this poll; its last answer stands. */
+  /** The claim pause's last answer (RunnerOptions.claimPause): null while it lets this runner claim. */
+  let pausing: string | null = null;
+  /** Whether the claim pause lets this runner claim now, its lines told at each change of answer; never its presence. */
+  const pauseOpen = async (fresh: boolean): Promise<boolean> => {
+    if (!options.claimPause) return true;
+    let words: string | undefined;
+    try {
+      words = await options.claimPause(fresh);
+    } catch (error) {
+      emit({ type: "error", step: "claim pause", message: message(error) });
+      return false;
+    }
+    const now = words ?? null;
+    if (now !== pausing) {
+      pausing = now;
+      emit({ type: "pausing", reason: now });
+    }
+    return now === null;
+  };
+  /** Whether this runner may claim now: the claim pause lets it (pauseOpen) and its claim gate does. The gate is asked
+   *  during a pause too, so a refusal whose cause cleared (its disk settings saved) leaves its presence row then, not
+   *  once the pause ends. */
   const gateOpen = async (fresh: boolean): Promise<boolean> => {
+    const unpaused = await pauseOpen(fresh);
+    return (await refusalOpen(fresh)) && unpaused;
+  };
+  /** Whether the claim gate lets this runner claim now, its presence row and its lines told at each change of answer. */
+  const refusalOpen = async (fresh: boolean): Promise<boolean> => {
     if (!options.claimGate) return true;
     let words: string | undefined;
     try {
@@ -1618,7 +1927,10 @@ export function startRunner(options: RunnerOptions): Runner {
   // now, not at the next poll. A delivery already in flight marks the run, and one more delivery follows its end, so a row
   // written mid-delivery is never left to the next poll.
   unwatchCommands = store.watchCommands(({ runId, what }) => {
-    if (what === "queued") return claimNow();
+    if (what === "queued") {
+      stepped(runId, "runner.wake", stepNow());
+      return claimNow();
+    }
     if (what !== "written" || !delivering()) return;
     const held = runs.get(runId);
     if (held === undefined) return;
@@ -1677,6 +1989,18 @@ export function startRunner(options: RunnerOptions): Runner {
     name,
     ...(incarnation ? { incarnation } : {}),
     held: () => [...runs.values()].filter((held) => !held.fence.lost && !held.ending).map((held) => held.claim),
+    endable: () =>
+      [...runs.values()]
+        .filter((held) => !held.fence.lost && !held.ending && !held.stopping && held.loop.processes && held.loop.endFor)
+        .map((held) => ({
+          runId: held.claim.runId,
+          processes: () => held.loop.processes!(),
+          end: async (cause: string) => {
+            await held.loop.endFor!(cause);
+            await held.done;
+            return held.platformEnded ?? false;
+          },
+        })),
     async close(loopsStopping?: (by: number) => void) {
       if (closed || killed) return;
       closed = true;

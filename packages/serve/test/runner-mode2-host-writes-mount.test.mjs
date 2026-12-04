@@ -1,12 +1,13 @@
 // A Mode 2 run whose computer mounts the run's folder: the mount holds the disk's write delegation, so a put over the
 // disk's file API is refused (409) until the computer lets it go. What the run's non-hand tools write in the run's files
 // (web_save's download, through the ToolHost) and a monid answer too long for the model go through the computer then, as
-// the hands' writes and the MCP's files do, in both spec builders. With no computer, they go over the disk's file API.
+// the hands' writes and the MCP's files do, in both spec builders. With no computer (or a sandbox not made yet: it starts
+// at the run's first tool call that uses it), they go over the disk's file API.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { KEY, mode2Run } from "./fixtures/mode2-mounted-run.mjs";
+import { firstToolCall, KEY, mode2Run } from "./fixtures/mode2-mounted-run.mjs";
 
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
@@ -68,6 +69,8 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk, body: BODY, deps: { evalFakes: () => ({ web: WEB }) } });
     const { spec } = await run.claimNext(build);
+    assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
     const answer = await save(spec);
     assert.equal(answer.ok, true, JSON.stringify(answer));
@@ -96,6 +99,8 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk, ...MONID });
     const { spec } = await run.claimNext(build);
+    assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
     const saved = await enrich(spec);
     assert.deepEqual(disk.refusedByDelegation, [], "nothing is written over the disk's file API while the computer's mount holds it");

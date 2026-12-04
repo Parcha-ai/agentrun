@@ -640,6 +640,27 @@ test("capabilities.tools lists tools_search, tools_call and codemode: each with 
   assert.ok(![TOOLS_SEARCH, TOOLS_CALL, CODEMODE].some((name) => BOUND_TOOLS.includes(name)), "none is a tool an agent may name");
 });
 
+test("codemode's description on a run with no shell says a script is where the run computes, and names the file tools that reach the run's folder", () => {
+  const described = (names) => metaTools({ tools: () => names.map((name) => tool(name, `The ${name} tool.`)), granted: async () => true, codemode: true, discovery: { search: false, call: false } }).find((one) => one.name === CODEMODE).description;
+  const NO_SHELL = /This run has no shell, so this is where it runs code: reshape JSON and CSV, sum, count and group, work out dates and percentages, parse text, or call a tool once per item of a list and keep only what matters\./;
+  // No computer: the file tools and no bash.
+  const none = described(["read", "write", "edit", "web_search"]);
+  assert.match(none, NO_SHELL, none);
+  assert.match(none, /It reads and writes the run's folder through `tools\.read` and `tools\.write`, and has no timers or network of its own\./, none);
+  assert.doesNotMatch(none, /files of its own/, none);
+  // A shell among its tools: no word on running code here; the files the same.
+  const shell = described(["bash", "read", "write"]);
+  assert.doesNotMatch(shell, /no shell/, shell);
+  assert.match(shell, /reads and writes the run's folder through `tools\.read` and `tools\.write`/, shell);
+  // One file tool: only what it does.
+  assert.match(described(["read", "web_search"]), /It reads the run's folder through `tools\.read`, and has no timers or network of its own\./);
+  assert.match(described(["write"]), /It writes files in the run's folder through `tools\.write`, and has no timers or network of its own\./);
+  // No file tool: no files at all.
+  const bare = described(["web_search", "web_fetch"]);
+  assert.match(bare, NO_SHELL, bare);
+  assert.match(bare, /It has no timers, network or files of its own: only the tools\./, bare);
+});
+
 test("codemode's description names functions a script can call: the run's own tool names as `tools.<name>`, with the harness prefix said to be left off", async () => {
   const calls = [];
   const nested = { call: async (name, args, key) => (calls.push([name, key]), { text: "ran", fresh: true }), memo: async (_key, value) => value };

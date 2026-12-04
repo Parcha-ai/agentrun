@@ -1,4 +1,4 @@
-// The marketplace's templates (GET /v2/marketplace/templates, GRE-4834): the list marketplace.agentrun.ai publishes
+// The marketplace's templates (GET /v2/marketplace/templates): the list marketplace.agentrun.ai publishes
 // (/search.json) read when asked, kept 5 minutes, one read at a time, the last good list kept through a failed read,
 // each entry checked field by field, and each matched to the package here that it is. Off under --faux unless
 // AGENTRUN_MARKETPLACE names an address. A fake marketplace on loopback stands in for the site: no test reaches it.

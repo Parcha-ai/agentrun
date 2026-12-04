@@ -215,8 +215,8 @@ export const dollars = (usd: number) => `$${Number.isInteger(Math.round(usd * 1e
 export const capWords = (usd: number) => `${dollars(usd)} a run`;
 /** A schedule's cap as it applies: its own, else the agent's default ("Agent's default ($0.50)"), said even before the
  *  agent's is read. Never an undefined amount. */
-export const capOf = (own: number | undefined, agentDefault: number | undefined) =>
-  typeof own === "number" ? capWords(own) : typeof agentDefault === "number" && agentDefault > 0 ? `Agent's default (${dollars(agentDefault)})` : "Agent's default";
+export const capOf = (own: number | undefined, agentDefault: number | null | undefined) =>
+  typeof own === "number" ? capWords(own) : typeof agentDefault === "number" && agentDefault > 0 ? `Agent's default (${dollars(agentDefault)})` : agentDefault === null ? "None" : "Agent's default";
 
 /** Why a trigger that starts a connected agent (one whose definition names a `native` source) has no cost cap: the
  *  server refuses one on its target, and its effort too (serve's trigger target check). */

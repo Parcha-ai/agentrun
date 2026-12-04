@@ -5,7 +5,7 @@ import { problem, ProblemCard } from "@/components/learningProblem";
 import { Button } from "@/components/ui/button";
 import { Picker } from "@/components/ui/picker";
 import { Slider } from "@/components/ui/slider";
-import { GraphLegend, WorkflowGraph } from "@/components/WorkflowGraph";
+import { GraphLegend, WorkflowGraph } from "@/workflow-ui/components/WorkflowGraph";
 import { Chip } from "@/components/ui/chip";
 import { ReplayRevision, replayable } from "@/components/ReplayRevision";
 import { givenToRuns } from "@/lib/learning";

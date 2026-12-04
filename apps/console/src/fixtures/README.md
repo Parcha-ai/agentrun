@@ -50,6 +50,11 @@ on a harness the server does not run (409 `agent_not_runnable`).
 
 `run.escalated.*` are one workflow run that escalated, recorded from a server with live decision models during a QA pass rather than from the dev kit: a judge found the evidence did not support the claim, and the run completed with `review` (`needs_evidence`, its node and its reason). They are its run (`GET /v2/runs/{id}`) and its graph (`GET /v2/runs/{id}/graph`), the bodies as the server answered.
 
+`run.deciding.*` are one workflow run with a decision in flight, recorded on 2026-12-04 from a server on the dev kit's faux
+decision provider holding the second of two map items' decision (as `packages/serve/test/in-flight-decision.test.mjs` holds
+it): its run, its timeline page (whose `in_flight` names the decision `decision`, at its `execution_path`) and its graph,
+read while the decision was held. The runner's id in the run's `claim` and its `console_url` are placeholders.
+
 No password is recorded: a request that sent one lists only its field names (`body_fields`), and the session value is a placeholder.
 
 `learning.*` are one agent's learning, first recorded from a faux server with learning on. `learning.stats` is a refund-policy

@@ -1,0 +1,7 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+Firecrawl comes first for `web_search` and `web_fetch`. A server that holds `FIRECRAWL_API_KEY` (set where the server starts, or saved as the new `firecrawl` row, the first on Settings → API Keys) searches through Firecrawl's `/v2/search` and reads pages through its `/v2/scrape` on that key when the tool is on `auto`. Firecrawl's key comes before a Parallel key the server also holds. With no Firecrawl key, Parallel's key is used where the server holds one. With neither key, the tools run on keyless Firecrawl as before. A run with no key always ends up on Firecrawl.
+`firecrawl` is a new provider for both tools, listed after `auto` and ahead of the others in `GET /capabilities` and the console. Picking `firecrawl` where the server holds no key resolves `unavailable: firecrawl picked, no FIRECRAWL_API_KEY` and never falls back to another provider. Each keyed request is a paid step, booked at the credits Firecrawl reports. A keyed `web_fetch` has the guarded direct fetch behind it. Saving the key checks it against `GET /v2/team/credit-usage`, which costs no credits.
+Upgrading: a server that already had `FIRECRAWL_API_KEY` in its environment now bills that key for `auto` web calls. A server holding both keys moves from Parallel to Firecrawl. To keep Parallel, set `PUT /v2/settings/tools {"web_search": {"provider": "parallel"}, "web_fetch": {"provider": "parallel"}}`. `web_fetch` set to `kernel`, or `web_search` set to `native` or `off`, still caps an agent's own pick of `firecrawl`.

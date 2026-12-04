@@ -14,12 +14,12 @@ import { ConfirmDialog } from "@/components/ui/dialog";
 import { ToolPicker } from "@/components/ToolPicker";
 import { AgentToolSettings } from "@/components/ToolSettings";
 import { AgentSkillsEditor } from "@/components/AgentSkillsEditor";
-import { WorkflowEditor } from "@/components/WorkflowEditor";
+import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { buildAgentPrompt, DEFINITION_TEXT_NOTE, editAgentPrompt } from "@/lib/codingAgentPrompts";
-import { isDecisionWorkflow } from "@/lib/workflowDoc";
-import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor } from "@/lib/agentForm";
+import { isDecisionWorkflow } from "@/workflow-ui/lib/workflowDoc";
+import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
 import type { WorkflowCheck } from "@/lib/client";
 import { markdown, when } from "@/lib/format";
 import { type FreeModel, freeRequestsNote, harnessDefault } from "@/lib/models";
@@ -100,14 +100,6 @@ const shellOffWords = (tools: readonly string[]): string => {
   const list = new Intl.ListFormat("en", { type: "conjunction" }).format(tools);
   return `${list.charAt(0).toUpperCase()}${list.slice(1)} ${tools.length > 1 ? "are" : "is"} turned off for this agent: with this computer, ${tools.length > 1 ? "they run" : "it runs"} only on a sandbox computer.`;
 };
-
-/** A refused save's issues in the workflow: each 422 field under definition.workflow at its path, else the refusal's
- *  message for a workflow agent. */
-function workflowIssues(problem: SaveProblem | null, workflow: boolean): { path: string; message: string }[] | null {
-  if (problem?.kind !== "invalid") return null;
-  const mine = Object.entries(problem.fields).filter(([f]) => f === "definition.workflow" || f.startsWith("definition.workflow/")).map(([f, message]) => ({ path: f.slice("definition.workflow".length), message }));
-  return mine.length ? mine : workflow ? [{ path: "", message: problem.message }] : null;
-}
 
 /** The section that shows a definition's field; creation and editing share the same sections. */
 function stepOfField(field: string): Step | undefined {

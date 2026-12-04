@@ -340,7 +340,7 @@ test("a queued page changes when a runner takes the run or its claim lapses, tho
   assert.equal((await tl.page({}, "run-1", shown.next_after, 0, 100)).unchanged, true);
 });
 
-// ---- what a live run waits on (GRE-4835) ----------------------------------------------------------------------------
+// ---- what a live run waits on ----------------------------------------------------------------------------
 
 test("a live run's page names what it waits on, from when it was sent; a request sent or answered is a change that wakes it", async () => {
   const sent = { kind: "model", name: "ollama/inkling-2-mini", started_at: "2026-11-23T22:48:36.000Z", input_tokens_max: 17355 };

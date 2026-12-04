@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { CLOUD_CONSOLE, CLOUD_URL, consoleOf } from "../lib/target.mjs";
 
 const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 /** A loopback API base nothing answers: on a port this process held and let go. */
@@ -136,13 +137,13 @@ async function forbidding(t, details) {
 }
 
 test("login with a key the server takes but that lacks the scopes its check needs (403): names those scopes from the server's answer, never the secret-store words; the key is never shown and nothing is written; exit 4", async (t) => {
-  const base = await forbidding(t, { reason: "scope_denied", required_scope: "experts:read or agentrun:deploy" });
+  const base = await forbidding(t, { reason: "scope_denied", required_scope: "runs:read or agentrun:deploy" });
   const key = keyOf();
   const { env } = scratch();
   const r = await login(env, base, key);
   assert.equal(r.code, 4, r.err);
   assert.match(r.err, /lacks the scope/, r.err);
-  assert.match(r.err, /experts:read/, r.err);
+  assert.match(r.err, /runs:read/, r.err);
   assert.match(r.err, /agentrun:deploy/, r.err);
   assert.doesNotMatch(r.err, /secret is saved|signed-in session in the console|can't write one/, r.err);
   assert.match(r.err, /nothing was written/, r.err);
@@ -152,7 +153,7 @@ test("login with a key the server takes but that lacks the scopes its check need
 
 test("login refused 403 with no scope named, or a scope that quotes the key: says the key is not allowed the check, names no scope it can't trust, never the secret-store words or the key; exit 4", async (t) => {
   const key = keyOf();
-  for (const details of [undefined, { reason: "workspace_denied" }, { reason: "scope_denied", required_scope: key }, { reason: "scope_denied", required_scope: `experts:read or ${key}` }, { reason: "scope_denied", required_scope: `experts:read, ${key.slice(4, 16)}` }, { reason: "scope_denied", required_scope: "experts:read\nThe key is fine" }]) {
+  for (const details of [undefined, { reason: "workspace_denied" }, { reason: "scope_denied", required_scope: key }, { reason: "scope_denied", required_scope: `runs:read or ${key}` }, { reason: "scope_denied", required_scope: `runs:read, ${key.slice(4, 16)}` }, { reason: "scope_denied", required_scope: "runs:read\nThe key is fine" }]) {
     const base = await forbidding(t, details);
     const { env } = scratch();
     const r = await login(env, base, key);
@@ -160,8 +161,61 @@ test("login refused 403 with no scope named, or a scope that quotes the key: say
     assert.equal(r.code, 4, `${what}: ${r.err}`);
     assert.match(r.err, /403 forbidden/, what);
     assert.match(r.err, /not allowed/, `${what}: ${r.err}`);
-    assert.doesNotMatch(r.err, /experts:read|The key is fine/, `${what}: ${r.err}`);
+    assert.doesNotMatch(r.err, /runs:read|The key is fine/, `${what}: ${r.err}`);
     assert.doesNotMatch(r.err, /secret is saved|signed-in session in the console|can't write one/, `${what}: ${r.err}`);
     assert.deepEqual(pieces(r.err, key), [], `${what}: no piece of the key`);
   }
+});
+
+/** A loopback server that answers every request `status` with `error`; `base` is its API base. */
+async function answering(t, status, error) {
+  const body = JSON.stringify({ error: { message: "Add funds to continue.", retryable: false, request_id: "r-2", ...error } });
+  const server = createServer((req, res) => req.resume().on("end", () => res.writeHead(status, { "content-type": "application/json" }).end(body)));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}/v2`; // key-gate: loopback-rule this test's own server
+}
+
+/** What a hosted install answers for a workspace that has neither a verified phone with a claimed offer nor funds. */
+const UNENTITLED = { code: "forbidden", details: { reason: "entitlement_required" } };
+const ENTITLEMENT = (origin) => `This workspace needs a verified phone and a claimed offer, or funds, to use the API. Verify a phone and claim an offer, or add funds, in the console at ${origin}, then run the command again.`;
+
+test("the console the entitlement line names: AgentRun cloud's console for cloud's API, else the server's own origin", () => {
+  assert.equal(consoleOf(`${CLOUD_URL}/v2`), CLOUD_CONSOLE);
+  assert.equal(consoleOf("https://agentrun.example.com/prefix/v2"), "https://agentrun.example.com");
+});
+
+test("a request refused 403 forbidden with details.reason entitlement_required: the server's answer first, as it is, then that the workspace needs a verified phone and a claimed offer, or funds, and the server's console; the key is never shown; exit 4", async (t) => {
+  const base = await answering(t, 403, UNENTITLED);
+  const key = keyOf();
+  const r = await cli({ ...scratch().env, AGENTRUN_API_KEY: key }, ["agents", "list", "--base-url", base]);
+  assert.equal(r.code, 4, r.err);
+  const [first, ...rest] = r.err.trimEnd().split("\n");
+  assert.deepEqual(JSON.parse(first).error.details, UNENTITLED.details, "the server's answer first, as it is");
+  assert.deepEqual(rest, [ENTITLEMENT(new URL(base).origin)], r.err);
+  assert.deepEqual(pieces(r.err, key), [], "no piece of the key");
+});
+
+test("no entitlement line for another reason, another code or another status", async (t) => {
+  for (const [status, error, exit] of [[403, { code: "forbidden", details: { reason: "scope_denied" } }, 4], [403, { code: "entitlement_required" }, 4], [402, UNENTITLED, 1]]) {
+    const base = await answering(t, status, error);
+    const r = await cli({ ...scratch().env, AGENTRUN_API_KEY: keyOf() }, ["agents", "list", "--base-url", base]);
+    assert.equal(r.code, exit, r.err);
+    assert.doesNotMatch(r.err, /verified phone/, r.err);
+  }
+});
+
+test("login whose check is refused for the workspace's entitlement: the status and code, never the server's answer, then the entitlement line in place of the scope words, then that nothing was written; the key is never shown; exit 4", async (t) => {
+  const base = await answering(t, 403, UNENTITLED);
+  const key = keyOf();
+  const { env } = scratch();
+  const r = await login(env, base, key);
+  assert.equal(r.code, 4, r.err);
+  assert.deepEqual(r.err.trimEnd().split("\n"), [
+    "The server refused it: 403 forbidden. Its answer is not shown, since it could quote the secret sent.",
+    ENTITLEMENT(new URL(base).origin),
+    `The server at ${base} refused the token; nothing was written.`,
+  ], r.err);
+  assert.ok(!existsSync(join(env.XDG_CONFIG_HOME, "agentrun", "config.json")), "nothing written");
+  assert.deepEqual(pieces(r.err, key), [], "no piece of the key");
 });

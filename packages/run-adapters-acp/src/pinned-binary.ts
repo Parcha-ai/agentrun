@@ -70,6 +70,46 @@ export const GOOSE_PIN: AcpBinaryPin = Object.freeze({
   }),
 });
 
+/** Google's agy CLI 1.5.14 (Antigravity's), the release the bundled Antigravity recipe names (`source`). Google
+ *  publishes a sha512 per archive and no registry entry: each archive below was downloaded on `readAt`, its sha512 matched
+ *  the recipe's, and its sha256 and the sha256 of the one binary it unpacks to were read then. A drift of either is
+ *  refused. */
+export const AGY_PIN: AcpBinaryPin = Object.freeze({
+  id: "agy",
+  version: "1.5.14",
+  source: Object.freeze({ url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-5302690847260672/", readAt: "2026-12-02T09:12:00Z" }),
+  archives: Object.freeze({
+    "linux-x86_64": Object.freeze({
+      url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-5302690847260672/linux-x64/cli_linux_x64.tar.gz",
+      format: "tar.gz" as const,
+      sha256: "d58386322d2073e96b33f7cc32b4e9ae2db6228f58440369725967b2de48c7b5",
+      cmd: "./antigravity",
+      binarySha256: "37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94",
+    }),
+    "linux-aarch64": Object.freeze({
+      url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-5302690847260672/linux-arm/cli_linux_arm64.tar.gz",
+      format: "tar.gz" as const,
+      sha256: "e5f69a3123fac66974b303d9a201f381a0fb32b3ef869d9139da85d5caf67a2a",
+      cmd: "./antigravity",
+      binarySha256: "702b888abddc7d482ee30592fa153cda5785afae3188179d38b511b6ec360286",
+    }),
+    "darwin-x86_64": Object.freeze({
+      url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-5302690847260672/darwin-x64/cli_mac_x64.tar.gz",
+      format: "tar.gz" as const,
+      sha256: "c142141141cbaa93f4e46904b76341e349f3f2b78445f877f39468dfe60dda1e",
+      cmd: "./antigravity",
+      binarySha256: "5f3832bb8e391820bb895a08d1f837bb9e1714d48cd5ba31edf9286af6e9ea21",
+    }),
+    "darwin-aarch64": Object.freeze({
+      url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.14-5302690847260672/darwin-arm/cli_mac_arm64.tar.gz",
+      format: "tar.gz" as const,
+      sha256: "b01bdd4591e13ddfcb0e049bea74ae9f83e80829adcf64aaa58f5bfb1a425a54",
+      cmd: "./antigravity",
+      binarySha256: "e8c2959bf4744580d0e5b8f938ec2dc3918a942b620a6262e53856400f14e5fb",
+    }),
+  }),
+});
+
 /** Cursor's CLI 2026.11.13 (build eacade1), the release its ACP registry entry pointed to when read (`source`). The
  *  registry lists no digest for Cursor, so the archive is pinned by the first sha256 seen for it (2026-11-16, harness S0;
  *  downloaded again 2026-11-19 and the same), its launcher and its whole tree by what that archive unpacked to. A drift

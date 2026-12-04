@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agentrun_cli.cli import main
+from agentrun_connector.cli import main
 
 
 class RemoteCLI(unittest.TestCase):
@@ -27,9 +27,9 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from agentrun_cli.remote import Bridge, Journal, request, epoch, safe_message, worker
-from agentrun_cli.state import State
-from agentrun_cli.network import APIError
+from agentrun_connector.remote import Bridge, Journal, request, epoch, safe_message, worker
+from agentrun_connector.state import State
+from agentrun_connector.network import APIError
 
 ROOT=Path(__file__).resolve().parents[1]
 FAKE_BRIDGE=r'''
@@ -126,7 +126,7 @@ class RemoteBoundary(unittest.TestCase):
         self.env={**os.environ,'PYTHONPATH':str(ROOT/'src'),'REMOTE_TEST_LOG':str(self.log)}
     def tearDown(self):self.peer.close();self.temp.cleanup()
     def cli(self,*arguments):
-        return subprocess.run([sys.executable,'-m','agentrun_cli','remote',*arguments],env=self.env,text=True,capture_output=True,timeout=20)
+        return subprocess.run([sys.executable,'-m','agentrun_connector','remote',*arguments],env=self.env,text=True,capture_output=True,timeout=20)
     def connect(self,*extra):
         result=self.cli('connect','--origin',self.peer.origin,'--project',str(self.project),'--runtime','codex','--credential-file',str(self.credential),'--bridge',str(self.bridge),'--state-dir',str(self.state),'--yes','--no-start','--no-sync',*extra)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
@@ -191,7 +191,7 @@ class RemoteBoundary(unittest.TestCase):
         proof={'connection_id':'fixture-connection','credential_epoch':'a'*64,'proof':'b'*64}
         self.peer.on_request=lambda path,body:(200,{'agent_id':'cli-fixture-connection'}) if path.endswith('/import') else None
         output=io.StringIO()
-        with mock.patch('agentrun_cli.remote.adoption',return_value=proof), mock.patch.dict(os.environ,self.env), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch('agentrun_connector.remote.adoption',return_value=proof), mock.patch.dict(os.environ,self.env), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
             code=main(['remote','connect','--origin',self.peer.origin,'--project',str(self.project),'--runtime','codex','--credential-file',str(self.credential),'--bridge',str(self.bridge),'--state-dir',str(self.state),'--yes','--no-start','--sync-only'])
         self.assertEqual(code,0,output.getvalue())
         saved=json.loads((self.state/'config.json').read_text());self.assertEqual(saved['agent_id'],'cli-fixture-connection')
@@ -252,7 +252,7 @@ class RemoteBoundary(unittest.TestCase):
         self.assertNotIn('not-a-secret', json.dumps(saved))
 
     def test_enable_sync_does_not_rotate_a_running_worker_or_choose_another_connector(self):
-        from agentrun_cli.remote import lock_worker
+        from agentrun_connector.remote import lock_worker
         self.connect(); current=State(self.state); held=lock_worker(current); before=len(self.peer.requests)
         try:
             result=self.cli('enable-sync','--state-dir',str(self.state),'--credential-file',str(self.credential),'--yes','--no-start')
@@ -298,7 +298,7 @@ class RemoteBoundary(unittest.TestCase):
             if path.endswith('/poll') and body['active']:
                 return 503,{'error':{'code':'temporarily_unavailable'}}
         self.peer.on_request=reply
-        with mock.patch('agentrun_cli.remote.Bridge',NativeSource):
+        with mock.patch('agentrun_connector.remote.Bridge',NativeSource):
             with self.assertRaisesRegex(ValueError,'source lease expired'):
                 worker(State(self.state),once=True)
         self.assertTrue(uploads,'the test must block actual HTTP delivery')
@@ -330,7 +330,7 @@ class RemoteBoundary(unittest.TestCase):
         # then enforce the server's identical-payload rule when the worker retries it.
         self.peer.lose_event_reply=True
         self.peer.before_lost_event_reply=lambda:sources[0].on_event({'session_key':command['session_key'],'event':later})
-        with mock.patch('agentrun_cli.remote.Bridge',NativeSource):
+        with mock.patch('agentrun_connector.remote.Bridge',NativeSource):
             result=worker(State(self.state),once=True)
         return result,command,dispatched,cancelled,closed
 
@@ -379,7 +379,7 @@ class RemoteBoundary(unittest.TestCase):
             def close(self):
                 closed.append(True)
                 cancel(None)
-        with mock.patch('agentrun_cli.remote.Bridge',NativeSource):
+        with mock.patch('agentrun_connector.remote.Bridge',NativeSource):
             result=worker(State(self.state),once=True)
         return result,dispatched,cancelled,closed
 
@@ -552,7 +552,7 @@ class RemoteBoundary(unittest.TestCase):
                 # Cancel the queued future before releasing the only executor thread.
                 return 200,{'commands':[last],'cancelled':[queued['command_id'],first['command_id']]}
         self.peer.on_request=reply
-        with mock.patch('agentrun_cli.remote.ThreadPoolExecutor',lambda **_options:ThreadPoolExecutor(max_workers=1)):
+        with mock.patch('agentrun_connector.remote.ThreadPoolExecutor',lambda **_options:ThreadPoolExecutor(max_workers=1)):
             result,dispatched,cancelled,closed=self.run_controlled_worker(call,lambda _id:released.set())
         self.assertEqual(result['status'],'stopped')
         self.assertEqual([message['id'] for message in dispatched],[first['command_id'],last['command_id']])
@@ -589,7 +589,7 @@ class RemoteBoundary(unittest.TestCase):
                 if not paused.wait(5):return 503,{'error':{'code':'test_dispatch_not_paused'}}
                 return 200,{'commands':[second],'cancelled':[first['command_id']]}
         self.peer.on_request=reply
-        with mock.patch.dict(os.environ,{'REMOTE_TEST_LOG':str(self.log)}),mock.patch('agentrun_cli.remote.Bridge',PausedBridge):
+        with mock.patch.dict(os.environ,{'REMOTE_TEST_LOG':str(self.log)}),mock.patch('agentrun_connector.remote.Bridge',PausedBridge):
             result=worker(State(self.state),once=True)
         self.assertEqual(result['status'],'stopped')
         self.assertTrue(paused.is_set())
@@ -743,7 +743,7 @@ class RemoteBoundary(unittest.TestCase):
         def call(_source,message):
             dispatched.append(message)
             return {'answer':'Durable answer'}
-        with mock.patch('agentrun_cli.remote.time',mock.Mock(time=lambda:clock[0])):
+        with mock.patch('agentrun_connector.remote.time',mock.Mock(time=lambda:clock[0])):
             with self.assertRaisesRegex(ValueError,'source lease expired'):
                 self.run_controlled_worker(call,lambda command_id:stopped.append(command_id))
         self.assertEqual(len(uploads),1,'an unresolved rejection must never retry delivery')
@@ -889,7 +889,7 @@ class RemoteBoundary(unittest.TestCase):
         self.assertNotEqual(first.returncode,0)
         self.assertNotIn('agent_id',json.loads((self.state/'config.json').read_text()))
         before=len(self.peer.requests)
-        declined=subprocess.run([sys.executable,'-m','agentrun_cli','remote','connect','--origin',self.peer.origin,'--project',str(self.project),'--runtime','codex','--bridge',str(self.bridge),'--state-dir',str(self.state),'--history-only'],input='n\n',env=self.env,text=True,capture_output=True,timeout=20)
+        declined=subprocess.run([sys.executable,'-m','agentrun_connector','remote','connect','--origin',self.peer.origin,'--project',str(self.project),'--runtime','codex','--bridge',str(self.bridge),'--state-dir',str(self.state),'--history-only'],input='n\n',env=self.env,text=True,capture_output=True,timeout=20)
         self.assertEqual(declined.returncode,0,declined.stdout+declined.stderr)
         self.assertIn('"status": "cancelled"',declined.stdout)
         self.assertIn('"inventory": "'+'b'*64+'"',declined.stdout)

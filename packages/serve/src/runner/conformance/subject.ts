@@ -95,7 +95,7 @@ export type ConformanceCase =
   | "end-of-run-answer"
   | "fault-effects-once"
   | "fault-restarts-bounded"
-  | "length-ends-failed"
+  | "length-ends-completed"
   | "length-mid-run"
   | "meta-search"
   | "meta-call-park"

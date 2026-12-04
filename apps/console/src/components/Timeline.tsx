@@ -9,7 +9,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { chargeWords, clock, markdown, openLinkedFile } from "@/lib/format";
 import { mcpToolLabel } from "@/lib/mcp";
 import { rowDetail, rowFailed, rowPaused, rowRefused, type Step, steps } from "@/lib/timeline";
-import { kindWithModel, ranOnWords } from "@/lib/nodeModel";
+import { kindWithModel, ranOnWords } from "@/workflow-ui/lib/nodeModel";
 import { REDACTION_SOURCE, Redactions } from "@/lib/redaction";
 import { cn } from "@/lib/utils";
 import type { LearnedNode, RunFile, TimelineRow } from "@/lib/v2";

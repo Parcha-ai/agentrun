@@ -8,11 +8,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli import daemon
-from agentrun_cli.adapters import candidates
-from agentrun_cli.queue import Queue
-from agentrun_cli.codex_usage import read_usage, MAX_READ_BYTES
-from agentrun_cli.state import State
+from agentrun_connector import daemon
+from agentrun_connector.adapters import candidates
+from agentrun_connector.queue import Queue
+from agentrun_connector.codex_usage import read_usage, MAX_READ_BYTES
+from agentrun_connector.state import State
 
 
 def tokens(i, o, cached=0, timestamp='2026-11-17T12:00:00Z'):
@@ -21,7 +21,7 @@ def tokens(i, o, cached=0, timestamp='2026-11-17T12:00:00Z'):
 
 class ExistingCodexUsage(unittest.TestCase):
     def setUp(self):
-        clock = patch('agentrun_cli.codex_usage.time.time', return_value=1795132800); clock.start(); self.addCleanup(clock.stop)
+        clock = patch('agentrun_connector.codex_usage.time.time', return_value=1795132800); clock.start(); self.addCleanup(clock.stop)
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name); self.sessions = self.root / 'sessions'; self.sessions.mkdir()
         self.patch = patch.dict(os.environ, {'CODEX_HOME': str(self.root)}); self.patch.start(); self.addCleanup(self.patch.stop)
@@ -181,7 +181,7 @@ class ExistingCodexUsage(unittest.TestCase):
     def test_failed_session_usage_still_requires_receiver_capability(self):
         row, delivered, poll, queue = self.daemon_fixture(enabled=False)
         row['status'] = {'type': 'systemError'}
-        with patch('agentrun_cli.queue.read_usage', wraps=read_usage) as read:
+        with patch('agentrun_connector.queue.read_usage', wraps=read_usage) as read:
             poll(queue())
         read.assert_not_called()
         self.assertEqual([event['metadata']['activity'] for event in delivered], ['failed'])
@@ -190,7 +190,7 @@ class ExistingCodexUsage(unittest.TestCase):
     def test_failed_session_usage_still_requires_current_source_consent(self):
         row, delivered, poll, queue = self.daemon_fixture(selected=False)
         row['status'] = {'type': 'systemError'}
-        with patch('agentrun_cli.queue.read_usage', wraps=read_usage) as read:
+        with patch('agentrun_connector.queue.read_usage', wraps=read_usage) as read:
             poll(queue())
         read.assert_not_called()
         self.assertEqual(delivered, [])

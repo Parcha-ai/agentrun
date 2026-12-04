@@ -185,7 +185,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -219,17 +219,21 @@ export type DefinitionInput = {
       permission?: "allow" | "deny";
     };
     web_fetch?: {
-      provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
     web_search?: {
-      provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
     web_save?: {
       permission?: "allow" | "ask" | "deny";
+    };
+    fal?: {
+      permission?: "allow" | "ask" | "deny";
+      models?: Record<string, number>;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -336,7 +340,7 @@ export type SecretMeta = {
 
 export type InputIssue = {
   field: string;
-  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
+  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "built_in_web" | "not_granted" | "fallback_metadata";
   expected?: string;
   message: string;
   fix?: string;
@@ -540,6 +544,11 @@ export type RunSummary = {
     needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
+    allowance?: {
+      provider: string | null;
+      allowance_left_usd: number | null;
+      pool_left_usd: number;
+    };
     said: string;
     at: string;
     node?: string | null;
@@ -598,6 +607,14 @@ export type Cost = {
   upper_bound?: true;
   credits_charged?: number;
   credits_held?: number;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
   unknown?: "booking_unread";
   tokens?: {
     input: number;
@@ -631,12 +648,12 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "workflow_failed";
   };
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -811,6 +828,16 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+    used: number;
+  }>;
+  cap_pricing?: "expected";
+  raises?: "never";
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -832,7 +859,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -887,6 +914,11 @@ export type Run = {
     needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
+    allowance?: {
+      provider: string | null;
+      allowance_left_usd: number | null;
+      pool_left_usd: number;
+    };
     said: string;
     at: string;
     node?: string | null;
@@ -947,6 +979,11 @@ export type RunResult = {
   output: unknown;
   final_answer: string | null;
   output_error?: string;
+  cut?: {
+    reason: "output_limit";
+    output_tokens: number | null;
+    message: string;
+  };
 };
 
 export type CancelResult = {
@@ -966,6 +1003,17 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -981,6 +1029,13 @@ export type RunCreateInline = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+  }>;
 };
 
 export type ExternalRef = {
@@ -1037,6 +1092,17 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1067,6 +1133,13 @@ export type RunCreate = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+  }>;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1099,6 +1172,7 @@ export type TimelinePage = {
     started_at: string | null;
     tool_use_id?: string;
     for_tool?: string;
+    execution_path?: string;
     input_tokens_max?: number;
   }>;
 };
@@ -1206,6 +1280,14 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  budgets: {
+    limits: boolean;
+    ceiling?: boolean;
+    cap_pricing?: boolean;
+    raises?: boolean;
+    tool_providers?: Array<string>;
+    allowances: boolean;
+  };
   learning_model: {
     location: "server" | "native";
     ready: boolean;
@@ -1222,11 +1304,14 @@ export type Capabilities = {
     pending: true;
     approve: boolean;
     approve_needs?: "password";
+    kept?: boolean;
+    judged_by?: "host" | null;
+    not_kept?: "no_launch_hook";
   };
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1238,7 +1323,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -1307,7 +1392,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -1408,6 +1493,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   replay_only?: boolean;
+  tool_quotas?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -1447,6 +1533,7 @@ export type Features = {
     header: "AgentRun-Workspace";
     enforced: boolean;
     required_for_tokens: boolean;
+    echoed: boolean;
     routes: Array<string>;
   };
   api_keys?: {
@@ -1477,6 +1564,7 @@ export type Features = {
     };
     public_url?: boolean;
   };
+  launch_hook?: boolean;
   sdk_runs?: {
     started_at: boolean;
     title: boolean;
@@ -2500,6 +2588,14 @@ export type GetCapacityResponse = {
   hand_backs: {
     window_minutes: number;
     count: number;
+  };
+};
+
+/** Whether this server's process is up and its event loop turns (GET /live). */
+export type GetLiveResponse = {
+  status: "ok" | "failing";
+  checks: {
+    event_loop: "ok" | "stalled";
   };
 };
 
@@ -5436,11 +5532,28 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
-  max_cost_usd: number;
+  ceiling_usd?: number;
+  max_cost_usd?: number;
+  limits?: {
+    time_usd?: number;
+    other_usd?: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
 };
 export type RaiseRunCapResponse = {
   run_id: string;
   max_cost_usd: number;
+  limits?: {
+    time_usd: number;
+    other_usd: number;
+    allowances?: Array<{
+      provider: string;
+      usd: number;
+    }>;
+  };
   resumed: boolean;
   message_id?: string;
   note?: string;
@@ -5550,12 +5663,14 @@ export type GetRunUsageResponse = {
     model: string | null;
     provider: string | null;
     charged_by: string | null;
+    charged_by_fallback?: true;
     quantity: number | null;
     unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
     basis: "reported" | "estimate" | "unpriced";
     attempt: number | null;
     billable: boolean;
     absorbed?: "create_race";
+    on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;
     unpriced?: number;
@@ -5568,6 +5683,8 @@ export type GetRunUsageResponse = {
       cache_write: number;
     };
     unmetered_requests?: number;
+    stopped_requests?: number;
+    stopped_usd?: number;
     not_metered_calls?: number;
     resource?: "vcpu" | "memory" | "gpu" | "disk";
     gpu_type?: string | null;
@@ -5615,6 +5732,8 @@ export type GetRunUsageResponse = {
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;
+  purged?: true;
+  purged_at?: string;
 };
 
 /** Complete a backend SDK task (POST /sdk-runs/{run_id}/complete). */
@@ -5756,6 +5875,10 @@ export type GetHealthResponse = {
     runner?: "refused";
   };
   runner_refused?: string;
+  read_ahead?: {
+    missed: number;
+    failed: number;
+  };
 };
 
 /** The MCP endpoint: this API's tools, for a coding agent (POST /mcp). */
@@ -6145,7 +6268,10 @@ export type GetTemplateResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6257,7 +6383,10 @@ export type ImportTemplateResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6362,7 +6491,10 @@ export type ListTemplatesResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6423,7 +6555,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
     kind: "tool" | "model";
     label: string;
     unlocks: Array<string>;
@@ -6447,6 +6579,13 @@ export type ListToolKeysResponse = {
       reason: string;
       at?: string;
     } | null;
+    run_refusal: {
+      kind: "refused" | "no_credit";
+      status: number;
+      words: string;
+      at: string;
+      run_id: string;
+    } | null;
   }>;
   reenter: {
     reason: "seal_key_changed" | "file_unreadable";
@@ -6462,11 +6601,11 @@ export type SaveToolKeyBody = {
 /** The server's tool settings (GET /settings/tools). */
 export type GetToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -6494,14 +6633,17 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "deny";
   };
   web_fetch?: {
-    provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   web_search?: {
-    provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  fal?: {
     permission?: "allow" | "ask" | "deny";
   };
   email_search?: {
@@ -6554,11 +6696,11 @@ export type PutToolSettingsBody = {
 };
 export type PutToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -6568,7 +6710,7 @@ export type PutToolSettingsResponse = {
   [key: string]: unknown;
 };
 
-/** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+/** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
 export type CreateTriggerBody = {
   name?: string;
   enabled?: boolean;
@@ -6685,6 +6827,14 @@ export type CreateTriggerBody = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -6817,6 +6967,14 @@ export type CreateTriggerResponse = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -7055,6 +7213,14 @@ export type GetTriggerResponse = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -7119,7 +7285,7 @@ export type GetTriggerResponse = {
   note?: string;
 };
 
-/** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+/** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
 export type ListTriggersResponse = {
   triggers: Array<{
     id: string;
@@ -7238,6 +7404,14 @@ export type ListTriggersResponse = {
       kind: "start_run";
       agent_id: string;
       input: Record<string, unknown>;
+      limits?: {
+        time_usd: number;
+        other_usd: number;
+        allowances?: Array<{
+          provider: string;
+          usd: number;
+        }>;
+      };
       effort?: Effort;
       max_cost_usd?: number;
     } | {
@@ -7457,6 +7631,14 @@ export type UpdateTriggerBody = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -7586,6 +7768,14 @@ export type UpdateTriggerResponse = {
     kind: "start_run";
     agent_id: string;
     input: Record<string, unknown>;
+    limits?: {
+      time_usd: number;
+      other_usd: number;
+      allowances?: Array<{
+        provider: string;
+        usd: number;
+      }>;
+    };
     effort?: Effort;
     max_cost_usd?: number;
   } | {
@@ -7896,6 +8086,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   verifyNative: {"method":"POST","path":"/agents/{agent_id}/native/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listApiKeys: {"method":"GET","path":"/settings/api-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCapacity: {"method":"GET","path":"/capacity","pathParams":[],"multiSegment":[],"query":["window"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getLive: {"method":"GET","path":"/live","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeCliLearningRun: {"method":"POST","path":"/cli-learning/runs/{run_id}/complete","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollCliLearning: {"method":"POST","path":"/cli-learning/connections","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cliLearningEvents: {"method":"POST","path":"/cli-learning/runs/{run_id}/events","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8156,6 +8347,8 @@ export function resources(call: Call) {
     capabilities: {
       /** The runs waiting and held, the live runners and the recent hand-backs (GET /capacity). */
       getCapacity: (params?: GetCapacityParams, options?: RequestOptions): Promise<GetCapacityResponse> => call("getCapacity", [], undefined, params, options),
+      /** Whether this server's process is up and its event loop turns (GET /live). */
+      getLive: (options?: RequestOptions): Promise<GetLiveResponse> => call("getLive", [], undefined, undefined, options),
     },
     cliLearning: {
       /** Close an existing CLI prompt window exactly once (POST /cli-learning/runs/{run_id}/complete). */
@@ -8522,7 +8715,7 @@ export function resources(call: Call) {
       save: (body: PutToolSettingsBody, options?: RequestOptions): Promise<PutToolSettingsResponse> => call("putToolSettings", [], body, undefined, options),
     },
     triggers: {
-      /** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+      /** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
       create: (body: CreateTriggerBody, params?: CreateTriggerParams, options?: RequestOptions): Promise<CreateTriggerResponse> => call("createTrigger", [], body, params, options),
       /** Delete a trigger and its firings; the runs it started stay (DELETE /triggers/{trigger_id}). */
       delete: (triggerId: string, options?: RequestOptions): Promise<DeleteTriggerResponse | undefined> => call("deleteTrigger", [triggerId], undefined, undefined, options),
@@ -8532,7 +8725,7 @@ export function resources(call: Call) {
       firings: (triggerId: string, options?: RequestOptions): Promise<ListTriggerFiringsResponse> => call("listTriggerFirings", [triggerId], undefined, undefined, options),
       /** One trigger (GET /triggers/{trigger_id}). */
       get: (triggerId: string, options?: RequestOptions): Promise<GetTriggerResponse> => call("getTrigger", [triggerId], undefined, undefined, options),
-      /** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+      /** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
       list: (options?: RequestOptions): Promise<ListTriggersResponse> => call("listTriggers", [], undefined, undefined, options),
       /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
       releaseFiring: (triggerId: string, firingId: string, body: ReleaseTriggerFiringBody, options?: RequestOptions): Promise<ReleaseTriggerFiringResponse> => call("releaseTriggerFiring", [triggerId, firingId], body, undefined, options),

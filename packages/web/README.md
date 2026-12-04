@@ -37,7 +37,12 @@ const page = await web.fetch("https://example.org/", { offset: 0, maxChars: 20_0
 - A page's `links` come with its first part. A page a provider read as markdown (Parallel, Firecrawl, Exa) writes each of
   its links in its text, so that part lists only the links its own text does not write, within the caps, and
   `links_omitted` counts those of them the caps left out. A page fetched directly lists its link targets as before.
-- `keys.parallel` is Parallel's key. `pay(fee, send)` is the run's cap: it sends the request when the fee fits, or
+- `keys.parallel` is Parallel's key, `keys.firecrawl` Firecrawl's. `ownerPaid: ["firecrawl"]` says the Firecrawl key
+  is the run owner's own account, which Firecrawl bills: each request is handed to `pay` at $0, `by: "firecrawl"`, its
+  receipt line naming the credits Firecrawl reported (`Firecrawl reported 2 credits, paid on the run owner's Firecrawl
+  account`), and is never fitted smaller to a cap. Without it, a Firecrawl request is priced at the plan and charged
+  the credits it reports. `endpoints.firecrawl` is the base keyed Firecrawl's requests go to (`<base>/v2/search`,
+  `<base>/v2/scrape`, the key as a bearer token), `https://api.firecrawl.dev` by default. `pay(fee, send)` is the run's cap: it sends the request when the fee fits, or
   throws a `PaidRefused`. Without it, a request is unmetered. A request on a call already stopped is never handed to
   `pay`. One whose send failed before it left (stopped as the send began, or a fetch that failed connecting: a name
   not resolved, a connection refused or not made, a TLS certificate or handshake refused) gives `pay` a 400 to settle at
@@ -47,6 +52,17 @@ const page = await web.fetch("https://example.org/", { offset: 0, maxChars: 20_0
   keyed Exa's or Firecrawl's 402 or 429, a hosted search's) says, on the call that met it as on every call it holds,
   what its breaker says: that search is busy for the seconds left of its wait, or unavailable for the rest of the run;
   the receipt's turn keeps the provider's words.
+- `admit(host, url)` is asked before a fetch reads a page the run's pages do not hold, with the host the read would
+  reach (`hostOf`: the URL's hostname, lowercase, without a trailing dot) and the URL as parsed (its `href`). Undefined
+  lets the read go; words refuse it:
+  nothing is sent, and the fetch answers a failed page whose `refused` is `refused: ` and those words. An `admit` that
+  throws, or does not answer within `bounds.admitMs` (`ADMIT_MS`, 10 s), refuses the read. A part of a page the run
+  already holds is never asked about, nor a URL no read sends (a port but 80 or 443, a user name or password, an href
+  past `URL_MAX`), which is refused in the read's own words. A redirect the direct fetch
+  would follow to a host the read was not admitted for is asked about before it is followed (the guard's fetch takes
+  `beforeRedirect`), each host once a read: refused, its target is never dialled, and the page says the same words.
+  AgentRun's server counts each host's new pages against a run's budget and its workspace's through it, and past a
+  run's first pages of a host, reads only what the host's robots.txt allows.
 - `native` is the model's own hosted search, as a function. `send` and `endpoints` replace a provider's fetch or
   address (a test's fakes). `now` is the breakers' clock. `bounds` sets the searches' deadlines. `log` receives what a
   fetch notes that the model is not told.

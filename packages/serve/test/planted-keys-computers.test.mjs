@@ -1,7 +1,7 @@
 // Rule 5: a vendor's key stays in the server's own calls to that vendor, never in a computer or on the disk. Every plant of
 // the planted-secret harness (fixtures/planted-secrets.mjs) saves its value through the server's own route as the owner,
 // faux-sandbox's FAUX_SANDBOX_KEY and the Archil account key among them. Then the run's computer is had as the runner's
-// claim has it (computerForClaim), on the saved, sealed keys:
+// claim has it (computerForClaim), on the saved, sealed keys, a sandbox started at the run's first tool call that uses it:
 // - Mode 1, a sandbox on faux-sandbox: the provider is made with its key (the server's call), and the computer it is
 //   asked to create (its spec: image, env, labels, mount, network) holds none, nor does anything the computer is sent;
 // - Mode 1, a desktop on faux-desktop (--faux's own launch): it is handed no key;
@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf as bindReadBackOf } from "@parcha/agentrun-computer";
+import { bookedIn } from "../dist/paid-calls.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { openSqliteStore } from "../dist/store/index.js";
@@ -31,6 +32,8 @@ import { call, cookieOf, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const json = { "content-type": "application/json" };
+/** `work` inside a tool call of the run's, where a sandbox starts. */
+const inToolCall = (work) => bookedIn({ call: "toolu_0", pause: async () => {} }, work);
 const SPEC = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" });
 
 /** Every file under `dir`, as a source to scan: its path and its bytes as text. */
@@ -128,7 +131,9 @@ test("Rule 5: with every key planted, a Mode 1 sandbox's computer, a faux deskto
   });
   assert.equal(sandbox.computer?.kind, "sandbox");
   assert.deepEqual(record.options, [{ apiKey: sandboxKey }], "the provider, the server's own call to its vendor, is made with the saved key");
-  await sandbox.computer.computer.client.call("exec.run", { argv: ["true"] }).catch(() => undefined);
+  // The sandbox starts at the run's first tool call that uses it: one here, its exec.
+  await inToolCall(() => sandbox.computer.computer.client.call("exec.run", { argv: ["true"] })).catch(() => undefined);
+  assert.equal(record.created.length, 1, "the run's first tool call made the sandbox");
   await sandbox.release();
 
   // Mode 1, a desktop on faux-desktop: --faux's own launch, handed no key (it declares none).
@@ -161,6 +166,8 @@ test("Rule 5: with every key planted, a Mode 1 sandbox's computer, a faux deskto
     providers: { "faux-sandbox": (options) => (mounted.options.push(options), recordingProvider(join(scratch, "work"), mounted)) },
     workspace, check: { readBackOf: archilReadBackOf, epoch: 1 }, revokeMount: () => claim.revoke(),
   });
+  assert.deepEqual(mounted.created, [], "the claim made no sandbox");
+  await inToolCall(() => remote.computer.lazy.make());
   assert.equal(mounted.created[0]?.mount?.kind, "archil", "the run's folder is mounted from Archil");
   assert.equal(mounted.created[0].mount.token, "fake-minted-mount-token-0001", "with the token minted for the run");
   const mint = control.requests.find((request) => request.method === "POST");

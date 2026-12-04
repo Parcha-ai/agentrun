@@ -9,6 +9,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { closeOpenSessions, MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -54,7 +57,7 @@ test("a Mode 2 learning run through the pi spec builder compiles from and merges
 
   // A job due to compile at every run.
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: { compile_after: 1 } } });
-  const launch = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, learning: { seed, section: "" } };
+  const launch = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, learning: { seed, section: "" } };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await saveArchilSettings(server, ARCHIL_SETTINGS);
   // The agent's own disk, made by an earlier run (run-disk.ts): this run keeps its folder there.

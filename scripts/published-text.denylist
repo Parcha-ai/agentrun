@@ -1,0 +1,18 @@
+# What published text never says: internal ticket ids, internal hosts, machine paths, the hosted product's own names,
+# scopes and billing words, and a map from an App's bot to a person's login. One rule per line, tab-separated:
+#   name<TAB>scope<TAB>/JavaScript regular expression/flags
+# scope `all` is every text file; `prose` is Markdown and plain text (.md, .mdx, .txt) and the served OpenAPI document's
+# strings, where a code identifier (an icon named Brain, Claude Code's Grep tool) cannot be the match.
+# Read by scripts/published-text.mjs for the source export (export-source.mjs), the packed packages
+# (verify-packages.mjs) and scripts/published-text.test.mjs. Deliberate exceptions go in published-text.allowlist.
+gre-id	all	/\bGRE-\d+/
+tailnet-host	all	/\.g\.parcha\.dev\b/i
+internal-domain	all	/\bcode\.run\b/i
+machine-path	prose	/(?<![\w}$.-])\/(?:home|srv|Users)\/(?!user\b|Shared\b)[a-z]/
+parcha-fe	all	/\bparcha-fe\b/
+parcha-admin	all	/\bParcha[- ]admin\b/i
+brain	prose	/\bBrain\b/
+grep-brand	prose	/\bGrep\b|\b[Gg]rep\.ai\b/
+hosted-scope	all	/\b(?:research|experts|billing):(?:read|write)\b/
+billing-words	all	/\b(?:allow_free_tier_use|credit_quota|bonus_credits)\b|\bsubscription tier\b|\baccount[- ]tier\b|\bGrep credits?\b/i
+bot-owner-map	all	/[\w-]+\[bot\]`?\s*(?:\||->|→|=>|:)\s*`?@?[A-Za-z0-9][\w-]*`?\s*(?:\||$)/

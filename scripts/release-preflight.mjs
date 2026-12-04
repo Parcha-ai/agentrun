@@ -11,10 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { auditBlockers } from './audit-exceptions.mjs';
 import { changelogPaths, fold, hasVersionSection, loadFragments, ownVersionPackages, previousRelease, sectionDate, unreleasedSection } from './changes.mjs';
 import { isMain } from './is-main.mjs';
+import { packDirectory } from './pack-packages.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
-// The packages a release may publish, by directory, in publication order: dependencies first (dsl, then jev, which uses it), the
+// The packages a release may publish, by directory, in dependency order (the order the release logs them in; it publishes them at once): dependencies first (dsl, then jev, which uses it), the
 // packages after them that depend on none of them (pi-browser; import, the session readers behind serve's import; web, serve's web_search and web_fetch machinery; the computer protocol, computer, and the TypeScript client, client, depend on no package at all), serve (@parcha/agentrun-serve), which uses the packages before it,
 // and agentrun (`npx @parcha/agentrun`, on its own version line), which depends on serve at its exact version, last. This list is the gate for a new package: a workspace package that is not private and not
 // named here fails the preflight, so a package is never published (or half-released, on a missing trusted publisher) by accident.
@@ -33,26 +34,11 @@ const isHeld = directory => JSON.parse(readFileSync(join(here, '..', 'packages',
 export const heldPackages = listedPackages.filter(isHeld);
 /** What a release publishes, in order: the listed packages that are not held. */
 export const releasePackages = listedPackages.filter(directory => !heldPackages.includes(directory));
-/**
- * `directories` (a publish set) in dependency layers, each in the set's order: a package sits one layer after the deepest package of the
- * set it names in its dependencies, peers or optional dependencies. The release publishes a layer, then waits for the registry on all
- * of it at once, so no package is published before the packages it depends on are verified.
- */
-export function releaseLayers(directories, root = join(here, '..')) {
-  const manifests = Object.fromEntries(directories.map(directory => [directory, JSON.parse(readFileSync(join(root, 'packages', directory, 'package.json'), 'utf8'))]));
-  const byName = Object.fromEntries(directories.map(directory => [manifests[directory].name, directory]));
-  const depth = {};
-  const visit = (directory, path) => {
-    if (directory in depth) return depth[directory];
-    assert.ok(!path.includes(directory), `release packages depend on each other in a cycle: ${[...path, directory].join(' -> ')}`);
-    const { dependencies, peerDependencies, optionalDependencies } = manifests[directory];
-    const inner = Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies }).map(name => byName[name]).filter(Boolean);
-    return (depth[directory] = inner.length ? 1 + Math.max(...inner.map(next => visit(next, [...path, directory]))) : 0);
-  };
-  const layers = [];
-  for (const directory of directories) (layers[visit(directory, [])] ??= []).push(directory);
-  return layers;
-}
+// Uploaded alone, before the other release packages (release.yml's publish job). npm listed serve last in each release measured
+// (beta.101, beta.102 and beta.104: 323 to 734 s after the upload, the last package uploaded), and the launcher waits for it. Uploaded
+// first, its time in npm's packument (time[version], when npm committed it) says whether npm works through a batch in order, or
+// whether serve's own processing takes that time.
+export const firstUploads = ['serve'];
 /**
  * The packages whose NOTICE may carry third-party notices after the repository's, each with what it ships that they cover. A notice
  * belongs to the package that ships what it covers; every other package's NOTICE is the root NOTICE exactly. A new appendix is a
@@ -160,21 +146,29 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
 }
 
 // A high or critical advisory blocks publication unless a scoped, expiring exception in
-// audit-exceptions.mjs accepts it, re-checked here against the raw report at publication time.
-export async function checkReleaseAudit(root, counts, now = Date.now()) {
+// audit-exceptions.mjs accepts it, re-checked here against the raw report at publication time, with the versions the
+// verification's consumer installed at the copies it names (the receipt's audit.installed). With `report` (the release
+// workflow's AGENTRUN_AUDIT=report) the advisories are printed and block nothing; the report must still be there and be the
+// receipt's. Answers the packages accepted and the ones that would block.
+export async function checkReleaseAudit(root, counts, now = Date.now(), installed = {}, { report = false } = {}) {
   if (!counts?.high && !counts?.critical) {
     assert.equal(counts?.high, 0, 'High dependency advisories block publication');
     assert.equal(counts?.critical, 0, 'Critical dependency advisories block publication');
-    return;
+    return { accepted: [], blocking: [] };
   }
   let audit;
   try { audit = await json(join(root, '.release/npm-audit.json')); }
   catch (error) { if (error.code === 'ENOENT') assert.fail('High dependency advisories block publication; .release/npm-audit.json is missing'); throw error; }
   assert.deepEqual(audit.metadata?.vulnerabilities, counts, 'The audit report differs from the verification receipt');
-  const { accepted, blocking } = auditBlockers(audit, now);
+  const { accepted, blocking } = auditBlockers(audit, now, undefined, installed);
+  if (report) {
+    if (blocking.length) console.log(`::warning::High or critical dependency advisories no exception accepts, reported and not blocking (AGENTRUN_AUDIT=report): ${blocking.map(entry => `${entry.package} (${entry.severity})`).join(', ')}; the release notes list them`);
+    return { accepted, blocking };
+  }
   assert.equal(accepted.length + blocking.length, counts.high + counts.critical, 'npm audit counts high or critical advisories it does not list');
   assert.ok(!blocking.some(entry => entry.severity === 'critical'), 'Critical dependency advisories block publication');
   assert.deepEqual(blocking, [], 'High dependency advisories block publication');
+  return { accepted, blocking };
 }
 
 /**
@@ -212,8 +206,11 @@ export async function checkReleaseTree(root, tag, version) {
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-/** `npmView` asks npm whether a package exists (default: the registry's own answer; a test hands in its own). */
-export async function releasePreflight(root, tag, { checkGit = true, npmView: view = npmView } = {}) {
+/** `npmView` asks npm whether a package exists (default: the registry's own answer; a test hands in its own). `queueVerified` is the
+ *  tag's tree when the archives in .release/ are the merge queue's of that tree, published as the queue verified them with no build
+ *  here (scripts/release-prebuilt.mjs --trust): there is no build to repack, so the tree the queue cut must be this one and each
+ *  archive's changelog the one this checkout folded. Every other check is the same. */
+export async function releasePreflight(root, tag, { checkGit = true, npmView: view = npmView, queueVerified } = {}) {
   const workspace = await json(join(root, 'package.json'));
   assert.match(workspace.version, /^\d+\.\d+\.\d+-beta\.\d+$/, 'Only an explicit beta version can be released');
   assert.equal(tag, `v${workspace.version}`, 'Tag must match the exact workspace version');
@@ -236,10 +233,16 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
     await checkReleaseTree(root, tag, workspace.version);
     if (process.env.GITHUB_ACTIONS === 'true') checkReleaseDispatch(tag, commit, process.env);
   }
+  if (queueVerified !== undefined) {
+    let cut;
+    try { cut = (await readFile(join(root, '.release/tree'), 'utf8')).trim(); }
+    catch (error) { if (error.code === 'ENOENT') assert.fail('The merge queue\'s archives name no tree (.release/tree)'); throw error; }
+    assert.equal(cut, queueVerified, `The merge queue cut the tree ${cut}, not this tag's ${queueVerified}`);
+  }
   const receipt = await json(join(root, '.release/verification.json'));
   assert.equal(receipt.status, 'passed', 'Clean package verification must pass first');
   assert.deepEqual(receipt.runtimeSmoke, runtimeSmokeChecks, 'All installed package smoke checks are required');
-  await checkReleaseAudit(root, receipt.audit?.vulnerabilities);
+  await checkReleaseAudit(root, receipt.audit?.vulnerabilities, Date.now(), receipt.audit?.installed, { report: process.env.AGENTRUN_AUDIT === 'report' });
   assert.equal(receipt.packages?.length, listedPackages.length, `Expected exactly ${listedPackages.length} verified packages`);
   // The gate for a new package: every workspace package that is not private is named in releasePackageNames.
   for (const directory of await readdir(join(root, 'packages'))) {
@@ -288,22 +291,32 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
       // A package in noticeAppendices may carry third-party notices after the repository's NOTICE, never instead of it; every other
       // package's packed NOTICE is the root NOTICE exactly.
       if (notice !== undefined) checkNotice(directory, await command('tar', ['-xOf', archive, 'package/NOTICE'], root), notice);
-      // Bind the checked source/build to the already verified bytes. Publish these exact archives, never a fresh pack.
-      const [repacked] = JSON.parse(await command('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], join(root, 'packages', directory)));
-      assert.equal(digest(await readFile(join(temporary, repacked.filename))), verified.sha256, 'Current package contents differ from the verified archive');
+      if (queueVerified !== undefined) {
+        // The queue packed these from this tree; the changelogs are the one part the fold writes on this runner.
+        if ((await command('tar', ['-tzf', archive], root)).split('\n').includes('package/CHANGELOG.md')) {
+          const folded = await readFile(join(root, 'packages', directory, 'CHANGELOG.md'), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+          assert.equal(folded?.trim(), (await command('tar', ['-xOf', archive, 'package/CHANGELOG.md'], root)).trim(), `${manifest.name}'s packed CHANGELOG.md is not this checkout's folded one`);
+        }
+      } else {
+        // Bind the checked source/build to the already verified bytes. Publish these exact archives, never a fresh pack.
+        const repacked = await packDirectory(join(root, 'packages', directory), temporary);
+        assert.equal(digest(await readFile(join(temporary, repacked.filename))), verified.sha256, 'Current package contents differ from the verified archive');
+      }
       packages.push({ name: manifest.name, version: manifest.version, directory, filename, sha256: verified.sha256, integrity: `sha512-${digest(bytes, 'sha512')}` });
     }
   } finally { await rm(temporary, { recursive: true, force: true }); }
-  return { status: 'passed', tag, commit, license: workspace.license, registry: 'https://registry.npmjs.org/', distTag: 'beta', packages };
+  return { status: 'passed', tag, commit, license: workspace.license, registry: 'https://registry.npmjs.org/', distTag: 'beta', ...(queueVerified !== undefined ? { queueVerified } : {}), packages };
 }
 
 if (isMain(import.meta)) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  assert.equal(process.argv.length, 4, 'Usage: node scripts/release-preflight.mjs --tag v0.1.0-beta.1');
-  assert.equal(process.argv[2], '--tag');
+  const usage = 'Usage: node scripts/release-preflight.mjs --tag v0.1.0-beta.1 [--queue-verified]';
+  assert.ok(process.argv.length === 4 || (process.argv.length === 5 && process.argv[4] === '--queue-verified'), usage);
+  assert.equal(process.argv[2], '--tag', usage);
   const output = join(root, '.release/release-plan.json');
   await rm(output, { force: true });
-  const result = await releasePreflight(root, process.argv[3]);
+  const queueVerified = process.argv[4] === '--queue-verified' ? await command('git', ['rev-parse', 'HEAD^{tree}'], root) : undefined;
+  const result = await releasePreflight(root, process.argv[3], { queueVerified });
   await mkdir(join(root, '.release'), { recursive: true });
   await writeFile(output, JSON.stringify(result, null, 2) + '\n');
   console.log(`Release preflight passed for ${result.tag} at ${result.commit}. Exact archive hashes: .release/release-plan.json`);

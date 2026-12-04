@@ -398,7 +398,7 @@ no_service_over_service() {
   To update the service: this installer without --no-service."
 }
 
-# Whether to make AgentRun a service of this user (GRE-4837: a service nobody asked for surprised the person who ran
+# Whether to make AgentRun a service of this user (a service nobody asked for surprised the person who ran
 # the installer). Asked on the terminal $1 (/dev/tty: `curl | sh` reads this script from its stdin, so the answer comes
 # from the terminal), No unless they say yes. With no terminal to ask in (CI, a script), yes, as before; --no-service
 # says no there.

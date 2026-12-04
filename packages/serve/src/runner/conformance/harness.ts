@@ -21,9 +21,9 @@ import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { AnswerTaken, dropPostgresSchema, openPostgresStore, openStore, RunFinal, type RunRow, type Store, type StoreRole, storeTarget, Unanswered } from "../../store/index.js";
 import { sendCommand } from "../commands.js";
 import { callsOf, journalRecords, messagesOf, type CallRecord, type MessageRecord } from "../journal-reader.js";
-import { type AnswerData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
+import { type AnswerData, type EndData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
 import type { EndOfRunAnswer, EndOfRunTurn, LoopFactory } from "../loop-contract.js";
-import { CUT_AT_LIMIT } from "../loop-contract.js";
+import { OUTPUT_LIMIT } from "../loop-contract.js";
 import { timelineReducer, type TimelineEvent } from "../../timeline/index.js";
 import { emptyState, translate } from "../../live/translate.js";
 import { servedTimelineRows } from "../../run-timeline-served.js";
@@ -33,6 +33,7 @@ import { STOPPED_WHILE_WAITING } from "../../refusal-words.js";
 const STOPPED_BY_YOU = "Stopped by you";
 import { startRunner, type Runner } from "../runner.js";
 import type { ConformanceCase, ConformanceSetup, ConformanceSubject, KernelHooks, MetaToolName, ScriptStep, SuiteTool, ToolName } from "./subject.js";
+import { serveFile } from "../../serve-file.js";
 
 /** node:test's test(), as the suite registers its cases with it. */
 export type TestFunction = (name: string, options: { skip?: string | boolean; timeout?: number }, fn: (t: { after(fn: () => unknown): void }) => Promise<void>) => unknown;
@@ -550,7 +551,7 @@ export function processStopped(
 }
 
 /** The runner process the process cases start (child.ts), and its environment: never a test runner's own. */
-const CHILD = fileURLToPath(new URL("./child.js", import.meta.url));
+const CHILD = fileURLToPath(serveFile("dist/runner/conformance/child.js"));
 
 /** How a process case starts its runner process: its config (`config`) on argv, and the store's URL, which may hold a
  *  password, on stdin, never argv or the environment, which another process of the user reads (ps, /proc). */
@@ -1147,16 +1148,20 @@ const CASES: readonly Case[] = [
     },
   },
   {
-    // An answer the model's output limit cut (stopReason "length") is unfinished: a run that ends on it never reads ended.
-    id: "length-ends-failed",
-    title: "a final answer the model cut at its output limit ends the run failed, saying so",
+    // An answer the model's output limit cut (stopReason "length") is the run's answer, unfinished: the run ends on it,
+    // and its end keeps that it was cut, read from the answer's stop, so its read says so (result.cut).
+    id: "length-ends-completed",
+    title: "a final answer the model cut at its output limit ends the run on that answer, its end keeping the cut",
     async body(subject, t) {
       const w = await world(subject, t);
       const { tools } = suiteTools();
       await w.start("runner-a", { script: [{ say: "The answer is", cut: true }], tools, hooks: quiet });
       const row = await settledRun(w);
-      assert.equal(row.state, "failed", `the run ends failed, never ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
-      assert.match(row.summary ?? "", CUT_AT_LIMIT, "it says the model stopped at its output limit");
+      assert.equal(row.state, "ended", `the run ends on its cut answer: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+      assert.equal(row.summary ?? null, null, "with no failure's words");
+      // Its end keeps why, typed, read from the answer's stop: the run's read names it (result.cut) without its words.
+      const { entries } = await journalRecords(w.server.journal({ runId: RUN, runner: "conformance-reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+      assert.equal((entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.stop, OUTPUT_LIMIT, "its end keeps the output limit as its stop");
       const { messages } = await w.read();
       assert.deepEqual(messages.filter((message) => message.role === "model").map((message) => message.text), ["The answer is"], "its cut answer is kept as it came");
     },
@@ -1315,7 +1320,7 @@ export function factsRuleOut(facts: ConformanceSubject["facts"]): Partial<Record
     // A harness that resumes a cut answer itself never ends a turn on the cut; one whose cut ends its turn never goes on
     // from it in the same turn.
     ...(facts.recoversCutAnswers !== undefined && facts.recoversCutAnswers > 0
-      ? { "length-ends-failed": `${facts.id} resumes an answer its output limit cut itself, up to ${facts.recoversCutAnswers} times in one turn (its adapter's facts: recoversCutAnswers ${facts.recoversCutAnswers})` }
+      ? { "length-ends-completed": `${facts.id} resumes an answer its output limit cut itself, up to ${facts.recoversCutAnswers} times in one turn (its adapter's facts: recoversCutAnswers ${facts.recoversCutAnswers})` }
       : {}),
     ...(facts.recoversCutAnswers === 0 ? { "length-mid-run": `a cut ends ${facts.id}'s turn, as pi's does (its adapter's facts: recoversCutAnswers 0)` } : {}),
     ...(facts.ownToolSearch ? { "meta-search": OWN_TOOL_SEARCH(facts.id), "meta-call-park": OWN_TOOL_SEARCH(facts.id), "meta-call-deny": OWN_TOOL_SEARCH(facts.id) } : {}),

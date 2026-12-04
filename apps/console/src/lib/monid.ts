@@ -1,12 +1,13 @@
-import { isMonidName, MONID_NAME_WORDS, parseToolName } from "@agentrun/tool-names";
+import { builtInWebWords, isMonidName, MONID_NAME_WORDS, parseToolName } from "@agentrun/tool-names";
 import type { SaveWarning } from "./agentForm";
 
 // A monid grant's name, read by the server's own grammar (packages/serve/src/tool-names.ts, bundled from its source):
 // monid:<provider>/<endpoint> for one endpoint, monid:<provider>/* for every endpoint of the provider that monid prices per
 // call. The console checks only the shape, so a typo is said before a save; the save is the judge of the rest (whether
 // monid lists it, and how monid prices it), read against monid's listing. isMonidName: the monid row shows a name in
-// monid's namespace, well formed or not, never a tool card.
-export { isMonidName };
+// monid's namespace, well formed or not, never a tool card. builtInWebWords: the save's warning for an endpoint that
+// searches the web or reads its pages granted beside web_search or web_fetch, read from the server's one named list.
+export { builtInWebWords, isMonidName };
 
 /** A monid grant read: its provider, and its endpoint's path (null for the provider's wildcard). Undefined for a name
  *  outside the grammar. */
@@ -19,7 +20,7 @@ export function monidGrantOf(name: string): { provider: string; endpoint: string
 /** Why `name` is no monid grant, in the server's words; undefined when it is one. */
 export const monidNameProblem = (name: string): string | undefined => (monidGrantOf(name) ? undefined : MONID_NAME_WORDS(name));
 
-/** What a person types, as the grant it is: trimmed, and `monid:` added when it was left off (`keenable/v1/search`), so
+/** What a person types, as the grant it is: trimmed, and `monid:` added when it was left off (`apollo/people/match`), so
  *  the shape is checked on the name the save sends. */
 export function monidGrantText(text: string): string {
   const t = text.trim();

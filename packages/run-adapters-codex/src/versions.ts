@@ -40,14 +40,26 @@ export const CODEX_BINARY_SHA256: Readonly<Record<string, string>> = Object.free
   "aarch64-apple-darwin": "d8990e3ee7acfbc26f91265b12a1a83f0fee40d0e0f8f1f40a37d4ec21f499cf",
 });
 
-/** Which pin a mismatch is about: the binary's sha256, the version it reports, or the platform package's version. */
-export type CodexPin = "binary_sha256" | "version" | "package_version";
+/** The sha256 of the pinned code-mode host (`vendor/<target>/bin/codex-code-mode-host` in the platform package), per
+ *  target, read from the same published packages: the binary Codex runs a code-mode model's `exec` in (config.ts
+ *  code_mode_host). It runs only if it matches, wherever Codex finds it (verify.ts codeModeHostOf). */
+export const CODE_MODE_HOST_SHA256: Readonly<Record<string, string>> = Object.freeze({
+  "x86_64-unknown-linux-musl": "8ee4f472e92ac226a189e98998633b2d07f989f208515750764db660369f2926",
+  "aarch64-unknown-linux-musl": "7d28b996b825b13ea058af67655b619a26a125d61d4fb2985694a9c4e77d2e21",
+  "x86_64-apple-darwin": "067f9c14f67b02bdb984d4fc4740da14cd397da7ee60b4506eb378921afe3e7d",
+  "aarch64-apple-darwin": "416721e33af8822041dc650793512b3e58d43e0be4f3a5c6187eb4dfaad3148a",
+});
+
+/** Which pin a mismatch is about: the binary's sha256, the version it reports, the platform package's version, or the
+ *  code-mode host's sha256. */
+export type CodexPin = "binary_sha256" | "version" | "package_version" | "code_mode_host_sha256";
 
 /** The installed Codex is not the build this adapter is pinned to and checked with: nothing runs. */
 export class CodexPinMismatch extends Error {
   readonly code = "CODEX_PIN_MISMATCH";
   constructor(readonly pin: CodexPin, readonly expected: string, readonly found: string, readonly path?: string) {
-    super(`agentrun-harness-codex: the Codex ${pin === "package_version" ? "platform package" : "binary"}${path ? ` at ${path}` : ""} is not the pinned build: its ${pin.replace("_", " ")} is ${found}, not ${expected}`);
+    const what = pin === "package_version" ? "platform package" : pin === "code_mode_host_sha256" ? "code-mode host" : "binary";
+    super(`agentrun-harness-codex: the Codex ${what}${path ? ` at ${path}` : ""} is not the pinned build: its ${pin === "code_mode_host_sha256" ? "sha256" : pin.replace("_", " ")} is ${found}, not ${expected}`);
     this.name = "CodexPinMismatch";
   }
 }

@@ -25,6 +25,7 @@ import { agent, client, printed } from "./support.mjs";
 
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 const BREAKER = new URL("./fixtures/faux-channel.mjs", import.meta.url).pathname;
+const RUN_LISTER = new URL("./fixtures/faux-run-list.mjs", import.meta.url).pathname;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const readFileSafe = (file) => {
   try {
@@ -356,6 +357,26 @@ test("a run's process removes its own browser rows only as its claim's: a row a 
   assert.equal(rows.size, 0);
 });
 
+test("a run's process lists no runs: another caller's run of the same agent, its summary and labels, is never handed to it", async () => {
+  const called = [];
+  // Two callers' runs of one agent, as the store lists them: the one the process runs (labels `caller: b`) and another's.
+  const rows = [
+    { id: "run-own", agentId: "agent-own", state: "running", summary: null, labels: { caller: "b" } },
+    { id: "run-a", agentId: "agent-own", state: "ended", summary: "caller a's answer", labels: { caller: "a" } },
+  ];
+  const store = { runs: { list: async (filter) => (called.push(`runs.list ${JSON.stringify(filter)}`), rows.filter((row) => row.agentId === filter.agentId)) } };
+  const bound = { claim: { runId: "run-own", epoch: 1 }, agentId: "agent-own", revisionId: "rev-own" };
+  const lines = [];
+  const call = (method, args) => storeCall(store, method, args, bound, (line) => void lines.push(line));
+  // Its own agent's runs, filtered or not (the learning reads' shapes), and any other agent's: each refused unread.
+  for (const filter of [{ agentId: "agent-own" }, { agentId: "agent-own", disk: null, limit: 200 }, { agentId: "agent-own", labels: { caller: "a" } }, { agentId: "agent-other" }, {}]) {
+    const listed = await call("runs.list", [filter]).then((answer) => answer, (error) => error);
+    assert.ok(listed instanceof Error && /may not call the store's runs\.list/.test(listed.message), `runs.list ${JSON.stringify(filter)} answered ${JSON.stringify(listed)}`);
+  }
+  assert.deepEqual(called, [], "a refused list reached the store");
+  assert.ok(lines.every((line) => /asked the store for runs\.list/.test(line)) && lines.length === 5, lines.join("\n"));
+});
+
 test("a capped run's process reads what was spent beside it, its own learning grades and its own audit's shadow run, and no other run's", async () => {
   const called = [];
   const store = {
@@ -430,7 +451,7 @@ test("a call or an answer past the channel's cap fails as FrameTooLarge on the c
   const child = new Channel(b, { maxFrame: 4096 });
   child.expose("big", () => "y".repeat(8192));
   child.expose("echo", (_method, args) => args[0]);
-  const named = (error) => error instanceof FrameTooLarge && error.limit === 4096 && error.bytes > 8192 && error.message.includes(String(error.bytes)) && error.message.includes("4096");
+  const named = (error) => error instanceof FrameTooLarge && Number(/(\d+) bytes/.exec(error.message)?.[1]) > 8192 && error.message.includes("past the channel's 4096");
   // The answer is refused on the child's side and crosses back as an error: still a FrameTooLarge here.
   await assert.rejects(runner.call("big", "it", []), named, "an answer");
   await assert.rejects(runner.call("echo", "it", ["x".repeat(8192)]), named, "a call");
@@ -447,7 +468,7 @@ test("a call past the channel's cap names what it called, even when the call has
   child.expose("echo", (_method, args) => args[0]);
   child.expose("tools", () => ({ save: (value) => value.length }));
   const big = "x".repeat(8192);
-  const says = (what) => (error) => error instanceof FrameTooLarge && error.message.startsWith(`${what} is ${error.bytes} bytes, past the channel's 4096`);
+  const says = (what) => (error) => error instanceof FrameTooLarge && new RegExp(`^${what} is \\d+ bytes, past the channel's 4096`).test(error.message);
   // A function handed across is called with no method name; a stand-in called at its root, likewise.
   const handed = await runner.call("tools", "", []);
   await assert.rejects(handed.save(big), says("a call of a handed function"), "a handed function");
@@ -468,12 +489,15 @@ test("a call past the channel's cap names what it called, even when the call has
 /** The launcher's server on a data directory of its own, its runs each a process of their own (no helper: process
  *  isolation). `faux`: its --faux module (false: none, the model the environment names). `keys`: false hands it no provider key,
  *  only its token and seal key. `extra`: more of its environment. No launch hook: its triggers start their runs here (the
- *  hook's secret's custody is secret-custody.test.mjs's and run-custody.test.mjs's). */
+ *  hook's secret's custody is secret-custody.test.mjs's and run-custody.test.mjs's). No relay signing key either: its
+ *  custody is theirs too, and the server refuses a value that is no Ed25519 key. */
 async function launched(t, { faux = BREAKER, keys = true, extra = {} } = {}) {
-  const dir = scratchDir(t, "run-isolation-");
+  // Not scratchDir: node:test runs a test's after hooks in the order they were added, so its removal would run before the
+  // hook below stops the server, while the server still writes into the directory (rmdir's ENOTEMPTY). Removed there.
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-isolation-"));
   const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
   const own = (name) => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_SEAL_KEY";
-  const secrets = Object.fromEntries(SECRET_NAMES.map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_STORE_URL" || name === "AGENTRUN_LAUNCH_HOOK_SECRET" || (!keys && !own(name)) ? undefined : `${canary}-${i}`]));
+  const secrets = Object.fromEntries(SECRET_NAMES.map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_STORE_URL" || name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_RELAY_SIGNING_KEY" || (!keys && !own(name)) ? undefined : `${canary}-${i}`]));
   const env = { ...process.env, ...secrets, ...extra, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
   delete env.AGENTRUN_RUN_USER;
@@ -491,6 +515,9 @@ async function launched(t, { faux = BREAKER, keys = true, extra = {} } = {}) {
       } catch {}
     }
     await Promise.race([exited, sleep(10_000)]);
+    // A run's process is a group of its own (run-child-host.ts), which the kill above does not reach: the removal retries
+    // past a file one writes as it ends.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   });
   const out = await printed(child, /^AGENTRUN_BASE_URL=\S+$/m);
   return { api: client(/AGENTRUN_BASE_URL=(\S+)/.exec(out)[1], secrets.AGENTRUN_TOKEN), data, said: () => said };
@@ -513,6 +540,30 @@ test("a run a schedule trigger started is told its trigger's zone in its own pro
   assert.equal(view.status, "completed", `${JSON.stringify(view)}\nthe server said: ${lines.join("\n").slice(-3000)}`);
   assert.match(view.result.final_answer, new RegExp(`^Today is .*\\(${zone.replace("/", "\\/")}\\)\\.`));
   assert.deepEqual(lines.filter((line) => /which a run's process may not/.test(line)), [], "the run's process asked the store for what it may not");
+});
+
+test("a run's process that asks its channel for its agent's runs is refused: another caller's run of the same agent never reaches it", { timeout: 180_000 }, async (t) => {
+  const { api, said } = await launched(t, { faux: RUN_LISTER });
+  assert.equal((await api("POST", "/agents", { definition: { id: "shared", version: 1, name: "shared", instructions: "Answer.", skills: [], tools: [], model: "openai/gpt-6.1-sol" } })).status, 201);
+  const ended = async (content, labels) => {
+    const { status, body: run } = await api("POST", "/agents/shared/runs", { input: { content }, labels });
+    assert.equal(status, 202, JSON.stringify(run));
+    let view;
+    for (const end = Date.now() + 90_000; !["completed", "failed", "cancelled"].includes((view = (await api("GET", `/runs/${run.run_id}`)).body).status); await sleep(200)) {
+      assert.ok(Date.now() < end, `${content} never ended: ${JSON.stringify(view)}`);
+    }
+    return view;
+  };
+  // Caller a's run, then caller b's run of the same agent, whose process asks for the agent's runs.
+  const first = await ended("Caller a's private question.", { caller: "a" });
+  assert.equal(first.status, "completed", JSON.stringify(first));
+  const second = await ended("List runs of shared.", { caller: "b" });
+  assert.equal(second.status, "completed", JSON.stringify(second));
+  const answered = JSON.parse(second.result.final_answer);
+  assert.equal(answered.listed, undefined, `caller b's run read the agent's runs: ${second.result.final_answer}`);
+  assert.match(answered.refused ?? "", /may not call the store's runs\.list/, second.result.final_answer);
+  assert.ok(!second.result.final_answer.includes(first.run_id ?? first.id), "caller a's run id reached caller b's run");
+  assert.ok(said().split("\n").some((line) => /its process asked the store for runs\.list, which a run's process may not/.test(line)), "the refusal is said on the runner's log");
 });
 
 test("a run whose process writes a frame its channel never sends fails, in words, and the server goes on; the store's files are the server's alone (0600)", { timeout: 180_000 }, async (t) => {

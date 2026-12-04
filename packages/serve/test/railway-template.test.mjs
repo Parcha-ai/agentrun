@@ -21,9 +21,10 @@ test("the template runs the image the release tags beta, from the repository ren
   const render = /^\s+url: (\S+):(v\S+)$/m.exec(await read("render.yaml"));
   assert.equal(repo, render[1]);
   assert.equal(tag, "beta");
-  // release.yml's image-release job moves :beta to each release it tags; Railway can't change a published template's
-  // image, so the template follows the release by its moving tag rather than a pinned one.
-  assert.match(await read(".github/workflows/release.yml"), /imagetools create --tag "\$IMAGE:\$RELEASE_TAG" --tag "\$IMAGE:beta"/);
+  // release.yml's image-release job moves :beta to the newer of the release it tags and npm's latest serve, never back
+  // (scripts/image-beta.mjs); Railway can't change a published template's image, so the template follows the release by its
+  // moving tag rather than a pinned one.
+  assert.match(await read(".github/workflows/release.yml"), /imagetools create --tag "\$IMAGE:beta" "\$IMAGE:\$target"/);
 });
 
 test("render.yaml and the Helm chart pin this release's image (the tag a release bumps)", async () => {
@@ -428,17 +429,15 @@ test("--walk alone walks the template of deploy/README.md's button, and none whi
   assert.equal(buttonCode(`${BUTTON_MARK}\n${BUTTON_PLACEHOLDER}\n`), undefined);
 });
 
-// Railway's published template (agentrun-1) is older than template.json: it has no RAILWAY_DEPLOYMENT_DRAINING_SECONDS, so
-// Railway's default (0 s) stops the server at once on a redeploy, and the daily walk's "Railway (hosted)" row fails on the
-// difference. Until it is republished (in Railway's template editor, on the workspace's account), every place that sends
-// people to it says so and gives the one variable to set, at template.json's value. Once the walk is green again, drop
-// these notes and this test together.
-test("while the published template is being republished, each place that sends people to it says so and names the draining variable to set, at template.json's value", async () => {
-  const draining = renderValue(service.variables.RAILWAY_DEPLOYMENT_DRAINING_SECONDS.defaultValue, { domain: "x" });
-  assert.equal(draining, "45");
-  for (const path of ["README.md", "deploy/README.md", "docs/SKILL.md"]) {
-    const text = (await read(path)).replace(/\s+/g, " ");
-    assert.match(text, /published template is being republished/i, `${path} says the published template is being republished`);
-    assert.ok(text.includes(`\`RAILWAY_DEPLOYMENT_DRAINING_SECONDS\` to \`${draining}\``), `${path} names the variable and ${draining}`);
+// A republish gives the template a new code (Railway's API can't change a published template's services), and
+// publish-and-walk.sh prints only deploy/README.md's new button line. Every other place that sends people to Railway's
+// template links the same code, so none keeps sending them to the template the republish replaced.
+test("every place that sends people to Railway's template links the code deploy/README.md's button deploys", async () => {
+  const code = buttonCode(await read("deploy/README.md"));
+  assert.ok(code, "deploy/README.md's button names a template");
+  for (const path of ["README.md", "docs/SKILL.md"]) {
+    const links = [...(await read(path)).matchAll(/railway\.com\/(?:deploy|new\/template)\/([A-Za-z0-9-]+)/g)].map((m) => m[1]);
+    assert.ok(links.length > 0, `${path} links Railway's template`);
+    assert.deepEqual([...new Set(links)], [code], `${path} links ${code}, the template deploy/README.md's button deploys`);
   }
 });

@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -194,7 +194,13 @@ extension](#the-protocol-extension-kind-daemon-modes-screen-input-apps-lifetime)
   kernel's release, `interfaces` (the network interfaces its network namespace holds: `["lo"]` alone under
   `--own-network`), `reached` (the targets that answered), `accepted` (the targets that accepted a TCP connection and
   sent nothing back) and `results`, each target's `protocol`, `outcome` (`refused`, `accepted` or `answered`), `bytes`
-  and `detail` in words. With `--sockets` it adds the isolation case's two listings: `sockets`, the unix sockets it can
+  and `detail` in words. It always adds what network none is proven by from inside: `routes`, every IPv4 and IPv6
+  route the namespace holds, read over rtnetlink (`RTM_GETROUTE`), each `family` (`inet` or `inet6`), `dst` (CIDR;
+  `0.0.0.0/0` or `::/0` is a default route), `type` (`unicast`, `local`, `unreachable`, ...), `table` and `iface` (`""`
+  with no output interface), or `null` with `routesError` in words when the dump could not be read whole (one that
+  ends without `NLMSG_DONE` is not whole); `nameservers`, `/etc/resolv.conf`'s nameserver addresses (the resolver
+  library's `127.0.0.1` and `::1` when it names none); and `dns`, the TCP and UDP sockets that listen on port 53 in
+  the namespace (`listeners`, as below) and what of them it could not read (`incomplete`). With `--sockets` it adds the isolation case's two listings: `sockets`, the unix sockets it can
   connect to, by path or by abstract name (`@...`, which its network namespace holds), and `listeners`, the TCP and UDP sockets that listen in its own network namespace (TCP in
   LISTEN and UDP bound with no peer, read from `/proc/net/tcp`, `tcp6`, `udp` and `udp6`), each with its `protocol`,
   `address`, `port`, `uid`, the `owner` that holds it (`pid N (command)`, where `/proc` shows that process's
@@ -239,6 +245,44 @@ Where a vendor reads no network policy back, `computerd probe` stands for one, a
 **nothing answers within 10 s**: a target counts as reached only when bytes come back from it. One rule for every
 provider.
 
+- **The gate, before the first call, on every network.** A hosted provider (Modal, E2B and the others built on
+  `HostedProvider`) starting a computer proves from the sandbox's own state before `create` answers, in the targetless
+  probe it already runs for its uid, gid and kernel (no exec of its own), that its programs have no way out of their
+  namespace: no interface up but `lo`, no route out (no default route, IPv4 or IPv6, and none on another interface; an
+  `unreachable`, `blackhole` or `prohibit` route drops what it matches and is no way out), and no resolver the
+  namespace can reach (`nameservers` read, and no port-53 listener in the namespace). The rule is the same under none,
+  open and a list: under open or a list the programs' namespace is network none's, and they reach out only through
+  init's relay on their own loopback (`127.0.0.1:3128`), which carries each connection over a Unix socket to the
+  egress proxy outside, where names resolve; so no resolver is needed inside. Routes, nameservers or listeners it could
+  not read prove nothing and refuse alike. On any refusal the computer is deleted and `create` fails `refused` in
+  words naming the network declared, such as `network: declared none, read back a route out: inet unicast 0.0.0.0/0
+  dev eth0`, `network: declared open, …` or, for a list, by its count, `network: declared allow (3 hosts), …`; the
+  run's first call never goes out. It costs one route dump (about 1 ms) and the port-53 listing's reads, which run
+  beside the rest of the probe. Orgo's Linux desktop (network none alone) runs the same gate at create, and on an
+  agent's computer whose daemon an attach installs again. Attach and `network(ref)` read as before. A unix socket that
+  reaches out of the sandbox is not a route and is not read here.
+- **Open and a list: the outside addresses before the answer.** After the gate, a computer under open or a list tries
+  the outside addresses and init's relay before `create` answers, as before: a direct answer from any outside address
+  refuses it, the relay must answer, and the proxy's policy file must serve the form asked. The outside is reachable
+  through the proxy there, so this is its tripwire, run before the answer; it gets no `CreatedComputer.tripwire`.
+- **The tripwire, beside the first call (network none).** The outside-address probe (the targets below) no longer runs
+  before `create` answers: it starts once the gate passed and runs beside the run's first calls, as
+  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The claim sends each call at once and holds its answer until the tripwire settles. On
+  any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
+  deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
+  is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
+  ends failed in the same words, and the claim never makes the computer again in its place. The claim watches the
+  tripwire from create's answer, before it connects: one that fails while the connect is out (the delete then answers
+  the connect gone) still ends the run in its words, at the claim, at the run's first call or in place of a lost
+  computer. The conformance run treats
+  a computer as ready only once its tripwire settled ok: a failure fails the case that needed it in its words, and the
+  computer is deleted after the tripwire settled. A case that judges whether create made a computer (a planted key's,
+  a spec `check()` refused) still sees that it did, whatever its tripwire read. A call cancelled while
+  its answer is held answers `aborted` at once, but a computer is released only after its tripwire settled, so a run
+  cancelled under it ends once the probe does (its bounds, below: milliseconds where every target is refused, up to
+  the 10 s read bound where a firewall accepts first). A tripwire that passes says its accepted-with-no-answer targets on `onNote`, not in
+  create's `notes`.
+
 - **Targets.** `host:port` is tried over TCP; `host:port/udp` (the `/udp` suffix, on `--connect` and in a provider's
   `probeTargets`) is sent a DNS query over UDP. Modal's and E2B's defaults are TCP to `1.1.1.1:443`, `8.8.8.8:443`
   and `[2606:4700:4700::1111]:443`, and DNS over UDP to `1.1.1.1:53/udp` and `[2606:4700:4700::1111]:53/udp`: DNS over
@@ -264,9 +308,9 @@ provider.
 - **An accepted-but-silent connection is recorded, never refused and never hidden.** Some firewalls accept every
   outbound connection first and decide after, closing a denied one with nothing sent back (E2B documents exactly this).
   Such a connection shows that nothing came back, so it is not counted as reached. The provider keeps the computer and
-  names the targets in its read-back's words: `notes` on what `create` returns and on what `attach` finds, such as
-  `network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443`. `network(ref)` reads back
-  none. The conformance report carries create's notes too, each naming its computer (see
+  names the targets in words: on `onNote` once a create's tripwire passed, and in `notes` on what `attach` finds, such
+  as `network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443`. `network(ref)` reads
+  back none. The conformance report carries the provider's notes too, each naming its computer (see
   [Conformance](#conformance)).
 - **What the rule can and cannot detect.** It detects a TCP or UDP path that carries bytes back within 10 s on a probed
   host:port. It cannot detect:
@@ -397,6 +441,22 @@ and how the pull ended). Every call is a request and its reply: a slow reader ho
 `pushTar(client, dir, pullTarStream(client, path).chunks)` copies a tree on one connection. A push or pull that began
 is always ended, whether it finished, failed, was left or was aborted. `pushTar` owns its source: unless the source is
 read to its end, the push calls its `return()` however it ends, so a pull piped into a push that fails is ended too.
+
+`src/tar.ts` moves a file's body piece by piece both ways: a `TarEntry` with `size` and `chunks` (an async iterable)
+in place of `body` is written as its chunks come, and fails in words where they end short of `size` or run past it;
+`untarPieces(chunks, {take})` gives each file entry with `size` and `chunks` in place of `body` (read them before
+asking for the next entry; what is left is passed over). `untarStream` still gives each entry whole.
+
+`FolderSync` (the synced folder's delta, `src/sync-folder.ts`) holds a bounded number of bytes, never a whole folder
+or large file. Each file's bytes are held under a grant of a `ByteBudget`, a semaphore on bytes that every sync in the
+process shares (`syncBudget`, `SYNC_BUDGET_BYTES` = 256 MiB; `new FolderSync(client, sink, {budget})` takes another).
+A file up to `SYNC_WINDOW_BYTES` (16 MiB) is held whole under a grant of its size. A larger one goes to a sink that
+has `putStream(path, size, chunks)` in pieces, under a grant of `SYNC_WINDOW_BYTES`, and that sink holds at most that
+much of it at once and writes nothing at `path` until every piece has landed. A sink with no `putStream` is handed
+each file whole, under a grant of its size cut to the budget, so that file moves alone. Grants are given first asked,
+first given, and no holder asks for a second grant, so a large file is never passed over and no sync waits on another
+forever. A large file read again whose size and hash match the last put (the racy rule's re-read, a `touch`) is
+hashed as it is read and put nothing, as a whole one is.
 
 ### Security
 
@@ -699,6 +759,8 @@ live under:
   | `SPRITES_TOKEN` | Fly Sprites' `token`: the name Fly's own CLI reads |
   | `INSTABOX_API_KEY` | InstaBox's `apiKey`: the name InstaBox's own CLI and SDK read |
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
+  | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
+  | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -1336,6 +1398,12 @@ runs on the VM runtime, or on gVisor for a GPU computer (below). Its unit tests 
   Modal's command router, not the sandbox's network, so network none still works. A Docker-gated test
   (`test/docker/pid1-commands.docker.test.mjs`) runs the entrypoint, the install and the bridge in a root container with
   no network.
+- **After the first create, from a baked image.** The provider bakes the image with the daemon installed
+  (`Sandbox.snapshotFilesystem`, kept a day, `ttlMs`) from a seed sandbox made for it alone (command `sleep 300`),
+  which is terminated once the image is made. Each later create is a new sandbox from that image (`images.fromId`).
+  Its one `verify` command reads the daemon back, checks it against the create's sha256 and writes the marker the
+  entrypoint waits for: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). The bake is scoped
+  to the client's token id, server and app, so it needs a token id in the client's profile.
 - **The daemon becomes the computer's user.** Modal containers always run as root and ignore an image's `USER`, so
   `--user` is how a Modal computer gets the non-root default the protocol asks for (2510:2510, or the `daemonUser`
   option), or the uid its spec asks for (`spec.user`, a uid or uid:gid in numbers). Init leaves itself and every program
@@ -1520,6 +1588,11 @@ the sandbox from its default snapshot; the provider never guesses a snapshot's n
 `default` is reached by its id.) Create records the image it was asked for in the label `agentrun.computer.image`,
 beside the deadline's in the provider's own namespace, and attach reports that as `image`.
 
+A Daytona computer is never baked ([PROVIDERS.md](PROVIDERS.md), "A baked image"): every create on connect exec
+uploads and installs the daemon. Daytona's hosted cloud refuses a snapshot over a sandbox's commit ("imageName may not
+reference an internal Daytona snapshot registry"), and a sandbox made from the commit alone took 2.4-4.5 s to create
+live, against 63-122 ms from Daytona's default pool.
+
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
 declares `capabilities().mount` `[]`, and `check()` refuses an Archil mount up front, code `refused`, in the
@@ -1558,7 +1631,8 @@ of its own (`runAsync`, `suppressInputEcho`), its argv one shell line, its outpu
 its exit code from the session once that stream ends (the toolbox ends it once the command's exit code is written,
 `apps/daemon/internal/util/log_reader.go`), so a command that runs for hours costs no call while it runs. These are
 `framedExec`'s pieces (`src/hosted/framed-exec.ts`). The session is deleted once the command ends, or when the
-provider ends it:
+provider ends it. A command whose exit code was read answers without waiting for that DELETE. A DELETE that fails is
+reported through `onNote`, and the sandbox's delete waits for those still in flight:
 
 1. Upload the static binary through the toolbox's file upload, to `/tmp/agentrun-computerd-<random>`:
    `/files/upload-v2`, or `/files/upload` when the toolbox answers 404 for it. An older toolbox, as a self-hosted
@@ -1566,7 +1640,10 @@ provider ends it:
    on the older route.
 2. Install it with the shared install script: root-owned, mode 755, at
    `/opt/agentrun/computerd`, and make `/work` (its home) and `/run/agentrun` (its socket's directory). As root, or
-   through passwordless `sudo`; a sandbox with neither is refused in the script's words. The script prints the
+   through passwordless `sudo`; a sandbox with neither is refused in the script's words. Steps 2 and 3 are one session
+   command after the upload (an Archil computer's are two, its folder mounted between them). The binary is written
+   beside its path and moved into place only once it reads the uploaded sha256; one that reads another is removed and
+   refused, and init is never started. The script prints the
    installed binary's sha256 (`sha256sum`, BusyBox's or coreutils'), which must be the uploaded one's. It makes
    `/opt/agentrun` root's, mode 755, even when the snapshot already had it, removes whatever was at the daemon's path
    first, and then holds the whole path to one rule: the binary, `/opt/agentrun`, `/opt` and `/` each owned by root
@@ -1685,13 +1762,14 @@ the TTL.
   name lists, as a retry does (or answers `exists` when none lists). A create that fails without a 4xx
   answer, or is aborted, may still have made the sandbox, so the adapter deletes the name it chose. Then it waits for
   `started` (polling `GET /sandbox/{id}`), pushes in and starts the daemon, checks the daemon and probes its network
-  none from inside, and waits until the label listing shows the new computer twice running. Daytona's `GET /sandbox`
-  is eventually consistent (`daytonaio/daytona@b5a5d9e7:apps/api/src/sandbox/controllers/sandbox.controller.ts:130-146`:
-  an OpenSearch index the API never writes itself), and on a hosted deployment it left new sandboxes unlisted past
-  15 s. So a sandbox still unlisted after `listedMs` (15 s unset; `listedMs` or `DAYTONA_LISTED_MS`, in ms) is read by
-  its id: one that reads `started` with its labels is kept, with a note naming the labels, the sandbox and the wait,
-  and `list()` leaves it out until the listing shows it; a retry of its request on the same provider finds it by its
-  id. Any other answer fails create `timeout` in those words. A sandbox that reads `error` or `build_failed` is gone, and create fails `vendor` with Daytona's
+  none from inside, and answers: it never waits for the label listing. Daytona's `GET /sandbox` is eventually
+  consistent (`daytonaio/daytona@b5a5d9e7:apps/api/src/sandbox/controllers/sandbox.controller.ts:130-146`: an
+  OpenSearch index the API never writes itself), and on a hosted deployment it left new sandboxes unlisted past 15 s.
+  So until the listing shows the new sandbox twice running, `list()` (and every sweep through it) and a retry of its
+  request on the same provider read it by its id, and a check after create polls the listing. A sandbox still unlisted
+  after `listedMs` (15 s unset; `listedMs` or `DAYTONA_LISTED_MS`, in ms) is read by its id: one that reads `started`
+  with its labels is kept, one that reads otherwise is deleted, and either is said on `onNote`, naming the labels, the
+  sandbox and the wait. Release, or create's signal ending, stops the check. A sandbox that reads `error` or `build_failed` is gone, and create fails `vendor` with Daytona's
   `errorReason`. Any failure or abort after the sandbox exists deletes it, and create never returns ok once its signal
   has aborted.
 - `attach({ id })` takes a sandbox id (or a computer's name, which Daytona answers to as well); `attach({ labels })`
@@ -1784,7 +1862,7 @@ no exec and no upload: create sends the boot env as `CreateSandbox.env`, `AGENTR
 words), create starts `agentrun-dial` itself in a toolbox session of its own, `agentrun-dial`: one async session
 command, as root, that sets `umask 077` (so init's start log is root's alone whatever the toolbox's umask, and the
 computer's programs inherit 077),
-then `&&` takes others' access off each socket `/tmp/dbus-*` names (the sockets step the exec path runs before init),
+then `&&` takes others' access off each socket `/tmp/dbus-*` names (as the exec path's start does before it starts init),
 then `&& AGENTRUN_ATTACH_URL='<url>' exec /usr/local/bin/agentrun-dial`, so a step that fails starts nothing. It is the
 launch line E2B's dial runs (`dialLaunch`), with no rootOnly paths here. The URL is no secret; the token stays in the sandbox's
 env, which the command inherits, and is on no command line. A session Daytona refuses fails create in its words, and
@@ -1807,8 +1885,10 @@ What each part of a dial sandbox rests on:
 - **A snapshot, never an image.** A create names a snapshot; a snapshot is made from "any publicly accessible image"
   whose tag is not `latest`, `lts` or `stable` ([docs: create snapshots](https://www.daytona.io/docs/en/snapshots.md#create-snapshots)).
   The one that holds `agentrun-dial` is the box image's, `agentrun-box-<recipe hash>`: `box/build-daytona.py`
-  builds it from `box/Dockerfile`, or `POST /snapshots` makes it from the published
-  `ghcr.io/parcha-ai/agentrun-box:<recipe hash>`, with or without the same `entrypoint`. The conformance module's run image on
+  makes it from the published `ghcr.io/parcha-ai/agentrun-box:<recipe hash>` by its linux/amd64 digest, as a deploy
+  that registers it does, and refuses when that image is not published; `--from-dockerfile` builds it from
+  `box/Dockerfile` instead. A deploy reuses a snapshot of that name only when it holds the published image, so one
+  built from the Dockerfile stops it. The conformance module's run image on
   dial is that name. A snapshot carries its own resources: a create that names one sends none (400 "Cannot specify
   Sandbox resources when using a snapshot", live 11-11).
 - **The boot env reaches `agentrun-dial`.** The runner puts `env` in the container's env
@@ -2044,6 +2124,35 @@ The clouds whose docs say they speak E2B's API, and what each needs. None of the
 
 ### How the daemon gets in, and how it is reached
 
+The steps below are the first create of a template. After it, the provider bakes the template with the daemon
+installed into a full snapshot, memory and disk (`Sandbox.createSnapshot`, `mode: "full"`, named
+`agentrun-seed-<account and template, 8 hex>-<daemon's sha256, 12>`) from a seed sandbox made for it alone, which is
+killed once the snapshot is made. The name is the same in every process: one that starts again finds it
+(`Sandbox.listSnapshots`) and bakes nothing, and a bake of a name E2B holds builds over that template, never beside it.
+Each later create is a new sandbox resumed from that snapshot. Nothing of ours runs in the seed when it is taken: its
+env is E2B's alone, the upload and the install have exited, and init never started, so the only thing of ours in it is
+computerd at `/opt/agentrun/computerd` (0755, root's, its bytes read back to the daemon's sha256). Its one `ready`
+command reads the daemon back and checks it against the create's sha256, then closes the session buses and starts
+init: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). E2B keeps a snapshot until it is
+deleted, so after each bake the provider lists this key's snapshots of the same account and template
+(`Sandbox.listSnapshots`: each one's id, `team/name:tag`, and its names, `team/name`), reads each one's template by
+the name it listed (`GET /templates/aliases/{team/name}` for its template id, then `GET /templates/{templateID}`;
+`GET /templates/{snapshot id}` answers 404) and deletes, by the id the listing gave (`Sandbox.deleteSnapshot`), those
+of another daemon build whose `lastSpawnedAt`, else `createdAt`, is more than 7 days old (`bake.sweepAfterMs`), never
+the current build's. Live on 12-03, a sandbox made from a snapshot left its template's `lastSpawnedAt` null and
+`spawnCount` 0, so an E2B snapshot's age counts from its making: an old build still in use by a process of another
+daemon build is deleted all the same, and that process's next create from it fails `not_found`, drops the image and
+installs and bakes again. A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on
+`onNote`, and installs as before.
+
+Sandboxes resumed from one snapshot share the seed's kernel memory, its `boot_id` too, as plain creates from one E2B
+template already do (three creates from E2B's base template read one `boot_id` live on 12-03). One thing in this repo
+keys off `boot_id`: serve's `processIdentity` (packages/serve/src/harness-install.ts), `<boot_id>:<process start>`,
+the owner of an install or CLI-learning hold (`takeHold`) on the server's own host, which tells a live owner from one a
+reboot ended. It never runs in a computer, and no hold is in a snapshot: the seed runs the daemon's upload and install
+alone, never serve, a harness install or a hook. A hold written in one sandbox is on that sandbox's disk, which no
+other reads, so sandboxes that share a `boot_id` never judge one hold.
+
 E2B's envd is the sandbox's first process, a systemd service with `Restart=always` (e2b-dev/infra
 `envd.service.tpl:26-30`), so computerd is a `child`, as on Daytona, and init's exit leaves the sandbox:
 
@@ -2061,8 +2170,9 @@ E2B's envd is the sandbox's first process, a systemd service with `Restart=alway
    taken off group and other users. It fails create if any entry is still not root's alone. It runs before anything of create's is in the
    sandbox, so the daemon's install and the Archil helper's sha256 check read what only root can change. Then
    `files.write` uploads the daemon as root to `/tmp/agentrun-computerd-<random>` (`index.mjs:2332-2435`), and the
-   same install command as Daytona's (`src/hosted/scripts.ts`) moves it to `/opt/agentrun/computerd`, root-owned, and
-   prints its sha256, which must be the uploaded one's, and who installed it (a create note).
+   same install as Daytona's (`src/hosted/scripts.ts`) moves it to `/opt/agentrun/computerd`, root-owned, and
+   prints its sha256, which must be the uploaded one's, and who installed it (a create note). As on Daytona, the
+   install and step 4 are one command (two for an Archil computer).
 4. The adapter's start command, a background command as root, starts `computerd init --deadline <time> --user
    2510:2510 --own-network --max-deadline <create's time plus the cap>` with `DISPLAY=:0`, in a clean environment,
    detached: in a session of its own (`setsid`), its output to `/run/agentrun-init.log`, so the command ends at once
@@ -2149,7 +2259,7 @@ future". `e2b-dev/infra@ff3922213` `packages/orchestrator/pkg/tcpfirewall/handle
 hostname from the connection's first bytes, decides, and closes a denied connection without dialing the destination.
 E2B documents no stricter setting: `allowInternetAccess: false` is `denyOut 0.0.0.0/0`, and `dnsServers` matters only
 with a domain in `allowOut`. Under the shared rule only an answer refuses network none, so such a sandbox is kept, and
-create's and attach's `notes` name the accepted targets: `network: none; accepted with no answer (no bytes came back):
+create's tripwire (on `onNote`) and attach's `notes` name the accepted targets: `network: none; accepted with no answer (no bytes came back):
 1.1.1.1:443, 8.8.8.8:443`. The one live diagnostic (2026-11-07, a tool since removed) read that: every IPv4 target on 443/tcp and 80/tcp accepted
 and closed with 0 bytes, no answer on 53/udp, and, in the provider's own probe, no accept from the IPv6 target. UDP
 is not proxied: the same firewall drops non-TCP to the user deny set, which `denyOut` fills, in nftables
@@ -2196,9 +2306,10 @@ words, whatever its value, and every sandbox is made with public traffic off.
   `cpus`, `memoryMb` or `pids` (a template's size is its own), `user`, `workdir` and any other field.
 - `create` waits for the sandbox to run; E2B's create options are not read back. Then the daemon: hello (version,
   `linux`, `amd64`, kind and groups), `/proc/self/status` (uid and gid 1000, no groups, `NoNewPrivs` 1, every
-  capability set zero), `/proc/self/cwd` (`/work`), `/proc/self/exe`; and for none, the probe. It waits until the label
-  listing shows the new computer, or, still unlisted after `listedMs`, keeps it when a read by its id finds it running
-  with its labels (the shared adapter's rule, as on Daytona). A failure, mismatch or abort at any step kills the sandbox and waits for it to go;
+  capability set zero), `/proc/self/cwd` (`/work`), `/proc/self/exe`; and for none, the probe. It never waits for the
+  label listing: until the listing shows the new computer, `list()` and a retry read it by its id, and a check after
+  create reads it by its id at `listedMs`, keeping one that runs with its labels and deleting any other (the shared
+  adapter's rule, as on Daytona). A failure, mismatch or abort at any step kills the sandbox and waits for it to go;
   create never returns ok once its signal has aborted.
 - `attach({ id })` or `attach({ labels })` reads the computer from E2B and, for a running computer, the daemon, as at
   create. `image` is the template create was asked for, from its label.
@@ -3479,6 +3590,110 @@ ssh2 verifies, whose sha256 is `hostKeyFingerprint`; a taken name answering 409;
 `deleted` record; sshd's port 22 being the one vendor listener; `minimal` being on every paid plan; the 8 KiB metadata
 bound counting compact JSON; a silent SSH channel holding 75 s; and root making a network namespace.
 
+## Freestyle
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's FREESTYLE_API_KEY); the machines dial the server's public address.
+const freestyle = await providerFor("freestyle", { apiKey, dial: { url: publicUrl, tokens, hub } });
+const image = await freestyle.prepareImage(); // the sh- id of agentrun-box-<recipe hash>, found or built in the account
+```
+
+A Freestyle computer is a [Freestyle](https://www.freestyle.sh/docs/vms.md) VM with a kernel of its own. It starts from
+one of:
+- the box image's snapshot in the key's account, slug `agentrun-box-<recipe hash>`;
+- another snapshot, by its `sh-` id or its slug;
+- a public snapshot, as `{owner}/{slug}`.
+
+Freestyle's base snapshots (`freestyle/...`) have no `agentrun-dial`, so they're refused. `prepareImage()` finds the box
+snapshot, or builds it once on `freestyle/ubuntu`, as [PROVIDERS.md](PROVIDERS.md#machines-that-dial-in) says. It is a sandbox alone, and its machines dial the server (facts.connect `"dial"`): Freestyle's exec answers once
+the command ends, and its SSH gateway publishes no host key to pin. Freestyle runs on the shared machine-host adapter:
+`src/freestyle.ts` is its `MachineHost`, over the Freestyle API (`https://api.freestyle.sh/v5`, `Authorization: Bearer
+<key>`) with `fetch` and the shared REST client, no SDK.
+
+| MachineHost | Freestyle |
+| --- | --- |
+| `create` | `POST /v5/vms` with the request's name as `slug`, the snapshot as `snapshotId`, the packed labels as `metadata`, `ttlSeconds` at the backstop, `autoDeleteSeconds: 0`, `automaticRestart: false` and a firewall that allows public egress; a 409 is a taken slug where the slug reads a VM (`exists`), else no capacity (`limit`). Then `GET /v5/vms/{id}` until it reads `running`, and one `POST /v5/vms/{id}/exec-await` as root that writes the launch script and starts `agentrun-dial` under `setsid`, with the boot env as the command's env, never sent again once it may have run. A create that fails after the POST deletes the VM by its id, and its error is never a refusal |
+| `get` | `GET /v5/vms/{id}`: starting is starting, running is running, pausing, paused and stopped are stopped, another state stopped with a why; a 404 is none |
+| `list` | `GET /v5/vms?metadata=<name>:<value>,...`, every page by `offset`, then the asked labels kept here |
+| `delete` | `DELETE /v5/vms/{id}`, a 404 done |
+| `dialLog`, `dialExit`, `redial` | `exec-await` reads of `agentrun-dial`'s log and exit, and its start again with create's env, from the creating process alone |
+
+No `exec` or `upload` (the machine dials) and no `extend` (the janitor moves the deadline label). `check()` takes a
+snapshot by id or slug or a public `{owner}/{slug}` and no size (a VM has its snapshot's). `LIMIT_EXCEEDED` is a
+`limit`; `UNAUTHORIZED` and `FORBIDDEN` are `denied`. The daemon user can't be uid 1000, the VM user's. Every call,
+retries included, ends at its caller's bound or abort. Output that echoes the dial token never reaches an error: it's
+shown as `<AGENTRUN_ATTACH_TOKEN>`.
+
+`install.sh` builds on Freestyle's Ubuntu 24.04 base. Ubuntu has no `firefox-esr`, so its `desktop` step takes it from
+Mozilla's APT repository.
+
+Unverified until the live run:
+- exec-await's env reaches its command, run as root;
+- a process exec-await detached with `setsid` lives on after the call;
+- a call that asks for no background request is answered inline;
+- a taken slug answers 409, and a 409 with no VM under the slug means no capacity;
+- a deleted VM reads 404;
+- the metadata filter matches every pair, and metadata keys take the packed names;
+- the VM is amd64 with its own kernel, where root makes a network namespace;
+- the public-egress rule lets the VM resolve names;
+- a command of some 20 KB is taken whole;
+- a VM booted from a snapshot of a running VM starts `agentrun-dial` cleanly;
+- a snapshot found by its slug is ready to boot.
+
+## Maritime
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's MARITIME_API_KEY); the server needs a public https address, which the VM dials.
+const maritime = await providerFor("maritime", { apiKey, dial: { url: "https://agentrun.example.com", tokens, hub } });
+const image = await maritime.prepareImage?.(); // the box snapshot, found in the account or built there once
+if (image?.ok) await maritime.create({ image: image.value, lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A Maritime computer is a [Maritime](https://maritime.sh/docs) VM: an isolated Linux micro-VM with its own kernel,
+started from the box snapshot. Maritime's create takes a stock template or a snapshot the account saved, and refuses an
+OCI reference (`404 snapshot_not_found`, whatever its docs say), so `prepareImage()` looks for
+`agentrun-box-<recipe hash>-<build hash>` in `GET /v1/snapshots` and builds it when the account has none: a VM of
+`base` (Ubuntu 24.04), the recipe written to it, `box/install.sh` run as root through `sudo -n`, then, once its own
+check passed, `sudo` given back to the data plane's `user` for one command alone, the dial launcher
+`/usr/local/sbin/agentrun-maritime-dial`, with the boot env's names kept ([PROVIDERS.md](PROVIDERS.md#machines-that-dial-in)
+says why and how), the VM saved with `POST /v1/sandboxes/{id}/save` and deleted on every path. One deadline of 45
+minutes bounds the whole build, every listing page, command and save with their retries; the build VM's delete has 60 s
+of its own, and its time limit is 2 hours (`BUILD_MS`, `CLEANUP_MS` and `BUILD_TTL_S` in `src/maritime.ts`). A delete
+that fails names the VM in the failed build's error, or in a note (`onNote`) when the snapshot was saved. Build VMs are
+named `agentrun-box-build-` and labelled `agentrun-box-build`, so no computer listing or janitor sees them; each
+`prepareImage()` deletes the ones older than a build and its delete. A new recipe or launcher is a new snapshot. It is a sandbox alone: no desktop and no Archil mount. Maritime runs on the shared machine-host adapter
+([PROVIDERS.md](PROVIDERS.md)) as a [dial](PROVIDERS.md#machines-that-dial-in) host: a command's stdin is one string
+given at its start, which can't carry the daemon's stdio, so the VM dials the server. `src/maritime.ts` is its
+`MachineHost`, over Maritime's REST API with `fetch` and the shared REST client (no SDK): the control plane
+(`https://api.maritime.sh/v1`, `Authorization: Bearer <key>`) and each VM's data plane (its `dataPlaneUrl`, its
+`secret` in `X-Maritime-Token`).
+
+| MachineHost | Maritime |
+| --- | --- |
+| `create` | `POST /v1/sandboxes` with the request's name, the image as `from`, the labels as `metadata`, egress `all`, `keepAwake` and the backstop as `timeLimitSeconds`; a `200` (the live VM of that name) is `exists`. Once the VM reads `running`, `POST {dataPlaneUrl}/commands` starts `sudo -n /usr/local/sbin/agentrun-maritime-dial` in the background, the boot env as the command's env: every data-plane command runs as the VM's `user` (uid 1000) and a command has no user field (maritime-sdk 0.13.0 `RunParams`), so root comes from `sudo`, which the box snapshot grants for that one command |
+| `get` | `GET /v1/sandboxes/{id}`: `starting` and `resuming` are starting, `pausing` and `paused` stopped, `error` stopped with Maritime's reason; `ended` and a 404 are none |
+| `list` | `GET /v1/sandboxes?namePrefix=computer-&limit=100`, every page by cursor, ended VMs left out, then the asked labels matched here |
+| `delete` | `DELETE /v1/sandboxes/{id}` (repeatable), a 404 done |
+| `dialLog`, `dialExit`, `redial` | `GET {dataPlaneUrl}/commands/{id}` of agentrun-dial's command: its stdout and stderr, its exit code (a killed one 128 and its signal), and the same command started again; the id is kept in the process that made the VM |
+
+No `exec`, `upload` or `extend` (the janitor ends a VM at its deadline, Maritime at its time limit). `check()` takes 1
+to 16 vCPUs and 1 to 64 GiB in whole GiB, and an image that is a snapshot of the account by its name: the box snapshot,
+or one saved from a VM of it. It refuses an OCI reference and the stock templates (`base`, `code-interpreter`,
+`desktop-linux`), which hold no `agentrun-dial`. A 401 or 403 is `denied`, a 402 (a trial's size or spend cap) or 429
+`limit`, and every refusal carries Maritime's error code.
+
+Measured live on `base`: amd64, Ubuntu 24.04 with systemd as PID 1 and apt, 12 GiB of disk; data-plane commands run as
+uid 1000 with passwordless `sudo`, and root makes a network namespace; a snapshot saved from a running VM boots
+running; `DELETE` takes the id alone. Unverified until the live run: no vendor agent on TCP; a background command's env
+reaching its process through `sudo`'s kept names; the data plane running commands once `user` has left the group
+`sudo`; the box build's time on `base`; a VM from the snapshot at another
+size than the build VM's; metadata taking the dotted label names with room for all of them; and a name reused once its
+VM ended making a new VM.
+
 ## Northflank
 
 ```ts
@@ -3920,7 +4135,7 @@ pnpm --filter @parcha/agentrun-computer run build          # the TypeScript, int
 pnpm --filter @parcha/agentrun-computer run build:daemon   # dist/computerd-linux-amd64 and -arm64, and dist/computerd.json
 ```
 
-`build:daemon` builds the daemon with Go 1.24 or newer when Go is on PATH, and records the daemon source it came from in
+`build:daemon` builds the daemon with Go 1.26.11 or newer when Go is on PATH, and records the daemon source it came from in
 `dist/computerd.json`. Without Go, it takes both binaries from this version's package on npm, but only when that
 package's `computerd.json` names the same daemon source as the checkout (`scripts/daemon-source.mjs`); otherwise it
 stops and says to install Go. Each release carries the record, so a checkout of a released version needs no Go until

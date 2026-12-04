@@ -6,6 +6,7 @@ import test from "node:test";
 import { stagehandDriver } from "../dist/driver/stagehand.js";
 import { cdpProvider } from "../dist/providers/cdp.js";
 import { pageTools, workspaceFiles } from "../dist/index.js";
+import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
 import { CHROME, NO_CHROME, skipIncapable } from "./fixtures/local-chrome.mjs";
 import { killNaming, processesNaming, scratchSync } from "./fixtures/scratch.mjs";
 import { startSite, totp } from "./fixtures/site.mjs";
@@ -68,7 +69,7 @@ test("workspace files go into a real page and downloads come back into the works
     session: async () => ({ driver, tag: ref.tag, sessionId: ref.id, record: { lastUrl: null }, notice: null, interrupted: null, recorded: false, effects: null, downloads: provider.downloads }),
     dispatching: async () => {}, journal: async () => {}, mark: async () => {}, settle: async () => {}, ended: async () => false, dropped: async () => {},
   };
-  const call = { callId: "c1", conversationId: 1, signal: undefined, label: "node", redact: (text) => text, evidence: { file: async () => null }, workspace, files: workspaceFiles(workspace) };
+  const call = { callId: "c1", conversationId: 1, signal: undefined, label: "node", redact: (text) => text, evidence: { file: async () => null }, workspace: folderWorkspace(workspace), files: workspaceFiles(workspace) };
   const tools = pageTools();
   const goto = (route) => driver.run({ code: `await page.goto(${JSON.stringify(`${site.base}${route}`)}); return await page.title();` });
   const textOf = (selector) => driver.run({ code: `await page.waitForSelector(${JSON.stringify(selector)}, { timeout: 5000 }); return await page.locator(${JSON.stringify(selector)}).innerText();` });
