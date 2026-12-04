@@ -2201,27 +2201,44 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             ? { decisions: sessionSpendOf(ratedRecords(decisionsBefore, rateOf, config.servedBy)).spentUsd, paid: sessionSpendOf(ratedRecords(paidBefore, rateOf, config.servedBy)).spentUsd }
             : { decisions: earlierDecisions, paid: earlierPaid });
         };
-        /** What the steps of session `key` (the run's decisions, its paid calls) a provider the server absorbs charged
-         *  have cost (absorbed.ts), read from its records: never the run's to wind down for, as the cap's admission never
-         *  holds it. 0 with none absorbed, and where a figure is unknown (the note then counts it, never less). */
-        const absorbedSpendOf = async (key: string): Promise<number> => {
+        /** What the steps in `records` (a session of the run's decisions or of its paid calls) a provider the server
+         *  absorbs charged have cost (absorbed.ts), as the run's cap reads them: on a run with rates, each at its provider's
+         *  rate, as the note's figures it is taken from are (capSpentUsd). Never the run's to wind down for, as the cap's
+         *  admission never holds it. 0 with none absorbed, and where a figure is unknown (the note then counts it, never
+         *  less). */
+        const absorbedIn = (records: readonly SessionRecord[]): number => {
           const absorbed = absorbedProviders(process.env);
           if (absorbed.size === 0) return 0;
-          const records = await sessions.read(key);
-          const all = sessionSpendOf(records).spentUsd;
-          const own = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
+          const config = specNow?.runCap;
+          const read = config?.rateOf ? ratedRecords(records, config.rateOf, config.servedBy) : records;
+          const all = sessionSpendOf(read).spentUsd;
+          const own = sessionSpendOf(withoutAbsorbed(read, absorbed)).spentUsd;
           return all === null || own === null ? 0 : Math.max(0, all - own);
         };
-        // Kept for the wrap-up's note, which is read at once before each model request: at the claim, then after each
-        // decision and paid call settles. A read that fails keeps the last figure.
-        let absorbedDecided = await absorbedSpendOf(DECISION_SESSION);
-        let absorbedPaid = await absorbedSpendOf(TOOL_SESSION);
-        /** The decisions and paid steps under way that a provider the server absorbs charges for, by id, at their holds
-         *  (`stays`: a hold-only or pending step, counted at its hold whatever the flights count at). The note leaves them
-         *  out of what the run holds, as the tools' gate leaves them out (wrapUpTaken reads each session withoutAbsorbed)
-         *  and the cap's admission never counts them. */
+        // Kept for the wrap-up's note, which is read at once before each model request: the claim's records, read once the
+        // spec gives the rates (as earlierCapOf), then a fresh read after each decision and paid call settles. A read that
+        // fails keeps the last figure.
+        let absorbedAtClaim: { decisions: number; paid: number } | undefined;
+        const absorbedClaimOf = (): { decisions: number; paid: number } => {
+          const read = () => ({ decisions: absorbedIn(decisionsBefore), paid: absorbedIn(paidBefore) });
+          return specNow?.runCap ? (absorbedAtClaim ??= read()) : read();
+        };
+        const absorbedSettled: { decisions?: number; paid?: number } = {};
+        const absorbedDecided = (): number => absorbedSettled.decisions ?? absorbedClaimOf().decisions;
+        const absorbedPaid = (): number => absorbedSettled.paid ?? absorbedClaimOf().paid;
+        /** The decisions and paid steps under way that a provider the server absorbs charges for, by id, at their holds as
+         *  the run's cap reads them (`usd`: on a run with rates, its hold times its provider's rate, the figure capHeldUsd
+         *  gives its flight; `stays`: a hold-only or pending step, counted at its hold whatever the flights count at). The
+         *  note leaves them out of what the run holds, as the tools' gate leaves them out (wrapUpTaken reads each session
+         *  withoutAbsorbed) and the cap's admission never counts them. */
         const absorbedOpen = { decisions: new Map<string, { usd: number; stays: boolean }>(), paid: new Map<string, { usd: number; stays: boolean }>() };
         const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && absorbedProviders(process.env).has(provider);
+        /** A step's hold as the run's cap reads it: times the rate of the provider that charges for it on a run with rates
+         *  (the kernel's capRate of its turn, which a step's `chargedBy` names), else itself. */
+        const capHoldOf = (heldUsd: number, provider: string | undefined): number => {
+          const rateOf = specNow?.runCap?.rateOf;
+          return rateOf ? heldUsd * rateOf(provider) : heldUsd;
+        };
         let decisionsReady: RunDecisions | undefined;
         let decisionsOpen: Promise<RunDecisions> | undefined;
         const decisionsOf = () => (decisionsOpen ??= sessions.open(DECISION_SESSION).then((w) => theCap().decisions(w, flushed)).then((d) => (decisionsReady = d)));
@@ -2242,7 +2259,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           decisions: {
             admit: async (request) => {
               const admission = await (await decisionsOf()).admit(request);
-              if (request.model !== "unreadable" && absorbedBy(request.model.chargedBy)) absorbedOpen.decisions.set(admission.id, { usd: admission.heldUsd, stays: false });
+              if (request.model !== "unreadable" && absorbedBy(request.model.chargedBy)) absorbedOpen.decisions.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.model.chargedBy), stays: false });
               return admission;
             },
             settle: async (id, settled) => {
@@ -2250,7 +2267,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // Out of the note's holds as the cap lets go of it (its settle marks it at once).
               absorbedOpen.decisions.delete(id);
               const usd = await decisions.settle(id, settled);
-              absorbedDecided = await absorbedSpendOf(DECISION_SESSION).catch(() => absorbedDecided);
+              absorbedSettled.decisions = await sessions.read(DECISION_SESSION).then(absorbedIn, () => absorbedDecided());
               return usd;
             },
             spentUsd: () => (decisionsReady ? decisionsReady.spentUsd() : earlierDecisions),
@@ -2261,14 +2278,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           paid: {
             admit: async (request) => {
               const admission = await (await paidOf()).admit(request);
-              if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: admission.heldUsd, stays: request.hold === true || request.pending === true });
+              if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy), stays: request.hold === true || request.pending === true });
               return admission;
             },
             settle: async (id, usd, options) => {
               const paid = await paidOf();
               absorbedOpen.paid.delete(id);
               const settled = await paid.settle(id, usd, options);
-              absorbedPaid = await absorbedSpendOf(TOOL_SESSION).catch(() => absorbedPaid);
+              absorbedSettled.paid = await sessions.read(TOOL_SESSION).then(absorbedIn, () => absorbedPaid());
               return settled;
             },
             spentUsd: () => (paidReady ? paidReady.spentUsd() : earlierPaid),
@@ -2624,7 +2641,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const absorbed = absorbedProviders(process.env);
           for (const key of await capSessions.keys()) {
             // The decisions' and paid calls' spend is their ledgers', added beside this as it stands, what an absorbed
-            // provider charged there taken out at once (absorbedSpendOf): never here too, read at the last admission.
+            // provider charged there taken out at once (absorbedIn): never here too, read at the last admission.
             if (key === DECISION_SESSION || key === TOOL_SESSION || key === spec.session.key) continue;
             const records = await capSessions.read(key);
             const spent = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
@@ -2804,8 +2821,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             return due ? { words: freeWrapUpWords(due.left), freeLimit: near.limit } : undefined;
           };
           if (capUsd === undefined || toldAt(capUsd) || sessionSpent == null || decided === null || paidSpent === null || rest === null || inFlight == null) return freeNote();
-          // What a provider the server absorbs charged is left out, as the cap's admission leaves it out (absorbedSpendOf).
-          const spentUsd = sessionSpent + Math.max(0, decided - absorbedDecided) + Math.max(0, paidSpent - absorbedPaid) + rest;
+          // What a provider the server absorbs charged is left out, as the cap's admission leaves it out (absorbedIn: on a
+          // run with rates, at their providers' rates, as `decided` and `paidSpent` are).
+          const spentUsd = sessionSpent + Math.max(0, decided - absorbedDecided()) + Math.max(0, paidSpent - absorbedPaid()) + rest;
           // The note counts what is out as the tools' gate does (wrapUpTaken), so it never comes later than the gate's first
           // refusal.
           const heldUsd = inFlight;
