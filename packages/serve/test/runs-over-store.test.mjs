@@ -1011,6 +1011,29 @@ test("pause writes a pause command for a workflow run; resume writes a resume co
   assert.deepEqual(rows.map((r) => r.kind), ["pause", "resume"]);
 });
 
+test("a keyed pause or resume is found by its key only within the key's window: a day on, the same key writes its command again", async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-ros-"));
+  dirs.push(dir);
+  let clock = 1_000_000;
+  const store = await openSqliteStore({ file: join(dir, "store.sqlite"), role: "server", now: () => clock });
+  after(() => store.close().catch(() => undefined));
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = await queuedRun(store);
+  const flow = moment({ kind: "workflow" });
+  assert.deepEqual(await pause(store, flow, "idk_p", clock), { run_id: id, paused: true });
+  assert.deepEqual(await resume(store, flow, "idk_r", clock), { run_id: id, paused: false });
+  // A retry within the window: found, nothing written.
+  clock += 60_000;
+  assert.deepEqual(await pause(store, flow, "idk_p", clock), { run_id: id, paused: true, replayed: true });
+  // The key's window is a day (IDEMPOTENCY_TTL_S), as idempotent() keeps its answer: past it, the same key pauses again.
+  clock += 86_400_000;
+  assert.deepEqual(await pause(store, flow, "idk_p", clock), { run_id: id, paused: true });
+  assert.deepEqual((await commandsOf(store, id)).map((row) => [row.kind, row.body]), [["pause", { key: "idk_p" }], ["resume", { key: "idk_r" }], ["pause", { key: "idk_p" }]]);
+  // A pause sent with no key carries nothing, as before.
+  await pause(store, flow);
+  assert.deepEqual((await commandsOf(store, id)).at(-1).body, {});
+});
+
 test("pause of an agentic run is 501 unsupported here, nothing written", async () => {
   const store = await freshStore();
   const id = await queuedRun(store);

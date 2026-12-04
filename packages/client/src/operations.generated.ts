@@ -8628,14 +8628,14 @@ export function resources(call: Call) {
       list: (params?: ListAllRunsParams, options?: RequestOptions): Promise<ListAllRunsResponse> => call("listAllRuns", [], undefined, params, options),
       /** Send the run a message (POST /runs/{run_id}/messages). */
       message: (runId: string, body: SendMessageBody, params?: SendMessageParams, options?: RequestOptions): Promise<SendMessageResponse> => call("sendMessage", [runId], body, params, options),
-      /** Pause a workflow run (POST /runs/{run_id}/pause). */
-      pause: (runId: string, params?: PauseRunParams, options?: RequestOptions): Promise<PauseRunResponse> => call("pauseRun", [runId], undefined, params, options),
+      /** Pause a workflow run (POST /runs/{run_id}/pause). Its second argument may be the options, as it was before it took parameters. */
+      pause: (runId: string, params?: PauseRunParams | RequestOptions, options?: RequestOptions): Promise<PauseRunResponse> => call("pauseRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
       /** Raise a run's spend cap (PATCH /runs/{run_id}). */
       raiseCap: (runId: string, body: RaiseRunCapBody, options?: RequestOptions): Promise<RaiseRunCapResponse> => call("raiseRunCap", [runId], body, undefined, options),
       /** One file's raw bytes (GET /runs/{run_id}/files/{path}). */
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
-      /** Resume a paused workflow run (POST /runs/{run_id}/resume). */
-      resume: (runId: string, params?: ResumeRunParams, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, params, options),
+      /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
+      resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
       /** Start a run (POST /agents/{agent_id}/runs). */
       start: (agentId: string, body: CreateRunBody, params?: CreateRunParams, options?: RequestOptions): Promise<CreateRunResponse> => call("createRun", [agentId], body, params, options),
       /** Start a held run's agent (POST /runs/{run_id}/start). */
