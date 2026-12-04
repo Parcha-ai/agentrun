@@ -212,6 +212,15 @@ export function agyResumeArgs(ask: PtyAsk, last?: string): string[] {
  *  step leaves nothing running and throws. */
 export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach> {
   await mkdir(opts.cwd, { recursive: true, mode: 0o700 });
+  // agy's `!` lines run in $SHELL (`$SHELL -c <line>`): the sandbox's shell (pane-sh.ts), never the runner's. Its
+  // program sits in claudeBinOf's folder, as Claude's does: beneath no folder the CLI may write, so it still runs the day
+  // agy runs jailed (a jail never executes beneath a write path). Made before the pane starts, since a jail's probe opens
+  // every path it is given. Not secret (two paths); gone with the claim's folder.
+  const bin = claudeBinOf(opts.dir);
+  if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The sandbox shell's folder ${bin} is beneath one the CLI may write.`);
+  await mkdir(bin, { recursive: true, mode: 0o755 });
+  const shell = join(bin, "pane-sh");
+  await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
   const agentFile = join(opts.cwd, ".agents", "agents", `${AGY_PANE_AGENT}.md`);
   const mcpConfig = join(opts.home, AGY_MCP_CONFIG);
   const link = linkScript(opts.cwd);
@@ -249,15 +258,6 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
       await writeFile(agentFile, agyAgentFile(servers, told), { mode: 0o600 });
       await mkdir(join(opts.home, ".gemini", "config"), { recursive: true, mode: 0o700 });
       await writeFile(mcpConfig, agyMcpConfig(servers), { mode: 0o600 });
-
-      // agy's `!` lines run in $SHELL (`$SHELL -c <line>`): the sandbox's shell (pane-sh.ts), never the runner's. Its
-      // program sits in claudeBinOf's folder, as Claude's does: beneath no folder the CLI may write, so it still runs the
-      // day agy runs jailed (a jail never executes beneath a write path). Not secret (two paths).
-      const bin = claudeBinOf(opts.dir);
-      if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The sandbox shell's folder ${bin} is beneath one the CLI may write.`);
-      await mkdir(bin, { recursive: true, mode: 0o755 });
-      const shell = join(bin, "pane-sh");
-      await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
 
       const env: Record<string, string> = {
         PATH: opts.path ?? "/usr/bin:/bin",

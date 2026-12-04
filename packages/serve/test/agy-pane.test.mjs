@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { AGY_PIN, AGY_RATER_MODEL, AGY_SIDE_MODEL, agyToolName, geminiPolicy, pinnedRelease, verifyPinnedBinary } from "@parcha/agentrun-harness-acp";
 import { WebSocket } from "ws";
@@ -159,6 +160,34 @@ test("-c finds the run's last conversation when the run wakes on a runner whose 
   assert.equal(await agyLastConversation(home, "/new/data/pane-agy/run-2"), undefined, "another run's folder finds none");
   writeFileSync(join(settings, "cache", "last_conversations.json"), JSON.stringify({ "/old/data/pane-agy/run-1": "conv-1", "/new/data/pane-agy/run-1": "conv-2" }));
   assert.equal(await agyLastConversation(home, "/new/data/pane-agy/run-1"), undefined, "the exact folder first: conv-2 has no file, and the moved one is not taken in its place");
+});
+
+const STAND_IN_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+test("a fresh claim's agy pane passes the jail's probe where a jail holds: every path the jail is given is there at the probe, the sandbox shell's folder too, and agy then runs without it", { skip }, async (t) => {
+  const base = scratch(t, "agy-pane-fresh");
+  const dir = join(base, "private");
+  const session = await startAgyAttach({
+    runId: "run-agy-fresh",
+    makeBox: async () => {
+      throw new Error("no sandbox in this test");
+    },
+    home: join(base, "agy-home"),
+    cwd: join(base, "pane-agy", "run-agy-fresh"),
+    dir,
+    route: { provider: { origin: "http://127.0.0.1:9", credential: () => "provider-key", auth: "bearer" }, model: MODEL },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => undefined },
+    hand: { put: async () => true, drop: async () => undefined },
+    binary,
+    path: process.env.PATH,
+    // The stand-in refuses a --read or --write path that is missing, as the real jail does.
+    jail: STAND_IN_JAIL,
+    log: () => undefined,
+  });
+  t.after(() => session.stop());
+  // The probe held (a failed one would have thrown): the stand-in said tier B, and agy runs without the jail, saying so.
+  assert.equal(session.isolation.tier, "none");
+  assert.match(session.isolation.why ?? "", /the jail here would give tier B/, JSON.stringify(session.isolation));
+  assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the sandbox shell is in place before any terminal starts");
 });
 
 test("the pinned agy runs whole under the terminal host: a person's prompt reaches it, its bash and read run in the sandbox through its own MCP server, its requests (its title and its tool rater's too) go through the run's proxy on the run's model, and a terminal goes on with its conversation", { skip, timeout: 300_000 }, async (t) => {
