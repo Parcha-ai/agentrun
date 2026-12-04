@@ -30,11 +30,11 @@
 // private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
 import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
@@ -46,7 +46,8 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
-import { bearerIs, startPaneBridge } from "./pane-bridge.js";
+import { bearerIs, boxWork, startPaneBridge } from "./pane-bridge.js";
+import { boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
 import { SESSION_STATUS } from "./pi-session-status.js";
 
@@ -89,7 +90,7 @@ export type PiAttachOptions = {
   /** A private folder of this claim's: the bridge's token, pi's HOME. Removed at the stop. */
   readonly dir: string;
   /** The run's model route (model-route.ts), as a native pi run reaches it. */
-  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch" | "cost" | "unpriced"> & { readonly like?: SessionLike };
+  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch" | "cost" | "unpriced" | "contextWindow" | "outputCeiling" | "reasoning" | "thinkingLevelMap"> & { readonly like?: SessionLike };
   /** The pane's booking of each model request. */
   readonly hooks: ModelProxyHooks;
   /** The run's effort (low, medium, high): pi's thinking level at the start of a new session. */
@@ -184,6 +185,42 @@ export function clientLine(line: string): string | undefined {
   }
 }
 
+/** A line of pi's that names an output file (`fullOutputPath`: a `!command`'s answer, its message in a session's, a
+ *  tool's details), as a client gets it: by the sandbox's path, where a client's `read` and `!command` reach it. One of
+ *  this pi's (in `spill`, its TMPDIR on the runner) named in an answer is kept (`keep`, which copies it into the sandbox
+ *  and says where) before the line goes, or not named where it is not kept; one named in an event (a running tool's
+ *  update, its file still being written) is named by the path it will be kept at, the tool's result keeping it. One
+ *  already the sandbox's goes as it is; any other (an earlier claim's, gone with that claim's folder) is not named. A
+ *  line that cannot be read (not JSON, or too deep to write again) is withheld (undefined). Never rejects. */
+export async function withSandboxOutputs(line: string, spill: string, keep: (from: string) => Promise<string>): Promise<string | undefined> {
+  try {
+    const message: unknown = JSON.parse(line);
+    const answer = (message as { type?: unknown } | null)?.type === "response";
+    const swaps: Promise<void>[] = [];
+    const walk = (value: unknown): void => {
+      if (Array.isArray(value)) return value.forEach(walk);
+      if (value === null || typeof value !== "object") return;
+      const object = value as Record<string, unknown>;
+      for (const [key, inner] of Object.entries(object)) {
+        if (key !== "fullOutputPath") {
+          walk(inner);
+          continue;
+        }
+        if (typeof inner !== "string") continue;
+        const name = basename(inner);
+        if (!PI_SPILL_NAME.test(name) || (dirname(inner) !== spill && dirname(inner) !== BOX_SPILL_DIR)) delete object[key];
+        else if (dirname(inner) === spill && answer) swaps.push(keep(inner).then((to) => void (object[key] = to), () => void delete object[key]));
+        else if (dirname(inner) === spill) object[key] = `${BOX_SPILL_DIR}/${name}`;
+      }
+    };
+    walk(message);
+    await Promise.all(swaps);
+    return JSON.stringify(message);
+  } catch {
+    return undefined;
+  }
+}
+
 /** `line` parsed as a JSON object, or undefined where it is none (a stray line of pi's): never throws. */
 function objectOf(line: string): Record<string, unknown> | undefined {
   try {
@@ -204,8 +241,17 @@ export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyE
   // The model's price as the route has it (input, output, cache read and write, its tiers), as a native pi run's session
   // has it (adapter-run-spec.ts), so pi's own count of a session's cost is the run's; a model with no known price, none.
   const cost = route.unpriced ? undefined : route.cost;
-  const like = { ...route.like, ...(cost ? { cost: cost as NonNullable<SessionLike["cost"]> } : {}) };
-  const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, like, reasoning: route.like?.reasoning ?? false }) as unknown as Record<string, unknown>;
+  // The model's own settings where the route's `like` says none (a direct Anthropic route's says only what it takes as
+  // input): whether it reasons and its levels' efforts, which pi offers a person; its window, which pi compacts by; its
+  // output ceiling. pi-ai's stand-ins otherwise (no reasoning, sessionModel's window and 32,000 tokens out).
+  const own = {
+    ...(route.reasoning !== undefined ? { reasoning: route.reasoning } : {}),
+    ...(route.thinkingLevelMap ? { thinkingLevelMap: route.thinkingLevelMap } : {}),
+    ...(route.contextWindow ? { contextWindow: route.contextWindow } : {}),
+    ...(route.outputCeiling ? { maxTokens: route.outputCeiling } : {}),
+  };
+  const like = { ...own, ...route.like, ...(cost ? { cost: cost as NonNullable<SessionLike["cost"]> } : {}) };
+  const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, like, reasoning: false }) as unknown as Record<string, unknown>;
   const pick = (keys: readonly string[]) => Object.fromEntries(keys.filter((key) => model[key] !== undefined).map((key) => [key, model[key]]));
   return {
     providers: {
@@ -261,9 +307,32 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // pi's TMPDIR: its output files go here, in the claim's folder (gone with it), not the runner's /tmp.
     const spill = join(opts.dir, "tmp");
     await mkdir(spill, { recursive: true, mode: 0o700 });
+    // An output file of pi's (its TMPDIR's, by pi's name for one) copied into the sandbox's BOX_SPILL_DIR, then let go
+    // here: the path the model (pi-pane-extension.ts) and a client (withSandboxOutputs) are told is the sandbox's.
+    // Checked before any sandbox is got. Each file once, whoever asks first (the extension's hooks through the bridge's
+    // /keep, the relay below): a second copy would find this one gone. One not kept is asked anew.
+    const kept = new Map<string, Promise<string>>();
+    const keepOutput = (from: string, signal?: AbortSignal): Promise<string> => {
+      let asked = kept.get(from);
+      if (asked) return asked;
+      asked = (async () => {
+        if (dirname(from) !== spill || !PI_SPILL_NAME.test(basename(from))) throw new Error("only an output file of this pi's is kept");
+        const info = await lstat(from);
+        if (!info.isFile()) throw new Error("only an output file of this pi's is kept");
+        if (info.size > SPILL_MAX_BYTES) throw new Error(`the output is ${info.size} bytes, over the ${SPILL_MAX_BYTES} kept`);
+        const bytes = await readFile(from);
+        const to = `${BOX_SPILL_DIR}/${basename(from)}`;
+        await boxWork(box, clock, (client) => boxWrite(client, to, bytes, signal));
+        await rm(from, { force: true });
+        return to;
+      })();
+      kept.set(from, asked);
+      asked.catch(() => kept.delete(from));
+      return asked;
+    };
     // The bridge (pane-bridge.ts): pi's tool operations, on loopback behind their own token (pi is this process's child),
-    // and its output files kept in the sandbox.
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: { from: spill, name: PI_SPILL_NAME, to: BOX_SPILL_DIR, maxBytes: SPILL_MAX_BYTES } });
+    // and its output files kept in the sandbox by keepOutput.
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, keep: keepOutput });
     stops.push(() => bridge.close());
 
     // The run's model proxy: the pane's booking admits and books each request, under the policy that admits the tools
@@ -377,10 +446,22 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     const clients = new Set<WebSocket>();
     const waiting = new Map<string, (line: Record<string, unknown>) => void>();
     const asking = new Map<string, string>();
+    // Lines go to the clients in pi's order. One naming an output file of pi's goes as withSandboxOutputs makes it (an
+    // answer's file kept in the sandbox first), and every line after it waits behind it.
+    let behind: Promise<void> | undefined;
+    const toClients = (line: string | Promise<string | undefined>, by?: WebSocket) => {
+      const send = (sent: string | undefined) => {
+        if (sent !== undefined) for (const client of clients) if (client !== by && client.readyState === client.OPEN) client.send(sent);
+      };
+      if (typeof line === "string" && !behind) return send(line);
+      const next: Promise<void> = (behind ?? Promise.resolve()).then(() => line).then(send).catch(() => undefined).finally(() => {
+        if (behind === next) behind = undefined;
+      });
+      behind = next;
+    };
     const closed = (id: string, by?: WebSocket) => {
       if (!asking.delete(id)) return;
-      const line = JSON.stringify({ type: DIALOG_CLOSED, id });
-      for (const client of clients) if (client !== by && client.readyState === client.OPEN) client.send(line);
+      toClients(JSON.stringify({ type: DIALOG_CLOSED, id }), by);
     };
     let out = "";
     // One UTF-8 stream across pi's chunks: a chunk can end inside a character, which decoding each alone would replace.
@@ -422,7 +503,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         }
         const sent = clientLine(line);
         if (sent === undefined) continue;
-        for (const client of clients) if (client.readyState === client.OPEN) client.send(sent);
+        toClients(sent.includes('"fullOutputPath"') ? withSandboxOutputs(sent, spill, keepOutput) : sent);
       }
     });
     const ask = (command: Record<string, unknown>, ms: number) => new Promise<Record<string, unknown>>((resolve, reject) => {

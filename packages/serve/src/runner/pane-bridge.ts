@@ -12,10 +12,10 @@
 // The sandbox is the session's (sharedBox): got when an operation first needs it, and each operation work on the
 // session's one clock while it runs, so the sandbox never goes under it.
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ActivityClock } from "./activity-clock.js";
 import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
@@ -31,9 +31,20 @@ export function bearerIs(header: unknown, token: string): boolean {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
-/** A CLI's output files (pi's: the whole text of a result it cut) kept in the sandbox by `/keep`: the runner's folder
- *  they are in (the CLI's TMPDIR), the names the CLI gives them, where in the sandbox they go, and the largest kept. */
-export type BridgeKeep = { readonly from: string; readonly name: RegExp; readonly to: string; readonly maxBytes: number };
+/** A CLI's output file (pi's: the whole text of a result it cut) kept in the sandbox by `/keep`: the pane's own, which
+ *  checks the file is one of the CLI's, copies it in (on the sandbox's clock, boxWork) and answers its path there; it
+ *  rejects a file it keeps not, with why. pi's keeps each file once, whoever asks (pi-attach.ts keepOutput). */
+export type BridgeKeep = (from: string, signal?: AbortSignal) => Promise<string>;
+
+/** `work` on the sandbox's client (the session's, got when first needed), work on the session's clock while it runs. */
+export async function boxWork<T>(box: SharedBox<CodexBox>, clock: ActivityClock, work: (client: CodexBox["client"]) => Promise<T>): Promise<T> {
+  clock.work.start();
+  try {
+    return await work((await box.get(() => undefined)).client);
+  } finally {
+    clock.work.end(Date.now());
+  }
+}
 
 export type PaneBridgeOptions = {
   readonly box: SharedBox<CodexBox>;
@@ -54,15 +65,7 @@ type Operation = (body: Record<string, unknown>, output: (data: Buffer) => void,
 
 export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBridge> {
   const { box, clock, keep } = opts;
-  /** `work` on the sandbox's client, work on the session's clock while it runs. */
-  const inBox = async <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => {
-    clock.work.start();
-    try {
-      return await work((await box.get(() => undefined)).client);
-    } finally {
-      clock.work.end(Date.now());
-    }
-  };
+  const inBox = <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => boxWork(box, clock, work);
   const token = randomBytes(32).toString("base64url");
   const tokenFile = join(opts.dir, "bridge-token");
   await writeFile(tokenFile, token, { mode: 0o600 });
@@ -87,22 +90,8 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       return { exitCode: await boxExec(client, opts.command ? opts.command(body.command) : body.command, cwd, output, signal) };
     }),
   };
-  if (keep) {
-    // An output file of the CLI's (its TMPDIR's, by its name for one) copied into the sandbox's `keep.to`, then let go
-    // here: the path the model is told (pi-pane-extension.ts) is the sandbox's. Checked before any sandbox is got.
-    operations["/keep"] = async (body, _output, signal) => {
-      const from = pathOf(body);
-      if (dirname(from) !== keep.from || !keep.name.test(basename(from))) throw new Error("only an output file of this pi's is kept");
-      const info = await lstat(from);
-      if (!info.isFile()) throw new Error("only an output file of this pi's is kept");
-      if (info.size > keep.maxBytes) throw new Error(`the output is ${info.size} bytes, over the ${keep.maxBytes} kept`);
-      const bytes = await readFile(from);
-      const to = `${keep.to}/${basename(from)}`;
-      await inBox((client) => boxWrite(client, to, bytes, signal));
-      await rm(from, { force: true });
-      return { path: to };
-    };
-  }
+  // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).
+  if (keep) operations["/keep"] = async (body, _output, signal) => ({ path: await keep(pathOf(body), signal) });
   const bridge = createServer((req, res) => {
     if (req.method !== "POST" || !bearerIs(req.headers.authorization, token)) return void res.writeHead(req.method !== "POST" ? 405 : 401).end();
     const operation = operations[req.url ?? ""];

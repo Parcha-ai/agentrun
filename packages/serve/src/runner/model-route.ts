@@ -70,6 +70,11 @@ export interface ModelRoute {
    *  session's window (SessionSpec.contextWindow), which each tool result is held to its share of. Absent when the
    *  catalog names none. */
   readonly contextWindow?: number;
+  /** Whether the model reasons, and the effort each of its thinking levels asks for, from the catalog entry, on every
+   *  wire: the model's own, where `like` says them only on a wire that carries them. A pi pane's session takes them where
+   *  `like` says none (pi-attach.ts piModels), so a person is offered the model's own thinking levels. */
+  readonly reasoning?: boolean;
+  readonly thinkingLevelMap?: ThinkingLevelMap;
   /** A request's price from its usage (the proxy's booking reads it): pi-ai's calculateCost, tiers included. */
   readonly price?: (model: string, usage: RouteUsage) => number | null;
   /** The upstream fetch: the route's own, for a model that does not speak Messages. Absent: the network. */
@@ -134,7 +139,7 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     const by = to ? routeChargedBy(to, chosenId) : primaryModelProvider(chosenId);
     return by === undefined ? {} : { chargedBy: by };
   };
-  const route = { model: chosen.model.modelId, named: chosenId, price, cost: target.cost, ...(unpriced.has(chosen.model.modelId) ? { unpriced: true } : {}), outputCeiling: target.maxTokens ?? null, ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), like: sees };
+  const route = { model: chosen.model.modelId, named: chosenId, price, cost: target.cost, ...(unpriced.has(chosen.model.modelId) ? { unpriced: true } : {}), outputCeiling: target.maxTokens ?? null, ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), ...(target.reasoning !== undefined ? { reasoning: target.reasoning } : {}), ...(target.thinkingLevelMap ? { thinkingLevelMap: target.thinkingLevelMap } : {}), like: sees };
   // An Anthropic model speaks Messages itself: the network, at its catalog origin, its key read by name per request.
   // Its requests name the claim's run, turn and attempt only where that origin is serve's own gateway (gatewayHeadersAt).
   if (chosen.model.provider === "anthropic") {

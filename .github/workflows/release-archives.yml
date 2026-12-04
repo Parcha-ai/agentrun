@@ -44,10 +44,16 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      # To read release-cut.yml's run in progress (release-cut.mjs --running-cut), and nothing else.
+      actions: read
     outputs:
       date: ${{ steps.date.outputs.date }}
       # The release both cuts are on, which release-smoke cuts them on again: one tagged since would give them other trees.
       previous: ${{ steps.cut.outputs.previous }}
+      # The commit release-cut.yml was cutting, whose release the cuts are on before it is tagged on GitHub; release-smoke tags it again.
+      running: ${{ steps.running.outputs.running }}
+      # The day that run started, which its cut dates the release with, though it tags after midnight.
+      running-date: ${{ steps.running.outputs.running-date }}
       tree: ${{ steps.cut.outputs.tree }}
       alone-tree: ${{ steps.alone.outputs.tree }}
       after-tree: ${{ steps.after.outputs.tree }}
@@ -69,11 +75,22 @@ jobs:
       - name: The day of the cuts
         id: date
         run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # release-cut.yml tags a release on GitHub only once every release before it has started its uploads, minutes after its run
+      # started, and the cuts here read the tags: with a cut run in progress, its commit's release is tagged here first, so the cuts
+      # are on it as they will be on GitHub (beta.228, 230, 234, 235 and 237 were cut on the release before and built their archives).
+      # A read that fails, or a wrong guess, costs the release a build, as before.
+      - name: The commit release-cut.yml is cutting now, if any
+        id: running
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-cut.mjs --running-cut >> "$GITHUB_OUTPUT"
       - name: Cut this commit as release-cut.yml will, tagged in this checkout only
         id: cut
         env:
           CUT_DATE: ${{ steps.date.outputs.date }}
-        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"
+          RUNNING: ${{ steps.running.outputs.running }}
+          RUNNING_DATE: ${{ steps.running.outputs.running-date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" >> "$GITHUB_OUTPUT"
       - name: Check out the cut
         if: steps.cut.outputs.skip != 'true'
         env:
@@ -253,14 +270,17 @@ jobs:
         with:
           node-version: '24.22.3'
       - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
-      # On the day and on the release release-archives cut it on: the tags made since are deleted in this checkout first, so a release
-      # tagged between the two jobs leaves both cuts as they were packed, and the release takes the one whose tree is its tag's.
+      # On the day and on the release release-archives cut it on: the release of the commit release-cut.yml was cutting then is tagged
+      # here first unless it is tagged on GitHub by now, and the tags made since are deleted in this checkout, so a release tagged
+      # between the two jobs leaves both cuts as they were packed, and the release takes the one whose tree is its tag's.
       - name: Cut this commit again as release-archives did, tagged in this checkout only
         id: cut
         env:
           CUT_DATE: ${{ needs.release-archives.outputs.date }}
           PREVIOUS: ${{ needs.release-archives.outputs.previous }}
-        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
+          RUNNING: ${{ needs.release-archives.outputs.running }}
+          RUNNING_DATE: ${{ needs.release-archives.outputs.running-date }}
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"
       - name: Check out the cut, the tree release-archives packed
         env:
           RELEASE_TAG: ${{ steps.cut.outputs.tag }}
