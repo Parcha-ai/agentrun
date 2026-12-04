@@ -276,7 +276,7 @@ test("the owner's sign-in with an X-Forwarded-For from an address not trusted as
   };
   const none = await tried({});
   assert.equal(none.length, 1, `once a start, with no proxy trusted: ${none.join("\n")}`);
-  assert.match(none[0], / event=forwarded_untrusted peer=(::ffff:)?127\.0\.0\.1$/); // key-gate: loopback, the test's own connection
+  assert.match(none[0], / event=forwarded_untrusted peer=(::ffff:)?127\.0\.0\.1 level=warn$/); // key-gate: loopback, the test's own connection
   assert.equal((await tried({ trustedProxies: [`${CLIENT}/32`] })).length, 1, "a proxy trusted that is not the peer: still said");
   assert.deepEqual(await tried({ trustedProxies: ["loopback"] }), [], "from a trusted proxy: nothing to say");
   const render = await readFile(new URL("../../../render.yaml", import.meta.url), "utf8");

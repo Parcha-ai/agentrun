@@ -145,7 +145,7 @@ class ToolKeysOverStore {
     const reason = UNREADABLE.find((why) => again.some((field) => field.why === why));
     const reenter = reason ? { reason, fields: again.map((field) => field.name) } : null;
     const said = JSON.stringify(reenter);
-    if (reenter && said !== this.said) this.say({ condition: reenter.reason, kept: "store", fields: reenter.fields.join(",") || "unknown", said: REENTER_SAID[reenter.reason] });
+    if (reenter && said !== this.said) this.say({ condition: reenter.reason, kept: "store", fields: reenter.fields.join(",") || "unknown", said: REENTER_SAID[reenter.reason], level: "warn" });
     this.said = said;
     return { keys, reenter };
   }
