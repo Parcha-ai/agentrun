@@ -985,6 +985,12 @@ export class HostedProvider implements ComputerProvider {
 		const another = (read: Result<Machine | undefined>): read is { ok: true; value: Machine } => read.ok && read.value !== undefined && read.value.id !== ref.id;
 		// A read's kept machine that a read since deleted (a later read listed an older one) is no longer the request's.
 		const keeps = (read: Result<Machine | undefined>): read is { ok: true; value: Machine } => another(read) && !deleted.has(read.value.id);
+		// Of the machines the reads kept and no read deleted, the oldest, as #converge picks: a listing may leave out a
+		// machine an earlier read kept, so no one read's verdict decides alone.
+		const oldestKept = (...reads: Result<Machine | undefined>[]): Machine | undefined => {
+			const kept = reads.filter(keeps).map((read) => read.value);
+			return kept.sort(oldestFirst(kept))[0];
+		};
 		const cutOn = (read: Result<Machine | undefined>) => {
 			if (another(read)) cut.abort();
 			return read;
@@ -1017,13 +1023,14 @@ export class HostedProvider implements ComputerProvider {
 		const wire = this.#wires.get(ref.id);
 		this.#wires.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
-		// The later read decides: it saw what the first saw and since. A kept machine a read deleted is passed over; where
-		// no read's kept machine is left, the start was cut, and a failed start reads the name once more, as below.
-		for (const read of [settled, looked]) if (keeps(read)) return yieldTo(read.value);
+		// The oldest machine either read kept is answered; a kept machine a read deleted is passed over. Where no read's kept
+		// machine is left, the start was cut, and a failed start reads the name once more, as below, by the same rule.
+		const older = oldestKept(looked, settled);
+		if (older !== undefined) return yieldTo(older);
 		if (!prepared.ok) {
 			if (!unique) {
-				const kept = await this.#converge(name, ref.id, signal, undefined, deleted);
-				if (keeps(kept)) return yieldTo(kept.value);
+				const kept = oldestKept(await this.#converge(name, ref.id, signal, undefined, deleted));
+				if (kept !== undefined) return yieldTo(kept);
 			}
 			return this.#abandon(ref, prepared.error, signal);
 		}
