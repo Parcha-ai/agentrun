@@ -380,10 +380,13 @@ export async function pinMonid(grants: readonly string[], options: { key: string
   // An endpoint priced by usage, said at the grant that names it, else at its provider's wildcard.
   const grantOf = (endpoint: string) => (grants.includes(endpoint) ? endpoint : `monid:${monidNameOf(endpoint)!.provider}/*`);
   const usage = endpoints.filter((tool) => pin[tool]!.usd === null).map((tool) => ({ tool: grantOf(tool), reason: PRICED_BY_USAGE, message: usageWords(tool) }));
-  // An endpoint the built-in web tools already cover (tool-names.ts MONID_WEB), granted beside one: a warning.
-  const web = endpoints.flatMap((tool) => {
-    const message = builtInWebWords(tool, grants);
-    return message ? [{ tool: grantOf(tool), reason: BUILT_IN_WEB_REASON, message }] : [];
+  // An endpoint the built-in web tools already cover (tool-names.ts MONID_WEB), granted beside one: one warning at the
+  // grant that pinned it, a provider's wildcard said once for all of its endpoints, in the console card's words
+  // (builtInWebWords of the grant).
+  const web = grants.flatMap((grant) => {
+    const covers = endpoints.some((tool) => grantOf(tool) === grant && builtInWebWords(tool, grants) !== undefined);
+    const message = covers ? builtInWebWords(grant, grants) : undefined;
+    return message ? [{ tool: grant, reason: BUILT_IN_WEB_REASON, message }] : [];
   });
   return { pin: Object.fromEntries(endpoints.map((tool) => [tool, pin[tool]!])), warnings: [...usage, ...web] };
 }

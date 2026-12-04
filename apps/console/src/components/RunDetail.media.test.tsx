@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
+import { createClient } from "@/lib/client";
 import type { Run, RunFile } from "@/lib/v2";
 
 // A run that made an image, a clip or a narration (a fal generation saved into its files) shows it in the file viewer
@@ -74,3 +75,26 @@ describe("a run's media in the file viewer", () => {
     expect(page.host.textContent).toContain("Download it to open it");
   });
 });
+
+describe("a run file at a path the client refuses", () => {
+  it("opens with no file URL and no throw: its read says why, and nothing points at it", async () => {
+    // The client's own reads, as the run page is given them: a "." or ".." segment would climb out of the run's files.
+    const client = createClient({ fetch: (async () => new Response("never", { status: 200 })) as typeof fetch });
+    const climbing = file("../x.png", "image/png");
+    const run = { ...f.run, status: "completed", state: "idle" } as Run;
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(createElement(RunDetail, { run, agentName: "maker", messages: messageFeatures, harnessSteers: true, rows: [], files: [climbing, card], actions: {}, tab: "files",
+        readFile: (r: RunFile) => client.readFile("run_1", r.path), fileUrl: (path: string) => client.fileUrl("run_1", path), openFile: climbing }));
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const viewer = host.querySelector("dialog")!;
+    expect(viewer.querySelector("img")).toBeNull();
+    expect([...host.querySelectorAll("a[download]")]).toEqual([]);
+    expect(viewer.textContent).toContain("Not a run file's path: ../x.png");
+    // The listing beside it still opens its other files from their URLs.
+    expect(host.textContent).toContain("media/card.png");
+  });
+});
+

@@ -42,6 +42,7 @@ import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
 import { capOfBody, type KnownProviders, limitsBody, limitsIssues, runLimitsOf } from "./run-limits.js";
 import { outsideWorkspace } from "./workspace-scope.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export { MAX_EVERY_S, MIN_EVERY_S } from "./trigger-schedule.js";
 
@@ -297,7 +298,7 @@ function settingsOf(body: Json, issues: InputIssue[]): { catchup_window_s?: numb
   if (max !== undefined && max !== null && !(Number.isSafeInteger(max) && (max as number) >= 1 && (max as number) <= MAX_ACTIVE_RUNS)) issues.push({ field: "max_active_runs", reason: "invalid", message: `max_active_runs is a whole number, 1 to ${MAX_ACTIVE_RUNS}, or null for none` });
   return { ...(typeof body.catchup_window_s === "number" ? { catchup_window_s: body.catchup_window_s } : {}), ...(typeof max === "number" || max === null ? { max_active_runs: max as number | null } : {}) };
 }
-const WRITABLE = ["name", "enabled", "source", "target", "catchup_window_s", "max_active_runs"];
+const WRITABLE = BODY_FIELDS.createTrigger;
 
 /** Why a trigger of `source` and `target` takes no max_active_runs, if it does not: any start_run trigger of a pushed
  *  or polled source does, with or without accept (set, each event starts its own run up to the cap); a schedule keeps
@@ -1522,7 +1523,7 @@ export class Triggers {
   async release(triggerId: string, key: string, body: Json, cut: (text: string) => string) {
     if (!this.deps.launchHook) throw invalid([{ field: "firing_id", reason: "not_allowed", message: "This server has no launch hook: only a firing the hook handed to its host is released by that host." }]);
     await this.need(triggerId);
-    const issues = unknownFields(body, ["error"]);
+    const issues = unknownFields(body, BODY_FIELDS.releaseTriggerFiring);
     const words = typeof body.error === "string" ? body.error.trim() : "";
     if (!words || words.length > RELEASE_WORDS_MAX) issues.unshift({ field: "error", reason: typeof body.error === "string" ? "invalid" : "wrong_type", message: `error is why the host starts no run for the firing, in plain words: 1 to ${RELEASE_WORDS_MAX} characters.` });
     if (issues.length) throw invalid(issues);

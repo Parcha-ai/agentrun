@@ -76,6 +76,19 @@ describe("lintWorkflow", () => {
       expect.stringMatching(/^\/root\/steps\/1\/branches\/1\/images\/<cert>: the image token/),
     ]));
   });
+  it("warns of a label two nodes of one workflow use, not of one two child workflows each use: a run names a child's steps <child>/<step>", () => {
+    const child = (label: string, inner: string[]) => ({ node: "workflow", label, input: {}, out: "Any", as: `${label}_out`,
+      workflow: { v: 2, name: label, root: { node: "chain", steps: inner.map((l) => ({ node: "code", label: l, code: "s => s" })) } } });
+    const doc = (...steps: unknown[]) => ({ v: 2, name: "t", schemas: { Any: { type: "object" } }, output: { schemaId: "Any", path: "one_out" }, root: { node: "chain", steps } });
+    const issues = (w: unknown) => lintWorkflow(w).map((i) => `${i.path}: ${i.message}`);
+    expect(issues(doc(child("one", ["same"]), child("two", ["same"])))).toEqual([]);
+    expect(issues(doc(child("one", ["same", "same"]), child("two", ["one"])))).toEqual([
+      '/root/steps/0/workflow/root/steps/1/label: the label "same" is also used at /root/steps/0/workflow/root/steps/0; receipts name nodes by label',
+    ]);
+    expect(issues(doc(child("one", ["a"]), child("one", ["b"])))).toEqual([
+      '/root/steps/1/label: the label "one" is also used at /root/steps/0; receipts name nodes by label',
+    ]);
+  });
 });
 
 describe("isDecisionWorkflow", () => {

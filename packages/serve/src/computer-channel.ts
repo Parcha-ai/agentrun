@@ -20,6 +20,7 @@ import type { InputIssue } from "./errors.js";
 import { ApiError } from "./errors.js";
 import { RunFinal, type Store } from "./store/index.js";
 import { unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** The command row kind the server writes. */
 export const COMPUTER_CALL = "computer_call";
@@ -67,7 +68,7 @@ export type ComputerCall = { readonly method: string; readonly params: Record<st
 
 /** A call body's issues: `method` one of PROTOCOL_METHODS, `params` an object when given, no other field. */
 export function callIssues(body: Record<string, unknown>): InputIssue[] {
-  const issues = unknownFields(body, ["method", "params"]);
+  const issues = unknownFields(body, BODY_FIELDS.callRunComputer);
   if (typeof body.method !== "string" || !PROTOCOL_METHODS.includes(body.method)) {
     issues.push({ field: "method", reason: body.method === undefined ? "missing" : "not_an_option", message: `method is one of the computer protocol's methods: ${PROTOCOL_METHODS.join(", ")}` });
   }

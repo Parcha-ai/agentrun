@@ -6,6 +6,7 @@ import { RunGraphView, useRunGraph } from "@/workflow-ui/components/RunGraphView
 import { ClientError } from "@/lib/client";
 import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import escalated from "@/fixtures/run.escalated.graph.json";
+import { BATCH_MID, batchRunAt } from "@/demo/dwf/runs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -40,6 +41,25 @@ describe("useRunGraph", () => {
 });
 
 describe("RunGraphView", () => {
+  it("draws a cap-parked run's begun map item and its map held, with no working node; a running run's still work", () => {
+    const draw = (status: string) => {
+      const g = batchRunAt(BATCH_MID);
+      g.run = { ...g.run, status };
+      const host = document.createElement("div");
+      document.body.append(host);
+      act(() => root?.unmount());
+      root = createRoot(host);
+      act(() => root!.render(createElement(RunGraphView, { data: g, readFile: async () => new Blob([]) })));
+      return host;
+    };
+    const parked = draw("input_required");
+    expect(parked.querySelector(".wf .working")).toBeNull();
+    expect(parked.querySelector(".wf [data-item].held")).toBeTruthy();
+    expect(parked.querySelector(".wf .held > .box")).toBeTruthy();
+    const going = draw("working");
+    expect(going.querySelector(".wf [data-item].working")).toBeTruthy();
+    expect(going.querySelector(".wf .held")).toBeNull();
+  });
   it("opens a node's details as a drawer beside the graph: a line and the drawer's shadow at its left edge", () => {
     const host = document.createElement("div");
     document.body.append(host);

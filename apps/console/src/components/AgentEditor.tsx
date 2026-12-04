@@ -1,6 +1,6 @@
 import { cliLearningOf } from "@/lib/cliLearning";
 import { Archive, ArchiveRestore, ArrowLeft, BookOpen, Brain, Eye, FileText, History, Monitor, Settings, TriangleAlert, Workflow, Wrench } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LearningField } from "@/components/LearningSwitch";
 import { MonidGrants, monidCards } from "@/components/MonidGrants";
 import { ComputerSetting } from "@/components/ComputerSetting";
@@ -14,6 +14,7 @@ import { ConfirmDialog } from "@/components/ui/dialog";
 import { ToolPicker } from "@/components/ToolPicker";
 import { AgentToolSettings } from "@/components/ToolSettings";
 import { AgentSkillsEditor } from "@/components/AgentSkillsEditor";
+import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
@@ -91,6 +92,8 @@ export type EditorProps = {
   permissionGates?: ToolGate[];
   /** A tool whose permission the Tools step opens on, focused (a start refused for it links here). */
   focusTool?: string;
+  /** The server's GET /v2/capabilities answer, as it is: the workflow step's node form offers its choices from it. */
+  nodeFormCapabilities?: NodeFormOptions["capabilities"];
 };
 type Step = "context" | "workflow" | "computer" | "tools" | "skills" | "settings" | "learning" | "history";
 /** The workflow in the form's text, when it parses; else undefined (the saved one stands). */
@@ -130,13 +133,14 @@ const STEPS: { id: Step; label: string; note: string; Icon: typeof FileText }[] 
 /** Create and configure agents with one settings editor and one set of configuration controls. A save makes a
  *  new revision. A save made on a revision that is no longer current is refused (If-Match), and the editor says so
  *  instead of overwriting the other save. */
-export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError, onRetrySkills, caps, onSave, onMakeCurrent, onArchive, onReload, onBack, embedded = false, onEditPromptChange, initialInstructions, step: initialStep, problem: initialProblem = null, notice, draft, validate, providerChoices = [], permissionGates = [], focusTool, mcpServers = null, serverToolSettings, onRetryMcp }: EditorProps) {
+export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError, onRetrySkills, caps, onSave, onMakeCurrent, onArchive, onReload, onBack, embedded = false, onEditPromptChange, initialInstructions, step: initialStep, problem: initialProblem = null, notice, draft, validate, providerChoices = [], permissionGates = [], focusTool, mcpServers = null, serverToolSettings, onRetryMcp, nodeFormCapabilities }: EditorProps) {
   const creating = !agent;
   const d = agent?.definition;
   const sdk = backendSdkOf(d);
   const cli = cliLearningOf(d);
   const sourceOwned = !!d?.native || !!sdk || !!cli;
   const [chosen, setStep] = useState<Step>(initialStep ?? (agent?.kind === "workflow" ? "workflow" : "context"));
+  const nodeFormOptions = useMemo<NodeFormOptions | undefined>(() => (nodeFormCapabilities ? { capabilities: nodeFormCapabilities } : undefined), [nodeFormCapabilities]);
   // Tools are on by default: a new agent starts with every tool its harness runs here; an agent keeps its own. A new
   // agent starts on the place the server gives new agents (a sandbox where it has a box: bash ticked too); else none.
   const startPlace = creating ? newAgentPlace(caps.places) : undefined;
@@ -308,8 +312,10 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
     setBase(unchanged ? (({ tool_settings: _saved, ...rest }) => rest)(sent) : sent);
     if (unchanged) setF(({ tool_settings: _saved, ...rest }) => rest);
   };
-  // A save under way holds nothing: a new agent's save opens its page itself.
-  const guard = useUnsavedChangesGuard(!saving && dirty);
+  // A save under way still holds, even when the form reads as saved again (a change undone after Save, which the save
+  // still carries): one that fails has only this form to say so. A new agent's save that lands lets go of the hold before
+  // it opens the agent's page (AgentsPage).
+  const guard = useUnsavedChangesGuard(dirty || saving);
   // The model a definition that names none runs on, for this harness (the server's default for it).
   const fallback = harnessDefault(f.harness ?? "pi", caps.harnesses);
   // A server signed in to a ChatGPT plan (a harness offers its models): the cap says it counts dollars, which the plan's
@@ -446,7 +452,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
 
           {step === "workflow" && (
             <WorkflowEditor text={f.workflowText ?? ""} onText={(t) => set({ workflowText: t })} base={workflow ? d!.workflow : undefined}
-              baseLabel={current ? `rev ${current.version}` : undefined} validate={validate} tools={f.tools} serverIssues={workflowIssues(problem, workflow)} />
+              baseLabel={current ? `rev ${current.version}` : undefined} validate={validate} tools={f.tools} serverIssues={workflowIssues(problem, workflow)} nodeFormOptions={nodeFormOptions} />
           )}
 
           {step === "computer" && !workflow && caps.computers && (
@@ -621,7 +627,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
         {problem?.kind === "other" && <p className="w-full text-right font-mono text-small text-destructive-text" role="alert">{problem.message}</p>}
       </footer>
       <ConfirmDialog open={guard.asking} title="Leave without saving?" confirm="Leave" cancel="Stay" onConfirm={guard.leave} onCancel={guard.stay}>
-        {creating ? "This new agent is not saved yet." : "Your changes to this agent are not saved."} Leave drops them; Stay keeps them here.
+        {saving ? (creating ? "This new agent is being created. If it fails, Leave drops it; Stay keeps it here." : "A save is on its way. Leave drops any change it does not carry, and every change if it fails; Stay keeps them here.") : `${creating ? "This new agent is not saved yet." : "Your changes to this agent are not saved."} Leave drops them; Stay keeps them here.`}
       </ConfirmDialog>
     </div>
   );

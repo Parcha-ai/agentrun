@@ -31,8 +31,8 @@ const DEFAULT_WAIT_MS = 60_000;
  *  reset (keyless Exa's daily count answers a 429 naming the hours to midnight): the provider is off until then. */
 const MAX_WAIT_MS = 15 * 60_000;
 
-/** `relevance`, under the classifier's rerank+label policy only: how likely the result holds what the search asks
- *  for, 0 to 1. */
+/** `relevance`, where the judge ranks (not where it drops): how likely the result holds what the search asks for, 0
+ *  to 1. */
 export type Hit = { url: string; title: string; snippet: string; published?: string; relevance?: number };
 /** A search's answer: the provider that served it, the objective and the queries it was asked (searchArgs), and its
  *  results; or why there are none. */

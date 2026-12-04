@@ -43,8 +43,8 @@ export async function steps(web) {
   await search("widgets delaware", { n: 4 });
   await search("   ");
   await fetch(PUBLIC);
-  await fetch(PUBLIC, { offset: 10, maxChars: 200 });
+  await fetch(PUBLIC, { part: { offset: 10, maxChars: 200 } });
   await fetch("http://evil.example/");
-  await fetch(PUBLIC, { maxChars: 10 });
+  await fetch(PUBLIC, { part: { maxChars: 10 } });
   return out;
 }

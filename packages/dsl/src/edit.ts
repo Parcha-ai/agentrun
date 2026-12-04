@@ -66,8 +66,8 @@
 //     scope that mention the old key (or one of its `<key>$...` keys) are listed in `mentions`, for the caller to
 //     show. So is a renamed code node's own code when it names the old key: a record it returns with that key still
 //     writes the old name. The validator does not see a read inside code, so that list is the only warning.
-//   - rename refuses a name another node's label or key holds, or that a reference (as `<name>$...` too), an input
-//     or a code source in scope already uses. It also refuses to rename a key another node in scope or the input also writes, since it
+//   - rename refuses a name another node's label or key holds in its workflow, or that a reference (as `<name>$...`
+//     too), an input or a code source in scope already uses. A label in another workflow (a sibling child's) is free. It also refuses to rename a key another node in scope or the input also writes, since it
 //     can't tell whose readers are whose.
 // - renameKey renames the key a node writes: its `as` when it has one (any kind, a map's and a decision node's
 //   included), else its label when that is the key, where it gives the document rename gives; with
@@ -96,7 +96,7 @@
 // - placeholderNode makes the smallest node of a kind that holds no nodes: wrap makes containers of nodes that exist.
 
 import { workflowGraph } from "./graph.js";
-import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
+import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, isPrototypeName, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
 
 type Json = Record<string, unknown>;
 /** A workflow document as JSON: an object whose `root` is a node. */
@@ -581,9 +581,9 @@ const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node =
 /** Whether `text` names `word` as a whole word, or one of its engine-owned `<word>$...` keys. */
 const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_])`).test(text);
 /** Refuse a name `Object.prototype` has (`constructor`, `toString`, `__proto__` and the rest), or `prototype`, as a
- *  label, an `as`, a `failedAs` or a route branch: a read of one that nothing wrote would find the prototype's value. */
+ *  label, an `as`, a `failedAs` or a route branch (vocabulary.ts isPrototypeName, the validator's rule too). */
 const refusePrototypeName = (name: unknown, path: string): void => {
-  if (typeof name === "string" && (name === "prototype" || Object.hasOwn(Object.prototype, name))) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
+  if (typeof name === "string" && isPrototypeName(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
 };
 
 /** A rewrite of state paths: given a path's head (its first dotted segment), the JSON Pointer, from the node, of the
@@ -741,14 +741,15 @@ const inputKeys = (doc: Json, entries: Entry[], scope: string): Set<string> => {
   if (owner && isObject(owner.input)) for (const key of Object.keys(owner.input)) keys.add(key);
   return keys;
 };
-/** Every name a key of the scope could clash with: labels (all but `self`'s), keys written, input keys, the heads of
- *  references and of the output path, the words of code and shell sources (the key a `<key>$...` head or word names
- *  included), and the engine's own keys. */
+/** Every name a key of the scope could clash with: the scope's labels (all but `self`'s), keys written, input keys, the
+ *  heads of references and of the output path, the words of code and shell sources (the key a `<key>$...` head or word
+ *  names included), and the engine's own keys. Another workflow's labels are not among them: a child runs on state of
+ *  its own, and a run names its steps `<child>/<step>`. */
 const namesUsed = (doc: Json, entries: Entry[], scope: string, self?: Entry): Set<string> => {
   const used = new Set([...RESERVED_KEYS, ...inputKeys(doc, entries, scope)]);
   for (const entry of entries) {
-    if (typeof entry.node.label === "string" && entry !== self) used.add(entry.node.label);
     if (entry.scope !== scope) continue;
+    if (typeof entry.node.label === "string" && entry !== self) used.add(entry.node.label);
     for (const key of keysWritten(entry.node)) used.add(key);
     for (const head of headsRead(entry.node)) used.add(head).add(head.split("$")[0]);
     for (const source of sourcesOf(entry.node)) for (const word of source.match(/[A-Za-z0-9_$]+/g) ?? []) used.add(word).add(word.split("$")[0]);
@@ -760,7 +761,7 @@ const namesUsed = (doc: Json, entries: Entry[], scope: string, self?: Entry): Se
 /** A name no name in `used` has, added to it: `base` itself when free, else its stem with the smallest `_<n>` from 2. */
 const fresh = (base: string, used: Set<string>): string => {
   const stem = base.replace(/_\d+$/, "") || "node";
-  if (!used.has(stem) && stem === base && !RESERVED_KEYS.has(stem)) { used.add(stem); return stem; }
+  if (!used.has(stem) && stem === base && !RESERVED_KEYS.has(stem) && !isPrototypeName(stem)) { used.add(stem); return stem; }
   for (let n = 2; ; n += 1) {
     const name = `${stem}_${n}`;
     if (!used.has(name)) { used.add(name); return name; }
@@ -1039,6 +1040,11 @@ export function setField(doc: WorkflowDocument, path: string, field: string, val
   return finish(draft, before, draft.update(before, [...entry.keys, field], () => value === undefined ? DELETE : clone(value)));
 }
 
+/** Another node of `entry`'s workflow labelled `name`. A label is unique in its workflow: a child workflow's labels are
+ *  its own (a run names its steps `<child>/<step>`). */
+const labelHolder = (entries: Entry[], entry: Entry, name: string): Entry | undefined =>
+  entries.find((other) => other !== entry && other.scope === entry.scope && other.node.label === name);
+
 /** Refuse a key another node of the scope or the scope's input also writes: a rename cannot tell whose readers are whose. */
 const checkUnshared = (doc: Json, entries: Entry[], entry: Entry, key: string): void => {
   const others = entries.filter((other) => other !== entry && other.scope === entry.scope && keysWritten(other.node).includes(key));
@@ -1062,7 +1068,7 @@ export function rename(doc: WorkflowDocument, path: string, name: string): Renam
   refusePrototypeName(name, path);
   const keyed = labelIsKey(node) && typeof node.label === "string";
   if (keyed && !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `the label of ${path} is the key it writes, so it takes letters, digits and "_" only: ${JSON.stringify(name)}`);
-  const holder = entries.find((other) => other !== entry && other.node.label === name);
+  const holder = labelHolder(entries, entry, name);
   if (holder) throw new EditError("NAME_TAKEN", path, `${holder.path} is labelled "${name}"`, [holder.path]);
   const relabel = (): Json => draft.update(before, [...entry.keys, "label"], () => name);
   if (!keyed) return { ...finish(draft, before, relabel()), mentions: [] };
@@ -1102,7 +1108,7 @@ export function renameKey(doc: WorkflowDocument, path: string, name: string, opt
   if (typeof name !== "string" || !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `a state key takes letters, digits and "_" only: ${JSON.stringify(name)}`);
   refusePrototypeName(name, path);
   // The node's own label is a name, not a key: its key may take it.
-  const holder = entries.find((other) => other !== entry && other.node.label === name);
+  const holder = labelHolder(entries, entry, name);
   if (holder) throw new EditError("NAME_TAKEN", path, `${holder.path} is labelled "${name}"`, [holder.path]);
   if (namesUsed(before, entries, entry.scope, entry).has(name)) throw new EditError("NAME_TAKEN", path, `"${name}" is already a key, a reference, an input or a word of code in this workflow`);
   checkUnshared(before, entries, entry, key);
@@ -1271,16 +1277,19 @@ export function openPlaceholderAt(text: string, offset: number): { start: number
 }
 
 /** `base`, or its stem (`base` without a `_<n>` ending) with the smallest `_<n>` from 2, so that no label, key,
- *  reference, input key or word of code of any scope of the document holds it, nor an engine key or a name
- *  `Object.prototype` has. `base` is a state key name. */
+ *  reference, input key or word of code of any scope of the document holds it (a child workflow's that holds no node
+ *  yet among them), nor an engine key or a name `Object.prototype` has. `base` is a state key name. */
 export function freshName(doc: WorkflowDocument, base: string): string {
   const before = documentOf(doc);
   if (typeof base !== "string" || !KEY_NAME.test(base)) throw new EditError("NAME_INVALID", "", `a name takes letters, digits and "_" only: ${JSON.stringify(base)}`);
   const entries = entriesOf(before);
-  const used = new Set<string>([...Object.getOwnPropertyNames(Object.prototype), "prototype"]);
-  for (const scope of new Set(["", ...entries.map((entry) => entry.scope)])) for (const name of namesUsed(before, entries, scope)) used.add(name);
-  // `base` itself when free, numbered or not; `fresh` alone numbers a numbered base from its stem even when it is free.
-  if (!used.has(base) && !RESERVED_KEYS.has(base)) return base;
+  const used = new Set<string>();
+  // Each workflow node's path is a scope, its child's first node not yet inserted included: that node is named here.
+  const scopes = ["", ...entries.filter((entry) => entry.node.node === "workflow").map((entry) => entry.path)];
+  for (const scope of scopes) for (const name of namesUsed(before, entries, scope)) used.add(name);
+  // `base` itself when free, numbered or not, and no reserved name (vocabulary.ts isPrototypeName, the validator's rule);
+  // `fresh` alone numbers a numbered base from its stem even when it is free.
+  if (!used.has(base) && !RESERVED_KEYS.has(base) && !isPrototypeName(base)) return base;
   return fresh(base, used);
 }
 

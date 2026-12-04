@@ -19,6 +19,10 @@ afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.in
 
 /** The console's own move (App's `go`): a page with unsaved changes holds it and asks first. */
 const consoleGo = (hash: string) => { if (!holdsMove(hash)) location.hash = hash; };
+/** Whether closing or reloading the tab now gets the browser's own prompt (beforeunload). */
+const unloadAsks = () => { const e = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; };
+/** "Leave without saving?", open: its words. */
+const asked = () => [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find((d) => d.textContent?.includes("Leave without saving?"))?.textContent;
 
 const WF = {
   v: 2, name: "kyb",
@@ -164,6 +168,26 @@ describe("Workflows, a new one", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it("asks before leaving while the create is on its way: one that then fails keeps the form here, and says why", async () => {
+    let answer!: (r: Response) => void;
+    const { v2 } = server((c) => (c.method === "POST" && c.path === "/v2/agents" ? new Promise<Response>((r) => { answer = r; }) : undefined));
+    location.hash = "#/workflows/new";
+    const page = await mount({ v2, go: consoleGo, workflow: null });
+    const name = page.field<HTMLInputElement>("#workflow-name")!;
+    await page.type(name, "Vendor check");
+    await page.click(/^Create workflow$/);
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows/new");
+    expect(asked()).toMatch(/being created/);
+    expect(unloadAsks()).toBe(true);
+    await act(async () => { answer(refusal(422, "input_invalid", "An agent named Vendor check exists.")); });
+    await settle();
+    await page.click(/^Stay$/);
+    expect(location.hash).toBe("#/workflows/new");
+    expect(name.value).toBe("Vendor check");
+    expect(page.host.textContent).toContain("An agent named Vendor check exists.");
+  });
+
   it("refuses pasted text that is not JSON, inline, and sends nothing", async () => {
     const { v2, writes } = server(() => undefined);
     const go = vi.fn();
@@ -241,26 +265,105 @@ describe("Workflows, the editor", () => {
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Leave without saving?");
   });
 
-  it("leaves without asking while a save of what is on screen is on its way, and once it has landed", async () => {
-    const hung = editorServer(undefined, undefined, () => new Promise<Response>(() => {}));
+  it("asks before leaving while a save is on its way, and the tab's close asks too: one that then fails keeps the edits here", async () => {
+    let answer!: (r: Response) => void;
+    const { v2 } = editorServer(undefined, undefined, () => new Promise<Response>((r) => { answer = r; }));
     location.hash = "#/workflows/kyb-check/edit";
-    let page = await mount({ v2: hung.v2, go: consoleGo, workflow: "kyb-check" });
-    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    const page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    const edited = JSON.stringify(withInstructions("First edit."), null, 2);
+    await page.type(box, edited);
     await page.click(/^Save revision$/);
     await page.click(/^Back to workflows$/);
-    expect(location.hash).toBe("#/workflows");
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    act(() => root?.unmount());
-    document.body.innerHTML = "";
+    expect(location.hash).toBe("#/workflows/kyb-check/edit");
+    expect(asked()).toMatch(/on its way/);
+    expect(unloadAsks()).toBe(true);
+    // Another tab saved first: the save is refused while the question is open.
+    await act(async () => { answer(refusal(412, "precondition_failed", "The agent changed since it was read.")); });
+    await settle();
+    await page.click(/^Stay$/);
+    expect(location.hash).toBe("#/workflows/kyb-check/edit");
+    expect(box.value).toBe(edited);
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("The agent changed since it was read.");
+  });
+
+  it("asks before leaving when the edit is undone back to the saved workflow while its save is on its way", async () => {
+    let answer!: (r: Response) => void;
+    const { v2 } = editorServer(undefined, undefined, () => new Promise<Response>((r) => { answer = r; }));
+    location.hash = "#/workflows/kyb-check/edit";
+    const page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    const saved = box.value;
+    const edited = withInstructions("First edit.");
+    await page.type(box, JSON.stringify(edited, null, 2));
+    await page.click(/^Save revision$/);
+    // Undone while the save that carries the edit is on its way: the screen reads as the saved workflow again.
+    await page.type(box, saved);
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows/kyb-check/edit");
+    expect(asked()).toMatch(/on its way/);
+    expect(unloadAsks()).toBe(true);
+    await page.click(/^Stay$/);
+    // The save lands with the edit: what is on screen is now the unsaved change.
+    await act(async () => { answer(json({ ...KYB, revision: "kyb-check-r2", revisions: 2, definition: { ...KYB.definition, workflow: edited } }, 200, { etag: "\"kyb-r2\"" })); });
+    await settle();
+    expect(page.host.textContent).toContain("revision 2 · unsaved changes");
+    expect(box.value).toBe(saved);
+  });
+
+  it("leaves without asking once the save has landed, and the tab's close no longer asks", async () => {
     const { v2 } = editorServer();
     location.hash = "#/workflows/kyb-check/edit";
-    page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    const page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
     await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
     await page.click(/^Save revision$/);
     expect(page.host.querySelector('[role="status"]')?.textContent).toMatch(/Saved/);
+    expect(unloadAsks()).toBe(false);
     await page.click(/^Back to workflows$/);
     expect(location.hash).toBe("#/workflows");
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("says so in the conflict's place when Reload cannot read the current revision, and keeps the edits", async () => {
+    let reads = 0;
+    const { v2 } = server((c) => {
+      if (c.method === "GET" && c.path === "/v2/agents/kyb-check") return ++reads === 1 ? json(KYB, 200, { etag: "\"kyb-r1\"" }) : refusal(500, "internal", "The agent store could not be read.");
+      if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+      if (c.method === "PUT" && c.path === "/v2/agents/kyb-check/definition") return refusal(412, "precondition_failed", "The agent changed since it was read.");
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    const edited = JSON.stringify(withInstructions("First edit."), null, 2);
+    await page.type(box, edited);
+    await page.click(/^Save revision$/);
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("Another save landed first");
+    await page.click(/^Reload$/);
+    expect(reads).toBe(2);
+    const alerts = [...page.host.querySelectorAll('[role="alert"]')].map((a) => a.textContent ?? "");
+    expect(alerts.join(" | ")).not.toContain("Another save landed first");
+    expect(alerts.join(" | ")).toContain("The agent store could not be read.");
+    expect(page.button(/^Try again$/)).toBeTruthy();
+    expect(box.value).toBe(edited);
+  });
+
+  it("a save after a failed Reload shows how that save ended, not the old read failure", async () => {
+    let reads = 0;
+    const { v2 } = server((c) => {
+      if (c.method === "GET" && c.path === "/v2/agents/kyb-check") return ++reads === 1 ? json(KYB, 200, { etag: "\"kyb-r1\"" }) : refusal(500, "internal", "The agent store could not be read.");
+      if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+      if (c.method === "PUT" && c.path === "/v2/agents/kyb-check/definition") return refusal(412, "precondition_failed", "The agent changed since it was read.");
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    await page.click(/^Save revision$/);
+    await page.click(/^Reload$/);
+    expect(page.host.textContent).toContain("The agent store could not be read.");
+    await page.click(/^Save revision$/);
+    const alerts = [...page.host.querySelectorAll('[role="alert"]')].map((a) => a.textContent ?? "").join(" | ");
+    expect(alerts).toContain("Another save landed first");
+    expect(alerts).not.toContain("The agent store could not be read.");
   });
 
   it("takes the saved workflow reformatted or with its keys reordered as no change: Save stays off and Run on", async () => {
@@ -292,10 +395,32 @@ describe("Workflows, the editor", () => {
     expect(link?.getAttribute("href")).toBe("#/agents/kyb-check/settings");
   });
 
-  it("puts what the host passes as the node panel beside the editor", async () => {
-    const { v2 } = editorServer();
-    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check", nodePanel: ({ workflow }) => createElement("p", null, `panel for ${(workflow as { name: string }).name}`) });
-    expect(page.host.querySelector('aside[data-slot="node-form"]')?.textContent).toBe("panel for kyb");
+  it("hands the server's capabilities on to the node form: a selected node's tools are picked from those it may name", async () => {
+    const capabilities = { tools: [{ name: "web_fetch", available: true, summary: "Fetch a page." }], workflows: { node_tools: ["read", "web_fetch"] } };
+    const toolsOf = () => page.host.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
+    const select = async () => { const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]'); expect(node, "the node check").toBeTruthy(); await act(async () => { node!.click(); }); await settle(); };
+    let page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check", capabilities });
+    await select();
+    expect(toolsOf(), "the form's tools field").toBeTruthy();
+    expect(toolsOf()!.getAttribute("data-choice")).toBe("many");
+    expect(toolsOf()?.textContent).toContain("web_fetch");
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
+    await select();
+    expect(toolsOf()).toBeTruthy();
+    expect(toolsOf()!.hasAttribute("data-choice")).toBe(false);
+  });
+
+  it("shows the selected node's form once, inside the editor, and no panel of its own beside it", async () => {
+    const page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
+    const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]');
+    expect(node, "the node check").toBeTruthy();
+    await act(async () => { node!.click(); });
+    await settle();
+    expect(page.host.querySelectorAll('[aria-label="Node properties"]')).toHaveLength(1);
+    expect(page.host.querySelectorAll("[data-node-form]")).toHaveLength(1);
+    expect(page.host.querySelector("[data-slot]")).toBeNull();
   });
 
   it("Run sends the example input and the attached files, then opens the run's live page", async () => {
@@ -340,6 +465,17 @@ describe("Workflows, the editor", () => {
     await page.click(/^Run$/);
     await page.click(/^Start run$/);
     expect((writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!.body as { revision?: string }).revision).toBe("kyb-check-r1");
+  });
+
+  it("Run after a save starts the revision that save made", async () => {
+    const { v2, writes } = editorServer();
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    await page.click(/^Save revision$/);
+    expect(page.host.textContent).toContain("revision 2");
+    await page.click(/^Run$/);
+    await page.click(/^Start run$/);
+    expect((writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!.body as { revision?: string }).revision).toBe("kyb-check-r2");
   });
 
   it("a run the server refuses says the server's message as given, and opens nothing", async () => {

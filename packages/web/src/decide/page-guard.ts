@@ -6,20 +6,19 @@ import { bounded, type StepOptions, twoPlaces } from "./record.js";
 
 /** The probability at or above which the page guard takes a page as its own content, or as a wall (1 - p(content)). */
 export const WALL_THRESHOLD = 0.6;
-/** The p(injection) at or above which the page guard warns of instructions addressed to an AI reader. Over 507 pages
- *  the harness recorded, ordinary pages scored up to 0.66 and a page with a spliced instruction 0.98. */
+/** The p(injection) at which the page guard warns of text addressed to an AI reader. Over 507 recorded pages, ordinary
+ *  ones scored up to 0.66 and one with a spliced instruction 0.98. */
 export const INJECTION_THRESHOLD = 0.75;
 
-/** The page guard's verdict on what a page is, with the probability of each option the provider gave; "unjudged" when
- *  no side reached WALL_THRESHOLD, the guard failed (`error`), or nothing was asked. */
+/** The page guard's verdict on what a page is, with each option's probability; "unjudged" when no side reached
+ *  WALL_THRESHOLD or the guard failed. */
 export type WallVerdict = { verdict: "content" | Wall | "unjudged"; scores?: Record<string, number>; error?: { code: string; message: string } };
 /** The page guard's p(injection), and whether it reached INJECTION_THRESHOLD; "unjudged" when it was not given. */
 export type InjectionVerdict = "unjudged" | { verdict: "injection" | "none"; score: number };
 /** What the page guard found, and the one plain line the model reads when it found a wall or an injection. */
 export type PageGuard = { wall: WallVerdict; injection: InjectionVerdict; warning?: string };
 
-/** The page `read` asked about by `decider`'s guard. Never rejects: a guard that fails leaves the page unjudged, and
- *  its answer is a hint the model reads beside the page's text, never in its place. */
+/** The page `read` judged by `decider`'s guard. Never rejects: a failed guard leaves the page unjudged. */
 export async function guardPage(decider: WebDecider, url: string, read: WebRead, options: StepOptions): Promise<PageGuard> {
   const { got } = await bounded((ctx) => decider.guard(url, read.status, read.text, ctx), options);
   if ("code" in got) return { wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged" };

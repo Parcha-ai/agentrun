@@ -151,6 +151,14 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    hosted?: boolean;
+    deployments?: boolean;
+    sign_in?: {
+      device: {
+        metadata: string;
+        scope: string;
+      };
+    };
     budgets: {
       limits: boolean;
       ceiling?: boolean;
@@ -1197,6 +1205,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    revision?: string;
     limits?: {
       time_usd: number;
       other_usd: number;

@@ -1092,6 +1092,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  revision?: string;
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1280,6 +1281,14 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  hosted?: boolean;
+  deployments?: boolean;
+  sign_in?: {
+    device: {
+      metadata: string;
+      scope: string;
+    };
+  };
   budgets: {
     limits: boolean;
     ceiling?: boolean;

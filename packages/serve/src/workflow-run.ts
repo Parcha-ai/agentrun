@@ -69,6 +69,22 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
   return { issues, warnings };
 }
 
+/**
+ * The one warning a run of `workflow` carries for its reserved names (the DSL's ReservedName: a label, `as`, `failedAs` or
+ * route branch that is one of Object.prototype's own names, or "prototype"), or undefined when it has none. A save refuses
+ * such a name; a document stored before that runs as written, since the engine reads each name as an own key. Each field
+ * and name is said once, in document order. Its words are those names alone, a closed set, and the field each is in: no
+ * label, value or path of the run's own.
+ */
+export async function reservedNamesNote(workflow: Workflow): Promise<string | undefined> {
+  const { validateWorkflow } = await import("@parcha/agentrun-dsl");
+  const named = validateWorkflow(workflow, { executeCode: false, reservedNames: "warn" }).reserved ?? [];
+  const said = [...new Set(named.map(({ field, name }) => `${field} "${name}"`))];
+  if (!said.length) return undefined;
+  if (said.length === 1) return `${said[0]} is a reserved name; rename it on your next save`;
+  return `${said.slice(0, -1).join(", ")} and ${said.at(-1)} are reserved names; rename them on your next save`;
+}
+
 /** How a run of a workflow revision ended, as the store's `carryBack` takes it. */
 export type RunState = "completed" | "failed" | "stopped" | "escalated";
 
@@ -108,7 +124,8 @@ export async function startWorkflowRevision(options: RunOptions): Promise<Workfl
   const refuse = (code: string, message: string) => ({ status: "refused" as const, code, message });
   const unregistered = inspectWorkflow(workflow).requires.tools.filter((tool) => !options.tools.includes(tool));
   if (unregistered.length) return refuse("TOOL_NOT_REGISTERED", `the workflow uses ${unregistered.length} tool(s) this host does not register`);
-  const fits = validateWorkflow(workflow, { executeCode: false, input });
+  // A run takes the document as it was stored: a reserved name a save now refuses is a warning here (reservedNamesNote).
+  const fits = validateWorkflow(workflow, { executeCode: false, input, reservedNames: "warn" });
   if (!fits.ok) return refuse("INPUT_NOT_TAKEN", `the workflow does not take this input: ${fits.issues[0]?.code ?? "invalid"} at ${fits.issues[0]?.path || "its root"}`);
   const request = { key: run.runId, workflow, input, bind: { agent: run.agentId, revision: run.revision.id } };
   return (await options.workflows.start(options.harness, request, options.context, { background: true })).wait(options.context);

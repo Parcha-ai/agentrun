@@ -114,9 +114,9 @@ test("the first fetch's stop does not stop the guard check a second fetch of the
   const { w, release, guardAsked, signals } = heldGuard();
   const stop = new AbortController();
   let firstEnded;
-  const first = w.fetch(PUBLIC, { task: TASK, signal: stop.signal }).then((got) => (firstEnded = got));
+  const first = w.fetch(PUBLIC, { signal: stop.signal }).then((got) => (firstEnded = got));
   await guardAsked;
-  const second = w.fetch(PUBLIC, { task: TASK });
+  const second = w.fetch(PUBLIC);
   // The second fetch reaches the shared check before the first stops.
   await turnsUntil(() => false, 20);
   stop.abort();
@@ -138,9 +138,9 @@ test("the shared guard check is stopped once every fetch waiting on it has stopp
   const one = new AbortController();
   const two = new AbortController();
   const ended = [];
-  const first = w.fetch(PUBLIC, { task: TASK, signal: one.signal }).then((got) => ended.push(got));
+  const first = w.fetch(PUBLIC, { signal: one.signal }).then((got) => ended.push(got));
   await guardAsked;
-  const second = w.fetch(PUBLIC, { task: TASK, signal: two.signal }).then((got) => ended.push(got));
+  const second = w.fetch(PUBLIC, { signal: two.signal }).then((got) => ended.push(got));
   await turnsUntil(() => false, 20);
   one.abort();
   await turnsUntil(() => ended.length === 1);
@@ -151,7 +151,7 @@ test("the shared guard check is stopped once every fetch waiting on it has stopp
   release();
   await Promise.all([first, second]);
   assert.deepEqual(ended.map((got) => got.receipt.wall.error?.code), ["aborted", "aborted"]);
-  const again = await w.fetch(PUBLIC, { task: TASK });
+  const again = await w.fetch(PUBLIC);
   assert.deepEqual([signals.length, again.receipt.wall.verdict], [2, "content"], "a stopped check is not kept: the next fetch asks again");
 });
 
@@ -160,16 +160,16 @@ test("a fetch that comes once every waiter has stopped the shared check, before 
   const one = new AbortController();
   const two = new AbortController();
   const ended = [];
-  const first = w.fetch(PUBLIC, { task: TASK, signal: one.signal }).then((got) => ended.push(got));
+  const first = w.fetch(PUBLIC, { signal: one.signal }).then((got) => ended.push(got));
   await guardAsked;
-  const second = w.fetch(PUBLIC, { task: TASK, signal: two.signal }).then((got) => ended.push(got));
+  const second = w.fetch(PUBLIC, { signal: two.signal }).then((got) => ended.push(got));
   await turnsUntil(() => false, 20);
   one.abort();
   two.abort();
   await turnsUntil(() => ended.length === 2);
   assert.equal(signals[0].aborted, true, "no fetch waits: the check is stopped, and has not ended yet");
   let thirdEnded;
-  const third = w.fetch(PUBLIC, { task: TASK }).then((got) => (thirdEnded = got));
+  const third = w.fetch(PUBLIC).then((got) => (thirdEnded = got));
   await turnsUntil(() => signals.length === 2);
   try {
     assert.deepEqual([signals.length, signals[1]?.aborted], [2, false], "the stopped check is not joined: the new fetch's check is its own, and live");
@@ -184,12 +184,12 @@ test("a fetch that comes in the same turn as the last waiter's stop, before the 
   const { w, release, guardAsked, signals } = heldGuard();
   const one = new AbortController();
   const ended = [];
-  const first = w.fetch(PUBLIC, { task: TASK, signal: one.signal }).then((got) => ended.push(got));
+  const first = w.fetch(PUBLIC, { signal: one.signal }).then((got) => ended.push(got));
   await guardAsked;
   one.abort();
   // Same turn: the stopped check is still the page's, its verdict not yet settled.
   let nextEnded;
-  const next = w.fetch(PUBLIC, { task: TASK }).then((got) => (nextEnded = got));
+  const next = w.fetch(PUBLIC).then((got) => (nextEnded = got));
   await turnsUntil(() => ended.length === 1 && signals.length === 2, 200);
   try {
     assert.deepEqual([signals.length, signals[0].aborted, signals[1]?.aborted], [2, true, false], "the stopped check is not joined: the new fetch asks its own, live");

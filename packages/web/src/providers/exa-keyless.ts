@@ -1,6 +1,5 @@
-// Keyless Exa: web_search through Exa's public MCP endpoint, no key, at a free rate limit. A limited search is tried
-// once more after a short wait (a Retry-After of 5 s at most); still limited, it answers the caller's words, never Exa's.
-// Exa is dialled over IPv4 only, the one way it takes keyless use.
+// Keyless Exa: web_search through Exa's public MCP endpoint at a free rate limit. A limited search is retried once
+// after a short wait. Exa is dialled over IPv4 only, the one way it takes keyless use.
 import { lookup as dnsLookup } from "node:dns";
 import type { LookupFunction } from "node:net";
 import type { Agent } from "undici";
@@ -13,40 +12,34 @@ import { type Called, callTool, RATE_LIMITED, sleep, textBlocks, type Words } fr
 export const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
 export const EXA_SEARCH_TOOL = "web_search_exa";
 const TIMEOUT_MS = 60_000;
-/** The most results Exa's free endpoint is asked for (its default is 10). Its own cap on purpose, not web search's
- *  RESULTS_MAX: the hosted providers take more, and Exa's keyless limit is per request. */
+/** Exa's own cap, not web search's RESULTS_MAX: its keyless limit is per request. */
 const RESULTS_MAX = 8;
 
-/** The most of Exa's own words a failure quotes: the first sentence of its first line, cut on a word. */
+/** The most of Exa's own words a failure quotes. */
 const SAID_MAX = 120;
-/** A failure Exa answered, in our words: the first sentence of its text, short and quoted. Its later lines (a fix for its
- *  MCP URL, a timestamp) are never passed on, so a deployment that does not mark its free limit says no setup text. */
+/** A failure Exa answered, quoting only its first sentence: its later lines hold setup text the model must not see. */
 function exaSaid(text: string): string {
   const line = text.split("\n").map((part) => part.trim()).find(Boolean) ?? "";
   const sentence = /^.*?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
   const short = sentence.length <= SAID_MAX ? sentence : `${cutAt(sentence, SAID_MAX - 1).replace(/\s+\S*$/, "")}…`;
   return short ? `Free web search failed. Exa said: "${short}"` : "Free web search failed: Exa gave no answer";
 }
-/** The `_meta` key Exa's MCP server marks a tool result reporting its free limit with (isError as well). */
+/** The `_meta` key Exa marks a free-limit tool result with. */
 const RATE_LIMITED_META = "ai.exa/rateLimited";
 /** The longest Retry-After waited out before the one retry. */
 const RETRY_AFTER_MAX_S = 5;
 
-/** A search Exa refused for its free limit (`retryAfterS`, the wait it named, when it named one) or for the connection
- *  (403): a reason another provider may get past, which the caller reads before the model reads `error` alone. */
+/** A search Exa refused for its free limit or for the connection (403), either of which another provider may pass. */
 export type ExaLimited = { error: string; limit: "rate_limited"; retryAfterS?: number } | { error: string; limit: "connection_refused" };
 
-/** A failed search with its failure typed (the provider's own; exaSearch answers it bare). */
 type Typed = (ExaLimited | { error: string }) & { failure: Failure };
 const typed = <T extends { error: string }>(kind: FailureClass, code: string, found: T): T & { failure: Failure } => ({ ...found, failure: { class: kind, code, message: found.error } });
 
-/** The wait before the one retry: the Retry-After Exa named, else 1 to 3 s, each with jitter so runs limited together
- *  do not all ask again at once. */
+/** The wait before the one retry, jittered so runs limited together do not all ask again at once. */
 const retryPause = (retryAfterS: number | undefined) => (retryAfterS === undefined ? 1_000 + Math.random() * 2_000 : retryAfterS * 1_000 + Math.random() * 500);
 
-/** A fetch that reaches hosts over IPv4 alone: each name looked up for family 4 (through `lookup`, default the system
- *  resolver) and the connection dialled at the address found, never an IPv6 one. undici loads at the first request, so
- *  a run that never searches never loads it; `close` ends the connections. */
+/** A fetch that dials over IPv4 alone. undici loads at the first request, so a run that never searches never loads
+ *  it. */
 export function ipv4Fetch(lookup: LookupFunction = dnsLookup as LookupFunction): { send: typeof fetch; close(): Promise<void> } {
   const ipv4: LookupFunction = (host, options, callback) => lookup(host, { ...options, family: 4 }, callback);
   let opened: Promise<{ dispatcher: Agent; dial: typeof import("undici").fetch }> | undefined;
@@ -71,8 +64,6 @@ function hitOf(section: string): Hit | undefined {
   return { url, title: clip(known(field("Title")) ?? "", TITLE_CAP), snippet: snippetOf(snippet), ...(published ? { published } : {}) };
 }
 
-/** One exchange's outcome as Exa's answer to a search for `ask`'s objective, at most `ask.n` results: its refusals and
- *  failures in our words, else its hits. */
 function searchOf(called: Called, { objective, queries, n }: SearchAsk, rateLimited: string): Search | Typed {
   if ("status" in called) {
     if (called.status === 429) return typed("rate", "HTTP_429", { error: rateLimited, limit: "rate_limited" as const, ...(called.retryAfterS === undefined ? {} : { retryAfterS: called.retryAfterS }) });
@@ -91,16 +82,12 @@ function searchOf(called: Called, { objective, queries, n }: SearchAsk, rateLimi
   return { provider: "exa-keyless", objective, queries, results: hits.slice(0, n) };
 }
 
-/** `query` searched on Exa's keyless MCP endpoint through `send` (a test's fake; default a fetch over IPv4 alone,
- *  ipv4Fetch, closed when the search ends), at most `n` results: once, and once more past Exa's free limit after
- *  `pause` (default a wait the search's signal ends; a test's records it). `words`: the caller's for its free limit. */
+/** `query` searched on keyless Exa, at most `n` results, retried once past its free limit. */
 export async function exaSearch(query: string, n: number, options: ExaOptions = {}): Promise<Search | ExaLimited> {
   return bare(await searchTyped({ objective: query, queries: [query], n }, options));
 }
 
-/** What exaSearch takes: the fetch, the caller's signal, the pause before its one retry, the caller's words. */
 type ExaOptions = { send?: typeof fetch; signal?: AbortSignal; pause?: (ms: number, signal: AbortSignal) => Promise<void>; words?: Words };
-/** `ask` searched as exaSearch searches, its objective as Exa's query, a failure typed. */
 async function searchTyped(ask: SearchAsk, { send, signal, pause = sleep, words = {} }: ExaOptions): Promise<Search | Typed> {
   const deadline = AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), ...(signal ? [signal] : [])]);
   const own = send ? undefined : ipv4Fetch();
@@ -118,22 +105,20 @@ async function searchTyped(ask: SearchAsk, { send, signal, pause = sleep, words 
   }
 }
 
-/** Keyless Exa's refusal as the run's breaker reads it: a rate limit, with the wait it named. One naming no wait (its MCP
- *  notice, as its daily count running out answers) is marked repeatIsQuota, so a second one past a wait is that count; a
- *  429 with Retry-After is a timed limit, unmarked. A refused connection is no limit (a 403 no wait lifts). */
+/** Keyless Exa's refusal as the breaker reads it. A limit naming no wait is how Exa answers a spent daily count too,
+ *  so it is marked repeatIsQuota; a 403 is no limit, since no wait lifts it. */
 export function exaLimitOf(found: ExaLimited): Limit | undefined {
   if (found.limit !== "rate_limited") return undefined;
   return found.retryAfterS === undefined ? { kind: "rate", repeatIsQuota: true } : { kind: "rate", retryAfter: found.retryAfterS };
 }
 
-/** Keyless Exa, web_search only: ended by the call's deadline; its free limit is the breaker's (exaLimitOf), its words
- *  the model's alone. */
+/** Keyless Exa, web_search only. */
 export const exaKeyless = defineProvider({ id: "exa-keyless", label: "Exa", keyless: true, ops: ["search"] }, ({ send, words }): ProviderRun => ({
   async search(ask, deadline) {
     const found = await searchTyped(ask, { ...(send ? { send } : {}), ...(words ? { words } : {}), signal: deadline });
     if (!("failure" in found)) return { answer: found };
     const limit = "limit" in found ? exaLimitOf(found) : undefined;
-    // Its limit's words (RATE_LIMITED, or the caller's) are the model's: the breaker passes them on (Searched.worded).
+    // The limit is for the breaker; the words for it are the model's, so the breaker passes them on (worded).
     return { answer: { error: found.error }, failure: found.failure, ...(limit ? { limit, worded: true as const } : {}) };
   },
 }));

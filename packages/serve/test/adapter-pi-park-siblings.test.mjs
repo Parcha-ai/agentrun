@@ -8,7 +8,7 @@ import { getEventListeners } from "node:events";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
-import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -112,7 +112,7 @@ async function leavesNoListener(claims, how) {
 // always starts on a signal already aborted (the case the CI runner hit: the abort comes before slow's listener).
 const LATE = { parked: " (it starts late, after the park's wait began)", bound: " (it starts only after the park's bound passed, its signal already aborted)" };
 for (const late of [undefined, "parked", "bound"]) {
-  test(`pi: a call beside the parked one that outlasts the park's bound is cut at the bound, and once the parked call is answered the model reads it interrupted${late ? LATE[late] : ""}`, { timeout: 60_000 }, async (t) => {
+  test(`pi: a call beside the parked one that outlasts the park's bound is cut at the bound, and once the parked call is answered the model reads it interrupted${late ? LATE[late] : ""}`, { timeout: 120_000 }, async (t) => {
     const bound = 300;
     const { server, running, slow, requests, askedAt, claims, startSlow } = await siblings(t, bound, { gated: late !== undefined });
     if (late === "parked") await until(async () => (await server.runs.get("run-1")).state === "parked", "note's ask landed before slow started", 15_000);
@@ -123,7 +123,7 @@ for (const late of [undefined, "parked", "bound"]) {
       }, "the park's bound passed and its claim let go before slow started", 15_000);
     }
     if (late) startSlow();
-    await running;
+    await within(running, "slow started", 15_000);
     assert.equal(askedAt.length, 1, "one answer asked for: slow and note");
     const answeredBy = askedAt[0];
     const parked = await until(async () => {
@@ -155,7 +155,7 @@ for (const late of [undefined, "parked", "bound"]) {
 test("pi: a cancel while the park waits for the call beside it ends the run at once, in the cancel's words, that call cut and nothing more sent", { timeout: 60_000 }, async (t) => {
   const bound = 20_000;
   const { server, running, slow, requests, claims } = await siblings(t, bound);
-  await running;
+  await within(running, "slow started", 15_000);
   await until(async () => (await server.runs.get("run-1")).state === "parked", "note's ask landed", 15_000);
   assert.notEqual((await server.runs.get("run-1")).runner, null, "the claim still holds: the park waits for slow");
   const cancelAt = Date.now();
@@ -174,9 +174,10 @@ test("pi: a cancel while the park waits for the call beside it ends the run at o
   await leavesNoListener(claims, "was ended by a cancel");
 });
 
-test("pi: a call the gate allows while the park waits never starts in that claim: it is asked again on the resume and runs once then", { timeout: 60_000 }, async (t) => {
+test("pi: a call the gate allows while the park waits never starts in that claim: it is asked again on the resume and runs once then", { timeout: 120_000 }, async (t) => {
   const { server, running, slow, requests, letGo, allowLate, claims } = await siblings(t, 20_000, { late: true });
-  await running;
+  // Every wait below is bounded and named, and together they fit in the test's timeout: a hang says where it was.
+  await within(running, "slow started", 15_000);
   await until(async () => (await server.runs.get("run-1")).state === "parked", "note's ask landed", 15_000);
   assert.notEqual((await server.runs.get("run-1")).runner, null, "the claim still holds: the park waits for slow");
   allowLate();
