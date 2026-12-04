@@ -164,7 +164,9 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { runEndComputers } = await import("../workspace/run-end-computers.js");
   const { projectRunEnded } = await import("../source-sync/checkpoints.js");
   const { runCensus } = await import("../run-census.js");
-  const runEnded = projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key }));
+  // And a workflow run's own folder under this machine's temporary folder (runner/workflow-temp.ts).
+  const { removingWorkflowTemp } = await import("./workflow-temp.js");
+  const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key })));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
   // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's.
   const { containerMemory, memoryGate, startMemoryEnder } = await import("./memory-pressure.js");

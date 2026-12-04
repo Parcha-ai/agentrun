@@ -65,7 +65,7 @@ import { keyRefusalsWriter } from "../key-refusals.js";
 import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
 import { sweepEndedScratch } from "./scratch-sweep.js";
-import { sweepEndedWorkflowTemp } from "./workflow-temp.js";
+import { removingWorkflowTemp, sweepEndedWorkflowTemp } from "./workflow-temp.js";
 import { runCensus } from "../run-census.js";
 import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
@@ -395,7 +395,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts),
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.
-    const runEnded = projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key }) : undefined);
+    // And a workflow run's own folder under this machine's temporary folder (workflow-temp.ts).
+    const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key }) : undefined));
     const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
