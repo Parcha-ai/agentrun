@@ -538,7 +538,7 @@ test('release-sign signs every archive, packed.json and the tree of each cut, as
   }
   const keeps = queue.jobs[JOB].steps.filter(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
   assert.deepEqual(keeps.map(step => step.id), ['keep', 'keep-alone', 'keep-after']);
-  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', previous: '${{ steps.cut.outputs.previous }}', running: '${{ steps.running.outputs.running }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'after-tree': '${{ steps.after.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}', 'after-archives-id': '${{ steps.keep-after.outputs.artifact-id }}' });
+  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', previous: '${{ steps.cut.outputs.previous }}', running: '${{ steps.running.outputs.running }}', 'running-date': '${{ steps.running.outputs.running-date }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'after-tree': '${{ steps.after.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}', 'after-archives-id': '${{ steps.keep-after.outputs.artifact-id }}' });
 });
 const what = step => step.uses ? `uses ${step.uses.replace(/@.*$/, '')}${step.with?.stage ? ` ${step.with.stage}` : ''}` : `run ${step.run.trim().split('\n').at(-1)}`;
 
@@ -556,7 +556,7 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
     `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
     'run echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"',
     'run node scripts/release-cut.mjs --running-cut >> "$GITHUB_OUTPUT"',
-    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" >> "$GITHUB_OUTPUT"',
     'run git checkout -q --detach "$RELEASE_TAG"',
     'uses ./.github/actions/release-archives pack',
     'uses actions/upload-artifact',
@@ -581,6 +581,7 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
   assert.deepEqual(running.env, { GH_TOKEN: '${{ github.token }}' });
   assert.equal(running.if, undefined);
   assert.equal(cut.env.RUNNING, '${{ steps.running.outputs.running }}');
+  assert.equal(cut.env.RUNNING_DATE, '${{ steps.running.outputs.running-date }}', 'that release dated as that run cut it, though it tags after midnight');
   assert.ok(at(/release-cut\.mjs --running-cut/) < at(/release-cut\.mjs --local --sha/), 'read before the first cut');
   const checkout = at(/^git checkout -q --detach "\$RELEASE_TAG"$/);
   const build = at(/^\.\/\.github\/actions\/release-archives$/);
@@ -644,7 +645,7 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     'uses actions/checkout',
     'uses actions/setup-node',
     `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
-    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
     'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
     'uses actions/download-artifact',
     'uses ./.github/actions/release-archives smoke',
@@ -674,7 +675,8 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     for (const index of [4, 5, 6, 7]) assert.equal(at(index).if, when);
   }
   assert.equal(steps[3].env.RUNNING, '${{ needs.release-archives.outputs.running }}', 'the release release-archives tagged first, tagged here first again unless GitHub has it by now');
-  for (const index of [8, 13]) assert.equal(steps[index].env.RUNNING, undefined, 'the first cut tagged it: the later cuts are on it');
+  assert.equal(steps[3].env.RUNNING_DATE, '${{ needs.release-archives.outputs.running-date }}');
+  for (const index of [8, 13]) for (const key of ['RUNNING', 'RUNNING_DATE']) assert.equal(steps[index].env[key], undefined, 'the first cut tagged it: the later cuts are on it');
   assert.equal(steps[8].if, "needs.release-archives.outputs.alone-tree != ''");
   assert.match(steps[9].run, /^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n/, 'a clean tree for the second cut');
   assert.equal(steps[13].if, "needs.release-archives.outputs.after-tree != ''");
