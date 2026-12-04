@@ -170,8 +170,10 @@ export class ScriptChild {
     this.proc.stdout!.on("data", (chunk: Buffer) => this.take(chunk));
     this.proc.on("error", (error) => this.end(`${binary}: ${error.message}`));
     this.proc.on("close", (code, signal) => {
-      const said = this.stderr.trim().split("\n").filter(Boolean).pop();
-      this.end(said ? said.slice(0, 400) : `the script's sandbox ended (${code !== null ? `exit code ${code}` : `signal ${signal}`})`);
+      // Its first line and its last: a refusal is one line, and a crash's words lead a traceback that runs past what is kept.
+      const lines = this.stderr.trim().split("\n").filter(Boolean);
+      const said = lines.length > 1 ? `${lines[0].slice(0, 200)} … ${lines.at(-1)!.slice(0, 200)}` : lines[0]?.slice(0, 400);
+      this.end(said ?? `the script's sandbox ended (${code !== null ? `exit code ${code}` : `signal ${signal}`})`);
     });
     this.ready = new Promise<void>((resolve, reject) => {
       this.handler = (line) => (line.t === "ready" ? resolve() : this.kill("its sandbox said something before it was ready"));

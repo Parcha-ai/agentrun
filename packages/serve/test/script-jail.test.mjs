@@ -234,6 +234,8 @@ test("a child that speaks before it is ready, or ends before it is, runs no scri
   for (const [name, ready, says] of [
     ["early", 'send({ t: "call", id: 0, name: "read_file", args: {} });', /its sandbox said something before it was ready/],
     ["gone", 'process.stderr.write("agentrun-jail: landlock: Landlock is not available here; nothing ran\\n"); process.exit(126);', /landlock: Landlock is not available here; nothing ran/],
+    // A crash's words lead its stderr, a traceback past what is kept follows: both ends are said.
+    ["crashed", 'process.stderr.write("fatal error: newosproc\\n\\ngoroutine 1 [running]:\\n" + "main.confine({0x28dc, 0x0})\\n".repeat(200)); process.exit(2);', /fatal error: newosproc .* main\.confine/],
   ]) {
     jailed(fakeJail(`before-ready-${name}`, "", { ready }));
     for (const run of [js, py]) {
