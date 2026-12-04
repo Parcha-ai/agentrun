@@ -25,9 +25,9 @@ import { usePlaceholders } from "./usePlaceholders";
 export type NodeFormIssue = { path: string; code?: string; message: string };
 
 /** What the host knows that a node's fields choose from. `capabilities`: the server's GET /v2/capabilities answer (the
- *  console's `client.capabilities()`), as it is: a decision node's provider is then one of its decision providers, a
- *  model node's tier names the model it runs on, its tools are ticked among those a node may name, and a call node's
- *  tool is one of those call nodes call. With none, each such field is the plain one. */
+ *  console's `client.capabilities()`), as it is: a decision node's provider is then one of its decision providers and its
+ *  model one that provider lists, a model node's tier names the model it runs on, its tools are ticked among those a node
+ *  may name, and a call node's tool is one of those call nodes call. With none, each such field is the plain one. */
 export type NodeFormOptions = { capabilities?: NodeFormCapabilities };
 
 /** `doc`: the workflow document; `path`: the JSON Pointer of the node to edit, as `workflowGraph` gives it. `onDoc`: called
@@ -334,8 +334,9 @@ const OTHER = "*";
 
 /** A field whose value is one of a known set: a picker of the set, with Not set first for a field the node may leave
  *  out, and where the set may lack a value, a last choice that opens a text field for it, which writes once the focus
- *  leaves it or Enter is pressed; or some of one: a box for each, a new one ticked going last, and none ticked removing
- *  the field, or, with `none`, writing an empty list and saying what that means. A choice writes at once. */
+ *  leaves it or Enter is pressed, and under which a value off the set stands with its text; or some of one: a box for
+ *  each, a new one ticked going last, and none ticked removing the field, or, with `none`, writing an empty list and
+ *  saying what that means. A choice writes at once. */
 function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; choices: FieldChoices; value: unknown; onValue: (value: unknown) => void }) {
   const [typed, setTyped] = React.useState<string>();
   if (choices.many) {
@@ -354,14 +355,17 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
       </div>
     );
   }
+  // A value off the list, where one may be typed, stands under that choice with its text.
+  const off = choices.other !== undefined && typeof value === "string" && value !== "" && !choices.options.some((option) => option.value === value) ? value : undefined;
+  const shown = typed ?? off;
   const done = () => { if (typed !== undefined) { setTyped(undefined); onValue(typed.trim() === "" ? undefined : typed.trim()); } };
   return (
     <div className="space-y-2">
-      <Picker label={field.label} value={typed !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+      <Picker label={field.label} value={shown !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
         options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
         onChange={(next) => next === OTHER && choices.other ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
-      {typed !== undefined && (
-        <Input aria-label={`${field.label}, typed`} value={typed} spellCheck={false} autoFocus onChange={(event) => setTyped(event.target.value)} onBlur={done}
+      {shown !== undefined && (
+        <Input aria-label={`${field.label}, typed`} value={shown} spellCheck={false} autoFocus={typed !== undefined} onChange={(event) => setTyped(event.target.value)} onBlur={done}
           onKeyDown={(event) => {
             if (event.key === "Escape") { event.preventDefault(); setTyped(undefined); }
             else if (event.key === "Enter") { event.preventDefault(); done(); }
