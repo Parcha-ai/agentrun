@@ -1519,6 +1519,15 @@ Route: none, it runs on this machine.
 
 ## slack
 
+### `agentrun slack bridge`
+
+Put an agent in Slack: run the Slack bridge (agentrun-slack) against this AgentRun; a mention starts a run, it streams into the thread, replies steer it.
+
+Route: none, it runs on this machine.
+
+- `--base-url URL` (string, this CLI's own): the AgentRun the bridge talks to (default: as every command finds it)
+- `--data DIR` (string, this CLI's own): the data directory of the AgentRun on this machine (default ~/.agentrun)
+
 ### `agentrun slack deliveries`
 
 Slack's last 50 attempts, newest first.

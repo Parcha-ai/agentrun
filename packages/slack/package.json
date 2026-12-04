@@ -1,0 +1,66 @@
+{
+  "name": "@parcha/agentrun-slack",
+  "version": "0.1.0-beta.83",
+  "private": true,
+  "description": "Puts an AgentRun agent in Slack: a mention starts a run, its progress streams into the thread, and thread replies steer it. Built on the Chat SDK (the chat package); talks to AgentRun over its public API only.",
+  "keywords": [
+    "agentrun",
+    "agent",
+    "slack",
+    "chat"
+  ],
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "Parcha Labs, Inc.",
+  "bin": {
+    "agentrun-slack": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=24.22.3"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "manifest.json",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test --test-concurrency=2 'test/*.test.mjs'"
+  },
+  "dependencies": {
+    "@chat-adapter/slack": "4.45.0",
+    "@chat-adapter/state-memory": "4.45.0",
+    "@parcha/agentrun-client": "0.1.0-beta.83",
+    "chat": "4.45.0"
+  },
+  "devDependencies": {
+    "@parcha/agentrun-serve": "0.1.0-beta.83"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Parcha-ai/agentrun.git",
+    "directory": "packages/slack"
+  },
+  "bugs": {
+    "url": "https://github.com/Parcha-ai/agentrun/issues"
+  },
+  "homepage": "https://agentrun.ai",
+  "publishConfig": {
+    "access": "public",
+    "tag": "beta"
+  }
+}
