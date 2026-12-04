@@ -231,11 +231,7 @@ func paneTtyHelper(args []string) int {
 		os.Stderr.WriteString("panetty: " + err.Error() + "; nothing ran\n")
 		return exitRefused
 	}
-	pid, err := syscall.ForkExec(jail, []string{jail, "pane-child", "--", jail, "pane-tty"}, &syscall.ProcAttr{
-		Env:   []string{},
-		Files: childFiles(keep),
-		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
-	})
+	pid, err := startPaneChild(jail, []string{jail, "pane-tty"}, []string{}, childFiles(keep), os.Stderr)
 	if err != nil {
 		os.Stderr.WriteString("panetty: " + err.Error() + "\n")
 		return 3

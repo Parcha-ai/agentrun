@@ -79,12 +79,16 @@ func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			}
 			type sock struct{ family, kind, proto uint64 }
 			for s, answer := range map[sock]uint32{
-				{2, 1, 0}: retAllow, {10, 1, 0}: retAllow, {2, 1, 6}: retAllow, {2, 1 | 0x80800, 0}: retAllow,
+				{2, 1, 0}: retUserNotif, {10, 1, 0}: retUserNotif, {2, 1, 6}: retUserNotif, {2, 1 | 0x80800, 0}: retUserNotif,
 				{2, 2, 0}: retEPERM, {2, 3, 1}: retEPERM, {2, 5, 0}: retEPERM, {2, 0, 0}: retEPERM, {2, 1, 132}: retEPERM,
 				{2, 1, 262}: retEPERM, {1, 1, 0}: retEPERM, {16, 3, 0}: retEPERM, {17, 3, 0}: retEPERM, {40, 1, 0}: retEPERM,
 				{2, 10, 0}: retEPERM, {2, 6, 0}: retEPERM,
 			} {
 				want(fmt.Sprintf("socket(%d, %#x, %d)", s.family, s.kind, s.proto), run(t, ins, a.audit, n("socket"), s.family, s.kind, s.proto), answer)
+				// The jail makes only what the filter hands it (answerSocket checks again).
+				if got := paneSocketAllowed(uint32(s.family), uint32(s.kind), uint32(s.proto)); got != (answer == retUserNotif) {
+					t.Errorf("socket(%d, %#x, %d): the jail would make it %v, the filter answers %#x", s.family, s.kind, s.proto, got, answer)
+				}
 			}
 			want("socketpair(AF_UNIX)", run(t, ins, a.audit, n("socketpair"), 1, 1, 0), retAllow)
 			want("socketpair(AF_INET)", run(t, ins, a.audit, n("socketpair"), 2, 1, 0), retEPERM)
@@ -521,11 +525,8 @@ func paneLayersHelper(args []string) int {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3
 	}
-	pid, err := syscall.ForkExec(jail, append([]string{jail, "pane-child", "--", jail}, rows...), &syscall.ProcAttr{
-		Env:   keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
-		Files: []uintptr{0, 1, 2, uintptr(null)},
-		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
-	})
+	pid, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
+		[]uintptr{0, 1, 2, uintptr(null)}, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3

@@ -30,8 +30,10 @@
 //     A, or no tty. FSIZE is capped, not zero.
 //     Path forms of chmod, chown, utime and xattr stay refused (Landlock doesn't mediate them); fchmod and futimens
 //     (utimensat with no path) run on a file it opened.
-//   - network: TCP connect to the --connect ports alone (Landlock ABI 4), on any address: so never a port below 1024
-//     (the cloud's metadata service, the web). socket() takes TCP alone, socketpair() AF_UNIX alone; UDP, raw, netlink,
+//   - network: TCP connect to the --connect ports alone (Landlock ABI 4): so never a port below 1024 (the cloud's
+//     metadata service, the web). Each TCP socket is the jail's, made for the CLI and held to the loopback device
+//     (pane_sockets.go), so those ports are loopback's alone: no other host, and none of the runner's own addresses
+//     but loopback. socket() takes TCP alone, socketpair() AF_UNIX alone; UDP, raw, netlink,
 //     SCTP, MPTCP, a pathname or abstract UNIX socket, bind, listen, accept and TCP Fast Open (a connect past Landlock's
 //     check) are refused. No DNS: a pane's URLs are IP literals.
 //   - signals: to the pane's own processes, confined by the kernel, never by this filter (signalGate): the pane runs
@@ -232,11 +234,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, err := syscall.ForkExec(self, append([]string{self, "pane-child", "--"}, program...), &syscall.ProcAttr{
-		Env:   env,
-		Files: childFiles(p.keepFds),
-		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
-	})
+	child, err := startPaneChild(self, program, env, childFiles(p.keepFds), stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
@@ -347,15 +345,16 @@ func callerReachable(pidfd int) bool {
 
 // cmdPaneChild is the pane's CLI between its fork and its exec: it nests a Landlock domain in the jail's, so the CLI
 // reads nothing of its reaper (/proc/<pid>/environ and the like are ptrace-mode reads, which Landlock refuses into an
-// enclosing domain) and (ABI 6) signals nothing outside its own; then loads the pane's filter, and execs the CLI. It
+// enclosing domain) and (ABI 6) signals nothing outside its own; then loads the pane's filter, hands the jail that filter's listener (on --sockets
+// FD: the jail makes the CLI's TCP sockets, pane_sockets.go), and execs the CLI. It
 // only ever adds layers, and runs only inside the jail's (no_new_privs, Landlock on, SIGKILL as its parent-death
 // signal), as the jail starts it. A filter already on is the host's (Docker's default stays on across every exec):
 // the pane's stacks on it, and the stricter answer of the two wins.
 func cmdPaneChild(args []string, stderr io.Writer) int {
-	if len(args) < 2 || args[0] != "--" || !filepath.IsAbs(args[1]) {
+	handover, program, ok := childHandover(args)
+	if !ok || len(program) == 0 || !filepath.IsAbs(program[0]) {
 		return usage(stderr)
 	}
-	program := args[1:]
 	s, err := rowsStateNow()
 	if err == nil {
 		err = childRefused(s)
@@ -368,8 +367,12 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 	if err == nil {
 		err = nestDomain(abi)
 	}
+	listener := -1
 	if err == nil {
-		_, err = paneSeccomp()
+		listener, err = paneSeccomp()
+	}
+	if err == nil {
+		err = sendListener(handover, listener)
 	}
 	if err != nil {
 		say(stderr, "pane: %v; nothing ran", err)
@@ -861,15 +864,17 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 	return fmt.Sprintf("ABI %d: read and execute beneath %d paths, write beneath %d, TCP connect to %v, %s", abi, len(reads), len(writes), ports, scope), owned, nil
 }
 
-func paneSeccomp() (string, error) {
+// paneSeccomp loads the pane's filter on this thread and answers the listener the jail serves its sockets from.
+func paneSeccomp() (int, error) {
 	ins, err := paneFilter(native, uint32(os.Getpid()))
 	if err != nil {
-		return "", err
+		return -1, err
 	}
-	if err := installFilter(ins); err != nil {
-		return "", err
+	listener, err := installListener(ins)
+	if err != nil {
+		return -1, fmt.Errorf("the pane's filter: %w", err)
 	}
-	return fmt.Sprintf("%s pane filter, %d instructions", native.name, len(ins)), nil
+	return listener, nil
 }
 
 // paneDenied answer EPERM whatever their arguments: a script's list (filter.go denied) less what a CLI needs and
@@ -963,7 +968,8 @@ func paneFilter(a *arch, self uint32) ([]insn, error) {
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJset, cloneRefused, "eperm", "allow")
 	// socket: AF_INET or AF_INET6, SOCK_STREAM, TCP (0 or IPPROTO_TCP: never SCTP's or MPTCP's stream, which Landlock's
-	// TCP rules don't hold). Landlock then holds where it connects.
+	// TCP rules don't hold), handed to the jail, which makes it held to loopback (pane_sockets.go). Landlock then holds
+	// the port it connects to.
 	p.label("check socket")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJeq, afInet, "socket type", "")
@@ -973,8 +979,8 @@ func paneFilter(a *arch, self uint32) ([]insn, error) {
 	p.emit(bpfJset, sockOther, "eperm", "")
 	p.emit(bpfJset, sockStream, "", "eperm")
 	p.emit(bpfLdAbs, offArg0+16, "", "")
-	p.emit(bpfJeq, 0, "allow", "")
-	p.emit(bpfJeq, ipprotoTCP, "allow", "eperm")
+	p.emit(bpfJeq, 0, "notify", "")
+	p.emit(bpfJeq, ipprotoTCP, "notify", "eperm")
 	// socketpair: AF_UNIX alone, a pair that reaches nothing else.
 	p.label("check socketpair")
 	p.emit(bpfLdAbs, offArg0, "", "")
@@ -1014,6 +1020,8 @@ func paneFilter(a *arch, self uint32) ([]insn, error) {
 
 	p.label("allow")
 	p.emit(bpfRet, retAllow, "", "")
+	p.label("notify")
+	p.emit(bpfRet, retUserNotif, "", "")
 	p.label("eperm")
 	p.emit(bpfRet, retEPERM, "", "")
 	p.label("enosys")

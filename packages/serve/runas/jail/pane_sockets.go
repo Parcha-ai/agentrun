@@ -1,0 +1,242 @@
+//go:build linux
+
+// A pane's TCP sockets, made by the jail and held to the loopback device.
+//
+// Landlock's network rule is by port, for any address: alone, a pane's ports would reach another host listening on the
+// same numbers, and the runner's own addresses that aren't loopback. The pane's filter hands each socket() it lets
+// through to the jail (SECCOMP_RET_USER_NOTIF), which makes the socket itself, binds it to the loopback device
+// (SO_BINDTODEVICE, which an unprivileged process sets once and can never change or clear), and installs it in the CLI
+// as socket()'s answer (SECCOMP_IOCTL_NOTIF_ADDFD with SECCOMP_ADDFD_FLAG_SEND). socket()'s arguments are integers the
+// kernel hands the jail, so there is no memory the CLI could change between the jail's check and the call. A held
+// socket's packets go to loopback alone: a connect to any other address gets no answer. Landlock's port rule still
+// holds every connect.
+//
+// The jail needs nothing new for this: no capability, and calls Linux 5.14 has (a pane needs 6.7 for Landlock's TCP
+// rule). Every step fails closed: a pane-child that can't hand its listener over refuses the pane, and a socket the
+// jail can't make or bind is refused to the CLI with that error.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+// What the kernel hands a seccomp listener, and the answers it takes (linux/seccomp.h: seccomp_notif, seccomp_data,
+// seccomp_notif_resp, seccomp_notif_addfd), with their ioctls and the flags these use.
+type seccompData struct {
+	nr   int32
+	arch uint32
+	ip   uint64
+	args [6]uint64
+}
+
+type seccompNotif struct {
+	id    uint64
+	pid   uint32
+	flags uint32
+	data  seccompData
+}
+
+type seccompNotifResp struct {
+	id    uint64
+	val   int64
+	errno int32
+	flags uint32
+}
+
+type seccompNotifAddfd struct {
+	id         uint64
+	flags      uint32
+	srcfd      uint32
+	newfd      uint32
+	newfdFlags uint32
+}
+
+const (
+	retUserNotif                 = 0x7fc00000 // SECCOMP_RET_USER_NOTIF
+	seccompFilterFlagNewListener = 1 << 3     // SECCOMP_FILTER_FLAG_NEW_LISTENER
+	seccompIoctlNotifRecv        = 0xc0502100 // SECCOMP_IOWR(0, struct seccomp_notif)
+	seccompIoctlNotifSend        = 0xc0182101 // SECCOMP_IOWR(1, struct seccomp_notif_resp)
+	seccompIoctlNotifAddfd       = 0x40182103 // SECCOMP_IOW(3, struct seccomp_notif_addfd)
+	seccompAddfdFlagSend         = 1 << 1     // SECCOMP_ADDFD_FLAG_SEND: install the descriptor and answer with its number
+	// The longest pane-child takes to hand its listener over before the jail gives up on it.
+	listenerWait = 15 * time.Second
+)
+
+// installListener loads `ins` on this thread, as installFilter does, and gives the listener the kernel hands back.
+func installListener(ins []insn) (int, error) {
+	prog := sockFprog{len: uint16(len(ins)), filter: &ins[0]}
+	fd, _, e := syscall.RawSyscall(sysno("seccomp"), 1, seccompFilterFlagNewListener, uintptr(unsafe.Pointer(&prog)))
+	if e != 0 {
+		return -1, e
+	}
+	return int(fd), nil
+}
+
+func ioctlPtr(fd int, req uintptr, arg unsafe.Pointer) error {
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
+		return e
+	}
+	return nil
+}
+
+// startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles),
+// takes the listener for its filter's sockets from it, and serves that listener for the life of the jail. The child
+// dies with this thread (SIGKILL). If the listener doesn't come, the child is killed and nothing runs.
+func startPaneChild(jail string, program, env []string, files []uintptr, stderr io.Writer) (int, error) {
+	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("the sockets' handover: %w", err)
+	}
+	defer syscall.Close(pair[0])
+	handover := len(files)
+	files = append(append([]uintptr{}, files...), uintptr(pair[1]))
+	child, err := syscall.ForkExec(jail, append([]string{jail, "pane-child", "--sockets", strconv.Itoa(handover), "--"}, program...), &syscall.ProcAttr{
+		Env:   env,
+		Files: files,
+		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
+	})
+	syscall.Close(pair[1])
+	if err != nil {
+		return -1, err
+	}
+	listener, err := receiveListener(pair[0])
+	if err != nil {
+		syscall.Kill(child, syscall.SIGKILL)
+		return -1, fmt.Errorf("the pane's sockets: %w", err)
+	}
+	go servePaneSockets(listener, stderr)
+	return child, nil
+}
+
+// receiveListener takes the one descriptor a message on `fd` carries, within listenerWait. A pane-child that ends first
+// (refusing, or killed) closes its end, and the read answers nothing.
+func receiveListener(fd int) (int, error) {
+	tv := syscall.NsecToTimeval(listenerWait.Nanoseconds())
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		return -1, err
+	}
+	buf, oob := make([]byte, 1), make([]byte, syscall.CmsgSpace(4))
+	for {
+		_, oobn, _, _, err := syscall.Recvmsg(fd, buf, oob, syscall.MSG_CMSG_CLOEXEC)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return -1, err
+		}
+		msgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
+		if err != nil || len(msgs) != 1 {
+			return -1, errors.New("pane-child sent no listener")
+		}
+		fds, err := syscall.ParseUnixRights(&msgs[0])
+		if err != nil || len(fds) != 1 {
+			for _, f := range fds {
+				syscall.Close(f)
+			}
+			return -1, errors.New("pane-child sent no listener")
+		}
+		return fds[0], nil
+	}
+}
+
+// sendListener is pane-child's half: the listener to the jail on `handover`, then both closed, before the exec.
+func sendListener(handover, listener int) error {
+	err := syscall.Sendmsg(handover, []byte{0}, syscall.UnixRights(listener), nil, 0)
+	syscall.Close(listener)
+	syscall.Close(handover)
+	return err
+}
+
+// servePaneSockets answers each call the pane's filter hands the jail, until the listener fails (the jail is ending).
+// It runs on a thread of its own: an answer waits on nothing else the jail does.
+func servePaneSockets(listener int, stderr io.Writer) {
+	for {
+		var n seccompNotif
+		if err := ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&n)); err != nil {
+			if err == syscall.EINTR || err == syscall.ENOENT { // ENOENT: the caller went before the jail took the call
+				continue
+			}
+			say(stderr, "pane: the sockets' listener: %v", err)
+			return
+		}
+		answerSocket(listener, n)
+	}
+}
+
+// answerSocket answers one handed-over call: a socket() the pane's filter lets through (paneSocketAllowed, checked
+// again here), made here, held to loopback and installed as its answer; anything else EPERM.
+func answerSocket(listener int, n seccompNotif) {
+	// socket() takes ints: the kernel reads each argument's low 32 bits, as the filter does.
+	family, kind, proto := uint32(n.data.args[0]), uint32(n.data.args[1]), uint32(n.data.args[2])
+	if n.data.arch != native.audit || uint32(n.data.nr) != native.nums["socket"] || !paneSocketAllowed(family, kind, proto) {
+		refuseCall(listener, n.id, syscall.EPERM)
+		return
+	}
+	fd, err := loopbackSocket(int(family), int(kind), int(proto))
+	if err != nil {
+		refuseCall(listener, n.id, errnoOf(err))
+		return
+	}
+	defer syscall.Close(fd)
+	var flags uint32
+	if kind&syscall.SOCK_CLOEXEC != 0 {
+		flags = syscall.O_CLOEXEC
+	}
+	add := seccompNotifAddfd{id: n.id, flags: seccompAddfdFlagSend, srcfd: uint32(fd), newfdFlags: flags}
+	if err := ioctlPtr(listener, seccompIoctlNotifAddfd, unsafe.Pointer(&add)); err != nil && err != syscall.ENOENT {
+		// ENOENT: the call is gone (its caller ended, or a signal interrupted it).
+		refuseCall(listener, n.id, errnoOf(err))
+	}
+}
+
+// loopbackSocket makes the socket a pane's call asked for, close-on-exec here whatever it asked, bound to the
+// loopback device.
+func loopbackSocket(family, kind, proto int) (int, error) {
+	fd, err := syscall.Socket(family, kind|syscall.SOCK_CLOEXEC, proto)
+	if err != nil {
+		return -1, err
+	}
+	if err := syscall.SetsockoptString(fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, "lo"); err != nil {
+		syscall.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+// paneSocketAllowed is the pane filter's socket rule (paneFilter's "check socket"): AF_INET or AF_INET6, SOCK_STREAM
+// with no type bits but its flags, and protocol 0 or IPPROTO_TCP.
+func paneSocketAllowed(family, kind, proto uint32) bool {
+	return (family == afInet || family == afInet6) && kind&sockOther == 0 && kind&sockStream != 0 &&
+		(proto == 0 || proto == ipprotoTCP)
+}
+
+func refuseCall(listener int, id uint64, e syscall.Errno) {
+	resp := seccompNotifResp{id: id, errno: -int32(e)}
+	ioctlPtr(listener, seccompIoctlNotifSend, unsafe.Pointer(&resp))
+}
+
+func errnoOf(err error) syscall.Errno {
+	var e syscall.Errno
+	if errors.As(err, &e) {
+		return e
+	}
+	return syscall.EPERM
+}
+
+// childHandover parses pane-child's `--sockets FD --` prefix: the descriptor it hands its listener over on.
+func childHandover(args []string) (int, []string, bool) {
+	if len(args) < 3 || args[0] != "--sockets" || args[2] != "--" {
+		return -1, nil, false
+	}
+	fd, err := strconv.Atoi(args[1])
+	if err != nil || fd < 3 {
+		return -1, nil, false
+	}
+	return fd, args[3:], true
+}
