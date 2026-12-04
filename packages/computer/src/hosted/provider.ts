@@ -2466,13 +2466,16 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 		lease() {
 			leases += 1;
 			let mine: Promise<void> | undefined;
-			// This lease's own end: its calls answer gone from it, whichever lease still holds the bridge.
+			// This lease's own end while another lease still holds the bridge: its calls answer gone from it. The last lease's
+			// close is the bridge's own, whose client answers its calls in its own words.
 			const ended = new AbortController();
 			const gone: ComputerError = { code: "gone", message: "the connection was closed" };
 			const goneSaid = new Promise<{ ok: false; error: ComputerError }>((settle) => ended.signal.addEventListener("abort", () => settle({ ok: false, error: gone }), { once: true }));
 			const release = () => {
-				ended.abort();
-				return (mine ??= --leases === 0 ? close() : Promise.resolve());
+				if (mine) return mine;
+				const last = --leases === 0;
+				if (!last) ended.abort();
+				return (mine = last ? close() : Promise.resolve());
 			};
 			const client: ComputerClient = {
 				call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
