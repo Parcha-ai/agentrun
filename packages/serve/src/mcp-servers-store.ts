@@ -1046,8 +1046,8 @@ function grantProblemsOf(env: NodeJS.ProcessEnv, server: string, tool: McpTool):
   const schema = tool.input_schema;
   if (!named && isObject(schema)) {
     for (const harness of HARNESSES) {
-      const dropped = harnessOf(env, harness)?.facts?.schemaProblems?.(`mcp__${server}__${tool.name}`, schema)[0];
-      if (dropped) problems[harness] = droppedWords(mcpToolName(server, tool.name), harness, dropped);
+      const dropped = harnessOf(env, harness)?.facts?.schemaProblems?.(`mcp__${server}__${tool.name}`, schema) ?? [];
+      if (dropped.length) problems[harness] = droppedWords(mcpToolName(server, tool.name), harness, dropped);
     }
   }
   return Object.keys(problems).length ? { grant_problems: problems } : {};
