@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { PaidRefused } from "../dist/index.js";
-import { deciderFrom, judgeRequest, passagesOf, QUESTIONS_PER_REQUEST, REQUESTS_AT_ONCE, searchText, siftRequest, siftSearch, STATE_BUDGET_BYTES, TEXT_CAP, THRESHOLD, webFetchText } from "../dist/server.js";
+import { PaidRefused, searchText, webFetchText } from "../dist/index.js";
+import { deciderFrom, judgeRequest, passagesOf, QUESTIONS_PER_REQUEST, REQUESTS_AT_ONCE, settledCharge, siftRequest, siftSearch, STATE_BUDGET_BYTES, TEXT_CAP, THRESHOLD } from "../dist/server.js";
 import fakeParallel from "./fixtures/faux-parallel.mjs";
 import { fakeWeb, PUBLIC } from "./fixtures/web-runs.mjs";
 
@@ -257,7 +257,7 @@ test("a decider needs a price: each request goes through the run's Pay at its ho
   ]) {
     const fees = [];
     const { asked, provider } = fakeProvider();
-    await fakeWeb({ judge: { decider: deciderFrom(provider, { price }) }, pay: async (fee, send) => (fees.push(fee), send()) }).search({ objective: "widgets delaware" }, { n: 2, task: TASK });
+    await fakeWeb({ judge: { decider: deciderFrom(provider, { price }) }, pay: async (fee, send) => (fees.push(fee), settledCharge(await send(fee.usd), fee.usd)) }).search({ objective: "widgets delaware" }, { n: 2, task: TASK });
     const { request } = asked[0];
     const decided = fees.filter((fee) => fee.by === "fake");
     assert.equal(decided.length, 1);
@@ -269,7 +269,7 @@ test("a request the run's cap refuses is never sent: the step does not run, the 
   const { asked, provider } = fakeProvider();
   const pay = async (fee, send) => {
     if (fee.by === "fake") throw new PaidRefused("the run's cap has no room for fake's decision");
-    return send();
+    return settledCharge(await send(fee.usd), fee.usd);
   };
   const { answer, receipt } = await fakeWeb({ judge: { decider: priced(provider) }, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.equal(asked.length, 0);
@@ -285,9 +285,9 @@ test("a request refused unbilled (configuration, auth, a connection never made) 
     const settled = [];
     const pay = async (fee, send) => {
       try {
-        const response = await send();
-        settled.push([fee.by, response.status]);
-        return response;
+        const sent = await send(fee.usd);
+        settled.push([fee.by, "unbilled" in sent ? "unbilled" : "billed"]);
+        return settledCharge(sent, fee.usd);
       } catch (error) {
         settled.push([fee.by, "thrown"]);
         throw error;
@@ -296,7 +296,7 @@ test("a request refused unbilled (configuration, auth, a connection never made) 
     const { provider } = fakeProvider({}, { fail: async () => { throw Object.assign(new Error(code), { code }); } });
     const { receipt } = await fakeWeb({ judge: { decider: priced(provider) }, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
     const line = receipt.cost.lines.find((fee) => fee.by === "fake");
-    assert.deepEqual([settled.find(([by]) => by === "fake")[1], line.usd, receipt.classifier.requests], billed ? ["thrown", 0.0002, 1] : [400, 0, 1], code);
+    assert.deepEqual([settled.find(([by]) => by === "fake")[1], line.usd, receipt.classifier.requests], billed ? ["thrown", 0.0002, 1] : ["unbilled", 0, 1], code);
   }
 });
 

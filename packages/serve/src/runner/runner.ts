@@ -33,7 +33,7 @@ import { Unanswered } from "../store/postgres/connection.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
-import { cutDeep, heldRedactor, mustSeed, processSecretRedactor, type Redact } from "./redact.js";
+import { cutCarriedWrites, heldRedactor, mustSeed, processSecretRedactor, type Redact } from "./redact.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
@@ -680,7 +680,7 @@ export function startRunner(options: RunnerOptions): Runner {
     let ending: Promise<unknown> | undefined;
     const carriedOut = <T>(given: T): T => {
       const carried = redact.carried(runId);
-      return carried ? cutDeep(given, carried, true) : given;
+      return carried ? cutCarriedWrites(given, carried) : given;
     };
     return new Proxy(journal, {
       get(target, property) {

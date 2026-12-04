@@ -112,6 +112,28 @@ test("mount: the client alone, with fixed arguments; the token in its environmen
   assert.deepEqual(ran.calls, [`argv mount ${DISK}:/${FOLDER} ${b.mp} --region ${REGION}`, "env token", "ps 0", chowned(b)]);
 });
 
+test("mount and revoke take an agent's workspace, agents/<agent>/workspace (EXPERIMENTAL, a Codex pane's folder), as a run's", async (t) => {
+  for (const verb of ["mount", "revoke"]) {
+    const b = await box(t);
+    const ran = b.run([verb, DISK, REGION, "agents/a1/workspace"]);
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.equal(ran.calls[0], `argv mount ${verb === "revoke" ? "--force " : ""}${DISK}:/agents/a1/workspace ${b.mp} --region ${REGION}`);
+  }
+});
+
+test("mount and revoke of an agent's workspace give its top alone to the tool user, never walking its tree: every writer of a workspace makes its files the tool user's", async (t) => {
+  // The live pane: a repo checkout of 8,027 entries, already the tool user's, still took the walk about 120 s on E2B (one
+  // lstat per entry, ~15 ms each to Archil), the whole mount step's bound. The clone, the computer's tools and the
+  // object API all write a workspace as the tool user; the top is the object API's folder marker, root's.
+  for (const verb of ["mount", "revoke"]) {
+    const b = await box(t);
+    b.tree(`mkdir -p '${b.mp}/repo/src' && echo a > '${b.mp}/repo/file' && echo b > '${b.mp}/repo/src/inner'\n`);
+    const ran = b.run([verb, DISK, REGION, "agents/a1/workspace"]);
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.deepEqual(ran.calls.filter((call) => call.startsWith("chown")), [chowned(b)], `${verb}: the top alone`);
+  }
+});
+
 test("revoke: the same mount with --force, which takes the folder back from a box that is gone; then the same chown", async (t) => {
   const b = await box(t);
   const ran = b.run(["revoke", DISK, REGION, FOLDER]);
@@ -270,6 +292,12 @@ const REFUSED = [
   ["a region with a space", ["mount", DISK, "us east", FOLDER]],
   ["a region that is a flag", ["mount", DISK, "--force", FOLDER]],
   ["revoke of the run's whole folder", ["revoke", DISK, REGION, "agents/a1/runs/r1"]],
+  ["a folder inside the agent's workspace", ["mount", DISK, REGION, "agents/a1/workspace/x"]],
+  ["the agent's workspace with a trailing slash", ["mount", DISK, REGION, "agents/a1/workspace/"]],
+  ["a workspace of a run", ["mount", DISK, REGION, "agents/a1/runs/r1/workspace"]],
+  ["`..` for the workspace's agent", ["mount", DISK, REGION, "agents/../workspace"]],
+  ["a word that starts with workspace", ["mount", DISK, REGION, "agents/a1/workspaces"]],
+  ["the agent's whole folder", ["mount", DISK, REGION, "agents/a1"]],
 ];
 for (const [what, args] of REFUSED) {
   test(`refuses ${what}, and runs nothing`, async (t) => {

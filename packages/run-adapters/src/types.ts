@@ -154,6 +154,11 @@ export interface SessionWriter {
    *  effect's start and before the effect runs. A writer whose appends are durable already resolves at once. A wrapper
    *  passes it on (serialWriter): a writer without one is refused at the first effect that needs it. */
   sync(): Promise<void>;
+  /** The cut of a record's data before a native journal on this session names and writes it (NativeJournal): each string
+   *  in it as the store will keep it. A writer whose store cuts what it is handed (a run's own tool keys, cut from every
+   *  write of its journal) hands the same cut here, so a record kept as pieces is named by the text the store holds and
+   *  reads back under that name. Absent: records are written as they come. */
+  cut?(data: unknown): unknown;
 }
 
 /** What one session is. */

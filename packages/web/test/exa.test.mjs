@@ -22,7 +22,7 @@ async function exaWeb(t, answer, { settings, order = { search: ["exa"], fetch: [
   const fees = [];
   const logs = [];
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const w = web.createWeb({ order, ...(key ? { keys: { exa: key } } : {}), ...(settings ? { settings: { exa: settings } } : {}), endpoints: { exa: exa.url }, guard, pay: async (fee, send) => (fees.push(fee), send()), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
+  const w = web.createWeb({ order, ...(key ? { keys: { exa: key } } : {}), ...(settings ? { settings: { exa: settings } } : {}), endpoints: { exa: exa.url }, guard, pay: async (fee, send) => (fees.push(fee), web.settledCharge(await send(fee.usd), fee.usd)), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
   return { exa, w, clock, fees, logs };
 }
 
@@ -60,6 +60,13 @@ test("highlights with snippetChars set: Exa is asked for that many characters of
   const { exa, w } = await exaWeb(t, () => exaResults(EXA_HITS), { settings: { snippetChars: 800 } });
   await w.search({ objective: "widgets" });
   assert.deepEqual(exa.got[0].body.contents, { highlights: { maxCharacters: 800 } });
+});
+
+test("text with snippetChars unset: Exa is asked for 3,000 characters of each result's text, in the search's price", async (t) => {
+  const { exa, w, fees } = await exaWeb(t, () => exaResults(EXA_HITS), { settings: { snippet: "text" } });
+  await w.search({ objective: "widgets" });
+  assert.deepEqual(exa.got[0].body, { query: "widgets", type: "auto", numResults: 10, contents: { text: { maxCharacters: 3_000 } } });
+  assert.deepEqual(fees.map((fee) => fee.usd), [0.007], "$0.007 an auto search, its text in that price");
 });
 
 test("a setting given as undefined keeps its default, for a search and a fetch: it is the same as unset", async (t) => {
@@ -233,7 +240,7 @@ const wholeSend = (answer) => async () => new Response(JSON.stringify(answer.jso
 function brokenWeb(exaSend) {
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  return web.createWeb({ order: { search: ["exa", "firecrawl"], fetch: ["exa", "direct"] }, keys: { exa: EXA_CANARY, firecrawl: FIRECRAWL_CANARY }, send: { exa: exaSend, firecrawl: wholeSend(firecrawlResults(FIRECRAWL_HITS)) }, guard, pay: async (_fee, send) => send(), now: () => START });
+  return web.createWeb({ order: { search: ["exa", "firecrawl"], fetch: ["exa", "direct"] }, keys: { exa: EXA_CANARY, firecrawl: FIRECRAWL_CANARY }, send: { exa: exaSend, firecrawl: wholeSend(firecrawlResults(FIRECRAWL_HITS)) }, guard, pay: async (fee, send) => web.settledCharge(await send(fee.usd), fee.usd), now: () => START });
 }
 
 const turns = (receipt) => receipt.tries.map((one) => [one.provider, one.outcome, one.failure?.class, one.failure?.code]);

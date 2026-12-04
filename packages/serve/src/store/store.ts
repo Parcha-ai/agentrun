@@ -892,6 +892,24 @@ export interface ConversationRow {
   readonly createdAt: number;
   readonly lastAt: number;
 }
+/** A trigger's firing written with the message it sends to a run (Triggers.message, Runs.reopen `firing`). With
+ *  `conversation` (a conversation's follow-up: triggers.ts converse), that conversation must still reach the run, read
+ *  under the trigger's row lock in the same write: its row names the run, with no opener. Else ConversationMoved and
+ *  nothing is written: the trigger moved to another agent since it was read (its update forgot its conversations), or
+ *  the conversation was pruned or opened with another run. */
+export interface MessageFiring {
+  readonly triggerId: string;
+  readonly key: string;
+  readonly conversation?: string;
+}
+/** What holds a trigger's room toward max_active_runs (Triggers.roomTaken), once each: a run in progress, by its `id`, or
+ *  a firing its launch hook's host took with no run yet, by its key as its `id`. `keys`: the trigger's firings it is
+ *  reached by (the run's opener and the follow-ups sent to it, or the held firing itself), so a firing being handed
+ *  that the store has written since is counted once. */
+export interface RoomTaker {
+  readonly id: string;
+  readonly keys: readonly string[];
+}
 /** A write of conversation `key` guarded on its row as it was read: `was`, that row's run and opener, null for no row.
  *  `opener`: the firing that opens it now; `at`, the triggers' clock. */
 export interface ConversationClaim {
@@ -1120,7 +1138,9 @@ export interface Triggers {
   /** The fields given changed, `updatedAt` set: undefined when there is no such trigger. With `scopes`, its scope rows
    *  rewritten in the same transaction (none while it is off); a patch that turns it off drops them. One that leaves it
    *  on for an archived agent, turned on or moved there, is refused (AgentArchived), nothing written; one that turns it
-   *  on, or moves it at all, to an agent being deleted, too (AgentDeleting). */
+   *  on, or moves it at all, to an agent being deleted, too (AgentDeleting). Moved to another agent (`agentId` other than
+   *  its own), its conversations are deleted in the same transaction: their runs are the agent's it left, and a
+   *  follow-up's write read before the move finds its conversation gone (MessageFiring). */
   update(id: string, patch: TriggerPatch, scopes?: readonly TriggerScope[], options?: TriggerUpdateOptions): Promise<TriggerRow | undefined>;
   /** The trigger, its scope rows and its firings gone: whether there was one to remove. With `ifAgent`, only while it is
    *  still that agent's, compared in the same statement: one moved to another agent is left, and the answer is false. */
@@ -1164,18 +1184,20 @@ export interface Triggers {
    *  the firing marked sent and the trigger's streak reset, in one transaction; unless the run already holds `bound.max`
    *  untaken command rows from this trigger, read in that same transaction: then the firing is skipped with
    *  `bound.reason` and nothing is queued. Undefined when the firing is gone or no longer due. A run that has ended takes no
-   *  message (RunFinal, as command()), and nothing is written. */
-  message(firing: { triggerId: string; key: string }, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
+   *  message (RunFinal, as command()), and nothing is written; nor does one its `conversation` no longer reaches
+   *  (ConversationMoved, MessageFiring). */
+  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
   /** Every due firing waiting for its trigger's room (waits_on), oldest first, each with whether the room is there at
-   *  `now` (the triggers' clock): fewer of its trigger's runs in progress (activeKeys) than its max_active_runs, or no
+   *  `now` (the triggers' clock): fewer of what holds its trigger's room (roomTaken) than its max_active_runs, or no
    *  max_active_runs (cleared while the firing waited: the engine's own check decides). One read for all of them. */
   waiting(now: number): Promise<(FiringRow & { readonly free: boolean })[]>;
   /** The soonest next time of an enabled trigger, or null. */
   soonest(): Promise<number | null>;
-  /** The keys of the trigger's firings in progress at `now` (the triggers' clock), in no order: started with a run not
-   *  ended (a run reopened later does not count), or held, a firing its launch hook's host took with no run yet up to its
-   *  startBy. max_active_runs counts them. */
-  activeKeys(triggerId: string, now: number): Promise<string[]>;
+  /** What holds the trigger's room at `now` (the triggers' clock), in no order, each once (RoomTaker): every run in
+   *  progress (not final) that one of its firings started or was sent to (a conversation's follow-up that opened it
+   *  again), or that one of its conversations reaches, and every firing its launch hook's host took with no run yet, up to its startBy. max_active_runs counts
+   *  them. */
+  roomTaken(triggerId: string, now: number): Promise<RoomTaker[]>;
   /** The newest of the trigger's firings that hold its room at `now` (taken by its launch hook's host with no run yet, its
    *  startBy not passed): its key, or undefined. */
   held(triggerId: string, now: number): Promise<string | undefined>;
@@ -1196,7 +1218,8 @@ export interface Triggers {
    *  run's own write, so a row's opener is a firing whose run has not started. */
   claimConversation(triggerId: string, claim: ConversationClaim & { readonly opener: string }): Promise<boolean>;
   /** The trigger's conversations past keeping, in one statement: each last written more than `keptMs` before `now` (the
-   *  triggers' clock; the store's when absent), and each past its newest `kept` by `lastAt`. How many went. */
+   *  triggers' clock; the store's when absent), and each past its newest `kept` by `lastAt`, but never one whose run is
+   *  in progress (it holds the trigger's room: roomTaken). How many went. */
   pruneConversations(triggerId: string, options: { keptMs: number; kept: number; now?: number }): Promise<number>;
 }
 
@@ -1213,9 +1236,12 @@ export interface Runs {
    *  started with the run in the same transaction, its trigger's last run and failure streak as a started firing's
    *  are, only while it has no run and is still due or sent with a start_by: any other (released, failed, settled) is
    *  refused (FiringMoved), and nothing is written. `workspace`: the run's own, written only when given. The server's
-   *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it. */
+   *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it.
+   *  With `pane` (EXPERIMENTAL, runner/pane-loop.ts), the run is its agent's pane: at most one of an agent's runs is a pane
+   *  that has not ended, so with one there this is refused (PaneLive, naming it), nothing written. Checked and written
+   *  under the agent's pane lock in the run's own transaction, so two starts at once make one pane. */
   create(run:{ id: string; agentId: string; revisionId: string; origin?: RunOrigin; labels?: RunLabels;
-    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string }, launch?: RunLaunchInput): Promise<RunRow>;
+    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string; pane?: true }, launch?: RunLaunchInput): Promise<RunRow>;
   /** A run whose agent is given inline and mapped to a source system by `agent.ref` and `revision.version`. In one
    *  transaction: the agent (one per `ref`, written on its first run, its name and description brought up to the version
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
@@ -1374,8 +1400,9 @@ export interface Runs {
    *  it is: triggers.ts converse), that firing is marked sent with this run and its trigger's streak reset in the same
    *  transaction, its trigger's row locked after the run's agent and before the run (the order triggers.fire, a
    *  trigger's update and store.triggers.message keep); a firing that is gone or
-   *  no longer due is FiringMoved, and nothing is written, so a firing driven again never opens the run twice. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: { readonly triggerId: string; readonly key: string } }): Promise<Command>;
+   *  no longer due is FiringMoved, and nothing is written, so a firing driven again never opens the run twice. Its
+   *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: MessageFiring }): Promise<Command>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the
@@ -1657,7 +1684,7 @@ export interface SealedKeyRow {
 }
 
 /** The tables the store keeps a sealed value in: each a plane of the server's secrets. */
-export type SealedPlane = "sealed_keys" | "mcp_servers" | "mcp_oauth_pending" | "trigger_settings" | "sign_ins" | "sign_in_tombstones" | "computer_viewers" | "run_launch";
+export type SealedPlane = "sealed_keys" | "mcp_servers" | "mcp_oauth_pending" | "trigger_settings" | "sign_ins" | "sign_in_tombstones" | "computer_viewers" | "agent_attaches" | "run_launch";
 
 /** One sealed value the store keeps: its plane, where in it (its row's key, by column), the AAD it was sealed under (the
  *  store's documented one for that table: store/seal.ts aadOf, or trigger_settings|<adapter>|<scope>|<field>), and its
@@ -2149,6 +2176,25 @@ export interface LiveViewers {
   of(runId: string): Promise<LiveViewerRow[]>;
 }
 
+/** The agent CLIs whose own TUI may attach to a pane's live session (EXPERIMENTAL, agent-attach.ts). */
+export type AttachCli = "codex" | "pi";
+
+/** A pane's live agent session as the store keeps it: one row per (run, CLI), its token sealed
+ *  (sealedAt.agentAttach), `host` where it answers on a runner on another host than the server (none: the server's own
+ *  machine), `at` the store's clock when it was put, `runner` the claim's holder. */
+export type AgentAttachRow = { cli: AttachCli; host?: string; port: number; sealed: Uint8Array; at: number; runner: string };
+
+/** The live agent sessions' hand-overs (agent-attach.ts): the runner puts and drops them under its claim, the server
+ *  reads them. Fenced as LiveViewers are: gone with the run's end, a take or reclaim, and the run's delete. */
+export interface AgentAttaches {
+  /** The runner's put under its claim, upsert on (run_id, cli): false when the claim is stale, nothing written. */
+  put(claim: Claim, row: { cli: AttachCli; host?: string; port: number; sealed: Uint8Array }): Promise<boolean>;
+  /** The runner's drop of `cli`'s row (every row with none), fenced by its claim's epoch. */
+  drop(claim: Claim, cli?: AttachCli): Promise<void>;
+  /** The server's read: the run's rows of its epoch, under a live claim, by its runner. */
+  of(runId: string): Promise<AgentAttachRow[]>;
+}
+
 /** Who opens the store. The server sets the schema up at its start and holds the store's owner lock (one server per
  *  store); a runner never sets anything up, and refuses a schema version it does not know. */
 export type StoreRole = "server" | "runner";
@@ -2180,6 +2226,7 @@ export interface Store {
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
+  readonly agentAttaches: AgentAttaches;
   readonly learning: Learning;
   /** The server's tool settings and any other server setting it keeps (design 2.1): one JSON value per key. */
   readonly settings: Settings;
@@ -2563,6 +2610,14 @@ export class ConversationMoved extends Error {
 
 /** A run made from a purged run (its launch's `replay.of` or `audit.of` names it): refused, nothing written. Its source's
  *  input is gone, and a copy of it is never made again (Runs.create). `runId`: the purged run. */
+/** Runs.create with `pane`: agent `agentId` already has a pane that has not ended, run `runId`. Nothing was written. */
+export class PaneLive extends Error {
+  constructor(readonly agentId: string, readonly runId: string) {
+    super(`agent ${agentId} has a pane that has not ended, run ${runId}: no second is started`);
+    this.name = "PaneLive";
+  }
+}
+
 export class RunPurged extends Error {
   constructor(readonly runId: string, readonly made: string) {
     super(`run ${made} is made from run ${runId}, which is purged: it is not started`);

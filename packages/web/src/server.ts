@@ -29,13 +29,16 @@ export {
 } from "./providers/registry.js";
 export {
   type ExaSearchType,
+  type FeeVoice,
   type ParallelSearchMode,
+  billedStatus,
   EXA_CONTENT_USD,
   EXA_SEARCH_INCLUDED,
   EXA_SEARCH_RESULT_USD,
   EXA_SEARCH_TYPE_USD,
   EXA_SUMMARY_USD,
   exaFeeOf,
+  FeeLedger,
   FIRECRAWL_CREDIT_USD,
   FIRECRAWL_JSON_CREDITS,
   FIRECRAWL_SCRAPE_CREDITS,
@@ -53,6 +56,8 @@ export {
   parallelExtractFee,
   parallelFeeOf,
   parallelSearchFee,
+  settledCharge,
+  settledUsd,
   unmetered,
   unpricedRefusal,
 } from "./fees.js";
@@ -70,7 +75,6 @@ export {
   SNIPPET_MAX,
   searchArgs,
   searchInTurn,
-  searchText,
   snippetOf,
 } from "./search.js";
 export {
@@ -85,7 +89,6 @@ export {
   Pages,
   PAGES_HELD,
   webFetch,
-  webFetchText,
 } from "./fetch.js";
 export {
   type Read,

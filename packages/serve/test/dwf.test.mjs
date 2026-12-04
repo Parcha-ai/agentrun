@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parsePointerWarning } from "@parcha/agentrun-dsl";
 import { completer } from "../dist/llm.js";
 import { MAX_PAGE_PX, pagesStem, pdfPages } from "../dist/pdf-pages.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -361,7 +362,7 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
   // A call node's tool its tools leave out is a warning, never an issue: its run binds it anyway (tools.ts grantedTools).
   const unlisted = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages"] });
   assert.deepEqual([unlisted.body.ok, unlisted.body.issues], [true, []], JSON.stringify(unlisted.body));
-  assert.deepEqual(unlisted.body.warnings.filter((w) => w.startsWith("TOOL_NOT_LISTED")), ['TOOL_NOT_LISTED: call node "summary" at /root/steps/2 uses the tool llm, which the revision\'s tools do not list; its run binds it anyway']);
+  assert.deepEqual(unlisted.body.warnings.filter((w) => w.startsWith("TOOL_NOT_LISTED")), ['TOOL_NOT_LISTED at /root/steps/2/tool: call node "summary" uses the tool llm, which the revision\'s tools do not list; its run binds it anyway']);
   const bad = docsFlow();
   bad.root.steps[0].itemsPath = "";
   const wrong = await api("POST", "/workflows/validate", { workflow: bad });
@@ -377,14 +378,26 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
   assert.match(field.message, /itemsPath/);
 });
 
-test("validate answers what a save refuses, no more: a call node's tool its tools leave out is a warning and saves; an unknown schema is refused by both at one path", async (t) => {
+test("validate answers what a save refuses, no more: a call node's tool its tools leave out is the same warning from both, at its tool, and saves; an unknown schema is refused by both at one path", async (t) => {
   const { api } = await serve(t);
-  // The run binds a call node's tool whether the revision's tools list it or not (tools.ts grantedTools): validate warns,
-  // the save of the same body takes it.
+  // The run binds a call node's tool whether the revision's tools list it or not (tools.ts grantedTools): validate and the
+  // save of the same body both warn, at the node's `tool`, and the save takes it.
   const unlisted = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages"] });
   assert.deepEqual([unlisted.status, unlisted.body.ok, unlisted.body.issues], [200, true, []], JSON.stringify(unlisted.body));
-  assert.ok(unlisted.body.warnings.some((w) => w.startsWith("TOOL_NOT_LISTED") && w.includes("/root/steps/2") && w.includes("the tool llm")), JSON.stringify(unlisted.body.warnings));
-  assert.equal((await api("POST", "/agents", flowAgent("unlisted", docsFlow(), { tools: ["pdf_pages"] }))).status, 201);
+  const warned = unlisted.body.warnings.map(parsePointerWarning).filter(Boolean);
+  assert.deepEqual(warned.map(({ code, pointer }) => [code, pointer]), [["TOOL_NOT_LISTED", "/root/steps/2/tool"]], JSON.stringify(unlisted.body.warnings));
+  const made = await api("POST", "/agents", flowAgent("unlisted", docsFlow(), { tools: ["pdf_pages"] }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(made.body.warnings.filter((w) => w.code), warned.map(({ code, pointer, message }) => ({ field: `definition.workflow${pointer}`, reason: "invalid", code, message })), JSON.stringify(made.body.warnings));
+  // A definition that names no tools lists every tool, as validate with no `tools` does: neither warns of one.
+  assert.ok(!(await api("POST", "/workflows/validate", { workflow: docsFlow() })).body.warnings.some((w) => parsePointerWarning(w)?.code === "TOOL_NOT_LISTED"));
+  const unnamed = await api("POST", "/agents", flowAgent("unnamed", docsFlow()));
+  assert.deepEqual([unnamed.status, unnamed.body.warnings.filter((w) => w.code)], [201, []], JSON.stringify(unnamed.body));
+  // An edit (PUT .../definition, the editor's save of an agent it has) answers as a create does.
+  const edited = await api("PUT", "/agents/unlisted/definition", flowAgent("unlisted", { ...docsFlow(), name: "edited" }, { tools: ["pdf_pages"] }));
+  assert.deepEqual([edited.status, edited.body.warnings.filter((w) => w.code)], [200, made.body.warnings.filter((w) => w.code)], JSON.stringify(edited.body));
+  const editedUnnamed = await api("PUT", "/agents/unnamed/definition", flowAgent("unnamed", { ...docsFlow(), name: "edited" }));
+  assert.deepEqual([editedUnnamed.status, editedUnnamed.body.warnings.filter((w) => w.code)], [200, []], JSON.stringify(editedUnnamed.body));
   // A schema the workflow does not define: validate's issues are the save's 422 fields, code for code, path for path.
   const unknown = docsFlow();
   unknown.root.steps[2].out = "Missing";

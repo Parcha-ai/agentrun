@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { ClientError } from "@/lib/client";
+import type { WorkflowCheck } from "@/workflow-ui/client";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -49,6 +50,23 @@ describe("WorkflowEditor", () => {
     const summary = box.querySelector<HTMLElement>("[title^='1 new']")!;
     expect(summary.className).toMatch(/\bmin-w-0\b/);
     expect(summary.className).toMatch(/\btruncate\b/);
+  });
+  it("counts the warnings in its header beside the problems, as the canvas and the problems list tell them apart", async () => {
+    vi.useFakeTimers();
+    const header = () => [...box.querySelectorAll("span")].find((s) => s.textContent === "workflow.json")!.parentElement!;
+    const answer: WorkflowCheck = { ok: false, issues: [{ path: "/root/steps/0", code: "NODE_FIELD_INVALID", message: "Step a is wrong." }], warnings: [{ path: "/root/steps/1", message: "Step b may be wrong." }] };
+    const validate = vi.fn(async () => answer);
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    // One of each: the list holds both, and the header says both.
+    expect(box.querySelectorAll("[aria-label='Problems'] li")).toHaveLength(2);
+    expect(header().textContent).toContain("1 problem · 1 warning");
+    // Warnings alone: the server takes the workflow, and the header says so and counts them.
+    answer.ok = true; answer.issues = []; answer.warnings.push({ path: "", message: "The workflow may be slow." });
+    await act(async () => { root!.render(createElement(WorkflowEditor, { text: JSON.stringify(wf(["a", "c"]), null, 2), onText: () => {}, validate })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(header().textContent).toContain("Valid · 2 warnings");
+    expect(header().textContent).not.toContain("problem");
   });
   it("names a failed server check, shows the local checks, and asks again on Retry", async () => {
     vi.useFakeTimers();

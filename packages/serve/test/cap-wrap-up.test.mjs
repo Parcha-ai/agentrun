@@ -109,7 +109,7 @@ const deferred = () => {
  *  and billed at `billed` a request, its root and children answered by `fetch`. `judged`: each request the cap judged.
  *  `parks`: a refusal parks the run for a raise in the cap's words (the kernel cap's parkOf, as the server's runs are
  *  launched), else it fails the run. */
-async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model, price, hooks, extensions = [delegate], parks = false }) {
+async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model, price, hooks, extensions = [delegate], parks = false, rateOf }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-cap-wrap-up-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -128,7 +128,7 @@ async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model,
     session: { key: "root", label: "root", system: ["Follow the script."], tools: hostTools(tools), context: "fresh" },
     input: "Follow the script.",
     ...(parks ? { cap: { capUsd, park: (refusal, capNow) => kernelCap.parkOf(refusal, capNow), checkRaise: kernelCap.checkRaise, followUpOf: kernelCap.followUpOf } } : {}),
-    runCap: { capUsd: () => (typeof capUsd === "function" ? capUsd() : capUsd), modelOf: () => model ?? priced(hold), judged: (request, answer) => void judged.push(answer) },
+    runCap: { capUsd: () => (typeof capUsd === "function" ? capUsd() : capUsd), modelOf: () => model ?? priced(hold), judged: (request, answer) => void judged.push(answer), ...(rateOf ? { rateOf } : {}) },
     hooks: hooks ?? quiet,
     gate: () => "allow",
   }), { restartLimit: MAX_RESTARTS });
@@ -480,6 +480,25 @@ test("a single-agent run under a $0.30 cap spends past 75% and still works: its 
   assert.equal(typeof kept[0].callId, "string");
   assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request: the answer fit");
   assert.ok(requests.length * BILLED <= CAP + 1e-9, `billed $${(requests.length * BILLED).toFixed(2)} of a $${CAP} cap`);
+});
+
+test("on a run with rates the tools gate counts as the cap does: a $0.60 cap at a rate of 2 stops the same ninth read as a $0.30 cap without rates, and the run answers under it", async (t) => {
+  // The $0.30 case above in the host's dollars: each request held at $0.08 of the host's (its $0.04 at 2) and billed
+  // $0.06 of them, so the run keeps back $0.06 + $0.02. Counted in the providers' dollars instead, the gate would read
+  // half the spend and let reads run on until the cap refused a request.
+  const CAP = 0.6;
+  const BILLED = 0.03;
+  const requests = [];
+  const { tools, ran } = suiteTools();
+  const fetch = scriptedOrigin([...Array.from({ length: 12 }, () => ({ call: "read" })), { say: "answered under the cap" }], requests);
+  const fetchTold = scriptedOrigin(Array.from({ length: 4 }, () => ({ say: "answered under the cap" })), requests);
+  const { row, judged, server } = await wrapRun(t, { capUsd: CAP, hold: 0.04, billed: BILLED, tools, rateOf: () => 2, fetch: (url, init) => (toldToWrapUp(JSON.parse(String(init.body))) ? fetchTold : fetch)(url, init) });
+  assert.deepEqual([row.state, row.summary], ["ended", null], `the run ended answered: ${JSON.stringify(row)}`);
+  assert.equal(ran.read, 8, "eight reads ran, as on the $0.30 cap without rates");
+  assert.deepEqual(resultsIn(requests).filter((result) => result.text === WRAP_UP_TEXT), [{ text: WRAP_UP_TEXT, isError: true }], "one call refused, the ninth");
+  assert.deepEqual((await refusalsKept(server)).map((data) => data.capUsd), [CAP], "the refusal is kept under its cap");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request: the gate stopped the tools first");
+  assert.ok(requests.length * BILLED * 2 <= CAP + 1e-9, `billed $${(requests.length * BILLED).toFixed(2)} of the providers', $${(requests.length * BILLED * 2).toFixed(2)} at 2, on a $${CAP} cap`);
 });
 
 test("a $1 run on Sonnet asking 64,000 output tokens a request still calls its tools: what it keeps back is a typical step and the least answer, never a whole worst-case request", async (t) => {

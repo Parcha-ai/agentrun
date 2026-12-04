@@ -61,8 +61,8 @@ test("a paid web search the run's cap has no room for parks the run at its next 
   let reached = 0;
   const search = async () => {
     try {
-      const response = await paidRequest(parallelSearchFee(10), async () => (reached++, new Response("{}", { status: 200 })));
-      return `searched (${response.status})`;
+      const response = await paidRequest(parallelSearchFee(10), async () => (reached++, ({ billed: true })));
+      return `searched (${response.kind})`;
     } catch (error) {
       return String(error?.message ?? error);
     }
@@ -80,7 +80,7 @@ test("a refused paid call parks the run only once its result is stored: while th
   const going = new Promise((resolve) => (go = resolve));
   const search = async () => {
     try {
-      await paidRequest(parallelSearchFee(10), async () => new Response("{}", { status: 200 }));
+      await paidRequest(parallelSearchFee(10), async () => ({ billed: true }));
       return "searched";
     } catch (error) {
       answeredNow();
@@ -126,7 +126,7 @@ test("a refused paid call's pending pause is kept on the run's root, and a claim
   const script = [{ call: "pay" }, { say: "done" }];
   const pay = { name: "pay", replaySafe: false, run: async () => {
     try {
-      await paidRequest(parallelSearchFee(10), async () => new Response("{}", { status: 200 }));
+      await paidRequest(parallelSearchFee(10), async () => ({ billed: true }));
       return "searched";
     } catch (error) {
       answeredNow();
@@ -153,7 +153,7 @@ test("a refused paid call's pause, landing at the next request, counts what a ca
   const fee = (name, usd) => ({ name, tool: "web_search", by: "parallel", usd, basis: "a test's price" });
   const tried = async (name, usd) => {
     try {
-      return `sent (${(await paidRequest(fee(name, usd), async () => new Response("{}", { status: 200 }))).status})`;
+      return `sent (${(await paidRequest(fee(name, usd), async () => ({ billed: true }))).kind})`;
     } catch (error) {
       return String(error?.message ?? error);
     }
@@ -170,7 +170,7 @@ test("a refused paid call's pause, landing at the next request, counts what a ca
   const specOf = (sent) => async (claim, run) => piAdapterSpec({ script, tools, hooks: quiet }, { fetch: scriptedOrigin(script, sent) })(claim, run);
   const run = await capRun(t, { script, specOf, cap: { capUsd: 0.0005, park: (r) => cap.parkOf(r, 0.0005), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf }, runCap: { capUsd: () => 0.0005, modelOf: () => FREE } });
   assert.match(answered.dear ?? "", /could cost up to \$0\.001/, `dear refused: ${JSON.stringify(answered)}`);
-  assert.equal(answered.cheap, "sent (200)", "cheap sent and settled");
+  assert.equal(answered.cheap, "sent (billed)", "cheap sent and settled");
   assert.equal(run.row.state, "parked");
   const budgets = await rootEntries(run.server, "agentrun.budget");
   assert.equal(budgets.length, 1, JSON.stringify(budgets));

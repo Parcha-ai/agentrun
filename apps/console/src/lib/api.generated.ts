@@ -285,6 +285,7 @@ export interface components {
           reason?: string;
           note?: string;
           route?: "parallel" | "openrouter";
+          models?: string[];
         }[];
       };
     };
@@ -373,6 +374,7 @@ export interface components {
     output_schema?: components["JsonObject"];
     workflow?: components["JsonObject"];
     max_cost_usd?: number;
+    repo?: string | null;
     cli_learning?: {
       runtime: "codex" | "claude-code";
       connection_id: string;
@@ -944,6 +946,7 @@ export interface components {
     error: components["RunError"] | null;
     cost: components["Cost"];
     poll_after_ms: number;
+    existing?: true;
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1257,6 +1260,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
+    pane?: "codex" | "pi";
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1306,6 +1310,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
+    pane?: "codex" | "pi";
   };
   RunError: {
     code: components["RunErrorCode"];
@@ -1313,7 +1318,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "workflow_failed";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
     };
     limit?: "usd" | "requests";
   };

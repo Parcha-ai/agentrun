@@ -1189,8 +1189,10 @@ jobs:
         continue-on-error: true
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}
+          DISCORD_RELEASE_EDITOR_API_KEY: ${{ secrets.DISCORD_RELEASE_EDITOR_API_KEY }}
+          DISCORD_RELEASE_EDITOR_AGENT_ID: ${{ vars.DISCORD_RELEASE_EDITOR_AGENT_ID }}
           RELEASE_URL: ${{ steps.publish-release.outputs.url }}
-        run: node scripts/discord-community.mjs release "$RELEASE_TAG" "$RUNNER_TEMP/notes.md" "$RELEASE_URL"
+        run: node scripts/discord-community.mjs release "$RELEASE_TAG" "$RUNNER_TEMP/notes.md" "$RELEASE_URL" "$RUNNER_TEMP/changelog"
 
   # The website's import pull request, once the packages are published and the GitHub prerelease is out: the website's own
   # scripts/import-content.py, run in its checkout of main against this tag, then scripts/release-website.mjs commits the

@@ -31,7 +31,7 @@ const served: NodeFormOptions = {
     ],
     workflows: {
       node_tools: ["web_fetch", "web_search"],
-      decisions: { providers: [{ id: "jev", available: true }, { id: "parallel", available: false, reason: "Needs PARALLEL_API_KEY, or a Jev OpenRouter key." }, { id: "openrouter", available: true }] },
+      decisions: { providers: [{ id: "jev", available: true, models: ["jev-latest", "jev-2026-10", "jev-preview"] }, { id: "parallel", available: false, reason: "Needs PARALLEL_API_KEY, or a Jev OpenRouter key." }, { id: "openrouter", available: true }] },
     },
   },
 };

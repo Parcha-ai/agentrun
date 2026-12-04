@@ -40,7 +40,7 @@ import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
-import { cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
+import { CARRIED_NAMES_ENV, carriedNamesOf, cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
@@ -1748,6 +1748,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           return value === undefined ? [] : [[name, value] as const];
         });
         const keys = encode(handedKeys);
+        // Which of those the run carries (claimSecrets carried them into this runner's cut): their names alone, so the run's
+        // process carries the same values into its own (redact.ts carryNamed) and its native journals cut them before they
+        // name a record, as this runner cuts them from every commit.
+        const carriedNames = carriedNamesOf(cut, claim.runId, handedKeys);
         // Its keys' reads as one step: the ceilings' plane, the sealed keys, its own model key, the gateway's. A count alone.
         mark("claim.secrets", at, { count: handedKeys.length });
         at = stepNow();
@@ -1824,7 +1828,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           }
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}) });
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}) });
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;

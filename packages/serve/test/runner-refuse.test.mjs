@@ -64,8 +64,9 @@ test("a refusal is written under the claim the runner holds now: the one its las
   await queue(server, "run-1");
   const loop = await until(() => faux.loops[0]?.claim && faux.loops[0], "the run's loop started");
   const first = loop.claim;
-  // A renew the runner sent under a claim a renew returned: it holds that claim now (not only the store's answer seen).
-  await until(() => sent.some((one) => one.until > first.until), "the runner holds a claim a renew moved on");
+  // Moved on in the runner, not only in the store: a renew it sent under a claim past the loop's first is one it took up.
+  // A renew's answer alone isn't (one still on its way when the run's batch read handed the claim to its hold).
+  await until(() => sent.some((one) => one.runId === first.runId && one.until > first.until), "the runner holds a renewed claim");
   await loop.deps.refuse(ROW, "not now");
   assert.equal(takes.length, 1, "written once");
   const { claim } = takes[0];
