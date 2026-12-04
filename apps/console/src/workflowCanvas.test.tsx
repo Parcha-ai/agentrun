@@ -1,0 +1,217 @@
+import { act, createElement, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { duplicate, insert, move, remove, unwrap, wrap } from "@dsl/edit";
+import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
+import type { WorkflowCheck } from "@/workflow-ui/client";
+import { minimalNode } from "@/workflow-ui/lib/palette";
+
+// Editing the workflow on its graph: every action on the canvas is one of the DSL's pure edits, and the text the editor
+// hands back is that edit's document, written as JSON.
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+let root: ReturnType<typeof createRoot> | undefined;
+let box: HTMLDivElement;
+afterEach(() => { act(() => root?.unmount()); vi.useRealTimers(); document.body.innerHTML = ""; });
+
+type Props = Partial<Parameters<typeof WorkflowEditor>[0]>;
+const code = (label: string) => ({ node: "code", label, code: "(s) => s" });
+const flow = (root: unknown) => ({ v: 2, name: "t", root });
+const chain = (...labels: string[]) => flow({ node: "chain", steps: labels.map(code) });
+const json = (doc: unknown) => JSON.stringify(doc, null, 2);
+
+/** The editor inside a host that keeps its text, as the console's agent page does. `texts`: each text handed back. */
+async function mount(initial: string, props: Props = {}) {
+  const texts: string[] = [];
+  const state = { text: initial, set: (_t: string) => {} };
+  function Host() {
+    const [text, setText] = useState(initial);
+    state.text = text;
+    state.set = setText;
+    return createElement(WorkflowEditor, { text, onText: (t: string) => { texts.push(t); setText(t); }, ...props });
+  }
+  box = document.createElement("div");
+  document.body.appendChild(box);
+  root = createRoot(box);
+  await act(async () => { root!.render(createElement(Host)); });
+  /** The text as the host sets it: typed into the editor, or read again. */
+  const retype = async (t: string) => { await act(async () => { state.set(t); }); };
+  return { texts, text: () => state.text, retype };
+}
+
+const named = (name: string) => box.querySelector<HTMLElement>(`[aria-label="${name}"]`);
+const buttonWith = (words: string) => [...box.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === words) ?? null;
+const press = async (el: HTMLElement | null, what = "") => {
+  expect(el, what).toBeTruthy();
+  await act(async () => { el!.click(); });
+};
+const select = (label: string) => press(box.querySelector<HTMLElement>(`[data-node-label="${label}"]`), `the node ${label}`);
+const menu = async (label: string, item: string) => {
+  await select(label);
+  await press(named(`Actions for ${label}`), `the actions of ${label}`);
+  await press(buttonWith(item), item);
+};
+const selectedPath = () => box.querySelector("[data-node-path][aria-pressed=true]")?.getAttribute("data-node-path") ?? null;
+const keyOn = async (el: Element, init: KeyboardEventInit) => { await act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init })); }); };
+const canvas = () => box.querySelector<HTMLElement>("[data-canvas]")!;
+const fire = async (el: Element, type: string) => { await act(async () => { el.dispatchEvent(new Event(type, { bubbles: true, cancelable: true })); }); };
+
+describe("the canvas: inserting from the palette", () => {
+  it("writes exactly insert's document, a node of the picked kind with its required fields, and selects it", async () => {
+    const doc = chain("a", "b");
+    const onSelectNode = vi.fn();
+    const { texts } = await mount(json(doc), { onSelectNode });
+    await press(named("Insert after b"));
+    expect(box.querySelector("[aria-label='Node kinds']")).toBeTruthy();
+    await press(buttonWith("agent"));
+    expect(texts).toEqual([json(insert(doc, "/root", "steps", 2, minimalNode("agent", doc)).doc)]);
+    expect(selectedPath()).toBe("/root/steps/2");
+    expect(onSelectNode).toHaveBeenLastCalledWith("/root/steps/2");
+  });
+  it("lists the kinds the host's server runs, and holds back one the structure refuses there, saying why", async () => {
+    const doc = chain("a", "b");
+    await mount(json(doc), { kinds: ["code", "agent", "report"] });
+    await press(named("Insert before a"));
+    const kinds = [...box.querySelectorAll("[aria-label='Node kinds'] button")].map((b) => b.textContent?.trim());
+    expect(kinds).toEqual(["agent", "report", "code"]);
+    const report = buttonWith("report")!;
+    expect(report.disabled).toBe(true);
+    expect(report.title).toMatch(/terminal node \(report or artifact\) must be the last step/);
+  });
+  it("starts an empty document with its root node", async () => {
+    const doc = { v: 2, name: "t" };
+    const { texts } = await mount(json(doc));
+    await press(buttonWith("Add the first node"));
+    await press(buttonWith("code"));
+    expect(texts).toEqual([json(insert(doc, "", "root", 0, minimalNode("code", doc)).doc)]);
+  });
+});
+
+describe("the canvas: the node menu", () => {
+  it("deletes a node", async () => {
+    const doc = chain("a", "b", "c");
+    const { texts } = await mount(json(doc));
+    await menu("b", "Delete");
+    expect(texts).toEqual([json(remove(doc, "/root/steps/1").doc)]);
+    expect(selectedPath()).toBeNull();
+  });
+  it("duplicates a node and selects the copy", async () => {
+    const doc = chain("a", "b");
+    const { texts } = await mount(json(doc));
+    await menu("a", "Duplicate");
+    expect(texts).toEqual([json(duplicate(doc, "/root/steps/0").doc)]);
+    expect(selectedPath()).toBe("/root/steps/1");
+  });
+  it("wraps a node in a container, the selection staying on the node", async () => {
+    const doc = chain("a", "b");
+    const { texts } = await mount(json(doc));
+    await menu("a", "Wrap in map");
+    expect(texts).toEqual([json(wrap(doc, ["/root/steps/0"], "map").doc)]);
+    expect(selectedPath()).toBe("/root/steps/0/body");
+  });
+  it("unwraps a container, and holds back a wrap the edit refuses, saying why", async () => {
+    const doc = flow({ node: "chain", steps: [code("a"), { node: "loop", label: "l", body: code("b"), until: { predicate: "field_true", path: "done" }, maxIters: 2 }] });
+    const { texts } = await mount(json(doc));
+    await select("a");
+    await press(named("Actions for a"));
+    const parallel = buttonWith("Wrap in parallel")!;
+    expect(parallel.disabled).toBe(true);
+    expect(parallel.title).toMatch(/a parallel needs at least two nodes/);
+    await menu("l", "Unwrap");
+    expect(texts).toEqual([json(unwrap(doc, "/root/steps/1").doc)]);
+  });
+});
+
+describe("the canvas: moving nodes", () => {
+  it("moves a node by the menu, down one or to a spot picked from the insert points, the selection following it", async () => {
+    const doc = chain("a", "b", "c");
+    const { texts } = await mount(json(doc));
+    await menu("a", "Move down");
+    const once = move(doc, "/root/steps/0", "/root", "steps", 2).doc;
+    expect(texts).toEqual([json(once)]);
+    expect(selectedPath()).toBe("/root/steps/1");
+    await menu("a", "Move to…");
+    expect(named("Insert after c")).toBeNull();
+    await press(named("Move a after c"));
+    expect(texts[1]).toBe(json(move(once, "/root/steps/1", "/root", "steps", 3).doc));
+    expect(selectedPath()).toBe("/root/steps/2");
+  });
+  it("moves a node dragged onto an insert point, the selection following it", async () => {
+    const doc = chain("a", "b", "c");
+    const { texts } = await mount(json(doc));
+    await select("a");
+    await fire(box.querySelector("[data-node-label='a']")!, "dragstart");
+    const target = named("Move a after c")!;
+    expect(target).toBeTruthy();
+    await fire(target, "dragover");
+    await fire(target, "drop");
+    expect(texts).toEqual([json(move(doc, "/root/steps/0", "/root", "steps", 3).doc)]);
+    expect(selectedPath()).toBe("/root/steps/2");
+  });
+  it("shows the message of an edit the DSL refuses, and leaves the text as it was", async () => {
+    // b is the one step of the map's body: moving it out would leave the body's chain with none.
+    const doc = flow({ node: "chain", steps: [code("a"), { node: "map", label: "m", itemsPath: "items", as: "out", body: { node: "chain", steps: [code("b")] } }] });
+    const { texts, text } = await mount(json(doc));
+    await menu("b", "Move to…");
+    await press(named("Move b before a"));
+    expect(texts).toEqual([]);
+    expect(text()).toBe(json(doc));
+    expect(box.querySelector("[role=alert]")?.textContent).toMatch(/a chain needs at least one step/);
+  });
+});
+
+describe("the canvas: undo and redo", () => {
+  it("restore the exact bytes, with the keys scoped to the canvas and the text keeping its own", async () => {
+    // Written by hand: an undo gives back these bytes, not the same document written again.
+    const typed = `{"v":2,"name":"t",\n "root": {"node":"chain","steps":[ {"node":"code","label":"a","code":"(s) => s"} ]}}`;
+    const { texts, text } = await mount(typed);
+    await press(named("Insert after a"));
+    await press(buttonWith("code"));
+    const inserted = texts[0]!;
+    await keyOn(box.querySelector("textarea")!, { key: "z", ctrlKey: true });
+    expect(text()).toBe(inserted);
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(typed);
+    await keyOn(canvas(), { key: "z", metaKey: true, shiftKey: true });
+    expect(text()).toBe(inserted);
+    await press(named("Undo"));
+    expect(text()).toBe(typed);
+    await press(named("Redo"));
+    expect(text()).toBe(inserted);
+  });
+});
+
+describe("the canvas: the server's issues", () => {
+  it("draws each issue on the node its path is in, and the refusal of a save too", async () => {
+    vi.useFakeTimers();
+    const doc = chain("a", "b");
+    const validate = vi.fn(async (): Promise<WorkflowCheck> => ({ ok: false, issues: [{ path: "/root/steps/1/code", code: "code_invalid", message: "b's code does not parse" }], warnings: [] }));
+    await mount(json(doc), { validate, serverIssues: [{ path: "/root/steps/0/label", message: "a is taken" }] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    const b = box.querySelector<HTMLElement>("[data-issue-path='/root/steps/1']");
+    expect(b?.getAttribute("aria-label")).toMatch(/b's code does not parse/);
+    expect(box.querySelector("[data-issue-path='/root/steps/0']")?.getAttribute("aria-label")).toMatch(/a is taken/);
+  });
+});
+
+describe("the canvas, read-only and while the JSON is broken", () => {
+  it("read-only shows no insert point, node control, menu or undo, and takes no key", async () => {
+    const { texts } = await mount(json(chain("a", "b")), { readOnly: true });
+    expect(box.querySelector("svg g[data-path='/root/steps/0']")).toBeTruthy();
+    expect(box.querySelector("[data-node-path]")).toBeNull();
+    expect(box.querySelector("[aria-label^='Insert']")).toBeNull();
+    expect(box.querySelector("[aria-label^='Actions for']")).toBeNull();
+    expect(named("Undo")).toBeNull();
+    const graph = box.querySelector("svg")!;
+    await keyOn(graph, { key: "z", ctrlKey: true });
+    expect(texts).toEqual([]);
+  });
+  it("offers no edit on the last JSON that parsed, while the text does not", async () => {
+    const { retype } = await mount(json(chain("a")));
+    expect(box.querySelector("[aria-label^='Insert']")).toBeTruthy();
+    await retype(`${json(chain("a"))},`);
+    expect(box.querySelector("svg g[data-path='/root/steps/0']")).toBeTruthy();
+    expect(box.querySelector("[aria-label^='Insert']")).toBeNull();
+    expect(box.querySelector("[data-node-path]")).toBeNull();
+  });
+});
