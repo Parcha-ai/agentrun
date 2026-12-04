@@ -8,6 +8,7 @@ import { chargedCost, DecisionProviderError, type CostBasis, type DecisionEviden
 import { DECISION_ERROR_MAX, DECISION_RECEIPT_VERSION, DECISION_INTERRUPTED, DECISION_REFUSED, DECISION_STATE_MAX_BYTES, type DecisionImageDigest, type DecisionKind, type DecisionReceipt, type DecisionRule, type DecisionStateSent } from "./decision-receipts.js";
 import { Compile } from "typebox/compile";
 import { riskyPatterns } from "./pattern-screen.js";
+import { formatPointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
@@ -819,7 +820,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   const derivedWarnings: string[] = [];
   /** A finding of the reachability checks: an error with the input keys given, a warning with derived ones. */
   const unreached = (code: ValidationCode, path: string, message: string): void => {
-    if (derived) derivedWarnings.push(`${code}${path ? ` at ${path}` : ""}: ${message}`);
+    if (derived) derivedWarnings.push(formatPointerWarning(code, path, message));
     else fail(code, path, message);
   };
   // Closed, typed producers let us reject impossible nested paths without running

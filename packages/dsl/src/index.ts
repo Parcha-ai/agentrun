@@ -56,6 +56,7 @@ export {
 } from "./workflow.js";
 export { compileTransform, compileTransformSyntax, deniedGlobalReferences, type TransformOutcome, transformScript } from "./code-exec.js";
 export { resolveSchemaForWorkflow } from "./schema-references.js";
+export { formatPointerWarning, parsePointerWarning, type PointerWarning } from "./pointer-warning.js";
 export { patternRisk, PATTERN_SCREEN_LIMITS } from "./pattern-screen.js";
 export { submitParameters } from "./submit-envelope.js";
 export { getPath, predicateMatches } from "./predicates.js";

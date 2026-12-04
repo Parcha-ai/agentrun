@@ -523,6 +523,40 @@ test('rename refuses a name that is taken, a key another node or the input also 
   assert.equal(json(rename(keyed, '/root/steps/0', 'draft').doc), json(keyed), 'its own name is no change');
 });
 
+test('a label is unique in its own workflow, not across child workflows: a child\'s node takes a label a sibling child holds, and takes its own back', () => {
+  // Two children, each passed `topic` and answering with `last`. A child runs on state of its own, and a run names its
+  // steps `<child>/<step>`, so a label in one child names nothing in the other.
+  const child = (label, steps) => ({ node: 'workflow', label, input: { topic: '{topic}' }, out: 'Any', as: `${label}_out`,
+    workflow: { v: 2, name: label, schemas: { In: { type: 'object', properties: { topic: { type: 'string' } } }, Any: { type: 'object' } },
+      input: { schemaId: 'In' }, output: { schemaId: 'Any', path: 'last' }, root: { node: 'chain', steps } } });
+  const step = (label) => ({ node: 'agent', label, instructions: 'Go on {topic}.', out: 'Any', as: 'last' });
+  const doc = deepFreeze({ ...keyed, output: { schemaId: 'Any', path: 'one_out' }, root: { node: 'chain', steps: [
+    child('one', [code('first'), step('named')]),
+    child('two', [code('second'), step('titled')]),
+  ] } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  const [first, named] = ['/root/steps/0/workflow/root/steps/0', '/root/steps/0/workflow/root/steps/1'];
+  // A label that is the key the node writes, and one that is not, each to a sibling child's label and back.
+  for (const [path, to, back] of [[first, 'second', 'first'], [named, 'titled', 'named'], [first, 'titled', 'first'], [first, 'two', 'first']]) {
+    const there = rename(doc, path, to);
+    assert.equal(at(there.doc, path).label, to, `${path} to ${to}`);
+    assert.deepEqual(validate(there.doc).issues ?? [], [], `${path} to ${to}`);
+    assert.equal(json(rename(there.doc, path, back).doc), json(doc), `${path} back to ${back}`);
+  }
+  assert.equal(renameKey(doc, named, 'second').doc.root.steps[0].workflow.output.path, 'second', 'a key may take a sibling child\'s label');
+  // A copy of a child names its nodes afresh; each takes back the name it was copied from.
+  const copied = duplicate(doc, '/root/steps/0').doc;
+  assert.equal(at(copied, '/root/steps/1/workflow/root/steps/0').label, 'first_2');
+  assert.equal(at(rename(copied, '/root/steps/1/workflow/root/steps/0', 'first').doc, '/root/steps/1/workflow/root/steps/0').label, 'first');
+  // In its own workflow the names still clash: a label there, a key passed in, the key it answers with.
+  refuses(() => rename(doc, first, 'named'), 'NAME_TAKEN', first);
+  refuses(() => rename(doc, named, 'first'), 'NAME_TAKEN', named);
+  refuses(() => rename(doc, first, 'topic'), 'NAME_TAKEN', first);
+  refuses(() => rename(doc, first, 'last'), 'NAME_TAKEN', first);
+  refuses(() => rename(doc, '/root/steps/0', 'two'), 'NAME_TAKEN', '/root/steps/0');
+  refuses(() => renameKey(doc, named, 'first'), 'NAME_TAKEN', named);
+});
+
 test('renameKey renames a map\'s as and every read of it after the map; the label stays', () => {
   const doc = deepFreeze({ ...keyed, root: { ...keyed.root, steps: [...keyed.root.steps.slice(0, 4), { node: 'judge', label: 'count', state: { rows: '{outs}', first: 'First: {outs.0.summary}' }, out: 'Verdict', as: 'counted' }, keyed.root.steps[4]] } });
   const renamed = renameKey(doc, '/root/steps/3', 'rows');

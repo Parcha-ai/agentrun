@@ -1,31 +1,26 @@
-// The MCP client the keyless backends share: one tool call is one exchange (initialize, notifications/initialized,
-// tools/call) over streamable HTTP. No key and no header beyond the transport's own is sent; an answer is read to a cap.
+// The MCP client the keyless backends share: one tool call is one exchange over streamable HTTP. No key and no header
+// beyond the transport's own is sent, and an answer is read only to a cap.
 import { retryAfterMs } from "../search.js";
 
 /** The MCP revision this client speaks; the server answers the one it takes. */
 export const PROTOCOL = "2025-06-18";
 const ACCEPT = "application/json, text/event-stream";
-/** The most of an answer read: a search's text is a few kilobytes, a page's markdown more; past this the rest is never
- *  read. */
+/** The most of an answer read; the rest is never read. */
 export const MAX_BYTES = 1 << 20;
 
-/** What a free web search answers when its free limit holds, in our words: a backend's own (a link to sign up, a key in
- *  its MCP URL) mean nothing to a person here, so they are never passed on. A product names its own way past the limit
- *  as Words' rateLimited (serve's names its settings). */
+/** What a free web search answers at its free limit. A backend's own words (a sign-up link, a key in its URL) mean
+ *  nothing to a person here, so they are never passed on; a product names its own way past the limit in Words. */
 export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute.";
-/** The words a caller gives in place of web's own: `rateLimited` in place of RATE_LIMITED. */
+/** The words a caller gives in place of web's own. */
 export type Words = { rateLimited?: string };
 
 type Rpc = { result?: Record<string, unknown>; error?: { message?: unknown } };
 
-/** One tool call's outcome: `status`, a non-2xx answer to `step` (with the seconds its Retry-After named); `error`, a
- *  JSON-RPC error's message, or that the server answered no initialize; else the call's `result` (undefined: no answer
- *  to the call came). */
+/** One tool call's outcome: a non-2xx `status`, an `error` (JSON-RPC, or no initialize), else its `result`. */
 export type Called = { status: number; retryAfterS?: number; step: "initialize" | "the call" } | { error: string; rpc: boolean } | { result: Record<string, unknown> | undefined };
-/** A call given its own bound: as Called, or `over`, its answer ran past that bound (in bytes), unread. */
+/** A bounded call's outcome, or `over` when its answer ran past the bound unread. */
 export type Bounded = Called | { over: number };
 
-/** The whole seconds an answer's Retry-After names (retryAfterMs), none below 0; undefined when it names none. */
 function retryAfterOf(response: Response): number | undefined {
   const ms = retryAfterMs(response.headers.get("retry-after") ?? undefined, Date.now());
   return ms === undefined ? undefined : Math.max(0, Math.ceil(ms / 1_000));
@@ -46,8 +41,7 @@ export const sleep = (ms: number, signal: AbortSignal) =>
     signal.addEventListener("abort", stop, { once: true });
   });
 
-/** A body as text, read to at most `max` bytes; the rest is never read. `cut`: a longer body's first `max` bytes; else
- *  undefined for one that runs past them. */
+/** A body read to at most `max` bytes: past them, its first bytes with `cut`, else undefined. */
 async function bodyText(response: Response, max: number, cut: boolean): Promise<string | undefined> {
   const reader = response.body?.getReader();
   const chunks: Uint8Array[] = [];
@@ -64,8 +58,7 @@ async function bodyText(response: Response, max: number, cut: boolean): Promise<
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** A JSON-RPC answer's body: JSON, or the `data:` lines of an event stream, the one answering `id`. With `max`, a body
- *  past it is "over"; without, its first MAX_BYTES are read. */
+/** The JSON-RPC answer to `id`, from JSON or an event stream; "over" past `max`. */
 async function answerOf(response: Response, id: number, max?: number): Promise<Rpc | "over" | undefined> {
   const text = await bodyText(response, max ?? MAX_BYTES, max === undefined);
   if (text === undefined) return "over";
@@ -85,9 +78,7 @@ async function answerOf(response: Response, id: number, max?: number): Promise<R
 export const textBlocks = (result: Record<string, unknown> | undefined): string =>
   (Array.isArray(result?.content) ? (result.content as { type?: unknown; text?: unknown }[]) : []).flatMap((part) => (part.type === "text" && typeof part.text === "string" ? [part.text] : [])).join("\n");
 
-/** The tool `name` called with `args` on the MCP server at `endpoint` through `dial`, each request ended by `deadline`:
- *  one exchange (initialize, notifications/initialized, tools/call). `maxBytes`: the call's answer's own bound, past
- *  which it is `over` (none: its first MAX_BYTES read). A failure to reach the server throws. */
+/** The tool `name` called once on the MCP server at `endpoint`. A failure to reach the server throws. */
 export async function callTool(endpoint: string, dial: typeof fetch, deadline: AbortSignal, name: string, args: Record<string, unknown>): Promise<Called>;
 export async function callTool(endpoint: string, dial: typeof fetch, deadline: AbortSignal, name: string, args: Record<string, unknown>, maxBytes: number): Promise<Bounded>;
 export async function callTool(endpoint: string, dial: typeof fetch, deadline: AbortSignal, name: string, args: Record<string, unknown>, maxBytes?: number): Promise<Bounded> {

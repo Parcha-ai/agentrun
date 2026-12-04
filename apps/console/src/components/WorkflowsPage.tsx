@@ -9,7 +9,7 @@ import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/co
 import { type Agent, createBody, saveError, WORKFLOW } from "@/lib/agentForm";
 import { allPages, type Client, ClientError } from "@/lib/client";
 import type { Upload } from "@/lib/uploads";
-import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
+import { releaseHold, useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
 import { blankWorkflow, isWorkflow, pastedWorkflow, workflowsHash } from "@/lib/workflowSection";
 import { workflowShape } from "@/workflow-ui/lib/workflowDoc";
@@ -101,9 +101,10 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
   const [issues, setIssues] = useState<Issue[]>([]);
   const shown = useRef(true);
   useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
-  // Words typed here are unsaved until the workflow is created: a move away asks first, as the agent builder's does.
-  // While a create is on its way nothing holds, so the move to the new workflow's editor goes.
-  const guard = useUnsavedChangesGuard(!busy && !!(name.trim() || description.trim() || pasted.trim()));
+  // Words typed here are unsaved until the workflow is created: a move away asks first, as the agent builder's does. A
+  // create on its way still holds (one that fails leaves the words here); once it lands, the hold lets go so the move to
+  // the new workflow's editor goes.
+  const guard = useUnsavedChangesGuard(!!(name.trim() || description.trim() || pasted.trim()));
   const read = pastedWorkflow(pasted);
   // What is wrong with the pasted text, said under it once there is text to read.
   const pasteError = from === "paste" && pasted.trim() && !read.ok ? read.message : undefined;
@@ -131,7 +132,7 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
         }
       }
       const made = await v2.createAgent(createBody({ name: name.trim(), description, instructions: "", harness: WORKFLOW, tools: [], workflow }));
-      if (shown.current) go(workflowsHash(made.agent_id));
+      if (shown.current) { releaseHold(); go(workflowsHash(made.agent_id)); }
     } catch (e) {
       if (!shown.current) return;
       setProblem(messageOf(e));
@@ -174,7 +175,7 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
         )}
       </div>
       <ConfirmDialog open={guard.asking} title="Leave without saving?" confirm="Leave" cancel="Stay" onConfirm={guard.leave} onCancel={guard.stay}>
-        This workflow is not created yet. Leaving drops what you typed.
+        {busy ? "This workflow is being created. If that fails, leaving now drops what you typed." : "This workflow is not created yet. Leaving drops what you typed."}
       </ConfirmDialog>
     </section>
   );
