@@ -2811,12 +2811,24 @@ function uncertainEffects(error: unknown, found = new Set<EffectOutcomeUnknownEr
   return found;
 }
 
+/** The AggregateErrors withSiblingUncertainty made: one a structure fails with again (a map's inside a parallel) is said
+ *  by its own failure, its sibling effects counted with the new ones. */
+const siblingFailures = new WeakSet<AggregateError>();
+
+/** `primary`, or with sibling effects whose outcome is unknown beside it, an AggregateError of it and them (its cause
+ *  `primary`) for recovery and reconcile to read. Its message leads with the failure's own words, so a run that failed on
+ *  one says why, then counts the uncertain sibling effects. */
 function withSiblingUncertainty(primary: unknown, uncertainties: Set<EffectOutcomeUnknownError>): unknown {
   const retained = uncertainEffects(primary);
   const additional = [...uncertainties].filter(error => !retained.has(error));
-  return additional.length
-    ? new AggregateError([primary, ...additional], "Workflow branches failed with uncertain effects; reconcile each effect before retrying", { cause: primary })
-    : primary;
+  if (!additional.length) return primary;
+  let failure = primary, siblings = additional.length;
+  while (failure instanceof AggregateError && siblingFailures.has(failure)) { siblings += failure.errors.length - 1; failure = failure.cause; }
+  const why = (failure instanceof Error ? failure.message : String(failure)) || "A workflow branch failed";
+  const count = siblings === 1 ? "1 sibling effect is" : `${siblings} sibling effects are`;
+  const aggregate = new AggregateError([primary, ...additional], `${why} (${count} uncertain; reconcile each effect before retrying)`, { cause: primary });
+  siblingFailures.add(aggregate);
+  return aggregate;
 }
 
 async function runNodeBody(node: WorkflowNode, state: Record<string, unknown>, workflow: Workflow, deps: WorkflowDeps): Promise<Record<string, unknown>> {
