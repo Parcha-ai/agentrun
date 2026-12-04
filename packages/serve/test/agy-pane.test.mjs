@@ -21,6 +21,9 @@ const { startAgyAttach, agyAgentFile, agyMcpConfig, agyResumeArgs, AGY_MCP_CONFI
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
+/** The prefix agy gives the session's file server's tools (acp agyToolName). */
+const SANDBOX_TOOL = `mcp_${SANDBOX_MCP}_`;
 
 const MODEL = "gemini-4-neon";
 const required = process.env.AGENTRUN_AGY_REQUIRE_BINARY === "1";
@@ -110,8 +113,8 @@ async function fakeGemini(t) {
     let part;
     if (!tools.length) part = { text: text.includes("safety and security rater") ? JSON.stringify({ reason: "", severity: 0, confidence: 9 }) : "Pane title" };
     else if (!text.includes("RUN-IT")) part = { text: "Hello from the pane." };
-    else if (responses.length === 0) part = { functionCall: { name: "mcp_sandbox_bash", args: { command: "echo from-box > made.txt && cat made.txt && pwd", toolSummary: "Make a file" } } };
-    else if (responses.length === 1) part = { functionCall: { name: "mcp_sandbox_read", args: { path: "made.txt", toolSummary: "Read the file" } } };
+    else if (responses.length === 0) part = { functionCall: { name: `${SANDBOX_TOOL}bash`, args: { command: "echo from-box > made.txt && cat made.txt && pwd", toolSummary: "Make a file" } } };
+    else if (responses.length === 1) part = { functionCall: { name: `${SANDBOX_TOOL}read`, args: { path: "made.txt", toolSummary: "Read the file" } } };
     else part = { text: "ALL-DONE in the box" };
     const answer = { candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, totalTokenCount: 110 } };
     if ((req.url ?? "").includes("alt=sse")) {
@@ -187,7 +190,7 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   const turns = model.requests.filter((r) => r.tools.length);
   assert.ok(turns.length >= 3, JSON.stringify(model.requests));
   const offered = [...new Set(turns.flatMap((r) => r.tools))].sort();
-  assert.deepEqual(offered, ["mcp_sandbox_bash", "mcp_sandbox_edit", "mcp_sandbox_read", "mcp_sandbox_write"], "its tools: the sandbox's alone, none of agy's own");
+  assert.deepEqual(offered, ["bash", "edit", "read", "write"].map((tool) => `${SANDBOX_TOOL}${tool}`), "its tools: the sandbox's alone, none of agy's own");
   assert.ok(model.requests.every((r) => r.path.startsWith(`/v1beta/models/${MODEL}:`)), `every request on the run's model: ${JSON.stringify(model.requests.map((r) => r.path))}`);
   assert.ok(model.requests.every((r) => r.key === "Bearer provider-key"), "the provider's credential, sent by the proxy");
   const last = turns.at(-1);
@@ -336,7 +339,7 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
     if (!tools.length) out.push(chunk({ role: "assistant", content: words.includes("safety and security rater") ? JSON.stringify({ reason: "", severity: 0, confidence: 9 }) : "ok" }), chunk({}, "stop"));
     else if (words.includes("ROUTE-IT") && toolResults.length === 0) {
       out.push(chunk({ role: "assistant", reasoning: "Make the file.", reasoning_details: [{ type: "reasoning.encrypted", id: "call-1", data: "SIGNED-REASONING", format: "google-gemini-v1", index: 0 }] }));
-      out.push(chunk({ tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "mcp_sandbox_bash", arguments: "" } }] }));
+      out.push(chunk({ tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: `${SANDBOX_TOOL}bash`, arguments: "" } }] }));
       out.push(chunk({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ command: "echo via-route > routed.txt", toolSummary: "Make a file" }) } }] }));
       out.push(chunk({}, "tool_calls"));
     } else out.push(chunk({ role: "assistant", content: words.includes("ROUTE-IT") ? "ROUTE-DONE in the box" : "Hello over the route." }), chunk({}, "stop"));
@@ -393,7 +396,7 @@ test("the pinned agy on OpenRouter's route: its turn and its tool call through t
   const after = sent.find((s) => (s.body.messages ?? []).some((m) => m.role === "tool"));
   assert.ok(after, "the tool's result went back");
   const call = after.body.messages.find((m) => m.role === "assistant" && m.tool_calls?.length);
-  assert.equal(call.tool_calls[0].function.name, "mcp_sandbox_bash");
+  assert.equal(call.tool_calls[0].function.name, `${SANDBOX_TOOL}bash`);
   assert.deepEqual(call.reasoning_details?.map((d) => d.data), ["SIGNED-REASONING"], "the reasoning came back with the call it signs");
   input(Buffer.from("\x1d", "utf8"));
   await attached;
