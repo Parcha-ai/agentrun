@@ -174,6 +174,37 @@ test("a start cut short while its gzip is still being made (a read that lists an
 	}
 });
 
+test("a create aborted while its gzip is still being made answers aborted without waiting for the gzip, and sends nothing to its machine: through a file API and through exec", async () => {
+	for (const fileApi of [true, false]) {
+		const { path } = daemonFile();
+		const fake = fakeHost({ fileApi });
+		const provider = new HostedProvider(fake.host, { daemonPath: path, timeouts: TIMEOUTS });
+		await withGzip({ hold: true }, async ({ calls, release }) => {
+			const stop = new AbortController();
+			const marks = [];
+			const creating = provider.create(SPEC, { requestId: `gzip-abort-${++requests}`, signal: stop.signal, mark: (step) => marks.push(step) });
+			assert.ok(await until(() => marks.includes("create")), `the vendor made the machine while the gzip was held (fileApi ${fileApi}): ${marks.join(", ")}`);
+			await pause(50);
+			assert.equal(calls.length, 1, "its gzip was started, and is still held");
+			stop.abort();
+			// The answer comes while the gzip is still held: a start that waits on the gzip alone would answer only once it ends.
+			const answered = await Promise.race([creating, pause(1_000).then(() => "still waiting on the gzip")]);
+			release();
+			assert.notEqual(answered, "still waiting on the gzip", `an abort is answered without the gzip (fileApi ${fileApi})`);
+			assert.equal(answered.ok, false);
+			assert.equal(answered.error.code, "aborted", answered.error.message);
+			await pause(100);
+			const id = [...fake.machines.keys()][0];
+			assert.deepEqual(
+				fake.calls.filter(([what, of]) => of === id && (what === "upload" || what.startsWith("exec ") || what.startsWith("once "))),
+				[],
+				`nothing was sent to the machine (fileApi ${fileApi})`,
+			);
+			assert.deepEqual(fake.uploads, [], "no upload at all");
+		});
+	}
+});
+
 test("an unchanged, settled daemon is gzipped once for every create; a gzip that fails is never kept, and the next create makes it again", async () => {
 	const { path, bytes } = daemonFile();
 	// The file settles before it is first read, so its read (and its gzip) may be kept.
