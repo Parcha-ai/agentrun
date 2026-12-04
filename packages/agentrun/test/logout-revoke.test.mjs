@@ -3,7 +3,7 @@
 // when the key may still open the server. The key is in no output, and a server that offers no revoke is said to.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ const HOST = "127.0.0.1";
  *  gets the request's Authorization. Every request it took, as "METHOD path auth?". */
 async function fakeServer(t, { features = { caller: true, caller_revoke: true }, revoke = () => 204 } = {}) {
   const seen = [];
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://h").pathname;
     seen.push(`${req.method} ${path}${req.headers.authorization ? " auth" : ""}`);
     req.resume();
@@ -27,7 +27,7 @@ async function fakeServer(t, { features = { caller: true, caller_revoke: true },
       return void res.end(JSON.stringify({ features }));
     }
     if (req.method === "DELETE" && path === "/v2/caller") {
-      const status = revoke(req.headers.authorization);
+      const status = await revoke(req.headers.authorization);
       if (status === "drop") return void req.socket.destroy();
       res.writeHead(status, status === 204 ? {} : { "content-type": "application/json" });
       return void res.end(status === 204 ? undefined : JSON.stringify({ error: { code: "x", message: "SERVER-WORDS" } }));
@@ -136,4 +136,35 @@ test("logout: no file, or a file not private, sends no key and removes what is t
   const out = await logout(open.env);
   assert.deepEqual([out.code, out.json.revoke, out.json.removed], [0, "no_key", true]);
   assert.equal(server.seen.length, seenBefore, "a file another user could have written sends its key nowhere");
+});
+
+test("logout: a config whose server address is no URL is not sent anywhere, and the file still goes: unreachable, exit 1", async () => {
+  for (const base of ["", "not a url", "file:///etc/agentrun"]) {
+    const { env, file } = signedIn(base, keyOf());
+    const out = await logout(env);
+    assert.equal(out.code, 1, `${JSON.stringify(base)}: ${out.err}`);
+    assert.deepEqual(out.json, { config_file: file, removed: true, revoked: false, revoke: "unreachable" });
+    assert.match(out.err, /^Not revoked: the server address in \S+ is not an http\(s\) URL, so the key was sent nowhere/);
+    assert.equal(existsSync(file), false);
+  }
+});
+
+test("logout: a login that writes a new config while the revoke waits keeps it; logout removes only the file it read, and says so, exit 1", async (t) => {
+  const first = keyOf();
+  const second = keyOf();
+  let signed;
+  const server = await fakeServer(t, {
+    // The second login lands while the first key's revoke is in flight.
+    revoke: async () => {
+      writeFileSync(signed.file, JSON.stringify({ base_url: server.base, api_key: second }), { mode: 0o600 });
+      return 204;
+    },
+  });
+  signed = signedIn(server.base, first);
+  const out = await logout(signed.env);
+  assert.equal(out.code, 1);
+  assert.deepEqual(out.json, { config_file: signed.file, removed: false, revoked: true, revoke: "revoked" });
+  assert.match(out.err, /was written by another login while logout ran, so it was left as it is/);
+  assert.equal(JSON.parse(readFileSync(signed.file, "utf8")).api_key, second, "the newer login's key is kept");
+  assert.ok(!out.err.includes(first) && !out.err.includes(second), "no key in any output");
 });

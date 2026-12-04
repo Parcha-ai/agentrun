@@ -359,12 +359,15 @@ export const LOGOUT = {
     // The key is revoked on its server first, where that server offers it, and the file goes whatever the answer: a
     // logout always ends this machine's sign-in. The answer is said as it is, so a key that may still open the server is
     // never taken for one revoked.
-    const revoke = await revokeOwn(file, io, cli);
-    const removed = existsSync(file);
-    rmSync(file, { force: true });
+    const revoke = await revokeOwn(file, cli);
+    // Only the file logout read goes: a login that wrote a new one while the revoke waited on the server keeps its own.
+    const replaced = revoke.read !== undefined && readNow(file, cli) !== revoke.read;
+    const removed = !replaced && existsSync(file);
+    if (!replaced) rmSync(file, { force: true });
     print(io, { config_file: file, removed, revoked: REVOKED.has(revoke.outcome), revoke: revoke.outcome });
     if (revoke.words) io.stderr.write(`${revoke.words}\n`);
-    return STILL_OPEN.has(revoke.outcome) ? 1 : 0;
+    if (replaced) io.stderr.write(`${file} was written by another login while logout ran, so it was left as it is: run agentrun logout again to end that one.\n`);
+    return STILL_OPEN.has(revoke.outcome) || replaced ? 1 : 0;
   },
 };
 
@@ -375,23 +378,38 @@ const REVOKED = new Set(["revoked", "already_invalid"]);
 /** The outcomes after which the key may still open its server: logout exits 1 on them, the file removed all the same. */
 const STILL_OPEN = new Set(["refused", "unreachable"]);
 
+/** The file's text as logout reads it, the same strict read, or undefined when there is none or it is refused. */
+function readNow(file, cli) {
+  try {
+    return cli.privateFile(file);
+  } catch {
+    return undefined;
+  }
+}
+
 /** logout's revoke of the key in the config file `file` on the server it names: DELETE /caller (caller/1) with the key,
- *  where that server's capabilities say it serves it (`features.caller_revoke`, read with no key). `{ outcome, words }`:
+ *  where that server's capabilities say it serves it (`features.caller_revoke`, read with no key). `{ outcome, words, read }`:
  *  `no_key` (no file, or one with no server and key: nothing to revoke), `revoked` (2xx), `already_invalid` (401: the
  *  key opens nothing there now), `not_offered` (the server offers no revoke, or its capabilities could not be read),
  *  `refused` (any other answer) or `unreachable` (no answer). `words` are this CLI's own, never the server's answer, and
  *  never hold the key. A file refused as a config (not private, not JSON) has its key left unsent: another user could
- *  have written it, server and all. */
-async function revokeOwn(file, io, cli) {
+ *  have written it, server and all. `read`: the file's text the revoke acted on, so logout removes that file
+ *  alone. An address that is no http(s) URL is `unreachable`: its key was sent nowhere. */
+async function revokeOwn(file, cli) {
+  let text;
   let config;
   try {
-    config = JSON.parse(cli.privateFile(file) ?? "null");
+    text = cli.privateFile(file);
+    config = JSON.parse(text ?? "null");
   } catch {
     return { outcome: "no_key", words: `${file} is not a config file login writes; its key was not sent anywhere to revoke.` };
   }
+  const read = text;
   const base = typeof config?.base_url === "string" ? config.base_url : undefined;
   const token = typeof config?.api_key === "string" ? config.api_key : undefined;
-  if (base === undefined || token === undefined) return { outcome: "no_key" };
+  if (base === undefined || token === undefined) return { outcome: "no_key", read };
+  // An address that is no URL reaches no server: the key was sent nowhere and may still open the one it was made on.
+  if (!URL.canParse(base) || !/^https?:$/.test(new URL(base).protocol)) return { outcome: "unreachable", read, words: `Not revoked: the server address in ${file} is not an http(s) URL, so the key was sent nowhere and may still open its server. Revoke it in that server's console, under API keys.` };
   const where = `Revoke it in the console at ${consoleOf(base)}, under API keys.`;
   let offered;
   try {
@@ -399,18 +417,18 @@ async function revokeOwn(file, io, cli) {
   } catch {
     offered = false;
   }
-  if (!offered) return { outcome: "not_offered", words: `Not revoked: the server at ${base} offers no revoke to a key, so it still opens the server until it expires. ${where}` };
-  if (cli.BAD_HEADER.test(token) || /\s/.test(token)) return { outcome: "refused", words: `Not revoked: the key in ${file} is not a valid header value, so it was not sent; if it is a key, it may still open ${base}. ${where}` };
+  if (!offered) return { read, outcome: "not_offered", words: `Not revoked: the server at ${base} offers no revoke to a key, so it still opens the server until it expires. ${where}` };
+  if (cli.BAD_HEADER.test(token) || /\s/.test(token)) return { read, outcome: "refused", words: `Not revoked: the key in ${file} is not a valid header value, so it was not sent; if it is a key, it may still open ${base}. ${where}` };
   let response;
   try {
     response = await fetch(`${base}/caller`, { method: "DELETE", redirect: "error", headers: { accept: "application/json", authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(REVOKE_MS) });
     await response.arrayBuffer();
   } catch (error) {
-    return { outcome: "unreachable", words: `Not revoked: could not reach the server at ${base} (${error?.cause?.code ?? error?.name}), so the key may still open it. ${where}` };
+    return { read, outcome: "unreachable", words: `Not revoked: could not reach the server at ${base} (${error?.cause?.code ?? error?.name}), so the key may still open it. ${where}` };
   }
-  if (response.ok) return { outcome: "revoked" };
-  if (response.status === 401) return { outcome: "already_invalid" };
-  return { outcome: "refused", words: `Not revoked: the server at ${base} answered ${response.status}, so the key may still open it. ${where}` };
+  if (response.ok) return { read, outcome: "revoked" };
+  if (response.status === 401) return { read, outcome: "already_invalid" };
+  return { read, outcome: "refused", words: `Not revoked: the server at ${base} answered ${response.status}, so the key may still open it. ${where}` };
 }
 
 export const SECRETS = [LOGIN, LOGOUT];

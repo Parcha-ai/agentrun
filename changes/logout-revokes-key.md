@@ -7,4 +7,4 @@ kind: fix
 - `not_offered`: the server offers no revoke, so the key was sent nowhere. logout says so, names the console to revoke it in, and exits 0.
 - `refused` or `unreachable`: the key may still open the server. logout removes the file, says where to revoke the key, and exits 1.
 
-A config file that is not a private file of yours never has its key sent. `logout --share` revokes nothing, as before.
+A config file that is not a private file of yours never has its key sent, and an address that is not an http(s) URL is `unreachable`. If another `agentrun login` writes a new config while the revoke waits, logout leaves that file in place, says so, and exits 1. `logout --share` revokes nothing, as before.
