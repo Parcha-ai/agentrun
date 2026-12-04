@@ -620,14 +620,26 @@ test("a run a person's cancel ends as the end for memory fails it reads as the c
   let fail;
   let released;
   const out = new Promise((resolve) => (released = resolve));
+  let stopped;
+  const stop = new Promise((resolve) => (stopped = resolve));
+  // As a run's own process's loop (run-child-host.ts childLoop): endFor marks the cause before it waits on anything, and
+  // from then the loop's start throws PlatformEnded in it, whatever stop comes.
+  let endedFor;
   const loop = () => ({
     start: async () => new Promise((_resolve, reject) => (fail = reject)),
     command: async () => ({ later: "held" }),
-    stop: async () => fail(new Error("stopped")),
+    stop: async () => {
+      stopped();
+      fail(endedFor === undefined ? new Error("stopped") : new PlatformEnded(endedFor));
+    },
     processes: () => ({ root: 4242 }),
     // The person's cancel is written as the end for memory fails the loop: the runner's end of the run is the cancel's.
+    // Its stop is let in first (the runner's command poll sees the cancel before the end for memory fails the loop), the
+    // order that came 1 in about 18 under load.
     endFor: async (cause) => {
+      endedFor = cause;
       await opened.server.command("run-1", { kind: "cancel", body: {} });
+      await stop;
       fail(new PlatformEnded(cause));
     },
   });
@@ -672,8 +684,9 @@ async function childLoopOn(t, argv, options = {}) {
   await store.agents.create({ id: "agent", name: "Held" }, { id: "rev", kind: "agentic", body: { instructions: "Work." } });
   await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
   const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
-  const deps = { store, data, sealKey: Buffer.alloc(32, 7), env: {}, computerForClaim: async () => { throw new Error("no computer here"); } };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv, ...options })({
+  const { env = {}, ...rest } = options;
+  const deps = { store, data, sealKey: Buffer.alloc(32, 7), env, computerForClaim: async () => { throw new Error("no computer here"); } };
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv, ...rest })({
     signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const started = loop.start(claim);
@@ -782,6 +795,116 @@ test("a run in a process of its own: its loop's processes are the tree under its
   await loop.endFor(cause);
   await assert.rejects(started, (error) => error instanceof PlatformEnded && error.message === cause);
   assert.equal(await until(() => loop.processes() === undefined), true, "its process is gone: no processes");
+});
+
+/** Node code for a run's process that answers its loop's start over its channel (run-channel.ts: a 4-byte length, a V8
+ *  message) after `before` ran and `ms` passed, with `end`, and exits once its channel closes, as run-child.ts does. */
+const answering = (before, ms, end) => `const v8 = require("node:v8"); const s = new (require("node:net").Socket)({ fd: 4, readable: true, writable: true });
+let buf = Buffer.alloc(0); s.on("close", () => process.exit(0)); s.on("end", () => process.exit(0)); s.on("error", () => process.exit(0));
+s.on("data", (chunk) => { buf = Buffer.concat([buf, chunk]); while (buf.length >= 4) { const n = buf.readUInt32BE(0); if (buf.length < 4 + n) return;
+const m = v8.deserialize(buf.subarray(4, 4 + n)); buf = buf.subarray(4 + n);
+if (m.t === "call" && m.to === "loop" && m.m === "start") { ${before}; setTimeout(() => { const b = v8.serialize({ t: "ok", id: m.id, v: ${JSON.stringify(end)} }); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); s.write(Buffer.concat([h, b])); }, ${ms}); } } });`;
+
+test("at a run's own end its process is alive while what it left is killed: a daemon it started (parent and group leader gone) never escapes to init", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  if (subreaperPrefix() === undefined) return t.skip("no perl to make the run's process a subreaper");
+  // The run's process R starts B in a session of its own; B starts the daemon T (its own session too) and exits. T is R's
+  // child then (R is its tree's subreaper). R answers its start, its loop's own end, 1.5 s later.
+  const mark = `own-end-${process.pid}-${Date.now()}`;
+  const T = `${JSON.stringify(mark)}; setInterval(() => {}, 60000);`;
+  const B = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(T)}, ${JSON.stringify(mark)}], { stdio: "ignore", detached: true }).unref(); setTimeout(() => process.exit(0), 200);`;
+  const before = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(B)}], { stdio: "ignore", detached: true }).unref()`;
+  const daemons = () => procRows().filter((one) => {
+    try {
+      return readFileSync(`/proc/${one.pid}/cmdline`, "utf8").split("\0").includes(mark);
+    } catch {
+      return false;
+    }
+  });
+  t.after(() => {
+    for (const one of daemons()) {
+      try {
+        process.kill(one.pid, "SIGKILL");
+      } catch {
+        // Gone, as it should be.
+      }
+    }
+  });
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, 1500, { state: "interrupted" })]);
+  const root = await until(() => loop.processes()?.root);
+  assert.ok(root, "R is up");
+  const daemon = await until(() => daemons().find((one) => one.ppid === root));
+  assert.ok(daemon, "T is up, R's child (its subreaper), B gone");
+  assert.deepEqual(await started, { state: "interrupted" }, "the run's loop ended on its own");
+  // Its state and parent from /proc (procRows reads every process, too slow to poll on a busy host): gone, or a zombie.
+  const stateOf = (pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ").slice(0, 2).join(" ");
+    } catch {
+      return "gone";
+    }
+  };
+  const gone = await until(() => (/^(gone|Z )/.test(stateOf(daemon.pid)) ? "gone" : undefined));
+  assert.equal(gone, "gone", `the daemon is killed with its run, never left to another parent: ${stateOf(daemon.pid)}`);
+});
+
+test("a shim the kernel refuses (prctl failing) is dropped once, said on the runner's log, and the run's process starts without it", { timeout: 30_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  const shim = subreaperPrefix();
+  if (shim === undefined) return t.skip("no perl here");
+  // The shim as made, with a syscall number no kernel has: its prctl fails (ENOSYS) as a seccomp policy's refusal would.
+  const refused = [...shim.slice(0, 3), "999999"];
+  const lines = [];
+  const { loop } = await childLoopOn(t, [process.execPath, "-e", "setInterval(() => {}, 60000)"], { subreaper: refused, log: (line) => lines.push(line) });
+  const root = await until(() => loop.processes()?.root);
+  assert.ok(root, "the run's process started");
+  const argv = readFileSync(`/proc/${root}/cmdline`, "utf8").split("\0");
+  assert.equal(argv[0], process.execPath, "it is the run's own program, no shim in front of it");
+  assert.equal(lines.filter((line) => /subreaper/.test(line)).length, 1, lines.join("\n"));
+  assert.match(lines.find((line) => /subreaper/.test(line)), /could not make/);
+});
+
+test("perl's own startup variables never reach the shim, and the run's process has them as the runner gave them", { timeout: 30_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  if (subreaperPrefix() === undefined) return t.skip("no perl here");
+  const { mkdtempSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const out = join(mkdtempSync(join(tmpdir(), "perl5-")), "env.json");
+  // A module no perl has: perl dies before -e runs when PERL5OPT reaches it.
+  // A shim's name the runner's own environment has (stale, or set by hand) is dropped: no PERLLIB is made from it.
+  const env = { PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib", AGENTRUN_SHIM_PERLLIB: "/nonexistent/perllib" };
+  const program = `require("node:fs").writeFileSync(${JSON.stringify(out)}, JSON.stringify([["PERL5OPT", "PERL5LIB", "PERLLIB"].map((n) => process.env[n]), Object.keys(process.env).filter((n) => n.startsWith("AGENTRUN_SHIM_"))])); setInterval(() => {}, 60000);`;
+  const lines = [];
+  await childLoopOn(t, [process.execPath, "-e", program], { env, log: (line) => lines.push(line) });
+  const said = await until(() => {
+    try {
+      return readFileSync(out, "utf8");
+    } catch {
+      return undefined;
+    }
+  });
+  assert.ok(said, `the run's process started: ${lines.join("\n")}`);
+  const [given, shims] = JSON.parse(said);
+  assert.deepEqual(given, [env.PERL5OPT, env.PERL5LIB, null]);
+  assert.deepEqual(shims, [], "nothing of the shim's is left in the run's environment");
+});
+
+test("the shim's probe: kept where prctl answers, whatever perl's startup variables say; refused in its own words where it does not", { skip: !LINUX && "no prctl off Linux" }, async (t) => {
+  const { probeSubreaper, subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  const shim = subreaperPrefix();
+  if (shim === undefined) return t.skip("no perl here");
+  const poisoned = { ...process.env, PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib" };
+  assert.deepEqual(await probeSubreaper(shim, { env: poisoned }), { ok: true });
+  const refused = await probeSubreaper([...shim.slice(0, 3), "999999"]);
+  assert.equal(refused.ok, false);
+  assert.match(refused.why, /could not be made its tree's subreaper/);
+});
+
+test("the shim's probe on a host that refuses to start it at all (spawn throws, no callback) is a refusal in words, never a rejection", async () => {
+  const { probeSubreaper } = await import("../dist/runner/subreaper.js");
+  const run = () => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM", syscall: "spawn" }); };
+  assert.deepEqual(await probeSubreaper(["/usr/bin/perl", "-e", "shim", "36"], { run }), { ok: false, why: "spawn EPERM" });
 });
 
 test("a slot's hold reads settled once settled: the slot's processes are a run's no more", async () => {
