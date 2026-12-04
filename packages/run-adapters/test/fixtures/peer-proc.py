@@ -107,21 +107,24 @@ for raw in sys.stdin:
         elif cmd == "exec-keep":
             # exec-keep <ms>: a child that execs at once into a program that keeps the socket (made inheritable, as fd 9),
             # then lets go of it <ms> later and keeps running: another program's code with the pin's connection.
+            # exec-keep keep: the program keeps it until it is killed (one process, so a kill of the child ends it).
             pid = os.fork()
             if pid == 0:
                 libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
                 os.dup2(sock.fileno(), 9)
+                if args[0] == "keep":
+                    os.execv("/bin/sleep", ["sleep", "120"])
                 os.execv("/bin/sh", ["sh", "-c", "sleep %s 9>&-; exec sleep 120 9>&-" % (int(args[0]) / 1000)])
             say("CHILD %d" % pid)
         elif cmd == "exec-keep-cloexec":
-            # exec-keep-cloexec <ms>: as exec-keep, but the program it execs marks the kept socket close-on-exec again at
-            # once, as a child's copy is marked in the middle of its exec: another program's code, not a child mid-exec.
+            # exec-keep-cloexec <ms|keep>: as exec-keep, but the program it execs marks the kept socket close-on-exec again
+            # at once, as a child's copy is marked in the middle of its exec: another program's code, not a child mid-exec.
             pid = os.fork()
             if pid == 0:
                 libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
                 os.dup2(sock.fileno(), 9)
                 code = "import os, time; os.set_inheritable(9, False); time.sleep(%f); os.close(9); time.sleep(120)"
-                os.execv(sys.executable, ["python3", "-c", code % (int(args[0]) / 1000)])
+                os.execv(sys.executable, ["python3", "-c", code % (120 if args[0] == "keep" else int(args[0]) / 1000)])
             say("CHILD %d" % pid)
         elif cmd == "give":
             # give <unix path>: hand this socket to whoever connects there, and keep it too.
