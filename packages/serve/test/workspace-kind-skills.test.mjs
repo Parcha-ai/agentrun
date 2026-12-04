@@ -32,7 +32,8 @@ test("the kind skills are the repo's own SKILL.md files, by the names their fron
   for (const skill of Object.values(KIND_SKILLS)) assert.match(skill.text, new RegExp(`^---\\nname: ${skill.name}\\ndescription: `));
 });
 
-/** How a kind skill opens its part for a session whose tools have no codemode: Codex on a model it runs its own code mode for. */
+/** How a kind skill opens its part for a session whose tools have no codemode: Codex on a model it runs its own code mode for,
+ *  or a run whose codemode is set to deny. */
 const NO_CODEMODE = "**When your tools have no `codemode`**";
 
 test("a kind skill sends a session to computer_op only when its tools have no codemode: Codex on a model it runs its own code mode for, never Codex on another model", () => {
@@ -47,11 +48,25 @@ test("a kind skill sends a session to computer_op only when its tools have no co
   }
 });
 
-test("the API's description of a desktop's code surface hands the step tools to Codex only on a model it runs its own code mode for", async () => {
+// A run whose codemode is set to deny has computer_op and the step tools listed and no scripts at all (codemode-computer's
+// test of it), on every harness: the part tells it to call computer_op as a tool, and gives Codex's exec its rules by name,
+// never as the rules of every session with no codemode.
+test("a kind skill's part for a session with no codemode tells a run whose codemode is set to deny to call computer_op as a tool, and gives Codex's exec rules to Codex alone", () => {
+  for (const skill of Object.values(KIND_SKILLS)) {
+    const part = (skill.text.split(NO_CODEMODE)[1]?.split("\n\n")[0] ?? "").replace(/\s+/g, " ");
+    assert.doesNotMatch(part, /^ \(Codex/, `${skill.name}: a session with no codemode is not Codex alone`);
+    assert.match(part, /A run whose `codemode` is set to deny has no scripts: call `computer_op` as a tool/, `${skill.name} tells a run whose codemode is set to deny to call computer_op`);
+    const codex = part.indexOf("Codex on a model it runs its own code mode for");
+    assert.ok(codex >= 0, `${skill.name} names Codex on a model it runs its own code mode for`);
+    for (const rule of ["exec", "top-level `return`", "`text(...)`"]) assert.ok(part.indexOf(rule) > codex, `${skill.name}: ${rule} is said of Codex, after the part names it`);
+  }
+});
+
+test("the API's description of a desktop's code surface hands the step tools to a run whose codemode is set to deny, and to Codex only on a model it runs its own code mode for", async () => {
   const { openapiDocument } = await import("../dist/openapi.js");
   const text = JSON.stringify(openapiDocument(() => undefined));
   assert.doesNotMatch(text, /a harness with its own code mode, Codex, is still handed them/, "not every Codex run keeps the step tools");
-  assert.match(text, /a harness that runs its own code mode for the run's model \(Codex on such a model\) is still handed them/, "only Codex on a code-mode model keeps them");
+  assert.match(text, /a run whose `codemode` is set to deny, and a harness that runs its own code mode for the run's model \(Codex on such a model\), are still handed them/, "a run with codemode set to deny and Codex on a code-mode model keep them");
 });
 
 test("the kind skills teach the registry's computer tools by name and scripting through codemode's `computer`, with no other tool and no computer_script", () => {
