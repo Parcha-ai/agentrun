@@ -993,6 +993,34 @@ func TestPrivilegedJailRefusesRoot(t *testing.T) {
 	}
 }
 
+// A probe whose report it can't write fails: it never exits 0 with nothing said, as it would read to a caller that
+// trusts its status. Its report goes to stdout, which the jail leaves a pipe or a terminal: a regular file there can't
+// grow past the jail's RLIMIT_FSIZE of 0, and /dev/full takes nothing.
+func TestAProbeWhoseReportIsNotWrittenFails(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("no /dev/full: %v", err)
+	}
+	defer full.Close()
+	for name, out := range map[string]*os.File{"a regular file": file, "/dev/full": full} {
+		s := newScene(t)
+		cmd := exec.Command(jailBinary(t), "probe", "--victim", s.victim, "--secret", s.secret, "--scratch", s.scratch)
+		cmd.Stdout = out
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() == 0 || !strings.Contains(stderr.String(), "its report was not written") {
+			t.Errorf("report to %s: %v, %q; want a failure that says its report was not written", name, err, stderr.String())
+		}
+	}
+}
+
 func TestProbeRefusesAVictimThatIsNoOtherProcess(t *testing.T) {
 	for _, victim := range []string{"0", "1"} {
 		cmd := exec.Command(jailBinary(t), "probe", "--victim", victim)
