@@ -7,7 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+// Running, and not dead awaiting its reaping (a zombie, state Z): a host slow to reap an orphan still shows it.
 const alive = (pid) => {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[0] !== "Z";
+  } catch (error) {
+    if (error.code !== "ENOENT" || existsSync("/proc/self")) return false;
+  }
   try {
     process.kill(pid, 0);
     return true;
@@ -30,6 +36,7 @@ test("a box loop dies with the test process that started it, when that process i
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const at = join(dir, "pid");
   const child = spawn(process.execPath, ["--input-type=module", "-e", CHILD], { stdio: ["pipe", "ignore", "inherit"] });
+  t.after(() => child.kill("SIGKILL"));
   child.stdin.end(at);
   const started = Date.now();
   while (!(existsSync(at) && readFileSync(at, "utf8").trim() !== "")) {
