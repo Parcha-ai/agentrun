@@ -137,19 +137,25 @@ test("a claim resuming from a park whose records no longer cross the channel to 
   assert.equal(answered?.refused, endedReason("failed"), "the approval is answered that the run failed, never left untaken");
 });
 
-test("a run whose turn's commit is past the channel's frame (TurnTooLarge) ends failed in those words, once, with no resume retry", async (t) => {
+test("a claim resuming from a park whose turn's commit is past the channel's frame (TurnTooLarge) ends failed in those words, once, with no resume retry; the message that woke it is answered that the run failed", async (t) => {
+  // A person's message brought the run back, and the turn it ran could not commit: the run ends in words, never parked
+  // again to run that turn once more.
   const { TurnTooLarge } = await import("../dist/runner/run-channel.js");
   const opened = await stores();
   await queue(opened.server, "run-1");
+  const earlier = await opened.server.claim("run-1", "runner-earlier", { leaseMs: 60_000 });
+  await opened.server.release(earlier, { state: "parked" });
+  const woke = await opened.server.command("run-1", { kind: "steer", body: { text: "Go on." } });
   const events = [];
   let released;
   const first = new Promise((resolve) => (released = resolve));
+  const froms = [];
   const words = "turn result too large (37748811 bytes, frame 33554432)";
   const runner = startRunner({
     store: opened.runners[0],
     name: "runner-1",
     ...TIMING,
-    createLoop: () => ({ start: async () => Promise.reject(new TurnTooLarge(words)), command: async () => ({ later: "no loop" }), stop: async () => {} }),
+    createLoop: () => ({ start: async (claim) => (froms.push(claim.from), Promise.reject(new TurnTooLarge(words))), command: async () => ({ later: "no loop" }), stop: async () => {} }),
     onEvent: (event) => {
       events.push(event);
       if (event.type === "released" && event.runId === "run-1") released(event);
@@ -158,11 +164,14 @@ test("a run whose turn's commit is past the channel's frame (TurnTooLarge) ends 
   t.after(() => runner.close());
   const release = await first;
   const row = await opened.server.runs.get("run-1");
-  assert.equal(release.end, "failed", JSON.stringify(release));
+  assert.deepEqual(froms, ["parked"], "one claim, a resume from the park");
+  assert.equal(release.end, "failed", `ended failed, not parked again for a retry: ${JSON.stringify(release)}`);
   assert.equal(row.state, "failed", JSON.stringify(row));
   assert.equal(row.summary, words, "the run ends in the turn's words");
   assert.equal(row.backoffUntil ?? null, null, "no resume backoff: the end is for good");
   assert.equal(events.filter((event) => event.type === "released" && event.runId === "run-1").length, 1, "exactly one end");
+  const answered = (await opened.server.commands("run-1", 0)).find((one) => one.id === woke.id);
+  assert.equal(answered?.refused, endedReason("failed"), "the message is answered that the run failed, never left untaken");
 });
 
 test("a claim resuming from a park whose MCP pin is refused on resume ends failed in the refusal's words, once, with no resume retry; a stop queued before it is answered that the run already failed", async (t) => {
