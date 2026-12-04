@@ -48,6 +48,7 @@ import { toolingOf } from "./tools.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
 import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
+import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
 import { clip } from "@parcha/agentrun-web";
 import { isObject, type Json } from "./validate.js";
@@ -62,6 +63,9 @@ export type { ApprovalDecision, RunMoment };
 
 /** Why a message that may not answer a person's question is not sent (runs.ts WAITS_ON_A_PERSON). */
 export const WAITS_ON_A_PERSON = "The run is waiting on a person.";
+/** `details.reason` of a start refused because the run's budget for model requests cannot pay for one request at the
+ *  least output its harness sends (cap-short.ts shareShortOf), beside `model_budget_usd` and `least_usd`. */
+export const MODEL_BUDGET_SHORT = "model_budget_short";
 
 /** A run that may not take this act because it waits on a person (runs.ts waitingRefusal). */
 const waitingRefusal = (): ApiError => new ApiError("not_continuable", WAITS_ON_A_PERSON, { details: { reason: "waiting" } });
@@ -505,8 +509,8 @@ export interface StartDeps {
   /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
    *  brings one) with `input`: its
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
-   *  shareShortOf); undefined when it can, or when that cannot be said. */
-  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json): Promise<string | undefined>;
+   *  shareShortOf, its words and its figures); undefined when it can, or when that cannot be said. */
+  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json): Promise<ShareShort | undefined>;
   /** The revision a run starts on, its MCP tools pinned: one that grants an MCP tool and was saved with no pin (before
    *  pins were made at save, or an inline agent's version stored then) is pinned once, at its first run (server.ts
    *  pinFirst), from the servers its agent's (`agent`) workspace reaches; any other as it is. */
@@ -1051,7 +1055,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A run whose model budget (its cap, and no more than its own model key holds under its limits) cannot pay for one of its
   // harness's requests at the least output it is sent with: refused at its start, never at its first step.
   const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input) : undefined;
-  if (short !== undefined) throw invalid([{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short }]);
+  // Its details name the refusal (MODEL_BUDGET_SHORT) and its figures as numbers, so a caller says what to change in
+  // its own words without reading these.
+  if (short !== undefined) {
+    const details = { reason: MODEL_BUDGET_SHORT, model_budget_usd: short.modelUsd, least_usd: short.leastUsd };
+    throw new ApiError("input_invalid", short.message, { fields: [{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short.message }], details });
+  }
   const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
