@@ -5,7 +5,9 @@
 // (GIT_CALLS, checkoutEnv, the header on stdin, the redactor's tail).
 //
 // The clone (cloneAgentRepo), at a pane's claim, only when the workspace has no .git: a .git already there (the agent's
-// own, an earlier pane's clone) means nothing is done. The repository is the run's (its launch's `repo`: the start's,
+// own, an earlier pane's clone) means nothing is done. Nor does it ever write over the workspace's own work: a path the
+// repository has that the workspace holds already, other than a folder both have or a file of the same bytes, means
+// nothing is copied, and the pane's first thread is told which path to move aside. The repository is the run's (its launch's `repo`: the start's,
 // else the agent's one bound repository, run-repo.ts). The App's installation token for that one repository,
 // contents read alone, goes in on stdin and is revoked once the clone is done. The clone is partial (--filter=blob:none:
 // the default branch's full history, each file's contents fetched when git first needs it), in a private repository in
@@ -98,7 +100,9 @@ export const PUSH_WORDS = "You hold no GitHub token, so `git push` from here fai
  *  prefix the header is for, $3 the clone's id, $4 "copy" when the clone is then copied (Mode 1: links become files,
  *  core.symlinks false), $5 the owner, uid:gid, an exec running as root writes the clone as. Its stdin's first line is an
  *  Authorization header, or empty. Exit 0 with "present" when a .git is there; else "cloned <branch> <sha>". Its exit
- *  codes name the step that failed: 10 the folder, 11 the fetch, 12 the checkout, 13 no default branch.
+ *  codes name the step that failed: 10 the folder, 11 the fetch, 12 the checkout, 13 no default branch, 14 a path of the
+ *  clone's the workspace holds already (printed "conflict <path>"), before anything is copied: a folder on both sides is
+ *  looked into, and a regular file on both sides with the same bytes is no conflict (a copy cut short, tried again).
  *
  *  The private repository is made whole, files checked out, then copied into the workspace with their owner, modes and
  *  times kept (cp -a), .git last under a name of its own and renamed into place. Archil's exec runs as root, and a
@@ -134,6 +138,19 @@ sha=$(g rev-parse HEAD) || exit 12
 if [ "$(id -u)" = 0 ]; then chown -R -h "$owner" "$P" || exit 10; fi
 cd "$here" || exit 10
 if there; then printf 'present\\n'; exit 0; fi
+clash() {
+  for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ -z "$2" ] && [ "\${f##*/}" = .git ] && continue
+    w="$2\${f##*/}"
+    [ -e "$w" ] || [ -L "$w" ] || continue
+    if [ -d "$f" ] && [ ! -L "$f" ] && [ -d "$w" ] && [ ! -L "$w" ]; then clash "$f" "$w/" || return 1
+    elif [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$w" ] && [ ! -L "$w" ] && cmp -s "$f" "$w" 2>/dev/null; then :
+    else printf 'conflict %s\\n' "$w"; return 1; fi
+  done
+  return 0
+}
+clash "$P" "" || exit 14
 for f in "$P"/* "$P"/.[!.]* "$P"/..?*; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   [ "\${f##*/}" = .git ] && continue
@@ -167,6 +184,10 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   if (repo === undefined || !REPO_NAME.test(repo)) return { cloned: false, note: repoNote(undefined, "The agent names no repository (its definition's repo, or the one its GitHub triggers bind it to), so nothing was cloned into it.") };
   const web = (options.web ?? GITHUB_WEB).replace(/\/+$/, "");
   const failed = (why: string): AgentRepoNote => ({ cloned: false, note: repoNote(repo, `The repository ${repo} could not be cloned into it (${why}), so it holds no repository yet: the server clones it again when the next pane starts while there is no .git.`) });
+  const conflicted = (path: string): AgentRepoNote => {
+    const named = path.length > 200 ? `${path.slice(0, 200)}...` : path;
+    return failed(`the workspace already holds ${named}, which the repository has too, with other contents: nothing was copied, so none of the workspace's files was written over. Move ${named} aside`);
+  };
   // Where the region runs no command: the computer first, so no token is made for a clone that has nowhere to run.
   let box: { readonly workspace: Workspace; release(): Promise<void> } | undefined;
   if (options.execIn) {
@@ -202,6 +223,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   try {
     if (result.timedOut) return failed(`it took more than ${Math.round(timeoutMs / 1000)} s`);
     if (result.code !== 0) {
+      if (result.code === 14) return conflicted(Buffer.from(result.stdout).toString("utf8").trim().replace(/^conflict /, ""));
       const step = result.code === 10 ? "its folder could not be made" : result.code === 11 ? `${web}/${repo} did not give its default branch${got.token ? "" : `, fetched with no token: ${got.why}`}` : result.code === 12 ? "its default branch could not be checked out" : result.code === 13 ? `${web}/${repo} named no default branch${got.token ? "" : `, asked with no token: ${got.why}`}` : `git ended with ${result.code ?? result.signal}`;
       const said = tail(result.stderr, got.secrets);
       return failed(said ? `${step}: ${said}` : step);
@@ -212,6 +234,8 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
       // A .git that appeared while the clone ran (another pane's, the agent's own) is the workspace's: nothing is copied.
       if ((await workspace.stat(".git").catch(() => ({ kind: "link" }))) !== undefined) return { cloned: false, note: repoNote(repo, "It holds a git repository (.git), so the server cloned nothing into it.") };
       try {
+        const clash = await clashOf(workspace, made, "");
+        if (clash !== undefined) return conflicted(clash);
         await copyInto(workspace, made, options.signal, deadline);
       } catch (error) {
         if (options.signal?.aborted) throw error;
@@ -223,6 +247,33 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   } finally {
     if (made) await rm(made, { recursive: true, force: true });
   }
+}
+
+/** Mode 1, before anything is copied: the first path of the clone in private folder `from` (its .git aside) the workspace
+ *  holds already, as CLONE_SCRIPT's clash judges it: a folder on both sides is looked into, and a file on both sides with
+ *  the same bytes (a link in the clone: its target's words, as copyInto writes it) is none. Undefined: none. */
+async function clashOf(workspace: Workspace, from: string, rel: string): Promise<string | undefined> {
+  for (const name of (await readdir(join(from, rel))).sort()) {
+    const child = rel === "" ? name : `${rel}/${name}`;
+    if (child === ".git") continue;
+    const there = await workspace.stat(child).catch((error: unknown) => {
+      if (isWorkspaceError(error) && error.code === "ESCAPE") return { kind: "link" as const, size: -1 };
+      throw error;
+    });
+    if (there === undefined) continue;
+    const at = await lstat(join(from, child));
+    if (at.isDirectory() && there.kind === "dir") {
+      const inner = await clashOf(workspace, from, child);
+      if (inner !== undefined) return inner;
+      continue;
+    }
+    if (there.kind === "file" && (at.isFile() || at.isSymbolicLink())) {
+      const ours = at.isFile() ? await readFile(join(from, child)) : Buffer.from(await readlink(join(from, child)), "utf8");
+      if (ours.length === there.size && Buffer.from(await workspace.read(child)).equals(ours)) continue;
+    }
+    return child;
+  }
+  return undefined;
 }
 
 /** Mode 1: the clone in private folder `from` copied into the workspace's root through its Workspace, which follows no
