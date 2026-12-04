@@ -155,10 +155,15 @@ export const errorKindOf = (error: unknown): string => {
   return typeof name === "string" && /^\w{1,64}$/.test(name) ? name : "Error";
 };
 
-/** outsideSnapshot's `missed` for `reader` (the run's view, or its Timeline's rows) of run `runId`: counts it
+/** A build outside a snapshot that has no timeline render to count (a run's usage, its cost's parts, its cost's heal): for
+ *  tests alone, told each time the build starts its work over the kept reads, by which build. */
+export const buildsOutside: { seen?: (build: "usage" | "cost" | "heal") => void } = {};
+
+/** outsideSnapshot's `missed` for `reader` (the run's view, its Timeline's rows, its usage, its cost's parts or its
+ *  cost's heal) of run `runId`: counts it
  *  (readAheadFallbacks, which GET /v2/health says) and says it on one logfmt warn line,
  *  `event=read_ahead_missed|read_ahead_failed reader=<reader> run=<id> read=<method path or error kind>`. */
-export const readAheadSaid = (reader: "view" | "timeline", runId: string) => (why: string, fallback: ReadAheadFallback): void => {
+export const readAheadSaid = (reader: "view" | "timeline" | "usage" | "cost" | "heal", runId: string) => (why: string, fallback: ReadAheadFallback): void => {
   readAheadFallbacks[fallback] += 1;
   console.warn(logLine(`read_ahead_${fallback}`, { reader, run: runId, read: why.slice(0, 200) }));
 };

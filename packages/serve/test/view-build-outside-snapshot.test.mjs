@@ -337,6 +337,55 @@ test("the old path renders inside the snapshot: the counter tells the two apart"
   assert.ok(renders.length >= 1 && renders.every((open) => open === 1), `renders under an open snapshot: ${renders}`);
 });
 
+// A run's usage, its cost's parts and its cost's heal are read in one snapshot and built after it too: each over the
+// corpus is byte-equal to its old build (reads and build in one snapshot), with no read missed, and no snapshot is open
+// when its build starts.
+const { runUsageOverStore } = await import("../dist/run-usage.js");
+const { runCostOverStore, healedOverStore } = await import("../dist/store-view.js");
+const { buildsOutside } = await import("../dist/read-ahead.js");
+const OUTSIDE = {
+  usage: (store) => runUsageOverStore(store, "run-1"),
+  cost: (store) => runCostOverStore(store, "run-1", null),
+  // The heal writes the booking's figure; the run's row after it says what it wrote.
+  heal: async (store) => ({ healed: await healedOverStore(store, "run-1"), row: await store.runs.get("run-1") }),
+};
+
+for (const [build, read] of Object.entries(OUTSIDE)) {
+  for (const name of Object.keys(CORPUS)) {
+    test(`the ${build} oracle (${name}): built outside the snapshot, byte-equal to its build inside one, with no read missed`, async (t) => {
+      const old = await oldPath(async () => read(await corpusRun(t, name)));
+      const { value: now, misses } = await missesOf(async () => read(await corpusRun(t, name)));
+      assert.deepEqual(misses, [], "every read the build made was read ahead");
+      assert.equal(JSON.stringify(now), JSON.stringify(old));
+    });
+  }
+
+  test(`no transaction is open when a run's ${build} builds; the old path builds it inside one`, async (t) => {
+    const starts = (seen) => {
+      const open = [];
+      buildsOutside.seen = (what) => what === build && open.push(seen.open);
+      return open;
+    };
+    try {
+      let built = 0;
+      for (const name of Object.keys(CORPUS)) {
+        const { store, seen } = counted(await corpusRun(t, name));
+        const open = starts(seen);
+        await read(store);
+        assert.ok(open.every((count) => count === 0), `${name}: the snapshots open as it built: ${open}`);
+        built += open.length;
+      }
+      assert.ok(built > 0, `the corpus builds a ${build} at least once`);
+      const { store, seen } = counted(await corpusRun(t, "completed"));
+      const old = starts(seen);
+      await oldPath(() => read(store));
+      assert.ok(old.length > 0 && old.every((count) => count === 1), `the old path builds under an open snapshot: ${old}`);
+    } finally {
+      buildsOutside.seen = undefined;
+    }
+  });
+}
+
 test("a Whole is never served, logged or made text; its readers take its text", () => {
   const whole = new Whole([
     { id: "a", kind: "final_answer", text: "first" },
