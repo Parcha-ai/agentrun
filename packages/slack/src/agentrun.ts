@@ -1,10 +1,14 @@
 // AgentRun, as the bridge reaches it: its public API only. A Slack message is a signed POST to the webhook trigger
 // (/v2/hooks/{trigger_id}, the Standard Webhooks scheme, under the secret the console showed once when the trigger was
 // made); the firing it makes (GET /v2/triggers/{id}/firings/{key}) is read until it names its run, and the run is read,
-// followed and stopped, with the API key through the typed client.
+// followed and stopped, with the API key through the typed client. Which run a thread has is the trigger's to keep: the
+// bridge reads it (GET /v2/triggers/{id}/conversations/{key}) and keeps no copy.
 import { createHmac } from "node:crypto";
-import { AgentRun } from "@parcha/agentrun-client";
+import { AgentRun, type GetTriggerConversationResponse } from "@parcha/agentrun-client";
 import type { Inbound } from "./inbound.js";
+
+/** A thread's conversation, as the trigger keeps it: `open` with its run, `opening`, or `none`. */
+export type Conversation = GetTriggerConversationResponse;
 
 /** A firing, as the hook and the firing read answer it. */
 export interface Firing {
@@ -94,6 +98,11 @@ export class AgentRunLink {
   /** The trigger's firing `key`, read again. */
   async firing(key: string, signal?: AbortSignal): Promise<Firing> {
     return (await this.client.local.getTriggerFiring(this.#triggerId, key, signal ? { signal } : undefined)) as Firing;
+  }
+
+  /** The trigger's conversation `key` (a thread), read: its run while it is `open`. */
+  async conversation(key: string, signal?: AbortSignal): Promise<Conversation> {
+    return this.client.local.getTriggerConversation(this.#triggerId, key, signal ? { signal } : undefined);
   }
 
   /** The run `firing` reached and how it settled, read again while it is due, for at most `timeoutMs` (default: until it

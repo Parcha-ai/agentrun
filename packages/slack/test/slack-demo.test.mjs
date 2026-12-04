@@ -3,8 +3,9 @@
 // that records what the bridge posts. A mention opens a run whose reply streams into the thread and ends on its final
 // answer; a reply in the thread reaches the same run; after the bridge restarts (its thread subscriptions gone), a reply
 // still reaches that run, and only the new stretch is posted; a tool call is a step in the stream; an approval wait posts
-// a card that links the run in the console, a reply the waiting run refuses is said in the thread, and !stop stops that
-// run's turn; a bot's message, our own bot's, a Slack Connect member's mention and an edit fire nothing; and nothing the
+// a card that links the run in the console, a reply the waiting run refuses is said in the thread, and !stop, sent to a
+// bridge that restarted since (it keeps no thread's run), stops that run's turn, the trigger's conversation naming the
+// run; !stop in a thread with no run says there is nothing to stop; a bot's message, our own bot's, a Slack Connect member's mention and an edit fire nothing; and nothing the
 // agent wrote pings anyone.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -124,11 +125,23 @@ test("a mention opens a run that streams into its thread; replies reach it, acro
   assert.ok(said.includes(`${origin}/#/runs/${gatedRun}`), said);
   assert.equal((await firings()).filter((f) => f.status === "skipped").length, 1, "recorded skipped, never sent");
 
-  // !stop in its thread stops the run's turn: it no longer waits on the approval. Nothing is sent to the trigger.
+  // The bridge restarts, so it holds nothing of the thread; !stop in it still stops the run's turn (it no longer waits on
+  // the approval): the trigger's conversation names the run. Nothing is sent to the trigger.
+  await bridge.close();
+  bridge = await start();
+  const conversation = `${TEAM}:${CHANNEL}:${gated}`;
+  const kept = (await api("GET", `/triggers/${trigger.id}/conversations/${encodeURIComponent(conversation)}`)).body;
+  assert.deepEqual([kept.key, kept.state, kept.run_id], [conversation, "open", gatedRun], "the server keeps the thread's run");
   const sentBefore = (await firings()).length;
   await send({ ts: "1700000201.000100", thread_ts: gated, text: "!stop" });
   await until(async () => (await api("GET", `/runs/${gatedRun}`)).body.pending?.kind === "stopped", "the run stopped");
   assert.equal((await firings()).length, sentBefore, "!stop is not a message to the run");
+
+  // !stop in a thread whose conversation the trigger never opened: one line, and nothing stopped or sent.
+  const unopened = "1700000250.000100";
+  await send({ ts: "1700000251.000100", thread_ts: unopened, text: "!stop" });
+  await until(() => slack.of("chat.postMessage").find((call) => call.args.thread_ts === unopened && /no run to stop/.test(`${call.args.text ?? ""}${call.args.markdown_text ?? ""}`)), "the nothing-to-stop line");
+  assert.equal((await firings()).length, sentBefore, "a !stop with no run is not sent either");
 
   // Ignored, nothing fired: another bot, our own bot, a Slack Connect member's mention, an edit.
   const before = (await firings()).length;

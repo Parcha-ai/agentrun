@@ -62,7 +62,8 @@ It needs Node.js 24.22.3 or newer.
 - **A question** the run asks is posted in the thread; reply to answer it.
 - **An approval** the run waits on (a tool its agent's approvals ask about) is posted as a card with an **Open in
   console** button; approve or deny it there and the run goes on.
-- **`!stop`** in the thread stops the run's current turn.
+- **`!stop`** in the thread stops the run's current turn, after a bridge restart too. In a thread with no run it says
+  there is nothing to stop.
 - **Direct messages** reach the bot only from the users in `AGENTRUN_SLACK_DM_USERS`; each top-level DM starts a run.
 
 The bridge ignores messages from bots (its own included), edits, and anyone outside the app's own workspace (a shared
@@ -101,10 +102,11 @@ Slack's events at `/slack/events` (and answers `GET /health`). Put it behind an 
   message Slack delivers twice is one firing. A mention or DM may open the thread's run; a plain reply only continues
   one (`opens: false`).
 - The bridge reads the firing (`GET /v2/triggers/{trigger_id}/firings/{key}`) until it names its run, then follows the
-  run's timeline (`GET /v2/runs/{id}/timeline`, server-sent events) into the thread, and stops a run with
-  `POST /v2/runs/{id}/stop`.
-- The bridge keeps nothing on disk. After a restart, the next message in a thread reaches the thread's run (the trigger
-  keeps it), and only what follows it is posted.
+  run's timeline (`GET /v2/runs/{id}/timeline`, server-sent events) into the thread.
+- `!stop` reads the thread's conversation (`GET /v2/triggers/{trigger_id}/conversations/{key}`) and, while it is `open`,
+  stops its run (`POST /v2/runs/{id}/stop`). A thread with no open run gets one line saying there is nothing to stop.
+- The bridge keeps no thread's run, on disk or in memory: the trigger keeps it. After a restart, the next message in a
+  thread reaches the thread's run, only what follows it is posted, and `!stop` stops the same run.
 
 ## License
 

@@ -3,7 +3,7 @@
 // something of AgentRun is sent to the trigger, which opens the thread's run or messages the one it has; the run it
 // reaches is then followed into the thread (follower.ts). The SDK's thread subscriptions live in memory, so after a
 // restart a reply in an old thread comes to the catch-all handler: it is sent with opens false, and the trigger, which
-// keeps each thread's run, says which run it reached.
+// keeps each thread's run, says which run it reached. The bridge keeps no thread's run: !stop reads it from the trigger.
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { createSlackAdapter, type SlackAdapter } from "@chat-adapter/slack";
 import { createMemoryState } from "@chat-adapter/state-memory";
@@ -83,20 +83,20 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
   const followers = new Followers(link, log);
   /** Aborted at close: a message still waiting to reach its run stops waiting. */
   const closing = new AbortController();
-  /** Each thread's run, as far as this bridge has seen: for !stop. */
-  const runs = new Map<string, string>();
 
   const handle = async (thread: Thread, message: Message, addressed: boolean): Promise<void> => {
     const verdict = inbound(message.raw as SlackMessageEvent, scope, addressed);
     if ("ignore" in verdict) return;
     const sent = verdict.send;
     if (sent.stop) {
-      const runId = runs.get(sent.conversation);
-      if (!runId) {
-        await thread.post("I don't know this thread's run (I may have restarted since it started). Stop it in the console.");
-        return;
+      // The thread's run is the trigger's answer, the same before and after a restart.
+      try {
+        const { state, run_id: runId } = await link.conversation(sent.conversation, closing.signal);
+        if (state !== "open" || !runId) return void (await thread.post("This thread has no run to stop."));
+        await link.client.runs.stop(runId);
+      } catch (error) {
+        await thread.post(`Could not stop the run: ${slackSafe(oneLine((error as Error).message, 300))}`);
       }
-      await link.client.runs.stop(runId).catch(async (error: Error) => thread.post(`Could not stop the run: ${slackSafe(oneLine(error.message, 300))}`));
       return;
     }
     let firing;
@@ -118,14 +118,13 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
       reached = await link.runOf(reached.firing, { signal: closing.signal });
       if (reached.firing.status === "due") return;
     }
-    if (reached.runId) runs.set(sent.conversation, reached.runId);
     // Skipped: a reply in a thread with no run ("no conversation") is no one's business; any other skip (the run waits on
     // an approval, or takes no messages now) is said, since the message did not reach the run.
     if (reached.firing.status === "skipped") {
       if (reached.firing.reason === "no conversation") return;
       const why = oneLine(reached.firing.reason ?? "the run did not take it", 300).replace(/\.+$/, "");
-      // A skipped firing names no run; the hook's answer did, at once, for a continuation.
-      const refusing = reached.runId ?? firing.run_id ?? runs.get(sent.conversation);
+      // A skipped firing names no run; the hook's answer did, at once, for a continuation, else the trigger's conversation.
+      const refusing = reached.runId ?? firing.run_id ?? (await link.conversation(sent.conversation, closing.signal).catch(() => undefined))?.run_id;
       const where = refusing ? ` <${link.consoleUrl(refusing)}|Open it in the console>.` : "";
       await thread.post(`Not delivered: ${slackSafe(why)}.${where}`);
       return;
