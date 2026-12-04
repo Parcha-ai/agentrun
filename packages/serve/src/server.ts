@@ -1,4 +1,4 @@
-import { decidingNow, decisionPlaces, modelsInFlight } from "./in-flight.js";
+import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
@@ -289,7 +289,7 @@ import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
-import { redacted, redactedOutput } from "./key-refusal.js";
+import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
 
 export const CONTRACT = "agentrun.v2/0";
@@ -2972,12 +2972,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf())),
     // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
     // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
-    // The path is the run's own words (a route's branch names): one the run's cut would change is not given.
+    // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
     inFlight: async (forStore, runId, context) => {
       const entries = await runEntries(forStore, runId, context);
       if (!decidingNow(entries)) return modelsInFlight(entries);
       const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
-      return modelsInFlight(entries, cut === "unreadable" ? undefined : new Map([...decisionPlaces(pin)].filter(([, at]) => redactedOutput(at, cut.values) === at)));
+      return modelsInFlight(entries, placesShown(decisionPlaces(pin), cut));
     },
   });
   /** `text`, a person's words written into run `runId`, cut of `handed` and of what the run holds now, read inside runWrite:

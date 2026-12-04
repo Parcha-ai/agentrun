@@ -2,7 +2,7 @@
 // journal, and its tool calls made and not returned, read from its Timeline rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decidingNow, decisionPlaces, inFlightOf, modelsInFlight, toolsInFlight } from "../dist/in-flight.js";
+import { decidingNow, decisionPlaces, inFlightOf, modelsInFlight, placesShown, toolsInFlight } from "../dist/in-flight.js";
 
 const request = (conversationId, turn, data = {}) => ({ kind: "runner.request", conversationId, data: { turn, model: "ollama/inkling-2-mini", at: `2026-11-23T22:4${turn}:00.000Z`, ...data } });
 const answered = (conversationId, turn) => ({ kind: "runner.turn", conversationId, data: { turn, usd: 0 } });
@@ -44,6 +44,14 @@ test("where each decision is asked: its saved progress's requests still asked, b
   assert.deepEqual([...decisionPlaces({})], []);
   assert.equal(decidingNow([request(5, 1, { model: `decision:${RECEIPT}` })]), true);
   assert.equal(decidingNow([request(5, 1, { model: `decision:${RECEIPT}` }), answered(5, 1), request(7, 1)]), false, "answered, and the run's own model request is none");
+});
+
+test("a place the run's cut would change is not given, and a run withheld places none", () => {
+  // A route's branch is named by the workflow's author, and a name can be a value the server keeps secret.
+  const places = new Map([[RECEIPT, "/root/branches/open/body"], [OTHER, "/root/branches/route-branch-held-7f3c9a/body"]]);
+  assert.deepEqual([...placesShown(places, { values: ["route-branch-held-7f3c9a"] })], [[RECEIPT, "/root/branches/open/body"]]);
+  assert.deepEqual([...placesShown(places, { values: [] })], [...places]);
+  assert.equal(placesShown(places, "unreadable"), undefined);
 });
 
 test("a request recorded before requests were stamped is in flight with no start", () => {
