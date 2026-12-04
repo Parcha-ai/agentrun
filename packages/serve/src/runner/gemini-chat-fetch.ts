@@ -114,6 +114,22 @@ export function chatRequestOf(body: Json, model: string): Json {
 
   // The calls not yet answered, in order: a response with no id takes the first of its name.
   const pending: { id: string; name: string }[] = [];
+  /** A function response as a tool message right after the calls it answers; one that answers none, its words for the
+   *  next user message (`late`), with its media. */
+  const answer = (response: Json, late: Json[]) => {
+    const name = typeof response.name === "string" ? response.name : "";
+    const byId = typeof response.id === "string" ? pending.findIndex((call) => call.id === response.id) : -1;
+    const at = byId >= 0 ? byId : pending.findIndex((call) => call.name === name);
+    const { parts: media, ...rest } = response;
+    const said = JSON.stringify(rest.response ?? {});
+    if (at >= 0) {
+      const [call] = pending.splice(at, 1);
+      messages.push({ role: "tool", tool_call_id: call!.id, content: said });
+    } else {
+      late.push({ type: "text", text: `The function ${name} returned: ${said}` });
+    }
+    for (const inner of Array.isArray(media) ? media.filter(isPlain) : []) if (isPlain(inner.inlineData)) late.push(imagePart(inner.inlineData));
+  };
   const contents = Array.isArray(body.contents) ? body.contents : [];
   contents.forEach((content, at) => {
     if (!isPlain(content)) return;
@@ -135,8 +151,11 @@ export function chatRequestOf(body: Json, model: string): Json {
         }
       });
       const joined = text.join("");
-      if (!joined && !calls.length && !details) return;
-      messages.push({ role: "assistant", content: joined || (calls.length ? null : ""), ...(calls.length ? { tool_calls: calls } : {}), ...(details ? { reasoning_details: details } : {}) });
+      if (joined || calls.length || details) messages.push({ role: "assistant", content: joined || (calls.length ? null : ""), ...(calls.length ? { tool_calls: calls } : {}), ...(details ? { reasoning_details: details } : {}) });
+      // A function response in the model's own turn (agy sends its tool results so): each a tool message after its call.
+      const late: Json[] = [];
+      for (const part of parts) if (isPlain(part.functionResponse)) answer(part.functionResponse, late);
+      if (late.length) messages.push({ role: "user", content: late.every((p) => p.type === "text") ? late.map((p) => p.text).join("") : late });
       return;
     }
     // The user's: function responses first (each right after the calls it answers), then the rest as one message.
@@ -144,19 +163,7 @@ export function chatRequestOf(body: Json, model: string): Json {
     const late: Json[] = [];
     for (const part of parts) {
       if (isPlain(part.functionResponse)) {
-        const response = part.functionResponse;
-        const name = typeof response.name === "string" ? response.name : "";
-        const byId = typeof response.id === "string" ? pending.findIndex((call) => call.id === response.id) : -1;
-        const at = byId >= 0 ? byId : pending.findIndex((call) => call.name === name);
-        const { parts: media, ...rest } = response;
-        const answer = JSON.stringify(rest.response ?? {});
-        if (at >= 0) {
-          const [call] = pending.splice(at, 1);
-          messages.push({ role: "tool", tool_call_id: call!.id, content: answer });
-        } else {
-          late.push({ type: "text", text: `The function ${name} returned: ${answer}` });
-        }
-        for (const inner of Array.isArray(media) ? media.filter(isPlain) : []) if (isPlain(inner.inlineData)) late.push(imagePart(inner.inlineData));
+        answer(part.functionResponse, late);
         continue;
       }
       if (typeof part.text === "string" && part.thought !== true) said.push({ type: "text", text: part.text });

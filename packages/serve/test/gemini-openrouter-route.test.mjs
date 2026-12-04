@@ -4,8 +4,8 @@
 // schemas, the calling mode, the generation settings, thinking), the answer's chunks (text, thoughts, whole tool calls, the
 // finish and the usage the Gemini proxy books from), the thought signature that carries OpenRouter's reasoning_details
 // back, a function's response matched to its call, a refusal and a stream's error as Gemini's errors with the key cut, and
-// the client's abort reaching OpenRouter. Then the wiring: providerFor and agyModel (a caller whose proxy forwards with
-// the route's fetch, with no gateway), the kernel's model proxy under agy's Gemini policy forwarding through it, and the
+// the client's abort reaching OpenRouter. Then the wiring: providerFor, agyModel and agy's harness entry (a caller whose proxy forwards
+// with the route's fetch, with no gateway), the kernel's model proxy under agy's Gemini policy forwarding through it, and the
 // routes of Codex, pi and Claude Code for OpenRouter models byte-identical with and without openrouter in TRANSLATED.
 // Nothing leaves this machine.
 import assert from "node:assert/strict";
@@ -32,8 +32,20 @@ async function openRouter(t, script) {
   const closed = [];
   const server = createServer(async (req, res) => {
     let text = "";
-    for await (const chunk of req) text += chunk;
-    requests.push({ url: req.url, headers: req.headers, body: JSON.parse(text) });
+    try {
+      for await (const chunk of req) text += chunk;
+    } catch {
+      return; // the client went while sending
+    }
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // A request cut off before its whole body (a client gone, under load): kept as it came, answered as no request.
+      requests.push({ url: req.url, headers: req.headers, body: undefined, text });
+      return void res.writeHead(400).end();
+    }
+    requests.push({ url: req.url, headers: req.headers, body });
     const next = script.shift() ?? { status: 500, json: { error: { message: "no answer scripted" } } };
     if (next.status) return void res.writeHead(next.status, { "content-type": "application/json" }).end(JSON.stringify(next.json));
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -178,6 +190,23 @@ test("calls without ids are given ids by their place and answered by name in ord
   assert.deepEqual(jsonSchemaOf({ type: "ARRAY", items: { type: "STRING", enum: ["x"] } }), { type: "array", items: { type: "string", enum: ["x"] } });
 });
 
+test("a function response in the model's own turn (as agy sends its tool results) is the tool message after its call", () => {
+  const body = {
+    contents: [
+      { role: "user", parts: [{ text: "make it" }] },
+      { role: "model", parts: [{ functionCall: { id: "call-1", name: "mcp_sandbox_bash", args: { command: "true" } } }] },
+      { role: "model", parts: [{ functionResponse: { id: "call-1", name: "mcp_sandbox_bash", response: { output: "done" } } }] },
+    ],
+  };
+  const { messages } = chatRequestOf(body, "google/gemini-4-neon");
+  assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "tool"]);
+  assert.equal(messages[2].tool_call_id, "call-1");
+  assert.equal(messages[2].content, JSON.stringify({ output: "done" }));
+  // One that answers no call is said as text, never dropped.
+  const stray = chatRequestOf({ contents: [{ role: "model", parts: [{ functionResponse: { name: "x", response: { a: 1 } } }] }] }, "m").messages;
+  assert.deepEqual(stray, [{ role: "user", content: 'The function x returned: {"a":1}' }]);
+});
+
 test("a whole generateContent: one answer, its text joined, its calls, finish and usage", async (t) => {
   const or = await openRouter(t, [{ sse: [delta({ content: "a" }), delta({ content: "b" }), delta({ tool_calls: [{ index: 0, id: "c1", function: { name: "t", arguments: "{}" } }] }), finish("tool_calls"), usage(9, 3)] }]);
   const send = geminiChatFetch({ model: "google/gemini-4-neon", key: () => KEY, base: or.base });
@@ -234,7 +263,7 @@ test("the client's abort ends the request to OpenRouter", async (t) => {
   assert.equal(or.closed.length, 1, "OpenRouter's request closed");
 });
 
-test("providerFor: with no gateway, a Gemini model OpenRouter serves goes on the route for a caller that forwards it, its wire id bare; agy's own harness, a keyless host and another model are refused; the gateway is as it was", async () => {
+test("providerFor: with no gateway, a Gemini model OpenRouter serves goes on the route for a caller that forwards it, its wire id bare, agy's own harness's included; one that doesn't run it, a keyless host and another model are refused; the gateway is as it was", async () => {
   const env = { OPENROUTER_API_KEY: KEY };
   const model = { provider: "openrouter", modelId: "google/gemini-4-neon" };
   assert.equal(routed("gemini-generate", model), true);
@@ -246,7 +275,8 @@ test("providerFor: with no gateway, a Gemini model OpenRouter serves goes on the
   assert.equal(typeof provider.fetch, "function");
   assert.equal(await provider.credential(), "model-route", "the proxy holds no key of OpenRouter's");
 
-  assert.throws(() => providerFor("gemini-generate", env, model, "agy"), (e) => e instanceof HarnessUnavailable && /doesn't forward/.test(e.message), "agy's ACP harness forwards no route");
+  assert.equal(providerFor("gemini-generate", env, model, "agy").modelId, "gemini-4-neon", "agy's ACP harness forwards it too (its facts' forwardsRoute)");
+  assert.throws(() => providerFor("gemini-generate", env, model, "codex"), (e) => e instanceof HarnessUnavailable && /doesn't forward/.test(e.message), "a harness whose entry doesn't run it, asked without forwardsRoute");
   assert.throws(() => providerFor("gemini-generate", {}, model, "agy", { forwardsRoute: true }), (e) => e instanceof HarnessUnavailable && /OPENROUTER_API_KEY/.test(e.message));
   assert.throws(() => providerFor("gemini-generate", env, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "agy", { forwardsRoute: true }), (e) => e instanceof HarnessUnavailable && /google\/gemini-/.test(e.message));
   const gateway = providerFor("gemini-generate", { ...env, AGENT_MODEL_BASE_URL: "https://gateway.invalid", AGENT_MODEL_API_KEY: "gw" }, { provider: "agent-model", modelId: "gemini-4-neon" }, "agy", { forwardsRoute: true });
@@ -256,7 +286,7 @@ test("providerFor: with no gateway, a Gemini model OpenRouter serves goes on the
   await assert.rejects(TRANSLATORS["gemini-generate"]("ollama/x", env), /only OpenRouter's models/);
 });
 
-test("agyModel: a caller on the route picks Neon as OpenRouter names it, and only agy's models; agy's own harness stays on the gateway", () => {
+test("agyModel: a caller on the route picks Neon as OpenRouter names it, and only agy's models; agy's harness entry takes the route where no gateway is", async () => {
   const env = { OPENROUTER_API_KEY: KEY };
   assert.deepEqual(agyModel(env, undefined, { route: true }), { model: { provider: "openrouter", modelId: "google/gemini-4-neon" } });
   assert.deepEqual(agyModel(env, "openrouter/google/gemini-4-argon", { route: true }), { model: { provider: "openrouter", modelId: "google/gemini-4-argon" } });
@@ -271,7 +301,12 @@ test("agyModel: a caller on the route picks Neon as OpenRouter names it, and onl
   assert.deepEqual(agyModel({ ...env, AGENT_MODEL_BASE_URL: "https://gateway.invalid" }, undefined, { route: true }), { model: { provider: "agent-model", modelId: "gemini-4-neon" } }, "a gateway wins");
   const entry = harnessOf(env, "agy");
   assert.ok(entry, "agy's harness entry");
-  assert.equal(entry.runs(env, "openrouter/google/gemini-4-neon"), false, "agy's harness entry runs no OpenRouter model");
+  assert.equal(entry.runs(env, "openrouter/google/gemini-4-neon"), true, "its proxy forwards with the route's fetch (forwardsRoute)");
+  assert.equal(entry.runs(env, "openrouter/openai/gpt-6.1-terra"), false, "a Gemini model alone");
+  assert.equal(entry.runs(env, "agent-model/gemini-4-neon"), false, "no gateway here");
+  assert.equal(entry.facts?.forwardsRoute, true);
+  assert.deepEqual(await entry.model(env, undefined, true), { model: { provider: "openrouter", modelId: "google/gemini-4-neon" } }, "its default on the route, never the host's");
+  assert.equal(entry.runs({ ...env, AGENT_MODEL_BASE_URL: "https://gateway.invalid" }, "openrouter/google/gemini-4-neon"), false, "behind a gateway, the gateway's models alone");
 });
 
 test("agy's Gemini policy on the kernel's model proxy forwards through the route's fetch to OpenRouter and books the answer", async (t) => {

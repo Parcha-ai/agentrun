@@ -39,6 +39,9 @@ import { MCP_SERVER } from "../calls.js";
 /** The model agy 1.5.14 asks a session's title on, whatever model the session runs. No route holds it: the title is
  *  refused (403), so a run pays for no title. */
 export const AGY_SIDE_MODEL = "gemini-3.1-flash-lite-preview";
+/** The model agy 1.5.14's tool rater (PolicyGuardian) escalates a pending tool call to, after a first look on
+ *  AGY_SIDE_MODEL: measured in its terminal UI, each tool call before it runs. */
+export const AGY_RATER_MODEL = "gemini-3.8-flash";
 
 /** The keys a generateContent request may carry: the API's own client-side ones. `cachedContent` (a cache the provider
  *  holds) is not among them. */
@@ -69,13 +72,20 @@ export const AGY_OUTPUT_SHARE = { inFlight: 2, least: 32_768, most: 65_535 } as 
 const streamPath = (model: string): string => `/v1beta/models/${model}:streamGenerateContent`;
 const wholePath = (model: string): string => `/v1beta/models/${model}:generateContent`;
 
-/** The routes: the session's model, streamed (`alt=sse`) or whole. Nothing else: not agy's title model
- *  (AGY_SIDE_MODEL), no model list, no token count, no file or cache API. */
-export function geminiRoutes(model: string): readonly ProxyRoute[] {
-  return Object.freeze([
+/** The routes: the session's model, streamed (`alt=sse`) or whole, and the side models named (`sideModels`, none by
+ *  default: agy's title model, AGY_SIDE_MODEL, is refused, so a run pays for no title) sent on the session's. Nothing
+ *  else: no model list, no token count, no file or cache API. */
+export function geminiRoutes(model: string, sideModels: readonly string[] = []): readonly ProxyRoute[] {
+  const routes: ProxyRoute[] = [
     { method: "POST", path: streamPath(model), query: ["alt=sse"] },
     { method: "POST", path: wholePath(model) },
-  ]);
+  ];
+  for (const side of new Set(sideModels)) {
+    if (side === model) continue;
+    routes.push({ method: "POST", path: streamPath(side), query: ["alt=sse"], upstreamPath: streamPath(model) });
+    routes.push({ method: "POST", path: wholePath(side), upstreamPath: wholePath(model) });
+  }
+  return Object.freeze(routes);
 }
 
 export interface GeminiPolicyOptions {
@@ -91,6 +101,10 @@ export interface GeminiPolicyOptions {
   tools: readonly string[];
   /** Our MCP server's name at this start (AcpProxySession.server). Default `agentrun`. */
   server?: string;
+  /** More MCP servers' tools, by server: offered beside `tools` (a pane's agy, whose sandbox server is its own). */
+  servers?: Readonly<Record<string, readonly string[]>>;
+  /** The models agy's side calls name, each sent on the session's model. Default its title model alone (AGY_SIDE_MODEL). */
+  sideModels?: readonly string[];
 }
 
 /** A host tool's name as agy offers it to its model: `mcp_`, our MCP server's name at this start, `_`, the tool's. */
@@ -201,6 +215,7 @@ export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools)) refuse(400, "tools must be a list");
     const ours = new Set(options.tools.map((name) => agyToolName(name, options.server)));
+    for (const [server, tools] of Object.entries(options.servers ?? {})) for (const name of tools) ours.add(agyToolName(name, server));
     const kept: unknown[] = [];
     for (const tool of body.tools as unknown[]) {
       if (!isPlain(tool)) refuse(400, "a tool must be an object");
@@ -508,7 +523,7 @@ const answersTurn = (body: Record<string, unknown>): boolean => (Array.isArray(b
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
     id: "agy-gemini",
-    routes: geminiRoutes(options.model),
+    routes: geminiRoutes(options.model, options.sideModels),
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
     apply: (body) => applyGemini(body, options),
