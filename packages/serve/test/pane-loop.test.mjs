@@ -483,7 +483,7 @@ test("a mirror whose journal write failed is tried again at the next tick: the t
   const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   await until(async () => (await lines()).length === 2, `the thread's lines mirrored after the failed write: ${said()}`);
   assert.equal(failed, 1, "one write was refused");
-  assert.match(said(), /its threads could not be mirrored: the store refused the write/);
+  assert.match(said(), /its session files could not be mirrored: the store refused the write/);
   assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "each line once, in order");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
