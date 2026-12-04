@@ -157,6 +157,7 @@ test("a call node whose tool the agent's settings deny is refused at the call in
   assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
   // The run fails at its call node (its summary, "failed at call-0", as main's), the node's failure in the gate's words.
   const words = deniedText("llm", undefined, "agent");
+  assert.equal(row.summary, `failed at call-0: call node "call-0": llm failed: ${words}`, "its summary names the call node, which the journal marks no failure for");
   assert.ok((await row.journalText()).includes(words), `the node's failure is in main's words: ${words}`);
   assert.deepEqual(origin.counts, { "CALL-ONE": 0 }, "nothing sent");
 });
