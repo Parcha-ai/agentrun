@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -176,6 +176,10 @@ function tgz(t, files) {
   const staging = mkdtempSync(join(tmpdir(), 'release-prebuilt-pack-'));
   t.after(() => rmSync(staging, { recursive: true, force: true }));
   for (const [name, text] of Object.entries(files)) { mkdirSync(join(staging, 'package'), { recursive: true }); writeFileSync(join(staging, 'package', name), text); }
+  // A fixed mtime: tar records each file's, so the same files packed a second apart would be other bytes, and a test that packs twice
+  // would see two different archives.
+  for (const name of Object.keys(files)) utimesSync(join(staging, 'package', name), 0, 0);
+  utimesSync(join(staging, 'package'), 0, 0);
   execFileSync('tar', ['-czf', join(staging, 'out.tgz'), '-C', staging, 'package']);
   return readFileSync(join(staging, 'out.tgz'));
 }
