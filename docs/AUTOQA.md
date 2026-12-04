@@ -450,8 +450,9 @@ What it checks for each kind, on the kind's own wire:
   - **park/wake**: with `--park-run`.
 
 A check a kind cannot be driven through is a SKIP with the reason (`kinds/<kind>.mjs` `caps`). So is a kind the server
-doesn't offer. On Claude Code and agy, the harness reads turns and tools from the terminal screen. Until a kind's screen
-markers are calibrated against its live CLI, those checks are warns.
+doesn't offer. On Claude Code and agy, the harness reads turns, model requests and tool calls from the terminal host's
+session events (hello `events: true`), and the answer's text from the screen. With a host that sends no events it
+reads all of it from the screen, through markers calibrated on Claude Code 2.1.286 and agy 1.5.14.
 
 Cleanup cancels every pane run first: an agent's DELETE is refused while any of its runs is live. Then it removes the
 agents, their Archil disks and the MCP servers. It also checks the server's own sandbox cleanup. A run's sandbox still

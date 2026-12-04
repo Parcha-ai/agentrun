@@ -1,6 +1,6 @@
 # Pane autoqa
 
-One harness for every pane kind: `codex`, `pi`, `claude` (Claude Code, pane `claude-agent`) and `agy`. It makes an
+One harness for every pane kind: `codex`, `pi`, `claude` (Claude Code: harness `claude-agent`, pane `claude`) and `agy`. It makes an
 agent for each kind, starts that kind's pane on a live server, and drives the scenarios through the kind's driver. Then it
 walks the real CLI in tmux and cleans up everything it made, Archil sandboxes included. Each pane PR cites a run of it
 against the integration deploy.
@@ -8,8 +8,8 @@ against the integration deploy.
 Status: proven live for `codex` and `pi` against an earlier pane server, whose sandboxes carry the `pane` labels. Against
 the computers provider (#4520) it is tested at unit level only: the provider's label scheme, the match by run id and
 the cancel-first cleanup, all against fakes, until a run against a provider deploy exists. `claude` and `agy` are
-proven against the pane's terminal host and a fake CLI, not yet against a live server, and their screen markers are
-uncalibrated.
+proven against the pane's terminal host (with its session events) and a fake CLI, not yet against a live server. Their
+screen markers are calibrated on captures of Claude Code 2.1.286 and agy 1.5.14 in the pane (`test/fixtures/`).
 
 ```sh
 node scripts/autoqa/panes/autoqa.mjs --base https://SERVER --token-env AGENTRUN_API_KEY \
@@ -29,7 +29,7 @@ failures, skips, p50/p95), `OUT/screens/*.txt` for the grader (GRADER.md), and `
 | `kinds/index.mjs` | `KINDS` and `can(kind, cap)` (true, or the reason a check is a SKIP) |
 | `kinds/pi.mjs` | pi's RPC (`pi --mode rpc` JSON lines on `/attach/pi`) |
 | `kinds/codex.mjs` | Codex's app-server JSON-RPC on `/attach/codex` |
-| `kinds/pty.mjs` | The terminal wire (PTY_WIRE 1: binary terminal bytes, JSON control `hello`/`ready`/`resize`/`ping`/`pong`/`exit`) read through a headless xterm; screen markers turn the screen into turns, tools and aborts |
+| `kinds/pty.mjs` | The terminal wire (PTY_WIRE 1: binary terminal bytes, JSON control `hello`/`ready`/`resize`/`ping`/`pong`/`exit`, and with `events: true` the session's `turn`/`model`/`tool` events) read through a headless xterm; the events give turns, first tokens, tools and aborts, the screen markers are the fallback |
 | `kinds/claude.mjs`, `kinds/agy.mjs` | The two terminal kinds: pane, tools, screen markers, TUI keys |
 | `lib/scenarios.mjs` | The scenarios, written once over the driver interface, and `LIMITS` |
 | `lib/tui.mjs` | The real CLI in tmux: cold draw, prompt, Esc, resize, a second terminal, leave, `--run`, park and wake |
@@ -40,20 +40,21 @@ failures, skips, p50/p95), `OUT/screens/*.txt` for the grader (GRADER.md), and `
 | `GRADER.md` | The agentic grader's rubric for the screens, per kind |
 | `test/drivers.test.mjs` | Driver unit tests: no server, no model |
 | `test/pty-wire.live.mjs` | The pty driver against the real terminal host (`AUTOQA_PTY_HOST`) with the fake CLI |
-| `test/fixtures/` | `fake-tui.mjs` (a CLI with Claude Code's screen shape) and a recorded host transcript |
+| `test/fixtures/` | `fake-tui.mjs` (a CLI with Claude Code's screen shape), a recorded host transcript, and `*.screens.json`: the live Claude Code and agy screens in the pane, with that session's events |
 
 ## A kind's driver
 
 A kind is a plain object. `pane` is the run's `pane` value. `attach` is the `/v2/runs/{id}/attach/{attach}` segment.
 `harness` is the agent's harness, `word` is the CLI command (`agentrun <word>`), `model(o)` returns the model flag,
-`tools` gives the tool names the model sees, and `tui` holds the CLI's screen markers and leave keys. `caps` lists what
+`tools` gives the tool names the model sees, `journal` (terminal kinds) the names the server journals them under
+(`sandbox.read|write|edit|bash`, `Bash`, `shell`, `agentrun.web_fetch`), and `tui` holds the CLI's screen markers and leave keys. `caps` lists what
 the harness can drive (true, or the reason it can't). `open(client, runId, {hello, log})` returns a session with:
 
 | Method | pi | codex | claude / agy |
 |---|---|---|---|
-| `prompt(text, {expect})` gives `{ttftMs, firstTextMs, turnMs, tools[], text, aborted, end}` | RPC events | turn and item notifications (tool times are the server's `startedAtMs`/`completedAtMs`) | the screen, read through the kind's markers |
-| `abort()` | `abort` | `turn/interrupt` | Esc |
-| `shell(cmd)` (a person's `!`) | `bash` RPC | n/a | `!` mode (claude) |
+| `prompt(text, {expect})` gives `{ttftMs, firstTextMs, turnMs, tools[], text, aborted, end}` | RPC events | turn and item notifications (tool times are the server's `startedAtMs`/`completedAtMs`) | the session's events (time to first token: the model's `first` less the send; tool times the runner's; the turn ends at `idle`), the screen for the answer's text and as the fallback |
+| `abort()` | `abort` | `turn/interrupt` | Esc (acknowledged by a model end `stopped`) |
+| `shell(cmd)` (a person's `!`) | `bash` RPC | n/a | `!` mode, run in the sandbox (journaled `Bash` on claude, `shell` on agy) |
 | `conversation()`, `newConversation()` | `get_state`, `new_session` | thread id, `thread/start` | the host's `ready.pty` |
 | join and reattach | a second socket | a second socket | `hello {pty: "last"}` |
 | `ping()`, `echo()`, `text()` | n/a | n/a | wire round trip, key-to-frame, the screen |
@@ -64,8 +65,9 @@ the whole kind, with the server's reason:
 - 422 on the field `pane`, reason `not_an_option`: the CLI is unknown there, the pane is held, or the agent's computer
   isn't a sandbox.
 - 422 on `pane`, reason `not_allowed`: the server's pane flag is off.
-- 409 "... is not offered": the server doesn't offer the harness or the pane. On a terminal kind whose markers
-are still `calibrated: false`, every check read from the screen is a warn.
+- 409 "... is not offered": the server doesn't offer the harness or the pane.
+
+On a terminal kind whose markers are `calibrated: false`, every check read from the screen is a warn.
 
 ## Flags
 
@@ -135,7 +137,12 @@ AUTOQA_PTY_HOST=packages/serve/dist/runner/pty-host.js AUTOQA_XTERM=... node scr
 `drivers.test.mjs` runs pi and Codex against scripted sockets, packs and unpacks Archil labels and matches provider
 sandboxes by run id, and checks every kind's caps. It runs cleanup against a scripted API and clock: cancels come
 before any delete, an unrecorded run is found and cancelled, and the server-cleanup wait counts from the last cancel. It
-also maps the pane refusals to SKIPs. It runs the pty driver twice: once against a recorded host transcript and once against the fake CLI over pipes.
-Without `@xterm/headless`, the pty tests skip. That is the case in CI for now: the repo doesn't depend on
-`@xterm/headless` yet, so `test:release` runs every test here but the two pty ones. `test:release` globs
-`scripts/*.test.mjs` only, so it names this file.
+also maps the pane refusals to SKIPs. It reads Claude Code's and agy's live screens (`test/fixtures/*.screens.json`)
+by their markers and their sessions' events as turns, and drives a pty session from scripted events with a text
+stand-in for the terminal. It runs the pty driver against a real headless terminal twice: once on a recorded host
+transcript and once on the fake CLI over pipes. Those two skip without `@xterm/headless`, which is the case in CI for
+now (the repo doesn't depend on it yet); every other test runs there. `test:release` globs `scripts/*.test.mjs` only,
+so it names this file.
+
+`pty-wire.live.mjs` runs the driver against the real terminal host and the fake CLI, and asks the host for its session
+events when `pty-events.js` sits beside `pty-host.js`.

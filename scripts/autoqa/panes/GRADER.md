@@ -49,10 +49,11 @@ with the reason). A missing screen that report.json does not explain is a fail.
 | Wire | RPC (JSON lines) | app-server JSON-RPC | terminal (PTY_WIRE 1) | terminal (PTY_WIRE 1) |
 | Second terminal | same conversation | same thread | its own conversation | its own conversation |
 | Leave keys | Ctrl+D | Ctrl+C twice | Ctrl+] | Ctrl+] |
-| Person's shell | `!cmd` | none (SKIP) | `!cmd` | none (SKIP) |
+| Person's shell | `!cmd` | none (SKIP) | `!cmd` | `!cmd` |
 | Resume picker | pi's own (graded under R3 and R8) | none | Claude Code's own | agy's own |
 
-For claude and agy the harness reads turns, tools and aborts from the screen through the kind's markers
-(`kinds/<kind>.mjs`, `screen`). While a kind's markers are `calibrated: false`, its screen-derived checks are warns.
+For claude and agy the harness reads turns, tools and aborts from the session's events where the host sends them, and
+from the screen through the kind's markers (`kinds/<kind>.mjs`, `screen`) where it doesn't. Both kinds' markers are
+calibrated on captures of their live CLIs (Claude Code 2.1.286, agy 1.5.14); a newer CLI can move them.
 When a `wire-` screen shows a turn, tool or interrupt that report.json missed (or the reverse), name the marker that
 misread it: that is how the markers get calibrated.

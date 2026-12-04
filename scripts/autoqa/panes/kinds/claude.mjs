@@ -1,11 +1,14 @@
-// Claude Code's pane (`pane: "claude-agent"`, `agentrun claude`): Claude Code whole on the runner under the pane's
-// terminal host; the harness reads its screen (pty.mjs). Its Bash runs in the sandbox through the pane's prefix and
-// bridge; read/write/edit are the pane MCP's sandbox tools (mcp__sandbox__*); web tools the pane MCP's agentrun server.
+// Claude Code's pane (harness "claude-agent", pane "claude", `agentrun claude`): Claude Code whole on the runner under
+// the pane's terminal host. Its turns, model requests and sandbox calls come from the session's events (pty.mjs), its
+// screen is the fallback and the answer's text. Its read/write/edit/bash are the sandbox MCP server's (journaled
+// sandbox.*), its own Bash and a person's `!` line run in the sandbox through the bridge (journaled Bash), and the web
+// tools are the agentrun server's (agentrun.web_fetch, agentrun.web_search).
 import { ptyKind } from "./pty.mjs";
 
 export const claude = ptyKind({
   name: "claude",
-  pane: "claude-agent",
+  harness: "claude-agent",
+  pane: "claude",
   word: "claude",
   caps: {
     join: true, reattach: true, prompt: true, tools: true, userShell: true, stream: "the screen shows a running command's output as Claude Code redraws it: no per-update events to time",
@@ -13,19 +16,25 @@ export const claude = ptyKind({
     mcpServers: "Claude Code lists its MCP servers in /mcp, a screen the harness doesn't drive yet: read from its tool list", sessions: "resume's picker is Claude Code's own screen (screens only, graded)", tui: true, park: true, conversationOnJoin: true,
   },
   tools: { read: "mcp__sandbox__read", write: "mcp__sandbox__write", edit: "mcp__sandbox__edit", bash: "Bash", web_fetch: "mcp__agentrun__web_fetch", web_search: "mcp__agentrun__web_search" },
+  journal: { read: "sandbox.read", write: "sandbox.write", edit: "sandbox.edit", bash: "Bash", shell: "Bash", web_fetch: "agentrun.web_fetch", web_search: "agentrun.web_search" },
   model: (o) => o["claude-model"],
-  /** Claude Code's screen as of 2.x: ⏺ starts an answer or a tool call (`⏺ Bash(cmd)`, `⏺ agentrun - web_fetch (MCP)(…)`),
-   *  ⎿ its result, "esc to interrupt" while a turn runs, "Interrupted" after an Esc, `!` its bash mode. */
+  /** Claude Code 2.1.286's screen, read off the pane: `❯` its prompt and `⏵⏵ accept edits on … · ← for agents` its
+   *  footer when idle; a spinner line (`✶ Deliberating…`) and `· esc to interrupt` in the footer while busy; a sandbox
+   *  call collapsed to `Called sandbox, ran 1 shell command` (older: `⏺ Bash(cmd)` and `⎿` its result); `● <text>` an
+   *  answer; `✻ Crunched for 2s · done <time>` a turn's end; `!` its shell mode (`! for shell mode`), the output under
+   *  `⎿`. An Esc puts the prompt back in the input with no line of its own. */
   screen: {
-    calibrated: false,
-    answer: /^\s*⏺ (?![\w .:-]+\()/,
-    toolStart: /^\s*⏺ ([\w .:-]+?)(?: \(MCP\))?\(/,
+    calibrated: true,
+    answer: /^\s*[●⏺] (?![\w .:-]+\()(?!! )/,
+    toolStart: /^\s*(?:[●⏺] ([\w .:-]+?)(?: \(MCP\))?\(|Called (\w+),)/,
+    toolDoneSelf: /^\s*Called \w+,/,
     toolDone: /^\s*⎿/,
     toolError: /Error|error:/,
     busy: /esc to interrupt/i,
     interrupted: /Interrupted/,
-    ready: /for shortcuts|accept edits|bypass permissions|│ >/,
+    turnDone: /^\s*✻ \w+ for \d+s · done/,
+    ready: /accept edits on|for shortcuts|^❯/m,
     shell: { prefix: "!" },
   },
-  tui: { args: [], drawn: /Claude Code|for shortcuts|│ >|accept edits/, attached: /for shortcuts|accept edits|│ >/, idle: /for shortcuts|accept edits/, busy: /esc to interrupt/i, interrupted: /Interrupted/, leaveKeys: ["C-]"], left: /session goes on/ },
+  tui: { args: [], drawn: /Claude Code|accept edits on|for shortcuts/, attached: /accept edits on|for shortcuts|❯/, idle: /accept edits on \(shift\+tab to cycle\)(?! · esc to interrupt)|for shortcuts/, busy: /esc to interrupt/i, interrupted: /Interrupted/, leaveKeys: ["C-]"], left: /agentrun claude: run \S+'s session goes on\. To attach again: agentrun claude --run \S+/ },
 });

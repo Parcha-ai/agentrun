@@ -236,6 +236,7 @@ export const SCENARIOS = {
       for (const [op, text] of ops) {
         const r = await s.prompt(text, { timeoutMs: 120_000, ...(op === "read" ? { expect: mark } : op === "bash" ? { expect: `${mark}-edited` } : {}) });
         const call = r.tools.find((t) => want[op].test(t.name)) ?? r.tools[0];
+        if (r.source === "events") x.S.toolsFromEvents = true;
         x.R.check(sc, `${op}_${i}`, !!call && !call.isError, call ? `${call.name} ${call.ms} ms (${r.source})` : `no tool call; turn ${r.end} ${r.errors.join("; ")} ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
         if (call?.ms !== null && call?.ms !== undefined) x.R.time(`${x.k.name}_tool_${op}_ms`, call.ms);
         x.R.time(`${x.k.name}_ttft_ms`, r.ttftMs ?? r.firstTextMs);
@@ -246,7 +247,13 @@ export const SCENARIOS = {
     }
     for (const op of ["write", "read", "edit", "bash"]) {
       const st = stats(x.R.report.timings[`${x.k.name}_tool_${op}_ms`] ?? []);
-      if (st) x.R.check(sc, `${op}_p50`, st.p50 <= x.T.tool, `${JSON.stringify(st)}${x.k.screen ? " (from the screen: tool line to result line)" : ""}`, { ...K, severity: x.k.screen ? "warn" : "fail" });
+      const fromScreen = x.k.screen && !x.S.toolsFromEvents;
+      if (st) x.R.check(sc, `${op}_p50`, st.p50 <= x.T.tool, `${JSON.stringify(st)}${fromScreen ? " (from the screen: tool line to result line)" : x.k.screen ? " (the runner's own times, from the session's events)" : ""}`, { ...K, severity: fromScreen ? "warn" : "fail" });
+    }
+    // A terminal kind's sandbox calls are journaled by the server under their own names (sandbox.read, Bash, shell).
+    if (x.k.journal && x.S.run) {
+      const rows = await toolRows(x, x.S.run, /^(?:sandbox\.(?:read|write|edit|bash)|Bash|shell)$/);
+      x.R.check(sc, "tools_journaled", rows.length > 0, `${rows.length} sandbox call rows in the run's timeline (${[...new Set(rows.map((y) => y.name))].join(", ")})`, K);
     }
   },
 
@@ -391,7 +398,9 @@ export const SCENARIOS = {
     for (const op of ["read", "write", "edit", "bash", "web_fetch"]) {
       if (x.k.name === "codex" && op !== "web_fetch") continue;
       const want = x.k.tools[op].replace(/^.*\./, "");
-      x.R.check(sc, `offers_${op}`, names.some((n) => n.includes(want)), `${want} in the model's list`, { ...K, severity: x.k.screen && !x.k.screen.calibrated ? "warn" : "fail" });
+      // mcp__sandbox__bash, mcp_sandbox_bash and McpSandboxBash are one name.
+      const flat = (n) => n.toLowerCase().replace(/[^a-z0-9]/g, "");
+      x.R.check(sc, `offers_${op}`, names.some((n) => flat(n).includes(flat(want))), `${want} in the model's list`, { ...K, severity: x.k.screen && !x.k.screen.calibrated ? "warn" : "fail" });
     }
     if (x.k.mcpServers || can(x.k, "mcpServers") === true) {
       const servers = await x.S.session.mcpServers().catch((e) => [`error ${e.message}`]);

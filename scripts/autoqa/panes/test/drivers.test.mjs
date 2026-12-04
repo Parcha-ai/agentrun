@@ -1,7 +1,8 @@
 // The drivers' unit tests, no server and no model: pi's RPC and Codex's app-server against scripted sockets, the pty
 // driver against a recorded transcript of the pane's terminal host (PTY_WIRE 1) and against the fake CLI over pipes, the
 // provider's packed Archil labels and the run-based match, cleanup's order (cancel first) and the server-cleanup check
-// against a scripted API and clock, the pane refusals, and every kind's capability table. The pty tests need @xterm/headless (AUTOQA_XTERM,
+// against a scripted API and clock, the pane refusals, every kind's capability table, Claude Code's and agy's live screens
+// read by their markers (fixtures/*.screens.json), and a pty turn read from the session's events. The pty tests need @xterm/headless (AUTOQA_XTERM,
 // a path or a specifier) and skip without it.   node --test test/
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -12,7 +13,9 @@ import { fileURLToPath } from "node:url";
 import { can, KINDS } from "../kinds/index.mjs";
 import { appServerSession } from "../kinds/codex.mjs";
 import { rpcSession } from "../kinds/pi.mjs";
-import { answerText, loadXterm, ptySession, toolLines } from "../kinds/pty.mjs";
+import { agy } from "../kinds/agy.mjs";
+import { claude } from "../kinds/claude.mjs";
+import { answerText, loadXterm, ptySession, readScreen, toolLines, turnOf } from "../kinds/pty.mjs";
 import { cleanUp, sandboxCheck } from "../lib/cleanup.mjs";
 import { matchProvider, owner, pack, unpack } from "../lib/labels.mjs";
 import { paneRefusal } from "../lib/scenarios.mjs";
@@ -167,6 +170,140 @@ test("a refused pane start is a SKIP with the server's reason", () => {
   assert.match(paneRefusal(r(409, { message: "Pane agy is not offered" })), /^not offered/);
   assert.equal(paneRefusal(r(422, { fields: [{ field: "input", reason: "required" }] })), undefined, "another field's 422 is a failure, not a SKIP");
   assert.equal(paneRefusal(r(409, { message: "run is busy" })), undefined);
+});
+
+const fixture = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));
+const screenOf = (fx, name) => fx.screens.find((y) => y.name === name).lines;
+
+test("agy 1.5.14: its live screens read by its markers", () => {
+  const fx = fixture("agy-1.5.14.screens.json");
+  const read = (n) => readScreen(screenOf(fx, n), agy.screen);
+  assert.equal(agy.screen.calibrated, true);
+  assert.deepEqual([read("1").busy, read("1").ready], [false, true], "idle: `>` and `? for shortcuts`");
+  assert.equal(read("2").busy, true, "the spinner line and `esc to cancel`");
+  assert.deepEqual(read("3").tools.map((t) => [t.name, t.done]), [["McpSandboxBash", false]], "● Using McpSandboxBash, running");
+  assert.equal(read("3").busy, true);
+  assert.deepEqual(read("7").tools.map((t) => [t.name, t.done]), [["McpSandboxBash", true]], "● Used 2 tools, done");
+  assert.equal(read("7").answers, "ALL-DONE in the box", "the answer, indented two spaces");
+  assert.deepEqual([read("6").busy, read("6").interrupted], [false, true], "an Esc: idle, `⎿  Interrupted`");
+  assert.deepEqual([read("8").busy, read("8").ready], [false, false], "bash mode's ` activated bash mode · esc to cancel` is not busy");
+  assert.ok(screenOf(fx, "9").some((l) => /^\s*⎿\s+sandbox-host/.test(l)), "a ! line's output under ⎿");
+  assert.equal(read("9").tools.length, 1, "`● ! <cmd>` is not a tool line");
+  assert.equal(read("11").answers.split("\n").length, 2);
+  for (const n of ["1", "6", "9", "11"]) assert.ok(agy.tui.idle.test(screenOf(fx, n).join("\n")) && !agy.tui.busy.test(screenOf(fx, n).join("\n")), `TUI idle on ${n}`);
+  assert.ok(agy.tui.left.test("agentrun agy: run 01ab-cd's session goes on. To attach again: agentrun agy --run 01ab-cd"));
+});
+
+test("Claude Code 2.1.286: its live screens read by its markers", () => {
+  const fx = fixture("claude-2.1.286.screens.json");
+  const read = (n) => readScreen(screenOf(fx, n), claude.screen);
+  assert.equal(claude.screen.calibrated, true);
+  assert.deepEqual([claude.harness, claude.pane, claude.attach], ["claude-agent", "claude", "claude"]);
+  assert.deepEqual([read("1").busy, read("1").ready], [false, true], "idle: `❯` and the accept-edits footer");
+  assert.equal(read("2").busy, true, "busy: `· esc to interrupt` in the footer");
+  assert.equal(read("5").busy, true);
+  assert.deepEqual(read("4").tools.map((t) => [t.name, t.done]), [["sandbox", true]], "`Called sandbox, ran 1 shell command`");
+  assert.equal(read("4").answers, "ALL-DONE in the box");
+  assert.ok(screenOf(fx, "4").some((l) => claude.screen.turnDone.test(l)), "`✻ Crunched for 2s · done`");
+  assert.equal(read("6").busy, false, "an Esc: busy gone, the prompt back in the input");
+  assert.ok(screenOf(fx, "9").some((l) => /^\s*⎿\s+BANGED/.test(l)), "a ! line's output under ⎿");
+  for (const n of ["1", "4", "9", "11"]) assert.ok(claude.tui.idle.test(screenOf(fx, n).join("\n")), `TUI idle on ${n}`);
+  for (const n of ["2", "5"]) assert.ok(!claude.tui.idle.test(screenOf(fx, n).join("\n")) && claude.tui.busy.test(screenOf(fx, n).join("\n")), `TUI busy on ${n}`);
+  assert.ok(claude.tui.left.test("agentrun claude: run 01ab-cd's session goes on. To attach again: agentrun claude --run 01ab-cd"));
+});
+
+test("the live sessions' events read as turns: tools by id, the idle's ms, an Esc's stopped request", () => {
+  const rx = (events) => events.map((e) => ({ ...e, rx: e.at }));
+  const a = rx(fixture("agy-1.5.14.screens.json").events);
+  const first = turnOf(a.slice(a.findIndex((e) => e.t === "turn" && e.state === "busy")));
+  assert.deepEqual(first.tools.map((t) => [t.name, t.ms, t.isError]), [["sandbox.bash", 2102, false], ["sandbox.read", 170, false]]);
+  assert.equal(first.idle.ms, 6242);
+  assert.equal(first.models, 7, "side requests count");
+  assert.equal(first.stopped, true, "the SLOW prompt's Esc");
+  const shell = turnOf(a.slice(a.findIndex((e) => e.t === "tool" && e.name === "shell") - 1));
+  assert.deepEqual(shell.tools.map((t) => [t.name, t.ms]), [["shell", 18]], "agy's ! line, through the bridge");
+  const c = rx(fixture("claude-2.1.286.screens.json").events);
+  const bang = turnOf(c.slice(c.findIndex((e) => e.t === "tool" && e.name === "Bash") - 1));
+  assert.deepEqual(bang.tools.map((t) => [t.name, t.ms, t.isError]), [["Bash", 32, false]], "Claude Code's ! line, journaled Bash");
+  assert.equal(bang.idle.ms, 243);
+  assert.equal(turnOf(c.slice(1)).tools[0].isError, true, "a sandbox.read that failed");
+});
+
+/** Enough of @xterm/headless for the driver: text lines, `\x1bc` a reset. */
+class FakeTerm {
+  constructor({ rows }) { this.rows = rows; this.all = [""]; const self = this; this.buffer = { active: { get length() { return self.all.length; }, get viewportY() { return Math.max(0, self.all.length - self.rows); }, getLine: (i) => (i < self.all.length ? { translateToString: () => self.all[i] } : undefined) } }; }
+  write(bytes, done) {
+    let t = Buffer.from(bytes).toString("utf8");
+    const reset = t.lastIndexOf("\x1bc");
+    if (reset >= 0) { this.all = [""]; t = t.slice(reset + 2); }
+    const parts = t.replace(/\r/g, "").split("\n");
+    this.all[this.all.length - 1] += parts[0];
+    this.all.push(...parts.slice(1));
+    done();
+  }
+  resize(c, r) { this.rows = r; }
+}
+
+test("pty: a turn's first token, tools and end, an Esc and a ! line, from the session's events", async () => {
+  const fx = fixture("agy-1.5.14.screens.json");
+  const draw = (w, name) => w.emit(bytes(`\x1bc${screenOf(fx, name).join("\r\n")}`));
+  let typed = "";
+  let clock = 1_000;
+  const ev = (w, e) => w.emit({ ...e, at: (clock += 5) });
+  const ws = new FakeWs(async (data, w) => {
+    if (typeof data === "string") {
+      const m = JSON.parse(data);
+      if (m.t === "hello") {
+        assert.equal(m.events, true, "the hello asks for the events");
+        w.emit({ t: "ready", v: 1, pty: "t1", cols: 120, rows: 40, viewers: 1 });
+        ev(w, { t: "turn", state: "idle" });
+        draw(w, "1");
+      }
+      return;
+    }
+    const key = Buffer.from(data).toString("utf8");
+    if (key === "\x1b") { ev(w, { t: "model", id: 9, phase: "end", ms: 900, end: "stopped" }); draw(w, "7"); await tick(30); ev(w, { t: "turn", state: "idle", ms: 905 }); return; }
+    if (key !== "\r") { typed += key; return; }
+    const line = typed; typed = "";
+    if (line.startsWith("SLOW")) { ev(w, { t: "turn", state: "busy" }); ev(w, { t: "model", id: 9, phase: "start" }); draw(w, "5"); return; }
+    if (line.startsWith("!")) {
+      ev(w, { t: "turn", state: "busy" }); ev(w, { t: "tool", id: "bridge-shell-1", name: "shell", phase: "start" });
+      await tick(20);
+      ev(w, { t: "tool", id: "bridge-shell-1", name: "shell", phase: "end", ms: 18, ok: true });
+      const tok = /echo (\S+)-\$\?/.exec(line)?.[1];
+      w.emit(bytes(`\x1bc${[...screenOf(fx, "9"), `  ⎿  ${tok}-0`].join("\r\n")}`));
+      await tick(30); ev(w, { t: "turn", state: "idle", ms: 18 });
+      return;
+    }
+    ev(w, { t: "turn", state: "busy" }); ev(w, { t: "model", id: 1, phase: "start" }); draw(w, "2");
+    await tick(60); ev(w, { t: "model", id: 1, phase: "first", ms: 60 });
+    await tick(10); ev(w, { t: "model", id: 1, phase: "end", ms: 70, end: "answered" });
+    ev(w, { t: "tool", id: "sandbox-bash-1", name: "sandbox.bash", phase: "start" }); draw(w, "3");
+    await tick(20); ev(w, { t: "tool", id: "sandbox-bash-1", name: "sandbox.bash", phase: "end", ms: 2102, ok: true });
+    ev(w, { t: "tool", id: "sandbox-read-2", name: "sandbox.read", phase: "start" });
+    ev(w, { t: "tool", id: "sandbox-read-2", name: "sandbox.read", phase: "end", ms: 170, ok: false });
+    draw(w, "7");
+    await tick(30); ev(w, { t: "turn", state: "idle", ms: 2400 });
+  });
+  const s = await ptySession(ws, { Terminal: FakeTerm, screen: agy.screen, hello: { events: true, pty: "new" }, readyMs: 2000 });
+  assert.equal(s.eventsOn, true);
+  const r = await s.prompt("RUN-IT please", { timeoutMs: 10_000 });
+  assert.equal(r.source, "events");
+  assert.equal(r.end, "idle");
+  assert.ok(r.ttftMs >= 50 && r.ttftMs < 2000, `ttft from the model's first: ${r.ttftMs}`);
+  assert.equal(r.turnMs, 2400, "the turn's own ms, from its idle");
+  assert.deepEqual(r.tools.map((t) => [t.name, t.ms, t.isError]), [["sandbox.bash", 2102, false], ["sandbox.read", 170, true]]);
+  assert.match(r.text, /ALL-DONE in the box/, "the answer's text is still the screen's");
+  const slow = s.prompt("SLOW please", { timeoutMs: 10_000 });
+  await tick(400);
+  const ab = await s.abort();
+  assert.deepEqual([ab.source, ab.end], ["events", "stopped"]);
+  assert.ok(ab.ackMs !== null && ab.ackMs < 1000);
+  const sr = await slow;
+  assert.equal(sr.aborted, true);
+  const sh = await s.shell("echo hi");
+  assert.deepEqual([sh.source, sh.tool, sh.ms, sh.exitCode], ["events", "shell", 18, 0]);
+  s.close();
 });
 
 test("pi: a prompt's timings, tools and end come from its RPC events", async () => {
