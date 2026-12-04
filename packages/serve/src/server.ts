@@ -285,7 +285,7 @@ import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folder
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
-import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeRun, purgingKey } from "./agent-delete.js";
+import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeBegun, purgeRun, purgingKey } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
@@ -2977,6 +2977,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // timeline route keeps its own stub (store-reads journal + SSE) until E2c's timeline lands.
   const runReadsDeps: RunReadsDeps = {
     runWorkspace: (_store, runId) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) }),
+    // A read of a run whose agent's purge runs (its disk deleted before its tombstone) is 410, as once it is purged.
+    gone: (_store, runId) => purgeBegun(store, runId),
     recordings: async (_store, runId) => {
       const run = await store.runs.get(runId);
       return run ? recordingsOnBoth(await recordingsWorkspace(recordingsFolder(data, run.agentId, runId)), await recordingsOnDisk(runId)) : null;
