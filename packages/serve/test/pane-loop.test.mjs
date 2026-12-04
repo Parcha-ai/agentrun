@@ -515,12 +515,20 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
 });
 
-test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
+test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
   const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
   const said = () => logged.join("\n");
   await until(async () => (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) !== undefined, `the pane is handed over: ${said()}`);
   assert.match(said(), /codex-attach: pane_isolation: none \(gate: a pane's CLI must signal its own processes and no other.*nothing ran\)/, said());
   assert.notEqual((await server.runs.get(RUN)).state, "failed");
+
+  // A jail that fails for anything else (here a layer, on a host that has the tiers) fails the pane: it never runs bare.
+  const broken = join(scratch(t, "pane-broken-jail"), "jail");
+  writeFileSync(broken, `#!/bin/sh\necho "agentrun-jail: files: landlock_add_rule /opt: permission denied; nothing ran" >&2\nexit 126\n`, { mode: 0o755 });
+  const failing = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: broken } } });
+  await until(async () => (await failing.server.runs.get(RUN)).state === "failed", `the pane fails: ${failing.logged.join("\n")}`);
+  assert.match((await failing.server.runs.get(RUN)).summary, /the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule/);
+  assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
 
   const jailed = await paneRun(t, {});
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);

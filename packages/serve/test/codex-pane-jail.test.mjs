@@ -78,6 +78,42 @@ test("the pane's isolation, from the jail's own words: its tier where it holds, 
   assert.match(missing.why, /^no jail at .*no-jail \(ENOENT\)$/);
 });
 
+test("the pane runs without the jail only for what the host can't give; any other failure of the jail fails the pane", { timeout: 60_000 }, async (t) => {
+  const root = scratch(t, "pane-probe-facts");
+  const program = join(root, "cli");
+  writeFileSync(program, "#!/bin/sh\necho 1.0\n");
+  chmodSync(program, 0o755);
+  const probe = { program, args: ["--version"], cwd: root, read: [root] };
+  const jail = (name, body) => {
+    const file = join(root, name);
+    writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    return file;
+  };
+  const refusing = (words) => jail(`j-${Math.random().toString(36).slice(2)}`, `echo ${JSON.stringify(`agentrun-jail: ${words}; nothing ran`)} >&2; exit 126`);
+  // The host's facts: no Landlock, Landlock below ABI 4, neither tier's signal confinement, a server running as root.
+  for (const words of [
+    "gate: Landlock is not available here: function not implemented",
+    "gate: a pane's network is held by Landlock's TCP rules, which need ABI 4 (Linux 6.7); this kernel's Landlock is ABI 3",
+    "gate: a pane's CLI must signal its own processes and no other: that needs a uid of its own (agentrun-runas) or Landlock ABI 6 (Linux 6.12), and here it runs as uids [1000 1000 1000] beside its caller's [1000 1000 1000] on Landlock ABI 4",
+    "user: uid 0: a pane never runs as root",
+  ]) {
+    const isolation = await paneIsolation(refusing(words), probe);
+    assert.equal(isolation.tier, "none", words);
+    assert.equal(isolation.why, `${words}; nothing ran`);
+  }
+  // Anything else: a layer that failed on a host that has the tiers, the gate's other refusals (a slot's uid not the
+  // pane's alone), a jail that can't be run, a crash, no answer.
+  for (const [what, file] of [
+    ["a layer's failure", refusing("files: landlock_add_rule /opt: permission denied")],
+    ["the gate's uid that isn't the pane's alone", refusing("gate: uid 1001 is not the pane's alone: pids [42] run as it (one pane per slot, nothing else in it, the slot reaped after)")],
+    ["a jail that can't be run", (() => { const f = jail("not-executable", "exit 0"); chmodSync(f, 0o644); return f; })()],
+    ["a crash", jail("crash", "kill -SEGV $$")],
+    ["no tier said", jail("silent", "exit 0")],
+  ]) {
+    await assert.rejects(paneIsolation(file, probe), /pane's jail/, what);
+  }
+});
+
 test("with no jail (pane_isolation: none) the CLI's environment is still the driver's names alone, never a runner variable", { timeout: 30_000 }, async (t) => {
   const work = scratch(t, "pane-bare-env");
   process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
