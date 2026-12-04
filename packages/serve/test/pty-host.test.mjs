@@ -92,7 +92,8 @@ test("a second viewer is sent the screen as it is in its first frame, then both 
   const a = await viewer(h);
   await a.sees("line two");
   a.type("before-b\r");
-  await a.sees("before-b");
+  // Twice: the terminal's echo, then cat's line. b attaches after both, so the screen it is sent holds all of it.
+  await a.until((s) => s.screen.split("before-b").length > 2, "before-b, echoed and then cat's");
   const b = await viewer(h);
   const ready = await b.control("ready");
   assert.equal(ready.viewers, 2);
