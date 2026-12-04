@@ -1287,11 +1287,13 @@ the run's sandbox, never in the jail.
 That last rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
 Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
 does, the CLI runs in the jail. Where neither does (an older kernel, no uid of the pane's own, or no jail installed),
-the CLI runs without it, as the server's own user. The server's log then says `pane_isolation: none` with the jail's
-words, and `pane_isolation: A` or `B` where the jail holds. What holds without the jail: the CLI's environment is still
-only the names its driver gives it (never a key of the server's), its stdio is three pipes, and every method a client
-sends is screened before the CLI sees it. Its file reads and connects are not confined then, so on such a host a pane
-is for a server whose users all trust each other.
+the CLI runs without it, as the server's own user (a server running as root too). The server's log then says
+`pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
+the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
+it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
+the CLI sees it. Its file reads and connects are not confined then. As the server's user, the CLI can read the
+server's keys (the server process's environment under /proc, the server's files), so on such a host a pane is for a
+server whose users all trust each other.
 
 The network rule leaves one reach even inside the jail: the CLI can connect to any address on its allowed ports, and to
 nothing below 1024. A cloud's metadata service on port 80 is out of reach, but a service of the host's own on one of

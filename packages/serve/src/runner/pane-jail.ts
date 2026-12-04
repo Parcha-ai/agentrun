@@ -12,10 +12,12 @@
 //   - signals: to its own processes alone, held by the kernel: a uid of its own (tier A) or Landlock's signal scope (tier
 //     B, Linux 6.12). The jail refuses to start a CLI where neither holds.
 //
-// Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where it doesn't (an older kernel with no uid of
-// the pane's own, or no jail installed) the CLI runs without it, as the runner's user, and the runner logs
-// `pane_isolation: none` with the jail's words. What holds either way: the CLI's environment is the driver's names
-// alone (never a runner key), its stdio three pipes, and every method a client sends screened before the CLI sees it.
+// Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where the host can't give it (no Landlock, or
+// neither tier: an older kernel with no uid of the pane's own; no jail installed; a server running as root) the CLI runs
+// without it, as the runner's user, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
+// of the jail fails the pane. What holds either way: the CLI's environment is the driver's names alone, with none of the
+// runner's keys in it, its stdio three pipes, and every method a client sends screened before the CLI sees it. Without
+// the jail that is all: as the runner's user, the CLI can still read the runner's keys (its /proc environ, its files).
 import { spawn, type ChildProcess } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { dirname, sep } from "node:path";
@@ -96,24 +98,31 @@ export function jailRefusal(code: number | null, stderr: string): string | undef
   return refusal?.slice("agentrun-jail:".length).trim().slice(0, 600);
 }
 
-/** How long the jail's probe may take before the pane runs without it. */
+/** How long the jail's probe may take before it fails the pane. */
 const PROBE_MS = 15_000;
 
+/** The jail's refusals that say what the host can't give a pane, the only ones a pane runs without the jail for: no
+ *  Landlock, Landlock below ABI 4 (its TCP rules), neither tier's signal confinement (pane.go landlockABI, netGate,
+ *  signalGate), and a server running as root (refuseRoot), whose CLI would be root's in the jail or out of it. */
+const HOST_CANT = [/^gate: Landlock is not available here\b/, /^gate: a pane's network is held by Landlock's TCP rules\b/, /^gate: a pane's CLI must signal its own processes and no other\b/, /^user: /];
+
 /** Whether the jail holds on this runner for `probe` (the CLI's own binary, asked its version, with its install to read
- *  and the PATH it starts with):
- *  the jail's tier from its own words, or none, with why (no jail here, its refusal, no answer). Never throws. */
+ *  and the PATH it starts with): the jail's tier from its own words; none, with why, where the host can't give a pane
+ *  the jail (no jail installed, or one of HOST_CANT's refusals). Rejects for anything else (another refusal, a jail
+ *  that can't be run, a crash, no tier said, no answer in PROBE_MS): the pane fails then, never runs without the jail. */
 export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | "args" | "cwd" | "read"> & { readonly env?: PaneJailed["env"] }): Promise<PaneIsolation> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    const failed = (words: string) => reject(new Error(`the pane's jail (${jail}) failed its probe, so the pane doesn't run: ${words}`));
     let said = "";
     let child: ChildProcess;
     try {
       child = spawnPaneJailed({ env: {}, ...probe, write: [], connect: [] }, jail);
     } catch (error) {
-      return resolve({ tier: "none", why: `the jail could not be started: ${(error as Error).message}` });
+      return failed((error as Error).message);
     }
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      resolve({ tier: "none", why: `the jail gave no answer in ${PROBE_MS / 1000} s` });
+      failed(`no answer in ${PROBE_MS / 1000} s`);
     }, PROBE_MS);
     timer.unref();
     child.stdin?.end();
@@ -121,14 +130,16 @@ export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | 
     child.stderr?.on("data", (d: Buffer) => (said = (said + d.toString()).slice(-8000)));
     child.once("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
-      resolve({ tier: "none", why: error.code === "ENOENT" || error.code === "EACCES" ? `no jail at ${jail} (${error.code})` : `the jail could not be started: ${error.message}` });
+      if (error.code === "ENOENT") resolve({ tier: "none", why: `no jail at ${jail} (ENOENT)` });
+      else failed(error.message);
     });
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
       clearTimeout(timer);
       const refused = jailRefusal(code, said);
-      if (refused) return resolve({ tier: "none", why: refused });
+      if (refused) return HOST_CANT.some((fact) => fact.test(refused)) ? resolve({ tier: "none", why: refused }) : failed(refused);
       const tier = said.split("\n").filter((line) => line.startsWith("agentrun-jail:")).map((line) => /\btier (A\+B|A|B)\b/.exec(line)?.[1]).find(Boolean);
-      resolve(tier ? { tier: tier as "A" | "B" | "A+B" } : { tier: "none", why: `the jail named no tier (exit ${code}): ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}` });
+      if (tier) resolve({ tier: tier as "A" | "B" | "A+B" });
+      else failed(`it named no tier (${code ?? signal}): ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}`);
     });
   });
 }
