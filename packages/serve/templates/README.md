@@ -118,8 +118,9 @@ instructions.
   problem at its path in the file (`router.workflow.json/root/steps/0: ...`). It is checked again with other samples,
   and a problem only one set of samples makes (two parameters with no default naming two nodes, whose samples are one
   label) is the apply's, which checks the workflow with the values given. Each trigger's input is checked against
-  the workflow's own input in the form a firing gives the run (its content followed by a pushed source's payload and
-  the line saying what fired it), as a run's is before its first node, here and again at apply with the parameters given.
+  the workflow's own input in the forms a firing gives the run (its content followed by a pushed source's payload and
+  the line saying what fired it, and a firing by hand's, with no payload, which the trigger's create checks), as a
+  run's is before its first node, here and again at apply with the parameters given, before anything is made.
 - Apply makes the agent with no model: its model nodes run on this server's model for their tiers, so it takes no
   `overrides.model` (`422`). Its budget is the agent's `max_cost_usd`, and its approvals as any package's.
 - `GET /v2/templates` shows the file as `workflow` (null for an agentic package); a read answers the workflow whole as

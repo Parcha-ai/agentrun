@@ -30,7 +30,7 @@ import { type FileSetting, fileIssues } from "./filed-tool.js";
 import { BOUND_TOOLS, toolOf } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
-import { sampleFiredInput, triggerBodyIssues } from "./triggers.js";
+import { firedInput, sampleFiredInput, triggerBodyIssues } from "./triggers.js";
 import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
 import { schemaCheck } from "./answer-json.js";
@@ -1139,18 +1139,21 @@ export function madeTriggerIssues(made: Json[], now: number, inputSchema?: Json,
 
 /** Every package in `dir`: each folder in it, by name. One that does not check throws, so a broken one never serves. */
 /** Each trigger whose input a workflow does not take, as the DSL checks a run's input before its first node (each under
- *  `triggers.<i>.target.input`): a workflow package's triggers start its workflow's runs. The input checked is the one a
- *  firing gives its run (triggers.ts firedInput: the content followed by a pushed source's payload and the line saying
- *  what fired it), never the trigger's own alone, which no run is given. */
+ *  `triggers.<i>.target.input`): a workflow package's triggers start its workflow's runs. The inputs checked are the ones
+ *  a firing gives its run (triggers.ts firedInput: the content followed by a pushed source's payload and the line saying
+ *  what fired it): one fired by its own source, and one started by hand with no payload, which is what the trigger's
+ *  create checks (Triggers.given), so a package whose sample payload makes the input pass is not refused at its create,
+ *  after the agent is written. Never the trigger's own input alone, which no run is given. */
 export async function workflowTriggerInputIssues(workflow: Json, made: readonly Json[]): Promise<InputIssue[]> {
   const { validateWorkflow } = await import("@parcha/agentrun-dsl");
   return made.flatMap((trigger, i) => {
     if (!isObject(trigger.target) || !isObject(trigger.target.input) || !isObject(trigger.source) || typeof trigger.source.kind !== "string") return [];
-    const input = sampleFiredInput(TRIGGER_ADAPTERS, trigger as never);
-    const checked = validateWorkflow(workflow as never, { executeCode: false, input });
-    if (checked.ok) return [];
-    const why = checked.issues.map((issue) => `${issue.message}${issue.path ? ` (at ${issue.path})` : ""}`).join("; ");
-    return [{ field: `triggers.${i}.target.input`, reason: "invalid" as const, message: `the workflow does not take it: ${why}` }];
+    const inputs = [sampleFiredInput(TRIGGER_ADAPTERS, trigger as never), firedInput(TRIGGER_ADAPTERS, trigger as never, { by: "manual", nominalAt: 0, payload: null })];
+    const why = [...new Set(inputs.flatMap((input) => {
+      const checked = validateWorkflow(workflow as never, { executeCode: false, input });
+      return checked.ok ? [] : checked.issues.map((issue) => `${issue.message}${issue.path ? ` (at ${issue.path})` : ""}`);
+    }))];
+    return why.length ? [{ field: `triggers.${i}.target.input`, reason: "invalid" as const, message: `the workflow does not take it: ${why.join("; ")}` }] : [];
   });
 }
 

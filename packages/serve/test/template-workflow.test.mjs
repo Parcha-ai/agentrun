@@ -185,6 +185,32 @@ test("a trigger's input is checked as a firing gives it to the run, its content 
   assert.deepEqual(await workflowPackageProblems(p), []);
 });
 
+test("a trigger's input is checked as its create checks it too, started by hand with no payload: a workflow that only a pushed payload's block makes long enough is refused by the check, and by apply before anything is made", { timeout: 120_000 }, async (t) => {
+  // The workflow takes a content of at least 120 characters. A webhook firing hands "Go", the payload's block and the
+  // line (146 characters); a firing by hand, which the trigger's create checks, "Go" and the line alone (83).
+  const flow = { ...FLOW, schemas: { ...FLOW.schemas, Note: { type: "object", required: ["content"], properties: { content: { type: "string", minLength: 120 } } } } };
+  const problems = await workflowPackageProblems(readPackage(await pkg(t, { manifest: MANIFEST().replace('input: { content: "A note arrived." }', 'input: { content: "Go" }'), flow })));
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /^agent\.md: triggers\[0\]\.target\.input: the workflow does not take it/);
+  // The content a parameter with no default, so the package serves and the owner's value is the apply's to check.
+  const manifest = MANIFEST()
+    .replace("  name: { type: string, required: false, default: Arun, description: The assistant's name. }\n", "  name: { type: string, required: false, default: Arun, description: The assistant's name. }\n  note: { type: string, description: What each run is told. }\n")
+    .replace('input: { content: "A note arrived." }', 'input: { content: "${parameters.note}" }');
+  const dir = await pkg(t, { manifest, flow });
+  assert.deepEqual(await workflowPackageProblems(readPackage(dir)), []);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t, { templates: join(dir, "..") });
+  const owner = asOwner(server);
+  const refused = await owner("POST", "/templates/triage/apply", { parameters: { note: "Go" } });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.deepEqual(refused.body.error.fields.map((f) => f.field), ["triggers.0.target.input"]);
+  assert.equal((await server.api("GET", "/agents")).body.agents.length, 0, "nothing was made");
+  const archived = (await server.api("GET", "/agents?archived=true")).body.agents;
+  assert.equal(archived.length, 0, `no agent made and archived again: ${JSON.stringify(archived)}`);
+  const applied = await owner("POST", "/templates/triage/apply", { parameters: { note: "x".repeat(120) } });
+  assert.equal(applied.status, 201, JSON.stringify(applied.body));
+});
+
 test("a workflow package takes no model override or choice at apply: its nodes run on this host's models for their tiers", async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const server = await serve(t, { templates: join(await pkg(t), "..") });
