@@ -100,6 +100,9 @@ const workflowsSection = {
     const started = await starting;
     check(started.status() === 202, `the start answered ${started.status()}: ${await started.text()}`);
     const body = JSON.parse(started.request().postData() ?? "{}");
+    // What the start sends, not just what the dialog shows: the faux model answers any input the same way, so a run
+    // started on another input would end as this one does.
+    check(JSON.stringify(body.input) === JSON.stringify(example), `the run sent input ${JSON.stringify(body.input)}, not the example ${JSON.stringify(example)}`);
     check(body.revision != null && body.revision === agent.body.revision, `the run started revision ${body.revision}, not the page's ${agent.body.revision}`);
     const runId = (await started.json()).run_id;
     await page.waitForURL((url) => url.hash === `#/runs/${encodeURIComponent(runId)}`);
@@ -114,7 +117,8 @@ const workflowsSection = {
     const ended = await api("GET", `/runs/${encodeURIComponent(runId)}`);
     const shown = (await label.textContent())?.trim();
     check(shown === "Failed" && ended.body.status === "failed", `the run's page reads ${shown} and the run is ${ended.body.status}: the faux model's run of the blank workflow ends failed`);
-    // Failed for that reason, and no other: a run the section started wrong (its input, its revision) fails otherwise.
+    // Failed for that reason, and no other (an input refused, a workflow that did not load, a server error). The input and
+    // the revision the run started on are checked above, in the start's own body.
     const why = ended.body.error;
     check(why?.details?.reason === "workflow_failed" && /submission does not satisfy the schema: \/answer: must be string/.test(why.message ?? ""), `the run failed for another reason: ${JSON.stringify(why)}`);
     check(ended.body.agent_version === 2, `the run ran version ${ended.body.agent_version} of the workflow, not 2`);
