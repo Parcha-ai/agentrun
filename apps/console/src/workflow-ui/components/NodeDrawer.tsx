@@ -403,6 +403,11 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false }:
   const out = (raw && typeof raw === "object" ? raw : null) as { pages?: { page: number; image: string }[]; text?: string; error?: { code?: string; message?: string } } | null;
   const going = !e.endedAt && !["done", "ok", "failed", "stopped"].includes(e.status);
   const failure = e.error ?? (out?.error ? `${out.error.code ? `${out.error.code}: ` : ""}${out.error.message ?? ""}` : null);
+  // A cut call (stopped) carries what cut it, usually a sibling's failure: show those words as why it stopped, muted.
+  // A cut code node records only the bare word "stopped" (runner/code-wasm.ts), which says nothing past the status.
+  const stopped = e.status === "stopped";
+  const cutBy = stopped && failure && failure !== "stopped" ? failure : null;
+  const failed = stopped ? null : failure;
   const tone = e.status === "done" || e.status === "ok" ? "success" : e.status === "failed" ? "error" : e.status === "stopped" ? "muted" : "active";
   return (
     <section className="border bg-card">
@@ -416,7 +421,8 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false }:
       <div className="space-y-3 px-4 py-3">
         {compact ? <p className="break-all font-mono text-label"><span className="caps mr-2 text-micro text-muted-foreground">Input</span>{JSON.stringify(e.input)}</p>
           : <div><p className="caps mb-1 text-micro text-muted-foreground">Input</p><Pre value={e.input} small /></div>}
-        {failure && <p className="font-mono text-small text-destructive-text">{failure}</p>}
+        {failed && <p className="font-mono text-small text-destructive-text">{failed}</p>}
+        {cutBy && <p className="font-mono text-small text-muted-foreground">Stopped: {cutBy}</p>}
         {!!out?.pages?.length && (
           <div className="flex flex-wrap gap-3">
             {out.pages.map((p) => shared ? (
@@ -429,7 +435,9 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false }:
           </div>
         )}
         {answered && !failure && <details className="group"><summary className="caps flex cursor-pointer list-none items-center gap-1.5 text-micro text-muted-foreground hover:text-foreground"><ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden /> Output</summary><Pre value={raw} small /></details>}
-        {!answered && !failure && <p className="font-mono text-small text-muted-foreground">{e.status === "stopped" ? "Stopped before it answered." : going ? "Running…" : "Finished with no output."}</p>}
+        {/* A cut code node keeps its receipt as output, so a bare "stopped" error says it stopped whatever output holds. */}
+        {stopped && !cutBy && (!answered || failure === "stopped") ? <p className="font-mono text-small text-muted-foreground">Stopped before it answered.</p>
+          : !answered && !failed && !cutBy && <p className="font-mono text-small text-muted-foreground">{going ? "Running…" : "Finished with no output."}</p>}
       </div>
     </section>
   );
