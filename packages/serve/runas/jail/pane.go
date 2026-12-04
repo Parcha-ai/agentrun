@@ -42,6 +42,11 @@
 //   - environment: the --keep-env names alone, their values from the caller's environment (a value on argv shows in
 //     /proc/<pid>/cmdline).
 //   - descriptors: stdio and the --keep-fd ones.
+//   - its terminal: the one its caller made outside it, on stdio (forkpty then exec, as node-pty starts a program). The
+//     jail leads a session with it as the session's terminal (paneSession: kept when the caller started the jail as its
+//     session leader, taken by TIOCSCTTY when no session holds it), and the CLI runs in the jail's foreground group: so
+//     /dev/tty opens, and resizes and the person's ^C reach the CLI, under either tier. The jail takes ^C, ^\ and ^Z
+//     and does nothing. A terminal another session holds stays the CLI's stdio alone, and the jail warns.
 //
 // It refuses, in words and with exit 126, when any layer or gate fails: no pane runs half-confined.
 package main
@@ -624,7 +629,13 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 		}},
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
-		{"session", newSession},
+		{"session", func() (string, error) {
+			said, warning, err := paneSession()
+			if warning != "" {
+				warnings = append(warnings, warning)
+			}
+			return said, err
+		}},
 		{"subreaper", func() (string, error) {
 			if err := prctl(36, 1, 0, 0, 0); err != nil { // PR_SET_CHILD_SUBREAPER
 				return "", err
@@ -1014,4 +1025,36 @@ func paneFilter(a *arch, self uint32) ([]insn, error) {
 	p.label("kill")
 	p.emit(bpfRet, retKill, "", "")
 	return p.resolve()
+}
+
+// A terminal's ioctls the jail's session step uses: is it one (TCGETS), whose session it is (TIOCGSID), and taking it
+// as the session's own (TIOCSCTTY).
+const (
+	tcgets    = 0x5401
+	tiocsctty = 0x540e
+	tiocgsid  = 0x5429
+)
+
+// paneSession is the script jail's session, with the terminal its caller gave it kept as the session's. The jail leads
+// a session either way. Started as its terminal's session leader (forkpty or node-pty, then exec, as agentrun-runas
+// run execs), it keeps that session and terminal. When stdin is a terminal that isn't its session's (setsid has just
+// made a new session, or its caller made one and gave it none), it takes it (TIOCSCTTY, never from another session):
+// /dev/tty then opens, and the CLI, in the jail's foreground group, gets the terminal's resizes and its ^C. A terminal
+// another session holds stays the CLI's stdio alone, and the warning says so: nothing it reaches changes.
+func paneSession() (said, warning string, err error) {
+	if said, err = newSession(); err != nil {
+		return "", "", err
+	}
+	var termios [64]byte
+	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tcgets, uintptr(unsafe.Pointer(&termios[0]))); e != 0 {
+		return said, "", nil
+	}
+	var sid int32
+	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocgsid, uintptr(unsafe.Pointer(&sid))); e == 0 && int(sid) == os.Getpid() {
+		return said + "; stdin its terminal", "", nil
+	}
+	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocsctty, 0); e != 0 {
+		return said, fmt.Sprintf("stdin is a terminal it can't take as its session's (%s): /dev/tty won't open and resizes won't reach the CLI; start the jail as its terminal's session leader", errText(e)), nil
+	}
+	return said + "; stdin's terminal taken as its own", "", nil
 }
