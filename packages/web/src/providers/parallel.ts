@@ -1,10 +1,10 @@
 // Parallel on the run's key: Extract for web_fetch, Search for web_search. Every request is paid through the injected
 // Pay at its endpoint's price, and a 401 or 403 stops both for the client's life. Nothing is retried; each ends at 60 s.
-import { type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelFeeOf, unmetered } from "../fees.js";
+import { type FeeLedger, type ParallelSearchMode, PARALLEL_SEARCH_MODE_USD, type Pay, PaidRefused, parallelChargeOf, parallelFeeOf, unmetered } from "../fees.js";
 import { clip, cutAt, markdownRead, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP } from "../page.js";
 import { type Failed, failed, failure, type Hit, keyWide, type Search, type SearchAsk, type Searched, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf, type WebClient } from "../provider.js";
-import { type Check, domains, keyedClient, matching, oneOf, settingsProblems, statusLimit, thrownFailure, wholeIn } from "./keyed.js";
+import { type Check, domains, type Keyed, keyedClient, matching, oneOf, settingsProblems, statusLimit, thrownFailure, wholeIn } from "./keyed.js";
 
 /** Parallel's API: every request the web tools send goes below it. */
 const PARALLEL_API_URL = "https://api.parallel.ai";
@@ -45,8 +45,9 @@ const REFUSED = "Parallel refused this run's key (401 or 403): it is not asked a
 /** Parallel for one run, on one key: `extract`, its extract of a page (one billed request), the page it read or, for
  *  any failure, why it read none, typed; `read`, the same with why in Parallel's words alone; `post`, one request to
  *  another of its endpoints (web_search's, parallelSearched), a URL below Parallel's API. Neither retries, and each stops
- *  at 60 s. `live` is false once a 401 or 403 to either said the key is not served. */
-export type Extract = { live(): boolean; extract?(url: string, signal?: AbortSignal, client?: WebClient): Promise<Read | Failed>; read(url: string, signal?: AbortSignal, client?: WebClient): Promise<Read | string>; post(url: string, body: unknown, signal?: AbortSignal): Promise<Response> };
+ *  at 60 s. `live` is false once a 401 or 403 to either said the key is not served. `on`, the same client, its
+ *  requests' lines on one call's `fees` (FeeLedger). */
+export type Extract = { live(): boolean; extract?(url: string, signal?: AbortSignal, client?: WebClient): Promise<Read | Failed>; read(url: string, signal?: AbortSignal, client?: WebClient): Promise<Read | string>; post(url: string, body: unknown, signal?: AbortSignal): Promise<Response>; on?(fees: FeeLedger): Extract };
 
 /** What Parallel is told of `client` on a search or an extract, as its guidance asks (one session_id for a task's Search
  *  and Extract): its model as client_model, its session as session_id cut at SESSION_MAX, each only where known. */
@@ -63,7 +64,11 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
   // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here at $0 when the host pays Parallel itself), one the cap refuses not sent
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
-  const client = keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay);
+  return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
+}
+
+/** Parallel's extract and search over its keyed `client` (parallelExtract). */
+function extractOver(client: Keyed, settings: ParallelSettings): Extract {
   const post: Extract["post"] = async (url, body, signal) => {
     // It carries the key: a URL not below Parallel's API is never sent, as a request with no price here.
     if (!url.startsWith(`${PARALLEL_API_URL}/`)) throw new PaidRefused(`Parallel's ${URL.parse(url)?.pathname ?? url} was not sent: it has no price here`);
@@ -100,8 +105,12 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
       const read = await extract(url, signal, client);
       return "ok" in read ? read : read.error;
     },
+    on: (fees) => extractOver(client.on?.(fees) ?? client, settings),
   };
 }
+
+/** `client` with its requests' lines on one call's `fees`, where both are given (Extract.on); else `client` as it is. */
+const extractOn = (client: Extract | null, fees: FeeLedger | undefined): Extract | null => (client && fees && client.on ? client.on(fees) : client);
 
 /** The /v1/search request for `ask` (searchArgs), under `settings`, as Parallel's guidance for agents asks: the
  *  objective, a goal in plain words, as its objective; the keyword queries as search_queries; and the model and
@@ -159,12 +168,13 @@ export async function parallelSearched(args: Record<string, unknown>, parallel: 
  *  asked now (no key, or the key refused earlier in the run). */
 export function parallelReads(client: Extract | null, told: WebClient = {}): Required<Pick<ProviderRun, "read" | "unready">> {
   return {
-    async read(url, { signal, client: call }) {
-      if (!client) return failed("refused", "NO_KEY", "not tried: this run holds no Parallel key");
+    async read(url, { signal, client: call, fees }) {
+      const on = extractOn(client, fees);
+      if (!on) return failed("refused", "NO_KEY", "not tried: this run holds no Parallel key");
       const asked = { ...told, ...call };
       // A stand-in client (a test's) may give its read alone, why in words.
-      if (client.extract) return client.extract(url as string, signal, asked);
-      const read = await client.read(url as string, signal, asked);
+      if (on.extract) return on.extract(url as string, signal, asked);
+      const read = await on.read(url as string, signal, asked);
       return typeof read === "string" ? { error: read } : read;
     },
     unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Parallel key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
@@ -178,6 +188,6 @@ export const parallel = defineProvider(
   ({ key, send, pay, settings, client: told }): ProviderRun => {
     const asked = (settings ?? {}) as ParallelSettings;
     const client = key === undefined ? null : parallelExtract(key, send ?? fetch, pay, asked);
-    return { search: (ask, _deadline, signal, _bounds, call) => parallelSearched(ask, client, signal, asked, { ...told, ...call }), ...parallelReads(client, told) };
+    return { search: (ask, _deadline, signal, _bounds, call, fees) => parallelSearched(ask, extractOn(client, fees), signal, asked, { ...told, ...call }), ...parallelReads(client, told) };
   },
 );

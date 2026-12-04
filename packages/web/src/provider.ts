@@ -2,7 +2,7 @@
 // each provider an order names once per Web, from the parts the run hands it, and asks it through one loop per tool
 // (search.ts searchInTurn, fetch.ts webRead), each behind one breaker (search.ts searchBreaker). A provider never sees
 // another provider, the order, or the model.
-import type { Pay } from "./fees.js";
+import type { FeeLedger, Pay } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
 import type { Read, Unread } from "./page.js";
 import type { Words } from "./providers/mcp.js";
@@ -37,8 +37,9 @@ export type ProviderParts = {
  *  model that writes the searches and reads their results; `session`, the run's id, the one session of every search the
  *  run makes. */
 export type WebClient = { model?: string; session?: string };
-/** A read's options: the guard's, and `client`, the call's own, each field in place of the Web's where given. */
-export type ReadOptions = GuardOptions & { client?: WebClient };
+/** A read's options: the guard's, `client`, the call's own, each field in place of the Web's where given, and `fees`,
+ *  the call's fee lines, where each paid request the read sends goes (FeeLedger). */
+export type ReadOptions = GuardOptions & { client?: WebClient; fees?: FeeLedger };
 
 /** A read that gave no page: in our words, the failure typed (search.ts Failed; a stand-in's may give the words alone),
  *  and the limit it met, if any (for the run's breaker). */
@@ -47,12 +48,13 @@ export type ReadFailed = { error: string; failure?: Failure; limit?: Limit };
 /** A provider made for one Web. `search`: one search, ended by `deadline` (the call's one deadline for every provider it
  *  asks) or kept on the caller's `signal` and the provider's own bound, as the provider says; `bounds`, the call's own,
  *  each in place of the Web's (ProviderParts.bounds) where given; `client`, the call's own, each field in place
- *  of the Web's (ProviderParts.client) where given. `read`: one read of a page
+ *  of the Web's (ProviderParts.client) where given; `fees`, the call's fee lines, where each paid request it sends goes
+ *  (FeeLedger). `read`: one read of a page
  *  (one that passed the guard's check, unless the provider ends the order and reads through the guard itself).
  *  `unready`: why a read is not asked now, unsent (its key refused, or none where none means no turn), typed, or
  *  undefined. */
 export type ProviderRun = {
-  search?(ask: SearchAsk, deadline: AbortSignal, signal?: AbortSignal, bounds?: SearchBounds, client?: WebClient): Promise<Searched>;
+  search?(ask: SearchAsk, deadline: AbortSignal, signal?: AbortSignal, bounds?: SearchBounds, client?: WebClient, fees?: FeeLedger): Promise<Searched>;
   read?(url: unknown, options: ReadOptions): Promise<Read | Unread | ReadFailed>;
   unready?(): Failure | undefined;
 };

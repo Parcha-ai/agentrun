@@ -1,5 +1,5 @@
 // What every step shares: its record, its bounds (deadline, signal, pay) and the scores' arithmetic.
-import { type Fee, type Pay, PaidRefused } from "../fees.js";
+import { type Fee, type FeeLedger, type Pay, PaidRefused } from "../fees.js";
 import { type Cost, DecideError, type DecisionPay, type Temperature, type Tokens, type Trimmed, type Verdicts, type WebDecider } from "./decider.js";
 import { codeOf, costOf, unbilled } from "./failure.js";
 
@@ -51,33 +51,24 @@ const chargedLine = (fee: Fee, cost: Cost | undefined): Fee => {
   return cost.usd <= fee.usd ? { ...fee, usd: cost.usd, basis: said } : { ...fee, basis: `the hold; ${said} was $${cost.usd}` };
 };
 
-/** `pay` as a decider's: each request's fee goes on `lines` once it is sent; one answered is charged at the cost its
- *  answer reports (`costOf`), capped at its hold, or at the hold when it reports none, as Pay's `charged` tells the
- *  cap; one refused unbilled settles at $0 (answered as a 4xx, which a cap books at nothing). Its line becomes that
- *  charge (chargedLine; a $0 line) only once the cap's settle is written, so the receipt says what the cap booked: a
- *  settle that failed (Pay's `settled`) leaves the line at the hold, as the cap keeps it. */
-export const decisionPay = (pay: Pay, lines: Fee[]): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost): Promise<T> => {
+/** `pay` as a decider's, each request's line on `fees` (FeeLedger) once it is sent: one answered is charged at the cost
+ *  its answer reports (`costOf`; chargedLine), capped at its hold, or at the hold when it reports none; one refused
+ *  unbilled is never billed, its line $0 saying why. The line says what the cap booked once its settle is written; a
+ *  settle that failed leaves it at the hold, saying the charge it would have had. */
+export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost): Promise<T> => {
   let done: { value: T } | undefined;
   let failed: { error: unknown } | undefined;
-  let charge = fee.usd;
-  let at = -1;
-  let line: Fee | undefined;
-  let booked = true;
-  await pay(fee, async () => {
-    at = lines.push(fee) - 1;
+  await fees.pay(pay, fee, async () => {
     try {
       done = { value: await send() };
-      line = chargedLine(fee, costOf?.(done.value));
-      charge = line.usd;
-      return new Response(null, { status: 200 });
     } catch (error) {
       if (!unbilled(error)) throw error;
       failed = { error };
-      line = { ...fee, usd: 0, basis: `not billed (${codeOf(error)})` };
-      return new Response(null, { status: 400 });
+      return { unbilled: codeOf(error) };
     }
-  }, () => charge, (landed) => { booked = landed; });
-  if (line) lines[at] = booked ? line : { ...fee, basis: `${fee.basis}; its settle failed, so the hold stands, not $${line.usd} (${line.basis})` };
+    const line = chargedLine(fee, costOf?.(done.value));
+    return line === fee ? { billed: true } : { billed: true, cost: { usd: line.usd, basis: line.basis } };
+  }, "decision");
   if (done) return done.value;
   throw failed ? failed.error : new PaidRefused(`${fee.name} was not sent`);
 };

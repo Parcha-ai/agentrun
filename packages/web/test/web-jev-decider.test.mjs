@@ -1,7 +1,7 @@
 // jevWebDecider: the web decider a host builds for Jev from what it is handed (the TypeSafe key, jevProvider, Jev's price
 // and a fetch), never from the process's environment: null gives none even with TYPESAFE_API_KEY set here. It pins
 // JEV_MODEL and ranks under rerank+label. And a decision request's charge: the cap settles it at the cost the provider
-// reported, never above its hold, or at the hold when it reported none (decisionPay hands Pay `charged`), and the
+// reported, never above its hold, or at the hold when it reported none (decisionPay's send tells its Pay), and the
 // receipt's line for it says that same figure, never the hold it was charged below. jevProvider
 // here is a fake factory over the scoring fake (fixtures/decide-runs.mjs); no socket leaves the machine.
 import assert from "node:assert/strict";
@@ -52,10 +52,10 @@ test("jevWebDecider builds Jev on the key, price and fetch it is handed: JEV_MOD
 async function chargesFor(cost_usd) {
   const jev = fakeJevProvider(cost_usd);
   const filed = [];
-  const pay = async (fee, send, charged) => {
-    const response = await send();
-    if (fee.by === "jev") filed.push({ hold: fee.usd, charged: charged?.() });
-    return response;
+  const pay = async (fee, send) => {
+    const sent = await send(fee.usd);
+    if (fee.by === "jev") filed.push({ hold: fee.usd, charged: web.settledUsd(sent, fee.usd) });
+    return web.settledCharge(sent, fee.usd);
   };
   const decider = web.deciderFrom(jev.jevProvider({ apiKey: "k" }), { price: PRICE });
   await decideWeb({ decider, pay }).search("widgets delaware", { n: 4, task: TASK });
@@ -78,10 +78,10 @@ test("a decision request settles at the cost its provider reported, capped at it
 async function receiptFor(cost_usd, cost_basis) {
   const jev = fakeJevProvider(cost_usd, cost_basis);
   const charged = [];
-  const pay = async (fee, send, charge) => {
-    const response = await send();
-    if (fee.by === "jev") charged.push(charge?.());
-    return response;
+  const pay = async (fee, send) => {
+    const sent = await send(fee.usd);
+    if (fee.by === "jev") charged.push(web.settledUsd(sent, fee.usd));
+    return web.settledCharge(sent, fee.usd);
   };
   const decider = web.deciderFrom(jev.jevProvider({ apiKey: "k" }), { price: PRICE });
   const { receipt } = await decideWeb({ decider, pay }).search("widgets delaware", { n: 4, task: TASK });
@@ -110,18 +110,18 @@ test("a decision request's receipt line is what it was charged: the cost reporte
 
 test("decisionPay moves a line to its charge only once the cap's settle is written; one that failed keeps the hold, a $0 unbilled line too", async () => {
   const fee = { name: "jev's decision", by: "jev", usd: 0.0002, basis: "the most a request may cost at jev's price" };
-  /** A Pay that sends, then tells decisionPay its settle landed (`booked`), or never tells it (undefined: unmetered's). */
-  const payThat = (booked) => async (_fee, send, _charged, settled) => {
-    const response = await send();
-    if (booked !== undefined) settled?.(booked);
-    return response;
+  /** A Pay that sends, then says its settle landed (`booked`: the charge) or failed (the hold stands). */
+  const payThat = (booked) => async (fee, send) => {
+    const sent = await send(fee.usd);
+    return booked ? web.settledCharge(sent, fee.usd) : { kind: "held", usd: fee.usd };
   };
   const answered = () => Promise.resolve("an answer");
   const reported = () => ({ usd: 0.00004, basis: "reported" });
   const refused = () => Promise.reject(Object.assign(new Error("bad request"), { code: "invalid_request" }));
   const lineOf = async (pay, send) => {
-    const lines = [];
-    await web.decisionPay(pay, lines)(fee, send, reported).catch(() => undefined);
+    const fees = new web.FeeLedger();
+    await web.decisionPay(pay, fees)(fee, send, reported).catch(() => undefined);
+    const lines = fees.lines();
     assert.equal(lines.length, 1, `one line: ${JSON.stringify(lines)}`);
     return { usd: lines[0].usd, basis: lines[0].basis };
   };
@@ -129,5 +129,5 @@ test("decisionPay moves a line to its charge only once the cap's settle is writt
   assert.deepEqual(await lineOf(payThat(false), answered), { usd: 0.0002, basis: "the most a request may cost at jev's price; its settle failed, so the hold stands, not $0.00004 (the cost jev reported)" }, "a settle that failed: the hold, as the cap keeps it");
   assert.deepEqual(await lineOf(payThat(true), refused), { usd: 0, basis: "not billed (invalid_request)" }, "unbilled, its settle written: $0");
   assert.deepEqual(await lineOf(payThat(false), refused), { usd: 0.0002, basis: "the most a request may cost at jev's price; its settle failed, so the hold stands, not $0 (not billed (invalid_request))" }, "unbilled, its settle failed: the hold");
-  assert.deepEqual(await lineOf(web.unmetered, answered), { usd: 0.00004, basis: "the cost jev reported" }, "no cap (unmetered, which never calls settled): the charge, as before");
+  assert.deepEqual(await lineOf(web.unmetered, answered), { usd: 0.00004, basis: "the cost jev reported" }, "no cap (unmetered): the charge, as before");
 });

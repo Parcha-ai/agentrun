@@ -36,7 +36,7 @@ async function searchRun(t, capUsd, raises) {
     run: async () => {
       let text;
       try {
-        text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (reached++, new Response("{}", { status: 200 })))).status})`;
+        text = `searched (${(await paidRequest(parallelSearchFee(10), async () => (reached++, { billed: true }))).kind})`;
       } catch (error) {
         text = String(error?.message ?? error);
       }

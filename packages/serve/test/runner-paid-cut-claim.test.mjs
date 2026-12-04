@@ -36,8 +36,8 @@ test("a paid call its runner lost mid-call, never rerun, is booked at the next c
       run: async () => {
         work.push("started");
         // Sent once its hold is booked and flushed (paidOn admits it first): the claim is lost from here.
-        const answer = await paidRequest(parallelSearchFee(1), async () => (work.push("sent"), await held, new Response("{}", { status: 200 })));
-        return answer.status;
+        const answer = await paidRequest(parallelSearchFee(1), async () => (work.push("sent"), await held, { billed: true }));
+        return answer.kind;
       },
     },
   };

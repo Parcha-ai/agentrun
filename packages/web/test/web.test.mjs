@@ -48,7 +48,7 @@ async function fakes(t, firecrawl = () => undefined) {
     pay: async (fee, send) => {
       cap.fees.push(fee);
       if (cap.refuse) throw new web.PaidRefused(cap.refuse);
-      return send();
+      return web.settledCharge(await send(fee.usd), fee.usd);
     },
     words: WORDS,
     now: () => clock.now,

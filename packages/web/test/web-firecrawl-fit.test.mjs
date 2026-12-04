@@ -16,22 +16,20 @@ const page = (metadata) => new Response(JSON.stringify({ success: true, data: { 
 const pdfPagesOf = (body) => body.parsers?.find((parser) => parser.type === "pdf")?.maxPages;
 
 /** A Web on a fake Firecrawl answering `answer(body)`, behind a cap that holds `heldOf(fee)` (the fee's price when it
- *  says none) and books as serve's paidRequest does: a 2xx at what `charged` says, never above the hold; a 4xx at $0. */
+ *  says none) and books as serve's paidRequest does (settledUsd): a 2xx at what its send says it cost, never above the
+ *  hold; a 4xx at $0. */
 function heldWeb(heldOf, answer, settings) {
   const sent = [];
   const fees = [];
   const booked = [];
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const pay = async (fee, send, charged, settled) => {
+  const pay = async (fee, send) => {
     fees.push(fee);
     const held = heldOf(fee) ?? fee.usd;
-    const response = await send(held);
-    const said = charged?.();
-    const usd = response.status >= 400 && response.status < 500 ? 0 : typeof said === "number" ? Math.min(said, held) : held;
-    booked.push(usd);
-    settled?.(true);
-    return response;
+    const said = await send(held);
+    booked.push(web.settledUsd(said, held));
+    return web.settledCharge(said, held);
   };
   const send = async (_url, init) => {
     const body = JSON.parse(init.body);
@@ -98,10 +96,9 @@ test("a hold of the whole fee sends the body as asked: its pages as asked", asyn
 test("a settle that failed leaves the receipt line at what the cap held, never the asked fee", async () => {
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const pay = async (_fee, send, _charged, settled) => {
-    const response = await send(1);
-    settled?.(false);
-    return response;
+  const pay = async (_fee, send) => {
+    await send(1);
+    return { kind: "held", usd: 1 };
   };
   const w = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl"] }, keys: { firecrawl: "fc-key-canary-3e1f" }, send: { firecrawl: async () => page({ creditsUsed: 1 }) }, guard, pay, settings: { firecrawl: { pdfMaxPages: 10_000 } } });
   const { receipt } = await w.fetch(PUBLIC);

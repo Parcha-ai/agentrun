@@ -22,7 +22,7 @@ async function exaWeb(t, answer, { settings, order = { search: ["exa"], fetch: [
   const fees = [];
   const logs = [];
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const w = web.createWeb({ order, ...(key ? { keys: { exa: key } } : {}), ...(settings ? { settings: { exa: settings } } : {}), endpoints: { exa: exa.url }, guard, pay: async (fee, send) => (fees.push(fee), send()), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
+  const w = web.createWeb({ order, ...(key ? { keys: { exa: key } } : {}), ...(settings ? { settings: { exa: settings } } : {}), endpoints: { exa: exa.url }, guard, pay: async (fee, send) => (fees.push(fee), web.settledCharge(await send(fee.usd), fee.usd)), now: () => clock.now, log: (event, fields) => logs.push([event, fields]) });
   return { exa, w, clock, fees, logs };
 }
 
@@ -233,7 +233,7 @@ const wholeSend = (answer) => async () => new Response(JSON.stringify(answer.jso
 function brokenWeb(exaSend) {
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  return web.createWeb({ order: { search: ["exa", "firecrawl"], fetch: ["exa", "direct"] }, keys: { exa: EXA_CANARY, firecrawl: FIRECRAWL_CANARY }, send: { exa: exaSend, firecrawl: wholeSend(firecrawlResults(FIRECRAWL_HITS)) }, guard, pay: async (_fee, send) => send(), now: () => START });
+  return web.createWeb({ order: { search: ["exa", "firecrawl"], fetch: ["exa", "direct"] }, keys: { exa: EXA_CANARY, firecrawl: FIRECRAWL_CANARY }, send: { exa: exaSend, firecrawl: wholeSend(firecrawlResults(FIRECRAWL_HITS)) }, guard, pay: async (fee, send) => web.settledCharge(await send(fee.usd), fee.usd), now: () => START });
 }
 
 const turns = (receipt) => receipt.tries.map((one) => [one.provider, one.outcome, one.failure?.class, one.failure?.code]);

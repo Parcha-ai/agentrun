@@ -25,27 +25,23 @@ const page = (metadata, markdown = "Page text.") => json({ success: true, data: 
 const results = (creditsUsed, rows = [{ url: "https://a.example/", title: "A", markdown: "A's text." }]) => json({ success: true, data: { web: rows }, ...(creditsUsed === undefined ? {} : { creditsUsed }) });
 
 /** A Web on a fake Firecrawl answering `answer(path, body)`, behind a cap that books as serve's paidRequest does: a
- *  2xx, a 408 or a 5xx at what Pay's `charged` says, never above the hold; another 4xx at $0; a send that throws at
- *  the hold. */
+ *  2xx, a 408 or a 5xx at what its send says it cost (settledUsd), never above the hold; another 4xx at $0; a send
+ *  that throws at the hold. */
 function firecrawlWeb(answer, settings) {
   const sent = [];
   const booked = [];
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const pay = async (fee, send, charged, settled) => {
-    let response;
+  const pay = async (fee, send) => {
+    let sent;
     try {
-      response = await send();
+      sent = await send(fee.usd);
     } catch (error) {
       booked.push({ name: fee.name, hold: fee.usd, usd: fee.usd });
       throw error;
     }
-    const said = charged?.();
-    const billed = (response.status >= 200 && response.status < 300) || response.status === 408 || response.status >= 500;
-    const usd = !billed ? 0 : typeof said === "number" && Number.isFinite(said) && said >= 0 ? Math.min(said, fee.usd) : fee.usd;
-    booked.push({ name: fee.name, hold: fee.usd, usd });
-    settled?.(true);
-    return response;
+    booked.push({ name: fee.name, hold: fee.usd, usd: web.settledUsd(sent, fee.usd) });
+    return web.settledCharge(sent, fee.usd);
   };
   const send = async (url, init) => {
     const body = JSON.parse(init.body);

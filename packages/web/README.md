@@ -42,12 +42,17 @@ const page = await web.fetch("https://example.org/", { offset: 0, maxChars: 20_0
   receipt line naming the credits Firecrawl reported (`Firecrawl reported 2 credits, paid on the run owner's Firecrawl
   account`), and is never fitted smaller to a cap. Without it, a Firecrawl request is priced at the plan and charged
   the credits it reports. `endpoints.firecrawl` is the base keyed Firecrawl's requests go to (`<base>/v2/search`,
-  `<base>/v2/scrape`, the key as a bearer token), `https://api.firecrawl.dev` by default. `pay(fee, send)` is the run's cap: it sends the request when the fee fits, or
-  throws a `PaidRefused`. Without it, a request is unmetered. A request on a call already stopped is never handed to
-  `pay`. One whose send failed before it left (stopped as the send began, or a fetch that failed connecting: a name
-  not resolved, a connection refused or not made, a TLS certificate or handshake refused) gives `pay` a 400 to settle at
-  $0, its receipt line says `not billed (not sent: <code>)`, and the call then fails as it would have. A cap books a 4xx
-  at nothing; any other failure stays at the fee.
+  `<base>/v2/scrape`, the key as a bearer token), `https://api.firecrawl.dev` by default. `pay(fee, send)` is the run's cap: it holds the fee and calls
+  `send(heldUsd)` when the fee fits, or throws a `PaidRefused`. `send` answers what the request said (a `Sent`:
+  `{billed, cost?}`, or `{unbilled: why}` for one never billed), and `pay` answers what the cap did with it (a
+  `Charge`: `{kind: "unsent", why}`, `{kind: "billed", usd, basis?}`, or `{kind: "held", usd}` where its settle was not
+  written); `settledUsd` and `settledCharge` are the rule a cap settles by (`billedStatus`: a 2xx, a 408 or a 5xx may
+  be billed). Without it, a request is unmetered. Each call's receipt lines are a `FeeLedger` the call passes to what
+  sends its paid requests. A request on a call already stopped is never handed to `pay`. One whose send failed before
+  it left (stopped as the send began, or a fetch that failed connecting: a name not resolved, a connection refused or
+  not made, a TLS certificate or handshake refused) tells `pay` it was never billed, its receipt line says
+  `not billed (not sent: <code>)`, and the call then fails as it would have. A cap books a 4xx at nothing; any other
+  failure stays at the fee.
 - `words.rateLimited` is what a keyless provider's rate limit says to the model. A keyed provider's limit (Parallel's,
   keyed Exa's or Firecrawl's 402 or 429, a hosted search's) says, on the call that met it as on every call it holds,
   what its breaker says: that search is busy for the seconds left of its wait, or unavailable for the rest of the run;
@@ -194,7 +199,7 @@ const { answer, receipt } = await web.search({ objective: "Where Widgets, Inc. i
   `JEV_PUBLISHED_PRICING`, `PARALLEL_DECISION_PRICE`, `anthropicDecisionPrice()`), and is a line of its own in
   `receipt.cost` (`"jev's decision"`). One answered is charged, and its line says, the cost its provider gave
   (reported, or estimated where it reported none; the line's basis says which), never above its hold, and the hold
-  where it gave none; `pay` is told that charge (`charged`), so a cap books what the receipt says. One refused
+  where it gave none; `pay` is told that charge (the `Sent`'s `cost`), so a cap books what the receipt says. One refused
   unbilled (configuration, auth, no connection) settles at $0; one the cap refuses is never sent, and the step does not run (`pay_refused`). The record's `cost` is the provider's own
   figure for what was spent, summed over its requests, and `requests` how many were sent. A request after the first that
   fails fails the step, at what every request sent cost.
@@ -205,7 +210,8 @@ providers (`exaSearch`, `firecrawlFetch`, `firecrawlScrape`, `firecrawlSearch`, 
 and Parallel's prices and fees (`PARALLEL_EXTRACT_USD`, `PARALLEL_SEARCH_USD`, `PARALLEL_SEARCH_INCLUDED`,
 `PARALLEL_SEARCH_MODE_USD`, `PARALLEL_SEARCH_RESULT_USD`, `parallelExtractFee`, `parallelSearchFee`, `parallelFeeOf`,
 `parallelChargeOf` (an extract charged the URLs Parallel's `usage` says it billed: none for a URL it lists in `errors`,
-the hold when its answer says nothing certain), `PaidRefused` and `unmetered`). The package's entry names each export; nothing else in it is API.
+the hold when its answer says nothing certain), `PaidRefused`, `unmetered`, `FeeLedger`, `billedStatus`,
+`settledUsd` and `settledCharge`). The package's entry names each export; nothing else in it is API.
 `@parcha/agentrun-web/text-urls` holds the link finder alone, for code that only finds the URLs in a text (the
 console's timeline compiles it from source).
 

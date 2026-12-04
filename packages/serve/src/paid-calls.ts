@@ -19,7 +19,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Context } from "@earendil-works/chord/context";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
-import { type Fee, PaidRefused, unpricedRefusal } from "@parcha/agentrun-web";
+import { type Charge, type Fee, PaidRefused, type Sent, settledCharge, settledUsd, unpricedRefusal } from "@parcha/agentrun-web";
 import { unraisedRefusal } from "@parcha/agentrun-kernel/kernel/cap";
 import { SPEND_CAP_REACHED } from "./cap.js";
 import { absorbedProviders } from "./absorbed.js";
@@ -105,32 +105,23 @@ export function booking<T extends ToolRegistration>(tool: T): T {
  *  call's ledger, where a paid request is refused. */
 export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>): Promise<T> => (ledger ? ledgers.run(ledger, work) : work());
 
-/** Whether Parallel may have billed a request it answered `status`: a 2xx, a 408 or a 5xx; never another 4xx. */
-const billed = (status: number) => (status >= 200 && status < 300) || status === 408 || status >= 500;
-
-/** `send`, one request to a paid provider at `fee`, on the run's one ledger under the call it runs in (Ledger.paid):
- *  admitted at the fee's price (or, for a fee with a `least`, at what the cap has left when that holds the least: `send`
- *  is told the hold, and sends no more than it buys), then sent, then settled at what it may have charged (its hold on a
- *  2xx, a 408 or a 5xx or when it threw after it was sent, or what `charged` says it cost, never above its hold; $0 on
- *  another 4xx); a
- *  settle that cannot be written leaves it at its hold, never less, and `settled` hears which. It throws PaidRefused, in the cap's words, when the cap does not hold its price, when its hold could not be kept,
- *  or when the call has no run's ledger, and then nothing is sent. A request that throws throws, settled at its price. */
-export async function paidRequest(fee: Fee, send: (heldUsd?: number) => Promise<Response>, charged?: () => number, settled?: (booked: boolean) => void): Promise<Response> {
+/** `send`, one request to a paid provider at `fee`, on the run's one ledger under the call it runs in (Ledger.paid), as
+ *  web's Pay: admitted at the fee's price (or, for a fee with a `least`, at what the cap has left when that holds the
+ *  least: `send` is told the hold, and sends no more than it buys), then sent, then settled at what it may have charged
+ *  (web's settledUsd: its cost, never above its hold, or its hold, for an answer its provider may bill; $0 for one it
+ *  may not or one never billed), or at its hold when it threw after it was sent. A settle that cannot be written leaves
+ *  it at its hold, never less, and its Charge says so (`held`). It throws PaidRefused, in the cap's words, when the cap
+ *  does not hold its price, when its hold could not be kept, or when the call has no run's ledger, and then nothing is
+ *  sent. A request that throws throws, settled at its hold. */
+export async function paidRequest(fee: Fee, send: (heldUsd: number) => Promise<Sent>): Promise<Charge> {
   if (fee.unpriced && !absorbedProviders(process.env).has(fee.by)) throw new PaidRefused(unpricedRefusal(fee.name));
   const ledger = ledgers.getStore();
   if (!ledger?.paid) throw new PaidRefused(unbookedRefusal(fee.name));
   // What the cap held: the fee's price, or less for a fee with a `least` (paidStep's `run` is told it).
   let held = fee.usd;
-  const said = (): number => {
-    // `charged` may be the provider's estimate (Jev's, where it reports no cost): booked on purpose, as nearer the real
-    // charge than the hold, and never above the hold (Math.min below).
-    const usd = charged?.();
-    return typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? Math.min(usd, held) : held;
-  };
-  const stepped = await paidStep(ledger.paid, ledger.call, { name: fee.name, holdUsd: fee.usd, basis: fee.basis, by: fee.by, ...(fee.least ? { least: fee.least } : {}) }, (heldUsd) => send((held = heldUsd)), (outcome) => ("thrown" in outcome ? held : billed(outcome.result.status) ? said() : 0));
+  const stepped = await paidStep(ledger.paid, ledger.call, { name: fee.name, holdUsd: fee.usd, basis: fee.basis, by: fee.by, ...(fee.least ? { least: fee.least } : {}) }, (heldUsd) => send((held = heldUsd)), (outcome) => ("thrown" in outcome ? held : settledUsd(outcome.result, held)));
   if ("refused" in stepped) throw new PaidRefused(stepped.refused);
-  settled?.(stepped.unsettled !== true);
-  return stepped.result;
+  return stepped.unsettled ? { kind: "held", usd: held } : settledCharge(stepped.result, held);
 }
 
 /** paidStep's chargeOf for a step that charged nothing and is given back: its mark settled with no charge row. */
