@@ -414,6 +414,25 @@ test("warmPool n: once the build is active, a pool of n on its snapshot's name i
 	assert.deepEqual(notes, []);
 });
 
+test("a pool's creates can hit it: the create's POST names the pool's snapshot and target, with no env, in each target", async () => {
+	for (const target of ["us", "eu"]) {
+		const created = { id: "sb-0002", name: "computer-0123456789ac", state: "started", labels: {}, toolboxProxyUrl: TOOLBOX, createdAt: "2026-12-03T00:00:00.000Z", cpu: 2, memory: 4, disk: 10 };
+		const { requests, fetch } = withPut({
+			...buildRoutes(),
+			"GET /api/warm-pools": { body: OTHERS },
+			"POST /api/warm-pools": (request) => ({ body: { id: "pool-ours", ...request.body, currentSize: 0 } }),
+			"POST /api/sandbox": { body: created },
+		});
+		const host = provider(fetch, { target, warmPool: 2 }).host;
+		const { image } = await host.bake.build(buildReq(), CALL);
+		await host.create({ name: created.name, image, labels: {}, lifetimeMs: 600_000, egress: false, backstopAt: "2026-12-03T00:15:00.000Z" }, CALL);
+		const pool = requests.find(({ method, path }) => method === "POST" && path === "/api/warm-pools").body;
+		const made = requests.find(({ method, path }) => method === "POST" && path === "/api/sandbox").body;
+		assert.deepEqual({ snapshot: made.snapshot, target: made.target, env: made.env }, { snapshot: pool.snapshot, target: pool.target, env: {} }, target);
+		assert.equal(pool.target, target);
+	}
+});
+
 test("find of an active bake keeps its pool at n: none is made, another size is set by PATCH, the same size left; no other snapshot's pool is ever touched, fd101f0d's least", async () => {
 	for (const [ours, expected] of [
 		[[], [`POST /api/warm-pools ${JSON.stringify({ snapshot: NAME, pool: 3, target: "us" })}`]],
