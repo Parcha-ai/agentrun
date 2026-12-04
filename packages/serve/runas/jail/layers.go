@@ -196,62 +196,142 @@ func capThreads(headroom uint64) (string, error) {
 // kernelTasks finds how many tasks the kernel counts against this uid's RLIMIT_NPROC: one less than the lowest soft
 // limit under which one more process starts, found by halving (about 22 forks). /proc can't say: in a container with
 // no user namespace of its own, it shows this pid namespace's tasks, while the kernel counts the uid's in every
-// container (measured: 2 shown, about 14,000 counted). While the soft limit is below the count no new thread can
-// start, so every call here is raw: the Go runtime is never asked for one.
+// container (measured: 2 shown, about 14,000 counted).
+//
+// The halving runs in a child of this process (countInChild), never here. It lowers the soft limit at each step, and
+// RLIMIT_NPROC holds every thread of the process it is set on: here, a thread the Go runtime starts on its own (a GC
+// worker, the hand-off after a preemption) would fail under it and, past the runtime's retries, end the process. The
+// child holds only the thread that forked it, so no thread of the runtime lives there to need starting, and this
+// process's limit never moves.
 func kernelTasks() (uint64, error) {
 	var was rlimit
 	if e := prlimit(nil, &was); e != 0 {
 		return 0, fmt.Errorf("RLIMIT_NPROC: %w", e)
 	}
-	defer prlimit(&was, nil)
-	hi := min(was.max, 1<<22) // the kernel's highest pid_max
-	lo := uint64(1)
+	top := min(was.max, 1<<22) // the kernel's highest pid_max
+	found, err := countInChild(top, was.max)
+	if err != nil {
+		return 0, err
+	}
+	return tasksBesides(found, top, was.max)
+}
+
+// counted is what the count's child found: the lowest soft limit in [1, top] under which it started one more process,
+// and whether one started under it (below top, one always did).
+type counted struct{ lowest, started uint64 }
+
+// tasksBesides turns what the count's child found into the uid's tasks besides that child, or says why there is no
+// count. 0 says the kernel is not holding this uid to RLIMIT_NPROC: a process started under a limit of 1, or under 2
+// with the child alone counted.
+func tasksBesides(found counted, top, max uint64) (uint64, error) {
+	switch {
+	case found.lowest == 0 || found.lowest > top || found.started > 1:
+		return 0, fmt.Errorf("RLIMIT_NPROC: the count answered %d, %d, outside 1..%d", found.lowest, found.started, top)
+	case found.started == 0:
+		return 0, fmt.Errorf("this uid is at its hard RLIMIT_NPROC (%d): no process starts", max)
+	case found.lowest <= 2:
+		return 0, nil
+	}
+	// lowest-1 tasks were counted, the child that counted among them.
+	return found.lowest - 2, nil
+}
+
+// countInChild forks the count's child, reads what it found off a pipe and reaps it. A child that ends without saying
+// all of it, or not with 0, is no count.
+func countInChild(top, max uint64) (counted, error) {
+	var fds [2]int32
+	if _, _, e := syscall.RawSyscall(syscall.SYS_PIPE2, uintptr(unsafe.Pointer(&fds)), syscall.O_CLOEXEC, 0); e != 0 {
+		return counted{}, fmt.Errorf("RLIMIT_NPROC: pipe2: %w", e)
+	}
+	pid, e := forkToCount(top, max, uintptr(fds[1]))
+	syscall.RawSyscall(syscall.SYS_CLOSE, uintptr(fds[1]), 0, 0)
+	defer syscall.RawSyscall(syscall.SYS_CLOSE, uintptr(fds[0]), 0, 0)
+	if e != 0 {
+		return counted{}, fmt.Errorf("RLIMIT_NPROC: starting the count: %w", e)
+	}
+	var found counted
+	got, _, re := syscall.RawSyscall(syscall.SYS_READ, uintptr(fds[0]), uintptr(unsafe.Pointer(&found)), unsafe.Sizeof(found))
+	var status int32
+	syscall.RawSyscall6(syscall.SYS_WAIT4, pid, uintptr(unsafe.Pointer(&status)), 0, 0, 0, 0)
+	if re != 0 || got != unsafe.Sizeof(found) || status != 0 {
+		return counted{}, fmt.Errorf("RLIMIT_NPROC: the count ended with no answer (%d bytes, %v, status %#x)", got, re, status)
+	}
+	return found, nil
+}
+
+// forkToCount forks the count's child and returns its pid. The child is this thread alone: it runs nothing but the
+// nosplit functions below and raw calls (no stack check, so no preemption and no scheduler; no allocation), with every
+// signal blocked. It halves for the lowest soft limit under which it starts one more process, writes what it found to
+// `out`, and leaves.
+//
+//go:nosplit
+func forkToCount(top, max uint64, out uintptr) (uintptr, syscall.Errno) {
+	pid, _, e := syscall.RawSyscall6(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0)
+	if e != 0 || pid != 0 {
+		return pid, e
+	}
+	all := ^uint64(0)
+	syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, sigSetmask, uintptr(unsafe.Pointer(&all)), 0, 8, 0, 0)
+	found := counted{lowest: halve(top, max)}
+	if found.lowest < top || startsUnder(found.lowest, max) {
+		found.started = 1
+	}
+	syscall.RawSyscall(syscall.SYS_WRITE, out, uintptr(unsafe.Pointer(&found)), unsafe.Sizeof(found))
+	syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
+	return 0, 0
+}
+
+// halve finds the lowest soft limit in [1, top] under which this process starts one more (top where none below does).
+//
+//go:nosplit
+func halve(top, max uint64) uint64 {
+	lo, hi := uint64(1), top
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		if forksUnder(mid, was.max) {
+		if startsUnder(mid, max) {
 			hi = mid
 		} else {
 			lo = mid + 1
 		}
 	}
-	// At the top, no limit the hard one allows lets a process start. Anywhere below it, the boundary found is the count,
-	// give or take what the uid's other tasks did during the search.
-	if lo == min(was.max, 1<<22) && !forksUnder(lo, was.max) {
-		return 0, fmt.Errorf("this uid is at its hard RLIMIT_NPROC (%d): no process starts", was.max)
-	}
-	return lo - 1, nil
+	return lo
 }
+
+// startsUnder sets this process's soft RLIMIT_NPROC to `limit` and reports whether a process starts under it: one that
+// leaves at once by exit_group, with no signal at its end. Only the count's child calls it, and the tests, from a child
+// of their own: in the jail itself a lowered limit is the hazard kernelTasks keeps out.
+//
+//go:nosplit
+func startsUnder(limit, max uint64) bool {
+	lim := rlimit{limit, max}
+	if _, _, e := syscall.RawSyscall6(nrPrlimit64, 0, rlimitNproc, uintptr(unsafe.Pointer(&lim)), 0, 0, 0); e != 0 {
+		return false
+	}
+	pid, _, e := syscall.RawSyscall6(syscall.SYS_CLONE, 0, 0, 0, 0, 0, 0)
+	if e != 0 {
+		return false
+	}
+	if pid == 0 {
+		syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
+	}
+	var status int32
+	syscall.RawSyscall6(syscall.SYS_WAIT4, pid, uintptr(unsafe.Pointer(&status)), waitAll, 0, 0, 0)
+	return true
+}
+
+const (
+	sigSetmask = 2          // SIG_SETMASK
+	waitAll    = 0x40000000 // __WALL: wait4 for a child whose end sends no signal
+)
+
+// nrPrlimit64 is resolved before any fork: the count's child makes no map lookup.
+var nrPrlimit64 = sysno("prlimit64")
 
 type rlimit struct{ cur, max uint64 }
 
 func prlimit(set, old *rlimit) syscall.Errno {
-	_, _, e := syscall.RawSyscall6(sysno("prlimit64"), 0, rlimitNproc, uintptr(unsafe.Pointer(set)), uintptr(unsafe.Pointer(old)), 0, 0)
+	_, _, e := syscall.RawSyscall6(nrPrlimit64, 0, rlimitNproc, uintptr(unsafe.Pointer(set)), uintptr(unsafe.Pointer(old)), 0, 0)
 	return e
-}
-
-// forksUnder reports whether a process starts under a soft RLIMIT_NPROC of `limit`.
-func forksUnder(limit, max uint64) bool {
-	if e := prlimit(&rlimit{limit, max}, nil); e != 0 {
-		return false
-	}
-	pid, e := forkAndExit()
-	if e != 0 {
-		return false
-	}
-	var status int32
-	syscall.RawSyscall6(syscall.SYS_WAIT4, pid, uintptr(unsafe.Pointer(&status)), 0, 0, 0, 0)
-	return true
-}
-
-// forkAndExit starts a process that leaves at once, by exit_group alone, before running any Go.
-//
-//go:nosplit
-func forkAndExit() (uintptr, syscall.Errno) {
-	pid, _, e := syscall.RawSyscall6(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0)
-	if e == 0 && pid == 0 {
-		syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
-	}
-	return pid, e
 }
 
 // newSession makes the child a session and process-group leader, so its caller ends it and anything it left by
