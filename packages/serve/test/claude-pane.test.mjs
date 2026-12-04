@@ -20,6 +20,7 @@ import { realProcesses } from "./workspace-fake-processes.mjs";
 const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA } = await import("../dist/runner/claude-attach.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { boxCwdOf } = await import("../dist/runner/pane-sh.js");
+const { signalJailed } = await import("../dist/runner/pane-jail.js");
 const { CLAUDE_CLI, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 
@@ -94,6 +95,9 @@ function script() {
 
 // Set by the test below: whether an @ path to a runner's file (outside the CLI's folder) reached the model.
 let atPathLeaked;
+// A key of the runner's own (this test plays the runner): never in the CLI's environment, never readable through /proc.
+const RUNNER_ENV_MARKER = "RUNNER-ENV-5c1e";
+process.env.AGENTRUN_TEST_RUNNER_ONLY = RUNNER_ENV_MARKER;
 
 test("the pinned Claude Code runs whole under the terminal host: a person's prompt reaches it, its Bash runs in the sandbox and its read through the sandbox MCP server, its requests through the run's proxy, and a new terminal goes on with the conversation", { skip, timeout: 240_000 }, async (t) => {
   const root = scratch(t, "claude-pane-box");
@@ -184,19 +188,22 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.equal(conversations.length, 1, "one conversation, under the pane's working directory");
   const id = conversations[0].slice(0, -".jsonl".length);
 
-  // A person's `!` line runs in the sandbox. An @ path is Claude Code's own read of a runner's file (the todo test below).
+  // A person's `!` line runs in the sandbox. An @ path is Claude Code's own read of a runner's file (the last test).
   const typed = async (text, done) => {
     for (const ch of text) term.type(ch);
     await new Promise((resolve) => setTimeout(resolve, 1500));
     term.type("\r");
-    await until(done, `${text} handled`, 60_000);
+    await until(done, `${text} handled`, 60_000).catch((error) => {
+      throw new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-2500))}\nlog: ${lines.slice(-20).join("\n")}`);
+    });
   };
   await typed("!echo BANG > bang.txt", () => existsSync(join(root, "bang.txt")) && readFileSync(join(root, "bang.txt"), "utf8") === "BANG\n");
   assert.equal(readFileSync(join(root, "bang.txt"), "utf8"), "BANG\n", "a ! line ran in the sandbox");
   assert.ok(!existsSync(join(cwd, "bang.txt")), "and not on the runner");
   writeFileSync(join(base, "runner-only.txt"), "RUNNER-ONLY-7f3a\n");
   await typed(`@${join(base, "runner-only.txt")} what does it say`, () => JSON.stringify(model.requests).includes("what does it say"));
-  atPathLeaked = JSON.stringify(model.requests).includes("RUNNER-ONLY-7f3a");
+  await typed(`@/proc/${process.pid}/environ what does it say`, () => JSON.stringify(model.requests).includes("environ what does it say"));
+  atPathLeaked = { file: JSON.stringify(model.requests).includes("RUNNER-ONLY-7f3a"), env: JSON.stringify(model.requests).includes(RUNNER_ENV_MARKER) };
 
   // Ctrl-] leaves; the CLI goes on.
   term.type("\x1d");
@@ -211,7 +218,10 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const attach = async (hello, until_) => {
     const view = person();
     const done = runPtyPane({ url, token: handed[0].token, terminal: view, hello, WebSocketImpl: WebSocket, pingMs: 200 });
-    await until(() => until_(view.written), "the terminal's screen", 60_000);
+    await until(() => until_(view.written), "the terminal's screen", 60_000).catch((error) => {
+      const clis = session.host.terminals().map((one) => { const all = argsOf(one.pid); return all.slice(all.indexOf("--") + 1).slice(-6).join(" "); });
+      throw new Error(`${error.message}\nclis: ${JSON.stringify(clis)}\nconversations: ${JSON.stringify(readdirSync(folder))}\nscreen: ${JSON.stringify(view.written.slice(-2500))}\nlog: ${lines.slice(-20).join("\n")}`);
+    });
     view.type("\x1d");
     assert.equal((await done).left, "escape");
     return view;
@@ -226,7 +236,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
 
   // Every CLI ended (a person's /exit, the pane parked): the next terminal with none named goes on with the conversation
   // the person had, the last that grew, and shows it.
-  for (const view of two) process.kill(view.pid, "SIGTERM");
+  // Each CLI ends as on its own: TERM to it, in its jail (bubblewrap, signalled, would kill it).
+  for (const view of two) assert.ok(signalJailed(view.pid, "SIGTERM"), "a terminal's CLI runs in its jail");
   await until(() => session.host.terminals().length === 0, "the CLIs' end", 30_000);
   await attach({}, (text) => text.includes("ALL-DONE"));
   const [third] = session.host.terminals();
@@ -239,10 +250,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
 });
 
-// KNOWN GAP: Claude Code reads an @ path itself, on the runner, as the runner's user, and sends the file to the model.
-// Its permission rules cannot deny it without denying its Bash's own paths (a deny of every absolute path blocks
-// `cat made.txt`). Closed only by running the CLI where the runner's files are not (its own user, or a sandbox of the
-// runner's own).
-test("an @ path to a runner's file in a prompt never reaches the model", { skip, todo: "the CLI runs as the runner's user: needs it isolated from the runner's files" }, () => {
-  assert.equal(atPathLeaked, false);
+// Claude Code reads an @ path itself, and sends the file to the model. Its permission rules can't deny that without
+// denying its Bash's own paths, so the CLI runs in its jail (pane-jail.ts), where the runner's files and /proc are not.
+test("an @ path to a runner's file, or to the runner's /proc, never brings the runner's text to the model", { skip }, () => {
+  assert.deepEqual(atPathLeaked, { file: false, env: false });
 });

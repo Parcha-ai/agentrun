@@ -686,6 +686,37 @@ jobs:
           'seal-file=sh packages/serve/docker/image-custody.sh --seal-file agentrun-custody:ci'
           'two=sh packages/serve/docker/image-custody.sh --two agentrun-custody:ci'
 
+  pane-jail:
+    # The jail a pane's CLI runs in (runner/pane-jail.ts), inside the server's image (packages/serve/docker/pane-jail-check.sh):
+    # the image built from this checkout, then the shared jail test run in it as the server's user, under Docker's settings
+    # from its defaults to the loosest the check tries. Under each, the jail starts and holds (neither the runner's file
+    # marker nor its environment marker reaches the jailed program, the runner's /proc is not the jail's, the jail's
+    # environment is the driver's allowlist alone), or every pane is refused with pane_isolation_unavailable; the loosest
+    # must start. The log names the least the jail starts under. It runs when image-custody does. Outside the verify
+    # matrix: it needs a Docker daemon, not both Node versions.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit and its first parent, the base branch's tip: their diff is what a pull request changes.
+          fetch-depth: 2
+      - name: Does this change reach the server, its runner, its launcher or its image?
+        id: paths
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: packages/serve/ .github/workflows/ci.yml
+          what: server, runner, launcher or image
+      - name: Docker on its classic image store
+        if: steps.paths.outputs.run == 'true'
+        run: sh scripts/ci-docker-classic-store.sh
+      - name: The image
+        if: steps.paths.outputs.run == 'true'
+        run: docker build -f packages/serve/docker/Dockerfile -t agentrun-pane-jail:ci .
+      - name: A pane's jail in the image
+        if: steps.paths.outputs.run == 'true'
+        run: sh packages/serve/docker/pane-jail-check.sh agentrun-pane-jail:ci
+
   real-chrome:
     # @parcha/pi-browser's suites that drive a real local Chrome (the local Chrome provider, the cdp provider, Stagehand's
     # driver and its trace-export seal). They are not part of the verify matrix: they need one pinned browser, not both Node versions.

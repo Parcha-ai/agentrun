@@ -31,6 +31,7 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { startCodexFront } from "./codex-front.js";
+import { jailed, signalJailed } from "./pane-jail.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
 export const BOX_CWD = "/workspace";
@@ -567,15 +568,16 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // Port 0: app-server says the port it took ("listening on ws://<bind>:<port>"). On loopback alone: the front
     // (codex-front.ts) is what the server reaches.
     const bind = opts.live?.bind ?? "127.0.0.1";
-    const app: ChildProcess = spawn(binary, ["app-server", "--listen", "ws://127.0.0.1:0", "--ws-auth", "capability-token", "--ws-token-file", tokenFile], {
-      cwd: opts.dir,
-      env: { PATH: opts.path ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: home, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    // In its jail (pane-jail.ts): it writes its home alone and reads its folder (the token file).
+    const jail = jailed(
+      { file: binary, args: ["app-server", "--listen", "ws://127.0.0.1:0", "--ws-auth", "capability-token", "--ws-token-file", tokenFile], cwd: opts.dir, env: { PATH: opts.path ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: home, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" } },
+      { read: [opts.dir], write: [home] },
+    );
+    const app: ChildProcess = spawn(jail.file, [...jail.args], { cwd: jail.cwd, env: { ...jail.env }, stdio: ["ignore", "pipe", "pipe"] });
     stops.push(async () => {
       if (app.exitCode !== null || app.signalCode !== null) return;
       const gone = new Promise<void>((resolve) => app.once("exit", () => resolve()));
-      app.kill("SIGTERM");
+      if (!signalJailed(app.pid, "SIGTERM")) app.kill("SIGTERM");
       const late = setTimeout(() => app.kill("SIGKILL"), 3_000);
       await gone;
       clearTimeout(late);

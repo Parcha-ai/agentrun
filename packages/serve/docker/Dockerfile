@@ -309,10 +309,14 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # run's Docker box is a container beside this one.
 # ca-certificates: git's HTTPS (a run's pull request checkout, runner/pr-checkout.ts) trusts nothing without them, and the
 # slim base purges them. libcap2-bin: setcap gives the run helper its capabilities below, and getcap checks them.
+# bubblewrap: the jail a pane's CLI runs in (runner/pane-jail.ts), started by the server's user in an unprivileged user
+# namespace. Debian's is not setuid, and the build fails if it were: the jail takes no privilege the server's user lacks.
+# A container that doesn't let that user make a user namespace refuses every pane (packages/serve/README.md, "Panes").
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin bubblewrap >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
+ && [ "$(command -v bwrap)" = /usr/bin/bwrap ] && [ ! -u /usr/bin/bwrap ] && [ -z "$(getcap /usr/bin/bwrap)" ] \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }

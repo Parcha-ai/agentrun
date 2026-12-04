@@ -41,6 +41,7 @@ import { PI_CLI } from "../attach-clis.js";
 import { sessionModel, type SessionLike } from "../port-models.js";
 import { type AttachTouch, BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
+import { jailed, signalJailed } from "./pane-jail.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
 import { bearerIs, startPaneBridge } from "./pane-bridge.js";
 
@@ -216,21 +217,26 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // in it again, refusing one that is gone (a claim's own folder is, at the next claim, or on another runner). No tool
     // of pi's runs here, and nothing pi would read from it loads (above); the model is told /workspace
     // (pi-pane-extension.ts).
-    const pi: ChildProcess = spawn(process.execPath, args, {
-      cwd: "/",
-      env: {
-        PATH: opts.path ?? "/usr/bin:/bin", HOME: work, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
-        [keyEnv]: proxyKey, ...bridge.env,
-        ...(opts.mcp ? { [mcpTokenEnv]: opts.mcp.token } : {}),
+    // In its jail (pane-jail.ts): it writes its home and its agent folder alone, and reads its folder (the instructions,
+    // the bridge's token); pi and its extension are the server's code, which every jail shows.
+    const jail = jailed(
+      {
+        file: process.execPath, args, cwd: "/",
+        env: {
+          PATH: opts.path ?? "/usr/bin:/bin", HOME: work, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
+          [keyEnv]: proxyKey, ...bridge.env,
+          ...(opts.mcp ? { [mcpTokenEnv]: opts.mcp.token } : {}),
+        },
       },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+      { read: [opts.dir], write: [work, opts.agentDir] },
+    );
+    const pi: ChildProcess = spawn(jail.file, [...jail.args], { cwd: jail.cwd, env: { ...jail.env }, stdio: ["pipe", "pipe", "pipe"] });
     stops.push(async () => {
       if (pi.exitCode !== null || pi.signalCode !== null) return;
       const gone = new Promise<void>((resolve) => pi.once("exit", () => resolve()));
       // pi's RPC mode ends when its input does; TERM, then KILL, if it doesn't.
       pi.stdin?.end();
-      const term = setTimeout(() => pi.kill("SIGTERM"), 3_000);
+      const term = setTimeout(() => signalJailed(pi.pid, "SIGTERM") || pi.kill("SIGTERM"), 3_000);
       const kill = setTimeout(() => pi.kill("SIGKILL"), 6_000);
       await gone;
       clearTimeout(term);

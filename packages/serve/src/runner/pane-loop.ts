@@ -45,6 +45,7 @@ import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from 
 import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { PaneActivity } from "./pane-activity.js";
+import { PaneJailUnavailable, paneJailReady } from "./pane-jail.js";
 import { PANE_STATE, PANE_STATE_BUDGET, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
 import { PtyEvents } from "./pty-events.js";
@@ -153,6 +154,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let mirror: (() => Promise<void>) | undefined;
           let paneMcp: PaneMcp | undefined;
           try {
+            // Every pane's CLI runs in a jail of its own (pane-jail.ts): a runner where none starts refuses the pane first.
+            await paneJailReady();
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             await rm(home, { recursive: true, force: true });
             const sessionHome = join(home, driver.home);
@@ -431,7 +434,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               return { state: "stopped" as const };
             }
             await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
-            return { state: "failed" as const, error: { code: "pane_failed", message } };
+            return { state: "failed" as const, error: { code: error instanceof PaneJailUnavailable ? error.code : "pane_failed", message } };
           } finally {
             // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.

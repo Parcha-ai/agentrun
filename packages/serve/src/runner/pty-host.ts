@@ -36,6 +36,7 @@ import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
+import { signalJailed } from "./pane-jail.js";
 import type { PtyEventSource } from "./pty-events.js";
 
 /** The wire's version, said in `hello` and `ready`. */
@@ -244,9 +245,11 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     return t;
   };
 
-  /** A terminal's CLI and everything it started: each terminal is a session of its own (node-pty's setsid), its CLI the
-   *  leader of its process group, so the group is signalled (a CLI's shells and tools with it), else the CLI alone. */
+  /** A terminal's CLI and everything it started: a jailed CLI's processes in its jail (pane-jail.ts), so a TERM lets it
+   *  end as it would; else, each terminal a session of its own (node-pty's setsid), its CLI the leader of its process
+   *  group, the group (a CLI's shells and tools with it), else the CLI alone. */
   const signal = (t: Terminal, name: "SIGTERM" | "SIGKILL") => {
+    if (name === "SIGTERM" && signalJailed(t.proc.pid, name)) return;
     try {
       process.kill(-t.proc.pid, name);
     } catch {

@@ -691,6 +691,42 @@ a setting; and a run already queued ends `failed` with error code `runner_refuse
 A server with `--no-runner` and no runner started yet refuses nothing: runs queue for the runner to come. Once a runner
 that can claim is there, the refusal is gone.
 
+## Panes
+
+EXPERIMENTAL, behind `AGENTRUN_EXPERIMENTAL_CODEX_TUI=1`. A pane runs a coding CLI (Codex's app-server, pi, Claude Code,
+agy) as a program on the runner, with its agent's tools in the run's sandbox. A CLI reads files through its own features
+as well as its tools: Claude Code's `@/path` mention, for one, sends the named file's text to the model. Run as the
+runner's user, such a read would reach whatever the runner can: other runs' folders, the data directory, and
+`/proc/<runner pid>/environ`, which holds the runner's keys.
+
+So every pane's CLI runs in a jail of its own, made by [bubblewrap](https://github.com/containers/bubblewrap) as the
+runner's own user, in an unprivileged user namespace:
+
+- its filesystem is a fresh root: `/usr` and the `/etc` files a program needs to resolve names and check certificates,
+  read-only; the CLI's install and the server's code, read-only; and the pane's own folders (the CLI's home, its working
+  folder), writable. Nothing else of the runner's is there;
+- `/proc` is the jail's own: the CLI sees its own processes and never the runner's;
+- its environment is the one the pane's driver builds, an allowlist; no variable of the runner's is passed;
+- every mount is `nosuid`, and the jail has a host name of its own.
+
+The network is still the runner's: the CLI reaches its model proxy, the tool bridge and its MCP servers on the runner's
+loopback, each behind a token of its own, and it can reach whatever else the runner's network reaches. On a cloud host
+that includes the instance metadata endpoint (`169.254.169.254`, `metadata.google.internal`), which serves the host's
+cloud credentials. Network isolation for the jail is a tracked follow-up; until then, run panes on a runner whose network
+reaches no credential you wouldn't hand the CLI.
+
+There is no switch to turn the jail off. Where it can't start, every pane is refused with error code
+`pane_isolation_unavailable` and bubblewrap's own words, and no pane CLI runs. The runner needs:
+
+- `bwrap` on `PATH`, not setuid. The server's image has Debian's.
+- Unprivileged user namespaces: `user.max_user_namespaces` above 0, `kernel.unprivileged_userns_clone=1` on a kernel that
+  has that switch, and on an Ubuntu host from 23.10 on either `kernel.apparmor_restrict_unprivileged_userns=0` or an
+  AppArmor profile that lets `bwrap` make one.
+- In a container, a runtime that lets the container's user call `unshare` for a user namespace (Docker's default seccomp
+  profile doesn't), mount inside it (Docker's default AppArmor profile doesn't), and mount a fresh `/proc` (a `/proc`
+  with paths masked over it, as Docker masks them, refuses one). CI's `pane-jail` job runs the jail test in the server's
+  image under Docker's defaults and then each of those looser in turn, and names the least the jail starts under.
+
 ## The disk, and earlier data directories
 
 The data directory has two parts. Its own files, the control plane, hold the agent store (`DIR/store.sqlite`, where

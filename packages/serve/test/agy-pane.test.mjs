@@ -7,7 +7,7 @@
 // AGENTRUN_AGY_REQUIRE_BINARY=1 fails instead), the model is a scripted Gemini API on loopback, and the sandbox the stand-in
 // whose process calls run on this machine over a folder bound at /workspace. Nothing leaves this machine.
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,12 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
+// The runner's own (this test plays the runner): a file outside the pane and a key in its environment.
+const RUNNER_FILE_MARKER = "RUNNER-FILE-a9d2";
+const RUNNER_ENV_MARKER = "RUNNER-ENV-a9d2";
+process.env.AGENTRUN_TEST_RUNNER_ONLY = RUNNER_ENV_MARKER;
+
+const { signalJailed } = await import("../dist/runner/pane-jail.js");
 const { startAgyAttach, agyAgentFile, agyMcpConfig, agyResumeArgs, AGY_MCP_CONFIG, AGY_PANE_AGENT } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
@@ -104,7 +110,7 @@ async function fakeGemini(t) {
     const tools = (json.tools ?? []).flatMap((tool) => (tool.functionDeclarations ?? []).map((d) => d.name));
     const responses = (json.contents ?? []).flatMap((c) => c.parts ?? []).filter((p) => p.functionResponse).map((p) => p.functionResponse);
     const text = JSON.stringify(json.contents ?? []);
-    requests.push({ path: req.url, tools, responses, key: req.headers["x-goog-api-key"] ?? req.headers.authorization ?? null, toolConfig: json.toolConfig });
+    requests.push({ path: req.url, method: req.method, agent: req.headers["user-agent"] ?? null, body: body.slice(0, 300), tools, responses, key: req.headers["x-goog-api-key"] ?? req.headers.authorization ?? null, toolConfig: json.toolConfig });
     let part;
     if (!tools.length) part = { text: text.includes("safety and security rater") ? JSON.stringify({ reason: "", severity: 0, confidence: 9 }) : "Pane title" };
     else if (!text.includes("RUN-IT")) part = { text: "Hello from the pane." };
@@ -195,8 +201,12 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   assert.ok(turns.length >= 3, JSON.stringify(model.requests));
   const offered = [...new Set(turns.flatMap((r) => r.tools))].sort();
   assert.deepEqual(offered, ["mcp_sandbox_bash", "mcp_sandbox_edit", "mcp_sandbox_read", "mcp_sandbox_write"], "its tools: the sandbox's alone, none of agy's own");
-  assert.ok(model.requests.every((r) => r.path.startsWith(`/v1beta/models/${MODEL}:`)), `every request on the run's model: ${JSON.stringify(model.requests.map((r) => r.path))}`);
-  assert.ok(model.requests.every((r) => r.key === "Bearer provider-key"), "the provider's credential, sent by the proxy");
+  // agy's requests on a model path are the run's model's, through the proxy. agy sometimes also sends a bare GET / to a
+  // service on the runner's loopback (here the stand-in provider): its network is the runner's (the pane jail shares it),
+  // and the proxy refuses anything off its table, so that GET never came through it. It must carry no key.
+  const off = model.requests.filter((r) => !r.path.startsWith(`/v1beta/models/${MODEL}:`));
+  assert.ok(off.every((r) => r.method === "GET" && r.path === "/" && r.body === "" && r.key === null), `every request on the run's model, else a bare GET with no key: ${JSON.stringify(off.map((r) => [r.method, r.path, r.agent, r.key ? "a key" : null, r.body]))}`);
+  assert.ok(model.requests.filter((r) => !off.includes(r)).every((r) => r.key === "Bearer provider-key"), "the provider's credential, sent by the proxy, on each of the run's model requests");
   const last = turns.at(-1);
   assert.equal(last.responses.length, 2, "two tool results in the conversation: bash's and the read's");
   assert.match(JSON.stringify(last.responses[0]), new RegExp(`from-box\\\\n${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), "the command's output, and the sandbox's /workspace its working directory");
@@ -225,6 +235,20 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   await until(() => journal.some((e) => e.kind === "agentrun.call.end" && e.data.callId.startsWith("bridge-shell-")), "the shell call's end", 10_000);
   assert.ok(journal.some((e) => e.kind === "agentrun.call.start" && e.data.tool === "shell" && e.data.input.command.includes("echo BANG")), JSON.stringify(journal).slice(-1500));
 
+  // An @ path is agy's own read: to a runner's file, or to the runner's /proc, it finds nothing of the runner's (its jail).
+  // agy sends no prompt whose @ file it can't find, so the line on its screen is the proof it was taken, and the requests
+  // in the seconds after it are what it sent.
+  writeFileSync(join(base, "runner-only.txt"), `${RUNNER_FILE_MARKER}\n`);
+  for (const line of [`@${join(base, "runner-only.txt")} what does it say`, `@/proc/${process.pid}/environ what does it say`]) {
+    for (const ch of line) term.type(ch);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    term.type("\r");
+    await until(() => term.written.includes(line.slice(-20)), `${line} on agy's screen`, 30_000).catch((error) => { throw fail(error); });
+    await new Promise((resolve) => setTimeout(resolve, 4_000));
+  }
+  const sent = JSON.stringify(model.requests);
+  assert.deepEqual({ file: sent.includes(RUNNER_FILE_MARKER), env: sent.includes(RUNNER_ENV_MARKER) }, { file: false, env: false }, "nothing of the runner's reached the model");
+
   const conversations = () => readdirSync(join(home, ".gemini", "antigravity-cli", "conversations")).filter((name) => name.endsWith(".db"));
   assert.equal(conversations().length, 1);
   const id = conversations()[0].slice(0, -".db".length);
@@ -233,14 +257,19 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   term.type("\x1d");
   assert.equal((await attached).left, "escape");
   assert.equal(session.host.terminals().length, 1);
-  const argsOf = (pid) => readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+  // A terminal's process is its jail's (bubblewrap): the CLI's own command line follows bubblewrap's `--`.
+  const argsOf = (pid) => {
+    const all = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+    const at = all.indexOf("--");
+    return at < 0 ? all : all.slice(at + 1);
+  };
   const first = session.host.terminals()[0];
   assert.deepEqual(argsOf(first.pid).slice(1, 5), ["--agent", "pane", "--model", `${MODEL}-high`]);
   assert.ok(!argsOf(first.pid).includes("--conversation"), "a new conversation: none yet to go on with");
 
   // Every CLI ended: the next terminal with none named goes on with the last conversation (agy's own last in the run's
   // working directory, named), and shows it.
-  process.kill(first.pid, "SIGTERM");
+  assert.ok(signalJailed(first.pid, "SIGTERM"), "a terminal's CLI runs in its jail");
   await until(() => session.host.terminals().length === 0, "the CLI's end", 30_000);
   const view = person();
   const again = runPtyPane({ url, token: handed[0].token, terminal: view, hello: {}, WebSocketImpl: WebSocket, pingMs: 200 });

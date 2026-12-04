@@ -25,6 +25,7 @@ import type { AttachCli } from "../attach-clis.js";
 import { type AttachTouch, BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
+import { jailed } from "./pane-jail.js";
 import { SANDBOX_MCP_NAME } from "./pane-mcp.js";
 import { PtyEvents } from "./pty-events.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
@@ -179,7 +180,13 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     // The sandbox's shell: one program the CLI runs as a shell, its commands sent to the bridge.
     const shell = join(opts.dir, "pane-sh");
     await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o700 });
-    const program = await opts.configure({ bridge, shell, sandbox: { name: SANDBOX_MCP, url: files.url, token: files.token, tools: files.tools }, proxy: { url: proxy.url, key } });
+    const configured = await opts.configure({ bridge, shell, sandbox: { name: SANDBOX_MCP, url: files.url, token: files.token, tools: files.tools }, proxy: { url: proxy.url, key } });
+    // Each terminal's CLI in its jail (pane-jail.ts): it writes its home and its working folder alone, and reads the
+    // pane's folder (its settings, the shell above, the bridge's token).
+    const program = async (ask: PtyAsk): Promise<PtyProgram> => {
+      const cli = await configured(ask);
+      return jailed(cli, { read: [opts.dir], write: [...(cli.env.HOME ? [cli.env.HOME] : []), cli.cwd] });
+    };
     const host = await startPtyHost({
       program,
       ...(opts.live ? { bind: opts.live.bind } : {}),
