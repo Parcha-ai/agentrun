@@ -67,6 +67,12 @@ export interface RunCapOptions {
   /** Whether a provider's charges are billed off the run's model key (BeforeRequestOptions.offModelKey): left out of the
    *  key's spend and holds. Undefined: every charge counts against it. */
   offModelKey?(provider: string): boolean;
+  /** Whether a raise by its host grows the run's model key too (BeforeRequestOptions.keyGrows): a request the key cannot
+   *  hold then parks the run for room. Undefined: refused for good. */
+  keyGrows?(): boolean;
+  /** How the run's model requests are priced (BeforeRequestOptions.capPricing): "expected", the input expected read
+   *  from the cache at the cache-read rate. Absent: the worst case. */
+  readonly capPricing?: "expected";
   /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
    *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
   absorbs?(provider: string): boolean;
@@ -147,7 +153,7 @@ export function runCap(options: RunCapOptions): RunCap {
   // model it is admitted at (`deciding`) or, with no cap, by none. The run's reader may answer the run's model for any
   // id (a CLI session's one model), which would mark an uncapped decision the plan's or a free model's: $0 to the run
   // whatever its provider charged, or a known $0 for one whose charge was lost.
-  const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)) };
+  const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)), ...(options.capPricing ? { capPricing: options.capPricing } : {}) };
   const rule = beforeRequestOf({
     capUsd: options.capUsd,
     ...pricing,
@@ -158,6 +164,7 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.absorbs ? { absorbs: options.absorbs } : {}),
     ...(options.modelKeyUsd ? { modelKeyUsd: options.modelKeyUsd } : {}),
     ...(options.offModelKey ? { offModelKey: options.offModelKey } : {}),
+    ...(options.keyGrows ? { keyGrows: options.keyGrows } : {}),
   });
   /** Whether the run's charges are told apart by provider: on a run with allowances, with providers the host absorbs, or
    *  with providers billed off its model key (offModelKey), whose spend and holds the key's check leaves out by name. */

@@ -1930,6 +1930,8 @@ test("a tar.pull ended before its first read, or the connection closed while its
 test("connect to a machine the vendor reads as gone (past its deadline or released, still being deleted) answers gone, not refused; releasing it again stays ok", async () => {
 	const { provider, fake } = setup();
 	const ref = made(await create(provider));
+	// The first connect takes create's own connection (hosted-first-connect.test.mjs); the one after reads the machine.
+	await made(await provider.connect(ref)).close();
 	only(fake).state = "gone";
 	const connected = await provider.connect(ref);
 	assert.equal(connected.error?.code, "gone");
@@ -3151,6 +3153,8 @@ test("the adapter reads AbortError and TimeoutError by name; a host with no erro
 	for (const [name, code] of [["TimeoutError", "timeout"], ["AbortError", "aborted"], ["Whatever", "vendor"]]) {
 		const { provider, fake } = setup();
 		const ref = made(await create(provider));
+		// The first connect takes create's own connection (hosted-first-connect.test.mjs); the one after reads the machine.
+		await made(await provider.connect(ref)).close();
 		delete fake.host.errorCode;
 		fake.host.get = async () => {
 			throw Object.assign(new Error("boom"), { name });

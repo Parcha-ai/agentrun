@@ -18,6 +18,7 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { runUsageOverStore } = await import("../dist/run-usage.js");
 after(closeOpenSessions);
 
 const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -61,8 +62,8 @@ function holdingOrigin() {
 }
 
 /** A pi run on a model priced at `cost` (its route's rates, $ per million tokens), cancelled once its answer streams: its
- *  row once it rests, its view and its usage row. */
-async function cancelledRun(t, cost) {
+ *  row once it rests, its view and its usage row. `maxCostUsd`: the run's cap, from its launch (none by default). */
+async function cancelledRun(t, cost, { maxCostUsd } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-pi-cancel-cost-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -74,7 +75,7 @@ async function cancelledRun(t, cost) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer at length." } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Write a long answer." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Write a long answer." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, ...(maxCostUsd === undefined ? {} : { max_cost_usd: maxCostUsd }) } });
   const origin = holdingOrigin();
   const route = {
     model: "claude-sonnet-5-5", provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => KEY },
@@ -100,7 +101,7 @@ async function cancelledRun(t, cost) {
   }
   const view = await viewOverStore(server, "run-1", { origin: "", serverSecrets: () => [] });
   const rows = await runTimeline(server, "run-1", BACKGROUND_CONTEXT, { settled: true, ended: true });
-  return { row, view, usage: rows.findLast((one) => one.kind === "usage") };
+  return { row, view, usage: rows.findLast((one) => one.kind === "usage"), lines: await runUsageOverStore(server, "run-1") };
 }
 
 test("a pi run cancelled while its answer streams reads its cost unknown, never $0: the cut request is booked at no known cost", { timeout: 60_000 }, async (t) => {
@@ -117,4 +118,18 @@ test("a pi run on a free model cancelled while its answer streams costs a known 
   assert.deepEqual({ usd: view?.cost?.usd, free: view?.cost?.free, unpriced: view?.cost?.unpriced }, { usd: 0, free: true, unpriced: undefined }, `its view's cost: ${JSON.stringify(view?.cost)}`);
   assert.deepEqual({ usd: usage?.usage?.usd, free: usage?.usage?.free }, { usd: 0, free: true }, `its usage row: ${JSON.stringify(usage)}`);
   assert.match(usage.summary, /^Cost: \$0 · free model over 1 model request\b/, usage.summary);
+});
+
+test("a capped pi run cancelled while its answer streams is billed for the cut request: its figure is the run's stored cost and its tokens line on /usage, never unknown", { timeout: 60_000 }, async (t) => {
+  // The request in flight at the cancel was booked for the cap at what streamed (its input, its output so far
+  // and the stop's allowance, at its price, never past its hold), yet read as a cost unknown, so a host that bills a run
+  // by its usage billed it $0. That figure is its cost.
+  const { row, lines } = await cancelledRun(t, { input: 2, output: 10, cacheRead: 0, cacheWrite: 0 }, { maxCostUsd: 5 });
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok(typeof row.costUsd === "number" && row.costUsd > 0, `the run's stored cost is the cut request's figure, above $0: ${row.costUsd}`);
+  const tokens = lines?.lines.filter((line) => line.meter === "tokens") ?? [];
+  assert.equal(tokens.length, 1, `one tokens line: ${JSON.stringify(lines)}`);
+  assert.deepEqual({ usd: tokens[0].usd, unpriced: tokens[0].unpriced, requests: tokens[0].requests, billable: tokens[0].billable }, { usd: row.costUsd, unpriced: undefined, requests: 1, billable: true }, `its tokens line bills it: ${JSON.stringify(tokens[0])}`);
+  assert.equal(lines.total?.usd, row.costUsd, `the usage total: ${JSON.stringify(lines.total)}`);
+  assert.deepEqual({ requests: tokens[0].stopped_requests, usd: tokens[0].stopped_usd }, { requests: 1, usd: row.costUsd }, "the line names the stopped request and its figure");
 });

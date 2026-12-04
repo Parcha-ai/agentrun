@@ -31,8 +31,8 @@ export class ChannelRefused extends Error {
 }
 
 /** A call or an answer past the channel's cap: it fails alone, and the channel goes on. It crosses as itself (registered
- *  on both sides), so a runner can tell a run whose records no longer fit from one that may go on; its message names the
- *  bytes and the cap. */
+ *  on both sides), so a runner can tell a run with a record that cannot cross from one that may go on; its message names
+ *  the bytes and the cap. A paged read is kept within the cap page by page (run-child-host.ts pagedWithin). */
 export class FrameTooLarge extends RangeError {
   override name = "FrameTooLarge";
 }
@@ -160,6 +160,11 @@ export class Channel {
 
   get closed(): boolean {
     return this.#closed !== undefined;
+  }
+
+  /** The most a frame of this channel may hold, in bytes: what a target bounds its answers by (run-child-host.ts pageCapOf). */
+  get maxFrame(): number {
+    return this.#maxFrame;
   }
 
   /** How many functions, objects and signals this side has handed the other and still keeps for it. */

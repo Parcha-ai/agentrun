@@ -108,55 +108,89 @@ export type Breaker = { held(): Search | undefined; read(searched: Searched): Se
 /** What holds a breaker now: the kind of the limit that last held it, and when it may be asked again (Infinity: not in
  *  the breaker's life). */
 export type Holding = { kind: Limit["kind"]; until: number };
+/** A breaker not off: `open` (asked), or `waiting` out a rate limit's wait until `until`. `marked`: a marked rate limit
+ *  (Limit.repeatIsQuota, keyless Exa's) opened a wait with no search answering since; open and marked, that wait has
+ *  passed, so the next marked limit is the count spent. */
+export type BreakerOn = { state: "open"; marked: boolean } | { state: "waiting"; until: number; marked: boolean };
+/** A breaker's state: on (BreakerOn), or `off` until `until` (Infinity: for the breaker's life) by a limit of `kind`,
+ *  with `under` the state it is in once that ends (a wait met while off can outlast it). Each state holds until its
+ *  `until`; at it, it is what it was under (settled). */
+export type BreakerState = BreakerOn | { state: "off"; until: number; kind: Limit["kind"]; under: BreakerOn };
+export const BREAKER_OPEN: BreakerState = Object.freeze({ state: "open", marked: false });
+
+/** `state` at `now`: a wait or an off whose end has come gives way to what it held over. */
+function settled(state: BreakerState, now: number): BreakerState {
+  const on = (one: BreakerOn): BreakerOn => (one.state === "waiting" && one.until <= now ? { state: "open", marked: one.marked } : one);
+  if (state.state !== "off") return on(state);
+  return state.until > now ? { ...state, under: on(state.under) } : on(state.under);
+}
+const onOf = (state: BreakerState): BreakerOn => (state.state === "off" ? state.under : state);
+/** Whether `limit` met at `now` is a marked limit after a marked wait has passed with no search answering since: the
+ *  count is spent, a quota for good. */
+const spent = (state: BreakerState, limit: Limit, now: number): boolean => {
+  const on = onOf(settled(state, now));
+  return limit.kind === "rate" && limit.repeatIsQuota === true && on.state === "open" && on.marked;
+};
+
+/** The state after `met` at `now`: "answered", a search answered (no error), which clears the mark; or a limit. A limit
+ *  that turns it off (offUntil) does so unless an off ending later already holds it, keeping the state under it; a
+ *  spent count (a marked limit past its marked wait) is off for good, a quota; any other opens a wait, never shrinking
+ *  one already open, under the off if one holds. */
+export function next(state: BreakerState, met: Limit | "answered", now: number): BreakerState {
+  const at = settled(state, now);
+  const on = onOf(at);
+  const over = (under: BreakerOn): BreakerState => (at.state === "off" ? { ...at, under } : under);
+  if (met === "answered") return over(on.state === "open" ? { state: "open", marked: false } : { ...on, marked: false });
+  const till = offUntil(met, now);
+  if (till !== undefined) return till <= now || (at.state === "off" && till < at.until) ? at : { state: "off", until: till, kind: met.kind, under: on };
+  if (spent(at, met, now)) return { state: "off", until: Number.POSITIVE_INFINITY, kind: "quota", under: on };
+  const marked = on.marked || (met.kind === "rate" && met.repeatIsQuota === true);
+  const until = Math.max(on.state === "waiting" ? on.until : 0, now + waitOf(met.retryAfter, now));
+  return over(until > now ? { state: "waiting", until, marked } : { state: "open", marked });
+}
+
 /** Of two holds, the one that ends last: a provider held by both may be asked again only when that one ends. */
 const later = (a: Holding | undefined, b: Holding | undefined): Holding | undefined => (!a ? b : !b ? a : b.until > a.until ? b : a);
+/** What holds a breaker in `state` at `now`: its off, its wait (a rate limit's), the later of the two when both. */
+export function holdingOf(state: BreakerState, now: number): Holding | undefined {
+  const at = settled(state, now);
+  const on = onOf(at);
+  const wait = on.state === "waiting" ? { kind: "rate" as const, until: on.until } : undefined;
+  return at.state === "off" ? later({ kind: at.kind, until: at.until }, wait) : wait;
+}
+/** The wait left of a breaker in `state` at `now`, in ms (its off aside). */
+const waitLeft = (state: BreakerState, now: number): number => {
+  const on = onOf(settled(state, now));
+  return on.state === "waiting" ? on.until - now : 0;
+};
 /** `ms` of a wait as searchBusy's seconds: rounded up, at least 1. */
 const busyFor = (ms: number): Search => ({ error: searchBusy(Math.max(1, Math.ceil(ms / 1_000))) });
+/** What web_search says for a breaker in `state` at `now`: SEARCH_UNAVAILABLE while off, searchBusy for the seconds
+ *  left of a wait, nothing while open. */
+export function searchWords(state: BreakerState, now: number): Search | undefined {
+  if (settled(state, now).state === "off") return { error: SEARCH_UNAVAILABLE };
+  const left = waitLeft(state, now);
+  return left > 0 ? busyFor(left) : undefined;
+}
+
 export function searchBreaker(now: () => number = Date.now): Breaker {
-  // Off while the clock is before it.
-  let offTill = 0;
-  let until = 0;
-  // A marked rate limit (keyless Exa's) has opened a wait in this run, with no search succeeding since.
-  let marked = false;
-  // The kind of the limit that turned it off, and of the one that opened its wait.
-  let offKind: Limit["kind"] = "quota";
-  let waitKind: Limit["kind"] = "rate";
-  const off = () => now() < offTill;
-  const held = (): Search | undefined => {
-    if (off()) return { error: SEARCH_UNAVAILABLE };
-    const left = until - now();
-    return left > 0 ? busyFor(left) : undefined;
-  };
+  let state = BREAKER_OPEN;
   return {
-    holding() {
-      return later(off() ? { kind: offKind, until: offTill } : undefined, until > now() ? { kind: waitKind, until } : undefined);
-    },
-    held,
-    off,
-    left: () => Math.max(0, until - now()),
+    holding: () => holdingOf(state, now()),
+    held: () => searchWords(state, now()),
+    off: () => settled(state, now()).state === "off",
+    left: () => Math.max(0, waitLeft(state, now())),
     read({ answer, limit, worded }) {
-      if (!("error" in answer)) marked = false;
-      if (!limit) return answer;
       const at = now();
-      const till = offUntil(limit, at);
+      if (!("error" in answer)) state = next(state, "answered", at);
+      if (!limit) return answer;
+      // A rate limit that turns it off says so in search's words, never the provider's "try again" ones.
+      const offs = limit.kind === "rate" && (offUntil(limit, at) !== undefined || spent(state, limit, at));
+      state = next(state, limit, at);
       // The call that met a limit answers its results if it has any (a merged search's other requests), else what a call
-      // held by it answers (held: SEARCH_UNAVAILABLE, or searchBusy for its wait), never the provider's "answered 429";
-      // a provider's own words for the model (worded) stand, but for a rate limit that turns it off ("try again" words).
-      const heldOr = (words = !worded) => ("error" in answer && words ? (held() ?? answer) : answer);
-      if (till !== undefined) {
-        if (till >= offTill) offKind = limit.kind;
-        offTill = Math.max(offTill, till);
-        return heldOr(limit.kind === "rate" || !worded);
-      }
-      if (limit.kind === "rate" && limit.repeatIsQuota && marked && at >= until) {
-        offTill = Number.POSITIVE_INFINITY;
-        offKind = "quota";
-        return { error: SEARCH_UNAVAILABLE };
-      }
-      if (limit.kind === "rate" && limit.repeatIsQuota) marked = true;
-      until = Math.max(until, at + waitOf(limit.retryAfter, at));
-      waitKind = limit.kind;
-      return heldOr();
+      // held by it answers (searchWords), never the provider's "answered 429"; a provider's own words for the model
+      // (worded) stand, but for a rate limit that turns it off.
+      return "error" in answer && (!worded || offs) ? (searchWords(state, at) ?? answer) : answer;
     },
   };
 }

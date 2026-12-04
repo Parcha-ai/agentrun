@@ -22,9 +22,10 @@ const PRCTL_SYSCALL: Readonly<Record<string, number>> = { x64: 157, arm64: 167 }
 const PR_SET_CHILD_SUBREAPER = 36;
 
 /** The variables perl reads as it starts, before its -e runs: PERL5OPT loads modules and sets switches, PERL5LIB and
- *  PERLLIB put directories ahead of its own. A runner's that set them would break the shim or run code in it, so the shim
- *  gets them under SHIM_ENV_PREFIX's names (subreaperEnv) and gives them back, as they were, to the run's program. */
-export const PERL_STARTUP_ENV: readonly string[] = ["PERL5OPT", "PERL5LIB", "PERLLIB"];
+ *  PERLLIB put directories ahead of its own, and a PERL_UNICODE or PERL_SIGNALS perl can't read ends it (status 25). A
+ *  runner's that set them would break the shim or run code in it, so the shim gets them under SHIM_ENV_PREFIX's names
+ *  (subreaperEnv) and gives them back, as they were, to the run's program. */
+export const PERL_STARTUP_ENV: readonly string[] = ["PERL5OPT", "PERL5LIB", "PERLLIB", "PERL_UNICODE", "PERL_SIGNALS"];
 
 /** Where subreaperEnv keeps a PERL_STARTUP_ENV variable for the shim to give back. */
 export const SHIM_ENV_PREFIX = "AGENTRUN_SHIM_";
@@ -65,25 +66,40 @@ export function subreaperEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** How long the shim's probe may take before it counts as refused. */
 const PROBE_MS = 10_000;
 
-/** Whether `prefix` makes a process its tree's subreaper here: the shim run once in front of /bin/true, with none of perl's
- *  startup variables. A kernel or seccomp policy that refuses prctl ends every run's start under the shim, so a refusal
- *  is told once (its first line of stderr, or how it ended) and its runner starts runs without it. A host that refuses to
- *  start the probe at all (spawn throwing EPERM before any callback) is the same refusal, in the error's words: the
- *  promise never rejects, as each run's start awaits it. */
-export function probeSubreaper(prefix: readonly string[], { env = process.env, run = execFile }: { env?: NodeJS.ProcessEnv; run?: typeof execFile } = {}): Promise<{ readonly ok: true } | { readonly ok: false; readonly why: string }> {
+/** What the probe's shim execs: the runner's own node, as a run's process is, never a program the host may lack. */
+const PROBE_TARGET: readonly string[] = [process.execPath, "-e", "0"];
+
+/** One try of the probe: refused in words, and whether the refusal may pass (a timeout, a spawn the host refused for now). */
+type ProbeTry = { readonly ok: true } | { readonly ok: false; readonly why: string; readonly passing: boolean };
+
+/** Whether `prefix` makes a process its tree's subreaper here: the shim run in front of the runner's own node, with none
+ *  of perl's startup variables. A kernel or seccomp policy that refuses prctl ends every run's start under the shim, so a
+ *  refusal is told once (its first line of stderr, or how it ended) and its runner starts runs without it. A timeout or a
+ *  spawn error (EAGAIN under load, a spawn throwing before any callback) is tried once more first: a runner keeps the
+ *  shim for its whole life on one answer. The first runs' start awaits it, so two timeouts hold them up to 2 * PROBE_MS
+ *  (20 s) on a host that hangs it. The node it starts has none of the runner's NODE_* variables. The promise never
+ *  rejects, as each run's start awaits it. */
+export async function probeSubreaper(prefix: readonly string[], { env = process.env, run = execFile }: { env?: NodeJS.ProcessEnv; run?: typeof execFile } = {}): Promise<{ readonly ok: true } | { readonly ok: false; readonly why: string }> {
   const [program, ...args] = prefix;
   const clean: NodeJS.ProcessEnv = { ...env };
   for (const name of PERL_STARTUP_ENV) delete clean[name];
-  return new Promise((resolve) => {
+  // The probe's node is the shim's target, not what's tried: a NODE_OPTIONS (or other NODE_*) that breaks a fresh node
+  // would read as the shim's refusal and drop the shim for the runner's life.
+  for (const name of Object.keys(clean)) if (name.startsWith("NODE_")) delete clean[name];
+  const once = () => new Promise<ProbeTry>((resolve) => {
     try {
-      run(program!, [...args, "/bin/true"], { env: clean, timeout: PROBE_MS, encoding: "utf8" }, (error, _stdout, stderr) => {
+      run(program!, [...args, ...PROBE_TARGET], { env: clean, timeout: PROBE_MS, encoding: "utf8" }, (error, _stdout, stderr) => {
         if (!error) return resolve({ ok: true });
+        const { code, signal, killed } = error as { code?: unknown; signal?: unknown; killed?: unknown };
         const said = String(stderr ?? "").split("\n").find((line) => line.trim() !== "")?.trim();
-        const how = (error as { code?: unknown; signal?: unknown }).signal ? `signal ${String((error as { signal?: unknown }).signal)}` : `status ${String((error as { code?: unknown }).code)}`;
-        resolve({ ok: false, why: (said ?? how).slice(0, 300) });
+        const how = signal ? `signal ${String(signal)}` : `status ${String(code)}`;
+        resolve({ ok: false, why: (said ?? how).slice(0, 300), passing: killed === true || typeof code === "string" });
       });
     } catch (error) {
-      resolve({ ok: false, why: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+      resolve({ ok: false, why: (error instanceof Error ? error.message : String(error)).slice(0, 300), passing: true });
     }
   });
+  let answer = await once();
+  if (!answer.ok && answer.passing) answer = await once();
+  return answer.ok ? { ok: true } : { ok: false, why: answer.why };
 }

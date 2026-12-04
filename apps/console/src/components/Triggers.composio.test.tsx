@@ -230,12 +230,13 @@ describe("Triggers: from an app (Composio)", () => {
     expect(t.text()).not.toContain("**New commits pushed**");
   });
 
-  it("marks the run's fields its save refuses empty (Agent, Each run is asked, and the cap with no agent default) with *, on every new trigger form", async () => {
+  it("marks the run's fields its save refuses empty (Agent, Each run is asked) with *, and not the optional cost cap, on every new trigger form", async () => {
     // GitHub's form, shown once GitHub is connected, is checked in Triggers.github.test.tsx.
     for (const kind of ["composio", "schedule", "webhook", "feed"] as const) {
       const t = await open(server().v2, { trigger: null, kind } as Parameters<typeof SchedulesPage>[0]["view"]);
       const labels = [...t.host.querySelectorAll("label, span.caps")].map((l) => (l.textContent ?? "").trim());
-      for (const label of ["Agent *", "Each run is asked *", "Cost cap, US dollars a run *"]) expect(labels, `${kind}: ${label}`).toContain(label);
+      for (const label of ["Agent *", "Each run is asked *", "Cost cap, US dollars a run"]) expect(labels, `${kind}: ${label}`).toContain(label);
+      expect(labels, `${kind}: the cost cap is optional`).not.toContain("Cost cap, US dollars a run *");
       act(() => root?.unmount()); document.body.innerHTML = "";
     }
     // Composio's own case: Create with nothing said names the field the * marks.

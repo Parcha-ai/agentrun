@@ -649,13 +649,11 @@ test("startRun refuses a body naming an unknown revision, nothing written", asyn
   assert.equal((await store.runs.list({ agentId: "a1" })).length, 0);
 });
 
-test("a trigger run with no cap and no agent default is refused (every trigger run is capped)", async () => {
+test("a trigger run with no cap and no agent default starts with no cap, as a run started directly does", async () => {
   const store = await freshStore();
-  await assert.rejects(
-    () => startRun(store, startDeps(), entryOf(), { input: { content: "hi" } }, { capped: true }),
-    (e) => e.code === "input_invalid" && /Every run a trigger starts is capped/.test(e.message),
-  );
-  assert.equal((await store.runs.list({ agentId: "a1" })).length, 0);
+  const row = await startRun(store, startDeps(), entryOf(), { input: { content: "hi" } }, { trigger: { id: "t1", firing_key: "f1" }, origin: { key: "f1" } });
+  assert.equal(row.state, "queued");
+  assert.equal(readLaunchBody((await store.runs.launch(row.id)).body).maxCostUsd, undefined);
 });
 
 test("startRun under an origin key starts one run; a retry under the same key gets that run", async () => {

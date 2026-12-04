@@ -117,6 +117,18 @@ export function limitsIssues(body: { readonly limits?: unknown; readonly max_cos
   return [];
 }
 
+/** Each issue of a body's `ceiling_usd` (a run create's, or a raise's, PATCH /runs/{run_id}), against `capUsd`, the cap
+ *  the body leaves the run at (a start's max_cost_usd or what its limits add up to; a raise's raised cap): a number above
+ *  0, beside a cap, and at or above it (within CAP_TOLERANCE). None when the body has none. */
+export function ceilingIssues(body: { readonly ceiling_usd?: unknown }, capUsd: number | undefined): InputIssue[] {
+  const ceiling = body.ceiling_usd;
+  if (ceiling === undefined) return [];
+  if (!(typeof ceiling === "number" && Number.isFinite(ceiling) && ceiling > 0)) return [{ field: "ceiling_usd", reason: "wrong_type", message: "ceiling_usd is a number above 0: how far the run's host may raise its cap" }];
+  if (capUsd === undefined) return [{ field: "ceiling_usd", reason: "not_allowed", message: "ceiling_usd is how far a run's cap may be raised: it is named beside a cap (max_cost_usd or limits).", fix: "Send max_cost_usd too, or remove ceiling_usd." }];
+  if (ceiling < capUsd - CAP_TOLERANCE) return [{ field: "ceiling_usd", reason: "invalid", message: `ceiling_usd is how far the run's cap may be raised, so it is at or above the cap: ${money(ceiling)} is below ${money(capUsd)}.`, fix: `Send ${capUsd} or more, or leave ceiling_usd out.` }];
+  return [];
+}
+
 /** The issue of budgets each finite whose sum is not: kept, that cap would read back as none. */
 const beyondIssue = (at: string): InputIssue => ({ field: at, reason: "invalid", message: `${at} adds up to more than a number holds: a run's budgets add up to its cap, a finite number of dollars`, fix: "Send smaller figures." });
 
@@ -180,11 +192,13 @@ export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly Rais
  *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
  *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
  *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
-export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number | undefined; offModelKey?: (provider: string) => boolean } => {
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number | undefined; offModelKey?: (provider: string) => boolean; keyOf?: (limits: RunLimits) => number } => {
   const allowances = launch.limits?.allowances;
   const keyUsd = offKey && holdsOwnKey && launch.limits ? modelKeyUsdOf(launch.limits, offKey) : undefined;
   // The key's budget leaves out the allowances of providers billed off it, so its spend leaves out their charges too.
-  return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined), offModelKey: (provider: string) => offKey!.has(provider) }) };
+  // `keyOf`: what the key holds under raised budgets, by the same rule, for a raise whose host grew the key with it (one
+  // that names a ceiling, adapter-loop.ts raisedKeyUsd).
+  return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined), offModelKey: (provider: string) => offKey!.has(provider), keyOf: (limits: RunLimits) => modelKeyUsdOf(limits, offKey!) }) };
 };
 
 /** What a run launched with `limits` may spend on model requests: everything but its time budget and the allowances of
@@ -192,7 +206,9 @@ export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offK
  *  and monid, whose calls go out on the server's monid key). A gateway that
  *  hands a run its own key (model_key) budgets that key so (other_usd and the model allowances), so a run on its own key
  *  has its cap judge every model request against this too (the kernel's modelKeyUsd), and size a shared one to it. The
- *  key is minted once, at launch, and a raise moves the cap, never the key, so the launch's figure holds for the run.
+ *  key is minted once, at launch, and a raise moves the cap, never the key, so the launch's figure holds for the run;
+ *  except where a raise names a ceiling (ceiling/1), which says its host raised the key with it, and the key then holds
+ *  what the raised budgets give it by this rule (launchAllowancesOf keyOf, adapter-loop.ts raisedKeyUsd).
  *  A run on the server's own keys has no such budget: launchAllowancesOf reads `holdsOwnKey` at each request (whether
  *  the run still holds the key of its launch, claim-secrets.ts onClaimKey), so a run on the server's keys, or on a key a
  *  message handed it later (that turn's, budgeted apart, none of the earlier spend on it), is judged on the cap alone. */

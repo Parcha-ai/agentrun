@@ -90,10 +90,11 @@ function opened(m, path) {
 /** The file computerd's files.read opens for path in m: the path cleaned (filepath.Clean), then opened. */
 const daemonOpens = (m, path) => (path.startsWith("/") ? opened(m, posix.normalize(path)) : path);
 
-/** A stream an exec'd process writes, read as an async iterable until it ends. */
+/** A stream an exec'd process writes, read as an async iterable until it ends, or fails with an error (fail). */
 function feed() {
 	const queue = [];
 	let ended = false;
+	let failed;
 	let wake;
 	return {
 		push(text) {
@@ -105,10 +106,16 @@ function feed() {
 			ended = true;
 			wake?.();
 		},
+		fail(error) {
+			failed ??= error;
+			ended = true;
+			wake?.();
+		},
 		iterable: {
 			async *[Symbol.asyncIterator]() {
 				for (;;) {
 					if (queue.length > 0) yield queue.shift();
+					else if (failed) throw failed;
 					else if (ended) return;
 					else await new Promise((done) => (wake = done));
 				}
@@ -159,7 +166,8 @@ const START = Date.now();
  *  - timer: "ok" (extend moves the end and the deadline label: the vendor's timer, or with lifetime janitor the label
  *    alone, rounded up to a whole second), "limit" (extend throws a HostError limit, nothing moves), or "none" (a host
  *    with no extend);
- *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there;
+ *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there; a
+ *    daemon request it holds (a promise) holds that request's answer alone, as computerd answers each on its own;
  *  - hang: a script's kind ("install", ...) whose process never ends; killHangs: a process's kill that never settles;
  *  - archil: root verbs' answers, as fake-archil.mjs's;
  *  - sockets: the path sockets every machine holds, which the sockets script, and start before init, close where a
@@ -232,7 +240,7 @@ export function fakeHost({
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
+	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -461,6 +469,15 @@ export function fakeHost({
 				out.end();
 				err.end();
 				done.resolve(code);
+			},
+			/** Its stdout fails with error (a vendor's exec stream that broke), and it ends with code 255. */
+			break(error) {
+				if (exitCode !== undefined) return;
+				exitCode = 255;
+				m.open--;
+				out.fail(error);
+				err.end();
+				done.resolve(255);
 			},
 			api: {
 				stdout: out.iterable,
@@ -774,13 +791,19 @@ export function fakeHost({
 				while ((at = buffered.indexOf("\n")) >= 0) {
 					const request = JSON.parse(buffered.slice(0, at));
 					buffered = buffered.slice(at + 1);
-					if (typeof request.id !== "number") continue;
+					// A notification (no id: a cancel of a call the client gave up on) is kept apart, never answered.
+					if (typeof request.id !== "number") {
+						fake.notices.push({ machine: m.id, method: request.method, params: request.params });
+						continue;
+					}
 					fake.requests.push({ machine: m.id, method: request.method, params: request.params });
 					fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
-					await onStep(request.method, m);
-					const reply = answer(m, request);
-					if (reply === undefined) continue;
-					proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+					// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
+					// never holds the requests sent after it on the same connection.
+					void Promise.resolve(onStep(request.method, m)).then(() => {
+						const reply = answer(m, request);
+						if (reply !== undefined) proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+					});
 				}
 			};
 			return proc;
@@ -1043,14 +1066,16 @@ export function fakeHost({
 	};
 	/**
 	 * A machine deleted out from under the adapter, by the vendor's own API: get reads it gone and the listing leaves it
-	 * out. stream "end": every bridge into it ends, as a VM that died closes its exec streams; "hang": the bridges stay
-	 * open and nothing answers, as a dead tunnel nobody has noticed yet.
+	 * out. stream "end": every bridge into it ends, as a VM that died closes its exec streams; "error": every bridge's
+	 * stream fails with an error, as a vendor's exec stream that broke; "hang": the bridges stay open and nothing answers,
+	 * as a dead tunnel nobody has noticed yet.
 	 */
 	fake.vanish = (id, stream = "end") => {
 		const m = machines.get(id);
 		m.deleted = true;
 		fake.events.push({ machine: id, what: `vanish (${stream})` });
 		if (stream === "hang") m.hung = true;
+		else if (stream === "error") for (const bridge of m.bridges ?? []) bridge.break(new Error("the exec stream broke"));
 		else for (const bridge of m.bridges ?? []) bridge.exit(255);
 	};
 	/** Lets every held snapshot go on. */

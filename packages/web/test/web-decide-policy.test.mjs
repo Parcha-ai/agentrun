@@ -1,7 +1,7 @@
 // The classifier step's two halves: the decider asks (one score per item, the same questions in the same words for
-// every provider) and the step decides what the model reads from the scores (WebConfig.policy). "drop", the default,
-// leaves out what scores below THRESHOLD, byte for byte as the step did before it was split. Every record keeps every
-// item's score, kept or not.
+// every provider) and the step decides what the model reads from the scores (WebConfig.policy). "rerank+label" is the
+// default. "drop" leaves out what scores below THRESHOLD, byte for byte as the step did before it was split. Every
+// record keeps every item's score, kept or not.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -13,6 +13,8 @@ const golden = JSON.parse(readFileSync(new URL("./fixtures/decide-runs.golden.js
 const URLS = ["https://registry.example/widgets", "https://result.example/2", "https://result.example/3", "https://result.example/4"];
 const priced = (provider) => deciderFrom(provider, { price: { requestUsd: 0.0002 } });
 const broken = { id: "fake", needs: [], decide: async () => { throw Object.assign(new Error("down"), { code: "provider_error" }); } };
+/** The drop policy, asked for by the tests of what it leaves out (rerank+label is the default). */
+const DROP = { policy: "drop" };
 
 /** A receipt without the two fields added since the split: the record's `scored` and the receipt's `unsifted`. */
 const unscored = (receipt) => {
@@ -23,7 +25,7 @@ const unscored = (receipt) => {
 };
 
 test("drop answers and writes for the model byte for byte as the step did before it was split; the receipt adds only the scores and the text before the step", async () => {
-  const now = await decideSteps(decideWeb());
+  const now = await decideSteps(decideWeb(DROP));
   assert.equal(now.length, golden.length);
   for (const [i, step] of now.entries()) {
     assert.equal(JSON.stringify(step.answer), JSON.stringify(golden[i].answer), `step ${i + 1}`);
@@ -33,10 +35,10 @@ test("drop answers and writes for the model byte for byte as the step did before
 });
 
 test("every result's score is recorded in order by its URL, kept or dropped; a refused one with none", async () => {
-  const { receipt } = await decideWeb().search("widgets delaware", { n: 4, task: TASK });
+  const { receipt } = await decideWeb(DROP).search("widgets delaware", { n: 4, task: TASK });
   assert.deepEqual(receipt.classifier.scored, URLS.map((id, i) => ({ id, score: SCORES[`r${i + 1}`] })));
   assert.deepEqual(receipt.classifier.dropped.map((d) => d.id), [URLS[1], URLS[2]]);
-  const refused = await decideWeb({}, { r1: { type: "refusal" }, r2: 0.01 }).search("widgets delaware", { n: 2 });
+  const refused = await decideWeb(DROP, { r1: { type: "refusal" }, r2: 0.01 }).search("widgets delaware", { n: 2 });
   assert.deepEqual(refused.receipt.classifier.scored, [{ id: URLS[0], score: null }, { id: URLS[1], score: 0.01 }]);
   assert.deepEqual(refused.answer.results.map((hit) => hit.url), [URLS[0]], "a refused result is kept unjudged");
 });
@@ -97,7 +99,7 @@ test("when no result scores LOW_RELEVANCE or more, the line says nothing here lo
   assert.equal(low.answer.sift, `${ORDERED}; nothing here looks relevant to "widgets delaware"; consider rephrasing`);
   const at = await decideWeb(RANKED, { r1: 0.3, r2: 0.1, r3: 0.1, r4: 0.05 }).search("widgets delaware", { n: 4 });
   assert.equal(at.answer.sift, ORDERED, "one at LOW_RELEVANCE is enough");
-  const dropped = await decideWeb({}, { r1: 0.29, r2: 0.25, r3: 0.25, r4: 0.25 }).search("widgets delaware", { n: 4 });
+  const dropped = await decideWeb(DROP, { r1: 0.29, r2: 0.25, r3: 0.25, r4: 0.25 }).search("widgets delaware", { n: 4 });
   assert.equal(dropped.answer.sift, "fake kept 4 of 4 results", "drop never says it");
 });
 
@@ -129,14 +131,14 @@ test("label says nothing here looks relevant when no result scores LOW_RELEVANCE
 });
 
 test("the policy shapes a search only: a fetched part judged against a task is cut as drop cuts it", async () => {
-  const drop = await decideWeb().fetch(PUBLIC, { task: TASK });
+  const drop = await decideWeb(DROP).fetch(PUBLIC, { task: TASK });
   const ranked = await decideWeb(RANKED).fetch(PUBLIC, { task: TASK });
   assert.equal(JSON.stringify(ranked.answer), JSON.stringify(drop.answer));
 });
 
 test("the decider is asked the same request under either policy", async () => {
   const requests = [];
-  for (const extra of [{}, RANKED, LABELLED]) {
+  for (const extra of [DROP, RANKED, LABELLED]) {
     const { asked, provider } = scoringProvider();
     await decideWeb({ decider: priced(provider), ...extra }).search("widgets delaware", { n: 4, task: TASK });
     requests.push(asked.map(({ request }) => request));
@@ -149,6 +151,19 @@ test("a policy that is not drop, label or rerank+label is refused when the web i
   assert.throws(() => createWeb({ order: { search: [], fetch: [] }, policy: "annotate" }), /policy/);
   const search = { provider: "parallel", query: "widgets", results: URLS.map((url) => ({ url, title: "", snippet: "" })) };
   await assert.rejects(siftSearch(priced(scoringProvider().provider), search, { policy: "keep" }), /policy/);
+});
+
+test("with no policy given, a web and siftSearch rank and label, as rerank+label does: nothing is dropped", async () => {
+  const ranked = await decideWeb(RANKED).search("widgets delaware", { n: 4 });
+  const unset = await decideWeb({ policy: undefined }).search("widgets delaware", { n: 4 });
+  assert.equal(JSON.stringify(unset.answer), JSON.stringify(ranked.answer));
+  assert.equal(unset.answer.sift, ORDERED);
+  assert.deepEqual([unset.receipt.classifier.items, unset.receipt.classifier.dropped], [{ in: 4, kept: 4 }, []]);
+  const search = { provider: "parallel", objective: "widgets delaware", queries: ["widgets delaware"], results: URLS.map((url) => ({ url, title: "", snippet: "" })) };
+  const asked = await siftSearch(priced(scoringProvider().provider), search, { policy: "rerank+label" });
+  const bare = await siftSearch(priced(scoringProvider().provider), search, {});
+  assert.equal(JSON.stringify(bare.answer), JSON.stringify(asked.answer));
+  assert.ok(bare.answer.results.every((hit) => Object.hasOwn(hit, "relevance")), JSON.stringify(bare.answer));
 });
 
 test("a search too wide to fit is ranked before it is fitted: the fit leaves out the least relevant results", async () => {
@@ -172,7 +187,7 @@ const PLAIN = { decider: undefined };
 
 test("a search's receipt keeps the text a web with no classifier gives the model, under every policy", async () => {
   const plain = await decideWeb(PLAIN).search("widgets delaware", { n: 4, task: TASK });
-  for (const extra of [{}, LABELLED, RANKED]) {
+  for (const extra of [DROP, LABELLED, RANKED]) {
     const { answer, receipt } = await decideWeb(extra).search("widgets delaware", { n: 4, task: TASK });
     assert.equal(receipt.unsifted, searchText(plain.answer), JSON.stringify(extra));
     assert.notEqual(receipt.unsifted, searchText(answer), "the model read something else");

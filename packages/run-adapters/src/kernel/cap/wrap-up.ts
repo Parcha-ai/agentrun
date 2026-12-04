@@ -21,6 +21,12 @@ export function typicalCost(costs: readonly unknown[], nextExpected: number): nu
   return warm.length % 2 ? warm[mid]! : (warm[mid - 1]! + warm[mid]!) / 2;
 }
 
+/** How far a run's cap may reach: the higher of the cap and its host's ceiling (`ceiling_usd`, how far the host may raise
+ *  the cap without asking anyone), the cap alone with no ceiling or one that is no figure. The wrap-up counts what is
+ *  left against it; the cap stays where the run parks. No cap, no reach. */
+export const capReachOf = (capUsd: number | undefined, ceilingUsd: number | undefined): number | undefined =>
+  capUsd === undefined ? undefined : typeof ceilingUsd === "number" && Number.isFinite(ceilingUsd) && ceilingUsd > capUsd ? ceilingUsd : capUsd;
+
 /** Whether a run is due its wrap-up: what is left (the cap less spent and held, as admission counts it) under
  *  WRAP_UP_FACTOR times `typical`, or under WRAP_UP_LEAST_FACTOR times the next request's least. */
 export function wrapUpDue(cap: number, spent: number, held: number, typical: number, leastUsd?: number): { leftUsd: number } | undefined {
