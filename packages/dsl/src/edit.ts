@@ -77,9 +77,10 @@
 //   refuses names and keys as rename does (all but the node's own label, which its key may take), and refuses a node
 //   that writes no such key: a chain, parallel, loop, escalate, report or artifact, or a node with no `failedAs` when
 //   that is the field.
-// - No edit gives a label, a key or a route branch a name `Object.prototype` has (`constructor`, `toString`,
-//   `__proto__` and the rest) or `prototype`: rename, renameKey, renameBranch, addBranch, insert and setField refuse
-//   one. A read of such a key that nothing wrote would find the prototype's value.
+// - No edit gives a label, an `as`, a `failedAs` or a route branch a name `Object.prototype` has (`constructor`,
+//   `toString`, `__proto__` and the rest) or `prototype`: rename, renameKey, renameBranch and setField refuse one, and
+//   insert and addBranch refuse a node with one anywhere inside it. A read of such a key that nothing wrote would find
+//   the prototype's value. An edit to a field's current value stays no change.
 
 import { workflowGraph } from "./graph.js";
 import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
@@ -550,7 +551,7 @@ const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node =
 /** Whether `text` names `word` as a whole word, or one of its engine-owned `<word>$...` keys. */
 const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_])`).test(text);
 /** Refuse a name `Object.prototype` has (`constructor`, `toString`, `__proto__` and the rest), or `prototype`, as a
- *  label, a key or a branch: a read of one that nothing wrote would find the prototype's value. */
+ *  label, an `as`, a `failedAs` or a route branch: a read of one that nothing wrote would find the prototype's value. */
 const refusePrototypeName = (name: unknown, path: string): void => {
   if (typeof name === "string" && (name === "prototype" || Object.hasOwn(Object.prototype, name))) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
 };
@@ -974,7 +975,8 @@ export function setField(doc: WorkflowDocument, path: string, field: string, val
   if ((SLOT_FIELDS[kind] ?? []).includes(field)) throw new EditError("FIELD_INVALID", path, `"${field}" holds the ${kind}'s children; insert, remove, move and the branch operations write it`);
   if (!editableFields(entry.node).includes(field)) throw new EditError("FIELD_INVALID", path, `a ${isByValue(entry.node) ? "route by value" : kind} node has no field "${field}"`);
   if (value === undefined && requiredFields(entry.node).includes(field)) throw new EditError("FIELD_INVALID", path, `a ${kind} node needs "${field}"; it cannot be removed`);
-  if (field === "label" || field === "as" || field === "failedAs") refusePrototypeName(value, path);
+  // Writing the value the field already holds is no change, whatever the name.
+  if ((field === "label" || field === "as" || field === "failedAs") && value !== entry.node[field]) refusePrototypeName(value, path);
   const draft = new Draft();
   return finish(draft, before, draft.update(before, [...entry.keys, field], () => value === undefined ? DELETE : clone(value)));
 }

@@ -756,10 +756,17 @@ test('no edit gives a label, key or branch a name an object\'s prototype has; re
     refuses(() => setField(keyed, '/root/steps/1', 'as', name), 'NAME_INVALID', '/root/steps/1');
     refuses(() => insert(keyed, '/root', 'steps', 1, { node: 'agent', label: name, instructions: 'x', out: 'Notes' }), 'NAME_INVALID');
     refuses(() => insert(keyed, '/root', 'steps', 1, { node: 'chain', steps: [{ node: 'judge', label: 'j', state: {}, out: 'Verdict', as: name }] }), 'NAME_INVALID');
+    refuses(() => insert(keyed, '/root', 'steps', 1, { ...keyed.root.steps[3], label: 'again', as: 'again', onItemFailure: 'collect', failedAs: name }), 'NAME_INVALID');
+    refuses(() => insert(allKinds, '/root', 'steps', 1, { node: 'route', label: 'way', valuePath: 'topic', branches: { [name]: { body: code('a') }, other: { body: code('b') } }, otherwise: 'other' }), 'NAME_INVALID');
+    refuses(() => setField(allKinds, '/root/steps/10', 'failedAs', name), 'NAME_INVALID', '/root/steps/10');
   }
   const named = deepFreeze({ ...keyed, root: { ...keyed.root, steps: keyed.root.steps.map((step, i) => i === 1 ? { ...step, label: 'constructor', as: 'toString' } : step) } });
   assert.equal(json(rename(named, '/root/steps/1', 'constructor').doc), json(named));
   assert.equal(json(renameKey(named, '/root/steps/1', 'toString').doc), json(named));
+  assert.equal(json(setField(named, '/root/steps/1', 'label', 'constructor').doc), json(named));
+  const branched = deepFreeze({ ...allKinds, root: { ...allKinds.root, steps: allKinds.root.steps.map((step, i) => i !== 8 ? step
+    : { ...step, branches: Object.fromEntries(Object.entries(step.branches).map(([key, value]) => [key === 'known' ? 'constructor' : key, value])) }) } });
+  assert.equal(json(renameBranch(branched, '/root/steps/8', 'constructor', 'constructor').doc), json(branched));
 });
 
 test('a rename never takes a key a reference reads as <key>$..., in a placeholder or the output path', () => {
