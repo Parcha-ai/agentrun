@@ -25,6 +25,9 @@ export type BoxRunOptions = {
   readonly stdin?: Uint8Array;
   readonly onStdout?: (data: Buffer) => void;
   readonly onStderr?: (data: Buffer) => void;
+  /** Bytes of a stream the sandbox dropped before what comes next (its ring keeps only the last part of a program's
+   *  output: protocol.ts ProcessReadResult.dropped), told before that part. A throw here ends the run. */
+  readonly onDropped?: (stream: "stdout" | "stderr", bytes: number) => void;
   /** Its abort sends the program KILL; the run then throws the signal's reason. */
   readonly signal?: AbortSignal;
 };
@@ -58,7 +61,8 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
     };
     const drain = async (stream: "stdout" | "stderr", take: (data: Buffer) => void) => {
       for (let offset = 0; ;) {
-        const page = value(await call<{ data: string; nextOffset: number; exited: boolean }>("process.read", { id, stream, offset, waitMs: MAX_READ_WAIT_MS }), "process.read");
+        const page = value(await call<{ data: string; nextOffset: number; dropped?: number; exited: boolean }>("process.read", { id, stream, offset, waitMs: MAX_READ_WAIT_MS }), "process.read");
+        if (page.dropped) options.onDropped?.(stream, page.dropped);
         const data = Buffer.from(page.data, "base64");
         if (data.length) take(data);
         offset = page.nextOffset;
@@ -104,9 +108,15 @@ r=-; w=-; [ -r "$1" ] && r=r; [ -w "$1" ] && w=w
 printf '%s%s\\n' "$r" "$w"
 if [ -f "$1" ] && [ "$r" = r ]; then head -c ${PROBE_BYTES} -- "$1"; fi`;
 
+/** A file's bytes the sandbox dropped (its ring keeps the last part of a program's output alone): the read fails, so no
+ *  caller takes a cut file for the whole one (an edit would write it back cut). */
+const readWhole = (op: string, path: string) => (stream: "stdout" | "stderr", bytes: number) => {
+  if (stream === "stdout") throw Object.assign(new Error(`EIO: ${bytes} bytes of the file were dropped by the sandbox, which keeps only the last part of a program's output, so it was not read whole, ${op} '${path}'`), { code: "EIO" });
+};
+
 export async function boxProbe(client: ComputerClient, path: string, signal?: AbortSignal): Promise<BoxProbe> {
   const out: Buffer[] = [];
-  const end = await boxRun(client, ["sh", "-c", PROBE, "sh", path], { onStdout: (data) => out.push(data), ...(signal ? { signal } : {}) });
+  const end = await boxRun(client, ["sh", "-c", PROBE, "sh", path], { onStdout: (data) => out.push(data), onDropped: readWhole("access", path), ...(signal ? { signal } : {}) });
   if (end.exitCode !== 0) throw fileError("access", path, end);
   const all = Buffer.concat(out);
   const line = all.indexOf(0x0a);
@@ -116,7 +126,7 @@ export async function boxProbe(client: ComputerClient, path: string, signal?: Ab
 
 /** A file's bytes as they come (`onData`); thrown when it cannot be read. Stopped by `signal` (its reader had enough). */
 export async function boxRead(client: ComputerClient, path: string, onData: (data: Buffer) => void, signal?: AbortSignal): Promise<void> {
-  const end = await boxRun(client, ["cat", "--", path], { onStdout: onData, ...(signal ? { signal } : {}) });
+  const end = await boxRun(client, ["cat", "--", path], { onStdout: onData, onDropped: readWhole("open", path), ...(signal ? { signal } : {}) });
   if (end.exitCode !== 0) throw fileError("open", path, end);
 }
 
@@ -127,7 +137,8 @@ export async function boxWrite(client: ComputerClient, path: string, content: Ui
 }
 
 /** A shell command (pi's bash, a person's `!command`) in `cwd`, its stdout and stderr to `onData` as they come; its exit
- *  code. */
+ *  code. Output the sandbox dropped is said where it was cut, in a line of its own. */
 export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal): Promise<number | null> {
-  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, ...(signal ? { signal } : {}) })).exitCode;
+  const onDropped = (stream: "stdout" | "stderr", bytes: number) => onData(Buffer.from(`\n[${bytes} bytes of output were dropped here: the sandbox keeps only the last part of a command's ${stream}]\n`));
+  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}) })).exitCode;
 }

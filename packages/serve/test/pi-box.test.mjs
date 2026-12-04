@@ -108,3 +108,30 @@ test("pi-box: an abort that lands while the program's start is still answering k
   assert.equal(outcome, "aborted while starting", "the run ends at once on the abort");
   assert.ok(methods().includes("process.signal"), "the program was sent KILL");
 });
+
+/** `client` whose first page of a program's stdout says the sandbox's ring dropped `bytes` before it, as a computer says
+ *  so for output past what it keeps (protocol.ts ProcessReadResult.dropped). */
+const dropping = (client, bytes) => {
+  let told = false;
+  return { call: async (method, params) => {
+    const result = await client.call(method, params);
+    if (method !== "process.read" || params.stream !== "stdout" || told || !result.ok) return result;
+    told = true;
+    return { ...result, value: { ...result.value, dropped: bytes } };
+  } };
+};
+
+test("pi-box: output the sandbox dropped fails a file's read (an edit never writes back a cut file), and a command's output says where it was cut and how much", async (t) => {
+  const { root, client } = sandbox(t);
+  writeFileSync(join(root, "big.txt"), "the part the ring kept\n");
+  const parts = [];
+  await assert.rejects(boxRead(dropping(client, 4096), "/workspace/big.txt", (data) => parts.push(data)), /4096 bytes.*dropped/, "a read of a file the sandbox did not keep whole fails");
+  const out = [];
+  const code = await boxExec(dropping(client, 2048), "echo the tail", "/workspace", (data) => out.push(data.toString()));
+  assert.equal(code, 0);
+  assert.match(out.join(""), /2048 bytes of output were dropped here[^\n]*\n[\s\S]*the tail/, `the cut is said where it is: ${JSON.stringify(out.join(""))}`);
+  // Nothing dropped: nothing said.
+  const whole = [];
+  await boxExec(client, "echo whole", "/workspace", (data) => whole.push(data.toString()));
+  assert.equal(whole.join(""), "whole\n");
+});
