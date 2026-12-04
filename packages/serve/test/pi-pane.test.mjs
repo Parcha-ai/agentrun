@@ -383,9 +383,18 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.equal(third.seen.filter((m) => m.type === "extension_ui_request" && m.method === "select").length, 0, "an answered pick is not sent again");
   await until(async () => new Set((await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.path)).size === 2, "both session files mirrored");
 
+  // Parked on the first session with no turn since the switch back, so the second's file is the last that grew: the
+  // woken claim goes on with the session the person was on, not the last file mirrored.
+  await Promise.all([again, late, third].map((one) => one.close()));
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `parked on the session switched back to: ${said()}`);
+  const rewoken = await paneAttach(server, SEAL_KEY, RUN, "pi", { waitMs: 60_000 });
+  assert.ok(rewoken, `the attach woke it again: ${said()}`);
+  const fourth = await rpcClient(t, rewoken);
+  assert.equal((await fourth.send({ type: "get_state" })).data.sessionId, first, "woken on the session it was left on");
+
   // An attached client is told the run ended in a close frame, which a TLS edge in between passes on at once (a bare TCP
   // close it may hold for seconds).
-  const closed = new Promise((resolve) => third.ws.once("close", (code, reason) => resolve({ code, reason: String(reason) })));
+  const closed = new Promise((resolve) => fourth.ws.once("close", (code, reason) => resolve({ code, reason: String(reason) })));
   await sendCommand(server, RUN, { kind: "stop" });
   assert.deepEqual(await closed, { code: 1000, reason: "the run ended" }, `told in a close frame, not dropped (1006): ${said()}`);
   const row = await until(async () => {

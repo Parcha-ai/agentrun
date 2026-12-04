@@ -48,6 +48,7 @@ import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
+import { SESSION_STATUS } from "./pi-session-status.js";
 
 /** The tools the session's pi offers its model: pi's own four, every one run in the sandbox through the bridge. */
 export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
@@ -82,8 +83,12 @@ export type PiAttachOptions = {
   /** pi's agent folder (PI_CODING_AGENT_DIR): its session files under sessions/, kept by the caller. Its models.json and
    *  settings.json are written fresh here. Never removed here. */
   readonly agentDir: string;
-  /** The session file under agentDir/sessions to go on with (the last one the journal holds); none, a new session. */
+  /** The session file under agentDir/sessions to go on with (the one it was on, as the journal holds it); none, a new
+   *  session. */
   readonly session?: string;
+  /** Told the session file pi is on after each switch (a /new, a /resume, whoever made it), so the caller resumes that one
+   *  and not the last file that grew. */
+  readonly onSession?: (file: string) => void;
   /** A private folder of this claim's: the bridge's token, pi's HOME. Removed at the stop. */
   readonly dir: string;
   /** The run's model route (model-route.ts), as a native pi run reaches it. */
@@ -123,6 +128,8 @@ const LOGGED = 200;
 const START_MS = 60_000;
 /** The prefix of the ids of the commands this process sends pi itself: their answers go to no client. */
 const OWN = "agentrun-pane-";
+/** How long pi has to answer a command of this process's own after it is up. */
+const ASK_MS = 10_000;
 /** The methods of pi's extension_ui_request that are a dialog pi waits on an answer to. */
 const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
 
@@ -466,6 +473,14 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         if (line.includes('"extension_ui_request"')) {
           const request = objectOf(line);
           if (request?.type === "extension_ui_request" && typeof request.id === "string" && DIALOGS.has(request.method as string)) asking.set(request.id, line);
+          // A session switch, said by the pane's extension: the file pi is on now, read from pi and told to the caller.
+          if (request?.type === "extension_ui_request" && request.method === "setStatus" && request.statusKey === SESSION_STATUS && opts.onSession) {
+            const told = opts.onSession;
+            void ask({ type: "get_state" }, ASK_MS).then((state) => {
+              const file = (state.data as { sessionFile?: unknown } | undefined)?.sessionFile;
+              if (state.success === true && typeof file === "string") told(file);
+            }, (error: unknown) => log?.(`pi-attach: the session pi switched to could not be read: ${redact((error as Error)?.message ?? String(error))}`));
+          }
         }
         if (line.includes(`"${OWN}`)) {
           const message = objectOf(line);

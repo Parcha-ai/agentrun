@@ -19,7 +19,7 @@
 // (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
@@ -63,6 +63,9 @@ const MARK = "agentrun.pane";
 /** A piece of one of the session's files (a Codex thread, a pi session), as it grew: its path under sessions/, and the
  *  text appended. */
 export const ROLLOUT = `${MARK}.rollout`;
+/** The pi session a pane was switched to (its path under sessions/), as pi said it at the switch: a woken claim goes on
+ *  with it, the last one that grew when it has no file yet. */
+export const PI_SESSION = `${MARK}.pi_session`;
 /** The pane's model, sent as a Codex run's is (adapters.ts codexOf), since its session is Codex: on Codex's wire, the run's
  *  pinned model (else the one that wire chooses for the revision's `ref`) where providerFor sends it there (OpenAI's or
  *  OpenRouter's Responses API, serve's gateway, the ChatGPT plan, or the route's own translation for a model it translates
@@ -521,13 +524,22 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             const mcpTimeoutSec = Math.ceil(CHECKOUT_MS / 1000) * 2 + 30;
             if (model.pi) {
               const { startPiAttach } = await import("./pi-attach.js");
-              // The session pi goes on with: the last one that grew, as the journal holds it.
-              const last = previous.filter((e) => e.kind === ROLLOUT).at(-1)?.data as { path?: unknown } | undefined;
-              const resume = typeof last?.path === "string" && sizes.has(last.path) ? join(sessionHome, SESSIONS, last.path) : undefined;
+              // The session pi goes on with: the one it was switched to last (a /resume to an older one with no turn since
+              // leaves another file the last that grew), else the last one that grew, as the journal holds them.
+              const pathOf = (kind: string) => (previous.filter((e) => e.kind === kind).at(-1)?.data as { path?: unknown } | undefined)?.path;
+              const on = [pathOf(PI_SESSION), pathOf(ROLLOUT)].find((path): path is string => typeof path === "string" && sizes.has(path));
+              const resume = on !== undefined ? join(sessionHome, SESSIONS, on) : undefined;
+              const sessions = join(sessionHome, SESSIONS);
+              const onSession = (file: string) => {
+                const path = relative(sessions, file);
+                if (!path || path.startsWith("..") || isAbsolute(path)) return;
+                void append(PI_SESSION, { path }).catch((error: unknown) => paneLog(`the session pi switched to could not be journaled: ${(error as Error)?.message ?? error}`));
+              };
               session = await startPiAttach({
                 ...common,
                 agentDir: sessionHome,
                 ...(resume ? { session: resume } : {}),
+                onSession,
                 route: model.route,
                 ...(host.panePi?.binary ? { binary: host.panePi.binary } : {}),
                 ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec, servers: paneMcp.servers } } : {}),

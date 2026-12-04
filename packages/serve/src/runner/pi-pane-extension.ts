@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { sep } from "node:path";
 import type { BashOperations, EditOperations, ExtensionAPI, ExtensionCommandContext, ReadOperations, SessionTreeNode, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, SessionManager } from "@earendil-works/pi-coding-agent";
+import { SESSION_STATUS } from "./pi-session-status.js";
 
 /** The folder the tools work in: the sandbox's, the agent's workspace mounted there (codex-attach.ts BOX_CWD). */
 export const CWD = "/workspace";
@@ -266,7 +267,7 @@ export function ownSessionFile(file: unknown, dir: string): boolean {
 /** The status a session switch is said on (ctx.ui.setStatus, an RPC extension_ui_request every attached client gets):
  *  pi's RPC answers a new_session, a switch or a fork to the client that asked alone, and an extension's /resume or
  *  /tree to none, so a TUI reads this key, whatever its text, as "the session changed" and draws it anew. */
-export const SESSION_STATUS = "agentrun.session";
+export { SESSION_STATUS };
 
 /** /resume's mark of the session the pane is on (picking it stays there), and the others' place for it. */
 export const CURRENT = "* ";
