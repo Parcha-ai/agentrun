@@ -14,7 +14,9 @@
 // its text, the receipt's copy of it and the receipt's out size (29 fewer characters) moved, and nothing else; and at
 // step 7 again, whose direct fetch failed too, so its line ends "the direct fetch failed too" where it said "this one was
 // fetched directly" (2 fewer characters), with the same fields moving. web-runs' fetch of the same refused page (its
-// step 5) moved the same way both times.
+// step 5) moved the same way both times. Steps 4 and 5, a fetch judged in passages against a task, went with that path
+// (a fetch takes no task); both files dropped them and kept every other step as it was, and decideSteps reads the page
+// unrecorded where they read it. The label policy went too.
 import { deciderFrom, searchText, webFetchText } from "../../dist/index.js";
 import fakeParallel from "./faux-parallel.mjs";
 import { fakeWeb, PUBLIC } from "./web-runs.mjs";
@@ -56,9 +58,19 @@ export const pagesOf = (content) => async (url, init) => {
   return new Response(JSON.stringify({ extract_id: "x", results: urls.map((u) => ({ url: u, title: "Long", publish_date: null, excerpts: [], full_content: content })), errors: [], warnings: null, usage: [{ name: "sku_extract_excerpts", count: urls.length }], session_id: "s" }), { status: 200, headers: { "content-type": "application/json" } });
 };
 
-/** A web on the fakes with the scoring decider and the long page, `extra` laid over (a policy). */
+/** The JudgeConfig fields, which decideWeb lays into `judge`. */
+const JUDGE_FIELDS = ["decider", "rank", "drop", "find", "pageGuard"];
+
+/** A web on the fakes with the scoring decider and the long page, `extra` laid over: a JudgeConfig field (drop,
+ *  pageGuard, a decider of its own) into its judge, any other into the WebConfig. `decider: undefined` is no judge. */
 export function decideWeb(extra = {}, scores = SCORES) {
-  return fakeWeb({ decider: deciderFrom(scoringProvider(scores).provider, { price: { requestUsd: 0.0002 } }), send: { parallel: pagesOf(LONG) }, ...extra });
+  const judge = { decider: deciderFrom(scoringProvider(scores).provider, { price: { requestUsd: 0.0002 } }) };
+  const config = { send: { parallel: pagesOf(LONG) } };
+  for (const [field, value] of Object.entries(extra)) {
+    if (JUDGE_FIELDS.includes(field)) judge[field] = value;
+    else config[field] = value;
+  }
+  return fakeWeb({ ...config, ...(judge.decider ? { judge } : {}) });
 }
 
 const steady = (receipt) => ({
@@ -67,7 +79,7 @@ const steady = (receipt) => ({
   ...(typeof receipt.classifier === "object" ? { classifier: { ...receipt.classifier, latency_ms: 0 } } : {}),
 });
 
-/** The fixed sequence on `web`, each step's answer, model text and receipt; `more`, a looking_for fetch after it. */
+/** The fixed sequence on `web`, each step's answer, model text and receipt; `more`, a find after it. */
 export async function decideSteps(web, more = false) {
   const out = [];
   const search = async (query, options) => {
@@ -81,17 +93,17 @@ export async function decideSteps(web, more = false) {
   await search("widgets delaware", { n: 4, task: TASK });
   await search("widgets delaware", { n: 2 });
   await search("   ", { task: TASK });
-  await fetch(PUBLIC, { task: TASK });
-  await fetch(PUBLIC, { task: TASK, offset: A.length, maxChars: 600 });
+  // The page read once, unrecorded, where the two cut steps read it: the next fetch comes from the run's pages, as in
+  // both files.
+  await web.fetch(PUBLIC);
   await fetch(PUBLIC);
-  await fetch("http://evil.example/", { task: TASK });
-  if (more) await fetch(PUBLIC, { task: TASK, lookingFor: "the registry entry" });
+  await fetch("http://evil.example/");
+  if (more) await fetch(PUBLIC, { find: "the registry entry" });
   return out;
 }
 
-/** The fixed sequence and a looking_for fetch under each policy, with the step's decider and no page guard. */
+/** The fixed sequence and a find after it, dropping and ranking (the names the goldens keep, "drop" and
+ *  "rerank+label"), with the step's decider and no page guard. */
 export async function policySteps() {
-  const out = {};
-  for (const policy of ["drop", "label", "rerank+label"]) out[policy] = await decideSteps(decideWeb({ policy }), true);
-  return out;
+  return { drop: await decideSteps(decideWeb({ drop: true }), true), "rerank+label": await decideSteps(decideWeb(), true) };
 }

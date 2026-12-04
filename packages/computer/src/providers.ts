@@ -6,7 +6,7 @@
 // A provider is built from its options alone, create(options), its key included: the library reads no environment
 // (README, Settings). The caller owns its settings' names: serve passes its own (DAYTONA_API_KEY, MODAL_TOKEN_ID, ...),
 // and the conformance CLI's modules read their COMPUTER_<ID>_* names and pass them in.
-import type { Clock, DialKit, RunFolder } from "./conformance/types.js";
+import type { Case, Clock, DialKit, RunFolder } from "./conformance/types.js";
 import type { ProviderDescriptor } from "./descriptor.js";
 import { DESCRIPTORS } from "./descriptors/index.js";
 import type { MachineHost } from "./host.js";
@@ -20,8 +20,9 @@ export type ProviderEnv = Readonly<Record<string, string | undefined>>;
  * What a conformance module exports, the CLI's contract for a module given by path too: createProvider(), and optionally
  * createDriftedProvider() for the drift case, conformanceImage() for a run that names no image, conformanceNotes for
  * the report, conformanceClock for a host that keeps its own time, mountFor() for the mount cases, dialKit() for a dial
- * host, and settingsFromEnv(env), the provider's options it reads from the environment by its COMPUTER_<ID>_* names,
- * with ENV, those names by role. The CLI passes each function its options, which a module may ignore.
+ * host, cases of its own, and settingsFromEnv(env), the provider's options it reads from the environment by its
+ * COMPUTER_<ID>_* names, with ENV, those names by role. The CLI passes each function its options, which a module may
+ * ignore.
  */
 export interface ConformanceModule {
 	createProvider(options?: object): ComputerProvider | Promise<ComputerProvider>;
@@ -48,6 +49,8 @@ export interface ConformanceModule {
 	settingsFromEnv?(env?: ProviderEnv): object;
 	/** Every name settingsFromEnv (and the module) reads, by role: COMPUTER_<ID>_*, or its live switch. */
 	readonly ENV?: Readonly<Record<string, string>>;
+	/** Cases of the provider's own, which the CLI runs beside the suite's: --only names one by its id. */
+	readonly cases?: readonly Case[];
 }
 
 /**

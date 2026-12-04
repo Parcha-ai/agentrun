@@ -115,6 +115,10 @@ export interface ConformanceSubject {
   /** The facts its adapter declares (AdapterFacts), the cases they rule out derived from them (harness.ts, `factsRuleOut`):
    *  a fact the adapter changes moves its cases with it, never a list kept by hand. */
   readonly facts?: { readonly id: string; readonly steer: boolean; readonly rerunsStarted?: false; readonly recoversCutAnswers?: number; readonly ownCodemode?: true; readonly ownToolSearch?: true };
+  /** For a harness whose facts give it a code mode of its own: whether it runs the subject's sessions' scripts there, its
+   *  adapter's `ownCodemode` for the subject's model (Codex's runs on a code-mode model only). False: the host's codemode
+   *  is offered, and its cases run. Absent: the facts say alone. */
+  readonly ownCodemode?: boolean;
   /** False for a loop that gives its sessions no tools_search, tools_call or codemode (they are the adapter loop's,
    *  runner/meta-tools.ts): their cases are skipped, saying so. */
   readonly metaTools?: false;

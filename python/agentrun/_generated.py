@@ -79,6 +79,8 @@ __all__ = [
     "CapabilitiesResource",
     "CapabilitiesSecrets",
     "CapabilitiesServer",
+    "CapabilitiesSignIn",
+    "CapabilitiesSignInDevice",
     "CapabilitiesStoreSchema",
     "CapabilitiesSwitchesValue",
     "CapabilitiesToolsItem",
@@ -1689,7 +1691,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -2034,7 +2036,7 @@ class AgentRunBlockers(TypedDict):
 
 class _InputIssueRequired(TypedDict):
     field: str
-    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "not_granted", "fallback_metadata"]
+    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "built_in_web", "not_granted", "fallback_metadata"]
     message: str
 
 
@@ -2210,7 +2212,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -6080,6 +6082,7 @@ class Run(_RunRequired, total=False):
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
+    cap_pricing: Literal["expected"]
     raises: Literal["never"]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
@@ -6284,7 +6287,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -8071,6 +8074,8 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     max_cost_usd: float
     quote_id: str
     limits: RunCreateInlineLimits
+    cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -8517,6 +8522,7 @@ class PauseRunResponse(TypedDict):
 
 
 class RaiseRunCapBody(TypedDict, total=False):
+    ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
 
@@ -8578,7 +8584,10 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    revision: str
     limits: RunCreateLimits
+    cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -8833,6 +8842,7 @@ class _TimelinePageInFlightItemRequired(TypedDict):
 class TimelinePageInFlightItem(_TimelinePageInFlightItemRequired, total=False):
     tool_use_id: str
     for_tool: str
+    execution_path: str
     input_tokens_max: int
 
 
@@ -8931,6 +8941,8 @@ class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=
     requests: int
     tokens: GetRunUsageResponseLinesItemTokens
     unmetered_requests: int
+    stopped_requests: int
+    stopped_usd: float
     not_metered_calls: int
     resource: Literal["vcpu", "memory", "gpu", "disk"]
     gpu_type: str | None
@@ -9177,6 +9189,9 @@ class _CapabilitiesRequired(TypedDict):
 
 
 class Capabilities(_CapabilitiesRequired, total=False):
+    hosted: bool
+    deployments: bool
+    sign_in: CapabilitiesSignIn
     store_schema: CapabilitiesStoreSchema
     workflows: CapabilitiesWorkflows
     links: CapabilitiesLinks
@@ -9435,12 +9450,23 @@ class LimitsMaxCostUsd(TypedDict):
 Usd: TypeAlias = "float"
 
 
+class CapabilitiesSignIn(TypedDict):
+    device: CapabilitiesSignInDevice
+
+
+class CapabilitiesSignInDevice(TypedDict):
+    metadata: str
+    scope: str
+
+
 class _CapabilitiesBudgetsRequired(TypedDict):
     limits: bool
     allowances: bool
 
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    ceiling: bool
+    cap_pricing: bool
     raises: bool
     tool_providers: list[str]
 
@@ -9483,7 +9509,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -9501,7 +9527,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):
@@ -13899,7 +13925,7 @@ class TriggersResource(Group):
     """client.triggers: one method per operation."""
 
     def create(self, body: CreateTriggerBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateTriggerResponse:
-        """Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers)."""
+        """Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers)."""
         return self._call("createTrigger", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def delete(self, trigger_id: str, *, timeout: float | None = None) -> DeleteTriggerResponse | None:
@@ -13919,7 +13945,7 @@ class TriggersResource(Group):
         return self._call("getTrigger", (trigger_id,), None, None, timeout=timeout)
 
     def list(self, *, timeout: float | None = None) -> ListTriggersResponse:
-        """The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers)."""
+        """The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers)."""
         return self._call("listTriggers", (), None, None, timeout=timeout)
 
     def release_firing(self, trigger_id: str, firing_id: str, body: ReleaseTriggerFiringBody, *, timeout: float | None = None) -> ReleaseTriggerFiringResponse:

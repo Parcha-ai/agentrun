@@ -457,6 +457,12 @@ jobs:
         env:
           AGENTRUN_PYTHON_REQUIRE_SERVER: '1'
         run: python -m unittest discover -s python/tests -v
+      - name: The release's hash-pinned Python requirements are this tree's, and each installs whole on the release's Python
+        if: matrix.python == '3.13'
+        run: |
+          node scripts/python-release-lock.mjs --check
+          python -m pip install --dry-run --ignore-installed --disable-pip-version-check --require-hashes -r scripts/python-release/build-requirements.txt
+          python -m pip install --dry-run --ignore-installed --disable-pip-version-check --require-hashes --only-binary :all: -r scripts/python-release/connector-smoke-requirements.txt
 
   import-wasm:
     # @parcha/agentrun-import's scanner travels as a WebAssembly module in base64, src/scan-wasm.ts. Rebuilt here from
@@ -606,10 +612,16 @@ jobs:
           AGENTRUN_IMAGE: agentrun-walk:ci
 
   runas:
-    # The run helper's own Go tests (packages/serve/runas), the unprivileged ones and, as root, the privileged ones, on
-    # real files. A job of its own beside image-custody, which they used to run before its image build: they need Go and
-    # sudo, not the image. It runs when image-custody does (.github/actions/changed-paths).
-    runs-on: ubuntu-latest
+    # The run helper's and the script jail's own Go tests (packages/serve/runas and its jail/), the unprivileged ones and,
+    # as root, the privileged ones, on real files. A job of its own beside image-custody, which they used to run before
+    # its image build: they need Go and sudo, not the image. On an x64 and an arm64 runner: the jail's seccomp filter has a
+    # table per architecture, and Node runs WebAssembly in the jail on each. It runs when image-custody does
+    # (.github/actions/changed-paths).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -627,6 +639,11 @@ jobs:
         with:
           go-version-file: packages/serve/runas/go.mod
           cache: false
+      # The Node the image runs: the jail's test runs it under every layer, WebAssembly and all.
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: '24.22.3'
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
@@ -670,6 +687,45 @@ jobs:
         id: image
         if: steps.paths.outputs.run == 'true'
         run: docker build -f packages/serve/docker/Dockerfile -t agentrun-custody:ci .
+      # The script jail in the image as built, as the server's user, under no_new_privs and Docker's default seccomp
+      # profile: every layer holds and every reach of its probe is blocked, aimed at a process of the same uid.
+      - name: The script jail holds in the image
+        if: steps.paths.outputs.run == 'true'
+        run: >-
+          docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci
+          -c 'sleep 600 & exec /usr/local/bin/agentrun-jail probe --victim $!'
+      # A pane's CLI in the image (agentrun-jail pane, packages/serve/runas/jail/pane.go), in the two shapes a host gives
+      # it. With the run helper's capabilities (no_new_privs off, as Render and a plain Docker host start the image) the
+      # pane runs as a slot's uid (tier A), and pane-rows, its program, exits 0 only if every reach is blocked (the
+      # runner's process and its file, a root-owned file outside its read set, a write outside its folder, a runner port
+      # not its own, the metadata service, an outside :53, a UNIX socket, TIOCSTI, CLONE_PARENT) and every need met.
+      # Under no_new_privs (hosted Northflank's shape: the helper's capabilities do nothing) a pane runs only where
+      # Landlock scopes signals (tier B, Linux 6.12); on an older kernel it refuses, and nothing runs.
+      - name: A pane's jail holds in the image
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          docker run --rm --user node --entrypoint sh agentrun-custody:ci -c '
+            set -e
+            sleep 600 & victim=$!
+            umask 077 && echo not-a-secret-marker > /tmp/runner-secret
+            mkdir /tmp/pane-home /tmp/outside && agentrun-runas own 0 /tmp/pane-home /tmp/outside
+            agentrun-runas run 0 -- /usr/local/bin/agentrun-jail pane --parent $$ --read /proc --write /tmp/pane-home --connect 41001 \
+              -- /usr/local/bin/agentrun-jail pane-rows --victim $victim --secret /tmp/runner-secret --root-file /etc/passwd \
+              --scratch /tmp/pane-home --outside /tmp/outside --port 41001 --other-port 41002 --proc 2>/tmp/said || { cat /tmp/said; exit 1; }
+            cat /tmp/said && grep -q "pane: tier A" /tmp/said'
+          docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci -c '
+            sleep 600 & victim=$!
+            mkdir /tmp/pane-home /tmp/outside
+            rc=0
+            /usr/local/bin/agentrun-jail pane --parent $$ --read /proc --write /tmp/pane-home --connect 41001 \
+              -- /usr/local/bin/agentrun-jail pane-rows --victim $victim --root-file /etc/passwd \
+              --scratch /tmp/pane-home --outside /tmp/outside --port 41001 --other-port 41002 --proc 2>/tmp/said || rc=$?
+            cat /tmp/said
+            case $rc in
+              0) grep -q "pane: tier B" /tmp/said ;;
+              126) grep -q "gate: a pane.s CLI must signal its own processes and no other" /tmp/said && grep -q "nothing ran" /tmp/said ;;
+              *) exit 1 ;;
+            esac'
       - name: Postgres for the two-process shape
         if: steps.paths.outputs.run == 'true'
         run: docker pull postgres:17-alpine

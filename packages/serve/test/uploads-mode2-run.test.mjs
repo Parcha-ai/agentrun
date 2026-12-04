@@ -4,7 +4,8 @@
 // with file_ids has them copied into its folder on its agent's disk (work/inputs/<path>) by the server before its row is
 // written; its launch says so (files_placed) and names the disk, and the runner, claiming it, finds them there byte for
 // byte and reads no upload: it never opens the uploads disk, and its own data directory gets no files folder.
-// A copy that fails refuses the start in words, with no run made. Over the Archil fakes (a control plane with no port,
+// A copy that fails refuses the start in words, with no run made. A workflow agent's run never works in its folder there,
+// so its start with file_ids is refused before anything is placed. Over the Archil fakes (a control plane with no port,
 // archil-control-fake.mjs archilControlFetch, and an in-memory disk per disk id, fixtures/archil-fake.mjs): nothing
 // leaves this process.
 import assert from "node:assert/strict";
@@ -14,7 +15,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { agent, client, FAUX, follow, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { agent, answerFlow, client, FAUX, flowAgent, follow, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 
@@ -294,4 +295,30 @@ test("Mode 2: an inline agent's first start whose copy fails keeps its agent id 
   const row = await store.runs.get(started.body.run_id);
   assert.ok(agentDisks()[0].endsWith(`-i-${row.agentId}`), `the agent is written with the id its disk was made for: ${agentDisks()[0]} / ${row.agentId}`);
   await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 90_000 });
+});
+
+test("Mode 2: a workflow agent's run that names file_ids is refused at file_ids, from either start, before anything is placed; an agentic run's on the same server are placed", { timeout: 120_000 }, async (t) => {
+  const { api, disks, control, store, upload } = await split(t);
+  const file = await upload("docs/plan.md", Buffer.from("# Plan\n\nStep one.\n"));
+  assert.equal((await whenFree(() => api("POST", "/agents", flowAgent("mode2-flow")))).status, 201);
+  const made = () => control.requests.filter((one) => one.method === "POST" && one.path === "/api/disks").length;
+  const placed = () => [...disks.values()].flatMap((disk) => [...disk.files.keys()]).filter((key) => key.includes("/work/inputs/"));
+  const disksBefore = made();
+  const refusedAs = (answer) => {
+    assert.equal(answer.status, 422, JSON.stringify(answer.body));
+    assert.equal(answer.body.error?.code, "input_invalid");
+    assert.deepEqual(answer.body.error.fields.map((issue) => [issue.field, issue.reason]), [["file_ids", "not_allowed"]]);
+    assert.equal(answer.body.error.fields[0].message, "Attached files can't reach a workflow run on this server yet: they are placed in the run's folder on Archil, and a workflow run here reads files on this machine only.");
+  };
+  refusedAs(await api("POST", "/agents/mode2-flow/runs", { input: { question: "Six times seven?" }, file_ids: [file.file_id] }));
+  refusedAs(await api("POST", "/runs", { external: { source: "host", kind: "flow", id: "inline-flow", version: 1 }, definition: { name: "Flow", description: "Answers.", workflow: answerFlow() }, input: { question: "Six times seven?" }, file_ids: [file.file_id] }));
+  assert.deepEqual((await api("GET", "/agents/mode2-flow/runs")).body.runs, [], "no run");
+  assert.equal(made(), disksBefore, "no disk made for either start");
+  assert.deepEqual(placed(), [], "no file placed in any run's folder");
+  // The same server, the same file: an agentic run's start places it, as before.
+  assert.equal((await whenFree(() => api("POST", "/agents", agent("mode2-agentic", { tools: ["read"] })))).status, 201);
+  const started = await whenFree(() => api("POST", "/agents/mode2-agentic/runs", { input: { content: "Read your inputs." }, file_ids: [file.file_id] }));
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.equal(readLaunchBody((await store.runs.launch(started.body.run_id)).body).filesPlaced, true, "the agentic run's file is placed");
+  assert.ok(placed().some((key) => key.endsWith(`/runs/${started.body.run_id}/work/inputs/docs/plan.md`)), `its file is in its folder: ${JSON.stringify(placed())}`);
 });

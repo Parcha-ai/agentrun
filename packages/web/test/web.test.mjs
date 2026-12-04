@@ -72,7 +72,7 @@ async function run(f, w, steps, label) {
     Object.assign(process.env, step.set ?? {});
     if (step.at !== undefined) f.clock.now = START + step.at;
     const before = await f.asked();
-    const { answer, receipt } = step.url === undefined ? await w.search(step.query, step.options) : await w.fetch(step.url, step.part ?? {});
+    const { answer, receipt } = step.url === undefined ? await w.search(step.query, step.options) : await w.fetch(step.url, step.part ? { part: step.part } : {});
     const after = await f.asked();
     const reached = Object.keys(after).filter((fake) => after[fake] > before[fake]).sort();
     const names = { "firecrawl-keyless": "firecrawl", "exa-keyless": "exa", parallel: "parallel", native: "native", direct: "dialled" };

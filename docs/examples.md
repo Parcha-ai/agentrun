@@ -54,7 +54,7 @@ After `pnpm install --frozen-lockfile` and `pnpm run build`:
 | --- | --- | --- |
 | [Support answers](support-quickstart.md) | `pnpm run demo:support` | Connect your search tool and agent; check an answer before returning it. |
 | [Typed research](authoring.md) | `pnpm run demo` | Reuse one research component across questions and stop when evidence is missing. |
-| [Read a public page with Browser Use](tutorials/monid-browser-use.md) | Start a run in the AgentRun console | Grant Browser Use through Monid and extract a heading from a public page. |
+| [Fill a web form with Browser Use](tutorials/monid-browser-use.md) | Start a run in the AgentRun console | Grant Browser Use through Monid and fill in and submit a public test form. |
 | [Rank a list](../examples/rank-candidates.mjs) | `pnpm run demo:rank` | Score candidates against your brief, drop duplicates, cap each bucket, keep the top k; call it from another workflow. |
 | [Standalone TypeScript app](../examples/starter/README.md) | Follow the app's install steps, then `npm test` and `npm start` | Build outside this checkout with public package imports. |
 | [Harness module](../examples/harness-module/README.md) | `pnpm run test:harness-module-example` | Add a harness to a server without changing it: your agent's facts, how it starts, and what no key fixes ([HARNESS.md](../HARNESS.md)). |

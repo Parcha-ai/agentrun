@@ -9,7 +9,8 @@
 // takes.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -151,22 +152,54 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   return { name, pageCount, dpi: used, pages, text };
 }
 
+/** At most `limit` bytes of `file` from its start, read once: a file that grows while it is read is never read past them.
+ *  `file` is a path already resolved and checked (confined): opened without following a link, so one swapped in for it
+ *  after the check is refused (ELOOP), never read. */
+export async function readCapped(file: string, limit: number): Promise<Uint8Array> {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < limit) {
+      const { bytesRead, buffer } = await handle.read({ buffer: Buffer.alloc(Math.min(1 << 20, limit - total)) });
+      if (bytesRead === 0) break;
+      chunks.push(buffer.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    return new Uint8Array(Buffer.concat(chunks, total));
+  } finally {
+    await handle.close();
+  }
+}
+
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const MAX_IMAGE_BYTES = 16 << 20;
 
-/** A decision node's image by its ref, a path under the run's work directory (a page pdf_pages drew), read through the
- *  run's Workspace (the run's process still hands its folder's path). */
-export const imageLoader = (given: Workspace | string) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
+/** A decision node's image by its ref, a relative path found as pdf_pages finds a document, in the other order: the run's
+ *  work directory first (a page pdf_pages drew, a file under inputs/), read through the run's Workspace (the run's process
+ *  still hands its folder's path), then the server's documents directory (`documents`, --documents), read-only, links
+ *  resolved and never outside it (confined). Neither root is left by a `..` or a link. */
+export const imageLoader = (given: Workspace | string, documents?: string) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
   const work = workspaceAt(given);
   const mime = IMAGE_TYPES[extname(String(ref)).toLowerCase()];
   if (!mime) throw new Error(`the image ${ref} is not a PNG, JPEG, WebP or GIF file`);
-  const rel = typeof ref === "string" && !isAbsolute(ref) ? pdfWorkPath(ref) : undefined;
-  if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory`);
+  const named = typeof ref === "string" && !isAbsolute(ref);
+  const rel = named ? pdfWorkPath(ref) : undefined;
   // One byte past the cap tells a file over it from one at it.
-  const bytes = await work.read(rel, { length: MAX_IMAGE_BYTES + 1 }).catch((error: unknown) => {
-    if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") throw new Error(`the run's work directory has no file ${ref}`);
+  const bytes = rel === undefined ? undefined : await work.read(rel, { length: MAX_IMAGE_BYTES + 1 }).catch((error: unknown) => {
+    if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") return undefined;
     throw error;
   });
-  if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
-  return { bytes, mime };
+  if (bytes !== undefined) {
+    if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    return { bytes, mime };
+  }
+  const found = named && documents ? await confined(documents, ref) : undefined;
+  if (found !== undefined) {
+    const read = await readCapped(found, MAX_IMAGE_BYTES + 1);
+    if (read.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    return { bytes: read, mime };
+  }
+  if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory${documents ? " or the documents directory" : ""}`);
+  throw new Error(`the run's work directory has no file ${ref}${documents ? ", nor has the documents directory" : ""}`);
 };

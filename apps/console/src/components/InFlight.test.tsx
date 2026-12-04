@@ -2,9 +2,13 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
-import { elapsed, InFlight, inFlightWords } from "./InFlight";
+import { decisionIn, elapsed, InFlight, inFlightWords } from "./InFlight";
 import { LiveRun } from "./LiveRun";
 import type { Run, TimelinePage } from "@/lib/v2";
+import type { RunGraph } from "@/workflow-ui/lib/runGraph";
+import deciding from "@/fixtures/run.deciding.json";
+import decidingPage from "@/fixtures/run.deciding.timeline.json";
+import decidingGraph from "@/fixtures/run.deciding.graph.json";
 
 // What a live run waits on: each model request sent and not answered and each tool call not returned, from the
 // timeline page's `in_flight`, with how long, under the run's header, while it is live.
@@ -57,5 +61,42 @@ describe("LiveRun, what the run waits on", () => {
     ended = true;
     for (let i = 0; i < 200 && strip(); i++) await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
     expect(strip()).toBeNull();
+  });
+});
+
+// A workflow run's decision in flight, as serve sends it (fixtures/run.deciding.*, recorded with the second item's
+// decision held): booked under its receipt's id, a sha256, it is named `decision` at the execution path the run asks it
+// at, and the header names it by that path's node in the run's graph, never by the id.
+const HASH = /[0-9a-f]{64}/;
+const graph = decidingGraph.body as unknown as RunGraph;
+
+describe("a workflow decision in flight", () => {
+  it("is named by its node's label and its map item in the run's graph, and in neutral words without them", () => {
+    const [held] = decidingPage.body.in_flight as NonNullable<TimelinePage["in_flight"]>;
+    expect(held.execution_path).toBe("/root/steps/0/items/1/body");
+    expect(inFlightWords(held, decisionIn(graph))).toBe("check deciding item 2");
+    // No graph yet, a path the graph does not hold, or a withheld graph: what it is, in words, and no id.
+    expect(inFlightWords(held)).toBe("a decision");
+    expect(inFlightWords({ ...held, execution_path: "/root/steps/9" }, decisionIn(graph))).toBe("a decision");
+    expect(inFlightWords(held, decisionIn({ ...graph, graph: { nodes: [], edges: [], withheld: true } } as unknown as RunGraph))).toBe("a decision");
+    expect(inFlightWords({ kind: "model", name: "decision", started_at: SENT })).toBe("a decision");
+    // A path outside any map (the run's second step here): its node's label alone.
+    expect(inFlightWords({ ...held, execution_path: "/root/steps/1" }, decisionIn(graph))).toBe("result deciding");
+  });
+  it("shows in the live run's header as its node's label, never a sha256", async () => {
+    const v2 = {
+      getRun: async () => deciding.body as unknown as Run,
+      listFiles: async () => ({ run_id: deciding.body.run_id, files: [], complete: true, truncated: false }),
+      getTimeline: async () => decidingPage.body as unknown as TimelinePage,
+      getRunGraph: async () => graph,
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(LiveRun, { v2: v2 as never, runId: deciding.body.run_id, caps: null, agentName: () => "judged" })));
+    const said = () => host.querySelector("[data-in-flight]")?.textContent ?? "";
+    for (let i = 0; i < 80 && !said().includes("check"); i++) await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+    expect(said()).toContain("check deciding item 2");
+    expect(said()).not.toMatch(HASH);
   });
 });

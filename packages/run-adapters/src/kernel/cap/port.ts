@@ -47,6 +47,16 @@ export interface BeforeRequestOptions {
    *  its own provider's key): what it spent and holds is left out of the key's spend beside modelKeyUsd, as its
    *  allowance is left out of the key's budget. Undefined: every charge counts against the key. */
   offModelKey?(provider: string): boolean;
+  /** Whether a raise of the run's cap by its host grows its model key too (a run with a ceiling above its cap: its host
+   *  raises the key and the cap together), read at each refusal: a request the key cannot hold, with nothing else out, is
+   *  then refused for room with the run's figures, and the run parks for that raise. Undefined or false: refused for good,
+   *  as no raise adds to the key. */
+  keyGrows?(): boolean;
+  /** How the run's model requests are priced: "expected", the input its provider is expected to read from its cache
+   *  (BeforeRequest's inputTokensCached) at the cache-read rate, so a step fits what it is expected to cost and a cache
+   *  miss can book past the cap, by what it missed (the host bills no more than the cap and absorbs that). Absent: the
+   *  worst case, every input token uncached, and no request passes the cap. */
+  capPricing?: "expected";
   /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
    *  allowance. It is booked as ever, under its provider. Undefined: none. */
@@ -86,18 +96,22 @@ const unpriced = (id: string): CapModel => ({ id, api: "unknown", price: null, o
 
 /** What prices a model request: its model and route, its input bound, the output it asks and needs at least, its fee,
  *  and whether it is a side call. */
-export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
+export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "inputTokensCached" | "inputTokensCachedUntil" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
 
 /** `request` as the rule prices it: the one place a request's model is chosen for it (a CLI's request names its model as
  *  its provider does, openai/gpt-6.1-sol for gpt-6.1-sol), so its admission, the wrap-up's note and what the run keeps
- *  back to answer (requestFigures) price it alike: its whole input bound uncached. */
-export function capRequestOf(id: string, request: PricedRequest, options: Pick<BeforeRequestOptions, "modelOf">): ModelCapRequest {
+ *  back to answer (requestFigures) price it alike: its whole input bound uncached, or on a run that prices "expected"
+ *  (`capPricing`) the part its provider is expected to read from its cache at the cache-read rate, until that cache goes
+ *  cold (`inputTokensCachedUntil`): runBooking asks again for a request that waits for room, and one that waited past it
+ *  is priced uncached. */
+export function capRequestOf(id: string, request: PricedRequest, options: Pick<BeforeRequestOptions, "modelOf" | "capPricing">): ModelCapRequest {
   const model = options.modelOf(request.model, request.route) ?? unpriced(request.model);
   return {
     kind: "model",
     id,
     model,
     inputTokens: request.inputTokensMax,
+    ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 && !(isFigure(request.inputTokensCachedUntil) && Date.now() >= request.inputTokensCachedUntil) ? { cachedInputTokens: request.inputTokensCached } : {}),
     ...(request.outputTokensAsked === undefined ? {} : { outputAsked: request.outputTokensAsked }),
     ...(request.outputTokensLeast === undefined ? {} : { outputTokensLeast: request.outputTokensLeast }),
     ...(isFigure(request.feeUsd) && request.feeUsd > 0 ? { feeUsd: request.feeUsd } : {}),
@@ -181,7 +195,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         const capped = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
         // Under a model key's own budget, judged against it too (its spend, its requests in flight): the less output of
         // the two, and one the key cannot hold at its least is refused for room, in the key's words, never at the gateway.
-        const judged = key ? keyJudged(sized, capped, key) : capped;
+        const judged = key ? keyJudged(sized, capped, key, options.keyGrows?.() === true && spentUsd !== null && heldUsd !== null ? { capUsd, spentUsd, heldUsd } : undefined) : capped;
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
         // sends it whole (beside what the run had spent and held as it was admitted; on a run with allowances, beside all
         // of the cap but what its allowance and the pool left it).
@@ -210,8 +224,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
 /** `sized`, admitted by the cap as `capped`, judged against the run's model key (`key`: what it holds, what its model
  *  requests spent and hold): the cap's verdict when the key holds it, else the key's lower output and its hold. When the
  *  key cannot hold its least, refused in words that name the key's budget: for room while other requests hold part of
- *  it, else for good. */
-function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.judge>, key: { capUsd: number; spentUsd: number; heldUsd: number }): ReturnType<typeof capRule.judge> {
+ *  it; else, on a run whose host grows the key with a raise (`grows`: the run's cap, spend and holds), for room with the
+ *  run's figures and the least cap that gives the key what it lacks; else for good. */
+function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.judge>, key: { capUsd: number; spentUsd: number; heldUsd: number }, grows?: { capUsd: number; spentUsd: number; heldUsd: number }): ReturnType<typeof capRule.judge> {
   let keyed: ReturnType<typeof capRule.judge>;
   try {
     keyed = capRule.judge(capped.outputTokensMax === undefined ? sized : { ...sized, outputAsked: capped.outputTokensMax }, key);
@@ -220,8 +235,19 @@ function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.jud
     const left = Math.max(0, key.capUsd - key.spentUsd - key.heldUsd);
     const words = `The run's budget for model requests (${money(key.capUsd)}) has ${money(left)} left, less than one more request on ${sized.model.id} needs`;
     // With its other requests out, for room with the key's figures: the run waits for them to settle and asks again
-    // (run-cap.ts roomOf). With none out, for good: the key is minted once and no raise of the cap adds to it.
+    // (run-cap.ts roomOf). With none out, for good, unless its host grows the key with a raise (`grows`): the key is
+    // minted once and no raise of the cap alone adds to it.
     if (key.heldUsd > 0 && error.figures) throw new CapRefused(`${words}. It goes on once the requests in flight settle.`, { forGood: false, spentUsd: key.spentUsd, figures: { ...error.figures, heldUsd: key.heldUsd } });
+    // A host that grows the key with its raise: parked for that raise, its figures the run's, the least cap that sends it
+    // the run's cap and what the key lacks for it.
+    const p = grows ? priced(capped.outputTokensMax === undefined ? sized : { ...sized, outputAsked: capped.outputTokensMax }) : undefined;
+    const needsUsd = error.figures?.needsUsd ?? (p ? p.cost(p.least) : undefined);
+    if (grows && needsUsd !== undefined && Number.isFinite(needsUsd)) {
+      // What the key lacks counts what it is over by too (a cache miss priced expected can book it past its budget):
+      // the signed balance, never the one its words show.
+      const lacks = needsUsd - (key.capUsd - key.spentUsd - key.heldUsd);
+      throw new CapRefused(`${words}. It goes on once its host raises the run's budgets.`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: raiseFigure(grows.capUsd, grows.capUsd + lacks) } });
+    }
     throw new CapRefused(`${words}, and raising the run's cap does not add to it.`, { forGood: true, spentUsd: key.spentUsd });
   }
   return keyed.outputTokensMax !== undefined && (capped.outputTokensMax === undefined || keyed.outputTokensMax < capped.outputTokensMax) ? { ...capped, outputTokensMax: keyed.outputTokensMax, heldUsd: keyed.heldUsd } : capped;

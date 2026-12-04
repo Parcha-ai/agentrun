@@ -1,8 +1,9 @@
 // A run's spend over the one store (design 2.1): the cap's reading from A's journal, where each run's own database was
-// read before. The same computation — cap.ts spentFrom, unchanged — over the same entries in log order; only where the
-// entries come from changes, so no money behaviour differs (the money-parity rule). A run with no journal spends 0.
+// read before. The same computation (cap.ts spentFrom, unchanged; its twin spentFromYielding lets the event loop run while
+// it renders) over the same entries in log order; only where the entries come from changes, so no money behaviour differs
+// (the money-parity rule). A run with no journal spends 0.
 import type { Context } from "@earendil-works/chord/context";
-import { type Meters, meterFiguresFrom, spentFrom } from "../cap.js";
+import { type Meters, meterFiguresFromYielding, spentFromYielding } from "../cap.js";
 import type { PurgeKept, Store } from "../store/store.js";
 import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costIsBooked } from "../runner/metrics.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
@@ -39,11 +40,11 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
   }
   const model = bookedSpend(entries, "model");
-  return { usd: spentOf(entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
+  return { usd: await spentOf(entries), basis: model.requests > 0 ? costBasisOf(model) : undefined };
 }
 
 /** spentOverStore over a run's journal `entries`. */
-function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): number | null {
+async function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): Promise<number | null> {
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's) reads what its sessions booked for the
   // requests that answered (metrics.ts bookedListSpend), its record's answers reading $0: 0 before any request, an
   // unknown booked spend unknown (null). A request still out is held, not spent: its hold never shows as spend.
@@ -52,7 +53,7 @@ function spentOf(entries: Awaited<ReturnType<typeof runEntries>>): number | null
   // A pi run's paid tool calls (a browser's time, a search, a monid call) are booked on the run's one ledger, not its root:
   // folded back as the charges the file-backed root held (withPaidCosts), as metersOverStore reads them, so a live run's
   // listed spend counts them.
-  const spent = spentFrom(withPaidCosts(entries));
+  const spent = await spentFromYielding(withPaidCosts(entries));
   // Its learned workflow's decisions (LS-07), booked in their own session: at what each charged, as the run's end reads
   // them (metrics.ts bookedSpend, "decisions"), so a running or paused run lists them, and one that reported no cost leaves
   // the listed spend unknown, never the hold the cap counts for it.
@@ -98,7 +99,7 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
     if (kept) return kept.meters as KnownMeters;
     return { tools: 0, tokens: null, browser: { usd: 0, seconds: 0 }, others: 0, known: { tokens: 0, browser: 0, others: 0 } };
   }
-  const figures = meterFiguresFrom(withPaidCosts(raw).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
+  const figures = await meterFiguresFromYielding(withPaidCosts(raw).map((entry) => ({ conversation: Number(entry.conversationId ?? 0), entry })));
   // A run whose record carries no cost of its own (a CLI harness's, a workflow's): its tokens meter is its model requests
   // at what they were booked at (metrics.ts bookedSpend, the one reader), never the $0 its record reads.
   if (!costIsBooked(raw, isCliRecord(raw))) return figures;

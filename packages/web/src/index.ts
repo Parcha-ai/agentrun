@@ -8,8 +8,10 @@
 export {
   type Destination,
   type Destinations,
+  type FetchAsk,
   type FetchOptions,
   type Hold,
+  type JudgeConfig,
   type Receipt,
   type SearchInput,
   type SearchOptions,
@@ -116,7 +118,6 @@ export {
 export {
   type Admit,
   type FetchTry,
-  type Pages,
   type Readers,
   type Via,
   type WebFetchOptions,
@@ -127,6 +128,7 @@ export {
   ADMIT_MS,
   FETCH_ORDER,
   hostOf,
+  Pages,
   PAGES_HELD,
   webFetch,
   webFetchText,
@@ -198,9 +200,9 @@ export {
   STATE_BUDGET_BYTES,
   WALLS,
 } from "./decide/decider.js";
-export { type FetchAnswer, type FoundChunk, type FoundPage, FIND_CHUNKS_MAX, FOUND_CHUNKS, judgePart, LEFT_OUT } from "./decide/fetch.js";
+export { type FetchAnswer, type FoundChunk, type FoundPage, FIND_CHUNKS_MAX, FOUND_CHUNKS } from "./decide/fetch.js";
 export { type InjectionVerdict, type WallVerdict, INJECTION_THRESHOLD, WALL_THRESHOLD } from "./decide/page-guard.js";
 export { PASSAGES_MAX, passagesOf } from "./decide/passages.js";
-export { DECIDE_MS, decisionPay, type DecisionRecord, type Scored, type Sift, type StepOptions, THRESHOLD } from "./decide/record.js";
-export { type DecidePolicy, LOW_RELEVANCE, siftSearch } from "./decide/search.js";
-export { DEFAULT_JEV_SETUP, type FetchSetup, JEV_SETUPS, type JevSetup, type SearchSetup } from "./decide/setup.js";
+export { DECIDE_MS, decisionPay, type DecisionRecord, type FailedRecord, type Scored, type Sift, type StepOptions, THRESHOLD } from "./decide/record.js";
+export { LOW_RELEVANCE, type Ranking, siftSearch } from "./decide/search.js";
+export type { Trim } from "./decide/trim.js";

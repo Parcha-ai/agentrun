@@ -212,8 +212,8 @@ test("learn: false while a live runner does not know it (a release below LEARN_F
     refused(await api("POST", `/runs/${runId}/messages`, { content, learn: false }));
     assert.deepEqual(await snapshot(api, store, runId), before, `nothing written while a runner of ${version ?? "no version"} is there`);
   }
-  // A message without learn is not under it (said shipped before this build: every runner in service knows it).
-  await store.runners.put({ ...BEFORE, version: "0.0.9" });
+  // A message without learn is not under it: a runner of 0.1.0-beta.69 knows said (0.1.0-beta.64), not learn.
+  await store.runners.put({ ...BEFORE, version: "0.1.0-beta.69" });
   const plain = await api("POST", `/runs/${runId}/messages`, { content: HOST(SECOND), said: SECOND });
   assert.equal(plain.status, 202, JSON.stringify(plain.body).slice(0, 400));
   await ended(api, runId);

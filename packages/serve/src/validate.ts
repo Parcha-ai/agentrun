@@ -10,6 +10,7 @@ import { APPROVALS } from "./approvals.js";
 import { carriedProblem, schemaCheck, X_CARRIED } from "./answer-json.js";
 import { learningSettingIssue } from "./learning-setting.js";
 import { UUIDV7, uuidv7Ms } from "./ids.js";
+import { DEFINITION_BODY_FIELDS } from "./body-fields.js";
 
 export const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** An inline agent's source or kind in its external reference (POST /runs): no colon, which the reference's key splits on. */
@@ -200,7 +201,7 @@ export type DefinitionBody = { definition: Json; skills?: Record<string, string>
 /** What is wrong with `{definition, skills?, note?}`, as checkDefinitionBody refuses it: every field issue. */
 export function definitionBodyIssues(body: Json, { creating = true, harnesses }: { creating?: boolean; harnesses?: readonly string[] } = {}): InputIssue[] {
   const out: InputIssue[] = [];
-  for (const key of Object.keys(body)) if (!["definition", "skills", "note"].includes(key)) out.push(issue(key, "not_allowed", `The body keeps no field ${key}.`, `Remove ${key}.`));
+  for (const key of Object.keys(body)) if (!(DEFINITION_BODY_FIELDS as readonly string[]).includes(key)) out.push(issue(key, "not_allowed", `The body keeps no field ${key}.`, `Remove ${key}.`));
   out.push(...definitionIssues(body.definition, { creating, ...(harnesses ? { harnesses } : {}) }));
   if (body.skills !== undefined || creating) skillFileIssues(body.skills ?? {}, out);
   if (body.note !== undefined && !(typeof body.note === "string" && body.note.length <= 2_000)) out.push(issue("note", "wrong_type", "note is text of at most 2000 characters"));
