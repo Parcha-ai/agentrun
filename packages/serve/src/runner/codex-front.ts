@@ -13,7 +13,8 @@
 //
 // A resume app-server refuses because the thread has no rollout yet (no message was sent in it) is answered with a
 // thread started in its place, with the params the TUI started that one with, and a list of such a thread's turns, which
-// app-server refuses too, with none. The TUI resumes its thread, then lists its turns, each time its connection comes
+// app-server refuses too, with none, as is a list of the items of a thread the front started (which app-server does not
+// offer), until a turn starts in it. The TUI resumes its thread, then lists its turns, each time its connection comes
 // back (after a network drop or a server restart), and without these it pauses an empty conversation as unavailable
 // until it is relaunched.
 //
@@ -122,6 +123,8 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
   const sockets = new Set<WebSocket>();
   /** Each thread the TUI started, by its id: the params it was started with, for a fresh one in its place. */
   const starts = new Map<string, Record<string, unknown>>();
+  /** The threads the front started in place of one the TUI resumed, while no turn has started in them: no items yet. */
+  const blank = new Set<string>();
   const http = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
   http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const headers: Record<string, string> = {};
@@ -232,6 +235,10 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       const resumed = (message?.params as { threadId?: unknown } | undefined)?.threadId;
       if (message?.method === "thread/resume" && message.id !== undefined && typeof resumed === "string") resuming.set(message.id, resumed);
       if (message?.method === "thread/turns/list" && message.id !== undefined) turnLists.add(message.id);
+      if (message?.method === "turn/start" && typeof resumed === "string") blank.delete(resumed);
+      // The items of a thread the front started in place of another, which the TUI lists after a server restart (its
+      // read of the old thread failed) and app-server does not offer ("not supported yet"): none, until a turn starts.
+      if (message?.method === "thread/items/list" && message.id !== undefined && typeof resumed === "string" && blank.has(resumed)) return void toClient({ id: message.id, result: { data: [], nextCursor: null, backwardsCursor: null } });
       if (message?.method === "command/exec" && message.id !== undefined) {
         void viewCommand(message.id, (message.params ?? {}) as ExecParams);
         return;
@@ -249,6 +256,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         const thread = (answer.result as { thread?: { id?: unknown } } | undefined)?.thread?.id;
         if (typeof thread !== "string") return void toClient(refused);
         starts.set(thread, params);
+        blank.add(thread);
         log?.(`codex-front: thread ${threadId} had no rollout to resume (no message yet); the TUI goes on in ${thread}`);
         toClient({ ...answer, id });
       });
