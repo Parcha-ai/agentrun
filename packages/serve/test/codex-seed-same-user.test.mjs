@@ -118,7 +118,7 @@ test("only a Codex claim's run is handed the seed: a run of another harness asks
   assert.ok(heldCodexStateSeed(data, undefined) === undefined, "a claim that names no harness gets none");
 });
 
-test("a runner of its own user's runs makes its seed before its first claim: its start returns with the seed held, and a run queued before it is claimed after", async (t) => {
+test("a runner of its own user's runs settles its seed before its first claim: its start returns with the seed held (or, past the wait, said to be none), and a run queued before it is claimed after", async (t) => {
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-same-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   await linkHarnesses(data);
@@ -127,15 +127,23 @@ test("a runner of its own user's runs makes its seed before its first claim: its
   await server.agents.create({ id: "agent-1", name: "Agent one" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const faux = fauxLoops({ turns: 1, turnMs: 10 });
-  const heldAtClaim = [];
-  const createLoop = (deps) => (heldAtClaim.push(heldCodexStateSeed(data, "codex") !== undefined), faux.createLoop(deps));
   const lines = [];
+  const seedLines = () => lines.filter((line) => /state seed/.test(line));
+  const atClaim = [];
+  const createLoop = (deps) => (atClaim.push({ said: seedLines().length, held: heldCodexStateSeed(data, "codex") !== undefined }), faux.createLoop(deps));
   const runner = await startRunnerProcess({ dataDir: data, name: "runner-same", runsAs: "process", createLoop, warn: (line) => lines.push(line), env: { ...process.env, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") } });
   t.after(() => runner.close());
-  // Nothing awaited since its start returned: the seed is already held.
-  assert.ok(heldCodexStateSeed(data, "codex"), `held when the start returns: ${lines.join("; ")}`);
+  // Nothing awaited since its start returned: the seed is settled, held or said to be none (a host slower than the
+  // wait), in one line.
+  const said = seedLines();
+  assert.equal(said.length, 1, `one seed line when the start returns: ${lines.join("; ")}`);
+  const held = /held by this runner/.test(said[0]);
+  assert.ok(held || /not made in 5 s/.test(said[0]), said[0]);
+  assert.equal(heldCodexStateSeed(data, "codex") !== undefined, held, "held exactly when it says so");
   await until(async () => (await server.runs.get("run-1")).state === "ended", "the queued run ends");
-  assert.ok(heldAtClaim.length >= 1 && heldAtClaim.every(Boolean), "every claim came after the seed was held");
+  assert.ok(atClaim.length >= 1, "the queued run was claimed");
+  assert.deepEqual(atClaim.map((at) => at.said), atClaim.map(() => 1), "every claim came after the seed was settled");
+  assert.ok(atClaim.every((at) => at.held === held));
 });
 
 test("a runner of its own user's runs waits for its seed at most CODEX_SEED_WAIT_MS: a make not done by then is stopped, said once, and its runs start without one", async (t) => {
@@ -164,6 +172,32 @@ test("a runner of its own user's runs waits for its seed at most CODEX_SEED_WAIT
   assert.ok(heldCodexStateSeed(data, "codex") === undefined);
   // Asked again (a second start of the same runner's claims), it says nothing more.
   await seeding.ready();
+  assert.equal(lines.length, 1);
+});
+
+test("a binary check slower than CODEX_SEED_WAIT_MS holds a runner's claims no longer than the wait, and when it ends no make starts and no seed is held", async (t) => {
+  const codex = await import("@parcha/agentrun-harness-codex");
+  const data = mkdtempSync(join(tmpdir(), "agentrun-codex-same-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  await linkHarnesses(data);
+  // The binary's check (its hash and its --version) still going at the wait's end, on a slow disk or a busy host.
+  let checked;
+  const checking = new Promise((resolve) => (checked = resolve));
+  let makes = 0;
+  const load = async () => ({ ...codex, verifyCodexAsync: () => checking, holdStateSeed: async () => (makes++, { why: "made" }) });
+  const lines = [];
+  const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "process", load, waitMs: 200 });
+  t.after(() => (checked(), seeding.stop()));
+  const at = performance.now();
+  await seeding.ready();
+  const waited = performance.now() - at;
+  assert.ok(waited >= 150 && waited < 2_000, `the claims waited ${Math.round(waited)} ms, not for the check`);
+  assert.equal(lines.length, 1, lines.join("; "));
+  // The check ends after the wait: nothing is made, nothing held, nothing more said.
+  checked();
+  await seeding.done;
+  assert.equal(makes, 0, "no make started after the wait");
+  assert.ok(heldCodexStateSeed(data, "codex") === undefined);
   assert.equal(lines.length, 1);
 });
 

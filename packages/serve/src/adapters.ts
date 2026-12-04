@@ -608,7 +608,8 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
       // Not installed here, or not its build: its runs say so at their claims.
       return;
     }
-    if (!binary) return;
+    // A check that outlived the runner's wait, or its close, starts no make: the runner's claims did not wait for it.
+    if (!binary || signal?.aborted) return;
     const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
     if (!sha256) return;
     // A seed on disk is shared by every run after the one that reads it: a run of the data owner's own uid could rewrite
@@ -643,7 +644,8 @@ export const CODEX_SEED_WAIT_MS = 5_000;
  * of them: the runner claims at once, a Codex run it claims while the make is under way starts without a seed (Codex
  * makes its own databases, as without one), and the runs after it start on copies. With runs of the runner's own user,
  * the runner waits for it (`ready`) before its first claim, so no run of its own is there to write the make's folder; at
- * most `waitMs` (CODEX_SEED_WAIT_MS), and a make not done by then is stopped and said once. A make costs a Codex start
+ * most `waitMs` (CODEX_SEED_WAIT_MS), and a make not done by then is stopped and said once: `ready` returns then, whatever
+ * step the make is at, and nothing it does after makes or holds a seed. A make costs a Codex start
  * and five migrations (about a third of a second, more on one core) and may wait up to 40 s on a Codex that hangs.
  * `stop` (the runner's close) kills a make under way and waits for it, so nothing of it outlives the runner, and lets go
  * of a seed it holds. `done` settles when the make ends; neither it nor `ready` ever rejects.
@@ -660,8 +662,10 @@ export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log:
       const late = await Promise.race([done.then(() => false), new Promise<boolean>((resolve) => (timer = setTimeout(resolve, waitMs, true)))]);
       clearTimeout(timer);
       if (!late) return;
+      // Stopped, and not waited for: a binary check still hashing (or a Codex that has not answered) never holds the
+      // runner's claims past the wait. Whatever of it ends later makes and holds nothing (each step reads the signal),
+      // and the runner's close still waits for it (`stop`).
       stopping.abort();
-      await done;
       log(`no state seed for Codex ${CODEX_VERSION}: not made in ${waitMs / 1000} s, and a make beside this runner's claims could be written by a run of its own user before it is read; each Codex run makes its own databases`);
     })()),
     stop: async () => {

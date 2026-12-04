@@ -593,7 +593,7 @@ test('a held seed is made, read and checked in a folder of its own, which is gon
   stop.abort();
   const tmp2 = scratch();
   const stopped = await holdStateSeed({ command: standInCodex({}), version: CODEX_VERSION, sha256: STAND_IN_SHA, tmp: tmp2, signal: stop.signal });
-  assert.ok('why' in stopped);
+  assert.equal(stopped.why, 'stopped before it started', 'no folder made at all');
   assert.deepEqual(readdirSync(tmp2), []);
 });
 

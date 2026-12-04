@@ -53,7 +53,10 @@ export const STATE_SEED_TRIGGERS: Readonly<Record<(typeof STATE_SEED_FILES)[numb
 /** Why the databases in `dir` are not a seed's (a row of a table STATE_SEED_ROWS keeps empty, another count where it
  *  names one, a sequence that says a row was ever inserted), or undefined. Each opened read-only. */
 export function seedRowsWhy(dir: string): string | undefined {
-  return rowsWhy((name) => new DatabaseSync(join(dir, name), { readOnly: true }));
+  return rowsWhy((name) => {
+    const path = join(dir, name);
+    return new DatabaseSync(path, { readOnly: true });
+  });
 }
 
 /** seedRowsWhy of a seed's files as bytes (HeldStateSeed's), each checked in a database of its own in memory: what is
@@ -66,12 +69,13 @@ export function seedBytesWhy(files: readonly CacheFile[]): string | undefined {
   try {
     return rowsWhy((name) => {
       at = name;
-      const db = new DatabaseSync(':memory:');
+      // Opened read-only, though deserialize gives the connection a database of its own that SQLite does not hold
+      // read-only: what keeps it unwritten is that rowsWhy runs only the reads a copier may run (store-sql-guard's
+      // COPY_SQL), and it is a copy, so the bytes handed on are never the ones it opens.
+      const db = new DatabaseSync(':memory:', { readOnly: true });
       try {
         // node:sqlite's deserialize (in every Node this package runs on, >= 24.22.3; not yet in its types).
         (db as DatabaseSync & { deserialize(bytes: Uint8Array): void }).deserialize(Uint8Array.from(files.find((f) => f.path === name)!.bytes));
-        // No write of the check's reaches even its own copy.
-        db.exec('PRAGMA query_only = ON');
       } catch (error) {
         db.close();
         throw error;
@@ -424,6 +428,8 @@ export async function holdStateSeed(options: StateSeedBinary & { tmp: string; si
   const started = performance.now();
   const { tmp, signal, ...binary } = options;
   let own: string | undefined;
+  // One stopped before it starts makes no folder at all.
+  if (signal?.aborted) return { why: 'stopped before it started' };
   try {
     own = await mkdtemp(join(tmp, 'agentrun-codex-seed-'));
     const root = join(own, 'seed');
