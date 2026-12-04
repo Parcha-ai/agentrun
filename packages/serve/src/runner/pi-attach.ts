@@ -47,6 +47,7 @@ import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
+import { servePath } from "../serve-file.js";
 
 /** The tools the session's pi offers its model: pi's own four, every one run in the sandbox through the bridge. */
 export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
@@ -63,11 +64,14 @@ export const BOX_SPILL_DIR = "/tmp";
 /** The largest output file kept in the sandbox; a larger one is not kept, and the model is told so. */
 export const SPILL_MAX_BYTES = 64 * 1024 * 1024;
 
+/** Where the runner's bridge listens, for pi alone (its child). */
+const LOOPBACK = "127.0.0.1";
+
 /** The provider pi's models.json names the run's model under. */
 export const PI_PROVIDER = "agentrun";
 
-/** The extension a pane's pi runs with: this package's own, beside this file. */
-export const PI_PANE_EXTENSION = fileURLToPath(new URL("./pi-pane-extension.js", import.meta.url));
+/** The extension a pane's pi runs with: this package's own, an entry of its bundle of its own (pack-stage.mjs ENTRIES). */
+export const PI_PANE_EXTENSION = servePath("dist/runner/pi-pane-extension.js");
 
 export type PiAttachOptions = {
   readonly runId: string;
@@ -337,7 +341,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
       if (!operation) return void res.writeHead(404).end();
       return void bridgeRequest(req, res, operation);
     });
-    await new Promise<void>((resolve, reject) => bridge.once("error", reject).listen(0, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolve, reject) => bridge.once("error", reject).listen(0, LOOPBACK, () => resolve()));
     stops.push(() => new Promise<void>((resolve) => { bridge.closeAllConnections(); bridge.close(() => resolve()); }));
     const bridgePort = (bridge.address() as AddressInfo).port;
 
@@ -407,7 +411,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
       cwd: "/",
       env: {
         PATH: opts.path ?? "/usr/bin:/bin", HOME: work, TMPDIR: spill, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
-        [keyEnv]: proxyKey, AGENTRUN_PANE_BRIDGE: `http://127.0.0.1:${bridgePort}`, AGENTRUN_PANE_BRIDGE_TOKEN_FILE: bridgeTokenFile,
+        [keyEnv]: proxyKey, AGENTRUN_PANE_BRIDGE: `http://${LOOPBACK}:${bridgePort}`, AGENTRUN_PANE_BRIDGE_TOKEN_FILE: bridgeTokenFile,
         ...(opts.mcp ? { [mcpTokenEnv]: opts.mcp.token } : {}),
       },
       stdio: ["pipe", "pipe", "pipe"],
