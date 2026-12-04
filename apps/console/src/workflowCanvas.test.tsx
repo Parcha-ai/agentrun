@@ -525,38 +525,60 @@ describe("the canvas: the workflow's input", () => {
     await leave(nameOf("rows"));
     expect(JSON.parse(text()).schemas.Input.properties).toEqual({ lines: shaped });
   });
-  it("keeps the keyboard on a field's name through its rename, and the default fitting", async () => {
+  it("keeps the default fitting a rename", async () => {
     const { text } = await mount(json(withInput({ type: "object", required: ["task"], additionalProperties: false, properties: { task: { type: "string" } }, default: { task: "hello" } })));
-    nameOf("task").focus();
     await typeInto(nameOf("task"), "documents");
-    await keyOn(nameOf("task"), { key: "Enter" });
-    expect(document.activeElement).toBe(nameOf("documents"));
+    await leave(nameOf("task"));
     expect(JSON.parse(text()).schemas.Input.default).toEqual({ documents: "hello" });
     expect(JSON.parse(exampleInput(JSON.parse(text()))!.text)).toEqual({ documents: "hello" });
   });
-  it("keeps a refused name's draft with its field when another field is removed", async () => {
+  it("keeps each row with its field: the keyboard through a rename, a refused draft through a removal, a freed name apart", async () => {
+    const said = vi.spyOn(console, "error");
     const { text } = await mount(json(withInput({ type: "object", properties: { a: { type: "string" }, b: { type: "string" }, c: { type: "string" } } })));
+    const fields = () => Object.keys(JSON.parse(text()).schemas.Input.properties);
+    const rows = () => [...panel()!.querySelectorAll<HTMLInputElement>("input[aria-label^='input field']")].map((input) => input.value);
+    // Enter on a rename leaves the keyboard on the field's name.
+    nameOf("c").focus();
+    await typeInto(nameOf("c"), "d");
+    await keyOn(nameOf("c"), { key: "Enter" });
+    expect(document.activeElement).toBe(nameOf("d"));
+    // Renaming b to a is refused; removing a leaves b's draft on b, and d as it is.
     await typeInto(nameOf("b"), "a");
     await leave(nameOf("b"));
     expect(panel()!.querySelector("[role=alert]")).toBeTruthy();
     await press(named("Remove a"));
-    expect(Object.keys(JSON.parse(text()).schemas.Input.properties)).toEqual(["b", "c"]);
-    expect(nameOf("c").value).toBe("c");
-    expect(panel()!.querySelector<HTMLInputElement>("[data-input-field=b] input")!.value).toBe("a");
-  });
-  it("gives a name a rename freed a row of its own", async () => {
-    const said = vi.spyOn(console, "error");
-    const { text } = await mount(json(withInput({ type: "object", properties: { a: { type: "string" }, c: { type: "string" } } })));
-    await typeInto(nameOf("a"), "b");
-    await leave(nameOf("a"));
+    expect([fields(), rows()]).toEqual([["b", "d"], ["a", "d"]]);
+    await keyOn(nameOf("b"), { key: "Escape" });
+    // Renaming d to e, adding d and removing e: the rows are the fields left.
+    await typeInto(nameOf("d"), "e");
+    await leave(nameOf("d"));
     await press(buttonWith("Add a field"));
-    await typeInto(named("new input field") as HTMLInputElement, "a");
+    await typeInto(named("new input field") as HTMLInputElement, "d");
     await keyOn(named("new input field")!, { key: "Enter" });
-    await press(named("Remove b"));
-    expect(Object.keys(JSON.parse(text()).schemas.Input.properties)).toEqual(["c", "a"]);
-    expect([...panel()!.querySelectorAll<HTMLInputElement>("[data-input-field] input[aria-label^='input field']")].map((input) => input.value)).toEqual(["c", "a"]);
+    await press(named("Remove e"));
+    expect([fields(), rows()]).toEqual([["b", "d"], ["b", "d"]]);
     expect(said.mock.calls.flat().join(" ")).not.toMatch(/same key/);
     said.mockRestore();
+  });
+  it("moves the keyboard with a renamed field only while it is in that field's row", async () => {
+    const { text } = await mount(json(withInput({ type: "object", properties: { a: { type: "string" }, b: { type: "string" } } })));
+    const fields = () => Object.keys(JSON.parse(text()).schemas.Input.properties);
+    // Tab from the name to its type: the keyboard is on the renamed field's type.
+    await act(async () => nameOf("a").focus());
+    await typeInto(nameOf("a"), "c");
+    await act(async () => picker(panel()!, "a type")!.focus());
+    expect(fields()).toEqual(["c", "b"]);
+    expect(document.activeElement).toBe(picker(panel()!, "c type"));
+    // Leaving for another row's name, or for outside the panel: the keyboard stays where it went.
+    await act(async () => nameOf("c").focus());
+    await typeInto(nameOf("c"), "d");
+    await act(async () => nameOf("b").focus());
+    expect(fields()).toEqual(["d", "b"]);
+    expect(document.activeElement).toBe(nameOf("b"));
+    await typeInto(nameOf("b"), "e");
+    await act(async () => canvas().focus());
+    expect(fields()).toEqual(["d", "e"]);
+    expect(document.activeElement).toBe(canvas());
   });
   it("leaves to the JSON a schema with rules beyond its fields, and draws nothing for JSON that is not a workflow", async () => {
     await mount(json(withInput({ type: "object", properties: { task: { type: "string" } }, allOf: [{ required: ["task"] }] })));
