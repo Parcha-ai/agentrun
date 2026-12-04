@@ -150,7 +150,7 @@ import { stats as statsOverStore } from "./store-reads/stats.js";
 import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type LaunchSealed, openRunLaunch, type RunMcpAuth, RUNNER_STALE_MS, type RunRow, sealRunLaunch, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
-import { agentDeleting, answerOf, logged, purgedAgent } from "./agents.js";
+import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow, notAuditableOf } from "./runner/audit.js";
@@ -7967,6 +7967,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       });
     }
     const fail = (error: unknown) => {
+      // A client that hung up before its body was read to its end (agents.ts clientGone, GREP-3KW): no fault, so no stack
+      // and no Sentry issue, and no answer, which would go nowhere. One request line says the client closed it.
+      if (clientGone(error, req)) {
+        if (log && !quiet) log(logLine("request", { method: req.method ?? "GET", path: (req.url ?? "/").split("?")[0]!, closed: "client" }));
+        return void res.destroy();
+      }
       if (res.headersSent) return void res.end();
       // A request cut before its body was read (push-handler.ts readCapped): its socket goes once the answer is out.
       if (error instanceof HookCut) res.once("finish", () => req.socket.destroy());
