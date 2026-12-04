@@ -82,6 +82,14 @@ test("pi's models.json: the run's model as its one model at the proxy, pi holdin
   const messages = piModels({ provider: { api: "anthropic-messages", origin: "https://upstream.invalid", credential: () => "secret" }, model: "claude-x" }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun;
   assert.equal(messages.baseUrl, "http://127.0.0.1:9", "Anthropic's client adds /v1/messages itself");
   assert.equal(messages.authHeader, true, "the proxy knows a session's request by its bearer key");
+  // A direct Anthropic route: its `like` says only what the model takes as input; the model's own settings from the
+  // route, so pi offers its thinking levels and compacts by its own window.
+  const levels = { off: null, low: "low", medium: "medium", high: "high" };
+  const direct = piModels({ provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => "secret" }, model: "claude-y", contextWindow: 1_000_000, outputCeiling: 128_000, reasoning: true, thinkingLevelMap: levels, like: { input: ["text", "image"] } }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun.models[0];
+  assert.deepEqual([direct.reasoning, direct.contextWindow, direct.maxTokens, direct.thinkingLevelMap, direct.input], [true, 1_000_000, 128_000, levels, ["text", "image"]]);
+  // What `like` says wins: a translated route's window is the one its session takes (translatedWindow).
+  const translated = piModels({ provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "secret" }, model: "z", contextWindow: 1_000_000, outputCeiling: 64_000, reasoning: false, like: { contextWindow: 200_000 } }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun.models[0];
+  assert.deepEqual([translated.reasoning, translated.contextWindow, translated.maxTokens], [false, 200_000, 64_000]);
 });
 
 /** A loopback Responses gateway: the next of `plan`'s tool calls ({ name, arguments }) while it has one, else a bash

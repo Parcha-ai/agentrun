@@ -92,7 +92,7 @@ export type PiAttachOptions = {
   /** A private folder of this claim's: the bridge's token, pi's HOME. Removed at the stop. */
   readonly dir: string;
   /** The run's model route (model-route.ts), as a native pi run reaches it. */
-  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch" | "cost" | "unpriced"> & { readonly like?: SessionLike };
+  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch" | "cost" | "unpriced" | "contextWindow" | "outputCeiling" | "reasoning" | "thinkingLevelMap"> & { readonly like?: SessionLike };
   /** The pane's booking of each model request. */
   readonly hooks: ModelProxyHooks;
   /** The run's effort (low, medium, high): pi's thinking level at the start of a new session. */
@@ -250,8 +250,17 @@ export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyE
   // The model's price as the route has it (input, output, cache read and write, its tiers), as a native pi run's session
   // has it (adapter-run-spec.ts), so pi's own count of a session's cost is the run's; a model with no known price, none.
   const cost = route.unpriced ? undefined : route.cost;
-  const like = { ...route.like, ...(cost ? { cost: cost as NonNullable<SessionLike["cost"]> } : {}) };
-  const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, like, reasoning: route.like?.reasoning ?? false }) as unknown as Record<string, unknown>;
+  // The model's own settings where the route's `like` says none (a direct Anthropic route's says only what it takes as
+  // input): whether it reasons and its levels' efforts, which pi offers a person; its window, which pi compacts by; its
+  // output ceiling. pi-ai's stand-ins otherwise (no reasoning, sessionModel's window and 32,000 tokens out).
+  const own = {
+    ...(route.reasoning !== undefined ? { reasoning: route.reasoning } : {}),
+    ...(route.thinkingLevelMap ? { thinkingLevelMap: route.thinkingLevelMap } : {}),
+    ...(route.contextWindow ? { contextWindow: route.contextWindow } : {}),
+    ...(route.outputCeiling ? { maxTokens: route.outputCeiling } : {}),
+  };
+  const like = { ...own, ...route.like, ...(cost ? { cost: cost as NonNullable<SessionLike["cost"]> } : {}) };
+  const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, like, reasoning: false }) as unknown as Record<string, unknown>;
   const pick = (keys: readonly string[]) => Object.fromEntries(keys.filter((key) => model[key] !== undefined).map((key) => [key, model[key]]));
   return {
     providers: {
