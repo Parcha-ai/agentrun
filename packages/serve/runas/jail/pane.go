@@ -46,7 +46,8 @@
 //     jail leads a session with it as the session's terminal (paneSession: kept when the caller started the jail as its
 //     session leader, taken by TIOCSCTTY when no session holds it), and the CLI runs in the jail's foreground group: so
 //     /dev/tty opens, and resizes and the person's ^C reach the CLI, under either tier. The jail takes ^C, ^\ and ^Z
-//     and does nothing. A terminal another session holds stays the CLI's stdio alone, and the jail warns.
+//     and does nothing. A terminal it can't take (another session's: that session reads what the person types) refuses
+//     the pane.
 //
 // It refuses, in words and with exit 126, when any layer or gate fails: no pane runs half-confined.
 package main
@@ -629,13 +630,7 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 		}},
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
-		{"session", func() (string, error) {
-			said, warning, err := paneSession()
-			if warning != "" {
-				warnings = append(warnings, warning)
-			}
-			return said, err
-		}},
+		{"session", paneSession},
 		{"subreaper", func() (string, error) {
 			if err := prctl(36, 1, 0, 0, 0); err != nil { // PR_SET_CHILD_SUBREAPER
 				return "", err
@@ -1040,21 +1035,24 @@ const (
 // run execs), it keeps that session and terminal. When stdin is a terminal that isn't its session's (setsid has just
 // made a new session, or its caller made one and gave it none), it takes it (TIOCSCTTY, never from another session):
 // /dev/tty then opens, and the CLI, in the jail's foreground group, gets the terminal's resizes and its ^C. A terminal
-// another session holds stays the CLI's stdio alone, and the warning says so: nothing it reaches changes.
-func paneSession() (said, warning string, err error) {
-	if said, err = newSession(); err != nil {
-		return "", "", err
+// it can't take (another session holds it, or stdin is open write-only) refuses the pane: that session reads what the
+// person types and sets the terminal's modes (its echo), and the pane would race it for each key with no resize and
+// no ^C. A shell that forks the jail, not execs it, leaves it there.
+func paneSession() (string, error) {
+	said, err := newSession()
+	if err != nil {
+		return "", err
 	}
 	var termios [64]byte
 	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tcgets, uintptr(unsafe.Pointer(&termios[0]))); e != 0 {
-		return said, "", nil
+		return said, nil
 	}
 	var sid int32
 	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocgsid, uintptr(unsafe.Pointer(&sid))); e == 0 && int(sid) == os.Getpid() {
-		return said + "; stdin its terminal", "", nil
+		return said + "; stdin its terminal", nil
 	}
 	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocsctty, 0); e != 0 {
-		return said, fmt.Sprintf("stdin is a terminal it can't take as its session's (%s): /dev/tty won't open and resizes won't reach the CLI; start the jail as its terminal's session leader", errText(e)), nil
+		return "", fmt.Errorf("stdin is a terminal it can't take as its session's (%s): another session holds it, or it is open write-only; exec the jail as its terminal's session leader (forkpty, then exec; a shell that forks it leaves it in the shell's session)", errText(e))
 	}
-	return said + "; stdin's terminal taken as its own", "", nil
+	return said + "; stdin's terminal taken as its own", nil
 }

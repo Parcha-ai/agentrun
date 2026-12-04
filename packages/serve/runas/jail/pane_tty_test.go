@@ -49,17 +49,27 @@ func onTerminal(t *testing.T, cmd *exec.Cmd, start ttyStart) (string, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	// The other session holding the terminal, ended once the pane is: then the terminal's last other end closes, and
+	// its reader sees the end.
+	var holder *exec.Cmd
+	endHolder := func() {
+		if holder != nil {
+			holder.Process.Kill()
+			holder.Wait()
+			holder = nil
+		}
+	}
 	switch start {
 	case ttyLeader:
 		cmd.SysProcAttr.Setsid, cmd.SysProcAttr.Setctty, cmd.SysProcAttr.Ctty = true, true, 0
 	case ttyHeld:
-		holder := exec.Command("/bin/sleep", "600")
+		holder = exec.Command("/bin/sleep", "600")
 		holder.Stdin = slave
 		holder.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 		if err := holder.Start(); err != nil {
 			t.Fatal(err)
 		}
-		defer func() { holder.Process.Kill(); holder.Wait() }()
+		t.Cleanup(endHolder)
 	}
 	if err := cmd.Start(); err != nil {
 		slave.Close()
@@ -94,6 +104,7 @@ func onTerminal(t *testing.T, cmd *exec.Cmd, start ttyStart) (string, error) {
 		waitErr = <-done
 		t.Errorf("the pane ran past 60 s")
 	}
+	endHolder()
 	select {
 	case <-read:
 	case <-time.After(5 * time.Second):
@@ -140,8 +151,8 @@ func checkTerminal(t *testing.T, out string, err error) {
 }
 
 // Under the pane's layers here (Landlock ABI 4 and up, no gate): the session step, as the jail runs it, keeps its
-// terminal for the CLI however its caller started it, as its session leader or not, and says so when another session
-// holds it.
+// terminal for the CLI however its caller started it, as its session leader or not, and refuses one another session
+// holds.
 func TestATerminalMadeOutsideIsThePanesUnderItsLayers(t *testing.T) {
 	if abi := abiHere(t); abi < 4 {
 		t.Skipf("Landlock ABI %d: a pane needs 4", abi)
@@ -169,19 +180,19 @@ func TestATerminalMadeOutsideIsThePanesUnderItsLayers(t *testing.T) {
 	})
 }
 
-// checkHeld fails unless the jail said it couldn't take a terminal another session holds, and pane-tty then found its
-// terminal not its session's.
+// checkHeld fails unless the jail refused a terminal another session holds, in words and with exit 126, and ran
+// nothing: that session could read what the person types and set the terminal's modes, and the pane would race it.
 func checkHeld(t *testing.T, out string, err error) {
 	t.Helper()
-	if !strings.Contains(out, "stdin is a terminal it can't take as its session's") {
-		t.Errorf("no warning: %q", out)
+	if !strings.Contains(out, "stdin is a terminal it can't take as its session's") || !strings.Contains(out, "nothing ran") {
+		t.Errorf("no refusal: %q", out)
 	}
 	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-		t.Errorf("%v; want pane-tty's 1 (its terminal is not its session's)\n%s", err, out)
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused {
+		t.Errorf("%v; want %d, nothing run\n%s", err, exitRefused, out)
 	}
-	if r := ttyReport(t, out); r.OK {
-		t.Errorf("pane-tty says ok on a terminal another session holds: %+v", r.Needs)
+	if strings.Contains(out, ttyReady) {
+		t.Errorf("pane-tty ran: %q", out)
 	}
 }
 
@@ -192,10 +203,7 @@ func paneTtyHelper(args []string) int {
 	jail := args[0]
 	sigs := make(chan os.Signal, 16)
 	signal.Notify(sigs, paneIgnore...)
-	_, warning, err := paneSession()
-	if warning != "" {
-		os.Stderr.WriteString("panetty: " + warning + "\n")
-	}
+	_, err := paneSession()
 	if err == nil {
 		_, err = keepDescriptors(nil)
 	}
@@ -213,8 +221,8 @@ func paneTtyHelper(args []string) int {
 		_, _, err = paneLandlock(abi, []string{jail}, nil, nil, false)
 	}
 	if err != nil {
-		os.Stderr.WriteString("panetty: " + err.Error() + "\n")
-		return 3
+		os.Stderr.WriteString("panetty: " + err.Error() + "; nothing ran\n")
+		return exitRefused
 	}
 	pid, err := syscall.ForkExec(jail, []string{jail, "pane-child", "--", jail, "pane-tty"}, &syscall.ProcAttr{
 		Env:   []string{},
@@ -256,9 +264,9 @@ func TestATerminalMadeOutsideIsThePanesUnderTierB(t *testing.T) {
 	}
 }
 
-// A terminal another session holds stays the CLI's stdio alone: the jail says so and runs the pane, which then misses
-// what only its session's terminal gives.
-func TestAPaneSaysWhenItsTerminalIsAnotherSessions(t *testing.T) {
+// A terminal another session holds is refused: that session reads what the person types and sets its modes, and the
+// pane would get no resize and no ^C. A shell wrapper that forks the jail, not execs it, starts it there.
+func TestAPaneRefusesATerminalAnotherSessionHolds(t *testing.T) {
 	out, err := tierBTerminal(t, ttyHeld)
 	checkHeld(t, out, err)
 }
