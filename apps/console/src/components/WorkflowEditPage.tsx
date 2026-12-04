@@ -5,7 +5,7 @@ import type { UploadLimits } from "@/components/FilePicker";
 import { WorkflowRunDialog } from "@/components/WorkflowRunDialog";
 import { Banner, Button, buttonVariants, ConfirmDialog, Input } from "@/components/ui";
 import { pageBodyClass, pageClass, pageToolbarClass } from "@/components/ui/toolbar";
-import { type Agent, editBody, type SaveProblem, saveError, workflowIssues } from "@/lib/agentForm";
+import { type Agent, editBody, same, type SaveProblem, saveError, workflowIssues } from "@/lib/agentForm";
 import { type Client, ClientError } from "@/lib/client";
 import type { Upload } from "@/lib/uploads";
 import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
@@ -33,7 +33,6 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
   const [etag, setEtag] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [text, setText] = useState("");
-  const [savedText, setSavedText] = useState("");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<SaveProblem | null>(null);
@@ -48,14 +47,15 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
     v2.getAgent(agentId).then(({ agent: a, etag: t }) => {
       if (!live) return;
       setAgent(a); setEtag(t); setProblem(null); setSaved(null);
-      const start = pretty(a.definition.workflow);
-      setText(start); setSavedText(start);
+      setText(pretty(a.definition.workflow));
     }, (e) => { if (live) setLoadError(problemOf(e).message); });
     return () => { live = false; };
   }, [v2, agentId, tries]);
-  const dirty = !!agent && text !== savedText;
-  const guard = useUnsavedChangesGuard(!saving && dirty);
   const workflow = useMemo(() => parsed(text), [text]);
+  // Unsaved: the text is not the saved workflow, as JSON (a save compares the same way, editBody). Reformatted or with
+  // its keys in another order it is the same workflow; text that does not parse is an edit in progress.
+  const dirty = !!agent && !(workflow !== undefined && same(workflow, agent.definition.workflow));
+  const guard = useUnsavedChangesGuard(!saving && dirty);
   const onText = (t: string) => { setText(t); setSaved(null); };
 
   const save = async () => {
@@ -71,7 +71,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
       const r = await v2.updateDefinition(agent.agent_id, send, etag);
       if (!shown.current) return;
       // The saved workflow is the base the graph marks the next edits against; the text stays as typed.
-      setAgent(r.agent); setEtag(r.etag); setSavedText(text); setNote("");
+      setAgent(r.agent); setEtag(r.etag); setNote("");
       setSaved(`Saved revision ${r.agent.revisions}.`);
     } catch (e) {
       if (shown.current) setProblem(problemOf(e));

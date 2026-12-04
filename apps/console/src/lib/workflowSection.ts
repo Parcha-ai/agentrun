@@ -4,9 +4,10 @@
 import type { Agent } from "./agentForm";
 import { workflowStarter } from "./workflowStarter";
 
-/** The section's address: the list (no id), a new workflow (null), or one workflow's editor. */
+/** The section's address: the list (no id), a new workflow (null), or one workflow's editor. The editor's ends in
+ *  /edit, so an agent whose id is `new` has its own, apart from the new workflow's form. */
 export const workflowsHash = (id?: string | null): string =>
-  id === undefined ? "#/workflows" : id === null ? "#/workflows/new" : `#/workflows/${encodeURIComponent(id)}`;
+  id === undefined ? "#/workflows" : id === null ? "#/workflows/new" : `#/workflows/${encodeURIComponent(id)}/edit`;
 
 /** Whether an agent is a workflow: its current revision is a workflow revision. */
 export const isWorkflow = (a: Pick<Agent, "kind">): boolean => a.kind === "workflow";

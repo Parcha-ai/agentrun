@@ -9,7 +9,7 @@ import { sendUpload, type Upload } from "@/lib/uploads";
 
 type Sent = { status: number; runId?: string; problem?: { message: string; fields?: FieldIssue[] } };
 
-/** Starts a run of a workflow agent's saved revision: its input as JSON (the workflow's example input to start from) and
+/** Starts a run of the revision of a workflow agent the page shows (`agent.revision`, sent as the run's revision): its input as JSON (the workflow's example input to start from) and
  *  files for its `inputs/`, sent at once and named by the run (`file_ids`). A started run opens on its live page; a
  *  refusal is said in the server's words, and Start run sends the same request again (its Idempotency-Key kept), so a
  *  retry never starts a second run. Mounted while open: closing it deletes the files no run named. */
@@ -20,7 +20,8 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
   const [problem, setProblem] = useState<Sent["problem"] | null>(null);
   const keys = useMemo(() => keeper(), []);
   const attachments = useAttachments({ upload, remove: v2.deleteUpload, limits, frozen: sending });
-  const built = startBody("workflow", { text, fileIds: attachments.fileIds });
+  // The revision the page shows, so a save another tab made since never changes what this run starts.
+  const built = startBody("workflow", { text, revision: agent.revision, fileIds: attachments.fileIds });
   const shown = useRef(true);
   useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
   const send = async (id: string, body: Parameters<Client["startRun"]>[1], key: string): Promise<Sent> => {

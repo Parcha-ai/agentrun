@@ -3,12 +3,13 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { UploadLimits } from "@/components/FilePicker";
 import { ListSkeleton } from "@/components/Skeleton";
 import { type NodePanelContext, WorkflowEditPage } from "@/components/WorkflowEditPage";
-import { Banner, Button, Chip, Field, Input, Segmented, Textarea } from "@/components/ui";
+import { Banner, Button, Chip, ConfirmDialog, Field, Input, Segmented, Textarea } from "@/components/ui";
 import { formColumnsClass } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { type Agent, createBody, saveError, WORKFLOW } from "@/lib/agentForm";
 import { allPages, type Client, ClientError } from "@/lib/client";
 import type { Upload } from "@/lib/uploads";
+import { useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
 import { blankWorkflow, isWorkflow, pastedWorkflow, workflowsHash } from "@/lib/workflowSection";
 import { workflowShape } from "@/workflow-ui/lib/workflowDoc";
@@ -100,6 +101,9 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
   const [issues, setIssues] = useState<Issue[]>([]);
   const shown = useRef(true);
   useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
+  // Words typed here are unsaved until the workflow is created: a move away asks first, as the agent builder's does.
+  // While a create is on its way nothing holds, so the move to the new workflow's editor goes.
+  const guard = useUnsavedChangesGuard(!busy && !!(name.trim() || description.trim() || pasted.trim()));
   const read = pastedWorkflow(pasted);
   // What is wrong with the pasted text, said under it once there is text to read.
   const pasteError = from === "paste" && pasted.trim() && !read.ok ? read.message : undefined;
@@ -169,6 +173,9 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
           </div>
         )}
       </div>
+      <ConfirmDialog open={guard.asking} title="Leave without saving?" confirm="Leave" cancel="Stay" onConfirm={guard.leave} onCancel={guard.stay}>
+        This workflow is not created yet. Leaving drops what you typed.
+      </ConfirmDialog>
     </section>
   );
 }

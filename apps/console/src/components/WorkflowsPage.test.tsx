@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowsSection } from "./WorkflowsPage";
 import { createDemoFetch } from "@/demo/backend";
 import { createClient } from "@/lib/client";
+import { holdsMove } from "@/lib/useUnsavedChangesGuard";
 import type { Agent } from "@/lib/agentForm";
 import type { Upload, UploadedFile } from "@/lib/uploads";
 import { WORKFLOW_STARTER } from "@/lib/workflowStarter";
@@ -14,7 +15,10 @@ import { SERVED_AGENT } from "@/test/agent";
 // starts the saved revision with its input and files, then opens the run.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
-afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; });
+afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; location.hash = ""; });
+
+/** The console's own move (App's `go`): a page with unsaved changes holds it and asks first. */
+const consoleGo = (hash: string) => { if (!holdsMove(hash)) location.hash = hash; };
 
 const WF = {
   v: 2, name: "kyb",
@@ -85,7 +89,7 @@ describe("Workflows, the list", () => {
     expect(list?.textContent).toMatch(/1 live/);
     expect(page.host.textContent).not.toContain("Support triage");
     await page.click(/^Open KYB check$/);
-    expect(go).toHaveBeenCalledWith("#/workflows/kyb-check");
+    expect(go).toHaveBeenCalledWith("#/workflows/kyb-check/edit");
   });
 
   it("with no workflow agents says so and offers New workflow", async () => {
@@ -116,7 +120,7 @@ describe("Workflows, a new one", () => {
     await page.click(/^Create workflow$/);
     expect(writes().map((c) => [c.method, c.path])).toEqual([["POST", "/v2/agents"]]);
     expect(writes()[0]!.body).toEqual({ definition: { version: 1, name: "Vendor check", description: "Checks vendors.", workflow: { ...WORKFLOW_STARTER, name: "Vendor check" }, skills: [], tools: [] } });
-    expect(go).toHaveBeenCalledWith("#/workflows/vendor-check");
+    expect(go).toHaveBeenCalledWith("#/workflows/vendor-check/edit");
   });
 
   it("from pasted JSON: the server's check takes it, then the agent is created with that workflow", async () => {
@@ -134,7 +138,30 @@ describe("Workflows, a new one", () => {
     expect(writes().map((c) => [c.method, c.path])).toEqual([["POST", "/v2/workflows/validate"], ["POST", "/v2/agents"]]);
     expect(writes()[0]!.body).toEqual({ workflow: WF });
     expect(writes()[1]!.body).toEqual({ definition: { version: 1, name: "Vendor check", workflow: WF, skills: [], tools: [] } });
-    expect(go).toHaveBeenCalledWith("#/workflows/vendor-check");
+    expect(go).toHaveBeenCalledWith("#/workflows/vendor-check/edit");
+  });
+
+  it("holds a move away while the form has words in it, asks first, and goes on Leave", async () => {
+    const { v2, writes } = server(() => undefined);
+    location.hash = "#/workflows/new";
+    const page = await mount({ v2, go: consoleGo, workflow: null });
+    await page.type(page.field<HTMLInputElement>("#workflow-name")!, "Vendor check");
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows/new");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Leave without saving?");
+    await page.click(/^Leave$/);
+    expect(location.hash).toBe("#/workflows");
+    expect(writes()).toEqual([]);
+  });
+
+  it("lets a created workflow open its editor: nothing is left unsaved, so nothing holds the move", async () => {
+    const { v2 } = server((c) => (c.method === "POST" && c.path === "/v2/agents" ? made(c) : undefined));
+    location.hash = "#/workflows/new";
+    const page = await mount({ v2, go: consoleGo, workflow: null });
+    await page.type(page.field<HTMLInputElement>("#workflow-name")!, "Vendor check");
+    await page.click(/^Create workflow$/);
+    expect(location.hash).toBe("#/workflows/vendor-check/edit");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it("refuses pasted text that is not JSON, inline, and sends nothing", async () => {
@@ -195,6 +222,20 @@ describe("Workflows, the editor", () => {
     expect(page.host.querySelector('[role="status"]')?.textContent).toMatch(/Saved/);
   });
 
+  it("takes the saved workflow reformatted or with its keys reordered as no change: Save stays off and Run on", async () => {
+    const { v2 } = editorServer();
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    const { v, name, schemas, input, output, root: steps } = WF;
+    await page.type(box, JSON.stringify({ root: steps, output, input, schemas, name, v }));
+    expect(page.button(/^Save revision$/)!.disabled).toBe(true);
+    expect(page.button(/^Run$/)!.disabled).toBe(false);
+    expect(page.host.textContent).not.toContain("unsaved changes");
+    await page.type(box, JSON.stringify({ ...WF, name: "kyb-2" }));
+    expect(page.button(/^Save revision$/)!.disabled).toBe(false);
+    expect(page.button(/^Run$/)!.disabled).toBe(true);
+  });
+
   it("shows the server's check of the workflow under its JSON", async () => {
     const { v2 } = editorServer({ ok: false, issues: [{ path: "/root/steps/0", code: "STATE_PATH_UNPRODUCED", message: "check: requires \"vendor\" but no upstream node produces it" }], warnings: [] });
     const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
@@ -235,7 +276,7 @@ describe("Workflows, the editor", () => {
     await settle();
     await page.click(/^Start run$/);
     const start = writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!;
-    expect(start.body).toEqual({ input: { company: "Acme Ltd" }, file_ids: ["file_1"] });
+    expect(start.body).toEqual({ input: { company: "Acme Ltd" }, revision: "kyb-check-r1", file_ids: ["file_1"] });
     expect(start.headers.get("idempotency-key")).toBeTruthy();
     expect(go).toHaveBeenCalledWith("#/runs/run_1");
   });
@@ -247,8 +288,17 @@ describe("Workflows, the editor", () => {
     await page.click(/^Run$/);
     await page.type(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="The workflow\'s input, as JSON"]')!, '{ "company": "Globex" }');
     await page.click(/^Start run$/);
-    expect(writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!.body).toEqual({ input: { company: "Globex" } });
+    expect(writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!.body).toEqual({ input: { company: "Globex" }, revision: "kyb-check-r1" });
     expect(go).toHaveBeenCalledWith("#/runs/run_1");
+  });
+
+  it("Run starts the revision the page shows, not one another tab saved since", async () => {
+    const { v2, writes } = editorServer();
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    expect(page.host.textContent).toContain("revision 1");
+    await page.click(/^Run$/);
+    await page.click(/^Start run$/);
+    expect((writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!.body as { revision?: string }).revision).toBe("kyb-check-r1");
   });
 
   it("a run the server refuses says the server's message as given, and opens nothing", async () => {

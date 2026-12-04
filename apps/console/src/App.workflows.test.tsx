@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { App, route } from "./App";
+import { workflowsHash } from "@/lib/workflowSection";
 import { SERVED_AGENT } from "@/test/agent";
 
 // The Workflows section is a destination of its own in the navigation, beside Agents; the generic agent pages stay.
@@ -12,8 +13,13 @@ afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.in
 it("routes #/workflows, a new workflow and one workflow's editor, and leaves the agent addresses as they were", () => {
   expect(route("#/workflows")).toEqual({ section: "workflows" });
   expect(route("#/workflows/new")).toEqual({ section: "workflows", workflow: null });
-  expect(route("#/workflows/kyb%2Fcheck")).toEqual({ section: "workflows", workflow: "kyb/check" });
+  expect(route("#/workflows/kyb%2Fcheck/edit")).toEqual({ section: "workflows", workflow: "kyb/check" });
   expect(route("#/agents/kyb-check/workflow")).toEqual({ section: "agents", agent: "kyb-check", tab: "workflow" });
+});
+
+it("opens the editor of an agent whose id is new at its own address, never the new workflow's form", () => {
+  expect(route(workflowsHash("new"))).toEqual({ section: "workflows", workflow: "new" });
+  expect(route(workflowsHash(null))).toEqual({ section: "workflows", workflow: null });
 });
 
 it("offers Workflows in the navigation, which opens the list of the server's workflow agents", async () => {

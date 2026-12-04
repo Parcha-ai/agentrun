@@ -139,11 +139,13 @@ export function route(h: string = location.hash): Where & AgentEditorLocation {
   m = h.match(/^#\/agents\/([^/?]+)(?:\/([a-z]+))?$/);
   if (m) return { section: "agents", agent: decodeURIComponent(m[1]), ...(m[2] === "edit" ? { edit: true } : m[2] ? { tab: m[2] } : {}) };
   if (h.startsWith("#/agents")) return { section: "agents", archived: /[?&]archived=true\b/.test(h) };
-  // Workflows: the workflow agents, a new one, and one workflow's editor.
+  // Workflows: the workflow agents, a new one, and one workflow's editor (lib/workflowSection's workflowsHash). The
+  // editor's address ends in /edit, so an agent whose id is `new` never opens the new workflow's form. Any other
+  // address under it is the list.
   if (h === "#/workflows/new") return { section: "workflows", workflow: null };
-  m = h.match(/^#\/workflows\/([^/?]+)$/);
+  m = h.match(/^#\/workflows\/([^/?]+)\/edit$/);
   if (m) return { section: "workflows", workflow: decodeURIComponent(m[1]) };
-  if (h === "#/workflows" || h.startsWith("#/workflows?")) return { section: "workflows" };
+  if (h === "#/workflows" || h.startsWith("#/workflows/") || h.startsWith("#/workflows?")) return { section: "workflows" };
   if (h.startsWith("#/playground")) {
     const params = new URLSearchParams(h.split("?")[1] ?? "");
     const agent = params.get("agent"), operation = params.get("operation"), draft = params.get("draft");
