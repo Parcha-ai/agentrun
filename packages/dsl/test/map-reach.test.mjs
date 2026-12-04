@@ -111,7 +111,12 @@ test('a key only some route branches write, read inside or past a map or a loop,
   const byMode = { node: 'route', label: 'mode', valuePath: 'mode', branches: { a: { body: agent('extra') }, b: { body: agent('other') } } };
   const pastMap = doc([byMode, map(judged), agent('sum', { e: '{extra}' })]);
   const inLoop = doc([byMode, map(judged), loop(agent('draft', { e: '{extra}' }))]);
-  for (const [workflow, at] of [[inBody, '/root/steps/0/body/steps/1'], [pastMap, '/root/steps/2'], [inLoop, '/root/steps/2/body']]) {
+  // A key only one branch in a loop's body writes is read inside the body (an earlier pass may have written it), never
+  // known past the loop, nor as a map's resultPath past a loop in its body.
+  const looped = loop({ node: 'chain', steps: [{ ...byMode, label: 'pick' }, agent('draft', { e: '{extra}' })] });
+  const pastLoop = doc([map(judged), looped, agent('sum', { e: '{extra}' })]);
+  const asResult = doc([map({ node: 'chain', steps: [looped] }, { resultPath: 'extra' })]);
+  for (const [workflow, at] of [[inBody, '/root/steps/0/body/steps/1'], [pastMap, '/root/steps/2'], [inLoop, '/root/steps/2/body'], [pastLoop, '/root/steps/2'], [asResult, '/root/steps/0']]) {
     const input = { docs: [{ text: 'a', kind: 'a' }], mode: 'a' };
     assert.deepEqual(findings(validateWorkflow(workflow, { input }).warnings), [['STATE_PATH_UNPRODUCED', at]]);
     assert.deepEqual(findings(validateWorkflow(workflow).warnings), [['STATE_PATH_UNPRODUCED', at]]);
