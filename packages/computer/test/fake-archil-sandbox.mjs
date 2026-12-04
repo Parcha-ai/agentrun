@@ -1,5 +1,5 @@
 // A fake of the slice of Archil's `disk` SDK the archil provider calls (src/archil.ts): `new Archil({ apiKey, region })`
-// and its `sandboxes` (create, get, list), each Sandbox's run, refresh, stop, start, pause, resume and delete, and each
+// and its `sandboxes` (create, get, list), each Sandbox's run, stop, pause, resume and delete, and each
 // process's output, sendInput, closeStdin, kill, disconnect and wait. It plays the vendor's sandboxes over the adapter's
 // one fake host (fake-host.mjs): a sandbox is a fake machine, whose root shell runs the adapter's scripts (the Archil
 // helper's verbs among them) and whose computerd answers the bridge, so the provider's create, files and delete go
@@ -9,8 +9,7 @@
 //
 // What it holds to, as the SDK's docs and the live run say (disk 1.15.1; aws-us-east-1, 12-03): a process runs only in a
 // running sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the
-// files; start boots a stopped one with its mounts unless given others; a missing sandbox is ArchilApiError 404; create
-// refuses (400) a label value outside 1 to 63 of letters, digits and ._-, and more than 32 labels.
+// files; a missing sandbox is ArchilApiError 404; create refuses (400) a label value outside 1 to 63 of letters, digits and ._-, and more than 32 labels.
 //
 // The exec command: run() takes the provider's one command alone (argvOf), its argv and the exit mark's nonce in env.
 // Each process plays that command's shell: once what it ran has ended and said all it had, the shell writes the mark
@@ -134,7 +133,7 @@ function deferred() {
  * one chunk with the output's last stdout bytes) or "whole".
  * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
- * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["start", id, options], ["pause", id],
+ * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["pause", id],
  * ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake host), spawned (the real processes it
  * started), machineOf(id), exits() (a promise of every shell exit pending now).
  */
@@ -177,7 +176,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 
 	for (const other of others) {
 		const id = randomUUID();
-		records.set(id, { id, name: other.name, labels: { ...(other.labels ?? {}) }, status: other.status ?? "running", vcpuCount: 1, memSizeMiB: 2048, mounts: [], createdAt: now(), children: new Set(), machine: undefined, network: undefined });
+		records.set(id, { id, name: other.name, labels: { ...(other.labels ?? {}) }, status: other.status ?? "running", vcpuCount: 1, memSizeMiB: 2048, createdAt: now(), children: new Set(), machine: undefined, network: undefined });
 	}
 
 	/**
@@ -319,14 +318,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			status: rec.status,
 			vcpuCount: rec.vcpuCount,
 			memSizeMiB: rec.memSizeMiB,
-			mounts: rec.mounts.map((mount) => ({ ...mount })),
 			createdAt: rec.createdAt,
 			...(rec.exitReason === undefined ? {} : { exitReason: rec.exitReason }),
-			async refresh() {
-				calls.push(["refresh", rec.id]);
-				Object.assign(sandbox, sandboxOf(record(rec.id)));
-				return sandbox;
-			},
 			async run(command, options = {}) {
 				calls.push(["run", rec.id, command, structuredClone({ ...options })]);
 				const now = record(rec.id);
@@ -341,16 +334,6 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				if (now.status === "pausing") throw new ArchilApiError(409, "sandbox_pausing", "a pause is in progress");
 				endProcesses(now);
 				now.status = "stopped";
-				return sandboxOf(now);
-			},
-			async start(options = {}) {
-				calls.push(["start", rec.id, structuredClone({ ...options })]);
-				const now = record(rec.id);
-				if (!["stopped", "paused", "failed", "exited"].includes(now.status)) throw new ArchilApiError(409, "sandbox_start_conflict", `Sandbox ${rec.id} is ${now.status}`);
-				// A cold boot from disk: a paused one's memory, and so its processes, are dropped.
-				endProcesses(now);
-				if (options.mounts !== undefined) now.mounts = options.mounts.map((mount) => ({ diskId: mount.disk, path: mount.path, subdirectory: mount.subdirectory, readOnly: Boolean(mount.readOnly), conditional: Boolean(mount.conditional) }));
-				now.status = "running";
 				return sandboxOf(now);
 			},
 			async pause() {
@@ -392,8 +375,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			}
 			const id = randomUUID();
 			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
-			const mounts = (request.mounts ?? []).map((mount) => ({ diskId: mount.disk, path: mount.path ?? "/mnt/archil", ...(mount.subdirectory === undefined ? {} : { subdirectory: mount.subdirectory }), readOnly: Boolean(mount.readOnly), conditional: Boolean(mount.conditional) }));
-			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, mounts, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage };
+			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage };
 			records.set(id, rec);
 			return sandboxOf(rec);
 		},
