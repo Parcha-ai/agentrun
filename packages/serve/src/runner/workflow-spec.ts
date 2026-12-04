@@ -9,6 +9,9 @@
 // (CapModel.price = model.cost), and the proxy books an answered request at pi-ai's calculateCost, tiered (the provider's
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
 import { randomBytes } from "node:crypto";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -26,7 +29,12 @@ import { codeRunner } from "./code-wasm.js";
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
 import { decisionProvidersIn } from "../decisions.js";
-import { imageLoader } from "../pdf-pages.js";
+import { loadArchilSettings } from "../archil-settings.js";
+import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
+import { filesToCopy, placeRunInputs } from "../uploads.js";
+import { runFolder, runTempFolder } from "../workspace/paths.js";
+import { held as runnerSeam } from "./held.js";
+import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
 import { answersCutInside, CALL_TOOLS, type EffectRun, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
@@ -155,7 +163,7 @@ export interface WorkflowSpecDeps {
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
   readonly keyHeardFor?: (runId: string) => KeyHeard;
-  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets">;
+  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal">;
   readonly env?: NodeJS.ProcessEnv;
   /** The runner's seal key, for reading a claim's sealed secrets from the store (claim-secrets.ts). Given in production, so
    *  the default decision providers and image loader read the run's own stored keys; a test that injects decisionProvidersOf
@@ -174,9 +182,13 @@ export interface WorkflowSpecDeps {
    *  the claim's own sealed keys (claim-secrets.ts + decisions.ts decisionProvidersIn) when `sealKey` is given, so a workflow
    *  decision runs on the run's stored provider key; a test gives a scripted resolver. */
   readonly decisionProvidersOf?: () => DecisionProviders | undefined | Promise<DecisionProviders | undefined>;
-  /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's work folder, when the workflow has a
-   *  decision node; a test gives its own. */
+  /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's work folder, then the documents folder,
+   *  when the workflow has a decision node; a test gives its own. */
   readonly loadImage?: LoadImage;
+  /** The folder a workflow run worked in, given no documents folder, before each run had a folder of its own: /tmp. Where
+   *  the server keeps no run folder on this machine, a run's own folder is made under it (absent: under os.tmpdir()). A
+   *  test gives its own. */
+  readonly oldWorkRoot?: string;
 }
 
 /** The run's decision providers, by id, the one a node that names none is answered by, and who each one's requests are
@@ -197,7 +209,11 @@ interface Claimed {
   readonly capUsd: number | undefined;
   /** The launch's budgets (run-launch.ts RunLaunch.limits): its allowances bind the run's cap. Absent: none given. */
   readonly limits?: RunLaunch["limits"];
+  /** The run's work folder: its own folder (workFolderOf), where its calls write (pdf_pages's pages) and its decisions'
+   *  images load from, and the one GET /runs/{id}/files serves. */
   readonly workRoot: string;
+  /** The server's documents folder (--documents), when it has one: read-only, where pdf_pages looks for a document first. */
+  readonly documents?: string;
   /** The launch's tool plane (which web tools resolve to Parallel), for scoping the run's decision keys. */
   readonly plane: RunLaunch["plane"];
   /** The launch's hold, which with a --faux runner says whether the run's model nodes send a model key at all
@@ -401,7 +417,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       ? (await deps.decisionProvidersOf()) ?? undefined
       : (await decisionProvidersIn(claimedEnv)) ?? undefined;
     // A decision's images load from the run's work folder, unless a test gives its own loader.
-    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageLoader(claimed.workRoot) : undefined);
+    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageLoader(claimed.workRoot, claimed.documents) : undefined);
     let decisionCap: RunDecisions | undefined;
     // The run's paid tool calls on its one cap (TOOL_SESSION), wired at harnessReady: a call node's hold and its request.
     let paidTools: RunTools | undefined;
@@ -540,8 +556,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       },
       settle: async () => {
         const left = await hooks.bookingsSettled();
-        // Past the bound: the end is written, and each request still unbooked counts at its hold and bound (never less).
-        if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended; each counts at its hold and bound`);
+        // Past the bound: the end or the pause is written, and each request still unbooked counts at its hold and bound
+        // (never less).
+        if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended or paused; each counts at its hold and bound`);
       },
       release: async () => {
         for (const proxy of proxies) await proxy.close().catch(() => undefined);
@@ -1028,7 +1045,10 @@ function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Cl
 /** The environment a call node's effect runs with: the runner's run environment (never this process's whole one), with
  *  the run's tool plane (which provider each web tool resolves to), as a non-hand tool's ToolHost.env carries it. */
 function callEnvOf(env: NodeJS.ProcessEnv, claimed: Claimed): NodeJS.ProcessEnv {
-  return claimed.plane === undefined ? env : { ...env, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
+  // The server's documents folder named to the tools that read one (pdf_pages), when it is not the run's work folder. A run
+  // that works in it (one begun before, or on Archil) gets the call env it began with, so its pages keep their names.
+  const documents = claimed.documents === undefined || claimed.workRoot === claimed.documents ? {} : { [DOCUMENTS_ENV]: claimed.documents };
+  return claimed.plane === undefined ? { ...env, ...documents } : { ...env, ...documents, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
 }
 
 /** `cap` with a call node's recorded tool failure thrown as the node's failure, as main's `failing` (app.ts:417-420):
@@ -1383,6 +1403,74 @@ function toolsOf(workflow: Workflow): string[] {
 
 const providerId = (tier: Tier): string => `workflow-session-${tier}`;
 
+/** The mark of a workflow run that works in a folder of its own, laid by its first claim on a build that gives it one,
+ *  before its workflow starts: in its top folder beside its folder, so GET /runs/{id}/files never lists it. */
+const OWN_FOLDER_MARK = "workflow-own-folder";
+
+/** Whether run `runId`'s workflow has begun: its driver document (workflow/store.ts, agentrun.driver) is on its journal. */
+async function begun(store: Pick<Store, "readJournal">, runId: string): Promise<boolean> {
+  const reads = store.readJournal(runId);
+  try {
+    return Boolean(await reads.findDocument({ kind: "agentrun.driver", scope: { kind: "session" }, key: runId } as never, "current", BACKGROUND_CONTEXT));
+  } finally {
+    await reads.close(BACKGROUND_CONTEXT);
+  }
+}
+
+/**
+ * The run's work folder, its own as an agentic run's is: on a server that keeps runs' folders on this machine (Mode 1),
+ * the run's folder under the data directory (openRunWorkspace), made at the claim, with the launch's uploaded files
+ * copied into its inputs/ once (placeRunInputs; a resumed claim finds inputs/ and copies nothing). It is the folder
+ * GET /runs/{id}/files serves, so the pages a run draws are its files. A run's own process copies nothing: its runner
+ * placed the files before the process started (run-child-host.ts heldFor inputs), and the uploads are not its user's.
+ *
+ * A run that began before workflow runs had folders of their own (its workflow has begun, and its claims never laid the
+ * mark) keeps the folder it began in, where the pages its finished calls answered are: the documents folder, else /tmp.
+ * Its runner may have made it a run folder at an earlier claim (one in a process of its own), so the folder being there
+ * says nothing; this claim opens none.
+ *
+ * A server whose runs' folders are on an Archil disk (Mode 2), or a runner given no data directory, has no run folder on
+ * this machine: a run there works in the documents folder when the server has one, else in a folder of its own under the
+ * machine's temporary folder (tempWorkFolderOf), never in the shared temporary folder itself.
+ */
+async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<string> {
+  const before = documents ?? deps.oldWorkRoot ?? "/tmp";
+  if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) return documents ?? (await tempWorkFolderOf(deps, runId, before));
+  const folder = runFolder(deps.data, agentId, runId);
+  const mark = join(dirname(folder), OWN_FOLDER_MARK);
+  const marked = await lstat(mark).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (!marked && (await begun(deps.store, runId))) return before;
+  const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data: deps.data, log: () => {} });
+  if (!marked) await writeFile(mark, "This run's workflow works in work/, its own folder.\n");
+  if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
+  return folder;
+}
+
+/** Run `runId`'s own folder under the machine's temporary folder (deps.oldWorkRoot, else os.tmpdir()), for a run with no
+ *  run folder on this machine and no documents folder: made at its first claim, this user's alone (0700). Its being there
+ *  is the run's mark: a run whose workflow has begun with none began in the shared temporary folder (`before`) and keeps
+ *  it. One there that is a link, another user's, or open to others is no folder of the run's: the claim fails in words. */
+async function tempWorkFolderOf(deps: WorkflowSpecDeps, runId: string, before: string): Promise<string> {
+  const folder = runTempFolder(deps.oldWorkRoot ?? tmpdir(), runId);
+  const there = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (there === undefined) {
+    if (await begun(deps.store, runId)) return before;
+    await mkdir(folder, { mode: 0o700 });
+    return folder;
+  }
+  const uid = process.getuid?.();
+  if (!there.isDirectory() || (uid !== undefined && there.uid !== uid) || (there.mode & 0o077) !== 0) {
+    throw new Error(`The run's work folder ${folder} is not this server's own (a link, another user's, or open to others): remove it, then resume the run.`);
+  }
+  return folder;
+}
+
 /** The run's revision, launch and work folder, read at the claim. */
 async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed> {
   const run = await deps.store.runs.get(runId);
@@ -1393,12 +1481,14 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const launch = launchRow.body as { input?: unknown; max_cost_usd?: unknown; documents?: unknown; plane?: unknown } | null;
   const input = launch && typeof launch.input === "object" && launch.input !== null ? (launch.input as Record<string, unknown>) : {};
   const capUsd = typeof launch?.max_cost_usd === "number" ? launch.max_cost_usd : undefined;
-  const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
+  const documents = typeof launch?.documents === "string" ? launch.documents : undefined;
   // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
   const read = readLaunchBody(launchRow.body);
   // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
   if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
+  // Its folder opened, and its inputs placed, only for a claim that goes on.
+  const workRoot = await workFolderOf(deps, run.agentId, runId, read, documents);
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, ...(documents !== undefined ? { documents } : {}), plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
 }
 
 export { BACKGROUND_CONTEXT };
