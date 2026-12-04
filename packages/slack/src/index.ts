@@ -1,4 +1,4 @@
-// @parcha/agentrun-slack: an AgentRun agent in Slack, on the Vercel Chat SDK and AgentRun's public API.
+// @parcha/agentrun-slack: an AgentRun agent in Slack, on the Chat SDK (the `chat` package) and AgentRun's public API.
 export { startBridge, type Bridge, type BridgeOptions } from "./bridge.js";
 export { configOf, ConfigError, type Config } from "./config.js";
 export { AgentRunLink, signatureOf, type Firing } from "./agentrun.js";

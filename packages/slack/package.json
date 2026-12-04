@@ -2,7 +2,7 @@
   "name": "@parcha/agentrun-slack",
   "version": "0.1.0-beta.83",
   "private": true,
-  "description": "Puts an AgentRun agent in Slack: a mention starts a run, its progress streams into the thread, and thread replies steer it. Built on the Vercel Chat SDK; talks to AgentRun over its public API only.",
+  "description": "Puts an AgentRun agent in Slack: a mention starts a run, its progress streams into the thread, and thread replies steer it. Built on the Chat SDK (the chat package); talks to AgentRun over its public API only.",
   "keywords": [
     "agentrun",
     "agent",
