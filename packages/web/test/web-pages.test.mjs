@@ -1,0 +1,149 @@
+// A Web's pages: what it read, kept so a page is read once a run. Two calls for one page at once share one read; a later
+// fragment of a page reads the run's page; a read that fails is not kept; past PAGES_HELD ended reads the least recently
+// used goes first, and a read under way is never pushed out; each call is handed its own page object (a shallow copy); and each
+// Web keeps its own pages, so two Webs in one process never share a read. Pinned through createWeb, on a fake network.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
+import * as web from "../dist/index.js";
+
+const HOST = "http://pages.example/";
+
+/** A direct-only Web on a fake network: each page `page <url>`, except a path whose `answers` say otherwise (a status, or
+ *  a promise the fetch waits on first). `dialled` lists each URL a request was made for, as sent (no fragment). */
+function pagesWeb({ answers = {}, extra = {} } = {}) {
+  const dialled = [];
+  const lookup = async () => ["93.184.216.34"];
+  const fetchImpl = async (url) => {
+    const sent = new URL(url.href);
+    sent.hash = "";
+    dialled.push(sent.href);
+    const how = answers[sent.pathname]?.shift?.() ?? {};
+    await how.wait;
+    return new Response(`page ${sent.href}`, { status: how.status ?? 200, headers: { "content-type": "text/plain" } });
+  };
+  const guard = { fetch: (url, options) => publicFetch(url, { lookup, fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup, ...options }), html: readPage };
+  return { dialled, w: web.createWeb({ order: { search: [], fetch: ["direct"] }, guard, ...extra }) };
+}
+
+/** A promise and the function that settles it. */
+function gate() {
+  let open;
+  const wait = new Promise((resolve) => (open = resolve));
+  return { wait, open };
+}
+
+const seen = ({ answer, receipt }) => ({ ok: answer.ok, url: answer.url, text: answer.text, cache: receipt.cache, tries: receipt.tries.map((one) => one.provider) });
+
+test("two calls for one page at once share one read: one request, the same page, and the call that joined it records no turn of its own and says cache hit", async () => {
+  const open = gate();
+  const { dialled, w } = pagesWeb({ answers: { "/shared": [{ wait: open.wait }] } });
+  const both = Promise.all([w.fetch(`${HOST}shared`), w.fetch(`${HOST}shared`)]);
+  open.open();
+  const [first, second] = await both;
+  assert.deepEqual(dialled, [`${HOST}shared`]);
+  assert.deepEqual(seen(first), { ok: true, url: `${HOST}shared`, text: `page ${HOST}shared`, cache: undefined, tries: ["direct"] });
+  assert.deepEqual(seen(second), { ok: true, url: `${HOST}shared`, text: `page ${HOST}shared`, cache: "hit", tries: [] });
+});
+
+test("a read started for one fragment is the page for every fragment: each call's answer names the fragment it asked for, with one request, at once or later", async () => {
+  const open = gate();
+  const { dialled, w } = pagesWeb({ answers: { "/doc": [{ wait: open.wait }] } });
+  const both = Promise.all([w.fetch(`${HOST}doc#a`), w.fetch(`${HOST}doc#b`)]);
+  open.open();
+  const [a, b] = await both;
+  const none = await w.fetch(`${HOST}doc`);
+  const c = await w.fetch(`${HOST}doc#c`);
+  const cased = await w.fetch("HTTP://Pages.Example/doc#a");
+  assert.deepEqual(dialled, [`${HOST}doc`], "one request, with no fragment");
+  assert.deepEqual([a, b, none, c, cased].map(seen), [
+    { ok: true, url: `${HOST}doc#a`, text: `page ${HOST}doc`, cache: undefined, tries: ["direct"] },
+    { ok: true, url: `${HOST}doc#b`, text: `page ${HOST}doc`, cache: "hit", tries: [] },
+    { ok: true, url: `${HOST}doc`, text: `page ${HOST}doc`, cache: "hit", tries: [] },
+    { ok: true, url: `${HOST}doc#c`, text: `page ${HOST}doc`, cache: "hit", tries: [] },
+    { ok: true, url: `${HOST}doc#a`, text: `page ${HOST}doc`, cache: "hit", tries: [] },
+  ], "a call with no fragment is handed the page with none; one whose host's case differs, the read's own name");
+});
+
+test("a read that fails is not kept: the calls that shared it share the failure, and the next call reads the page again", async () => {
+  const open = gate();
+  const { dialled, w } = pagesWeb({ answers: { "/flaky": [{ wait: open.wait, status: 503 }, { status: 200 }] } });
+  const both = Promise.all([w.fetch(`${HOST}flaky`), w.fetch(`${HOST}flaky`)]);
+  open.open();
+  const [first, joined] = await both;
+  assert.deepEqual([first.answer.ok, joined.answer.ok, joined.receipt.cache], [false, false, "hit"], "the joined call shares the failed read");
+  const again = await w.fetch(`${HOST}flaky`);
+  assert.deepEqual(seen(again), { ok: true, url: `${HOST}flaky`, text: `page ${HOST}flaky`, cache: undefined, tries: ["direct"] });
+  assert.deepEqual(dialled, [`${HOST}flaky`, `${HOST}flaky`]);
+});
+
+test("past PAGES_HELD pages, the least recently used goes first: a page used again stays, and the page it outlived is read again", async () => {
+  assert.equal(web.PAGES_HELD, 8);
+  const { dialled, w } = pagesWeb();
+  const read = (n) => w.fetch(`${HOST}${n}`);
+  for (let n = 0; n < web.PAGES_HELD; n++) await read(n);
+  assert.equal((await read(0)).receipt.cache, "hit", "page 0 used again");
+  await read(8);
+  assert.equal((await read(0)).receipt.cache, "hit", "page 0 stays");
+  for (let n = 2; n <= 8; n++) assert.equal((await read(n)).receipt.cache, "hit", `page ${n} stays`);
+  assert.equal((await read(1)).receipt.cache, undefined, "page 1, the least recently used, went");
+  assert.deepEqual(dialled.slice(web.PAGES_HELD), [`${HOST}8`, `${HOST}1`]);
+  assert.equal((await read(0)).receipt.cache, undefined, "and page 0, then the least recently used, went for it");
+});
+
+test("a read under way is never pushed out and does not count: eight pages ended and one under way, the eight stay; once it ends, the oldest goes", async () => {
+  const open = gate();
+  const { dialled, w } = pagesWeb({ answers: { "/slow": [{ wait: open.wait }] } });
+  const slow = w.fetch(`${HOST}slow`);
+  for (let n = 0; n < web.PAGES_HELD; n++) await w.fetch(`${HOST}${n}`);
+  for (let n = 0; n < web.PAGES_HELD; n++) assert.equal((await w.fetch(`${HOST}${n}`)).receipt.cache, "hit", `page ${n} stays while slow is read`);
+  const joined = w.fetch(`${HOST}slow`);
+  open.open();
+  assert.equal((await slow).answer.ok, true);
+  assert.equal((await joined).receipt.cache, "hit", "the read under way was still the run's");
+  assert.equal((await w.fetch(`${HOST}0`)).receipt.cache, undefined, "slow ended last-used, so page 0, the oldest, went");
+  assert.deepEqual(dialled.filter((url) => url === `${HOST}slow`), [`${HOST}slow`]);
+});
+
+test("each call is handed its own page object, a shallow copy: its url and text are its own, its links array is the read's, shared by every call", async () => {
+  const { w } = pagesWeb();
+  const first = await w.fetch(`${HOST}copy#a`);
+  assert.deepEqual(first.answer.links, [`${HOST}copy`], "the URL the text writes");
+  first.answer.text = "changed";
+  first.answer.url = "https://changed.example/";
+  first.answer.links.push("https://pushed.example/");
+  const second = await w.fetch(`${HOST}copy#a`);
+  const renamed = await w.fetch(`${HOST}copy#b`);
+  renamed.answer.text = "changed too";
+  const third = await w.fetch(`${HOST}copy#b`);
+  assert.notEqual(second.answer, first.answer);
+  for (const [answer, url] of [[second.answer, `${HOST}copy#a`], [third.answer, `${HOST}copy#b`]]) {
+    assert.deepEqual([answer.url, answer.text], [url, `page ${HOST}copy`], url);
+  }
+  // Today's behaviour, pinned so a change to it is seen: the links array is not copied.
+  assert.equal(second.answer.links, first.answer.links);
+  assert.deepEqual(third.answer.links, [`${HOST}copy`, "https://pushed.example/"]);
+  const part = await w.fetch(`${HOST}copy#a`, { offset: 5 });
+  assert.equal(part.answer.text, `${HOST}copy`);
+});
+
+test("two Webs in one process keep their own pages: a page one read is read again by the other, never a cache hit, and neither evicts the other's", async () => {
+  const one = pagesWeb();
+  const two = pagesWeb();
+  const url = `${HOST}both`;
+  assert.equal((await one.w.fetch(url)).receipt.cache, undefined);
+  assert.equal((await two.w.fetch(url)).receipt.cache, undefined, "the second Web reads the page itself");
+  assert.deepEqual([one.dialled, two.dialled], [[url], [url]]);
+  for (let n = 0; n <= web.PAGES_HELD; n++) await two.w.fetch(`${HOST}${n}`);
+  assert.equal((await one.w.fetch(url)).receipt.cache, "hit", "the first Web's page stays whatever the second reads");
+  assert.equal((await two.w.fetch(url)).receipt.cache, undefined, "the second evicted its own");
+});
+
+test("webFetch given no pages keeps nothing: each call reads the page", async () => {
+  const dialled = [];
+  const lookup = async () => ["93.184.216.34"];
+  const fetchImpl = async (url) => (dialled.push(url.href), new Response("plain", { status: 200, headers: { "content-type": "text/plain" } }));
+  const guard = { fetch: (url, options) => publicFetch(url, { lookup, fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup, ...options }), html: readPage };
+  for (let n = 0; n < 2; n++) assert.equal((await web.webFetch(`${HOST}none`, { guard, order: ["direct"] })).ok, true);
+  assert.deepEqual(dialled, [`${HOST}none`, `${HOST}none`]);
+});
