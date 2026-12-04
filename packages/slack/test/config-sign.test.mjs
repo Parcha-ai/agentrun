@@ -8,7 +8,7 @@ import { configOf, ConfigError, signatureOf } from "../dist/index.js";
 const ENV = {
   SLACK_BOT_TOKEN: "not-a-secret",
   SLACK_APP_TOKEN: "not-a-secret-app",
-  AGENTRUN_URL: "http://127.0.0.1:7340",
+  AGENTRUN_BASE_URL: "http://127.0.0.1:7340",
   AGENTRUN_API_KEY: "not-a-secret",
   AGENTRUN_SLACK_TRIGGER: "trg_1",
   AGENTRUN_SLACK_TRIGGER_SECRET: "whsec_bm90LWEtc2VjcmV0LW5vdC1hLXNlY3JldC0wMQ==",
@@ -28,10 +28,10 @@ test("Socket Mode on the app token; HTTP on the signing secret, at 127.0.0.1:300
 test("every missing setting is named at once, in plain words", () => {
   assert.throws(() => configOf({}), (error) => {
     assert.ok(error instanceof ConfigError);
-    for (const name of ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN nor SLACK_SIGNING_SECRET", "AGENTRUN_URL", "AGENTRUN_API_KEY", "AGENTRUN_SLACK_TRIGGER ", "AGENTRUN_SLACK_TRIGGER_SECRET"]) assert.ok(error.message.includes(name), `${name}: ${error.message}`);
+    for (const name of ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN nor SLACK_SIGNING_SECRET", "AGENTRUN_BASE_URL","AGENTRUN_API_KEY", "AGENTRUN_SLACK_TRIGGER ", "AGENTRUN_SLACK_TRIGGER_SECRET"]) assert.ok(error.message.includes(name), `${name}: ${error.message}`);
     return true;
   });
-  assert.throws(() => configOf({ ...ENV, AGENTRUN_URL: "ftp://x" }), /AGENTRUN_URL is not an http or https URL/);
+  assert.throws(() => configOf({ ...ENV, AGENTRUN_BASE_URL: "ftp://x" }), /AGENTRUN_BASE_URL is not an http or https URL/);
 });
 
 test("a request is signed as Standard Webhooks' own library verifies it", () => {

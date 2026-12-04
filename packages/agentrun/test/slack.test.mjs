@@ -11,7 +11,7 @@ import { cli, scratch } from "./support.mjs";
 function bridgeOn(dir) {
   const bin = join(dir, "bin");
   mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, "agentrun-slack"), '#!/bin/sh\nprintf "url=%s key=%s args=%s\\n" "$AGENTRUN_URL" "${AGENTRUN_API_KEY:+set}" "$*"\nexit 3\n');
+  writeFileSync(join(bin, "agentrun-slack"), '#!/bin/sh\nprintf "url=%s key=%s args=%s\\n" "$AGENTRUN_BASE_URL" "${AGENTRUN_API_KEY:+set}" "$*"\nexit 3\n');
   chmodSync(join(bin, "agentrun-slack"), 0o755);
   return bin;
 }
@@ -24,15 +24,19 @@ test("agentrun slack bridge with no agentrun-slack on PATH says how to get it (e
   assert.match(run.err, /npx @parcha\/agentrun-slack/);
 });
 
-test("agentrun slack bridge runs agentrun-slack with AgentRun's address and key filled, its exit code passed on; a set AGENTRUN_URL is left alone and gets no key", async () => {
+test("agentrun slack bridge runs agentrun-slack with AgentRun's address and key filled, its exit code passed on; an address with no token for it does not start the bridge", async () => {
   const { dir, env } = scratch("slack");
   const path = { ...env, PATH: `${bridgeOn(dir)}${delimiter}${env.PATH}` };
   const filled = await cli({ ...path, AGENTRUN_API_KEY: "not-a-secret" }, ["slack", "bridge", "--base-url", "https://agentrun.example/prefix"]);
   assert.equal(filled.code, 3, filled.err);
   assert.equal(filled.out, "url=https://agentrun.example/prefix key=set args=\n");
-  const own = await cli({ ...path, AGENTRUN_URL: "https://elsewhere.example" }, ["slack", "bridge"]);
+  const own = await cli({ ...path, AGENTRUN_BASE_URL: "https://elsewhere.example/v2", AGENTRUN_API_KEY: "not-a-secret" }, ["slack", "bridge"]);
   assert.equal(own.code, 3, own.err);
-  assert.equal(own.out, "url=https://elsewhere.example key= args=\n", "no token goes to an address this command did not find");
+  assert.equal(own.out, "url=https://elsewhere.example key=set args=\n");
+  const keyless = await cli({ ...path, AGENTRUN_BASE_URL: "https://elsewhere.example" }, ["slack", "bridge"]);
+  assert.equal(keyless.code, 4, keyless.err);
+  assert.match(keyless.err, /No token for https:\/\/elsewhere\.example/);
+  assert.equal(keyless.out, "", "no token goes to an address this command did not find, and the bridge does not start");
   const help = await cli(path, ["slack", "bridge", "--help"]);
   assert.equal(help.code, 0);
   assert.match(help.out, /Usage: agentrun slack bridge/);

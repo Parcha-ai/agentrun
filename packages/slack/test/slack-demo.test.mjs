@@ -46,7 +46,7 @@ test("a mention opens a run that streams into its thread; replies reach it, acro
     SLACK_SIGNING_SECRET: SIGNING_SECRET,
     SLACK_API_URL: slack.url,
     AGENTRUN_SLACK_LISTEN: "127.0.0.1:0",
-    AGENTRUN_URL: origin,
+    AGENTRUN_BASE_URL: origin,
     AGENTRUN_API_KEY: server.token,
     AGENTRUN_SLACK_TRIGGER: trigger.id,
     AGENTRUN_SLACK_TRIGGER_SECRET: trigger.signing_secret,

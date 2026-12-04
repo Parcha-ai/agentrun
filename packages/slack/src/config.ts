@@ -31,7 +31,7 @@ const LOCAL_AGENTRUN = "http://127.0.0.1:7340"; // key-gate: loopback-rule the d
 /** Where each required setting comes from, said when it is missing. */
 const WHERE = new Map<string, string>([
   ["SLACK_BOT_TOKEN", "the Bot User OAuth Token (xoxb-...) from your Slack app's OAuth & Permissions page"],
-  ["AGENTRUN_URL", `your AgentRun's address, as you open its console (${LOCAL_AGENTRUN} for one on this machine)`],
+  ["AGENTRUN_BASE_URL", `your AgentRun's address, as you open its console (${LOCAL_AGENTRUN} for one on this machine)`],
   ["AGENTRUN_API_KEY", "an API key of that AgentRun (Settings → AgentRun API keys in its console)"],
   ["AGENTRUN_SLACK_TRIGGER", "the id of the webhook trigger made for Slack, with conversation on (Triggers in the console)"],
   ["AGENTRUN_SLACK_TRIGGER_SECRET", "that trigger's signing secret, shown once when it was made (whsec_...)"],
@@ -51,8 +51,8 @@ export function configOf(env: Record<string, string | undefined>): Config {
   if (!appToken && !signingSecret) {
     problems.push("Neither SLACK_APP_TOKEN nor SLACK_SIGNING_SECRET is set: set SLACK_APP_TOKEN, the app-level token (xapp-...) with connections:write from your Slack app's Basic Information page, for Socket Mode; or SLACK_SIGNING_SECRET, from the same page, to take Slack's events over HTTP.");
   }
-  const agentrunUrl = need("AGENTRUN_URL");
-  if (agentrunUrl && !(URL.canParse(agentrunUrl) && /^https?:$/.test(new URL(agentrunUrl).protocol))) problems.push("AGENTRUN_URL is not an http or https URL.");
+  const agentrunUrl = need("AGENTRUN_BASE_URL");
+  if (agentrunUrl && !(URL.canParse(agentrunUrl) && /^https?:$/.test(new URL(agentrunUrl).protocol))) problems.push("AGENTRUN_BASE_URL is not an http or https URL.");
   const apiKey = need("AGENTRUN_API_KEY");
   const triggerId = need("AGENTRUN_SLACK_TRIGGER");
   const triggerSecret = need("AGENTRUN_SLACK_TRIGGER_SECRET");

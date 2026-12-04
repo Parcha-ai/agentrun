@@ -13,7 +13,7 @@ thread steer it. Configured from the environment:
   SLACK_APP_TOKEN                 the app-level token (xapp-...), for Socket Mode; or
   SLACK_SIGNING_SECRET            the signing secret, to take Slack's events over HTTP at /slack/events
   AGENTRUN_SLACK_LISTEN           HTTP only: HOST:PORT to listen on (default ${DEFAULT_LISTEN})
-  AGENTRUN_URL                    your AgentRun's address, as you open its console
+  AGENTRUN_BASE_URL               your AgentRun's address, as you open its console
   AGENTRUN_API_KEY                an API key of that AgentRun
   AGENTRUN_SLACK_TRIGGER          the webhook trigger's id (made with conversation on)
   AGENTRUN_SLACK_TRIGGER_SECRET   that trigger's signing secret (whsec_...)

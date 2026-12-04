@@ -45,7 +45,7 @@ It needs Node.js 24.22.3 or newer.
    ```
 
    `agentrun slack bridge` runs this package's `agentrun-slack` command against the AgentRun the CLI talks to, filling
-   `AGENTRUN_URL` and `AGENTRUN_API_KEY` for it. Run `agentrun-slack` (or `npx @parcha/agentrun-slack`) directly and set
+   `AGENTRUN_BASE_URL` and `AGENTRUN_API_KEY` for it. Run `agentrun-slack` (or `npx @parcha/agentrun-slack`) directly and set
    those two yourself; the API key is one from **Settings → AgentRun API keys** in the console.
 6. **Invite the bot** to a channel (`/invite @AgentRun`) and mention it there.
 
@@ -78,7 +78,7 @@ command exits 2.
 | `SLACK_APP_TOKEN` | The app-level token (`xapp-...`, `connections:write`), for Socket Mode. |
 | `SLACK_SIGNING_SECRET` | Instead of `SLACK_APP_TOKEN`: the app's signing secret (**Basic Information**), to take Slack's events over HTTP. |
 | `AGENTRUN_SLACK_LISTEN` | HTTP only: `HOST:PORT` or `PORT` to listen on (default: port 3000 on this machine's loopback address only). |
-| `AGENTRUN_URL` | Your AgentRun's address, as you open its console. `agentrun slack bridge` fills it. |
+| `AGENTRUN_BASE_URL` | Your AgentRun's address, as you open its console. `agentrun slack bridge` fills it. |
 | `AGENTRUN_API_KEY` | An API key of that AgentRun. `agentrun slack bridge` fills it with the address. |
 | `AGENTRUN_SLACK_TRIGGER` | The webhook trigger's id. |
 | `AGENTRUN_SLACK_TRIGGER_SECRET` | That trigger's signing secret (`whsec_...`). |
