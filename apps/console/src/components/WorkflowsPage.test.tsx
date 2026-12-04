@@ -309,10 +309,15 @@ describe("Workflows, the editor", () => {
     expect(toolsOf()!.hasAttribute("data-choice")).toBe(false);
   });
 
-  it("puts what the host passes as the node panel beside the editor", async () => {
-    const { v2 } = editorServer();
-    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check", nodePanel: ({ workflow }) => createElement("p", null, `panel for ${(workflow as { name: string }).name}`) });
-    expect(page.host.querySelector('aside[data-slot="node-form"]')?.textContent).toBe("panel for kyb");
+  it("shows the selected node's form once, inside the editor, and no panel of its own beside it", async () => {
+    const page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
+    const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]');
+    expect(node, "the node check").toBeTruthy();
+    await act(async () => { node!.click(); });
+    await settle();
+    expect(page.host.querySelectorAll('[aria-label="Node properties"]')).toHaveLength(1);
+    expect(page.host.querySelectorAll("[data-node-form]")).toHaveLength(1);
+    expect(page.host.querySelector("[data-slot]")).toBeNull();
   });
 
   it("Run sends the example input and the attached files, then opens the run's live page", async () => {
