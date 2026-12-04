@@ -225,7 +225,9 @@ test("SKILL.md: its front matter, and each recipe block run in order against the
     chmodSync(config, 0o600);
 
     const out = cli(["logout"]);
-    assert.deepEqual([out.code, out.json()], [0, { config_file: config, removed: true }]);
+    // This server's own token is not a key a request can revoke: the server says it offers no revoke, and logout says so.
+    assert.deepEqual([out.code, out.json()], [0, { config_file: config, removed: true, revoked: false, revoke: "not_offered" }]);
+    assert.match(out.err, /^Not revoked: the server at \S+ offers no revoke to a key/);
     assert.equal(existsSync(config), false);
     assert.equal(cli(["logout"]).json().removed, false);
 
