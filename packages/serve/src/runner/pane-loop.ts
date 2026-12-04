@@ -662,8 +662,8 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
 }
 
 /** Each conversation file under `home`'s `under` folder (sessions/; those `keep` takes, when given) read past what was
- *  mirrored (`sizes`, by path), up to its last whole line,
- *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again.
+ *  mirrored (`sizes`, by path), up to its last whole line, that growth handed to `put` and counted, the files in the
+ *  order they were last written (oldest first). A file that shrank (replaced) is not read again.
  *
  *  The runner reads here what the pane's CLI writes: everything beneath `home` is the CLI's to change, links and renames
  *  included, while this reads. So `home` is the real path the runner made, taken before the CLI started (its parent is
@@ -674,7 +674,13 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
   const { under = SESSIONS, keep } = opts;
   const root = join(home, under);
   if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
-  for (const at of await filesUnder(root)) {
+  // Oldest-written first (then by name), so the journal's last piece is the conversation the CLI wrote last: the one a
+  // driver goes on with at the next claim (pane-drivers.ts), whatever the files are named. The time orders alone; what
+  // is read is checked below as ever.
+  const found = await filesUnder(root);
+  const written = new Map(await Promise.all(found.map(async (at) => [at, (await lstat(at).catch(() => undefined))?.mtimeMs ?? 0] as const)));
+  found.sort((x, y) => written.get(x)! - written.get(y)! || (x < y ? -1 : x > y ? 1 : 0));
+  for (const at of found) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path) || (keep && !keep(path))) continue;
     // One read a file, at most MIRROR_READ_MAX, at a tick: the CLI is live and may write a file in place for as long as

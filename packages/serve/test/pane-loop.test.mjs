@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -150,6 +150,28 @@ test("threads: what was mirrored is restored as it was; a partial last line wait
   const again = [];
   await mirrorThreads(b, restored, async (path, text) => void again.push(text));
   assert.deepEqual(again, []);
+});
+
+test("threads: a mirror journals the files that grew oldest-written first, so the journal's last piece is the conversation written last, whatever the names", async (t) => {
+  const home = scratch(t, "pane-threads-order");
+  const files = join(home, "sessions");
+  mkdirSync(files, { recursive: true });
+  // Both grow between two mirrors; a.jsonl, first by name, is the one written last.
+  writeFileSync(join(files, "z.jsonl"), '{"z":1}\n');
+  writeFileSync(join(files, "a.jsonl"), '{"a":1}\n');
+  const now = Date.now() / 1000;
+  utimesSync(join(files, "z.jsonl"), now - 20, now - 20);
+  utimesSync(join(files, "a.jsonl"), now - 10, now - 10);
+  const order = [];
+  const sizes = new Map();
+  await mirrorThreads(home, sizes, async (path) => void order.push(path));
+  assert.deepEqual(order, ["z.jsonl", "a.jsonl"], "the one written last, last");
+  appendFileSync(join(files, "a.jsonl"), '{"a":2}\n');
+  appendFileSync(join(files, "z.jsonl"), '{"z":2}\n');
+  utimesSync(join(files, "a.jsonl"), now - 5, now - 5);
+  utimesSync(join(files, "z.jsonl"), now, now);
+  await mirrorThreads(home, sizes, async (path) => void order.push(path));
+  assert.deepEqual(order.slice(2), ["a.jsonl", "z.jsonl"], "z written last this time: z last");
 });
 
 test("threads: the mirror reads, as the runner, only regular files beneath Codex's own sessions/: a link the CLI makes there (sessions/ itself moved aside for one, a file, a folder, a hard link) mirrors nothing it names", async (t) => {
