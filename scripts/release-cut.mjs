@@ -397,7 +397,8 @@ export async function cutAlone({ root = defaultRoot, sha, date, when }) {
  * `{ skip: true, reason }` when it is another cut's tree: with no commit before it that has a fragment to release, cutHere's; with
  * one, cutAlone's, unless a commit after that one moves a version line of its own (a Python project's client changed with no
  * fragment): released together, it moves once, in the first release; alone, it moves again in `sha`'s. So with one, the trees are
- * compared, cutAlone's tags deleted here before this cut's are made.
+ * compared, cutAlone's tags deleted here before this cut's are made. It is skipped too when the commits before it, released together,
+ * release nothing (a later one took the fragment out again): `sha` would cut on the last release, cutHere's tree.
  */
 export async function cutAfter({ root = defaultRoot, sha, date, when }) {
   const commits = await commitsSinceRelease({ root, sha });
@@ -417,6 +418,9 @@ export async function cutAfter({ root = defaultRoot, sha, date, when }) {
   // cutAlone tags the commits before `sha` even when `sha` has nothing to release (a skip with `before`): those go too.
   if (alone) await forget([...(alone.before ?? []), alone.tag]);
   const first = await cutHere({ root, sha: earlier.at(-1), date, when });
+  // Released together, they may release nothing (a commit after the one with a fragment took it out again): `sha` then cuts on the
+  // last release, which is cutHere's cut, and kept under the same tree's name it would replace those archives.
+  if (first.skip) return { skip: true, reason: `the commits before ${commits.at(-1)} since the last release have nothing to release together: its cut is cutHere's` };
   const cut = await cutHere({ root, sha: commits.at(-1), date, when });
   if (cut.skip || (alone && !alone.skip && alone.tree === cut.tree)) {
     await forget([first.tag, ...(cut.skip ? [] : [cut.tag])]);

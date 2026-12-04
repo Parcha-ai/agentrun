@@ -862,6 +862,22 @@ test('with one commit before it carrying a fragment and none of its own, the thi
   assert.deepEqual(repo.git('tag', '--list').split('\n'), ['v0.1.0-beta.13'], 'the alone cut\'s tag for the commit before it is gone too');
 });
 
+test('the third cut is skipped when the commits before it release nothing together: a later one took the fragment out again, so it would be the first cut', async t => {
+  const repo = repository(t);
+  const day = { date: '2026-12-02', when: '2026-12-02T09:00:00Z' };
+  // repo.sha carries fragments; the next commit reverts all of it; this one carries a fragment of its own.
+  const reverted = repo.commit('revert: two changes', { 'changes/a-fix.md': null, 'changes/dsl-feature.md': null, 'src/a.js': 'a\n', 'python/agentrun/_client.py': 'START = 1\n' });
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  assert.equal((await cutHere({ root: repo.dir, sha: reverted, ...day })).skip, true, 'released together, the two before it release nothing');
+  const first = await cutHere({ root: repo.dir, sha: next, ...day });
+  repo.git('tag', '-d', first.tag);
+  const after = await cutAfter({ root: repo.dir, sha: next, ...day });
+  assert.deepEqual(after, { skip: true, reason: `the commits before ${next} since the last release have nothing to release together: its cut is cutHere's` });
+  assert.deepEqual(repo.git('tag', '--list').split('\n'), ['v0.1.0-beta.13'], 'nothing tagged: the alone cut\'s tags are gone too');
+  // Built, it would be the first cut's tree, kept under that tree's name over the first cut's archives.
+  assert.equal((await cutHere({ root: repo.dir, sha: next, ...day })).tree, first.tree);
+});
+
 test('the command takes --after for the third cut, and one of --alone and --after only', async t => {
   const repo = repository(t);
   const third = repo.commit('feat: a third (#4)', { 'changes/c-feature.md': '---\npackages: repo\nkind: feature\n---\nA third.\n' });
