@@ -467,13 +467,17 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               wake?.();
             });
             while (!stopped && !deps.signal.aborted && sessionEnd === undefined) {
+              // One wait per tick: its abort listener goes with it, whether the timer, a wake or the abort ends it, so a
+              // long-lived pane holds one at a time.
               await new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, mirrorMs);
-                wake = () => {
+                const done = () => {
                   clearTimeout(timer);
+                  deps.signal.removeEventListener("abort", done);
                   resolve();
                 };
-                deps.signal.addEventListener("abort", wake, { once: true });
+                const timer = setTimeout(done, mirrorMs);
+                wake = done;
+                deps.signal.addEventListener("abort", done, { once: true });
               });
               await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads could not be mirrored: ${(error as Error)?.message ?? error}`));
               if (clock.unusedFor(Date.now()) >= idleMs) break;

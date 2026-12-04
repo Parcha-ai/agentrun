@@ -328,7 +328,8 @@ test("the session's front runs a person's !command in the box, shows it as Codex
   client.send({ id: 3, method: "thread/shellCommand", params: { threadId: "th-1", command: "make test 'x'" } });
   await client.until(() => client.got.some((m) => m.method === "turn/completed"));
   assert.ok(!app.got.some((m) => m.method === "thread/shellCommand"), "app-server never sees it: it would refuse it (no local environment), and the TUI would exit");
-  assert.deepEqual(ran, [{ argv: ["bash", "-lc", "make test 'x'"], cwd: "/workspace/app", timeoutMs: 30 * 60_000 }], "in the box, in the thread's folder as app-server named it");
+  assert.deepEqual(ran.map(({ signal, ...rest }) => rest), [{ argv: ["bash", "-lc", "make test 'x'"], cwd: "/workspace/app", timeoutMs: 30 * 60_000 }], "in the box, in the thread's folder as app-server named it");
+  assert.ok(ran[0].signal instanceof AbortSignal && !ran[0].signal.aborted, "with the signal a person's interrupt stops it by");
   assert.deepEqual(touched, ["attach", "work", "done"], "the TUI attached, then its running command: work on the clock while it runs");
   const after = client.got.slice(client.got.findIndex((m) => m.id === 3));
   assert.deepEqual(after.map((m) => m.method ?? `answer ${m.id}`), ["answer 3", "thread/status/changed", "turn/started", "item/started", "item/commandExecution/outputDelta", "item/completed", "thread/status/changed", "turn/completed"], "Codex's own sequence for a person's command");
@@ -351,6 +352,43 @@ test("the session's front runs a person's !command in the box, shows it as Codex
   await client.until(() => client.got.some((m) => m.id === 4));
   assert.equal(client.got.find((m) => m.id === 4).error.code, -32602, "no command, no run");
   assert.equal(ran.length, 1);
+});
+
+test("a person's interrupt of their own !command stops it in the box: the front answers it, app-server never sees it, and the turn ends interrupted; an interrupt of a model turn goes to app-server", { timeout: 30_000 }, async (t) => {
+  const sessionToken = token();
+  const app = await standInAppServer(t, sessionToken);
+  const signals = [];
+  const front = await startCodexFront({
+    upstream: app.port, bind: "127.0.0.1", cwd: "/workspace",
+    // A command that runs until its signal stops it, as the computer's exec.run does when its call is cancelled.
+    run: (command) => new Promise((resolve, reject) => {
+      signals.push(command.signal);
+      command.signal?.addEventListener("abort", () => reject(new Error("computer exec.run: aborted")), { once: true });
+    }),
+  });
+  t.after(() => front.close());
+  const client = await frontClient(front.port, sessionToken);
+  t.after(() => client.ws.terminate());
+
+  client.send({ id: 1, method: "thread/shellCommand", params: { threadId: "th-1", command: "sleep 600" } });
+  await client.until(() => client.got.some((m) => m.method === "turn/started"));
+  const turnId = client.got.find((m) => m.method === "turn/started").params.turn.id;
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false, "running");
+
+  client.send({ id: 2, method: "turn/interrupt", params: { threadId: "th-1", turnId } });
+  await client.until(() => client.got.some((m) => m.method === "turn/completed"));
+  assert.deepEqual(client.got.find((m) => m.id === 2), { id: 2, result: {} }, "the front answers the interrupt of its own turn");
+  assert.equal(signals[0].aborted, true, "the command's signal is aborted: the computer stops it");
+  const done = client.got.find((m) => m.method === "turn/completed").params.turn;
+  assert.deepEqual([done.id, done.status], [turnId, "interrupted"]);
+  const item = client.got.find((m) => m.method === "item/completed").params.item;
+  assert.match(item.aggregatedOutput, /interrupted/);
+  assert.ok(!app.got.some((m) => m.method === "turn/interrupt"), "app-server never sees an interrupt of a turn it never had");
+
+  client.send({ id: 3, method: "turn/interrupt", params: { threadId: "th-1", turnId: "model-turn-7" } });
+  await client.until(() => app.got.some((m) => m.method === "turn/interrupt"));
+  assert.equal(app.got.find((m) => m.method === "turn/interrupt").params.turnId, "model-turn-7", "a model turn's interrupt is app-server's");
 });
 
 test("the session's front runs a view's command (command/exec: /diff's git) in the box as asked, and refuses one that needs a terminal", { timeout: 30_000 }, async (t) => {
