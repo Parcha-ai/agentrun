@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { FIRECRAWL_CREDIT_USD, FIRECRAWL_SCRAPE_CREDITS, FIRECRAWL_SEARCH_CREDITS } from "@parcha/agentrun-web";
+import { FIRECRAWL_CREDIT_USD, FIRECRAWL_SCRAPE_CREDITS, FIRECRAWL_SEARCH_CREDITS } from "@parcha/agentrun-web/server";
 import { bookedIn } from "../dist/paid-calls.js";
 import { planeFor, TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { fetchFor } from "../dist/web-fetch.js";

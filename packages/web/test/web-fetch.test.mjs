@@ -5,9 +5,9 @@
 // web-fetch.test.mjs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as pages from "../dist/index.js";
-import * as web from "../dist/index.js";
-import { PARALLEL_EXTRACT_URL, parallelExtract } from "../dist/index.js";
+import * as pages from "./fixtures/web-entries.mjs";
+import * as web from "./fixtures/web-entries.mjs";
+import { PARALLEL_EXTRACT_URL, parallelExtract } from "../dist/server.js";
 import fakeParallel, { CANARY } from "./fixtures/faux-parallel.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 import { webFetch, withEnv } from "./support.mjs";

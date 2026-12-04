@@ -5431,10 +5431,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push(...JEV_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.jev`));
   // falgateway/1: fal's models and their prices, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).
   fields.push(`DefinitionInput.tool_settings.${FAL_TOOL}.models`);
-  // A workflow run's file_ids where runs' folders are on Archil (runs-over-store.ts prepareLaunch): noted on the contract's
-  // field before POST /runs' body takes it.
+  // Where a workflow run reads its file_ids (runner/workflow-spec.ts workFolderOf): noted on the contract's field before
+  // POST /runs' body takes it.
   const runCreateFields = (schemas.RunCreate as Json & { properties: Record<string, Json> }).properties;
-  runCreateFields.file_ids = { ...runCreateFields.file_ids, "x-agentrun-serve-note": "A workflow agent's run reads them from its `inputs/`, copied there at its claim, where this server keeps runs' folders on this machine. Where it keeps them on Archil, a workflow agent's run can't read attached files yet: a start that names any is `422 input_invalid` at `file_ids` (reason `not_allowed`), nothing started or placed. An agentic run takes them either way." };
+  runCreateFields.file_ids = { ...runCreateFields.file_ids, "x-agentrun-serve-note": "A workflow agent's run reads them from its `inputs/` as an agentic run does, in its own folder: where this server keeps runs' folders on this machine they are copied there at its claim, and where it keeps them on Archil, into its folder on the run's disk at its start." };
   // inlineagent/1: POST /runs' body, the run fields of POST /agents/{agent_id}/runs (RunCreate, as extended above) but a
   // pinned revision and a trigger firing (an inline agent has no trigger), with the agent given inline as POST /agents takes
   // one and its reference in the system that owns it.

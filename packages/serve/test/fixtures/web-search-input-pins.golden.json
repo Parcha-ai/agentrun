@@ -1,0 +1,112 @@
+{
+ "the tool: an objective alone": {
+  "answer": {
+   "text": "{\"provider\":\"firecrawl-keyless\",\"objective\":\"Where Widgets, Inc. is registered\",\"queries\":[\"Where Widgets, Inc. is registered\"],\"results\":[{\"url\":\"https://first.example/widgets\",\"title\":\"Widgets, explained\",\"snippet\":\"All about widgets and their uses.\"},{\"url\":\"https://second.example/gadgets\",\"title\":\"Gadgets\",\"snippet\":\"A second result.\"}]}\nCite the URL of each result you rely on.",
+   "isError": false
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=firecrawl-keyless tries=firecrawl-keyless:ok classifier=off cost_usd=0"
+  ]
+ },
+ "the tool: an objective, queries and n": {
+  "answer": {
+   "text": "{\"provider\":\"firecrawl-keyless\",\"objective\":\"Where Widgets, Inc. is registered\",\"queries\":[\"widgets delaware\",\"widgets inc registered agent\"],\"results\":[{\"url\":\"https://first.example/widgets\",\"title\":\"Widgets, explained\",\"snippet\":\"All about widgets and their uses.\"},{\"url\":\"https://second.example/gadgets\",\"title\":\"Gadgets\",\"snippet\":\"A second result.\"}]}\nCite the URL of each result you rely on.",
+   "isError": false
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=firecrawl-keyless tries=firecrawl-keyless:ok classifier=off cost_usd=0"
+  ]
+ },
+ "the tool: the deprecated query alone": {
+  "answer": {
+   "text": "{\"provider\":\"firecrawl-keyless\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://first.example/widgets\",\"title\":\"Widgets, explained\",\"snippet\":\"All about widgets and their uses.\"},{\"url\":\"https://second.example/gadgets\",\"title\":\"Gadgets\",\"snippet\":\"A second result.\"}]}\nCite the URL of each result you rely on.",
+   "isError": false
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=firecrawl-keyless tries=firecrawl-keyless:ok classifier=off cost_usd=0"
+  ]
+ },
+ "the tool: the deprecated query beside an objective": {
+  "answer": {
+   "text": "{\"provider\":\"firecrawl-keyless\",\"objective\":\"Where Widgets, Inc. is registered\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://first.example/widgets\",\"title\":\"Widgets, explained\",\"snippet\":\"All about widgets and their uses.\"},{\"url\":\"https://second.example/gadgets\",\"title\":\"Gadgets\",\"snippet\":\"A second result.\"}]}\nCite the URL of each result you rely on.",
+   "isError": false
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=firecrawl-keyless tries=firecrawl-keyless:ok classifier=off cost_usd=0"
+  ]
+ },
+ "the tool: a blank objective": {
+  "answer": {
+   "text": "{\"error\":\"web_search needs an objective\"}",
+   "isError": false
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=none tries=none classifier=off cost_usd=0"
+  ]
+ },
+ "the tool: no arguments": {
+  "answer": {
+   "text": "{\"error\":\"web_search needs an objective\"}",
+   "isError": false
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=none tries=none classifier=off cost_usd=0"
+  ]
+ },
+ "a call node: the deprecated query alone": {
+  "answer": {
+   "provider": "firecrawl-keyless",
+   "objective": "widgets delaware",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://first.example/widgets",
+     "title": "Widgets, explained",
+     "snippet": "All about widgets and their uses."
+    },
+    {
+     "url": "https://second.example/gadgets",
+     "title": "Gadgets",
+     "snippet": "A second result."
+    }
+   ]
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=firecrawl-keyless tries=firecrawl-keyless:ok classifier=off cost_usd=0"
+  ]
+ },
+ "a call node: an objective and queries": {
+  "answer": {
+   "provider": "firecrawl-keyless",
+   "objective": "Where Widgets, Inc. is registered",
+   "queries": [
+    "widgets delaware"
+   ],
+   "results": [
+    {
+     "url": "https://first.example/widgets",
+     "title": "Widgets, explained",
+     "snippet": "All about widgets and their uses."
+    },
+    {
+     "url": "https://second.example/gadgets",
+     "title": "Gadgets",
+     "snippet": "A second result."
+    }
+   ]
+  },
+  "lines": [
+   "event=web_destinations search=\"firecrawl-keyless (keyless) > exa-keyless (keyless)\" fetch=direct classifier=off",
+   "event=web_receipt op=search provider=firecrawl-keyless tries=firecrawl-keyless:ok classifier=off cost_usd=0"
+  ]
+ }
+}
