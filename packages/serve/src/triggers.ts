@@ -919,7 +919,7 @@ export class Triggers {
     for (const t of triggers) {
       const detail = this.problem(t.source)!;
       await this.store.triggers.update(t.id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: "source_unreadable", detail } });
-      this.deps.say({ condition: "trigger_source_unreadable", trigger: t.id, error: detail });
+      this.deps.say({ condition: "trigger_source_unreadable", trigger: t.id, error: detail, level: "warn" });
     }
     await this.offThere(triggers);
   }
@@ -1095,7 +1095,7 @@ export class Triggers {
       const refusals = result.refused ? (checkOf(settings?.get(trigger.id, LAST_CHECK))?.refused ?? 0) + 1 : 0;
       if (result.refused && refusals >= REFUSALS_TO_STOP) {
         await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "sign_in_refused", detail: result.refused.detail } });
-        this.deps.say({ condition: "trigger_sign_in_refused", trigger: trigger.id, refused: refusals });
+        this.deps.say({ condition: "trigger_sign_in_refused", trigger: trigger.id, refused: refusals, level: "warn" });
         await this.arm();
       }
       // Its source can't be read again as it is (every feed gone): off now, in its words, until an owner edits it and
@@ -1103,13 +1103,13 @@ export class Triggers {
       // beside a trigger still on.
       if (result.stop && !result.refused) {
         await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "source_unreadable", detail: result.stop.detail } });
-        this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: result.stop.detail });
+        this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: result.stop.detail, level: "warn" });
         await this.offThere([current]);
         await this.arm();
       }
       const message = full ? `${result.check.message} ${DUE_KEPT} firings are still waiting for their runs: the rest wait for the next check.` : result.check.message;
       await settings?.set(trigger.id, LAST_CHECK, JSON.stringify({ at: iso(now), ok: result.check.ok, message, refused: refusals }));
-      if (!result.check.ok) this.deps.say({ condition: "trigger_check_failed", trigger: trigger.id, error: result.check.message });
+      if (!result.check.ok) this.deps.say({ condition: "trigger_check_failed", trigger: trigger.id, error: result.check.message, level: "warn" });
     } catch (error) {
       this.deps.say({ condition: "trigger_poll_unrecorded", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
     }
@@ -1203,7 +1203,7 @@ export class Triggers {
     if (!(await this.store.runs.get(target.run_id))) {
       await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "source_unreadable", detail: RUN_DELETED } });
       await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: RUN_DELETED, from: "due" });
-      this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: RUN_DELETED });
+      this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: RUN_DELETED, level: "warn" });
       await this.offThere([trigger]);
       return;
     }

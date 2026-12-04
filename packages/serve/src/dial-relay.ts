@@ -177,7 +177,7 @@ export function pairedRelayOn(options: PairedRelayOnOptions): { readonly paired:
       }
       if (!at.seenHold && now() - at.since < PAIRED_BRING_MS) continue;
       held.delete(id);
-      void dropRoute(store.settings, id, { ...mine, run: at.run }).catch((error: unknown) => log(logLine("computer_route_undropped", { computer: id, run: at.run, error: error instanceof Error ? error.message : String(error) })));
+      void dropRoute(store.settings, id, { ...mine, run: at.run }).catch((error: unknown) => log(logLine("computer_route_undropped", { computer: id, run: at.run, error: error instanceof Error ? error.message : String(error), level: "error" })));
     }
   }, PRESENCE_RENEW_MS);
   sweep.unref();
