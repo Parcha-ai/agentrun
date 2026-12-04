@@ -19,7 +19,7 @@
     "deleteHomeFile": "path"
   },
   "emit": ["customer", "owner"],
-  "machineKept": ["cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun", "getCliLearningRun", "getHealth", "gitHubCallback", "gitHubInstalled", "grantSourceSync", "importRemoteHistory", "importRemoteTarget", "pollRemoteConnector", "publishSourceSync", "receiveHook_composio", "registerRemoteConnector", "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun"],
+  "machineKept": ["cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun", "getCliLearningRun", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync", "importRemoteHistory", "importRemoteTarget", "pollRemoteConnector", "publishSourceSync", "receiveHook_composio", "registerRemoteConnector", "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun"],
   "omit": {
     "getCaller": "`agentrun whoami` reads it once both backends serve it (capabilities features.caller); until then whoami checks the key on the agents list, and no command or client method of its own is made."
   },

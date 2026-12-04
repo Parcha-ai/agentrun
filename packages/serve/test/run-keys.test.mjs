@@ -134,7 +134,7 @@ test("keys names only the tool keys the run's revision reads, each a value of 8 
   }
   const tooShort = await api("POST", "/agents/searcher/runs", { input: { content: "x" }, keys: { PARALLEL_API_KEY: short } });
   assert.match(tooShort.body.error.fields[0].message, /\b8\b/, "the refusal names the minimum");
-  assert.match((await api("POST", "/agents/searcher/runs", { input: { content: "x" }, keys: { MONID_API_KEY: key } })).body.error.message, /MONID_API_KEY is a key no tool of this run's revision reads: it reads PARALLEL_API_KEY\./);
+  assert.match((await api("POST", "/agents/searcher/runs", { input: { content: "x" }, keys: { MONID_API_KEY: key } })).body.error.message, /MONID_API_KEY is a key no tool of this run's revision reads: it reads FIRECRAWL_API_KEY, PARALLEL_API_KEY\./);
   assert.equal((await api("GET", "/runs?agent=searcher")).body.runs.length, 0, "no run was made");
   // An inline run's keys are checked against the revision its definition makes, as a stored agent's are.
   const inline = await api("POST", "/runs", { external: { source: "host", kind: "agent", id: "a1", version: 1 }, definition: { name: "inline", instructions: "Answer.", tools: ["read"] }, input: { content: "Say hello." }, keys: { PARALLEL_API_KEY: key } });

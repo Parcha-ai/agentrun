@@ -18,6 +18,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -99,7 +102,7 @@ async function world(t, { prior = 0, promoted = false } = {}) {
     const row = await server.runs.get(id);
     return FINAL.includes(row?.state) && row.runner === null && row;
   }, `run ${id} ended`);
-  const launchOf = (question, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...extra });
+  const launchOf = (question, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...extra });
   for (let i = 0; i < prior; i++) {
     await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
     await ended(`prior-${i}`);

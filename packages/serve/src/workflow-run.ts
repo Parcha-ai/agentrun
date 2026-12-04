@@ -39,11 +39,12 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 export type WorkflowIssue = { path: string; code: string; message: string };
 
 /**
- * Every issue POST /workflows/validate lists for `workflow` as a workflow revision listing `tools`, and the DSL's
- * warnings: the DSL's structural validation (code not run, no input), a call node `via: "tool"` whose tool is not in
- * `tools` (`TOOL_NOT_LISTED`; `tools` undefined lists every tool), and what the durable runner refuses before any step
- * (only once the DSL found nothing). A save asks with no `tools`: its run binds a call node's tool listed or not
- * (tools.ts grantedTools). It writes nothing.
+ * Every issue a save of `workflow` as a workflow revision refuses, as POST /workflows/validate lists them, and its
+ * warnings. The issues: the DSL's structural validation (code not run, no input), and what the durable runner refuses
+ * before any step (only once the DSL found nothing). The warnings: the DSL's, and, once the DSL found nothing, one
+ * `TOOL_NOT_LISTED` for each call node `via: "tool"` whose tool `tools` does not list (`tools` undefined lists every
+ * tool). That one is never an issue: the run binds a call node's tool listed or not (tools.ts grantedTools), so a save
+ * takes it. A save asks with no `tools`. It writes nothing.
  */
 export async function workflowIssues(workflow: unknown, tools?: readonly string[]): Promise<{ issues: WorkflowIssue[]; warnings: string[] }> {
   if (!isRecord(workflow)) return { issues: [{ path: "", code: "NODE_FIELD_INVALID", message: "the workflow must be an object" }], warnings: [] };
@@ -56,7 +57,7 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
       const node = entry.path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
-      if (node?.via === "tool" && !tools.includes(node.tool)) issues.push({ path: entry.path, code: "TOOL_NOT_LISTED", message: `call node "${node.label}" uses the tool ${node.tool}, which the revision does not list in its tools` });
+      if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(`TOOL_NOT_LISTED: call node "${node.label}" at ${entry.path} uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`);
     }
   }
   // What the durable runner refuses before any step (each label once), asked of the runner itself on a memory store.
@@ -86,6 +87,10 @@ type RunOptions = {
   tools: readonly string[];
 };
 
+/** The `details.reason` of a workflow run's `run_failed` error: its words are the workflow's own (workflowCarry: the
+ *  nodes that completed and the node it failed at), not a model's or a provider's. */
+export const WORKFLOW_FAILED_REASON = "workflow_failed";
+
 /** The two refusals `startWorkflowRevision` makes before any task: no task, so no journal for `workflowCarry` to read. */
 const BEFORE_ANY_TASK = new Set(["TOOL_NOT_REGISTERED", "INPUT_NOT_TAKEN"]);
 
@@ -113,8 +118,9 @@ export async function startWorkflowRevision(options: RunOptions): Promise<Workfl
  * What the store's `carryBack` takes for a run whose workflow ended in `outcome` (its `status`, and a refusal's `code`
  * and `message`): the state, and the labels of the nodes that completed, in graph order (chains aside), then `failed at
  * <label>` for each deepest node that failed and `escalated at <label>` for the node a gate fired at; with none of
- * these, `<state> before any node completed`. A refusal before any task is `refused: <message>`. It reads the run with
- * `readWorkflowRun` over the run's journal.
+ * these, `<state> before any node completed`. A failed run's own words follow where it failed (`failed at <label>:
+ * <message>`, else `<state> before any node completed: <message>`), on one line and at most FAILURE_WORDS_MAX characters.
+ * A refusal before any task is `refused: <message>`. It reads the run with `readWorkflowRun` over the run's journal.
  */
 export async function workflowCarry(run: Pick<WorkflowRunStart, "runId" | "storage" | "revision">, outcome: Pick<WorkflowOutcome, "status"> & { code?: string; message?: string }, options: { context?: Context } = {}): Promise<{ state: RunState; summary: string }> {
   if (outcome.status === "refused" && outcome.code !== undefined && BEFORE_ANY_TASK.has(outcome.code)) return { state: "failed", summary: `refused: ${outcome.message ?? outcome.code}` };
@@ -124,10 +130,27 @@ export async function workflowCarry(run: Pick<WorkflowRunStart, "runId" | "stora
   const inState = (state: NodeState) => view.graph.nodes.filter((node) => view.status[node.path] === state);
   const done = inState("done").filter((node) => node.kind !== "chain").map((node) => node.label);
   const failed = inState("failed").filter((node, _, all) => !all.some((other) => other.path.startsWith(`${node.path}/`))).map((node) => node.label);
-  const summary = [done.join(", "), failed.length ? `failed at ${failed.join(", ")}` : "", view.escalatedAt ? `escalated at ${view.escalatedAt.label}` : ""];
-  // The store refuses an empty summary: a run with none of the three still says how it ended.
+  // A failed run says why after where: the failure's own words (an output that missed its schema, a step that threw),
+  // on one line and clipped, never the node's label alone.
   const state = stateOf(outcome);
-  return { state, summary: summary.filter(Boolean).join("; ") || `${state} before any node completed` };
+  const why = state === "failed" ? failureWords(outcome) : "";
+  const failedAt = failed.length ? `failed at ${failed.join(", ")}${why ? `: ${why}` : ""}` : "";
+  const summary = [done.join(", "), failedAt, view.escalatedAt ? `escalated at ${view.escalatedAt.label}` : ""];
+  // The store refuses an empty summary: a run with none of the three still says how it ended.
+  const said = summary.filter(Boolean).join("; ") || `${state} before any node completed`;
+  return { state, summary: why && !failed.length ? `${said}: ${why}` : said };
+}
+
+/** The most of a failure's words a run's summary keeps. */
+export const FAILURE_WORDS_MAX = 300;
+
+/** A failed outcome's words for its run's summary: its message on one line, clipped to FAILURE_WORDS_MAX; empty when it
+ *  says nothing beyond its code or the outcome's status (a failure pi recorded with no message). */
+function failureWords(outcome: { status: string; code?: string; message?: string }): string {
+  const message = (outcome.message ?? "").replace(/\s+/g, " ").trim();
+  const bare = [outcome.code, outcome.status, "failed", "faulted"].some((word) => word !== undefined && message.toLowerCase() === word.toLowerCase());
+  const words = bare ? "" : message;
+  return words.length > FAILURE_WORDS_MAX ? `${words.slice(0, FAILURE_WORDS_MAX - 3).trimEnd()}...` : words;
 }
 
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);

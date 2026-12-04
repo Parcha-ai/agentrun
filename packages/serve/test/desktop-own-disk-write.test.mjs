@@ -329,9 +329,13 @@ async function claimed(setting, mode, { groups, runFolder = scratch("claimed-run
   const resolved = await resolveComputer(setting, mode, KINDS, side);
   assert.equal("refused" in resolved, false, resolved.refused);
   const workspace = localWorkspace(runFolder);
+  // Every computer the run's folder is attached to, as runTools attaches it.
+  const attached = [];
+  const attach = workspace.attach.bind(workspace);
+  workspace.attach = (computer, check) => (attached.push(computer), attach(computer, check));
   const started = await resolved.start({ workspace, check: { readBackOf } });
   const run = await runTools(workspace, started.computer, { mode, context: ctx });
-  return { run, started, side, workspace, runFolder, disk, computer: side.computers[0] };
+  return { run, started, side, workspace, attached, runFolder, disk, computer: side.computers[0] };
 }
 /** computer_op's files.write of NAME at /workspace on `run`, in a run that may write a file. */
 const writeOn = (run) => op(run.hostTools(run.kindTools, { writes: true }), "files.write", { path: `/workspace/${NAME}`, data: DATA });
@@ -367,6 +371,7 @@ test("the mount is the run's own folder alone, at /workspace: an exec-off deskto
   assert.ok(claim.computer.methods().includes("readBack"), "read back at /workspace");
   assert.equal(claim.run.apart, undefined);
   assert.equal(claim.run.cwd, "/workspace", "the run's folder is /workspace in the desktop");
+  assert.equal(claim.attached.length, 1, "the run's folder is attached to the desktop that mounts it");
   assert.equal((await writeOn(claim.run)).text, PLAIN);
   assert.equal(readFileSync(join(runFolder, NAME), "utf8"), DATA, "in the run's files");
   await claim.run.end();
@@ -401,7 +406,10 @@ test("a browser is never attached: no computer tools, no note, the run's folder 
   const claim = await claimed({ kind: "browser", provider: "browserbase" }, 2);
   assert.equal(claim.run.apart, undefined);
   assert.deepEqual(claim.run.kindTools, []);
-  assert.equal(claim.run.workspace, claim.workspace, "not attached to anything");
+  assert.deepEqual(claim.attached, [], "not attached to anything");
+  // Its own Workspace: what the run's tools write lands in the run's folder itself.
+  await claim.run.workspace.write("own.txt", "here\n");
+  assert.equal(readFileSync(join(claim.runFolder, "own.txt"), "utf8"), "here\n", "the run's folder its own Workspace");
   await claim.run.end();
   await claim.started.release();
 });

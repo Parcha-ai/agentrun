@@ -16,7 +16,6 @@ import { keyShaped } from "../dist/secret-cut.js";
 import { BOX_IDS } from "../dist/place-offers.js";
 import { providerOptions } from "../dist/computer-keys.js";
 import { computerProviderMakers } from "../dist/workspace/computer-providers.js";
-import { TOOL_FIELDS } from "../dist/tool-keys.js";
 import { toolKeysOverStore } from "../dist/tool-keys-store.js";
 import { ARCHIL_API_KEY_ENV } from "../dist/workspace/archil-key.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
@@ -24,7 +23,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
 import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { agent, answerFlow, client, FAUX, flowAgent, follow, LAUNCH_HOOK_URL, launchHookCanary, linkHarnesses, printed, responsesEndpoint, runDir, scratch } from "./support.mjs";
+import { agent, answerFlow, client, FAUX, flowAgent, follow, LAUNCH_HOOK_URL, launchHookCanary, linkHarnesses, relaySigningCanary, printed, responsesEndpoint, runDir, scratch } from "./support.mjs";
 import { client as pgClient, PG_URL, postgresOnly } from "./store-target.mjs";
 import { CANARY as JEV_CANARY } from "./fixtures/faux-jev.mjs";
 import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
@@ -47,9 +46,9 @@ const CONFINED = existsSync("/usr/bin/setpriv");
 /** Every box's keys, read from the descriptors of the providers that are boxes (place-offers.ts BOX_IDS): each key its
  *  descriptor declares that is named like a key (not DAYTONA_API_URL or FLY_APP), which only its computer provider reads. */
 const BOX_KEYS = BOX_IDS.flatMap((id) => COMPUTER_PROVIDERS.find((entry) => entry.id === id).keys.map((key) => key.name)).filter(keyShaped);
-/** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, and the boxes'
- *  keys. */
-const SERVER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...BOX_KEYS];
+/** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, the key it
+ *  signs its proofs to its runners with, and the boxes' keys. */
+const SERVER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", "AGENTRUN_RELAY_SIGNING_KEY", ...BOX_KEYS];
 /** Every secret serve and a run's process read: each must be on the launcher's list. */
 /** The decision keys: held by the server like the rest, and handed to a workflow run's process only on its decision
  *  descriptor, for its decision provider (decisions.ts), never with the run's secrets. */
@@ -59,7 +58,7 @@ const DECISION_KEYS = ["TYPESAFE_API_KEY", "PARALLEL_API_KEY"];
  *  too, the run's plane picking the vendor. */
 const BROWSERBASE = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"];
 const BROWSER = [...BROWSERBASE, "KERNEL_API_KEY"];
-const TOOL_KEYS = ["MONID_API_KEY", ...BROWSER];
+const TOOL_KEYS = ["FIRECRAWL_API_KEY", "MONID_API_KEY", "FAL_KEY", ...BROWSER];
 /** A harness's own key (harness-table.ts ownKeys): handed to that harness's runs alone, never another's. */
 const OWN_KEYS = ["CURSOR_API_KEY"];
 /** The model keys: every key of pi-ai's providers and the gateway's. A run's process gets those its model needs and no
@@ -161,14 +160,15 @@ function canaries() {
   const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
   // The seal key's must be a key the server takes (43 base64url characters: it never starts on a bad one), and is still a
   // canary: the canary is base64url, padded to a key's length. The launch hook's is a whsec_ one holding its canary.
+  // The relay signing key's is an Ed25519 PEM led by its canary.
   const sealKey = (value) => (assert.ok(value.length <= 43, value), value.padEnd(43, "k"));
-  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
+  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
 }
 
 /** The server, started by its launcher in a session of its own, with `env` (its secrets among it) in its environment.
  *  `args` are the server's, or, as a function of its data directory, the launcher's own (`-- COMMAND ...`). `ready`: the
  *  line its output says it is up with (a server's address; a command that serves none, its own line, and no `api`). */
-async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN_BASE_URL=\S+$/m } = {}) {
+async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN_BASE_URL=\S+$/m, into } = {}) {
   // Its own directory, gone only once every process under the launcher is (below): a harness's CLI starts a session
   // of its own, which a kill of the launcher's group does not reach, and it may still be writing there.
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
@@ -189,7 +189,16 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
   child.once("exit", () => {
     alive = false;
   });
-  t.after(async () => {
+  // Launches that write into this one's data (`into` it): each stopped before this one's directory goes. A test's after
+  // hooks run in the order they were made, so this one's would otherwise remove its data under a launch made later
+  // that is still writing there.
+  const writers = [];
+  let stopped;
+  const stop = () => (stopped ??= (async () => {
+    // Each writer's end awaited, never let stop this one's: what a writer's teardown threw is thrown after this one's
+    // kill, and its directory is kept then, for a writer that could not be stopped may still write there.
+    const ended = await Promise.allSettled(writers.map((writer) => writer()));
+    const failed = ended.find((one) => one.status === "rejected");
     // Every process under the launcher, found before it goes (its children then belong to init), killed, and waited for.
     // Read and signalled in one turn of the event loop, so the launcher is not reaped between the check and the kill.
     const tree = new Set(alive ? treeOf(child.pid) : []);
@@ -210,12 +219,15 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
     for (const end = Date.now() + 10_000; [...tree].some((pid) => (pid === child.pid ? alive : processAlive(pid))); await sleep(50)) {
       if (Date.now() > end) throw new Error(`still running after the test: ${[...tree].filter((pid) => processAlive(pid)).map((pid) => `${pid} ${read(`/proc/${pid}/cmdline`)?.toString().replaceAll("\0", " ").slice(0, 80)}`).join("; ")}`);
     }
+    if (failed) throw failed.reason;
     await rm(dir, { recursive: true, force: true });
-  });
+  })());
+  t.after(stop);
+  into?.writers.push(stop);
   const out = await printed(child, ready);
   assert.deepEqual(readdirSync(tmp), [], "the launcher's FIFO and its directory are gone");
   const base = /AGENTRUN_BASE_URL=(\S+)/.exec(out)?.[1];
-  return { root: child.pid, child, data, api: base === undefined ? undefined : client(base, env.AGENTRUN_TOKEN), output: () => out };
+  return { root: child.pid, child, data, writers, api: base === undefined ? undefined : client(base, env.AGENTRUN_TOKEN), output: () => out };
 }
 
 /** `root` and every process under it (a harness's CLI may start a session of its own, so not by session). */
@@ -292,14 +304,15 @@ test("the boxes' keys read from the descriptors hold Daytona's and both of Modal
 
 // A key the launcher does not name stays in the server's environment, where any process of its user reads it and any
 // child spawned with process.env inherits it: every account key serve reads is on the list, and only the server's and the
-// runner's own code reads one, so no run is handed one but a key a run's `browser` tool takes (Browserbase's, Kernel's).
-test("every computer provider's key and Archil's account key is on the launcher's list, and no run is handed one but a browser tool's", async (t) => {
+// runner's own code reads one, so no run is handed one: a browser vendor's (Browserbase's, Kernel's) neither, since the
+// runner opens the run's browser on it (runner/plane-browser.ts).
+test("every computer provider's key and Archil's account key is on the launcher's list, and no run is handed one, a browser vendor's included", async (t) => {
   const { RUN_SECRETS } = await import("../dist/run-secrets.js");
   for (const name of ACCOUNT_KEYS) assert.ok(SECRET_NAMES.includes(name), `${name} is on the launcher's list of secrets`);
-  const serverOnly = ACCOUNT_KEYS.filter((one) => !TOOL_FIELDS.includes(one));
+  const serverOnly = ACCOUNT_KEYS;
   for (const name of serverOnly) assert.ok(!RUN_SECRETS.includes(name), `${name} is the server's own: no run is handed it`);
   // A run's environment as its claim builds it, with every account key both saved in the store and in the runner's own
-  // environment, for a run that binds the browser tool: it gets the browser tool's keys and no other account key.
+  // environment, for a run that binds the browser tool: it gets no account key, the browser vendor's included.
   const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
   const { putSealedKey } = await import("../dist/server-keys.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "account-keys-"));
@@ -312,7 +325,6 @@ test("every computer provider's key and Archil's account key is on the launcher'
   const valueOf = (name) => `not-a-secret-${name.toLowerCase()}`;
   for (const name of ACCOUNT_KEYS) await putSealedKey(store, sealKey, name, valueOf(name));
   const env = await claimSecrets({ store, sealKey, env: Object.fromEntries(ACCOUNT_KEYS.map((name) => [name, valueOf(name)])) }, { kind: "agentic", body: { tools: ["browser"] } }, {});
-  assert.equal(env.BROWSERBASE_API_KEY, valueOf("BROWSERBASE_API_KEY"), "a browser run gets the browser tool's key");
   for (const name of serverOnly) {
     assert.equal(env[name], undefined, `a run's environment has no ${name}`);
     assert.ok(!Object.values(env).includes(valueOf(name)), `no value in a run's environment is ${name}'s`);
@@ -430,7 +442,7 @@ test(`started by their launchers, ${keyEnv} reaches Composio but no server, runn
     const tmp = join(mine, "..", "runs-tmp");
     mkdirSync(tmp);
     return ["--", process.execPath, "--input-type=module", "-e", COMPOSIO_RUNNER, server.data, composio.mcpOrigin, own, tmp];
-  }, { ready: /^AGENTRUN_RUNNER_READY$/m });
+  }, { ready: /^AGENTRUN_RUNNER_READY$/m, into: server });
   /** The API token's request, never an owner's session (an API-only server has no owner). */
   const token = (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${env.AGENTRUN_TOKEN}` });
 
@@ -526,7 +538,7 @@ test("under its launcher behind a gateway, with OpenAI's key saved in Settings a
   const { body: started } = await api("POST", "/agents/on-default/runs", { input: { content: "What is six times seven?" } });
   const { last } = await follow(api, started.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${started.run_id}`)).body.error));
-  assert.ok(endpoint.models.length > 0 && endpoint.models.every((model) => model === "openai/gpt-6.1-sol"), `the gateway is asked for the key's default: ${endpoint.models}`);
+  assert.ok(endpoint.models.length > 0 && endpoint.models.every((model) => model === "openai/gpt-6.1-terra"), `the gateway is asked for the key's default: ${endpoint.models}`);
   assert.ok(endpoint.authorizations.every((sent) => sent === `Bearer ${canary}-gateway`), "on the gateway's key");
   assert.ok(!JSON.stringify(endpoint.bodies).includes(`${canary}-openai`), "OpenAI's key is in no request");
 });
@@ -539,19 +551,24 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   const agentic = (tools) => revision("agentic", { instructions: "Answer.", tools });
   const workflow = (flow, tools = []) => revision("workflow", { workflow: flow, tools });
   const without = (...names) => RUN_SECRETS.filter((name) => !names.includes(name) && !MODEL_KEYS.includes(name) && !OWN_KEYS.includes(name));
-  for (const name of [...TOOL_KEYS, ...MODEL_KEYS]) assert.ok(RUN_SECRETS.includes(name), `${name} is among a run's secrets`);
+  for (const name of [...TOOL_KEYS, ...MODEL_KEYS].filter((one) => !BROWSER.includes(one))) assert.ok(RUN_SECRETS.includes(name), `${name} is among a run's secrets`);
+  // A browser vendor's keys are its runner's alone (runner/plane-browser.ts): never a run's, whatever its tools.
+  for (const name of BROWSER) assert.ok(!RUN_SECRETS.includes(name), `${name} is no run's secret`);
 
   // A monid endpoint, or a provider's every endpoint, is unlocked by monid's key (its row's monid:*).
-  assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without(...BROWSER));
-  assert.deepEqual(await secretsOf(agentic(["read", "browser"])), without("MONID_API_KEY"));
-  assert.deepEqual(await secretsOf(agentic(["monid:apollo/*", "browser"])), without());
+  assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without("FIRECRAWL_API_KEY", "FAL_KEY", ...BROWSER));
+  assert.deepEqual(await secretsOf(agentic(["read", "browser"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY", "FAL_KEY"));
+  assert.deepEqual(await secretsOf(agentic(["monid:apollo/*", "browser"])), without("FIRECRAWL_API_KEY", "FAL_KEY"));
+  // fal's own key (FAL_KEY: a server with no model gateway runs fal on it) only for a revision naming fal.
+  assert.deepEqual(await secretsOf(agentic(["read", "fal"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY", ...BROWSER));
   assert.deepEqual(await secretsOf(agentic(["monid.run", "monidx:faux/x"])), without(...TOOL_KEYS), "a name only like monid's unlocks nothing");
-  assert.deepEqual(await secretsOf(agentic(["read", "web_fetch", "ask_person"])), without(...TOOL_KEYS));
+  assert.deepEqual(await secretsOf(agentic(["read", "web_fetch", "ask_person"])), without(...TOOL_KEYS.filter((name) => name !== "FIRECRAWL_API_KEY")), "Firecrawl's key for a web tool (its run's Web reads it where its plane picks Firecrawl)");
+  assert.deepEqual(await secretsOf(agentic(["web_search"])), without(...TOOL_KEYS.filter((name) => name !== "FIRECRAWL_API_KEY")));
   assert.deepEqual(await secretsOf(agentic([])), without(...TOOL_KEYS));
   // Only a `tool` row's fields are scoped by the tools: a row of another kind (a model's) leaves its field to the model,
   // so a run on OpenAI's model gets OpenAI's key, unless the same row is a tool key's that unlocks none of its tools.
   const { TOOL_KEYS: ROWS } = await import("../dist/tool-keys.js");
-  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"]]);
+  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["firecrawl", "tool"], ["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["fal", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"]]);
   const onOpenai = revision("agentic", { instructions: "Answer.", tools: [], model: "openai/gpt-6.1-sol" });
   assert.deepEqual(await secretsOf(onOpenai, ROWS), [...without(...TOOL_KEYS), "OPENAI_API_KEY"].sort((a, b) => RUN_SECRETS.indexOf(a) - RUN_SECRETS.indexOf(b)), "OPENAI_API_KEY with them, the tool keys still not");
   assert.deepEqual(await secretsOf(onOpenai, ROWS.map((row) => (row.id === "openai" ? { ...row, kind: "tool" } : row))), without(...TOOL_KEYS), "the same row as a tool key is scoped");
@@ -560,10 +577,10 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   // definition lists, nor data shaped like a node.
   const browsing = answerFlow();
   browsing.root.steps[0].tools = ["browser"];
-  assert.deepEqual(await secretsOf(workflow(browsing, ["browser", "monid:faux/person/enrich"])), without("MONID_API_KEY"));
+  assert.deepEqual(await secretsOf(workflow(browsing, ["browser", "monid:faux/person/enrich"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY", "FAL_KEY"));
   const calling = answerFlow();
   calling.root.steps.unshift({ node: "map", label: "each", itemsPath: "question", as: "found", resultPath: "found", maxConcurrency: 1, body: { node: "call", label: "find", via: "tool", tool: "monid:faux/person/enrich", args: { body: { name: "{item}" } }, out: "Answer", as: "answer", deadline_s: 20 } });
-  assert.deepEqual(await secretsOf(workflow(calling)), without(...BROWSER));
+  assert.deepEqual(await secretsOf(workflow(calling)), without("FIRECRAWL_API_KEY", "FAL_KEY", ...BROWSER));
   const shaped = answerFlow();
   shaped.root.steps[0].state = { example: { node: "extract", tools: ["browser"] } };
   assert.deepEqual(await secretsOf(workflow(shaped, ["browser"])), without(...TOOL_KEYS));

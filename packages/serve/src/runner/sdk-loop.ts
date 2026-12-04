@@ -4,6 +4,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
+import type { Ended } from "@parcha/agentrun-kernel";
 import { freeRequestLimitOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { secretsShown } from "../learning.js";
 import { said, STOPPED } from "../learning-words.js";
@@ -23,6 +24,9 @@ import { stopEnd, type AlsoRow, type Claim, type EndOfRunAnswer, type EndOfRunKe
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from "./loop.js";
 import { mustHold } from "./redact.js";
 import { storeSecrets } from "./store-secrets.js";
+import { agentOfRun, tracedAgent, written } from "../otel/genai.js";
+import type { RunTrace } from "../otel/tracer.js";
+import { claimTrace, endingTrace } from "./loop-trace.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 export function createSdkLoop(
@@ -48,6 +52,12 @@ export function createSdkLoop(
         await settled?.catch(() => {});
       },
       start(claim) {
+        const claimedAt = Date.now();
+        // The claim's trace of its run (loop-trace.ts), ended with the claim: its backend's calls and job as it reports
+        // them, and its end-of-run asks. Never a span of the backend's own requests, which this runner never sees.
+        let trace: RunTrace | undefined;
+        /** The backend's job as a chat span, open from the claim's start until its completion is recorded. */
+        let job: ReturnType<RunTrace["request"]> | undefined;
         const work = async () => {
           const journal = deps.journal(claim),
             ctx = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
@@ -148,6 +158,14 @@ export function createSdkLoop(
             signal.throwIfAborted();
             const source = await host.store.runs.get(claim.runId);
             if (!source) throw new Error("SDK run no longer exists.");
+            // Its harness as analytics files it (its runtime), and the model its backend runs on as its start named it.
+            trace = await claimTrace(host, claimedAt);
+            trace?.known({
+              runId: claim.runId,
+              agent: tracedAgent(await agentOfRun(host.store.agents, source.agentId), deps.redact),
+              harness: written(execution.runtime, deps.redact),
+              ...(execution.model ? { model: written(execution.model, deps.redact) } : {}),
+            });
             const supplied = await sdkInbox(host.store, claim.runId);
             const previous = await journalEntries(journal, ctx);
             if (previous.some((entry) => entry.kind === KINDS.end)) return { state: "ended" as const };
@@ -174,6 +192,8 @@ export function createSdkLoop(
                     ]
                   : []),
               ]);
+            // The backend's job: one chat span (its requests are its own), its usage the one its completion reports.
+            if (!previous.some((entry) => entry.kind === `${MARK}.completion`)) job = trace?.request(undefined);
             let last = Math.max(
               0,
               ...previous
@@ -197,6 +217,9 @@ export function createSdkLoop(
                     entries.push({ kind: `${MARK}.session`, data: { session_id: event.session_id } });
                   else if (event.type === "workflow_check") entries.push({ kind: `${MARK}.workflow_check`, data: event });
                   else if (event.type === "tool") {
+                    // Its execute_tool span, named and shown by its backend's words cut by the runner's redactor.
+                    if (event.status === "started") trace?.event({ type: "tool_start", callId: event.id, shownId: written(event.id, deps.redact), name: written(event.name, deps.redact), ...(event.parent_tool_use_id ? { parent: event.parent_tool_use_id } : {}) });
+                    else trace?.event({ type: "tool_end", callId: event.id, isError: event.status === "failed" });
                     if (event.status === "started") {
                       liveTools.set(event.id, { callId: event.id, name: event.name, args: event.input });
                       entries.push({
@@ -264,7 +287,16 @@ export function createSdkLoop(
               models: {},
               tools,
             };
-            if (!previous.some((entry) => entry.kind === `${MARK}.completion`))
+            if (!previous.some((entry) => entry.kind === `${MARK}.completion`)) {
+              // The job's span ends with the usage its backend reported, as the run's books take it (runner.turn).
+              job?.({
+                input: usage?.input_tokens ?? Number.NaN,
+                output: usage?.output_tokens ?? Number.NaN,
+                ...(usage?.cache_read_tokens != null ? { cacheRead: usage.cache_read_tokens } : {}),
+                ...(usage?.cache_write_tokens != null ? { cacheWrite: usage.cache_write_tokens } : {}),
+                usd: usage?.cost_usd ?? null,
+              }, jobEnded(result.status, usage?.cost_usd ?? null, usage?.output_tokens ?? 0), result.model ? written(result.model, deps.redact) : undefined);
+              job = undefined;
               await append([
                 { kind: `${MARK}.completion`, data: result },
                 { kind: KINDS.message, data: { role: "model", text: redacted(result.answer), at: Date.now() } },
@@ -287,6 +319,7 @@ export function createSdkLoop(
                   },
                 },
               ]);
+            }
             await settleCheck(inbox, source.agentId);
             if (result.status === "completed") {
               const end = learningEndOfRun(launch, {
@@ -387,7 +420,7 @@ export function createSdkLoop(
                             maxTokens: 16_000,
                           },
                           AbortSignal.any([signal, AbortSignal.timeout(opts.deadlineMs)]),
-                          { journal: () => journal, flush: deps.flush },
+                          { journal: () => journal, flush: deps.flush, redact: deps.redact, ...(trace ? { trace } : {}) },
                         );
                         if (typeof answer.text !== "string")
                           return withKept({
@@ -508,10 +541,18 @@ export function createSdkLoop(
             }
           }
         };
-        const run = work();
+        const run = endingTrace(() => trace, work());
         settled = run;
         return run;
       },
     };
   };
+}
+
+/** How a backend's job ended, as its chat span takes it (the kernel's ends, as a request's): completed, it answered;
+ *  cancelled, stopped; failed, failed after it began (error_after). One that did not answer has no counts. */
+function jobEnded(status: "completed" | "failed" | "cancelled", usd: number | null, streamedTokens: number): Ended {
+  if (status === "completed") return { end: "answered", usd };
+  if (status === "cancelled") return { end: "stopped", streamedTokens };
+  return { end: "lost", label: "error_after", began: true };
 }

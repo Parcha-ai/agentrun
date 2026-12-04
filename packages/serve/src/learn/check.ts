@@ -19,7 +19,7 @@ export const CAPS = Object.freeze({
 /** The rule a problem breaks. SPEC.md lists each. */
 export type Rule =
   | "outside" | "file_name" | "file_mode" | "encoding" | "deleted" | "too_large" | "invisible_unicode" | "secret_shape"
-  | "secret_value" | "workflow" | "no_tool_list" | "executable_node" | "front_matter" | "kept";
+  | "secret_value" | "workflow" | "no_tool_list" | "executable_node" | "front_matter" | "kept" | "host_refused" | "host_unjudged";
 
 /** One problem with a draft, printable as it is. */
 export type Problem = { readonly rule: Rule; readonly path?: string; readonly detail: string };

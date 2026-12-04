@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { AGENT, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
+import { AGENT, firstToolCall, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const { sealMcpCredential } = await import("../dist/store/index.js");
@@ -31,7 +31,8 @@ const LIST = { name: "list_transactions", description: "List balance transaction
 const GRANTS = ["mcp:stripe/list_transactions"];
 const PIN = (url) => ({ stripe: { url, tools: [LIST] } });
 const PAGE = JSON.stringify({ data: [{ id: "txn_1", description: "Track Day Pass for Marisol Quintero" }, { id: "txn_2", description: "Refund to Marisol Quintero" }], has_more: false });
-const SETTINGS = { "mcp:stripe/list_transactions": { file: { folder: "stripe", show: ["has_more", "data.-1.id"] } } };
+// Set to allow: a run's own process calls it with no person asked, and its runner holds the call to the setting.
+const SETTINGS = { "mcp:stripe/list_transactions": { permission: "allow", file: { folder: "stripe", show: ["has_more", "data.-1.id"] } } };
 const SUMMARY = /^list_transactions answered \d+ bytes, filed whole at stripe\/(list_transactions-[^ ]+\.json) for the skill's code; its values are not shown here \(the agent's setting files this tool's answers\); only these are:\n\{"has_more": false, "data\.-1\.id": "txn_2"\}\nShape: \{"data": \[2 objects\], "has_more": boolean\}$/;
 
 async function fakeStripe(t) {
@@ -68,6 +69,8 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const run = await mode2Run(t, { harness, disk, mcp: MCP(fake, register) });
     const empty = nothingHere(run.data, AGENT, RUN);
     const { spec } = await run.claimNext(build);
+    assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
     const file = await answered(toolOf(spec));
     assert.equal(readFileSync(join(run.scratch, "stripe", file), "utf8"), PAGE, "the whole answer, in the run's files");
@@ -155,7 +158,7 @@ test("a revision whose stored file setting no longer reads (a folder of ../x): t
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "mode1-unreadable-file-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   await register(store);
-  const broken = { "mcp:stripe/list_transactions": { file: { folder: "../x", show: ["has_more"] } } };
+  const broken = { "mcp:stripe/list_transactions": { permission: "allow", file: { folder: "../x", show: ["has_more"] } } };
   const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: broken }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });

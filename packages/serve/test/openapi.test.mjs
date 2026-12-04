@@ -628,7 +628,7 @@ test("learning is this server's own addition, learning/1: the definition's switc
   assert.equal(schemas.DefinitionInput.properties.learning.default, false, "off unless an agent says so");
   const caps = (await api("GET", "/capabilities")).body;
   assert.equal(caps.features.learning, "on", "the server's switch is on by default");
-  assert.deepEqual(caps.learning, { pending: true, approve: false, approve_needs: "password" }, "a draft that calls an unpriced tool waits; approving needs the owner's password session");
+  assert.deepEqual(caps.learning, { pending: true, approve: false, approve_needs: "password", kept: true, judged_by: null }, "a draft that calls an unpriced tool waits; approving needs the owner's password session");
   assert.deepEqual(caps.features.usage.meters, ["tokens", "tools", "browser_time", "learning"]);
   assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, caps), []);
   // A run with nothing to keep (no correction, its compile not due), one whose learning cannot be read (a row of it is
@@ -971,8 +971,8 @@ test("every operation says who it is for, from one table that names no other; on
   assert.deepEqual(ops.filter(({ op }) => typeof op["x-agentrun-browser-only"] === "string").map(({ op }) => op.operationId).sort(),
     [...Object.keys(BROWSER_ONLY), "connectGitHub", "gitHubCallback", "gitHubInstalled", "startMcpOAuth"].sort());
   // The protocols of other programs: the source connector, the SDK's and CLI learning's run reports, computers' drivers,
-  // signed webhooks, the OAuth and GitHub returns and the health probe.
-  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth"]) {
+  // signed webhooks, the OAuth and GitHub returns and the health and liveness probes.
+  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth", "getLive"]) {
     assert.equal(ops.find(({ op }) => op.operationId === id)?.op["x-agentrun-audience"], "machine", `${id} is a machine's`);
   }
 });

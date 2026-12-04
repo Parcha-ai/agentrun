@@ -15,8 +15,8 @@ export const LOW_RELEVANCE = 0.3;
  *  as label, the most relevant first. */
 export type DecidePolicy = "drop" | "label" | "rerank+label";
 const POLICIES: readonly DecidePolicy[] = ["drop", "label", "rerank+label"];
-/** `policy`, "drop" when none is given; any other value throws. */
-export function policyOf(policy: unknown = "drop"): DecidePolicy {
+/** `policy`, "rerank+label" when none is given; any other value throws. */
+export function policyOf(policy: unknown = "rerank+label"): DecidePolicy {
   if (!POLICIES.includes(policy as DecidePolicy)) throw new RangeError(`the classifier's policy must be "drop", "label" or "rerank+label" (it was ${kindOf(policy)})`);
   return policy as DecidePolicy;
 }

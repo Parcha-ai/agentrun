@@ -6,9 +6,10 @@
 // a terminal, or with --yes), and a lock written: DIR/.agentrun/deploy.json for a folder, a file of the CLI's config
 // (deploy.<hash>.json, by this install's address and the agent's id) for an install's agent. The lock names the target,
 // the agent and its revision, and the package's sha256: the next deploy of the same package is up to date and sends
-// nothing that writes; a changed one writes the agent's next revision; one whose target was edited since the lock is
-// refused unless --force. `deploy rollback` makes the agent's previous revision current; `deploy delete` deletes the
-// agent there and the lock here. Exit codes: 0 done or up to date, 2 refused (bad input, a link in the folder, edited on
+// nothing that writes (unless --force, which applies it again); a changed one writes the agent's next revision; one
+// whose target was edited since the lock is refused unless --force. `deploy rollback` makes the agent's previous
+// revision current; `deploy delete` deletes the agent there and the lock here.
+// Exit codes: 0 done or up to date, 2 refused (bad input, a link in the folder, edited on
 // the target, not confirmed), 3 not runnable yet (keys or MCP servers the target lacks: nothing is made, the setup page
 // printed when the target gives one), 1 the target refused otherwise or could not be reached, or deployed but
 // --pause-source left a schedule on, 4 no token for it, 5 an operation the target does not offer.
@@ -17,7 +18,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { callerIn, servesCaller } from "./login.mjs";
+import { callerIn, configFileOf, servesCaller } from "./login.mjs";
 import { toUrl } from "./target.mjs";
 
 /** What of a folder its package is, as the target reads it (its readPackage reads nothing else): agent.md, these trees,
@@ -386,6 +387,19 @@ function remote(cli, values, env, io, base) {
 
 const enc = encodeURIComponent;
 const say = (io, line) => io.stderr.write(`${line}\n`);
+/** The API base of the server `agentrun login` signed this CLI in to (base_url in its config file), checked as every
+ *  base URL is; undefined when it is signed in nowhere. A config file that is not one is left to targetOf to refuse. */
+function signedInTo(cli, env) {
+  const file = configFileOf(env);
+  let config;
+  try {
+    config = JSON.parse(cli.privateFile(file) ?? "null");
+  } catch {
+    return undefined;
+  }
+  return typeof config?.base_url === "string" ? cli.baseOf(config.base_url, `base_url in ${file}`) : undefined;
+}
+
 /** `--to` as an API base (target.mjs toUrl), checked as every base URL is (exit 2 naming --to). */
 const toOf = (cli, given, env) => cli.baseOf(toUrl(given, env), "--to");
 
@@ -578,8 +592,14 @@ async function deploy(ctx) {
     if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) throw fail(2, `--params ${values.params} is not a JSON object of the package's parameters.`);
   }
   const prior = from.lock.read();
-  const base = targetFor(ctx, from, prior, fail);
-  if (base === undefined) throw fail(2, `Where to? Pass --to URL (cloud, or an AgentRun's address); a deploy after the first reads it from ${from.lock.file}.`);
+  // A folder's first deploy with no --to goes to the server this CLI is signed in to, and says so. An agent of an install
+  // is not given one: the install it comes from is found as every command finds its server, the sign-in among them.
+  const signedIn = values.to === undefined && !prior && from.kind === "folder" ? signedInTo(cli, env) : undefined;
+  const base = targetFor(ctx, from, prior, fail) ?? signedIn;
+  if (base === undefined) {
+    throw fail(2, `Where to? Pass --to URL (cloud, or an AgentRun's address)${from.kind === "folder" ? ", or sign in with `agentrun login --to URL` and a deploy goes to that server" : ""}; a deploy after the first reads it from ${from.lock.file}.`);
+  }
+  if (signedIn !== undefined) say(io, `To ${base}, the server this CLI is signed in to (agentrun login); --to URL names another.`);
   let lock = prior && prior.target === base ? prior : undefined;
   // --agent: the target's agent this deploy is for where no lock here names one there, by its id, or `new` for another.
   // With a lock it may name only the lock's agent while that agent is there: a deploy never moves to another agent on its
@@ -599,8 +619,9 @@ async function deploy(ctx) {
 
   // The lock's agent as the target has it now: not there (refused), edited since (refused unless --force), or the same
   // revision with the same package (up to date: nothing sent that writes, unless --params asks for parameters the lock
-  // can't vouch for; the apply then keeps the revision when they are the same). With no lock, the agent --agent names,
-  // onto its current revision.
+  // can't vouch for, or --force asks for the package to be applied again, to take what the target decides now, such as
+  // a model its gateway has listed since; the apply then keeps the revision when nothing differs). With no lock, the
+  // agent --agent names, onto its current revision.
   let onto;
   if (!lock && picked !== undefined && picked !== "new") {
     const { status, value: agent } = await to.call("GET", `/agents/${enc(picked)}`, undefined, [404, 410]);
@@ -613,7 +634,7 @@ async function deploy(ctx) {
     if (status !== 200) throw fail(2, `The agent ${lock.agent_id} that ${from.lock.file} names is not on ${to.base} for this sign-in: it was deleted there, or it is another workspace's. Nothing was written: sign in to the workspace that has it, --agent ID deploys onto an agent here, or --agent new makes another (the lock then names it).`);
     else {
       if (agent.revision !== lock.revision_id && !values.force) throw fail(2, `The agent ${lock.agent_id} was edited on ${to.base} since this lock was written; --force to replace it with this package (its current revision is not the one ${from.lock.file} names).`);
-      if (agent.revision === lock.revision_id && lock.package_sha256 === sha && parameters === undefined) {
+      if (agent.revision === lock.revision_id && lock.package_sha256 === sha && parameters === undefined && !values.force) {
         say(io, `This package is up to date on ${to.base}: the agent ${lock.agent_id}, revision ${lock.revision_id}. Nothing was sent.`);
         const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
         ctx.io.stdout.write(`${JSON.stringify({ status: "up_to_date", target: to.base, agent_id: lock.agent_id, revision_id: lock.revision_id, package_sha256: sha })}\n`);
@@ -630,6 +651,9 @@ async function deploy(ctx) {
   // The plan and the apply both name the package uploaded here (its sha): another upload of the same name in between
   // makes them 412, never applies a package this deploy did not plan.
   const body = { grants, sha: template.sha, ...(parameters ? { parameters } : {}), ...(onto ?? {}) };
+  // The workspace is read beside the plan, after the upload, so a deploy refused before it still sends nothing. Its
+  // answer waits for the plan's: a read that fails names no workspace (workspaceOf).
+  const reading = workspaceOf(to).catch(() => null);
   let planned;
   try {
     ({ value: planned } = await to.call("POST", `/templates/${enc(template.id)}/apply`, { ...body, dry_run: true }));
@@ -638,8 +662,7 @@ async function deploy(ctx) {
     throw error;
   }
   const plan = planned.plan;
-  // Read after the upload and its plan, so a deploy refused before them still sends nothing.
-  const workspace = await workspaceOf(to);
+  const workspace = await reading;
   for (const line of planLines(to.base, template, sha, plan, grants, setUpBy(planned), workspace)) say(io, line);
   // An agent this package already made there with these parameters (the plan's twins), which no lock here names (it is
   // gone, or this CLI never wrote it): another would run beside it, its schedules firing twice. --agent says which.
@@ -658,6 +681,10 @@ async function deploy(ctx) {
     if (io.stdin.isTTY) say(io, "Not applied.");
     return 2;
   }
+  // A folder's deploy onto an agent it knows (its lock's, or --agent's) reads that agent's console page beside the apply:
+  // the page is the agent's, whatever revision the apply makes. An agent's deploy reads it after it pauses the source's
+  // schedules, and a new agent's once it has an id.
+  const page = onto && from.kind === "folder" ? consoleUrlOf(to, onto.agent_id).catch(() => null) : undefined;
   const { value: applied } = await to.call("POST", `/templates/${enc(template.id)}/apply`, body);
   // A trigger the apply could not make yet (a connection or a feed the target lacks; a warning says which) is not in its
   // answer. The lock then names no package, so the next deploy of the same files applies again and makes it once it can.
@@ -700,7 +727,7 @@ async function deploy(ctx) {
   say(io, `Deployed ${template.name} to ${to.base}${inWorkspace(workspace)}: the agent ${applied.agent_id}, revision ${applied.revision_version} (${applied.agent_change}). Lock: ${from.lock.file}.`);
   // The source's schedules first: a slow console read must not keep them firing beside the new agent's.
   const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
-  const consoleUrl = await consoleUrlOf(to, applied.agent_id);
+  const consoleUrl = page && applied.agent_id === onto.agent_id ? await page : await consoleUrlOf(to, applied.agent_id);
   if (consoleUrl) say(io, `Open it: ${consoleUrl}`);
   io.stdout.write(`${JSON.stringify({ status: "deployed", ...written, workspace, console_url: consoleUrl, revision_version: applied.revision_version, agent_change: applied.agent_change, template: template.id, warnings, ...(setUp.size ? { triggers_set_up: [...setUp.values()] } : {}) })}\n`);
   return code;
@@ -795,7 +822,7 @@ const ending = (work) => async (ctx) => {
 };
 
 const SOURCE = ["SOURCE", "a package folder (default: the current one), or an agent id of this install (its export)"];
-const TO = ["--to URL", "where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud)"];
+const TO = ["--to URL", "where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud); left out on a folder's first, the server agentrun login signed this CLI in to"];
 const TOKEN = "The target's token: AGENTRUN_API_KEY, else api_key in the CLI config for that address. An install agent's own install is --base-url, else as every command finds it.";
 
 export const DEPLOY = {
@@ -808,7 +835,7 @@ export const DEPLOY = {
     SOURCE,
     TO,
     ["--yes", "apply without asking (needed off a terminal)"],
-    ["--force", "replace an agent edited on the target since the last deploy"],
+    ["--force", "replace an agent edited on the target since the last deploy; apply an up-to-date package again"],
     ["--params FILE", "the package's parameters, a JSON object"],
     ["--pause-source", "an install agent: turn its schedules off on this install once deployed (else they fire in both places); exits 1, once deployed, when it could not turn every one off"],
     ["--agent ID|new", "with no lock for the target: deploy onto its agent ID, or make another agent (new), where it has one this package made with these parameters; with a lock, only the lock's agent while this sign-in can read it there (one it can't, any)"],

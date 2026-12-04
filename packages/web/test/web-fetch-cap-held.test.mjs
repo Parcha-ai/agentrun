@@ -3,6 +3,7 @@
 // silent fallback.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Pages } from "../dist/index.js";
 import { network } from "./fixtures/fake-network.mjs";
 import { webFetch } from "./support.mjs";
 
@@ -18,7 +19,7 @@ const refused = {
 
 test("a read the cap refuses still reads the page directly, saying why Parallel gave none (a pin)", async () => {
   const net = network();
-  const read = await webFetch(URL_, { parallel: refused, pages: new Map(), lookup: net.lookup, fetchImpl: net.fetchImpl });
+  const read = await webFetch(URL_, { parallel: refused, pages: new Pages(), lookup: net.lookup, fetchImpl: net.fetchImpl });
   assert.deepEqual([read.ok, read.via, net.dialled], [true, "direct", [URL_]]);
   assert.match(read.parallel, /spend_cap_reached/);
 });

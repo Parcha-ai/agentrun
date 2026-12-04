@@ -32,8 +32,8 @@
 // route: nothing is asked of OpenAI before a request. A later request of the session that only appends items to the last
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import type { IncomingHttpHeaders } from "node:http";
-import { PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { lastObjectOf, NATIVE_SEARCH_USD, ProxyRefusal, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
+import { CONTENT_FILTERED, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
+import { lastObjectOf, NATIVE_SEARCH_USD, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage, type ReasoningSeen } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -268,9 +268,17 @@ function endValue(text: string, key: "usage" | "tool_usage"): unknown {
 }
 
 /**
+ * The error codes OpenAI's Responses API gives an answer its safety policies stopped (Codex 0.164's codex-api reads the
+ * same two, on a stream's `response.failed` and on a 400's body): a refusal of the provider's, as `content_filter` is. Its
+ * words tell the reader to apply for an access program of OpenAI's, so they are never the run's.
+ */
+export const SAFETY_REFUSALS: ReadonlySet<string> = new Set(["cyber_policy", "bio_policy"]);
+
+/**
  * Whether the provider stopped the answer on its content filter: the stream's terminal event (or a whole body) is an
- * `incomplete` response whose `incomplete_details.reason` is `content_filter`. Read by parsing each `data:` line on its
- * own, as endValue reads the usage, never by matching text; an answer cut at its output limit (`max_output_tokens`) is not one.
+ * `incomplete` response whose `incomplete_details.reason` is `content_filter`, or a `failed` response whose `error.code` is
+ * one of SAFETY_REFUSALS. Read by parsing each `data:` line on its own, as endValue reads the usage, never by matching
+ * text; an answer cut at its output limit (`max_output_tokens`), or failed for any other reason, is not one.
  *
  * The terminal event carries the whole response (its output, encrypted reasoning included), so its line can be longer
  * than the proxy keeps of an answer; then the proxy's start of that line is read. The response's fields come in a fixed
@@ -279,11 +287,28 @@ function endValue(text: string, key: "usage" | "tool_usage"): unknown {
  * ahead of the output too), so `incomplete_details` is near the line's start. It is read only on a line that is the event's
  * own: one the SSE `event: response.incomplete` names (OpenAI's API), or whose data says `"type":"response.incomplete"`
  * before its `"response":{` (a gateway that sends each event as its data alone: LiteLLM), as the first
- * `"incomplete_details":{` after `"response":{` (one JSON object), whatever the JSON's spacing.
+ * `"incomplete_details":{` after `"response":{` (one JSON object), whatever the JSON's spacing. A `response.failed` event's
+ * line is read the same way, its `"error":{` (which comes before the output, as `incomplete_details` does).
  */
 export function filtered(text: string, lineStarts: readonly string[] = []): boolean {
   const end = answerEnd(text, lineStarts);
-  return isPlain(end) && end.status === "incomplete" && isPlain(end.incomplete_details) && end.incomplete_details.reason === "content_filter";
+  if (!isPlain(end)) return false;
+  if (end.status === "incomplete") return isPlain(end.incomplete_details) && end.incomplete_details.reason === "content_filter";
+  return end.status === "failed" && isPlain(end.error) && typeof end.error.code === "string" && SAFETY_REFUSALS.has(end.error.code);
+}
+
+/** A 400 whose error is OpenAI's safety refusal (SAFETY_REFUSALS, as its `code`), answering the turn's own request: final, in
+ *  the kernel's content-filter text, never OpenAI's words. A side call's is left to its client, as `filtered` leaves one. */
+export function safetyRefusalOf(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined {
+  if (status !== 400 || !request.answering) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  const code = isPlain(parsed) && isPlain(parsed.error) ? parsed.error.code : undefined;
+  return typeof code === "string" && SAFETY_REFUSALS.has(code) ? { message: CONTENT_FILTERED, code: "content_filter" } : undefined;
 }
 
 /**
@@ -316,56 +341,65 @@ function answerEnd(text: string, lineStarts: readonly string[], byName = true): 
   return end ?? terminalResponse(lineStarts, true, byName);
 }
 
+/** The events a stop is read from (`filtered`): the paid ends, and `response.failed` (a safety refusal). */
+const STOP_END = new Set([...PAID_END, "response.failed"]);
+
 /** The response of the last terminal event in `lines` (`filtered`), each `data:` line parsed on its own; with `starts`,
- *  the lines are kept starts, and one that is a `response.incomplete` event's (by its name when `byName`, or its data's
- *  type ahead of its response) is read from its start. */
+ *  the lines are kept starts, and one that is a `response.incomplete` or `response.failed` event's (by its name when
+ *  `byName`, or its data's type ahead of its response) is read from its start. */
 function terminalResponse(lines: readonly string[], starts: boolean, byName = true): unknown {
   let end: unknown;
-  let named = false;
+  let named: string | undefined;
   for (const line of lines) {
     if (line.startsWith("event:")) {
-      named = byName && line.slice(6).trim() === "response.incomplete";
+      const name = line.slice(6).trim();
+      named = byName && STOP_START.has(name) ? name : undefined;
       continue;
     }
     if (!line.startsWith("data:")) continue;
     const data = line.slice(5).trim();
-    const incomplete = named || ownIncomplete(data);
-    named = false;
+    const kind = named ?? [...STOP_START.keys()].find((type) => ownType(data, type));
+    named = undefined;
     if (!data.startsWith("{")) continue;
     try {
       const event: unknown = JSON.parse(data);
-      if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) end = event.response;
+      if (isPlain(event) && typeof event.type === "string" && STOP_END.has(event.type)) end = event.response;
     } catch {
       // A line the window cut (skipped), or a kept start the event's name says is the stop's.
-      if (starts && incomplete) end = startOfResponse(data) ?? end;
+      if (starts && kind !== undefined) end = startOfResponse(data, kind) ?? end;
     }
   }
   return end;
 }
 
 const RESPONSE_KEY = /"response"\s*:\s*\{/;
-const INCOMPLETE_TYPE = /"type"\s*:\s*"response\.incomplete"/;
-const DETAILS_KEY = /"incomplete_details"\s*:\s*\{/;
+/** The stop events a kept start is read for, each with its `type` as it reads in the data, the response's status it
+ *  stands for, and the field of the response that says why (the first such object after `"response":{`). */
+const STOP_START = new Map([
+  ["response.incomplete", { type: /"type"\s*:\s*"response\.incomplete"/, status: "incomplete", field: "incomplete_details", key: /"incomplete_details"\s*:\s*\{/ }],
+  ["response.failed", { type: /"type"\s*:\s*"response\.failed"/, status: "failed", field: "error", key: /"error"\s*:\s*\{/ }],
+]);
 
-/** Whether a kept start's data is a `response.incomplete` event's own: its `type` says so ahead of its `response` (a
- *  quote of it in an answer's text is escaped, so it never reads as one). */
-function ownIncomplete(data: string): boolean {
-  const type = data.search(INCOMPLETE_TYPE);
+/** Whether a kept start's data is the event `type`'s own: its `type` says so ahead of its `response` (a quote of it in an
+ *  answer's text is escaped, so it never reads as one). */
+function ownType(data: string, type: string): boolean {
+  const at = data.search(STOP_START.get(type)!.type);
   const response = data.search(RESPONSE_KEY);
-  return type >= 0 && (response < 0 || type < response);
+  return at >= 0 && (response < 0 || at < response);
 }
 
-/** The status and `incomplete_details` of the response a `response.incomplete` event's line starts with (`filtered`), or
- *  undefined when the line's kept start does not hold them. */
-function startOfResponse(data: string): Record<string, unknown> | undefined {
+/** The status and the why (`incomplete_details`, or `error`) of the response a stop event's line starts with
+ *  (`filtered`), or undefined when the line's kept start does not hold them. */
+function startOfResponse(data: string, kind: string): Record<string, unknown> | undefined {
+  const stop = STOP_START.get(kind)!;
   const response = data.search(RESPONSE_KEY);
   if (response < 0) return undefined;
-  const found = DETAILS_KEY.exec(data.slice(response));
+  const found = stop.key.exec(data.slice(response));
   if (!found) return undefined;
   const json = objectAt(data, response + found.index + found[0].length - 1);
   if (json === undefined) return undefined;
   try {
-    return { status: "incomplete", incomplete_details: JSON.parse(json) as unknown };
+    return { status: stop.status, [stop.field]: JSON.parse(json) as unknown };
   } catch {
     return undefined;
   }
@@ -635,7 +669,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       const usage = tokensOf(text, body);
       return usage && { ...usage, billing: "plan" as const };
     } : tokensOf,
-    ...(plan ? { finalError: planLimitOf } : {}),
+    // A plan's limit reached, and OpenAI's safety refusal of the turn's request: each final, in its own words.
+    finalError: (status, body, request) => (plan ? planLimitOf(status, body) : undefined) ?? safetyRefusalOf(status, body, request),
     filtered,
     cut,
     watch: options.announce ? () => watchResponse(options.announce!) : undefined,
@@ -652,8 +687,12 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     ...(plan ? {} : {
       limitOutput: limitResponsesOutput,
       countInputLocally: (body: Record<string, unknown>) => (search && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search") ? undefined : responsesLocalInputTokens(body)),
+      // The vocabulary that count reads, read while the session starts, for a model it counts.
+      ...(o200kModel(options.model) ? { prepare: o200kLoad } : {}),
       // A later request of the session, bounded by the earlier one its provider billed and the items it appends.
       inputAfter: responsesInputAfter,
+      // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
+      cachedAfter: responsesCachedAfter,
     }),
     // The content a web search feeds the model is billed as input, and neither it nor the searches one response runs has a
     // stated bound: a body that offers web search has no input bound (undefined), so its input is unmeasured (and never

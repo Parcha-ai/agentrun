@@ -613,13 +613,18 @@ export const messageBytes = (message: string): Buffer => Buffer.from(message.rep
 
 /** At a run's claim: its opening message (`message`, the start's text content) saved as inputs/message.md
  *  (MESSAGE_FILE) when it has one and the file is not there yet, then its uploaded files (`ids`) copied in as
- *  copyRunFiles copies them. Neither, and nothing is written. */
-export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string): Promise<void> {
+ *  copyRunFiles copies them. Neither, and nothing is written. `rootMade` (RunWorkspace.rootMade): the claim's open just
+ *  made the workspace's folder, so no message is there to look for, and inputs/ is made before the file (unless the
+ *  copy made it), each put landing at once on an Archil that makes no parent for a put. */
+export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false): Promise<void> {
   if (ids.length) await copyRunFiles(data, runId, workspace, ids);
   if (!message) return;
-  const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
-  if (there) return;
+  if (!rootMade) {
+    const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
+    if (there) return;
+  }
   try {
+    if (rootMade && !ids.length) await workspace.mkdir(INPUTS_DIR);
     await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
   } catch (error) {
     throw new Error(`The run's message could not be saved in its workspace as ${INPUTS_DIR}/${MESSAGE_FILE}: ${(error as Error).message}`, { cause: error });

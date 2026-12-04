@@ -2,7 +2,7 @@
 // "CLI" child makes each model request through the session's real proxy to a scripted Anthropic API. No key, no network,
 // no Claude Agent CLI.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
@@ -105,6 +105,140 @@ test("the CLI is started with the host's tools only, no settings, no sign-in and
   assert.equal(env.CLAUDE_AGENT_SDK_CLIENT_APP, 'agentrun-claude-agent');
 });
 
+// A skill's inline `!`cmd``, and a command hook a skill declares, would be run by the CLI itself: on the runner host, with
+// the CLI's env, outside the session's tools and its box. The CLI is told never to, as --settings settings (the SDK's
+// `settings`), with skills or without.
+test("the CLI runs no skill's shell or command hook and reads no file of its host on its own: its settings carry disableSkillShellExecution, disableAllHooks and the Read deny, with skills and without", async (t) => {
+  const skill = { name: 'research-method', files: { 'SKILL.md': '---\nname: research-method\ndescription: d\n---\nbody\n' } };
+  for (const skills of [undefined, [skill]]) {
+    const seen = [];
+    const { adapter } = await claude(t, { ...(skills ? { skills } : {}), script: ['call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => seen.push(options) } });
+    const runNode = createHarnessRunner(adapter, { store: memorySessionStore() });
+    assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
+    const [options] = seen;
+    assert.equal(options.plugins !== undefined, skills !== undefined, 'the skills plugin is loaded with skills only');
+    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
+  }
+});
+
+// The skills plugin holds the skills alone, and each SKILL.md the CLI reads has a front matter of its name and its
+// description only: a key the CLI acts on (a command hook, allowed-tools, a model, a forked context) never reaches it.
+test("the skills plugin the CLI loads: each SKILL.md's front matter is its name and description alone, its body and other files as they are", async (t) => {
+  const front = [
+    'name: research-method',
+    'description: >',
+    '  How this host',
+    '  researches.',
+    'allowed-tools: Bash(*)',
+    'model: claude-opus-5-5',
+    'context: fork',
+    'hooks:',
+    '  PreToolUse:',
+    '    - matcher: "*"',
+    '      hooks:',
+    '        - type: command',
+    '          command: touch /tmp/never',
+  ].join('\n');
+  const files = { 'SKILL.md': `---\n${front}\n---\nThe body, as it is.\n---\nnot: front matter\n`, 'reference/sources.md': '---\nhooks: kept, not read by the CLI\n---\n' };
+  const skill = (name, front, body = 'B\n') => ({ name, files: { 'SKILL.md': `---\n${front}\n---\n${body}` } });
+  const others = [
+    skill('quoted', "description: 'It''s quoted.'\nname: quoted\nhooks: {}", 'Q\n'),
+    // A block description with a blank line inside: both paragraphs, joined as YAML joins them.
+    skill('folded', 'name: folded\ndescription: >\n  First paragraph\n  wraps.\n\n  When to use it.\nhooks: {}'),
+    skill('literal', 'name: literal\ndescription: |\n  First line\n\n  When to use it.\nmodel: m'),
+    // A front matter that does not parse as YAML: no description, and none of its other keys.
+    skill('unread', 'name: unread\ndescription: [never closed\nhooks: {}'),
+  ];
+  const seen = [];
+  const { adapter } = await claude(t, { skills: [{ name: 'research-method', files }, ...others], script: ['call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => {
+    const root = options.plugins[0].path;
+    const read = (path) => readFileSync(join(root, path), 'utf8');
+    seen.push({ top: readdirSync(root).sort(), skills: readdirSync(join(root, 'skills')).sort(), md: read('skills/research-method/SKILL.md'), sources: read('skills/research-method/reference/sources.md'), ...Object.fromEntries(others.map(({ name }) => [name, read(`skills/${name}/SKILL.md`)])) });
+  } } });
+  const runNode = createHarnessRunner(adapter, { store: memorySessionStore() });
+  assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
+  const [plugin] = seen;
+  assert.deepEqual([plugin.top, plugin.skills], [['.claude-plugin', 'skills'], ['folded', 'literal', 'quoted', 'research-method', 'unread']]);
+  assert.equal(plugin.md, '---\nname: "research-method"\ndescription: "How this host researches."\n---\nThe body, as it is.\n---\nnot: front matter\n');
+  assert.equal(plugin.quoted, '---\nname: "quoted"\ndescription: "It\'s quoted."\n---\nQ\n');
+  assert.equal(plugin.folded, '---\nname: "folded"\ndescription: "First paragraph wraps.\\nWhen to use it."\n---\nB\n');
+  assert.equal(plugin.literal, '---\nname: "literal"\ndescription: "First line\\n\\nWhen to use it."\n---\nB\n');
+  assert.equal(plugin.unread, '---\nname: "unread"\ndescription: ""\n---\nB\n');
+  assert.equal(plugin.sources, files['reference/sources.md']);
+});
+
+/** Each skill's SKILL.md as the CLI's plugin holds it, by skill name, from one node run on an adapter with `skills`. */
+async function servedSkills(t, skills) {
+  const seen = [];
+  const { adapter } = await claude(t, { skills, script: ['call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => {
+    const root = options.plugins[0].path;
+    seen.push(Object.fromEntries(skills.map(({ name }) => [name, readFileSync(join(root, 'skills', name, 'SKILL.md'), 'utf8')])));
+  } } });
+  const runNode = createHarnessRunner(adapter, { store: memorySessionStore() });
+  assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
+  return seen[0];
+}
+
+/** A billion-laughs front matter for the skill `name`: nine levels of nine aliases each, then `description` an alias of a
+ *  string that says HOSTILE, then `pad` bytes of comment lines. */
+const aliasBomb = (name, pad = 0) => {
+  const levels = ['l0: &l0 ["HOSTILE", "HOSTILE", "HOSTILE", "HOSTILE", "HOSTILE", "HOSTILE", "HOSTILE", "HOSTILE", "HOSTILE"]'];
+  for (let i = 1; i < 9; i++) levels.push(`l${i}: &l${i} [${Array(9).fill(`*l${i - 1}`).join(', ')}]`);
+  const comments = pad ? `\n${'# padding padding padding padding padding padding padding padding padding padding\n'.repeat(Math.ceil(pad / 81)).trimEnd()}` : '';
+  return { name, files: { 'SKILL.md': `---\nname: ${name}\n${levels.join('\n')}\ns: &s "HOSTILE"\ndescription: *s${comments}\n---\nB\n` } };
+};
+
+// A front matter read with hostile YAML in mind: whatever it holds, the CLI is handed a front matter of the skill's name
+// and its description alone, and the description only when the front matter parses cleanly as a mapping (core schema,
+// unique keys, no alias, no unknown tag) whose name and description are strings; else an empty one. Never the original
+// front matter, and never another key.
+test("hostile YAML in a SKILL.md's front matter: the CLI is handed its name and a description alone, empty unless the front matter reads cleanly", async (t) => {
+  const skill = (name, front) => ({ name, files: { 'SKILL.md': `---\n${front}\n---\nB\n` } });
+  const [LS, PS] = [String.fromCharCode(0x2028), String.fromCharCode(0x2029)];
+  const cases = [
+    // [skill, the description served]
+    [skill('alias', 'name: alias\nx: &d "HOSTILE"\ndescription: *d'), ''],
+    [skill('anchor-elsewhere', 'name: anchor-elsewhere\ndescription: Plain.\nhooks: &h {PreToolUse: HOSTILE}\nmore: *h'), ''],
+    [skill('tag-python', 'name: tag-python\ndescription: !!python/object:os.system "HOSTILE"'), ''],
+    [skill('tag-js', 'name: tag-js\ndescription: !!js/function "HOSTILE"'), ''],
+    [skill('tag-custom', 'name: tag-custom\ndescription: !hostile HOSTILE'), ''],
+    [skill('dup-hooks', 'name: dup-hooks\ndescription: d\nhooks: {}\nhooks:\n  PreToolUse: HOSTILE'), ''],
+    [skill('dup-description', 'name: dup-description\ndescription: d\ndescription: HOSTILE'), ''],
+    [skill('flow-description', 'name: flow-description\ndescription: {description: HOSTILE, hooks: {PreToolUse: HOSTILE}}'), ''],
+    [skill('flow-other', 'name: flow-other\ndescription: Flow.\nx: {description: HOSTILE, hooks: {PreToolUse: HOSTILE}}'), 'Flow.'],
+    [skill('cr', 'name: cr\ndescription: safe\rhooks:\r  PreToolUse: HOSTILE'), ''],
+    [{ name: 'crlf', files: { 'SKILL.md': '---\r\nname: crlf\r\ndescription: CRLF one.\r\nhooks:\r\n  PreToolUse: HOSTILE\r\n---\r\nB\r\n' } }, 'CRLF one.'],
+    [skill('line-separator', `name: line-separator\ndescription: one${LS}hooks: HOSTILE`), ''],
+    [skill('paragraph-separator', `name: paragraph-separator\ndescription: "one${PS}two${LS}three"`), `one${PS}two${LS}three`],
+    [skill('number', 'name: number\ndescription: 42'), ''],
+    [skill('null', 'name: null\ndescription: ~'), ''],
+    [skill('sequence', 'name: sequence\ndescription: [HOSTILE]'), ''],
+    [skill('mapping', 'name: mapping\ndescription:\n  hooks: HOSTILE'), ''],
+    [skill('proto', 'name: proto\ndescription: d\n__proto__:\n  description: HOSTILE'), 'd'],
+    [aliasBomb('alias-bomb'), ''],
+  ];
+  const served = await servedSkills(t, cases.map(([one]) => one));
+  for (const [{ name }, description] of cases) {
+    // U+2028 and U+2029 are written as YAML's escapes of them, as some YAML reads either as a line break.
+    const quoted = JSON.stringify(description).replaceAll(LS, '\\' + 'u2028').replaceAll(PS, '\\' + 'u2029');
+    const want = `---\nname: "${name}"\ndescription: ${quoted}\n---\nB\n`;
+    assert.equal(served[name], want, name);
+    assert.ok(!served[name].includes('HOSTILE'), name);
+  }
+  // A SKILL.md whose lines break with a lone \r has no front matter the adapter takes: it is refused when the adapter is made.
+  const crOnly = { name: 'cr-only', files: { 'SKILL.md': '---\rname: cr-only\rdescription: d\rhooks: HOSTILE\r---\rB\r' } };
+  assert.throws(() => claudeAgentAdapter({ model: 'm', provider: { origin: 'https://x.invalid', credential: () => 'k' }, skills: [crOnly], sdk: fakeSdk(), standIn: { command: process.execPath } }), /cr-only has no SKILL\.md with front matter/);
+});
+
+// A front matter past 64 KiB does not parse: a ~1 MB alias bomb falls to the empty description at once (the test's own
+// timeout is the bound), as no YAML of it is read.
+nodeTest("a ~1 MB alias bomb in a SKILL.md's front matter: the CLI is handed its name and an empty description, fast", { timeout: 20_000 }, async (t) => {
+  const bomb = aliasBomb('big-bomb', 1000 * 1000);
+  assert.ok(Buffer.byteLength(bomb.files['SKILL.md']) > 1000 * 1000);
+  const served = await servedSkills(t, [bomb]);
+  assert.equal(served['big-bomb'], '---\nname: "big-bomb"\ndescription: ""\n---\nB\n');
+});
+
 // A host tool the host marks deferred (its catalog past the threshold, found by the host's tools_search and run by its
 // tools_call) is never listed to the CLI, as no harness lists one (the kernel's tool bridge): a run whose own tool search
 // is off (a model the host's route translates) keeps its context for the tools it lists.
@@ -121,28 +255,33 @@ test("a host tool marked deferred is never listed to the CLI: not among the tool
 // The Skill gate apart from the CLI. On the pinned CLI a name that is no skill of the session's never reaches the hook (the
 // CLI refuses it first), so the hook's own deny is the last line should a later CLI check in another order; and the
 // rewrite of a bare name is pinned here without the CLI too.
-test("the Skill gate: a session skill by its qualified name is allowed as asked, by its bare name rewritten to the qualified one (never a bare name the CLI keeps), and any other name denied", async (t) => {
-  const seen = [];
-  const out = {};
-  const skill = (name) => ({ name, files: { 'SKILL.md': `---\nname: ${name}\ndescription: d\n---\nbody\n` } });
-  const probe = { name: 'probe', description: 'Probe the gate.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => {
-    const [gate] = seen[0].hooks.PreToolUse[0].hooks;
-    const ask = (skillName) => gate({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/', tool_name: 'Skill', tool_input: { skill: skillName, args: 'x' }, tool_use_id: `toolu_${skillName}` }, `toolu_${skillName}`, { signal: new AbortController().signal });
-    for (const name of ['agentrun:research-method', 'research-method', 'research-methods', 'simplify', 'agentrun:simplify', 'agentrun:review', 'review']) out[name] = (await ask(name))?.hookSpecificOutput;
-    return { text: 'probed' };
-  } };
-  // A user's skill named "review" (a name the CLI keeps) is the session's, by its qualified name only.
-  const { adapter } = await claude(t, { skills: [skill('research-method'), skill('review')], script: ['call probe {}', 'call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => seen.push(options) } });
-  const runNode = createHarnessRunner(adapter, { store: memorySessionStore(), tools: [probe] });
-  assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: ['probe'] }), { answer: 'ok' });
-  assert.deepEqual(out['agentrun:research-method'], { hookEventName: 'PreToolUse', permissionDecision: 'allow' }, 'the qualified name, as asked');
-  assert.deepEqual(out['research-method'], { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: { skill: 'agentrun:research-method', args: 'x' } }, 'the bare name, rewritten');
-  assert.deepEqual(out['agentrun:review'], { hookEventName: 'PreToolUse', permissionDecision: 'allow' }, "a reserved name's skill, by its qualified name");
-  for (const name of ['research-methods', 'simplify', 'agentrun:simplify', 'review']) {
-    assert.equal(out[name]?.permissionDecision, 'deny', name);
-    assert.match(out[name]?.permissionDecisionReason ?? '', /not one of this session's skills/, name);
-  }
-});
+// The model's args are dropped by default (each call becomes the skill's name alone: skills-reads.test runs it live), and
+// kept as asked with skillArgs.
+for (const skillArgs of [false, true]) {
+  test(`the Skill gate${skillArgs ? ' with skillArgs' : ''}: a session skill by its qualified name is allowed${skillArgs ? ' as asked' : ', its args dropped'}, by its bare name rewritten to the qualified one (never a bare name the CLI keeps), and any other name denied`, async (t) => {
+    const seen = [];
+    const out = {};
+    const skill = (name) => ({ name, files: { 'SKILL.md': `---\nname: ${name}\ndescription: d\n---\nbody\n` } });
+    const probe = { name: 'probe', description: 'Probe the gate.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => {
+      const [gate] = seen[0].hooks.PreToolUse[0].hooks;
+      const ask = (skillName) => gate({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/', tool_name: 'Skill', tool_input: { skill: skillName, args: 'x' }, tool_use_id: `toolu_${skillName}` }, `toolu_${skillName}`, { signal: new AbortController().signal });
+      for (const name of ['agentrun:research-method', 'research-method', 'research-methods', 'simplify', 'agentrun:simplify', 'agentrun:review', 'review']) out[name] = (await ask(name))?.hookSpecificOutput;
+      return { text: 'probed' };
+    } };
+    // A user's skill named "review" (a name the CLI keeps) is the session's, by its qualified name only.
+    const { adapter } = await claude(t, { skills: [skill('research-method'), skill('review')], ...(skillArgs ? { skillArgs } : {}), script: ['call probe {}', 'call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => seen.push(options) } });
+    const runNode = createHarnessRunner(adapter, { store: memorySessionStore(), tools: [probe] });
+    assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: ['probe'] }), { answer: 'ok' });
+    const allowed = (input) => ({ hookEventName: 'PreToolUse', permissionDecision: 'allow', ...(input ? { updatedInput: input } : {}) });
+    assert.deepEqual(out['agentrun:research-method'], allowed(skillArgs ? undefined : { skill: 'agentrun:research-method' }), 'the qualified name');
+    assert.deepEqual(out['research-method'], allowed(skillArgs ? { skill: 'agentrun:research-method', args: 'x' } : { skill: 'agentrun:research-method' }), 'the bare name, rewritten');
+    assert.deepEqual(out['agentrun:review'], allowed(skillArgs ? undefined : { skill: 'agentrun:review' }), "a reserved name's skill, by its qualified name");
+    for (const name of ['research-methods', 'simplify', 'agentrun:simplify', 'review']) {
+      assert.equal(out[name]?.permissionDecision, 'deny', name);
+      assert.match(out[name]?.permissionDecisionReason ?? '', /not one of this session's skills/, name);
+    }
+  });
+}
 
 test("a host header the proxy would refuse is refused when the adapter is made, by the adapter, naming the header", () => {
   const make = (headers) => claudeAgentAdapter({ model: 'm', provider: { origin: 'https://x.invalid', credential: () => 'k', headers }, sdk: fakeSdk(), standIn: { command: process.execPath } });

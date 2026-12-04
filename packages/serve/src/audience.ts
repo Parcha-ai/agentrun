@@ -4,7 +4,7 @@
 //   customer  an API user's key or the owner's token, from code: runs, agents, files, triggers and the rest of the API
 //   owner     the owner running this server: its settings, keys, connections and the console's own reads
 //   machine   another program's protocol: the source connector, the SDK's and CLI learning's run reports, computers'
-//             drivers, webhooks a sender signs, OAuth and GitHub returns, the health probe
+//             drivers, webhooks a sender signs, OAuth and GitHub returns, the health and liveness probes
 //   operator  whoever runs a hosted deployment; no operation of this server's document is one
 // The clients and the CLI are generated for customer and owner operations, and for the machine operations they had
 // before the audiences were stamped (scripts/clients/resources.json machineKept), until a breaking release drops them.
@@ -57,7 +57,7 @@ const OWNER = [
 
 const MACHINE = [
   "attachComputer", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
-  "getCliLearningRun", "getComputerDaemon", "getHealth", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
+  "getCliLearningRun", "getComputerDaemon", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
   "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pollRemoteConnector",
   "publishSourceSync", "receiveHook", "receiveHook_composio", "receiveHook_github", "registerRemoteConnector",
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",

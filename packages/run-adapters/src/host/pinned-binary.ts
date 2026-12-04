@@ -12,6 +12,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
+import { sealedExecOnly } from "./sealed-exec.js";
 
 /** The bytes read at a time. */
 const CHUNK = 1 << 20;
@@ -47,6 +48,23 @@ export async function sha256OfFileAsync(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
+/** The sha256 a check is answered for the file at `path`: read, else, where it can't be opened, the sha256 its image's
+ *  build sealed for it when it holds to that seal unread (sealed-exec.ts: root's, exec-only, in the image's baked root);
+ *  else the open's own error. */
+function sealedOr(path: string, error: unknown): string {
+  const sealed = sealedExecOnly(path, error);
+  if (sealed) return sealed.sha256;
+  throw error;
+}
+const sha256Answer = (path: string): string => {
+  try {
+    return sha256OfFile(path);
+  } catch (error) {
+    return sealedOr(path, error);
+  }
+};
+const sha256AnswerAsync = (path: string): Promise<string> => sha256OfFileAsync(path).catch((error: unknown) => sealedOr(path, error));
+
 /** What a binary's check reads of it: its sha256, or what it prints on stdout when run (`args`, `env` alone, in `cwd`,
  *  killed past `timeoutMs`). */
 export type BinaryProbe =
@@ -69,7 +87,7 @@ function checkSync<T>(check: BinaryCheck<T>): T {
     let answer: string;
     try {
       const probe = step.value;
-      answer = probe.kind === "sha256" ? sha256OfFile(probe.path) : execFileSync(probe.path, [...probe.args], runOptions(probe));
+      answer = probe.kind === "sha256" ? sha256Answer(probe.path) : execFileSync(probe.path, [...probe.args], runOptions(probe));
     } catch (error) {
       step = steps.throw(error);
       continue;
@@ -90,7 +108,7 @@ async function checkOffLoop<T>(check: BinaryCheck<T>): Promise<T> {
     let answer: string;
     try {
       const probe = step.value;
-      answer = probe.kind === "sha256" ? await sha256OfFileAsync(probe.path) : await runChild(probe);
+      answer = probe.kind === "sha256" ? await sha256AnswerAsync(probe.path) : await runChild(probe);
     } catch (error) {
       step = steps.throw(error);
       continue;
@@ -107,6 +125,19 @@ function identityOf(path: string, pins: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** What the file at `path` is for `pins` (any text that names them), as a check that passed is kept by: its path, device,
+ *  inode, size and modification and change times, with the pins. Undefined when it cannot be read. */
+export const binaryIdentity = (path: string, pins: string): string | undefined => identityOf(path, pins);
+
+/** A pass of a check another process ran (a runner, for a run's own process) on the binary at `path` against `pins`,
+ *  found while it was `identity` (binaryIdentity's), kept here with its result `result` as checkedOnce keeps its own: only
+ *  when the binary at `path` is that same file, unchanged, now. True when it was kept. */
+export function keepPassed<T>(path: string, pins: string, identity: string, result: T): boolean {
+  if (identityOf(path, pins) !== identity) return false;
+  passed.set(identity, result);
+  return true;
 }
 
 /** What each check that passed answered, by the binary's identity. */

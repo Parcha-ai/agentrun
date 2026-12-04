@@ -1,12 +1,14 @@
 // serve's one debug switch for the ACP adapter, AGENTRUN_LOG=debug, reaches the adapter every ACP entry of the harness
-// table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter), the built-in
-// Cursor's and a plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its proxy branch). Unset, it
-// reaches none. The test walks the table: an entry it does not know (a new ACP entry) fails it until it is walked too.
+// table builds, whichever way the entry builds it: the built-in Goose's (gooseLaunch, gooseAdapter) and agy's (agyLaunch,
+// agyAdapter), the built-in Cursor's and a plan-billed recipe's (acpEntryOf's plan branch), a proxy-billed recipe's (its
+// proxy branch). Unset, it reaches none. The test walks the table: an entry it does not know (a new ACP entry) fails it
+// until it is walked too.
 // What reached each adapter is read from the package itself: a hook hands serve's loader (acp-package.ts) the package
 // with each adapter factory recording its options (fixtures/acp-recording.mjs), before serve loads it.
-// No real release is needed, so it runs anywhere: Goose and Cursor are built on stand-ins installed where their installs
-// go, pinned in that package by their own digests (its GOOSE_PIN and CURSOR_PIN). Serve's checks run unchanged on them:
-// Goose's binary sha256 and Cursor's tree digest against the pin, before gooseLaunch and Cursor's entry reach a factory.
+// No real release is needed, so it runs anywhere: Goose, Cursor and agy are built on stand-ins installed where their
+// installs go, pinned in that package by their own digests (its GOOSE_PIN, CURSOR_PIN and AGY_PIN). Serve's checks run
+// unchanged on them: Goose's and agy's binary sha256 and Cursor's tree digest against the pin, before their launches
+// reach a factory.
 // A stand-in changed after it was pinned is refused by them before any factory is called: the injected pins let no
 // stand-in through by themselves.
 import assert from "node:assert/strict";
@@ -37,6 +39,8 @@ const { RECORDS } = recording;
 /** The table's entries that run on no ACP adapter. */
 const NATIVE = ["pi", "claude-agent", "codex", "opencode"];
 const MODEL = "claude-sonnet-5-5";
+/** agy's model: a Gemini model of serve's gateway (harness-agy.ts agyModel). */
+const GEMINI = { provider: "agent-model", modelId: "gemini-4-neon" };
 const AGENT = new URL("./fixtures/model-acp-agent.mjs", import.meta.url).pathname;
 const PLATFORM = archivePlatform();
 const URL_OF = "https://releases.example.invalid/model-agent-1.0.0.tar.bz2";
@@ -107,7 +111,8 @@ async function walk(env, value) {
   const seen = {};
   for (const id of Object.keys(table).filter((one) => !NATIVE.includes(one)).sort()) {
     calls.length = 0;
-    const model = table[id].facts?.wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : { provider: id, modelId: "default" };
+    const wire = table[id].facts?.wire;
+    const model = wire === "anthropic-messages" ? { provider: "anthropic", modelId: MODEL } : wire === "gemini-generate" ? GEMINI : { provider: id, modelId: "default" };
     try {
       await table[id].adapter(env, { model, models: { getModel: () => undefined } });
     } catch (error) {
@@ -118,13 +123,14 @@ async function walk(env, value) {
   return seen;
 }
 
-test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness table builds: the built-in Goose's, the built-in Cursor's, a proxy-billed recipe's and a plan-billed recipe's; unset, it reaches none", { timeout: 120_000 }, async (t) => {
+test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness table builds: the built-in Goose's, agy's and Cursor's, a proxy-billed recipe's and a plan-billed recipe's; unset, it reaches none", { timeout: 120_000 }, async (t) => {
   // Both restored after the test.
   withEnv(t, {}, ["AGENTRUN_LOG", "AGENT_MODEL_BASE_URL"]);
   const data = join(await scratch(t), "agents");
   mkdirSync(join(data, "harnesses"), { recursive: true });
   await standIn(data, "goose", recording.GOOSE_PIN, "goose");
   await standIn(data, "cursor", recording.CURSOR_PIN, "dist-package/cursor-agent", true);
+  await standIn(data, "agy", recording.AGY_PIN, "antigravity");
   const built = await release(t);
   const proxy = await installed(t, data, built, recipeOf(built));
   const plan = await installed(t, data, built, recipeOf(built, {
@@ -134,11 +140,12 @@ test("AGENTRUN_LOG=debug reaches the adapter every ACP entry of the harness tabl
     env: { MODEL_AGENT_MODE: "plan", MODEL_AGENT_VENDOR: "127.0.0.1:9", MODEL_AGENT_MODEL: "vendor-model" },
     model: { billing: "plan", maxTurns: 8, maxToolCalls: 8, hosts: ["127.0.0.1:9"] },
   }));
-  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, ...harnessRecipesEnv([proxy, plan], data), ANTHROPIC_API_KEY: "fake-test-key", CURSOR_API_KEY: "fake-test-key" };
+  const env = { HOME: process.env.HOME, PATH: process.env.PATH, [DATA_ENV]: data, ...harnessRecipesEnv([proxy, plan], data), ANTHROPIC_API_KEY: "fake-test-key", CURSOR_API_KEY: "fake-test-key", AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: "fake-test-key" };
   // The plan-billed recipe's key, as a start's claim lays it.
   layHarnessKeys(env, { MODEL_AGENT_API_KEY: "fake-test-key" });
 
   const expect = (debug) => ({
+    agy: [["agyAdapter", debug]],
     cursor: [["acpAdapter", debug]],
     goose: [["gooseAdapter", debug]],
     "model-agent": [["acpAdapter", debug]],

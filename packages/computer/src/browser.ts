@@ -517,11 +517,16 @@ export function vendorFailure(vendor: string, name: string, call: string, error:
 	return causedFail(code, words, error, vendor);
 }
 
+/** A query name that hands over an account's key, in any case and with or without its separator: Browserbase's old
+ *  `?apiKey=` connect form makes sessions on the account. A session's own token (`signingKey`, `jwt`) is not one. */
+const ACCOUNT_KEY_NAME = /^(api[-_]?)?key$/i;
+
 /**
  * Why a vendor's CDP URL is not one to hand a driver, in words that never carry it; undefined when it is. It must be wss:
  * (the session's signing key rides it) on the vendor's own domain or a host under it: a vendor answer that named another
  * host would send the driver, and the key, there. The REST call that gave it was https to the vendor's pinned API with
- * redirects refused; this holds the CDP URL itself to the same.
+ * redirects refused; this holds the CDP URL itself to the same. It carries no account key in its query (ACCOUNT_KEY_NAME)
+ * and no user or password: the driver, and whoever holds the URL, gets one session, never the account.
  */
 export function cdpUrlProblem(url: unknown, name: string, domain: string): string | undefined {
 	const wanted = `wss: on ${domain}`;
@@ -535,6 +540,8 @@ export function cdpUrlProblem(url: unknown, name: string, domain: string): strin
 	if (parsed.protocol !== "wss:") return `${name}'s CDP URL is ${parsed.protocol} (one is ${wanted})`;
 	const host = parsed.hostname.toLowerCase();
 	if (host !== domain && !host.endsWith(`.${domain}`)) return `${name}'s CDP URL is on another host (one is ${wanted})`;
+	if (parsed.username !== "" || parsed.password !== "") return `${name}'s CDP URL carries a user or password (one is ${wanted}, with a session's token alone)`;
+	if ([...parsed.searchParams.keys()].some((key) => ACCOUNT_KEY_NAME.test(key))) return `${name}'s CDP URL carries an account key in its query (one is ${wanted}, with a session's token alone)`;
 	return undefined;
 }
 

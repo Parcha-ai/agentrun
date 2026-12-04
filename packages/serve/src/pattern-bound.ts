@@ -7,6 +7,7 @@
 // a process open: it is unref'd.
 import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from "node:worker_threads";
 import type { PatternJob, PatternReply } from "./pattern-worker.js";
+import { serveFile } from "./serve-file.js";
 
 /** The longest one `$pattern` test runs before it is stopped. */
 export const PATTERN_MS = 2_000;
@@ -35,7 +36,7 @@ function worker(): Held {
   if (held) return held;
   const signal = new SharedArrayBuffer(4);
   const { port1, port2 } = new MessageChannel();
-  const made = new Worker(new URL("./pattern-worker.js", import.meta.url), { workerData: { signal, port: port2 }, transferList: [port2], execArgv: [] });
+  const made = new Worker(serveFile("dist/pattern-worker.js"), { workerData: { signal, port: port2 }, transferList: [port2], execArgv: [] });
   made.unref();
   port1.unref();
   made.on("error", () => {

@@ -5,7 +5,7 @@
 // drafts, its before and after (`impact`) and the changes on its learning folder's main (`log`).
 
 import { usd } from "./costPerRun";
-import { elapsed } from "./runGraph";
+import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { rowDetail, rowFailed } from "./timeline";
 import type { TimelineRow } from "./v2";
 

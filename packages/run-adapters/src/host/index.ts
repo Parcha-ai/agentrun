@@ -1,14 +1,17 @@
 // What a harness adapter runs beside its harness on the host: the session's model proxy, provider-neutral, with each
 // provider's rules in a `ProviderPolicy`. Written for AgentRun.
-export { ANTHROPIC_IMAGE_TOKENS_MAX, ANTHROPIC_TOOL_USE_SYSTEM_PROMPT_TOKENS, ASSUMED_TOOL_PROMPT_TOKENS, anthropicImageTokens, GEMINI_HIGH_RESOLUTION_TOKENS, geminiImageTokens, imageInputOf, imageProviderOf, imageSizeOf, imageTokens, INPUT_OVERHEAD_APIS, LOCAL_COUNT_MARGIN, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens,OPENAI_IMAGE_TOKENS_MAX, openaiImageTokens, openaiPatchMultiplier, providerInputOverhead, responsesEscapedBytes, responsesImagesIn, responsesInputAfter, responsesInputOverhead, responsesLocalInputTokens, type BilledRequest, type ImageInput, type InputShape } from "./overhead.js";
-export { O200K_SHA256, O200K_VOCABULARY, o200kModel, o200kTokens } from "./o200k.js";
-export { CONVERSATION_HEADER, conversationLabel, COUNT_TIMEOUT_MS, countedInputOf, CredentialUnavailable, localInputOf, hostHeaderProblems, lastObjectOf, KEEPALIVE_MS, LOCAL_MODEL_STALL_MS, MODEL_REFUSED, MODEL_STALL_MS, MODEL_STALLED, modelRefusalOf, modelRefusedWords, NATIVE_SEARCH_USD, ProxyRefusal, ROUTE_ORIGIN, sameKey, stalledWords, startModelProxy, statesUsageCost, streamErrorOf, usageCostOf } from "./proxy.js";
+export { ANTHROPIC_IMAGE_TOKENS_MAX, ANTHROPIC_TOOL_USE_SYSTEM_PROMPT_TOKENS, ASSUMED_TOOL_PROMPT_TOKENS, anthropicImageTokens, CACHE_WARM_MS, GEMINI_HIGH_RESOLUTION_TOKENS, geminiImageTokens, imageInputOf, imageProviderOf, imageSizeOf, imageTokens, INPUT_OVERHEAD_APIS, LOCAL_COUNT_MARGIN, messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens,OPENAI_IMAGE_TOKENS_MAX, openaiImageTokens, openaiPatchMultiplier, providerInputOverhead, responsesCachedAfter, responsesEscapedBytes, responsesImagesIn, responsesInputAfter, responsesInputOverhead, responsesLocalInputTokens, type BilledRequest, type ImageInput, type InputShape } from "./overhead.js";
+export { O200K_SHA256, O200K_VOCABULARY, o200kLoad, o200kModel, o200kTokens } from "./o200k.js";
+export { CONVERSATION_HEADER, conversationLabel, COUNT_TIMEOUT_MS, PROC_UNREADABLE, countedInputOf, CredentialUnavailable, localInputOf, hostHeaderProblems, lastObjectOf, KEEPALIVE_MS, LOCAL_MODEL_STALL_MS, MODEL_REFUSED, MODEL_STALL_MS, MODEL_STALLED, modelRefusalOf, modelRefusedWords, NATIVE_SEARCH_USD, ProxyRefusal, ROUTE_ORIGIN, sameKey, servedHostOf, stalledWords, startModelProxy, statesUsageCost, streamErrorOf, usageCostOf } from "./proxy.js";
 export { OPENROUTER_APP, OPENROUTER_ATTRIBUTION_ENV, onOpenRouter, openRouterApp, openRouterAttribution } from "./openrouter-attribution.js";
-export type { InputCounter, ModelProxy, ModelProxyHooks, ModelProxyOptions, ModelUsageReport, ProviderHeard, ProviderPolicy, ProxyRequest, ProxyRequestContext, ProxyRoute, ProxyUsage, ReasoningSeen, StreamError } from "./proxy.js";
+export type { InputCounter, ModelProxy, ModelProxyHooks, ModelProxyOptions, ModelUsageReport, ProviderError, ProviderHeard, ProviderPolicy, ProxyRequest, ProxyRequestContext, ProxyRoute, ProxyUsage, ReasoningSeen, StreamError } from "./proxy.js";
+export { PEER_CHECK_ENV, peerModeOf } from "./peer.js";
+export type { PeerMode } from "./peer.js";
 export { processAlive } from "./alive.js";
 export { serialWriter } from "./serial.js";
 export { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from "./parent-death.js";
 export type { LaunchCommand, ParentWatch, ParentWatchOptions } from "./parent-death.js";
 export { BoxError } from "./box.js";
 export type { BoxErrorCode, BoxRecord } from "./box.js";
-export { type BinaryCheck, type BinaryProbe, checkedOnce, checkedOnceAsync, sha256OfFile, sha256OfFileAsync } from "./pinned-binary.js";
+export { type BinaryCheck, type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, keepPassed, sha256OfFile, sha256OfFileAsync } from "./pinned-binary.js";
+export { BAKED_ROOT_FILE, bakedRoot, type SealedExecOnly, sealedExecOnly, sealPathOf } from "./sealed-exec.js";

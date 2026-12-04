@@ -3,6 +3,7 @@
 // build), laid in a run's .agents/skills/<name>/ with the agent's own skills at the claim (revision-skills.ts
 // layOwnSkills).
 import { readFileSync } from "node:fs";
+import { serveFile } from "../serve-file.js";
 
 /** A kind's skill: its name (its folder under .agents/skills/, as its front matter says it) and its SKILL.md's text. */
 export type KindSkill = { readonly name: string; readonly text: string };
@@ -11,7 +12,7 @@ export type KindSkill = { readonly name: string; readonly text: string };
 export type SkillKind = "desktop" | "phone";
 
 const read = (kind: SkillKind): KindSkill => {
-  const text = readFileSync(new URL(`./kind-skills/${kind}/SKILL.md`, import.meta.url), "utf8");
+  const text = readFileSync(serveFile(`dist/workspace/kind-skills/${kind}/SKILL.md`), "utf8");
   const name = /^---\nname: ([a-z0-9-]+)\n/.exec(text)?.[1];
   if (!name) throw new Error(`the ${kind} kind's SKILL.md names no skill in its front matter`);
   return { name, text };

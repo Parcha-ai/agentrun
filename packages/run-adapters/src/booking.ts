@@ -12,8 +12,11 @@
  *   a rate limit, before it reported any token): 0;
  * - `lost`: anything that can have been billed and says no cost (a transport error once it left, a cut answer, a
  *   gateway's 504 or 524, an answer after an attempt that was lost, which can have been billed twice, a crash): the hold;
- * - `stopped`: our abort, its client gone part way: what streamed (its content, and the part of a hidden reasoning
- *   budget that did not stream), priced by the path (`stoppedPrice`), never past the hold.
+ * - `stopped`: our abort, its client gone part way (a person's cancel or stop, the run's cap): what streamed (its input,
+ *   its content, and the part of a hidden reasoning budget that did not stream), priced by the path (`stoppedPrice`),
+ *   never past the hold. That figure is the request's cost, an estimate (turnCostOf): the provider bills a request it was
+ *   streaming when the stop cut it, and its usage never comes. At the hold (no price for what streamed, or one that
+ *   reached it) it is `atMost`: the most it can have cost.
  * With no hold (no cap), a figure no one knows is `null`, as it always was. A request on a free model (`free`: its known
  * price is $0 for every token) is 0 however it ended: whatever it was billed for costs nothing.
  */
@@ -35,8 +38,9 @@ export type Ended =
  *  known price is $0 for every token, with no fee beside (runner.ts Admitted.free). */
 export type Priced = { hold?: number; stoppedPrice?: (streamedTokens: number) => number; free?: boolean };
 
-/** A booked request: its figure (null when no one knows it and nothing was held), and the rule that gave it. */
-export type Booked = { usd: number | null; rule: string };
+/** A booked request: its figure (null when no one knows it and nothing was held), and the rule that gave it. `atMost`: a
+ *  stopped request booked at its hold, the most it can have cost (turnCostOf), never less. */
+export type Booked = { usd: number | null; rule: string; atMost?: true };
 
 const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
 
@@ -62,7 +66,8 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
     case "stopped": {
       const streamed = figure(ended.streamedTokens);
       const stopped = hold !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed)) : undefined;
-      return { usd: stopped === undefined ? hold ?? null : Math.min(hold!, stopped), rule };
+      if (hold === undefined) return { usd: null, rule };
+      return stopped !== undefined && stopped < hold ? { usd: stopped, rule } : { usd: hold, rule, atMost: true };
     }
   }
 }

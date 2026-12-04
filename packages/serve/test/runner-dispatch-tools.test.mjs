@@ -1,6 +1,6 @@
 // pi's tools end to end through the runner's DISPATCH (harness-loops.ts resolveRunnerLoop under dispatch.ts
 // createDispatchLoop under runner.ts startRunner), on a real store, with the model's upstream a recording gateway behind
-// deps.routeOf: table-driven over WIRES. A pi run's first request offers the model, by name, pi's own tools as the
+// deps.routeOf: table-driven over pi's wires (PI_WIRES). A pi run's first request offers the model, by name, pi's own tools as the
 // session's builtins: the hands (the kernel registry's, hostToolDefs, bound over the run's workspace and its sandbox, a
 // fake computer over the run's folder whose processes are real) and a granted host tool (web_fetch). The upstream calls
 // one, and the run gets its result: the next request carries it. A run with no computer (a runner place, Mode 1) is
@@ -24,7 +24,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { resolveRunnerLoop } = await import("../dist/runner/harness-loops.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
-const { WIRES } = await import("../dist/wires.js");
+const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { hostToolDefs } = await import("../../run-adapters/dist/kernel/registry/index.js");
 const { WEB_FETCH_TOOL } = await import("../dist/web-fetch.js");
 after(closeOpenSessions);
@@ -51,8 +51,8 @@ const SOURCES = {
 /** The tool names a request body offers, on its path's API. */
 const toolsOf = (request) => (request.body?.tools ?? []).map((tool) => tool.name ?? tool.function?.name).sort();
 
-test("the table names every wire", () => {
-  assert.deepEqual(Object.keys(SOURCES).sort(), Object.keys(WIRES).sort());
+test("the table names every wire pi speaks", () => {
+  assert.deepEqual(Object.keys(SOURCES).sort(), [...PI_WIRES].sort());
 });
 
 for (const [wire, source] of Object.entries(SOURCES)) {

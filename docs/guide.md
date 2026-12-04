@@ -32,7 +32,7 @@ npx @parcha/agentrun-dsl@latest validate workflow.json input.json --trusted
 npx @parcha/agentrun-dsl@latest dry-run workflow.json input.json --trusted
 ```
 
-Structural checks, including unknown node fields, always run. Supplied inputs also check the input schema and reachable input keys. Dry-run checks synthetic execution wiring, not model quality or effect delivery. Its `status` says whether every check ran: `passed`, `failed` (`ok` is false, `problems` say why), or `not_run`: `ok` stays true, but a path could not be exercised (for example, a synthetic judgment escalated or a schema cannot be synthesized), and `skipped` gives the reasons. A `not_run` result is not execution proof. `agentrun-dsl dry-run` exits 1 on a failure and 0 otherwise; with `--strict` it exits 3 when the status is `not_run`.
+Structural checks, including unknown node fields, always run. Supplied inputs also check the input schema and reachable input keys. With no input, the keys the input schema's `properties` declare stand in for one: what the same checks find then is a warning (`STATE_PATH_UNPRODUCED at /root/steps/1: ...`), never an error, because a schema that allows extra properties takes keys it does not declare. That check runs no code node. Dry-run checks synthetic execution wiring, not model quality or effect delivery. Its `status` says whether every check ran: `passed`, `failed` (`ok` is false, `problems` say why), or `not_run`: `ok` stays true, but a path could not be exercised (for example, a synthetic judgment escalated or a schema cannot be synthesized), and `skipped` gives the reasons. A `not_run` result is not execution proof. `agentrun-dsl dry-run` exits 1 on a failure and 0 otherwise; with `--strict` it exits 3 when the status is `not_run`.
 
 ### Read validation errors
 
@@ -45,7 +45,7 @@ A rejected workflow comes back as `{ ok: false, errors, issues }`. `errors` are 
 | `DOCUMENT_INVALID` | The document is plain JSON data within size and depth bounds | `workflow document contains a cycle` |
 | `SHAPE_INVALID` | A field has the wrong JSON type | `workflow.root.steps[0].instructions must be a string` |
 | `WORKFLOW_FIELD_INVALID` | `v`, `name`, `schemas`, `input` and `output` (a child's too) | `workflow.v must be 2` |
-| `SCHEMA_INVALID` | A schema is an object, its `$ref`s resolve, it compiles, and a question schema is one | `schema "B": unsupported $ref form "https://example.com/x"` |
+| `SCHEMA_INVALID` | A schema is an object, its `$ref`s resolve, it compiles, no `pattern` in it can backtrack exponentially, and a question schema is one | `schema "B": unsupported $ref form "https://example.com/x"` |
 | `SCHEMA_UNKNOWN` | A node's `out` names a schema in `schemas` | `root.steps[1] (b): out schema "Nope" not in workflow.schemas` |
 | `INPUT_INVALID` | The input supplied to validation fits the input schema | `input: #: must have required properties doc` |
 | `NODE_KIND_UNKNOWN` | A node is one of the kinds (a missing body is none) | `root.steps[1]: unknown node kind "teleport"` |
@@ -210,6 +210,9 @@ These are engine rules, not provider capacity guarantees. The numeric knobs belo
 | --- | --- |
 | `loop.maxIters` | Integer >= 1, required |
 | `map.maxConcurrency` | Positive safe integer; default 4 |
+| `map` items | At most 10,000 (`MAP_LIMITS.items`); more fails the map before any item runs (`WorkflowStateError`, reason `map_too_large`). A host changes it with `deps.mapLimits.items` |
+| `map` state copies | Each item runs on its own copy of the state, so items × the state's size as JSON is at most 256 Mi characters (`MAP_LIMITS.copiedChars`); more fails the map the same way. A host changes it with `deps.mapLimits.copiedChars` |
+| Schema `pattern` | At most 4,096 characters and 128 quantifiers, and no shape that backtracks exponentially: a repeat or optional part inside a repeat that can match the same text (`(a+)+`, `(a?a?)+`, `(\w+\s?)*`), an alternation repeated more than 16 times whose branches start alike (`(a\|ab)*`), or a backreference. Refused at validation (`SCHEMA_INVALID`), before any string is tested |
 | `map.onItemFailure` | `stop` (default) or `collect`; `failedAs` is required with `collect`, refused without it, and differs from `as` |
 | `call.deadline_s` | Required; finite, greater than 0 seconds |
 | `call.retry.attempts` | Integer >= 1 when retry is declared |
