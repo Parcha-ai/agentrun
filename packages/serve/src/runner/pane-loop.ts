@@ -2,7 +2,7 @@
 // person's own Codex or pi session whose agent loop runs here on the runner, for their TUI to attach to from wherever
 // they are (Codex's own; `agentrun pi`'s for pi).
 //
-// The claim runs one session (codex-attach.ts, pi-attach.ts: the one thing that differs by CLI) until a person stops the run, or until nothing has used it for
+// The claim runs one session (its CLI's driver, pane-drivers.ts: the one thing that differs by CLI) until a person stops the run, or until nothing has used it for
 // PANE_IDLE_MS: no TUI attached, no model request, no command in the sandbox. Then the run parks, and an attach wakes it
 // (the server's attach route). A closed laptop is a TUI gone: the session and a turn it was in go on.
 //
@@ -25,10 +25,8 @@ import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-dura
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { putAgentAttach } from "../agent-attach.js";
 import { loadArchilSettings, noExecRegionOf, serverIdOf } from "../archil-settings.js";
-import { CODEX_CLI, CODEX_WIRE, PANE_SANDBOX_ENV, paneMessageRefusal, PI_CLI } from "../attach-clis.js";
+import { PANE_SANDBOX_ENV, paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
-import type { ModelRef } from "../model.js";
-import { modelOn, providerFor } from "../provider.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -36,16 +34,18 @@ import { DEFAULT_BOX_ALLOW } from "../box-settings.js";
 import { agentSandbox } from "../workspace/archil-sandbox.js";
 import { agentWorkspaceKey, scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { claimLiveAt, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { claimLiveAt } from "./adapter-run-spec.js";
 import { cloneAgentRepo } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
-import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
+import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
+import { PaneActivity } from "./pane-activity.js";
+import { paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -54,22 +54,7 @@ import { SpecHolds } from "./spec-holds.js";
 const ROOT = ROOT_CONVERSATION_ID;
 export { PANE_SANDBOX_ENV };
 const MARK = "agentrun.pane";
-/** A piece of one of the session's files (a Codex thread, a pi session), as it grew: its path under sessions/, and the
- *  text appended. */
-export const ROLLOUT = `${MARK}.rollout`;
-/** The pane's model, sent as a Codex run's is (adapters.ts codexOf), since its session is Codex: on Codex's wire, the run's
- *  pinned model (else the one that wire chooses for the revision's `ref`) where providerFor sends it there (OpenAI's or
- *  OpenRouter's Responses API, serve's gateway, the ChatGPT plan, or the route's own translation for a model it translates
- *  onto the wire), priced by the catalog entry of whoever bills it (`priceOf`, by its `provider/model-id`); a plan's never.
- *  Throws, in providerFor's words, for a model Codex does not run here. */
-export async function paneModel(pinned: ModelRef | undefined, ref: string | undefined, env: NodeJS.ProcessEnv, priceOf: (named: string) => Promise<CodexAttachModel["price"]>): Promise<CodexAttachModel> {
-  const chosen = pinned ? { model: pinned } : await modelOn(CODEX_WIRE, env, ref, CODEX_CLI);
-  if ("why" in chosen) throw new Error(chosen.why);
-  const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
-  const plan = provider.billing === "plan";
-  const price = plan ? undefined : await priceOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`);
-  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
-}
+export { paneModel, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
 
 /** A pane's end on a person's stop or a cancel: over for good either way (outcome 'cancelled'), since a pane takes no
  *  message that could reopen it; its words still say which. */
@@ -79,11 +64,9 @@ const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: e
 export const PANE_IDLE_MS = 30 * 60_000;
 /** How often the home's thread files are read for what they gained. */
 export const MIRROR_MS = 2_000;
-/** Where Codex keeps its threads in its home, and pi its session files in its agent folder. */
+/** Where Codex keeps its threads in its home, and pi its session files in its agent folder: the default of
+ *  restoreThreads and mirrorThreads, whose callers name their driver's. */
 const SESSIONS = "sessions";
-
-/** For tests: the pane's bounds. */
-export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
 
 /** The pane's web tools, the server's own on the claim's `env` (pane-web.ts), loaded at the first search or page. */
 const serverWeb = (env: NodeJS.ProcessEnv): NonNullable<PaneMcpOptions["web"]> => ({
@@ -91,7 +74,7 @@ const serverWeb = (env: NodeJS.ProcessEnv): NonNullable<PaneMcpOptions["web"]> =
   web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal),
 });
 
-export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> }; readonly panePi?: { readonly binary?: string }; readonly paneWeb?: (env: NodeJS.ProcessEnv) => NonNullable<PaneMcpOptions["web"]> }): LoopFactory {
+export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
     let stopped: StopReason | undefined;
@@ -156,26 +139,21 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           if (deps.signal.aborted) cut();
           const holds = new SpecHolds();
           holds.logTo((line) => host.log?.(`pane ${claim.runId}: ${line}`));
-          const cli = launch.pane === PI_CLI ? PI_CLI : CODEX_CLI;
-          const name = cli === PI_CLI ? "pi" : "Codex";
-          let session: { stop(): Promise<void>; readonly ended: Promise<string> } | undefined;
+          const driver = paneDriverOf(launch.pane);
+          const { cli, name } = driver;
+          let session: PaneSession | undefined;
           const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
           let mirror: (() => Promise<void>) | undefined;
           let paneMcp: PaneMcp | undefined;
           try {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             await rm(home, { recursive: true, force: true });
-            const sessionHome = join(home, cli === PI_CLI ? "pi-agent" : "codex-home");
-            const sizes = await restoreThreads(sessionHome, previous);
-            // A Codex pane's runner Codex, fetched now, while the workspace is mounted and the repository cloned (it needs
-            // neither), into the server's data directory, which outlives the machine's home (a hosted server's is new at each
-            // deploy). A pi pane's pi is the one serve ships with (pi-attach.ts PI_BINARY).
-            const runnerBinary = cli !== CODEX_CLI
-              ? Promise.resolve(undefined)
-              : host.paneCodex?.binary !== undefined
-                ? Promise.resolve(host.paneCodex.binary)
-                : (host.paneCodex?.fetch ?? (async (cache: string) => (await import("./codex-attach.js")).runnerCodex(cache)))(join(host.data, "cache", "codex"));
-            runnerBinary.catch(() => undefined);
+            const sessionHome = join(home, driver.home);
+            const sizes = await restoreThreads(sessionHome, previous, driver.sessions);
+            // What the CLI needs before its start (Codex's runner binary), made now, while the workspace is mounted and
+            // the repository cloned (it needs neither).
+            const prepared = driver.prepare ? driver.prepare(host) : Promise.resolve(undefined);
+            prepared.catch(() => undefined);
 
             // The run's model route, as any claim of the run reads it (adapter-run-spec.ts).
             const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, revision as never, launch, claim.runId);
@@ -189,12 +167,10 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             delete modelEnv[TOOL_PLANE_ENV];
             if (launch.plane && Object.keys(launch.plane).length) Object.defineProperty(modelEnv, TOOL_PLANE_ENV, { value: JSON.stringify(launch.plane), enumerable: true, writable: true, configurable: true });
             const body = revision.body as { model?: string };
-            // Codex's model on Codex's wire (paneModel); pi's the run's route, as a native pi run reaches it.
-            const model = cli === PI_CLI
-              ? { pi: true as const, route: await host.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, redact) }
-              : { pi: false as const, codex: await paneModel(launch.model, body.model, modelEnv, async (named) => (await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price) };
-            const modelName = model.pi ? model.route.model : model.codex.model;
-            await planBeforeRun(modelEnv, (model.pi ? model.route.provider.plan : model.codex.plan) ? { provider: PLAN_PROVIDER } : undefined);
+            // The CLI's model, as its driver chooses it (Codex's on Codex's wire, pi's the run's route).
+            const model = await driver.model({ launch, revisionModel: body.model, env: modelEnv, host, redact });
+            const modelName = model.name;
+            await planBeforeRun(modelEnv, model.plan ? { provider: PLAN_PROVIDER } : undefined);
 
             // The agent's disk: its Archil disk where the server keeps one (Mode 2), else this machine.
             const archilSettings = await loadArchilSettings(host.store, host.env);
@@ -295,17 +271,8 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             });
 
             // What uses the pane: a TUI attached, a model request, a request in the sandbox. Idle once none has for idleMs.
-            let using = 0;
-            let lastUse = Date.now();
-            const touch = {
-              start: () => {
-                using += 1;
-              },
-              end: (at: number) => {
-                using = Math.max(0, using - 1);
-                lastUse = Math.max(lastUse, at);
-              },
-            };
+            const activity = new PaneActivity();
+            const touch = activity.touch;
 
             // Each model request booked on the run, refused at its cap.
             let turn = previous.filter((e) => e.kind === "runner.request").length;
@@ -362,36 +329,13 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             };
             // A pane MCP tool call may push or check out a branch (CHECKOUT_MS each way), so it gets their time and some.
             const mcpTimeoutSec = Math.ceil(CHECKOUT_MS / 1000) * 2 + 30;
-            if (model.pi) {
-              const { startPiAttach } = await import("./pi-attach.js");
-              // The session pi goes on with: the last one that grew, as the journal holds it.
-              const last = previous.filter((e) => e.kind === ROLLOUT).at(-1)?.data as { path?: unknown } | undefined;
-              const resume = typeof last?.path === "string" && sizes.has(last.path) ? join(sessionHome, SESSIONS, last.path) : undefined;
-              session = await startPiAttach({
-                ...common,
-                agentDir: sessionHome,
-                ...(resume ? { session: resume } : {}),
-                route: model.route,
-                ...(host.panePi?.binary ? { binary: host.panePi.binary } : {}),
-                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec } } : {}),
-              });
-            } else {
-              const { startCodexAttach } = await import("./codex-attach.js");
-              const binary = await runnerBinary;
-              session = await startCodexAttach({
-                ...common,
-                home: sessionHome,
-                model: model.codex,
-                ...(binary !== undefined ? { binary } : {}),
-                ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
-                ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: paneMcp.token, toolTimeoutSec: mcpTimeoutSec } } : {}),
-              });
-            }
-            lastUse = Date.now();
+            const mcp = paneMcp ? { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tokenEnv: PANE_MCP_TOKEN_ENV, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec } : undefined;
+            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host });
+            activity.used(Date.now());
 
             // The threads mirrored as they grow; one read at a time.
             let mirroring = Promise.resolve();
-            mirror = () => (mirroring = mirroring.then(() => mirrorThreads(sessionHome, sizes, (path, text) => append(ROLLOUT, { path, text }))));
+            mirror = () => (mirroring = mirroring.then(() => mirrorThreads(sessionHome, sizes, (path, text) => append(ROLLOUT, { path, text }), driver.sessions)));
 
             // Until a stop, the session's own end, or idleMs with nothing using it.
             const ended = session.ended.then((why) => `${name}'s session ended: ${why}`);
@@ -410,7 +354,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 deps.signal.addEventListener("abort", wake, { once: true });
               });
               await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its session files could not be mirrored: ${(error as Error)?.message ?? error}`));
-              if (using === 0 && Date.now() - lastUse >= idleMs) break;
+              if (activity.using === 0 && activity.idleFor(Date.now()) >= idleMs) break;
             }
 
             // The session stopped first, so its files are whole; then their last growth mirrored.
@@ -462,9 +406,10 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
   };
 }
 
-/** Codex's thread files written into `home`'s sessions/ from the journal's rollout pieces, in order; answers each file's
+/** A CLI's conversation files (Codex's threads, pi's sessions) written into `home`'s `under` folder from the journal's
+ *  rollout pieces, in order; answers each file's
  *  size, where its mirror starts. */
-export async function restoreThreads(home: string, entries: readonly { kind: string; data?: unknown }[]): Promise<Map<string, number>> {
+export async function restoreThreads(home: string, entries: readonly { kind: string; data?: unknown }[], under: string = SESSIONS): Promise<Map<string, number>> {
   const files = new Map<string, string>();
   for (const entry of entries) {
     if (entry.kind !== ROLLOUT) continue;
@@ -473,9 +418,9 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
     files.set(path, (files.get(path) ?? "") + text);
   }
   const sizes = new Map<string, number>();
-  await mkdir(join(home, SESSIONS), { recursive: true, mode: 0o700 });
+  await mkdir(join(home, under), { recursive: true, mode: 0o700 });
   for (const [path, text] of files) {
-    const at = join(home, SESSIONS, path);
+    const at = join(home, under, path);
     await mkdir(dirname(at), { recursive: true, mode: 0o700 });
     await writeFile(at, text, { mode: 0o600 });
     sizes.set(path, Buffer.byteLength(text));
@@ -483,10 +428,10 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
   return sizes;
 }
 
-/** Each thread file under `home`'s sessions/ read past what was mirrored (`sizes`, by path), up to its last whole line,
+/** Each conversation file under `home`'s `under` folder read past what was mirrored (`sizes`, by path), up to its last whole line,
  *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again. */
-export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>): Promise<void> {
-  const root = join(home, SESSIONS);
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, under: string = SESSIONS): Promise<void> {
+  const root = join(home, under);
   for (const at of await filesUnder(root)) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path)) continue;

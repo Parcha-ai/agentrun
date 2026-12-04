@@ -1,0 +1,190 @@
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): what a pane's CLI is to the pane's loop (pane-loop.ts). The loop is
+// the CLI's whole claim (its run's journal, its model's booking and cap, the agent's workspace and sandbox, the agentrun
+// MCP server, idling and parking) and is the same for every CLI; a driver is what differs: where the CLI keeps its
+// conversations, which model it runs and how that is chosen, what it fetches before it starts, and the session's start.
+//
+// A session is the CLI's process here on the runner, handed over to the person's machine (agent-attach.ts) and stopped
+// at the claim's end; its `ended` resolves, with why, when it ends with nobody stopping it.
+import { join } from "node:path";
+import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
+import type { AttachHandover } from "../agent-attach.js";
+import { CODEX_CLI, CODEX_WIRE, PI_CLI, type AttachCli } from "../attach-clis.js";
+import type { ModelRef } from "../model.js";
+import { modelOn, providerFor } from "../provider.js";
+import type { RunLaunch } from "../run-launch.js";
+import { modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import type { AttachTouch, CodexAttachModel, CodexBox } from "./codex-attach.js";
+import type { PaneMcpOptions } from "./pane-mcp.js";
+
+/** A piece of one of the session's files (a Codex thread, a pi session), as it grew: its path under the driver's
+ *  `sessions` folder, and the text appended. */
+export const ROLLOUT = "agentrun.pane.rollout";
+
+/** For tests: the pane's bounds. */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
+
+/** What the pane's loop is given by its runner, the run spec's deps and the pane's own. */
+export type PaneHost = AdapterSpecDeps & {
+  readonly paneTimes?: PaneTimes;
+  readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> };
+  readonly panePi?: { readonly binary?: string };
+  readonly paneWeb?: (env: NodeJS.ProcessEnv) => NonNullable<PaneMcpOptions["web"]>;
+};
+
+/** A started session: its stop, and its end of its own, with why. */
+export type PaneSession = { stop(): Promise<void>; readonly ended: Promise<string> };
+
+/** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and activity. */
+export type PaneCommon = {
+  readonly runId: string;
+  readonly makeBox: () => Promise<CodexBox>;
+  /** A private folder of this claim's (token files), removed with the claim's folder. */
+  readonly dir: string;
+  readonly hooks: ModelProxyHooks;
+  readonly effort?: string;
+  readonly live?: { readonly host: string; readonly bind: string };
+  readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
+  readonly touch: AttachTouch;
+  readonly boxIdleMs?: number;
+  readonly path?: string;
+  readonly redact: (text: string) => string;
+  readonly log: (line: string) => void;
+  /** What the claim found or made of the agent's repository, for every conversation (agent-repo.ts). */
+  readonly instructions?: string;
+};
+
+/** The agentrun MCP server as the session is given it (pane-mcp.ts). */
+export type PaneMcpHandle = {
+  readonly name: string;
+  readonly url: string;
+  readonly token: string;
+  /** The env the token is handed to a CLI in that reads it from there (Codex), never written to a config. */
+  readonly tokenEnv: string;
+  readonly tools: readonly string[];
+  readonly timeoutSec: number;
+};
+
+/** The model a driver chose: what it starts the session with, its name for the booking, and whether a plan bills it. */
+export type PaneModelChoice<M> = { readonly model: M; readonly name: string; readonly plan: boolean };
+
+export type PaneModelAsk = {
+  readonly launch: RunLaunch;
+  /** The revision's model, the run's default when it pins none. */
+  readonly revisionModel: string | undefined;
+  /** The claim's model env (its keys and the run's tool plane). */
+  readonly env: NodeJS.ProcessEnv;
+  readonly host: PaneHost;
+  readonly redact: (text: string) => string;
+};
+
+export type PaneStart<M, P> = {
+  readonly common: PaneCommon;
+  /** The session's home on the runner, fresh at each claim, its conversations written back from the journal. */
+  readonly home: string;
+  /** The journal's entries before this claim. */
+  readonly previous: readonly { readonly kind: string; readonly data?: unknown }[];
+  /** The conversation files written back (paths under `sessions`), each one's size. */
+  readonly restored: ReadonlyMap<string, number>;
+  readonly model: M;
+  /** What `prepare` made, awaited. */
+  readonly prepared: P | undefined;
+  readonly mcp?: PaneMcpHandle;
+  readonly host: PaneHost;
+};
+
+export interface PaneDriver<M = unknown, P = unknown> {
+  readonly cli: AttachCli;
+  /** The CLI as a person says it: in the run's log and its failures. */
+  readonly name: string;
+  /** The session's home, a folder of the claim's. */
+  readonly home: string;
+  /** Where in its home the CLI keeps its conversations, files it only ever appends to: mirrored into the run's journal as
+   *  they grow and written back at the next claim. */
+  readonly sessions: string;
+  /** Started as the claim starts, alongside the workspace's mount and the repository's clone (a binary fetched). */
+  prepare?(host: PaneHost): Promise<P>;
+  model(ask: PaneModelAsk): Promise<PaneModelChoice<M>>;
+  start(start: PaneStart<M, P>): Promise<PaneSession>;
+}
+
+/** The pane's model, sent as a Codex run's is (adapters.ts codexOf), since its session is Codex: on Codex's wire, the run's
+ *  pinned model (else the one that wire chooses for the revision's `ref`) where providerFor sends it there (OpenAI's or
+ *  OpenRouter's Responses API, serve's gateway, the ChatGPT plan, or the route's own translation for a model it translates
+ *  onto the wire), priced by the catalog entry of whoever bills it (`priceOf`, by its `provider/model-id`); a plan's never.
+ *  Throws, in providerFor's words, for a model Codex does not run here. */
+export async function paneModel(pinned: ModelRef | undefined, ref: string | undefined, env: NodeJS.ProcessEnv, priceOf: (named: string) => Promise<CodexAttachModel["price"]>): Promise<CodexAttachModel> {
+  const chosen = pinned ? { model: pinned } : await modelOn(CODEX_WIRE, env, ref, CODEX_CLI);
+  if ("why" in chosen) throw new Error(chosen.why);
+  const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
+  const plan = provider.billing === "plan";
+  const price = plan ? undefined : await priceOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`);
+  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
+}
+
+/** Codex (codex-attach.ts): app-server on the runner, the person's own Codex TUI attached to it. Its threads are under
+ *  its home's sessions/. Its runner binary is fetched into the server's data directory, which outlives the machine's
+ *  home (a hosted server's is new at each deploy), while the workspace mounts. */
+export const codexDriver: PaneDriver<CodexAttachModel, string | undefined> = {
+  cli: CODEX_CLI,
+  name: "Codex",
+  home: "codex-home",
+  sessions: "sessions",
+  prepare: async (host) => {
+    if (host.paneCodex?.binary !== undefined) return host.paneCodex.binary;
+    const fetch = host.paneCodex?.fetch ?? (async (cache: string) => (await import("./codex-attach.js")).runnerCodex(cache));
+    return fetch(join(host.data, "cache", "codex"));
+  },
+  model: async ({ launch, revisionModel, env, host, redact }) => {
+    const model = await paneModel(launch.model, revisionModel, env, async (named) => (await host.routeOf(named, env, "default", PI_WIRES, undefined, redact)).price);
+    return { model, name: model.model, plan: Boolean(model.plan) };
+  },
+  start: async ({ common, home, model, prepared, mcp, host }) => {
+    const { startCodexAttach } = await import("./codex-attach.js");
+    return startCodexAttach({
+      ...common,
+      home,
+      model,
+      ...(prepared !== undefined ? { binary: prepared } : {}),
+      ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
+      ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, tokenEnv: mcp.tokenEnv, token: mcp.token, toolTimeoutSec: mcp.timeoutSec } } : {}),
+    });
+  },
+};
+
+type PiRoute = Awaited<ReturnType<AdapterSpecDeps["routeOf"]>>;
+
+/** pi (pi-attach.ts): `pi --mode rpc` on the runner on the run's route, as a native pi run reaches it; `agentrun pi`'s TUI
+ *  attached. Its session files are under its agent folder's sessions/; it goes on with the last one that grew. */
+export const piDriver: PaneDriver<PiRoute, undefined> = {
+  cli: PI_CLI,
+  name: "pi",
+  home: "pi-agent",
+  sessions: "sessions",
+  model: async ({ launch, revisionModel, env, host, redact }) => {
+    const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", PI_WIRES, undefined, redact);
+    return { model: route, name: route.model, plan: Boolean(route.provider.plan) };
+  },
+  start: async ({ common, home, previous, restored, model, mcp, host }) => {
+    const { startPiAttach } = await import("./pi-attach.js");
+    const last = previous.filter((e) => e.kind === ROLLOUT).at(-1)?.data as { path?: unknown } | undefined;
+    const resume = typeof last?.path === "string" && restored.has(last.path) ? join(home, piDriver.sessions, last.path) : undefined;
+    return startPiAttach({
+      ...common,
+      agentDir: home,
+      ...(resume ? { session: resume } : {}),
+      route: model,
+      ...(host.panePi?.binary ? { binary: host.panePi.binary } : {}),
+      ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec } } : {}),
+    });
+  },
+};
+
+/** The driver of each CLI a pane runs. */
+export const PANE_DRIVERS: Readonly<Record<AttachCli, PaneDriver<any, any>>> = { [CODEX_CLI]: codexDriver, [PI_CLI]: piDriver } as Record<AttachCli, PaneDriver<any, any>>;
+
+/** The driver of a launch's pane. Throws for a CLI no driver runs (a launch written by a newer server). */
+export function paneDriverOf(cli: unknown): PaneDriver<any, any> {
+  const driver = (PANE_DRIVERS as Record<string, PaneDriver | undefined>)[String(cli)];
+  if (!driver) throw new Error(`This runner runs no pane of ${String(cli)}.`);
+  return driver;
+}
