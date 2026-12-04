@@ -22,7 +22,7 @@ import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES } from "./b
 import { isWorkspaceError, localWorkspace, type Workspace } from "./workspace/index.js";
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
-import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web";
+import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web/server";
 import { fetchOptions, robotsOf } from "./web-run.js";
 import { harnessIds, onAdapter } from "./harness-table.js";
 import { META_TOOLS } from "./meta-tool-names.js";

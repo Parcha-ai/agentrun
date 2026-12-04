@@ -12,7 +12,7 @@ import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { after } from "node:test";
 
 const { paidRequest, paidStep, bookedIn } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { timelineOf } = await import("../dist/timeline/index.js");
 const { readLaunchBody, launchBody } = await import("../dist/run-launch.js");
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };

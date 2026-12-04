@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { cutAt, withoutUserinfo } from "../dist/page.js";
 import { decideWeb, PUBLIC, TASK } from "./fixtures/decide-runs.mjs";
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
@@ -207,7 +207,7 @@ test("under searchInTurn's deadline (the real AbortSignal.any), a provider sees 
   const stopped = AbortSignal.any([AbortSignal.timeout(600_000), caller.signal]);
   caller.abort();
   assert.deepEqual([bound.reason.name, stopped.reason.name], ["TimeoutError", "AbortError"]);
-  for (const [provider, timeout] of [["exa-keyless", ["TIMEOUT", "Exa's search did not answer within 60 s"]], ["firecrawl-keyless", ["DEADLINE", "Firecrawl's search did not answer before the search's time ran out"]]]) {
+  for (const [provider, timeout] of [["exa-keyless", ["TIMEOUT", "Exa's search did not answer before the search's time ran out"]], ["firecrawl-keyless", ["DEADLINE", "Firecrawl's search did not answer before the search's time ran out"]]]) {
     const bounded = web.createWeb({ order: { search: [provider], fetch: [] }, send: { [provider]: untilStopped() } });
     const out = await bounded.search({ objective: "widgets" }, { bounds: { searchMs: 1 } });
     assert.deepEqual([out.receipt.tries[0].failure.code, out.receipt.tries[0].failure.message], timeout, `${provider}: the bound ran out`);

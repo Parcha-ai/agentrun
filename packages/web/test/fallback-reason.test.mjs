@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { answers, dailyLimit, firecrawlServer, refusal } from "./fixtures/fake-firecrawl.mjs";
 import { EXA_CANARY, keyedServer, refused } from "./fixtures/fake-keyed.mjs";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
@@ -40,7 +40,7 @@ test("keyless Firecrawl rate-limited on a fetch: the page says until when, and s
 test("keyless Firecrawl's daily limit met on a search: a fetch says it is out of quota until 00:00 UTC", async (t) => {
   const fc = await firecrawlServer(t, (name) => (name === "firecrawl_search" ? dailyLimit("search") : answers(name)));
   const w = web.createWeb({ order: { search: ["firecrawl-keyless"], fetch: ["firecrawl-keyless", "direct"] }, endpoints: { "firecrawl-keyless": fc.url }, guard: guardOf(network()), now: () => START });
-  await w.search("widgets");
+  await w.search({ objective: "widgets" });
   const page = await w.fetch(PUBLIC);
   assert.deepEqual([page.answer.via, page.answer["firecrawl-keyless"]], ["direct", "not tried: out of quota until 00:00 UTC"]);
   assert.equal(lineOf(page.answer), "keyless Firecrawl gave no page (not tried: out of quota until 00:00 UTC); this one was fetched directly.");

@@ -4,7 +4,7 @@
 // (fixtures/decide-runs.mjs) under jevProvider's id and needs; no socket leaves the machine.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { decideWeb, PUBLIC, scoringProvider, SCORES, TASK } from "./fixtures/decide-runs.mjs";
 
 const PRICE = { price: { requestUsd: 0.0002 } };
@@ -15,12 +15,12 @@ function jevOn(key) {
   const { asked, provider } = scoringProvider({ ...SCORES, wall: content, injection: 0.02 });
   return { asked, provider: { ...provider, id: "jev", needs: [key] } };
 }
-const searchOn = (provider, options = PRICE) => decideWeb({ decider: web.deciderFrom(provider, options) }).search("widgets delaware", { n: 4, task: TASK });
+const searchOn = (provider, options = PRICE) => decideWeb({ decider: web.deciderFrom(provider, options) }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
 
 test("a Jev decider on TypeSafe's route sends JEV_MODEL with every request, never the moving alias; the caller's model wins; another provider, or Jev on OpenRouter's route, is sent none", async () => {
   const typesafe = jevOn("TYPESAFE_API_KEY");
   const w = decideWeb({ decider: web.deciderFrom(typesafe.provider, PRICE), pageGuard: true });
-  await w.search("widgets delaware", { n: 4, task: TASK });
+  await w.search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   await w.fetch(PUBLIC);
   await w.fetch(PUBLIC, { find: "the registry entry" });
   const kinds = typesafe.asked.map(({ request }) => request.label);
