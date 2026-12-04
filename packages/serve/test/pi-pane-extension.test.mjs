@@ -52,6 +52,8 @@ test("an image is told from a file's first bytes as pi's own read tells it: JPEG
 async function bridge(t, answer) {
   const asked = [];
   const server = createServer(async (req, res) => {
+    // Only the bridge's POSTs are kept: a GET of another process's (a probe of new loopback listeners) is not one.
+    if (req.method !== "POST") return void res.writeHead(404).end();
     let text = "";
     for await (const part of req) text += part;
     const body = JSON.parse(text);
