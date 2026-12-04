@@ -283,6 +283,16 @@ test('freshName gives a name no label, key, reference, input or code word of any
   refuses(() => edit.freshName(keyed, ''), 'NAME_INVALID');
 });
 
+test('freshName counts a child workflow that holds no node yet: the keys passed in, its input\'s properties and its output path\'s head', () => {
+  // A child's first node is inserted into its empty root: named after a key the child starts or ends with, it would
+  // overwrite that key.
+  const child = (workflow, input = {}) => ({ v: 2, name: 'parent', root: { node: 'workflow', label: 'sub', input, out: 'o', workflow: { v: 2, name: 'child', ...workflow } } });
+  assert.equal(edit.freshName(child({}, { note: '{topic}' }), 'note'), 'note_2', 'a key passed in');
+  assert.equal(edit.freshName(child({ input: { schemaId: 'In' }, schemas: { In: { type: 'object', properties: { note: {} } } } }), 'note'), 'note_2', 'an input property');
+  assert.equal(edit.freshName(child({ output: { schemaId: 'Out', path: 'note$answers.0' } }), 'note'), 'note_2', 'the output path\'s head');
+  assert.equal(edit.placeholderNode(child({}, { agent: '{topic}' }), 'agent').label, 'agent_2');
+});
+
 test('freshName gives a numbered name itself when it is free, and its stem\'s next free number when it is taken', () => {
   assert.equal(edit.freshName(keyed, 'note_7'), 'note_7');
   assert.equal(edit.freshName(keyed, 'draft_2'), 'draft_2', 'its stem is taken, the name is not');

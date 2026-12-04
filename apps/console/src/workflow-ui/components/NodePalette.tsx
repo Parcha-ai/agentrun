@@ -1,9 +1,9 @@
-import type { EditResult, WorkflowDocument, WorkflowNodeJson } from "@dsl/edit";
+import { type EditResult, placeholderNode, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { type CSSProperties, type KeyboardEvent, useEffect, useMemo, useRef } from "react";
 import { Button } from "../ui/button";
 import { tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
-import { minimalNode, paletteOf } from "../lib/palette";
+import { paletteOf } from "../lib/palette";
 
 export type Run = (doc: WorkflowDocument) => EditResult;
 
@@ -20,8 +20,9 @@ export function panelKeys(e: KeyboardEvent<HTMLElement>, close: () => void) {
 export const panelClass = "pointer-events-auto z-popover w-56 border border-border-strong bg-background p-1 shadow-float";
 
 /** The node kinds to put at one place, in the vocabulary's groups: the ones the host's server runs (`kinds`), or all of
- *  them. Each is the smallest node of its kind (`minimalNode`), and `place` is the edit that puts it there. A kind
- *  the DSL refuses there is held back, its refusal its title. */
+ *  them. Each is the smallest node of its kind (@dsl/edit's `placeholderNode`, made in the edit, so a document it
+ *  refuses is a refusal), and `place` is the edit that puts it there. A kind the DSL refuses there is held back, its
+ *  refusal its title. */
 export function NodePalette({ doc, kinds, place, onPick, onClose, className, style }: {
   doc: WorkflowDocument;
   kinds?: readonly string[];
@@ -35,7 +36,7 @@ export function NodePalette({ doc, kinds, place, onPick, onClose, className, sty
   const groups = useMemo(() => paletteOf(kinds).map((g) => ({
     ...g,
     kinds: g.kinds.map((kind) => {
-      const run = place(minimalNode(kind, doc));
+      const run: Run = (d) => place(placeholderNode(d, kind))(d);
       const tried = tryEdit(doc, run);
       return { kind, run, refused: "refused" in tried ? tried.refused.message : null };
     }),
