@@ -42,13 +42,38 @@ const outputLine = (rows, extra = "") =>
 /** Runs one claim of RUN, which carries `carried`, whose loop writes `lines` to a native journal and reads them back on a
  *  fresh drive: what it saw (how many lines are blobs, the lines read back or the read's error), and whether any of the
  *  store's files holds `carried` or `control` as written (SQLite only: on Postgres, undefined). */
-async function writeThenRead(t, carried, lines, control, { journalCut = true } = {}) {
+async function writeThenRead(t, carried, lines, control, { journalCut = true, pieceChars } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, RUN);
   const redact = heldRedactor(secretRedactor([]));
   // As the claim carries a run's own tool keys before its loop starts (claim-secrets.ts).
   redact.carry(RUN, [carried]);
-  const seen = {};
+  const seen = { commits: [] };
+  // Each commit the runner is handed, as the blob pieces in it (their hash and piece): what its cut reads together.
+  const store = opened.runners[0];
+  const journalOf = store.journal.bind(store);
+  store.journal = (claim) => {
+    const journal = journalOf(claim);
+    return new Proxy(journal, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (property !== "commit") return typeof value === "function" ? value.bind(target) : value;
+        return (...args) => {
+          const pieces = [];
+          const walk = (one) => {
+            if (Array.isArray(one)) return one.forEach(walk);
+            if (one && typeof one === "object") {
+              if (one.kind === "kernel.blob" && typeof one.data?.hash === "string") pieces.push({ hash: one.data.hash, piece: one.data.piece, count: one.data.count });
+              else Object.values(one).forEach(walk);
+            }
+          };
+          walk(args[0]);
+          if (pieces.length) seen.commits.push(pieces);
+          return value.apply(target, args);
+        };
+      },
+    });
+  };
   const createLoop = (deps) => ({
     async start(claim) {
       const harness = await Harness.open(deps.journal(claim), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
@@ -57,7 +82,7 @@ async function writeThenRead(t, carried, lines, control, { journalCut = true } =
         const sessions = journalSessions(harness, ctx, { flush: () => deps.flush(), ...(journalCut ? { cut: carriedRecordCut(redact, claim.runId) } : {}) });
         // The turn that mirrors the rollout: its drive's journal writes each line.
         const first = await openDrive({ writer: await sessions.open(KEY), signal: deps.signal });
-        const journal = new NativeJournal(first);
+        const journal = new NativeJournal(first, pieceChars ? { blobPieceChars: pieceChars } : {});
         for (const line of lines) journal.append(STREAM, line);
         await journal.flush();
         seen.blobs = journal.records(STREAM).filter((record) => record.blob).length;
@@ -83,7 +108,7 @@ async function writeThenRead(t, carried, lines, control, { journalCut = true } =
   });
   let released = () => {};
   const releasedNow = new Promise((resolve) => (released = resolve));
-  const runner = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", redact, ...TIMING, onEvent: (event) => (event.type === "released" || event.type === "claim-lost") && released() });
+  const runner = startRunner({ store, createLoop, name: "runner-a", redact, ...TIMING, onEvent: (event) => (event.type === "released" || event.type === "claim-lost") && released() });
   t.after(async () => {
     await runner.close();
     await release(opened);
@@ -215,4 +240,22 @@ test("a run carrying its own key, its journal handed no cut: a key split 7/7 by 
   assert.ok(!seen.joined[0].includes(carried), "the store's pieces, joined, hold no whole key");
   assert.ok(!(seen.read ?? []).some((read) => String(read).includes(carried)), "nothing read back holds the key");
   assert.match(seen.error ?? "", /pieces no longer join to text with that hash/, "the read fails closed");
+});
+
+test("every piece of a blob reaches the runner in one commit, so its cut reads the record whole and never reads a piece's end as a text's end", async (t) => {
+  // The runner cuts a blob's pieces as one record only where they are all in the commit it is handed (redact.ts
+  // cutCarriedWrites); pieces split across commits would each be cut alone, and a piece that ends in a carried key's head
+  // in text that holds no key would be cut and no longer join to its name. Pinned here: one blob of four pieces, and two
+  // blobs, each all in one commit.
+  const carried = madeKey();
+  const seen = await writeThenRead(t, carried, [outputLine(500), outputLine(400)], "item-399", { pieceChars: 10_000 });
+  assert.equal(seen.error, undefined, seen.error);
+  const byHash = new Map();
+  for (const [at, pieces] of seen.commits.entries()) for (const piece of pieces) byHash.set(piece.hash, [...(byHash.get(piece.hash) ?? []), { at, ...piece }]);
+  assert.equal(byHash.size, 2, "two blobs");
+  for (const [hash, pieces] of byHash) {
+    assert.ok(pieces[0].count >= 3, `blob ${hash.slice(0, 8)} has several pieces`);
+    assert.equal(new Set(pieces.map((piece) => piece.at)).size, 1, `blob ${hash.slice(0, 8)}: all ${pieces[0].count} pieces in one commit`);
+    assert.deepEqual(pieces.map((piece) => piece.piece).sort((a, b) => a - b), Array.from({ length: pieces[0].count }, (_, i) => i));
+  }
 });

@@ -100,7 +100,7 @@ test("a run whose process lacks a carried name refuses every write of its native
   const key = madeKey();
   const redact = heldRedactor(secretRedactor([key]));
   const env = { EXA_API_KEY: key, [CARRIED_NAMES_ENV]: "EXA_API_KEY,TAVILY_API_KEY" };
-  assert.deepEqual(carryNamed(redact, "run-1", env), ["TAVILY_API_KEY"]);
+  assert.deepEqual(carryNamed(redact, "run-1", env, (name) => env[name]), ["TAVILY_API_KEY"]);
   const cut = carriedRecordCut(redact, "run-1");
   assert.throws(() => cut({ line: "anything" }), /run run-1 carries TAVILY_API_KEY, which its process was not handed, so its journal cannot be cut of it: nothing more is written/);
   // Through a native journal: the write is refused, the journal poisoned, and the store holds none of it.
@@ -134,12 +134,12 @@ test("a run's own process carries the values of the names its runner lists, and 
 
   const env = { EXA_API_KEY: key, OPENAI_API_KEY: other, [CARRIED_NAMES_ENV]: names.join(",") };
   const child = heldRedactor(secretRedactor([key, other]));
-  assert.deepEqual(carryNamed(child, "run-1", env), [], "every name found");
+  assert.deepEqual(carryNamed(child, "run-1", env, (name) => env[name]), [], "every name found");
   assert.equal(env[CARRIED_NAMES_ENV], undefined, "the variable is taken off the environment");
   const cut = child.carried("run-1");
   assert.equal(cut(`q=${key}&other=${other}`), `q=[redacted]&other=${other}`, "only the carried value is cut from the run's journal");
 
   const none = heldRedactor(secretRedactor([]));
-  carryNamed(none, "run-1", { EXA_API_KEY: key });
+  carryNamed(none, "run-1", { EXA_API_KEY: key }, () => key);
   assert.equal(none.carried("run-1"), undefined, "no names, nothing carried");
 });

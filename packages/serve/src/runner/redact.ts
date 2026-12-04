@@ -8,7 +8,7 @@ import { heldNumber, redactedAnswer } from "../key-refusal.js";
 import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
-import { hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
+import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
 import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
@@ -511,19 +511,31 @@ export function carriedNamesOf(redact: Pick<HeldRedact, "carried">, runId: strin
   return handed.flatMap(([name, value]) => (values.has(value) ? [name] : []));
 }
 
-/** In a run's own process: carry into `redact`, for run `runId`, the values `env` holds under the names CARRIED_NAMES_ENV
- *  lists, so the native journals of the run's sessions cut them before they name a record (carriedRecordCut), as its
- *  runner cuts them from every commit. The variable is taken off `env`. A name `env` holds no value for fails closed:
- *  every record the run's native journals would write is refused (carriedRecordCut), never written uncut. Returns the
- *  names it found no value for. */
-export function carryNamed(redact: Pick<HeldRedact, "carry">, runId: string, env: NodeJS.ProcessEnv): string[] {
+/** In a run's own process: carry into `redact`, for run `runId`, the value of each name CARRIED_NAMES_ENV lists in `env`,
+ *  read with `valueOf` (default handedSecret: the keys handed over the process's pipe, which secrets.ts takes off its
+ *  environment at import, so the environment never holds them), so the native journals of the run's sessions cut them
+ *  before they name a record (carriedRecordCut), as its runner cuts them from every commit. The variable is taken off
+ *  `env`. A name with no value fails closed: every record the run's native journals would write is refused
+ *  (carriedRecordCut), never written uncut. Returns the names it found no value for. */
+export function carryNamed(redact: Pick<HeldRedact, "carry">, runId: string, env: NodeJS.ProcessEnv, valueOf: (name: string) => string | undefined = handedSecret): string[] {
   const names = (env[CARRIED_NAMES_ENV] ?? "").split(",").filter(Boolean);
   delete env[CARRIED_NAMES_ENV];
-  const values = names.flatMap((name) => (env[name] ? [env[name]] : []));
-  const missing = names.filter((name) => !env[name]);
+  const values = names.flatMap((name) => {
+    const value = valueOf(name);
+    return value ? [value] : [];
+  });
+  const missing = names.filter((name) => !valueOf(name));
   if (missing.length) unhanded.set(redact, new Map([...(unhanded.get(redact) ?? []), [runId, missing]]));
   if (values.length) redact.carry(runId, values);
   return missing;
+}
+
+/** A run's own process's redactor (run-child.ts): every secret the process holds, and the run's carried keys carried
+ *  (carryNamed, from the keys handed over its pipe). `unhanded`: the carried names it was not handed, which refuse every
+ *  native journal write of the run. */
+export function runProcessRedactor(runId: string, env: NodeJS.ProcessEnv = process.env): { redact: HeldRedact; unhanded: string[] } {
+  const redact = heldRedactor(processSecretRedactor());
+  return { redact, unhanded: carryNamed(redact, runId, env) };
 }
 
 /** Every string inside `value` cut by `cut`: what the run's process writes, as the runner's redactor would cut it in a
