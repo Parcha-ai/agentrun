@@ -79,6 +79,8 @@ __all__ = [
     "CapabilitiesResource",
     "CapabilitiesSecrets",
     "CapabilitiesServer",
+    "CapabilitiesSignIn",
+    "CapabilitiesSignInDevice",
     "CapabilitiesStoreSchema",
     "CapabilitiesSwitchesValue",
     "CapabilitiesToolsItem",
@@ -9191,6 +9193,9 @@ class _CapabilitiesRequired(TypedDict):
 
 
 class Capabilities(_CapabilitiesRequired, total=False):
+    hosted: bool
+    deployments: bool
+    sign_in: CapabilitiesSignIn
     store_schema: CapabilitiesStoreSchema
     workflows: CapabilitiesWorkflows
     links: CapabilitiesLinks
@@ -9447,6 +9452,15 @@ class LimitsMaxCostUsd(TypedDict):
 
 
 Usd: TypeAlias = "float"
+
+
+class CapabilitiesSignIn(TypedDict):
+    device: CapabilitiesSignInDevice
+
+
+class CapabilitiesSignInDevice(TypedDict):
+    metadata: str
+    scope: str
 
 
 class _CapabilitiesBudgetsRequired(TypedDict):

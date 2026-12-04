@@ -1284,6 +1284,14 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  hosted?: boolean;
+  deployments?: boolean;
+  sign_in?: {
+    device: {
+      metadata: string;
+      scope: string;
+    };
+  };
   budgets: {
     limits: boolean;
     ceiling?: boolean;

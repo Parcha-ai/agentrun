@@ -181,7 +181,9 @@ export function lintWorkflow(doc: unknown): Issue[] {
   if (isObj(doc.input) && typeof doc.input.schemaId === "string" && !schemas[doc.input.schemaId]) err("/input/schemaId", `no schema "${doc.input.schemaId}" in schemas`);
   if (!isObj(doc.output)) err("", 'the workflow needs an output: { "schemaId": ..., "path": ... }');
   else if (typeof doc.output.schemaId === "string" && !schemas[doc.output.schemaId]) err("/output/schemaId", `no schema "${doc.output.schemaId}" in schemas`);
-  const labels = new Map<string, string>();
+  // The labels of the workflow being walked: a child workflow's are its own, since a run names its steps
+  // `<child>/<step>`.
+  let labels = new Map<string, string>();
   const visit = (n: unknown, p: string): void => {
     if (!isObj(n)) { err(p, "expected a node (an object with a \"node\" kind)"); return; }
     const kind = n.node;
@@ -204,7 +206,14 @@ export function lintWorkflow(doc: unknown): Issue[] {
         break;
       case "map": need("itemsPath", "where the items are"); need("as", "where the results go"); visit(n.body, `${p}/body`); break;
       case "loop": need("until", "when it stops"); need("maxIters", "a bound"); visit(n.body, `${p}/body`); break;
-      case "workflow": if (isObj(n.workflow)) visit(n.workflow.root, `${p}/workflow/root`); else err(p, "a workflow node embeds its workflow"); break;
+      case "workflow": {
+        if (!isObj(n.workflow)) { err(p, "a workflow node embeds its workflow"); break; }
+        const outer = labels;
+        labels = new Map();
+        visit(n.workflow.root, `${p}/workflow/root`);
+        labels = outer;
+        break;
+      }
       case "call":
         need("via", "tool, executor or shell");
         if (n.via === "tool") need("tool", "the tool's name");

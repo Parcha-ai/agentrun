@@ -630,9 +630,9 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   on the gateway at `AGENT_MODEL_BASE_URL` with its key. No Google key of the host's is read. Any other model is
   refused before anything starts.
 - **Its proxy**: agy gets the proxy's address in `GOOGLE_GEMINI_BASE_URL` and a key that only opens the proxy in
-  `GEMINI_API_KEY`. The proxy forwards the run's model's `streamGenerateContent` and `generateContent` alone. agy's side
-  call on `gemini-3.1-flash-lite-preview` (a title) is sent on the run's model. Every request is booked against the
-  run's cap. A hosted tool (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a
+  `GEMINI_API_KEY`. The proxy forwards the run's model's `streamGenerateContent` and `generateContent` alone. agy's title
+  call, on `gemini-3.1-flash-lite-preview`, is refused (403): agy ends its turns without a title, so the run pays for none.
+  Its compaction goes on the run's model, with tools. Every request is booked against the run's cap. A hosted tool (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a
   cached context are refused.
 - **Its own tools are never offered**: agy declares its own tools (`run_command`, `write_file`, `edit_file`,
   `invoke_subagent`, `swarm`, `run_workflow`, ...) beside AgentRun's. The proxy takes out every function declaration

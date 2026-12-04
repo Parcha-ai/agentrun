@@ -28,8 +28,14 @@ const agyBody = ({ server = 'agentrun', ours = ['echo'], extra = {} } = {}) => (
   tools: [{ functionDeclarations: [...AGY_OWN.map(decl), ...ours.map((t) => decl(agyToolName(t, server)))] }],
   ...extra,
 });
-/** agy's side call (a title): no tools, no toolConfig. */
+/** A call of agy's with no tools and no toolConfig: its title's shape, and its command rating's. */
 const sideBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Title this.' }] }], systemInstruction: { parts: [{ text: 'Write a title.' }] }, generationConfig: { maxOutputTokens: 256 } });
+/** agy 1.5.14's compaction as recorded past its context limit: on the session's model, its tools offered, the history
+ *  then a request for a continuation summary, at 32,768 output tokens. */
+const compactBody = () => agyBody({ extra: {
+  contents: [{ role: 'user', parts: [{ text: 'SAY hi' }] }, { role: 'model', parts: [{ text: 'hi' }] }, { role: 'user', parts: [{ text: 'SAY more' }] }, { role: 'user', parts: [{ text: 'You have been working on the task described above but have not yet completed\nit. Write a continuation summary.' }] }],
+  generationConfig: { maxOutputTokens: 32768, thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } },
+} });
 
 /** What reached a fake origin, for a failure's message: each request's method, path and model, and whether it carried the
  *  provider's credential (never the credential itself). */
@@ -167,22 +173,27 @@ test('with no tool of ours offered, the provider gets no tools and function call
   assert.ok(!JSON.stringify(body).includes('run_command'));
 });
 
-test("agy's side call on its title model is sent on the session's model, so nothing reaches a model the session does not run", async (t) => {
+test("agy's title call, on its side model, is refused at the proxy: nothing is sent and nothing is booked, so a run pays for no title", async (t) => {
+  // agy 1.5.14 asks its title on gemini-3.1-flash-lite-preview whatever model the session runs, beside the first turn.
+  // Measured on the binary against a recording origin: refused (403), it ends its turn as before, answer intact, and asks
+  // the title at most twice more in the session. Its compaction goes on the session's own model, with tools, as a turn.
   const { origin, post, ends } = await started(t);
-  const side = await post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
-  assert.equal(side.status, 200, side.text);
-  assert.equal(origin.requests[0].path, `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`);
-  assert.equal(origin.requests[0].body.tools, undefined);
-  assert.equal(ends.length, 1, 'the side call is paid, so it is booked');
+  for (const path of [`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, `/v1beta/models/${AGY_SIDE_MODEL}:generateContent`]) {
+    const side = await post(path, sideBody());
+    assert.equal(side.status, 403, side.text);
+    assert.match(side.text, /not in the table/);
+  }
+  assert.equal(origin.requests.length, 0, 'nothing reaches the provider');
+  assert.equal(ends.length, 0, 'nothing is booked');
 });
 
-test("agy's side calls reach the provider at a thinking level its gateway meters: a budget or MINIMAL goes as LOW, and each is booked at its usage", async (t) => {
-  // As agy 1.5.14 sends them (recorded): its title with a dynamic budget, its reason call at MINIMAL. A gateway answers both
-  // on Gemini 4 by a translation that reports every token count as 0, so neither may leave with that setting.
+test("agy's calls reach the provider at a thinking level its gateway meters: a budget or MINIMAL goes as LOW, and each is booked at its usage", async (t) => {
+  // As agy 1.5.14 sends them (recorded): a dynamic budget (its title asks one), its reason call at MINIMAL. A gateway
+  // answers both on Gemini 4 by a translation that reports every token count as 0, so neither may leave with that setting.
   const { origin, post, turn, ends } = await started(t);
-  const title = { ...sideBody(), generationConfig: { maxOutputTokens: 32000, thinkingConfig: { includeThoughts: true, thinkingBudget: -1 } } };
+  const budget = { ...sideBody(), generationConfig: { maxOutputTokens: 32000, thinkingConfig: { includeThoughts: true, thinkingBudget: -1 } } };
   const reason = { contents: [{ role: 'user', parts: [{ text: 'Rate this command.' }] }], generationConfig: { maxOutputTokens: 24882, thinkingConfig: { includeThoughts: true, thinkingLevel: 'MINIMAL' } } };
-  for (const [path, body] of [[`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, title], [turn, reason]]) {
+  for (const [path, body] of [[turn, budget], [turn, reason]]) {
     const answer = await post(path, body);
     assert.equal(answer.status, 200, answer.text);
   }
@@ -242,8 +253,6 @@ test('the policy: routes, the output clamp, the turn told from a side call, usag
   assert.deepEqual(geminiRoutes(MODEL).map((r) => `${r.method} ${r.path}${r.query ? `?${r.query.join('|')}` : ''}${r.upstreamPath ? ` -> ${r.upstreamPath}` : ''}`), [
     `POST /v1beta/models/${MODEL}:streamGenerateContent?alt=sse`,
     `POST /v1beta/models/${MODEL}:generateContent`,
-    `POST /v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse -> /v1beta/models/${MODEL}:streamGenerateContent`,
-    `POST /v1beta/models/${AGY_SIDE_MODEL}:generateContent -> /v1beta/models/${MODEL}:generateContent`,
   ]);
   assert.equal(geminiRoutes(AGY_SIDE_MODEL).length, 2);
   const policy = geminiPolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 32000 });
@@ -255,6 +264,7 @@ test('the policy: routes, the output clamp, the turn told from a side call, usag
   assert.equal(policy.answers(out), true, 'a turn offering our tools');
   assert.equal(policy.answers(applyGemini(agyBody({ ours: [] }), { model: MODEL, tools: [] })), true, 'a turn with function calling off');
   assert.equal(policy.answers(applyGemini(sideBody(), { model: MODEL, tools: ['echo'] })), false, 'a side call');
+  assert.equal(policy.answers(applyGemini(compactBody(), { model: MODEL, tools: ['echo'] })), true, 'agy\'s compaction is a turn of the session\'s model');
   assert.equal(limitGeminiOutput({ contents: [], generationConfig: { maxOutputTokens: 8000, thinkingConfig: { thinkingBudget: 9000 } } }, 4000).generationConfig.thinkingConfig.thinkingBudget, 2976);
   const stream = [
     `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'a' }] } }] })}`, '',
@@ -442,11 +452,11 @@ test("the gateway's `input` holds nothing for the run: the request's input bound
   assert.deepEqual([viaGateway[0].inputTokensMax, viaGateway[0].outputTokensAsked], [viaGoogle[0].inputTokensMax, viaGoogle[0].outputTokensAsked]);
 });
 
-test("a gateway's budget reservation (LiteLLM's) holds a native request at its prompt: agy's turn and its side call beside it both fit a $1 run key", async (t) => {
+test("a gateway's budget reservation (LiteLLM's) holds a native request at its prompt: agy's turn and a side call beside it both fit a $1 run key", async (t) => {
   const { origin, post, turn } = await started(t, { origin: { budget: 1, hold: true } });
   const first = post(turn, agyBody());
   await until(() => origin.requests.length === 1);
-  const side = post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
+  const side = post(turn, sideBody());
   await until(() => origin.requests.length === 2);
   assert.equal(origin.gate.refused, 0, `the gateway holds ${origin.gate.held.toFixed(4)} of $1 for the turn alone`);
   assert.ok(origin.gate.held < 1, 'both are held at their prompts, with room left');
@@ -465,10 +475,10 @@ test("the gateway refusing the run key's spent budget ends the run in those word
 });
 
 test("a side call the gateway refuses for the spent budget ends nothing: agy gets the gateway's answer as it came, and the turn goes on", async (t) => {
-  // A follow-up turn's reservation can take most of the key, so agy's title beside it is refused; agy finishes its turn
-  // without a title (measured). Only the turn's own request ends the run when the budget is spent.
-  const { origin, post, halted } = await started(t, { origin: { budget: 0 } });
-  const side = await post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
+  // A follow-up turn's reservation can take most of the key, so a call of agy's with no tools beside it is refused.
+  // Only the turn's own request ends the run when the budget is spent.
+  const { origin, post, turn, halted } = await started(t, { origin: { budget: 0 } });
+  const side = await post(turn, sideBody());
   assert.equal(origin.gate.refused, 1);
   assert.equal(side.status, 422, "the side call gets the gateway's own answer");
   assert.match(side.text, /budget_exceeded/);

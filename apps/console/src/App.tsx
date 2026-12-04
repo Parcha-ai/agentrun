@@ -99,8 +99,19 @@ const MODEL_CHECK_MS = 10_000;
  *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. `templateModel`: the
  *  model a template's Apply screen sets (`?model=`, the Free shelf's Use free), apart from the runs list's `model`. */
 type Where = { workflow?: string | null; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
-/** The page an address opens. Exported for its test. */
+/** The page an address opens. Exported for its test. An id with a malformed escape (`#/workflows/%E0/edit`) names
+ *  nothing: the address opens its section's list (an observation's, the agents'). */
 export function route(h: string = location.hash): Where & AgentEditorLocation {
+  try {
+    return routeOf(h);
+  } catch (e) {
+    if (!(e instanceof URIError)) throw e;
+    const section = h.match(/^#\/[^/?]+/)?.[0];
+    return routeOf(section === "#/observations" ? "#/agents" : section ?? "");
+  }
+}
+
+function routeOf(h: string): Where & AgentEditorLocation {
   if (h === "#/dojo") return { section: "dojo" };
   // A year of the work on this machine (WrappedPage): `?year=` opens another year.
   const wrapped = h.match(/^#\/wrapped(?:\?(.*))?$/);
