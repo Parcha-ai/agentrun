@@ -1976,11 +1976,12 @@ class SqliteStore implements Store {
       },
       reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, firing } = {}) => {
         const command = await db.transaction(async (tx) => {
-          // A conversation's firing: its trigger's row first, as store.triggers.message takes it before the run's.
-          if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
           if (of) await refuseDeleting(tx, of.agent_id);
+          // A conversation's firing: its trigger's row after the agent's (as triggers.fire and a trigger's update take
+          // them) and before the run's (as store.triggers.message takes them), so no two writes wait on each other.
+          if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
           // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
           // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
           const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
