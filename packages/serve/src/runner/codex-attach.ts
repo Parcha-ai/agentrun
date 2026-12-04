@@ -16,9 +16,10 @@
 // and booked by the pane's booking (`hooks`): on the run's ledger and under its cap. The proxy holds the provider's
 // credential; Codex holds only the proxy's key.
 //
-// The session answers on an ephemeral port behind a capability token minted here (32 random bytes): handed over sealed
-// under the run's claim (`hand`), never written where the run's folder or a sandbox can read it (the token file sits in
-// this process's private folder, 0600, gone with the session).
+// The session answers on the front's ephemeral port (codex-front.ts) behind a capability token minted here (32 random
+// bytes): handed over sealed under the run's claim (`hand`), checked by the front, held in this process's memory alone.
+// app-server listens on nothing: it speaks on its stdin and stdout (`--listen stdio://`), one connection the front
+// shares among the TUIs it lets in (codex-upstream.ts).
 import { randomBytes } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -26,6 +27,7 @@ import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
+import { startUpstream } from "./codex-upstream.js";
 import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
@@ -64,7 +66,7 @@ export type CodexAttachOptions = {
   readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** Codex's home on the runner (CODEX_HOME): its threads under sessions/, kept by the caller. Never removed here. */
   readonly home: string;
-  /** A private folder of this claim's: the token file. Removed at the stop. */
+  /** A private folder of this claim's: app-server's working folder. Removed at the stop. */
   readonly dir: string;
   readonly model: CodexAttachModel;
   /** The pane's booking of each model request. */
@@ -555,17 +557,14 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     );
     await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const token = randomBytes(32).toString("base64url");
-    const tokenFile = join(opts.dir, "attach-token");
-    await writeFile(tokenFile, token, { mode: 0o600 });
     stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
-    // Port 0: app-server says the port it took ("listening on ws://<bind>:<port>"). On loopback alone: the front
-    // (codex-front.ts) is what the server reaches.
+    // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio.
     const bind = opts.live?.bind ?? "127.0.0.1";
-    const app: ChildProcess = spawn(binary, ["app-server", "--listen", "ws://127.0.0.1:0", "--ws-auth", "capability-token", "--ws-token-file", tokenFile], {
+    const app: ChildProcess = spawn(binary, ["app-server", "--listen", "stdio://"], {
       cwd: opts.dir,
       env: { PATH: opts.path ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: home, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
     stops.push(async () => {
       if (app.exitCode !== null || app.signalCode !== null) return;
@@ -575,19 +574,16 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       await gone;
       clearTimeout(late);
     });
+    // Its stderr is its log, never read as protocol: the last of it says why, when it ends before it answers.
     let tail = "";
-    const port = await new Promise<number>((resolve, reject) => {
-      const onData = (d: Buffer) => {
-        tail = (tail + d.toString()).slice(-4000);
-        const m = /listening on:?\s*ws:\/\/[^\s:]+:(\d+)/.exec(tail);
-        if (m) resolve(Number(m[1]));
-      };
-      app.stdout!.on("data", onData);
-      app.stderr!.on("data", onData);
-      app.once("exit", (code) => reject(new Error(`codex app-server exited (${code}): ${tail.slice(-600)}`)));
-      setTimeout(() => reject(new Error(`codex app-server did not listen in 30 s: ${tail.slice(-600)}`)), 30_000).unref();
+    app.stderr!.on("data", (d: Buffer) => (tail = (tail + d.toString()).slice(-4000)));
+    const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, ...(log ? { log } : {}) });
+    stops.push(async () => upstream.close());
+    await new Promise<void>((resolve, reject) => {
+      upstream.ready.then(() => resolve(), reject);
+      app.once("exit", (code, signal) => reject(new Error(`codex app-server exited (${code ?? signal}): ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)));
+      setTimeout(() => reject(new Error(`codex app-server did not answer its initialize in 30 s: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)), 30_000).unref();
     });
-    app.stdout!.resume();
     const ended = new Promise<string>((resolve) => app.once("exit", (code, signal) => {
       if (!stopping) resolve(`app-server exited (${code ?? signal})`);
     }));
@@ -608,7 +604,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // The front: the TUI's methods that app-server is offered (each screened, every other refused), and a person's
     // `!command`, which it runs in the sandbox.
     const front = await startCodexFront({
-      upstream: port,
+      upstream,
+      token,
       bind,
       model: bareModel(opts.model.model),
       cwd: BOX_CWD,
@@ -627,7 +624,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const handed = await opts.hand.put({ cli: CODEX_CLI, port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
     stops.push(() => opts.hand.drop());
-    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server on ${port})`);
+    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server ${app.pid} on its stdio)`);
     return { stop: stopOnce, ended };
   } catch (error) {
     await stopAll();
