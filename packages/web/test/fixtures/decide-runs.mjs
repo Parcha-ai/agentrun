@@ -17,7 +17,8 @@
 // step 5) moved the same way both times. Steps 4 and 5, a fetch judged in passages against a task, went with that path
 // (a fetch takes no task); both files dropped them and kept every other step as it was, and decideSteps reads the page
 // unrecorded where they read it. The label policy went too.
-import { deciderFrom, searchText, webFetchText } from "../../dist/index.js";
+import { deciderFrom } from "../../dist/server.js";
+import { searchText, webFetchText } from "../../dist/index.js";
 import fakeParallel from "./faux-parallel.mjs";
 import { fakeWeb, PUBLIC } from "./web-runs.mjs";
 
@@ -82,17 +83,17 @@ const steady = (receipt) => ({
 /** The fixed sequence on `web`, each step's answer, model text and receipt; `more`, a find after it. */
 export async function decideSteps(web, more = false) {
   const out = [];
-  const search = async (query, options) => {
-    const { answer, receipt } = await web.search(query, options);
+  const search = async (input, options) => {
+    const { answer, receipt } = await web.search(input, options);
     out.push({ op: "search", answer, text: searchText(answer), receipt: steady(receipt) });
   };
   const fetch = async (url, options) => {
     const { answer, receipt } = await web.fetch(url, options);
     out.push({ op: "fetch", answer, text: webFetchText(answer), receipt: steady(receipt) });
   };
-  await search("widgets delaware", { n: 4, task: TASK });
-  await search("widgets delaware", { n: 2 });
-  await search("   ", { task: TASK });
+  await search({ objective: "widgets delaware" }, { n: 4, task: TASK });
+  await search({ objective: "widgets delaware" }, { n: 2 });
+  await search({ objective: "   " }, { task: TASK });
   // The page read once, unrecorded, where the two cut steps read it: the next fetch comes from the run's pages, as in
   // both files.
   await web.fetch(PUBLIC);

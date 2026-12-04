@@ -2,7 +2,7 @@
 // need, and an order createWeb refuses where it names an id no provider has or a provider for a tool it does not serve.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 
 const parts = { pay: web.unmetered, now: () => 0 };
 const IDS = ["parallel", "exa", "firecrawl", "firecrawl-keyless", "exa-keyless", "native", "direct"];
@@ -52,7 +52,7 @@ test("a keyed provider made with no key sends nothing: its search and its read e
   for (const provider of keyed) {
     let sent = 0;
     const run = provider.make({ ...parts, send: async () => (sent++, new Response("{}")) });
-    const found = await run.search({ query: "q", n: 1 }, new AbortController().signal);
+    const found = await run.search({ ask: { objective: "q", queries: ["q"], n: 1 }, deadline: new AbortController().signal });
     assert.match(found.answer.error ?? "", /no \w+ key/, `${provider.id}: its search`);
     const read = await run.read("https://example.com/", {});
     assert.match(read.error ?? "", /no \w+ key/, `${provider.id}: its read`);

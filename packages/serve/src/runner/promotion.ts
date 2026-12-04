@@ -60,6 +60,7 @@ import { FINAL_STATES, RunFinal, RunPurged, type RunRow, type Store, StoreConstr
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, learningChildrenOf, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
 import { correctedSince, roomAtEndOf } from "./learning-end.js";
+import { rateOfLimits } from "../run-limits.js";
 import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/journal.js";
 import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
@@ -879,7 +880,8 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
 async function keyedCapOf(deps: PromotionDeps, n: number): Promise<number | undefined | null> {
   const capUsd = deps.launch.maxCostUsd;
   if (capUsd === undefined || !deps.runId) return undefined;
-  const room = await roomAtEndOf(deps.store, deps.runId, capUsd);
+  // On a run with rates, what its cap leaves, given in the replays' dollars (learning-end.ts auditRoomOf).
+  const room = await roomAtEndOf(deps.store, deps.runId, capUsd, rateOfLimits(deps.launch.limits));
   if (room === null) return null;
   const each = Math.floor((room / n) * 1e6 + 1e-6) / 1e6;
   return each < RUN_CAP_MIN_USD ? null : each;

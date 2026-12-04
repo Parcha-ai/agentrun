@@ -4,8 +4,9 @@ import { parsePointerWarning } from "@dsl/pointer-warning";
 import { CircleAlert, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
-import { NodeForm, type NodeFormIssue } from "./NodeForm";
+import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
+import { WorkflowInputForm } from "./WorkflowInputForm";
 import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/field";
@@ -18,6 +19,8 @@ import { drawnNodeCount, type GraphMarks, nodesWord } from "../lib/wfGraph";
 import { type Issue, type Json, lineCol, lintWorkflow, nodeAtOffset, parseWithSpans, spanOf } from "../lib/workflowDoc";
 
 const LINE_PX = 20;
+/** Whether JSON that parsed is a workflow object at all: the workflow panel reads its fields. */
+const isWorkflowObject = (value: unknown): value is WorkflowDocument => typeof value === "object" && value !== null && !Array.isArray(value);
 const CHECK_MS = 400;
 
 type Check = { text: string; check: WorkflowCheck } | { text: string; failed: string } | "unsupported" | null;
@@ -69,7 +72,7 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
  *  carries the keys that read it), one step of the canvas's undo, and the errors found on the node are on their fields.
  *  `nodeForm={false}` leaves the form to the host, which hears the selection through `onSelectNode`; a text the host
  *  sets is then a step of the undo of its own, apart from the typing. */
-export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true }: {
+export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions }: {
   text: string;
   onText: (text: string) => void;
   /** The current revision's workflow: the diff is against it. None for a new agent. */
@@ -90,6 +93,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   kinds?: readonly string[];
   /** Whether the editor draws the selected node's form beside the canvas. False when the host draws its own. */
   nodeForm?: boolean;
+  /** What the form offers beyond the document: the host's GET /v2/capabilities answer, as it is (NodeForm's `options`). */
+  nodeFormOptions?: NodeFormOptions;
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLDivElement>(null);
@@ -121,6 +126,9 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const history = useHistory(text, onText, text === typed.current);
   const canvas = useRef<HTMLDivElement>(null);
   const [picked, setPicked] = useState<string | null>(null);
+  // The workflow's own panel, asked for from the header while a node is selected: picking a node gives its form back.
+  const [io, setIo] = useState(false);
+  const pick = (path: string | null) => { setIo(false); setPicked(path); };
   const [refusal, setRefusal] = useState<string | null>(null);
   // The code an edit left naming a key it renamed (a copy's, whose keys are new): no edit rewrites code. Shown while the
   // text is the one that edit wrote.
@@ -164,6 +172,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     // A rename's code that still names the old key is shown by the form, on the field it renamed.
     setUnrewritten(null);
   };
+  // The workflow panel's edit, through the same path: one step of the history, the selection kept.
+  const workflowEdit = (_next: WorkflowDocument, result: EditResult) => { if (editable) apply(() => result, { keepFocus: true }); };
   const formIssues = useMemo<NodeFormIssue[]>(() => [...issues.filter((i) => i.severity === "error"), ...(serverIssues ?? [])]
     .map((i) => ({ path: i.path, message: i.message })), [issues, serverIssues]);
   const marks = useMemo<GraphMarks>(() => ({
@@ -290,6 +300,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
           {!readOnly && <span className="flex shrink-0 gap-1">
+            {nodeForm && <Button type="button" variant={io ? "outline" : "ghost"} size="xs" aria-pressed={io} disabled={!editable} onClick={() => setIo((on) => !on)}>Input</Button>}
             <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
             <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
           </span>}
@@ -299,7 +310,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           Check this code: it still names a key the edit renamed, and no edit rewrites code.{" "}
           {unrewritten.paths.map((path, i) => {
             const label = graph.nodes.find((n) => n.path === path)?.label;
-            return <Fragment key={path}>{i > 0 && ", "}<Button type="button" variant="ghost" size="xs" data-mention={path} title={path} onClick={() => setPicked(path)}>{label ?? path}</Button></Fragment>;
+            return <Fragment key={path}>{i > 0 && ", "}<Button type="button" variant="ghost" size="xs" data-mention={path} title={path} onClick={() => pick(path)}>{label ?? path}</Button></Fragment>;
           })}
         </p>}
         <div className="flex min-h-0 flex-1 flex-col 2xl:h-[calc(100vh-330px)] 2xl:min-h-[480px] 2xl:flex-none 2xl:flex-row">
@@ -313,13 +324,13 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           }}>
           {graph.nodes.length ? (
             <WorkflowGraph graph={graph} marks={marks} label="The workflow's graph" minScale={0.55} roomy={!readOnly} onSelect={(hit) => {
-              if (editable) { setPicked(hit.path); return; }
+              if (editable) { pick(hit.path); return; }
               // A node's label is what selects it in the text: a container's whole span would select its body too.
               const s = parsed.ok ? parsed.spans.get(`${hit.path}/label`) ?? parsed.spans.get(hit.path) : undefined;
               if (s) jump(s.start, s.end);
             }} overlay={readOnly ? undefined : (layout, scale) => editable && (
               <CanvasLayer layout={layout} scale={scale} doc={parsed.value as WorkflowDocument} nodes={graph.nodes} selected={selectedPath}
-                onSelect={setPicked} onEdit={apply} issues={marksOnNodes} kinds={kinds} moving={moving} onMoving={setMoving} />
+                onSelect={pick} onEdit={apply} issues={marksOnNodes} kinds={kinds} moving={moving} onMoving={setMoving} />
             )} />
           ) : <div className="p-6 text-center">
             <p className="font-mono text-body text-muted-foreground">No root node to draw yet.</p>
@@ -330,8 +341,11 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
         </div>
         {!readOnly && nodeForm && <aside aria-label="Node properties" className="max-h-[70vh] min-w-0 overflow-auto border-t p-4 2xl:max-h-none 2xl:w-96 2xl:shrink-0 2xl:border-l 2xl:border-t-0">
           {!parsed.ok ? <p role="status" className="font-mono text-small text-muted-foreground">Fix the JSON to edit a node's properties.</p>
-            : selectedPath ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} />
-              : <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
+            : selectedPath && !io ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
+              : <div className="space-y-5">
+                {!selectedPath && <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
+                {isWorkflowObject(parsed.value) && <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />}
+              </div>}
         </aside>}
         </div>
         <div className="border-t px-4 py-2"><GraphLegend /></div>

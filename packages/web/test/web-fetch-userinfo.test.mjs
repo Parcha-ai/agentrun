@@ -4,7 +4,8 @@
 // table (fixtures/fake-network.mjs) and each provider's send a stub: no socket leaves the machine, no real key.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createWeb, firecrawlFetch, firecrawlScrape, parallelExtract, readDirect as readDirectBy, URL_MAX, webFetchText } from "../dist/index.js";
+import { createWeb, webFetchText } from "../dist/index.js";
+import { firecrawlFetch, firecrawlScrape, parallelExtract, readDirect as readDirectBy, URL_MAX } from "../dist/server.js";
 import { answers, firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 import { fetchPage, guard, readDirect, webFetch } from "./support.mjs";

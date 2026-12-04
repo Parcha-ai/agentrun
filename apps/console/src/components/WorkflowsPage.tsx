@@ -1,8 +1,9 @@
 import { ArrowLeft, Plus, Workflow } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { UploadLimits } from "@/components/FilePicker";
 import { ListSkeleton } from "@/components/Skeleton";
-import { type NodePanelContext, WorkflowEditPage } from "@/components/WorkflowEditPage";
+import { WorkflowEditPage } from "@/components/WorkflowEditPage";
+import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { Banner, Button, Chip, ConfirmDialog, Field, Input, Segmented, Textarea } from "@/components/ui";
 import { formColumnsClass } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
@@ -14,18 +15,16 @@ import { cn } from "@/lib/utils";
 import { blankWorkflow, isWorkflow, pastedWorkflow, workflowsHash } from "@/lib/workflowSection";
 import { workflowShape } from "@/workflow-ui/lib/workflowDoc";
 
-export type { NodePanelContext };
-
 const messageOf = (e: unknown) => (e instanceof ClientError ? saveError(e).message : e instanceof Error ? e.message : String(e));
 
 /** The Workflows section: the server's workflow agents (`workflow` undefined), a new workflow (null), or one workflow's
  *  editor (its agent id). Everything goes through the same agent routes the agent pages use, so a workflow made here is
  *  an agent there too. In demo mode the client answers from the sample world, so the samples show here and an edit stays
- *  in this page. `nodePanel`: the editor's side slot (WorkflowEditPage). */
-export function WorkflowsSection({ v2, go, workflow, upload, limits, nodePanel }: { v2: Client; go: (hash: string) => void; workflow?: string | null; upload?: Upload; limits?: UploadLimits; nodePanel?: (ctx: NodePanelContext) => ReactNode }) {
+ *  in this page. `capabilities`: the server's GET /v2/capabilities answer, which the editor's node form offers choices from. */
+export function WorkflowsSection({ v2, go, workflow, upload, limits, capabilities }: { v2: Client; go: (hash: string) => void; workflow?: string | null; upload?: Upload; limits?: UploadLimits; capabilities?: NodeFormOptions["capabilities"] }) {
   if (workflow === undefined) return <WorkflowsList v2={v2} go={go} />;
   if (workflow === null) return <NewWorkflow v2={v2} go={go} />;
-  return <WorkflowEditPage key={workflow} v2={v2} agentId={workflow} go={go} upload={upload} limits={limits} nodePanel={nodePanel} />;
+  return <WorkflowEditPage key={workflow} v2={v2} agentId={workflow} go={go} upload={upload} limits={limits} capabilities={capabilities} />;
 }
 
 /** The server's workflow agents, every page of them: each with its name, what it does, its runs (the list's own counts)

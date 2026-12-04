@@ -36,7 +36,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { TSchema } from "typebox";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
-import { clip, URL_MAX } from "@parcha/agentrun-web";
+import { clip, URL_MAX } from "@parcha/agentrun-web/server";
 import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_TOOL, falModelIdIssue, falModelsOf } from "./fal-gateway-models.js";
 import { falMeter, publicMedia } from "./fal-price.js";

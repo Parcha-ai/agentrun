@@ -841,6 +841,12 @@ export interface ModelProxyOptions {
    *  (MODEL_STALLED), as its client is answered those words: the harness ends the turn in them. Given, the turn's next
    *  answer request after a stall is refused until the harness opens its next turn. */
   onFinal?: (message: string, code: string) => void;
+  /** Told when the policy refuses a request of the session's own before it is sent (`ProviderPolicy.apply` threw), with
+   *  the status and words its client is answered, and the body as its client sent it (parsed; undefined when it was no
+   *  JSON): a host whose harness writes such a refusal up as its answer ends the turn on it. Only once the request is the
+   *  session's: its key, from a process the peer check admits. A side key's request, or one the check refuses (another
+   *  process that read the key), tells nothing. A throw is logged, never the request's. */
+  onRefused?: (refusal: { status: number; message: string; body: unknown }) => void;
   /** How long a forwarded request may go with nothing from the provider, before its answer begins or between two pieces
    *  of it, before this proxy stops it (MODEL_STALLED). Default MODEL_STALL_MS. */
   stallMs?: number;
@@ -1676,9 +1682,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       chunks.push(chunk as Buffer);
     }
     let body: Record<string, unknown>;
+    /** The body as its client sent it, parsed: what a refusal of the policy's is told with (onRefused). */
+    let sentBody: unknown;
     const headers: Record<string, string> = { "content-type": "application/json" };
     try {
-      body = await policy.apply(parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))), route, host === undefined ? {} : { host });
+      sentBody = parseStrict(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+      body = await policy.apply(sentBody, route, host === undefined ? {} : { host });
       // The listed headers, as the policy keeps them (or refuses them), before the runner is asked.
       for (const name of route.headers ?? []) {
         const value = req.headers[name.toLowerCase()];
@@ -1687,7 +1696,17 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
     } catch (error) {
       const e = error as ProxyRefusal;
-      return refuseChecked(e instanceof ProxyRefusal ? e.status : 400, e instanceof ProxyRefusal ? e.message : "the body was refused");
+      const status = e instanceof ProxyRefusal ? e.status : 400;
+      const message = e instanceof ProxyRefusal ? e.message : "the body was refused";
+      // The session's own request alone, once the peer check admitted it: another process that read the key ends nothing.
+      if (options.onRefused && admitted !== undefined && (await admitted)) {
+        try {
+          options.onRefused({ status, message, body: sentBody });
+        } catch (thrown) {
+          say(`model proxy (${policy.id}): onRefused threw`, { error: String((thrown as Error)?.message ?? thrown).slice(0, 200) });
+        }
+      }
+      return refuseChecked(status, message);
     }
     // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
     // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.

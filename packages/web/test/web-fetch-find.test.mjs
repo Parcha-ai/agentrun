@@ -6,8 +6,9 @@
 // page, and says which it ignored.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
-import { deciderFrom, judgeRequest, passagesOf, PAGE_CHARS, QUERY_MAX, webFetchText } from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
+import { deciderFrom, judgeRequest, passagesOf, PAGE_CHARS, QUERY_MAX } from "../dist/server.js";
+import { webFetchText } from "../dist/index.js";
 import { decideWeb, pagesOf, PUBLIC, scoringProvider } from "./fixtures/decide-runs.mjs";
 
 const NEED = "the year Widgets, Inc. was registered";

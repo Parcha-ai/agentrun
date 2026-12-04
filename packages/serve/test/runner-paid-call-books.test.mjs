@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { specFor } from "./runner-spec-support.mjs";
 
 const { bookedIn } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { paidBookings, toolLedger } = await import("./support.mjs");
 const { CANARY } = await import("./fixtures/faux-parallel.mjs");
 

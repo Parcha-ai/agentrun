@@ -9,7 +9,8 @@ import { test } from "node:test";
 import { FAUX_ENV } from "../dist/model.js";
 import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidReads, monidText, pinMonid } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { monidForClaim } from "../dist/runner/monid-run.js";
+import { monidForClaim, SCRIPT_VALUE_MAX } from "../dist/runner/monid-run.js";
+import { scriptValue } from "../dist/runner/meta-tools.js";
 import { localWorkspace, WORKSPACE_ERRORS } from "../dist/workspace/index.js";
 import fakeMonid, { calls, KEY, LISTING } from "./fixtures/faux-monid.mjs";
 import { agent, client, follow, scratch, serve, toolLedger, withEnv } from "./support.mjs";
@@ -411,6 +412,34 @@ test("a run's answer over 60,000 characters is cut, the whole of it filed as evi
   assert.ok(text.endsWith(`the whole answer is in the run's files at evidence/monid/${huge.runId}.json]`), text.slice(-200));
   assert.equal(text.indexOf("\n[cut at"), CLIP);
   assert.deepEqual(JSON.parse(await readFile(join(work, "evidence", "monid", `${huge.runId}.json`), "utf8")), huge);
+});
+
+test("a pinned endpoint's answer reaches a script whole as its value, an object at any length up to SCRIPT_VALUE_MAX; the model's text is cut as before", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  const HUGE = "monid:faux/huge";
+  const pin = { [ENRICH]: { description: "Enrich a person.", input: { type: "object" }, usd: 0.003 }, [HUGE]: { description: "A long answer.", input: { type: "object" }, usd: 0.003 } };
+  const tools = monidForClaim(pin, env, () => localWorkspace(work)).tools;
+  const byName = (wire) => tools.find((tool) => tool.name === wire);
+  let ids = 0;
+  const run = async (tool, args = {}) => {
+    const callId = `c${(ids += 1)}`;
+    return bookedIn({ call: callId, paid: await toolLedger(undefined) }, () => tool.call(args, { callId, signal: new AbortController().signal, attempt: 0 }));
+  };
+  // Short: the text is the JSON, and the value is the object it parses as.
+  const short = await run(byName("monid__faux__person__enrich"), { body: { name: "Ada" } });
+  assert.deepEqual(scriptValue(short), JSON.parse(short.text));
+  // Past CLIP: the model's text is cut and filed, as before; the script reads the whole answer, an object, not that text.
+  const long = await run(byName("monid__faux__huge"));
+  assert.equal(long.text.indexOf("\n[cut at"), CLIP);
+  const value = scriptValue(long);
+  assert.equal(typeof value, "object", "an object, as a short answer is");
+  assert.deepEqual(value, JSON.parse(await readFile(join(work, "evidence", "monid", `${value.runId}.json`), "utf8")), "the whole answer, as filed");
+  // Past SCRIPT_VALUE_MAX: no value is recorded, so the script reads the cut text.
+  withEnv(t, { AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS: String(SCRIPT_VALUE_MAX + 1) });
+  const past = await run(byName("monid__faux__huge"));
+  assert.equal(past.structured, undefined);
+  assert.equal(scriptValue(past), past.text);
 });
 
 test("capabilities list no monid tool: an endpoint is granted by name, monid:<provider>/<endpoint>, and pinned at the save", async (t) => {
