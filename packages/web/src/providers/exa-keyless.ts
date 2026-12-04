@@ -129,7 +129,7 @@ export function exaLimitOf(found: ExaLimited): Limit | undefined {
 /** Keyless Exa, web_search only: ended by the call's deadline; its free limit is the breaker's (exaLimitOf), its words
  *  the model's alone. */
 export const exaKeyless = defineProvider({ id: "exa-keyless", label: "Exa", keyless: true, ops: ["search"] }, ({ send, words }): ProviderRun => ({
-  async search(ask, deadline) {
+  async search({ ask, deadline }) {
     const found = await searchTyped(ask, { ...(send ? { send } : {}), ...(words ? { words } : {}), signal: deadline });
     if (!("failure" in found)) return { answer: found };
     const limit = "limit" in found ? exaLimitOf(found) : undefined;

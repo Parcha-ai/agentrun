@@ -52,7 +52,7 @@ test("a keyed provider made with no key sends nothing: its search and its read e
   for (const provider of keyed) {
     let sent = 0;
     const run = provider.make({ ...parts, send: async () => (sent++, new Response("{}")) });
-    const found = await run.search({ query: "q", n: 1 }, new AbortController().signal);
+    const found = await run.search({ ask: { objective: "q", queries: ["q"], n: 1 }, deadline: new AbortController().signal });
     assert.match(found.answer.error ?? "", /no \w+ key/, `${provider.id}: its search`);
     const read = await run.read("https://example.com/", {});
     assert.match(read.error ?? "", /no \w+ key/, `${provider.id}: its read`);

@@ -242,16 +242,15 @@ export function searchArgs(args: Record<string, unknown>): SearchAsk {
   return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))) };
 }
 
-/** A backend a call of web_search asks: its name (its breaker's), and its one search. The keyless backends end at
- *  `deadline`, the call's one deadline for every backend it asks (searchInTurn); Parallel and a native search keep the
- *  caller's signal and their own bounds. */
+/** A backend a call of web_search asks: its name (its breaker's), and its one search, ended by `deadline`: the call's
+ *  one deadline for every backend it asks (searchInTurn). */
 export type Backend = { name: string; ask(deadline: AbortSignal): Promise<Searched> };
 /** One backend's turn in a call: answered (`ok`), answered no results (`empty`: a search passed on to the next
  *  backend), failed (`error`: its message, the failure typed where the provider typed it, the limit it met), or held by
  *  its breaker. */
 export type Try = { provider: string; outcome: "ok" | "empty" | "error" | "held"; error?: string; failure?: Failure; limit?: Limit; ms?: number };
-/** The most one call of web_search spends across its keyless backends together: Firecrawl's failing or timing out
- *  leaves Exa what is left of it, never a fresh bound. Firecrawl's own bound inside it (FIRECRAWL_MS, 30 s) leaves Exa
+/** The most one call of web_search spends across its backends together: one failing or timing out leaves the next what
+ *  is left of it, never a fresh bound. Firecrawl's own bound inside it (FIRECRAWL_MS, 30 s) leaves Exa
  *  at least the rest. */
 export const KEYLESS_SEARCH_MS = 60_000;
 /** A call's bounds, a test's: `searchMs`, its one deadline (KEYLESS_SEARCH_MS); `firecrawlMs`, Firecrawl's own inside it

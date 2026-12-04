@@ -30,6 +30,7 @@ export {
   type ReadFailed,
   type Reader,
   type SearchAsk,
+  type SearchCall,
   type SettingsSpec,
   type WebClient,
   type WebProvider,

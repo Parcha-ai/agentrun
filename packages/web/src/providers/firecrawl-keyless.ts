@@ -166,7 +166,7 @@ export const firecrawlKeyless = defineProvider(
   ({ endpoint, send, words, now, bounds }): ProviderRun => {
     const options: Omit<FirecrawlOptions, "signal"> = { ...(endpoint ? { endpoint } : {}), ...(send ? { send } : {}), ...(words ? { words } : {}), now };
     return {
-      async search(ask, deadline, _signal, called) {
+      async search({ ask, deadline, bounds: called }) {
         const firecrawlMs = called?.firecrawlMs ?? bounds?.firecrawlMs;
         // Which limit Firecrawl met is the breaker's to read, never the model's; the words it answers for one (limitWords,
         // the caller's among them) are the model's, and the breaker passes them on (Searched.worded).

@@ -171,13 +171,13 @@ export function parallelReads(client: Extract | null, told: WebClient = {}): Req
   };
 }
 
-/** Parallel on the run's key, both tools on one client (a key refused by either is refused by both). Its search keeps
- *  the caller's signal and its own bound; a fetch it gives no page is said on the page. */
+/** Parallel on the run's key, both tools on one client (a key refused by either is refused by both). Its search ends
+ *  at the call's deadline or its own bound; a fetch it gives no page is said on the page. */
 export const parallel = defineProvider(
   { id: "parallel", label: "Parallel", key: { env: "PARALLEL_API_KEY" }, ops: ["search", "fetch"], fetch: { miss: "said" }, settings: settingsOf<ParallelSettings>(parallelSettingsProblems) },
   ({ key, send, pay, settings, client: told }): ProviderRun => {
     const asked = (settings ?? {}) as ParallelSettings;
     const client = key === undefined ? null : parallelExtract(key, send ?? fetch, pay, asked);
-    return { search: (ask, _deadline, signal, _bounds, call) => parallelSearched(ask, client, signal, asked, { ...told, ...call }), ...parallelReads(client, told) };
+    return { search: ({ ask, deadline, client: call }) => parallelSearched(ask, client, deadline, asked, { ...told, ...call }), ...parallelReads(client, told) };
   },
 );
