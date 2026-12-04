@@ -151,6 +151,19 @@ test("a policy that is not drop, label or rerank+label is refused when the web i
   await assert.rejects(siftSearch(priced(scoringProvider().provider), search, { policy: "keep" }), /policy/);
 });
 
+test("with no policy given, a web and siftSearch rank and label, as rerank+label does: nothing is dropped", async () => {
+  const ranked = await decideWeb(RANKED).search("widgets delaware", { n: 4 });
+  const unset = await decideWeb({ policy: undefined }).search("widgets delaware", { n: 4 });
+  assert.equal(JSON.stringify(unset.answer), JSON.stringify(ranked.answer));
+  assert.equal(unset.answer.sift, ORDERED);
+  assert.deepEqual([unset.receipt.classifier.items, unset.receipt.classifier.dropped], [{ in: 4, kept: 4 }, []]);
+  const search = { provider: "parallel", objective: "widgets delaware", queries: ["widgets delaware"], results: URLS.map((url) => ({ url, title: "", snippet: "" })) };
+  const asked = await siftSearch(priced(scoringProvider().provider), search, { policy: "rerank+label" });
+  const bare = await siftSearch(priced(scoringProvider().provider), search, {});
+  assert.equal(JSON.stringify(bare.answer), JSON.stringify(asked.answer));
+  assert.ok(bare.answer.results.every((hit) => Object.hasOwn(hit, "relevance")), JSON.stringify(bare.answer));
+});
+
 test("a search too wide to fit is ranked before it is fitted: the fit leaves out the least relevant results", async () => {
   const quoted = '"'.repeat(3_000);
   const wide = async (url, init) => {
