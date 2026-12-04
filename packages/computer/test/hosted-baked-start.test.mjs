@@ -121,6 +121,16 @@ test("a host with a one-shot run (MachineHost.run, Daytona's process/execute): r
 		["boot"],
 		"the install path's boot, a command with no input, is one call too",
 	);
+	// A command with input is exec'd, whatever the host: run takes none, and its input is never dropped.
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const before = fake.oneShots.length;
+	fake.calls.length = 0;
+	await runToExit(fake.host, ref.id, ["sh", "-c", "cat >/dev/null"], { stdin: [Buffer.from("input\n")], ms: 2_000, what: "a command with input" });
+	assert.equal(fake.oneShots.length, before, "no one-shot run of a command with input");
+	assert.ok(
+		fake.calls.some(([name, machine]) => machine === ref.id && name.startsWith("exec ")),
+		fake.calls.map(([name]) => name).join(", "),
+	);
 	await provider.release(first, "delete");
 	await provider.release(ref, "delete");
 });

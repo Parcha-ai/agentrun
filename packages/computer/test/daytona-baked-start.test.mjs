@@ -419,6 +419,8 @@ test("find of an active bake keeps its pool at n: none is made, another size is 
 		[[], [`POST /api/warm-pools ${JSON.stringify({ snapshot: NAME, pool: 3, target: "us" })}`]],
 		[[{ id: "pool-ours", snapshot: NAME, target: "us", pool: 1, currentSize: 1 }], [`PATCH /api/warm-pools/pool-ours ${JSON.stringify({ pool: 3 })}`]],
 		[[{ id: "pool-ours", snapshot: NAME, target: "us", pool: 3, currentSize: 3 }], []],
+		// One in another target serves no create of this provider's: a pool is made in its own, and that one left as it is.
+		[[{ id: "pool-ours", snapshot: NAME, target: "eu", pool: 1, currentSize: 1 }], [`POST /api/warm-pools ${JSON.stringify({ snapshot: NAME, pool: 3, target: "us" })}`]],
 	]) {
 		const { requests, fetch } = recorder({
 			[`GET /api/snapshots/${NAME}`]: { body: snapshot() },
