@@ -668,6 +668,19 @@ test("a refusal that is no turn's ends nothing: a side call's body, agy's title 
   assert.equal(halted.length, 0);
 });
 
+test("under the enforced peer check, a turn's body refused from a process that is not agy ends nothing: it read the key, it is not the session", { skip: process.platform === 'linux' ? false : 'reads Linux /proc' }, async (t) => {
+  // This test's own process asks: the host, which the check never admits for the session's key.
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'enforce';
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  const { origin, post, turn, halted } = await started(t);
+  const answer = await post(turn, agyBody({ extra: { tools: [{ googleSearch: {} }] } }));
+  assert.equal(answer.status, 403);
+  assert.doesNotMatch(answer.text, /googleSearch/, "told only that it is not the session's");
+  assert.equal(origin.requests.length, 0);
+  assert.equal(halted.length, 0, 'the run goes on');
+});
+
 test("only a gateway's spent-budget refusal ends the run: another error answer goes to agy as it came, and Google's own API has no gateway rules", () => {
   const gateway = geminiPolicy({ model: MODEL, tools: ['echo'] });
   const spent = JSON.stringify({ error: { message: 'Budget has been exceeded!', type: 'budget_exceeded', code: '422' } });

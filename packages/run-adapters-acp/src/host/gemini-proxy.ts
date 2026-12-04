@@ -553,29 +553,13 @@ export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fe
   };
 }
 
-/** The policy, its refusals watched: a turn's request (answersTurn, read from the body agy sent) the policy refuses before
- *  it is sent (a provider-hosted tool, a provider-fetched part, a cache, a thinking level it does not send) tells `halt`,
- *  in the policy's own words and status. agy asks no 400 or 403 again and writes it up as its answer, so the run would
- *  complete on it. A side call's refusal ends nothing; a request refused before its body is read (another model, a key
- *  not the session's) is no turn's that can be told, and ends nothing either. */
-export function haltOnTurnRefusal(policy: ProviderPolicy, halt: (reason: Error) => void): ProviderPolicy {
-  return {
-    ...policy,
-    apply: (body, route, context) => {
-      const told = (error: unknown): never => {
-        if (error instanceof ProxyRefusal && isPlain(body) && answersTurn(body)) {
-          halt(new Error(`model_request_refused: the runner refused the turn's request before it was sent (${error.status}): ${error.message.slice(0, 200)}`));
-        }
-        throw error;
-      };
-      try {
-        const applied = policy.apply(body, route, context);
-        return applied instanceof Promise ? applied.catch(told) : applied;
-      } catch (error) {
-        return told(error);
-      }
-    },
-  };
+/** The words the run ends in when the proxy refuses a turn's request before it is sent (ModelProxyOptions.onRefused: the
+ *  session's own request, past the peer check): a provider-hosted tool, a provider-fetched part, a cache, a thinking level
+ *  it does not send. agy asks no 400 or 403 again and writes it up as its answer, so the run would complete on it. The
+ *  turn's request alone (answersTurn, read from the body agy sent): a side call's refusal ends nothing. */
+export function turnRefusedWords(refusal: { status: number; message: string; body: unknown }): string | undefined {
+  if (!isPlain(refusal.body) || !answersTurn(refusal.body)) return undefined;
+  return `model_request_refused: the runner refused the turn's request before it was sent (${refusal.status}): ${refusal.message.slice(0, 200)}`;
 }
 
 /** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
@@ -653,7 +637,7 @@ export interface GeminiProxyOptions {
  *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
-    const policy = haltOnTurnRefusal(geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) }), (reason) => session.halt(reason));
+    const policy = geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
     const proxy = await startModelProxy({
       policy,
       hooks: session.models,
@@ -668,6 +652,11 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.provider.auth === "x-goog-api-key" ? (options.fetch ? { fetch: options.fetch } : {}) : { fetch: watchTurnFailures((reason) => session.halt(reason), options.fetch) }),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
+      // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.
+      onRefused: (refusal) => {
+        const words = turnRefusedWords(refusal);
+        if (words) session.halt(new Error(words));
+      },
       // The key is in agy's environment, which every process of its user can read: the proxy checks that it comes from
       // the agy process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
