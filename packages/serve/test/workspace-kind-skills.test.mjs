@@ -48,14 +48,15 @@ test("a kind skill sends a session to computer_op only when its tools have no co
   }
 });
 
-// A run whose codemode is set to deny has computer_op and the step tools listed and no scripts at all (codemode-computer's
-// test of it), on every harness: the part tells it to call computer_op as a tool, and gives Codex's exec its rules by name,
-// never as the rules of every session with no codemode.
+// A run whose codemode is set to deny has computer_op and the step tools listed (codemode-computer's test of it), and no
+// scripts at all but on Codex on a model it runs its own code mode for, whose exec no codemode setting turns off: the part
+// tells such a run to call computer_op as a tool, and gives Codex's exec its rules by name, never as the rules of every
+// session with no codemode.
 test("a kind skill's part for a session with no codemode tells a run whose codemode is set to deny to call computer_op as a tool, and gives Codex's exec rules to Codex alone", () => {
   for (const skill of Object.values(KIND_SKILLS)) {
     const part = (skill.text.split(NO_CODEMODE)[1]?.split("\n\n")[0] ?? "").replace(/\s+/g, " ");
     assert.doesNotMatch(part, /^ \(Codex/, `${skill.name}: a session with no codemode is not Codex alone`);
-    assert.match(part, /A run whose `codemode` is set to deny has no scripts: call `computer_op` as a tool/, `${skill.name} tells a run whose codemode is set to deny to call computer_op`);
+    assert.match(part, /A run whose `codemode` is set to deny, on any harness but Codex on a model it runs its own code mode for, has no scripts: call `computer_op` as a tool/, `${skill.name} tells a run whose codemode is set to deny to call computer_op`);
     const codex = part.indexOf("Codex on a model it runs its own code mode for");
     assert.ok(codex >= 0, `${skill.name} names Codex on a model it runs its own code mode for`);
     for (const rule of ["exec", "top-level `return`", "`text(...)`"]) assert.ok(part.indexOf(rule) > codex, `${skill.name}: ${rule} is said of Codex, after the part names it`);

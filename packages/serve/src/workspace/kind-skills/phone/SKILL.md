@@ -75,12 +75,13 @@ op with its arguments, named as `computer`'s methods are:
 `computer_op({op: "apps.open", args: {id: "com.android.settings"}})`. Every answer is text, and a failed op never
 throws: an op that ran answers JSON. A refused op answers the gate's words, which open with `Permission denied:` or
 `The user denied this`, or give the tool's name then `is read-only for this agent, so this call was refused:` or
-`can't be called:`. A failed op answers its error's words. Neither is JSON: check before you parse. A run whose
-`codemode` is set to deny has no scripts: call `computer_op` as a tool, one op per call, beside the step tools, which
-such a run is handed under a code-only computer setting too. Codex on a model it runs its own code mode for runs scripts
-there, and they call the tools in your list, `computer_op` among them. Codex's exec has no top-level `return` (it is a
-SyntaxError there, and nothing runs): a script's output goes through `text(...)`, and a script `JSON.parse`s an op's
-answer. Codex on any other model has `codemode`, as above.
+`can't be called:`. A failed op answers its error's words. Neither is JSON: check before you parse. Codex on a model it
+runs its own code mode for runs scripts there, and they call the tools in your list, `computer_op` among them. Codex's
+exec has no top-level `return` (it is a SyntaxError there, and nothing runs): a script's output goes through
+`text(...)`, and a script `JSON.parse`s an op's answer. Codex on any other model has `codemode`, as above. A run whose
+`codemode` is set to deny, on any harness but Codex on a model it runs its own code mode for, has no scripts: call
+`computer_op` as a tool, one op per call, beside the step tools, which such a run is handed under a code-only computer
+setting too.
 
 **The screen itself.** Prefer an app's steps. A script's `computer.input.act([...])` is the screen-level way out, at
 screenshot pixels, for what the app's window can't reach: a swipe from the screen's top edge opens the notification
