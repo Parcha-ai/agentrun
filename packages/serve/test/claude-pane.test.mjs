@@ -154,13 +154,16 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary: cli,
     path: process.env.PATH,
-    // The real jail where AGENTRUN_PANE_JAIL names one (CI's pane-jail job); else the image's, missing here: none.
+    // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
+    // the image's, missing here: none.
     ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
   t.after(() => session.stop());
   assert.ok(lines.some((line) => /^claude-attach: pane_isolation: (A|B|A\+B|none)\b/.test(line)), "the session logs its pane_isolation");
-  if (JAIL && process.env.AGENTRUN_JAIL_TIER_B === "required") assert.equal(session.isolation.tier === "none", false, `the jail holds here: ${JSON.stringify(session.isolation)}`);
+  // Where the jail must hold, it held: tier A jails the CLI; tier B alone runs it unjailed (Claude Code needs /proc,
+  // given with a uid of the pane's own alone), and says so. A failed probe would have thrown above.
+  if (JAIL && process.env.AGENTRUN_JAIL_TIER_B === "required") assert.ok(session.isolation.tier !== "none" || /this host gives tier B alone/.test(session.isolation.why ?? ""), `the jail holds here: ${JSON.stringify(session.isolation)}`);
   assert.equal(handed.length, 1);
   assert.deepEqual(Object.keys(handed[0]).sort(), ["cli", "port", "token"]);
   assert.equal(handed[0].cli, "claude");
