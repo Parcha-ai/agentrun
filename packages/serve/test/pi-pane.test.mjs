@@ -28,6 +28,8 @@ const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { runReadState } = await import("../dist/store-reads/runs.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { agentWorkspaceFolder } = await import("../dist/workspace/paths.js");
+const { routeOf } = await import("../dist/runner/model-route.js");
+const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -147,6 +149,38 @@ async function messagesGateway(t) {
   return { origin: `http://127.0.0.1:${gw.address().port}`, requests, headers };
 }
 
+/** A loopback OpenRouter, on Chat Completions: a bash call for the last user text's `RUN:<command>`, else a short answer.
+ *  Each request's body, headers and path are kept. */
+async function chatGateway(t) {
+  const requests = [];
+  const headers = [];
+  const paths = [];
+  const gw = createServer(async (req, res) => {
+    // Only a model request is one: a GET of another process's (a probe of new loopback listeners) is not kept.
+    if (req.method !== "POST") return void res.writeHead(404).end();
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    const body = JSON.parse(text || "{}");
+    requests.push(body);
+    headers.push(req.headers);
+    paths.push(req.url);
+    const n = requests.length;
+    const last = (body.messages ?? []).at(-1);
+    const run = last?.role === "tool" ? null : /RUN:([^"\\]*)/.exec(JSON.stringify(last ?? ""));
+    const base = { id: `c${n}`, object: "chat.completion.chunk", created: 0, model: body.model };
+    const delta = run
+      ? { role: "assistant", tool_calls: [{ index: 0, id: `call_${n}`, type: "function", function: { name: "bash", arguments: JSON.stringify({ command: run[1] }) } }] }
+      : { role: "assistant", content: `Answer ${n}.` };
+    const usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_tokens_details: { cached_tokens: 0 } };
+    const chunks = [{ ...base, choices: [{ index: 0, delta, finish_reason: null }] }, { ...base, choices: [{ index: 0, delta: {}, finish_reason: run ? "tool_calls" : "stop" }], usage }];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gw.close(resolve)));
+  return { origin: `http://127.0.0.1:${gw.address().port}`, requests, headers, paths };
+}
+
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
 async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) {
   const dir = scratch(t, "pi-pane-run");
@@ -160,8 +194,11 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi" };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
 
-  const gateway = api === "anthropic-messages" ? await messagesGateway(t) : await responsesGateway(t);
-  const route = { provider: { api, origin: gateway.origin, credential: async () => "not-a-secret" }, model: api === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+  const gateway = api === "openrouter" ? await chatGateway(t) : api === "anthropic-messages" ? await messagesGateway(t) : await responsesGateway(t);
+  // OpenRouter's route is the server's own, on its key alone: what it takes it sends to the stand-in, path and all.
+  const route = api === "openrouter"
+    ? await routeOf(undefined, { OPENROUTER_API_KEY: "not-a-secret" }, "default", PI_WIRES, (target, init) => fetch(`${gateway.origin}${new URL(String(target)).pathname}`, init))
+    : { provider: { api, origin: gateway.origin, credential: async () => "not-a-secret" }, model: api === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
   const sandbox = sandboxForClaim();
   const logged = [];
   const fetched = [];
@@ -185,7 +222,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { server, sandbox, logged, fetched, requests: gateway.requests, plan: gateway.plan, headers: gateway.headers, entries, folder: agentWorkspaceFolder(dir, "agent-1") };
+  return { server, sandbox, logged, fetched, requests: gateway.requests, plan: gateway.plan, headers: gateway.headers, paths: gateway.paths, entries, folder: agentWorkspaceFolder(dir, "agent-1") };
 }
 
 /** A client of the handed-over session, as the server's attach proxies one: its token as a bearer. Each line pi sent,
@@ -350,6 +387,27 @@ test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at 
   assert.equal(requests[0].model, "claude-sonnet-4-5");
   assert.deepEqual(requests[0].tools.map((tool) => tool.name).sort(), ["bash", "edit", "mcp__agentrun__web_fetch", "read", "write"]);
   assert.equal(headers[0]["x-api-key"], "not-a-secret", "the provider's credential is the proxy's to add");
+  const kinds = await until(async () => {
+    const now = (await entries()).map((e) => e.kind).filter((k) => k.startsWith("runner."));
+    return now.length >= 4 ? now : undefined;
+  }, `the requests booked: ${said()}`);
+  assert.deepEqual(kinds, ["runner.request", "runner.turn", "runner.request", "runner.turn"]);
+});
+
+test("a pi pane on OpenRouter alone (the server's route on its key, Chat Completions behind it): a turn's bash runs in the sandbox, and its requests go out on the server's key and are booked", { timeout: 120_000 }, async (t) => {
+  const { server, logged, requests, headers, paths, entries } = await piPaneRun(t, { api: "openrouter" });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+  const client = await rpcClient(t, handover);
+  await client.send({ type: "prompt", message: "RUN:echo via-openrouter" });
+  await until(() => client.seen.find((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+  const end = client.seen.find((m) => m.type === "tool_execution_end");
+  assert.match(JSON.stringify(end?.result), /via-openrouter/, said());
+  assert.equal(requests.length, 2, said());
+  assert.deepEqual(paths, ["/api/v1/chat/completions", "/api/v1/chat/completions"]);
+  assert.equal(requests[0].model, "openai/gpt-6.1-terra", "OpenRouter's default model");
+  assert.ok(requests[0].tools.some((tool) => tool.function?.name === "bash"), JSON.stringify(requests[0].tools));
+  assert.equal(headers[0].authorization, "Bearer not-a-secret", "the server's key, added past the proxy");
   const kinds = await until(async () => {
     const now = (await entries()).map((e) => e.kind).filter((k) => k.startsWith("runner."));
     return now.length >= 4 ? now : undefined;
