@@ -107,6 +107,16 @@ describe("the canvas: where a panel opens", () => {
   });
 });
 
+describe("the canvas: its controls on the drawing", () => {
+  it("keeps the drawing at the size the graph gives it after a redraw, so each control stays on its node", async () => {
+    await mount(json(chain("a", "b")));
+    const graph = () => box.querySelector<SVGSVGElement>("[data-canvas] svg")!;
+    expect(parseFloat(graph().style.minWidth || "0")).toBe(0);
+    await select("b"); // a new selection redraws the graph
+    expect(parseFloat(graph().style.minWidth || "0")).toBe(0);
+  });
+});
+
 describe("the canvas: inserting from the palette", () => {
   it("writes exactly insert's document, a node of the picked kind with its required fields, and selects it", async () => {
     const doc = chain("a", "b");

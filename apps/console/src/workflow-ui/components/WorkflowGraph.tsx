@@ -34,6 +34,9 @@ export function WorkflowGraph({ graph, marks, onSelect, className, label = "Work
   useEffect(() => {
     if (!svg.current) return;
     setDrawn(drawWorkflowGraph(svg.current, graph, marks, { roomy }));
+    // The drawing's own least width is for an svg the stylesheet sizes. This one is sized here, at its scale: a least
+    // width past that would stretch it out of its height's shape, and the drawing inside off the controls over it.
+    svg.current.style.minWidth = "0px";
     svg.current.style.setProperty("--wf-phase", `-${Date.now() % PULSE_MS}ms`);
   }, [key, framed]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
