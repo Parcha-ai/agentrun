@@ -115,8 +115,12 @@ export async function server(t, { data, env, faux = 'export default (context, fa
   const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
   t.after(() => child.exitCode === null && child.kill("SIGKILL"));
   const err = () => readFileSync(logFile, "utf8");
+  // The server's exit before its record, said with its log: the close listener is taken off once the record is seen, as
+  // a test's own end (its kill, its folder removed) is no exit before it.
+  let exitedEarly;
   try {
     await new Promise((resolve, reject) => {
+      exitedEarly = (code, signal) => reject(new Error(`the server on ${data} exited (${signal ?? code}) before it wrote its record: ${err()}`));
       const look = () => {
         try {
           // `data` once it is there, its watch set before the record is looked for, so a record written meanwhile is seen.
@@ -127,10 +131,11 @@ export async function server(t, { data, env, faux = 'export default (context, fa
         }
       };
       watchers[0].on("change", look).on("error", reject);
-      child.once("close", (code, signal) => reject(new Error(`the server on ${data} exited (${signal ?? code}) before it wrote its record: ${err()}`)));
+      child.once("close", exitedEarly);
       look();
     });
   } finally {
+    child.off("close", exitedEarly);
     for (const watcher of watchers) watcher.close();
   }
   const base = JSON.parse(readFileSync(record, "utf8")).base_url;
