@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { addBranch, duplicate, insert, move, placeholderNode, remove, removeBranch, rename, unwrap, wrap } from "@dsl/edit";
 import { exampleInput } from "@/lib/runStart";
 import { WORKFLOW_STARTER } from "@/lib/workflowStarter";
-import { pick, picker } from "@/test/picker";
+import { optionsOf, pick, picker, valueOf, wordsOf } from "@/test/picker";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { lintWorkflow } from "@/workflow-ui/lib/workflowDoc";
 import type { WorkflowCheck } from "@/workflow-ui/client";
@@ -500,11 +500,11 @@ describe("the canvas: the workflow's input", () => {
     await press(named("Redo"));
     expect(text()).toBe(json(renamed));
   });
-  it("is the header's Input while a node is selected, through edits, until a node is picked", async () => {
+  it("is the header's Input and output while a node is selected, through edits, until a node is picked", async () => {
     const { texts, text } = await mount(json(starter()));
     await select("step");
     expect(panel()).toBeNull();
-    await press(buttonWith("Input"));
+    await press(buttonWith("Input and output"));
     expect(box.querySelector("[data-node-form]")).toBeNull();
     await press(named("task required"));
     await pick(picker(panel()!, "task type")!, "integer");
@@ -624,6 +624,54 @@ describe("the canvas: the workflow's input", () => {
     const { input: _, ...none } = starter();
     await mount(json(none));
     expect(panel()!.textContent).toContain("This workflow takes no input.");
+  });
+});
+
+describe("the canvas: the workflow's output", () => {
+  // A map over the input's documents: its results are a list under `verdicts`, and what its body writes ends with it.
+  const mapped = { v: 2, name: "t", schemas: { Input: { type: "object", required: ["documents"], properties: { documents: { type: "array", items: { type: "string" } } } }, Verdict: { type: "object" }, Answer: { type: "object" } },
+    input: { schemaId: "Input" }, output: { schemaId: "Answer" },
+    root: { node: "chain", steps: [{ node: "map", label: "each", itemsPath: "documents", as: "verdicts", body: { node: "agent", label: "read", instructions: "Read {item}.", out: "Verdict" } }] } };
+  const out = () => named("Workflow output")!;
+  it("writes the JSON typing it writes, a path the workflow sets and a new schema, each one step of the canvas's undo", async () => {
+    const { texts, text } = await mount(json(mapped));
+    expect((await optionsOf(picker(out(), "output path")!)).map((o) => o.value)).toEqual(["", "documents", "verdicts"]);
+    await pick(picker(out(), "output path")!, "verdicts");
+    await press(buttonWith("New schema: a list"));
+    // Typed by hand.
+    const pathed = { ...mapped, output: { schemaId: "Answer", path: "verdicts" } };
+    const listed = { ...mapped, schemas: { ...mapped.schemas, Output: { type: "array" } }, output: { schemaId: "Output", path: "verdicts" } };
+    expect(texts).toEqual([json(pathed), json(listed)]);
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(json(pathed));
+    await press(named("Redo"));
+    expect(text()).toBe(json(listed));
+  });
+  it("picks a schema the workflow has, and edits the one only the output names", async () => {
+    const { text } = await mount(json(mapped));
+    await pick(picker(out(), "output schema")!, "Verdict");
+    expect(JSON.parse(text()).output).toEqual({ schemaId: "Verdict" });
+    expect(out().textContent).toContain("Also named by /root/steps/0/body/out");
+    await pick(picker(out(), "output schema")!, "Answer");
+    const schema = out().querySelector<HTMLTextAreaElement>("textarea[aria-label='Schema Answer']")!;
+    await typeInto(schema, '{ "type": "array" }');
+    await leave(schema);
+    expect(JSON.parse(text()).schemas.Answer).toEqual({ type: "array" });
+  });
+  it("starts the schema's box again on a new schema, with no draft the last one refused", async () => {
+    await mount(json(mapped));
+    const box = (id: string) => out().querySelector<HTMLTextAreaElement>(`textarea[aria-label='Schema ${id}']`)!;
+    await typeInto(box("Answer"), "{ not json");
+    await leave(box("Answer"));
+    await press(buttonWith("New schema: a list"));
+    expect(JSON.parse(box("Output").value)).toEqual({ type: "array" });
+  });
+  it("keeps a path and a schema off the lists, and drops the path for the whole state", async () => {
+    const { text } = await mount(json({ ...mapped, output: { schemaId: "Gone", path: "verdicts.0" } }));
+    expect(valueOf(picker(out(), "output path")!)).toBe("verdicts.0");
+    expect(wordsOf(picker(out(), "output schema"))).toBe("Gone");
+    await pick(picker(out(), "output path")!, "");
+    expect(JSON.parse(text()).output).toEqual({ schemaId: "Gone" });
   });
 });
 

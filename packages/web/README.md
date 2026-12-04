@@ -126,8 +126,13 @@ const { receipt } = await web.search({ objective: "Where is Widgets, Inc. regist
 console.log(receipt.cost); // { usd: 0.001, lines: [{ name: "Parallel's search", by: "parallel", usd: 0.001, basis: "..." }] }
 ```
 
-A keyed request is paid. To cap what a `web` spends, pass `pay(fee, send)`: call `send()` when `fee.usd` fits, or throw
-`PaidRefused` and the request is not sent. Each provider's settings, parameters and prices are in
+A keyed request is paid. To cap what a `web` spends, pass `pay(fee, send)`: hold up to `fee.usd` and call
+`send(heldUsd)`, or throw `PaidRefused` and the request is not sent. `send` answers what the request came to (a `Sent`:
+`{ billed, cost? }`, or `{ unbilled: why }`) and `pay` answers what the cap booked (a `Charge`); `settledCharge` and
+`settledUsd`, in `@parcha/agentrun-web/server`, are the rule a cap settles by. A 4xx other than a 408 is not billed,
+and its receipt line says so at $0: `not billed (Parallel answered 400, which it does not bill)`. A request whose hold
+buys none is not sent: the call says the run's cap had too little left, and the next provider is asked. Each
+provider's settings, parameters and prices are in
 [docs/providers.md](https://github.com/Parcha-ai/agentrun/blob/main/packages/web/docs/providers.md).
 
 ## The guard: public hosts only

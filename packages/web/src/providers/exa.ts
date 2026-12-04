@@ -5,7 +5,7 @@ import { EXA_SEARCH_TYPE_USD, type ExaSearchType, exaFeeOf, type Pay } from "../
 import { clip, MAX_CHARS_MIN, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP, URL_MAX, withoutCredentials, writtenRead } from "../page.js";
 import { failed, failure, type Hit, type Searched, SNIPPET_MAX, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
-import { type Check, codeOf, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, oneOf, settingsProblems, wholeIn, yesNo } from "./keyed.js";
+import { type Check, codeOf, domains, type Keyed, keyedCall, keyedClient, type KeyedFailed, keyedOn, oneOf, settingsProblems, wholeIn, yesNo } from "./keyed.js";
 
 export const EXA_API_URL = "https://api.exa.ai";
 /** Exa's bound on one request: a deep search takes tens of seconds. */
@@ -131,8 +131,8 @@ export const exa = defineProvider(
     const asked = (settings ?? {}) as ExaSettings;
     const client = key === undefined ? null : exaClient(key, send ?? fetch, pay, endpoint ?? EXA_API_URL);
     return {
-      search: ({ ask, deadline }) => exaSearched(ask, client, asked, deadline),
-      read: (url, { signal }) => exaRead(url as string, client, asked, signal),
+      search: ({ ask, deadline, fees }) => exaSearched(ask, keyedOn(client, fees), asked, deadline),
+      read: (url, { signal, fees }) => exaRead(url as string, keyedOn(client, fees), asked, signal),
       unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Exa key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
     };
   },

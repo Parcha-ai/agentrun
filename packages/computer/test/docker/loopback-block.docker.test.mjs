@@ -9,14 +9,13 @@
 // `npm run build:daemon`, and alpine:3.20 pulled. Each container is named computer-loop-<hex> and removed by that name.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { after, describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import "./teardown.mjs";
 import { DaemonClient } from "../../dist/index.js";
 import { childCommands, hostedCommands } from "../../dist/hosted/scripts.js";
+import { daemonUpload } from "./upload.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8" });
@@ -35,17 +34,11 @@ const TOOL = "2510:2510";
 const NONCE = randomBytes(16).toString("hex");
 const pid1Commands = (options = {}) => hostedCommands({ staging: STAGING, atomic: true, nonce: NONCE, ...options });
 
-/** The daemon streamed in and installed as the adapter does for a pid1 host; the install's output. */
-function pid1Install(name, bytes, sha256) {
-	execFileSync("docker", ["exec", "-i", name, "sh", "-c", 'umask 077 && cat > "$1"', "sh", STAGING], { input: bytes });
+/** The daemon's upload (its gzip, as the provider sends it) streamed in and installed as the adapter does for a pid1
+ *  host; the install's output. sha256 is the daemon's own, which the install reads back once it has unpacked it. */
+function pid1Install(name, packed, sha256) {
+	execFileSync("docker", ["exec", "-i", name, "sh", "-c", 'umask 077 && cat > "$1"', "sh", STAGING], { input: packed });
 	return execFileSync("docker", ["exec", name, ...pid1Commands({ sha256 }).install], { encoding: "utf8" });
-}
-
-function daemonBytes() {
-	const arch = docker("version", "--format", "{{.Server.Arch}}").trim();
-	const path = fileURLToPath(new URL(`../../dist/computerd-linux-${arch}`, import.meta.url));
-	const bytes = readFileSync(path);
-	return { path, bytes, sha: createHash("sha256").update(bytes).digest("hex") };
 }
 
 /** The stand-in agent: a root listener on each port, every interface, that sends back what it is sent. */
@@ -90,6 +83,10 @@ describe("the loopback block: a program of the computer's user reaches no port o
 		for (const child of children) child.kill("SIGKILL");
 		for (const name of names) spawnSync("docker", ["rm", "--force", name], { stdio: "ignore" });
 	});
+	let upload;
+	before(async () => {
+		upload = await daemonUpload();
+	});
 
 	const named = () => {
 		const name = `computer-loop-${randomBytes(6).toString("hex")}`;
@@ -113,12 +110,12 @@ describe("the loopback block: a program of the computer's user reaches no port o
 		}
 	}
 
-	/** A root container as Daytona's or E2B's sandbox, the daemon installed and the stand-in agent listening. */
+	/** A root container as Daytona's or E2B's sandbox, the daemon's upload (its gzip) installed and the stand-in agent listening. */
 	function childSandbox({ caps = NAMESPACE_CAPS } = {}) {
 		const name = named();
-		const { path, sha } = daemonBytes();
+		const { file, sha } = upload;
 		docker("run", "--detach", "--name", name, ...caps, IMAGE, "sleep", "600");
-		docker("cp", path, `${name}:${STAGING}`);
+		docker("cp", file, `${name}:${STAGING}`);
 		const commands = childCommands({ staging: STAGING, deadline: new Date(Date.now() + 300_000).toISOString(), user: TOOL });
 		assert.equal(execFileSync("docker", ["exec", "-i", name, "sh"], { input: commands.install, encoding: "utf8" }).trim(), `installer 0 root\nsha256 ${sha}`);
 		standIn(name);
@@ -154,14 +151,14 @@ describe("the loopback block: a program of the computer's user reaches no port o
 
 	it("the pid1 entrypoint and install (Modal's): init --own-network, pid 1, cuts the computer's programs off from the stand-in agent", async () => {
 		const name = named();
-		const { bytes, sha } = daemonBytes();
+		const { packed, sha } = upload;
 		const commands = pid1Commands({ deadline: new Date(Date.now() + 300_000).toISOString(), user: TOOL, waitS: 120 });
 		docker("run", "--detach", "--name", name, "--user", "0:0", ...NAMESPACE_CAPS, IMAGE, ...commands.entrypoint);
 		// The vendor's agent is there before init, as it is in a sandbox: started, and reached, while the entrypoint waits.
 		standIn(name);
 		const address = addressOf(name);
 		reachable(name, address);
-		assert.match(pid1Install(name, bytes, sha), new RegExp(`^sha256 ${sha}$`, "m"));
+		assert.match(pid1Install(name, packed, sha), new RegExp(`^sha256 ${sha}$`, "m"));
 		const client = await connected(name, pid1Commands().stdio);
 		await checkCutOff(client, address);
 		client.close();
@@ -174,13 +171,13 @@ describe("the loopback block: a program of the computer's user reaches no port o
 	// rtnetlink path is proven on gVisor only live.
 	it("as on gVisor: init --own-network, where root may not make a network namespace, makes it inside a user namespace and cuts the computer's programs off from the stand-in agent just the same", async () => {
 		const name = named();
-		const { bytes, sha } = daemonBytes();
+		const { packed, sha } = upload;
 		const commands = pid1Commands({ deadline: new Date(Date.now() + 300_000).toISOString(), user: TOOL, waitS: 120 });
 		docker("run", "--detach", "--name", name, "--user", "0:0", "--security-opt", "seccomp=unconfined", IMAGE, ...commands.entrypoint);
 		standIn(name);
 		const address = addressOf(name);
 		reachable(name, address);
-		assert.match(pid1Install(name, bytes, sha), new RegExp(`^sha256 ${sha}$`, "m"));
+		assert.match(pid1Install(name, packed, sha), new RegExp(`^sha256 ${sha}$`, "m"));
 		const client = await connected(name, pid1Commands().stdio);
 		const hello = await client.call("hello", { client: "loopback-block test" });
 		assert.equal(hello.ok && hello.value.fence, "userns-netns", JSON.stringify(hello));

@@ -6,7 +6,7 @@
 // $0, a throw settles at the fee).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decisionPay, deciderFrom } from "../dist/server.js";
+import { decisionPay, deciderFrom, FeeLedger, settledCharge, settledUsd } from "../dist/server.js";
 
 const PRICE = { requestUsd: 0.0002 };
 const TASK = "Where is Widgets, Inc. registered?";
@@ -32,24 +32,23 @@ function stopAwareProvider() {
 }
 
 /** A Pay booked as serve's paidRequest books: `beforeSend` runs while the hold is admitted, then the request is sent
- *  and settled at the fee on a 2xx or a throw, at $0 on a 4xx. `settles` holds each settle, `admitted` the holds asked. */
+ *  and settled at what it said (settledUsd), or at the fee on a throw. `settles` holds each settle, `admitted` the holds
+ *  asked. */
 function capLike(beforeSend = () => {}) {
   const settles = [];
   let admitted = 0;
-  const pay = async (fee, send, _charged, settled) => {
+  const pay = async (fee, send) => {
     admitted += 1;
     await beforeSend();
-    let response;
+    let sent;
     try {
-      response = await send();
+      sent = await send(fee.usd);
     } catch (error) {
       settles.push(fee.usd);
-      settled?.(true);
       throw error;
     }
-    settles.push(response.status >= 400 && response.status < 500 ? 0 : fee.usd);
-    settled?.(true);
-    return response;
+    settles.push(settledUsd(sent, fee.usd));
+    return settledCharge(sent, fee.usd);
   };
   return { pay, settles, admitted: () => admitted };
 }
@@ -64,8 +63,9 @@ for (const [step, run] of STEPS) {
     const stop = new AbortController();
     const cap = capLike(() => stop.abort(new Error("the run was stopped")));
     const { sent, provider } = stopAwareProvider();
-    const lines = [];
-    await assert.rejects(run(deciderFrom(provider, { price: PRICE }), { signal: stop.signal, deadlineMs: 30_000, pay: decisionPay(cap.pay, lines) }));
+    const fees = new FeeLedger();
+    await assert.rejects(run(deciderFrom(provider, { price: PRICE }), { signal: stop.signal, deadlineMs: 30_000, pay: decisionPay(cap.pay, fees) }));
+    const lines = fees.lines();
     assert.equal(sent(), 0, "the provider sent nothing");
     assert.equal(cap.admitted(), 1, "its hold had been asked before the stop");
     assert.deepEqual(cap.settles, [0], "a request that never left settles at $0, not at its hold");
@@ -77,8 +77,9 @@ for (const [step, run] of STEPS) {
   test(`a ${step} on a call already stopped asks no hold and sends nothing`, async () => {
     const cap = capLike();
     const { sent, provider } = stopAwareProvider();
-    const lines = [];
-    await assert.rejects(run(deciderFrom(provider, { price: PRICE }), { signal: AbortSignal.abort(), deadlineMs: 30_000, pay: decisionPay(cap.pay, lines) }));
+    const fees = new FeeLedger();
+    await assert.rejects(run(deciderFrom(provider, { price: PRICE }), { signal: AbortSignal.abort(), deadlineMs: 30_000, pay: decisionPay(cap.pay, fees) }));
+    const lines = fees.lines();
     assert.equal(cap.admitted(), 0, "no hold was asked");
     assert.equal(sent(), 0, "nothing was sent");
     assert.deepEqual(lines, [], "nothing is on the receipt");
@@ -89,8 +90,9 @@ test("a request answered before the stop is still charged as it was: the stop ch
   const stop = new AbortController();
   const cap = capLike();
   const { sent, provider } = stopAwareProvider();
-  const lines = [];
-  const got = await deciderFrom(provider, { price: PRICE }).sift("widgets delaware", HITS, TASK, { signal: stop.signal, deadlineMs: 30_000, pay: decisionPay(cap.pay, lines) });
+  const fees = new FeeLedger();
+  const got = await deciderFrom(provider, { price: PRICE }).sift("widgets delaware", HITS, TASK, { signal: stop.signal, deadlineMs: 30_000, pay: decisionPay(cap.pay, fees) });
+  const lines = fees.lines();
   stop.abort();
   assert.equal(sent(), 1);
   assert.equal(got.verdicts.length, 2);

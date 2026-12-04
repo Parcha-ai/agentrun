@@ -1,4 +1,5 @@
 import { EditError, type EditResult, type RenameResult, setBranchCriteria, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { GENERATIVE_NODE_KINDS } from "@dsl/vocabulary";
 import * as React from "react";
 import { cn } from "../lib/cn";
 import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, schemaScope, schemasOf } from "../lib/nodeChoices";
@@ -12,6 +13,7 @@ import { Picker } from "../ui/picker";
 import { Switch } from "../ui/switch";
 import { DraftText } from "./DraftText";
 import { SchemaEditor } from "./SchemaEditor";
+import { StateMapField } from "./StateMapField";
 import { usePlaceholders } from "./usePlaceholders";
 
 // A workflow node's property form: a field for each field its kind lets an edit write, drawn from the workflow's schema
@@ -47,6 +49,9 @@ export function NodeForm(props: NodeFormProps) {
   // What was typed, refused or renamed belongs to one node: another node's form starts clean.
   return <NodeFormAt key={props.path} {...props} />;
 }
+
+// A node of these kinds given no state is given the workflow's whole state (a prose artifact runs as a report).
+const WHOLE_STATE: readonly string[] = [...GENERATIVE_NODE_KINDS, "pick", "artifact"];
 
 /** What the last rename of a key left behind: the code that still names the old key, which no edit rewrites. */
 type Renamed = { field: string; from: string; mentions: string[] };
@@ -192,12 +197,14 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities);
           const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
           const rule = answerRule(doc, path, field.name, value);
+          // A node's state, the names its model is given, is a row for each key while it is an object of them.
+          const state = field.name === "state" && !locked && (value === undefined || (typeof value === "object" && value !== null && !Array.isArray(value)));
           const unset = reads.unset.get(field.name);
           return (
             <React.Fragment key={field.name}>
               <div data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
-                {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : {})}>
-                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule ? true : input.kind === "boolean" ? "heading" : undefined}
+                {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : state ? { "data-choice": "state" } : {})}>
+                <Field label={field.label} required={field.required} note={field.description} group={choices?.many || rule || state ? true : input.kind === "boolean" ? "heading" : undefined}
                   hint={locked ? LABEL_KEY_HINT : undefined}
                   error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                   warning={unset || mentions ? <>
@@ -211,10 +218,14 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                       : rule
                         ? <RuleControl field={field} rule={rule} value={value} onValue={(next) => write(field, next)}
                           onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
-                        : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
-                          complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
-                          onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
-                          onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
+                        : state
+                          ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
+                            complete={(prefix) => completions(doc, path, field.name, prefix)} onValue={(next) => write(field, next)}
+                            onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
+                          : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
+                            complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
+                            onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
+                            onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
                 </Field>
               </div>
               {field.name === "out" && (outSchema !== undefined
