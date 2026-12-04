@@ -425,8 +425,8 @@ export function dataOnly(value: unknown, seen = new Set<object>(), size?: { byte
     return value;
   }
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-    // A view serializes its whole buffer.
-    if (size) size.bytes += (ArrayBuffer.isView(value) ? value.buffer.byteLength : value.byteLength) + 32;
+    // A view serializes as its own bytes (node:v8 writes it as a host object), not its buffer.
+    if (size) size.bytes += value.byteLength + 32;
     return value;
   }
   if (value instanceof Date || value instanceof RegExp) {

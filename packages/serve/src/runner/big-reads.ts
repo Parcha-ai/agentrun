@@ -1,7 +1,7 @@
 // A run's process reads its journal from its runner over the run's channel (run-channel.ts), one call a read. A paged
 // read is kept within the channel's frame page by page (run-child-host.ts pagedWithin), but one record can be larger than
-// a frame by itself (a document or submission the server wrote, a long tool result), and a read of one record is not
-// paged at all (entry, document, submission). So an answer past what one page may hold does not cross as one answer:
+// a frame by itself with no large write of its own (a document is read as its base and every change since, so one changed
+// a little at a time comes back whole), and a read of one record is not paged at all (entry, document, submission). So an answer past what one page may hold does not cross as one answer:
 // the runner keeps its serialized bytes and answers a stand-in of their length and a pull, and the run's process pulls
 // them a piece at a time into one buffer of that length and reads the answer from it (readWhole). Nothing about the
 // stored record changes; only how it crosses.
@@ -85,8 +85,8 @@ export function heldReads(frame: number, options: { readonly max?: number; reado
           if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 1 || length > piece || offset + length > size) {
             throw new RangeError(`a piece of a read is within its ${size} bytes and at most ${piece} long, not ${length} at ${offset}`);
           }
-          // A copy: a view would carry its whole buffer across (a Buffer's own slice is a view).
-          const out = Uint8Array.prototype.slice.call(whole, offset, offset + length);
+          // A view of the held bytes: node:v8 serializes a view as its own bytes alone, not its buffer.
+          const out = whole.subarray(offset, offset + length);
           if (offset + length === size) letGo(entry);
           else arm();
           return out;

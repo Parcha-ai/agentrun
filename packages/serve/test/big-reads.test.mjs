@@ -11,7 +11,7 @@ const { FrameTooLarge } = await import("../dist/runner/run-channel.js");
 
 const FRAME = 64 * 1024;
 
-test("a held answer is read whole from its pieces, each a copy of only its own bytes, and let go after its last", async () => {
+test("a held answer is read whole from its pieces, each crossing as only its own bytes, and let go after its last", async () => {
   const value = { items: [{ data: { pad: "q".repeat(5 * FRAME) } }], next: 7 };
   const held = heldReads(FRAME);
   const standIn = held.hold(serialize(value));
@@ -20,11 +20,11 @@ test("a held answer is read whole from its pieces, each a copy of only its own b
   const pull = standIn.pull;
   const counted = { ...standIn, pull: async (offset, length) => {
     const piece = await pull(offset, length);
-    sizes.push(piece.buffer.byteLength);
+    sizes.push(serialize(piece).length);
     return piece;
   } };
   assert.deepEqual(await readWhole(counted), value);
-  assert.ok(sizes.every((size) => size <= FRAME / 4), `a piece carries no more than its own bytes: ${sizes}`);
+  assert.ok(sizes.every((size) => size <= FRAME / 4 + 64), `a piece serializes as no more than its own bytes: ${sizes}`);
   await assert.rejects(pull(0, 1), /let go before this piece/, "let go once its last piece was pulled");
 });
 
