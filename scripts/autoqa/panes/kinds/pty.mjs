@@ -185,16 +185,18 @@ export async function ptySession(ws, { Terminal, screen: marks, hello, cols = 12
     const ev = s.eventsOn ? stopped() : undefined;
     return { ackMs: ok ? Math.round((ev?.rx ?? now()) - t) : null, source: ev ? "events" : "screen", ...(ev ? { end: ev.t === "model" ? ev.end : "idle" } : {}) };
   };
-  /** A person's shell command, where the CLI has one (`marks.shell`: the prefix typed first, as Claude Code's `!`). */
+  /** A person's shell command, where the CLI has one (`marks.shell`: the prefix typed first, as Claude Code's `!`). Its
+   *  output is only what the command printed: the line is wrapped in two sentinels the shell spells out (printf joins
+   *  the token and its word), so neither is in the echoed input, and `shellOutput` reads the lines between them. */
   s.shell = marks.shell ? async (command, { timeoutMs = 120_000 } = {}) => {
     const token = `qa${Math.random().toString(36).slice(2, 8)}`;
     s.type(marks.shell.prefix);
     await sleep(300);
-    const r = await s.prompt(`${command}; echo ${token}-$?`, { timeoutMs, expect: `${token}-` });
-    const m = new RegExp(`${token}-(\\d+)`).exec(s.text());
+    const r = await s.prompt(`printf '%s-%s\\n' ${token} begin; ${command}; printf '%s-end-%s\\n' ${token} $?`, { timeoutMs, expect: `${token}-end-` });
+    const got = shellOutput(s.lines(), token);
     // The line ran in the sandbox through the bridge: its call's own time where the events carry it.
     const call = r.source === "events" ? r.tools.find((t) => /^(?:shell|Bash)$/.test(t.name)) : undefined;
-    return { ms: call?.ms ?? r.firstTextMs ?? r.turnMs, exitCode: m ? Number(m[1]) : undefined, output: s.text().split("\n").slice(-30).join("\n"), source: call ? "events" : "screen", ...(call ? { tool: call.name } : {}) };
+    return { ms: call?.ms ?? r.firstTextMs ?? r.turnMs, exitCode: got.exitCode, output: got.output, source: call ? "events" : "screen", ...(call ? { tool: call.name } : {}) };
   } : undefined;
   s.conversation = async () => ({ id: s.ready?.pty, viewers: s.ready?.viewers });
   s.close = () => { try { ws.close(); } catch {} };
@@ -224,6 +226,21 @@ export function turnOf(events) {
     models: upTo.filter((e) => e.t === "model" && e.phase === "start").length,
     stopped: ends.some((e) => e.end === "stopped"), refused: ends.some((e) => e.end === "refused"),
   };
+}
+
+/** What a sentinel-wrapped shell line printed, read from the screen's lines: the lines after the last one holding the
+ *  token (the `begin` sentinel's output, or the echoed input where the CLI folded it away) up to the `end` sentinel's
+ *  output, which carries the exit code. Neither sentinel's output is in the echoed input, so the command as typed is
+ *  never read as its output. No end line: no output, no exit code. */
+export function shellOutput(lines, token) {
+  const endRe = new RegExp(`${token}-end-(\\d+)`);
+  let end = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (endRe.test(lines[i])) { end = i; break; }
+  if (end < 0) return { output: "", exitCode: undefined };
+  let start = end - 1;
+  while (start >= 0 && !lines[start].includes(token)) start--;
+  const body = lines.slice(start + 1, end).map((l) => l.replace(/^\s*⎿\s?/, "").trim()).filter(Boolean);
+  return { output: body.join("\n"), exitCode: Number(endRe.exec(lines[end])[1]) };
 }
 
 /** The tool lines on a screen, in order, each with its name (the marker's first group that matched) and whether it is

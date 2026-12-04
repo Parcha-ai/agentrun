@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { KINDS } from "./kinds/index.mjs";
-import { cleanUp, sandboxCheck } from "./lib/cleanup.mjs";
+import { cleanUp, cleanupChecks, sandboxCheck } from "./lib/cleanup.mjs";
 import { client, loadToken, mask, now } from "./lib/core.mjs";
 import { createReport } from "./lib/report.mjs";
 import { LIMITS, PLAN, SCENARIOS } from "./lib/scenarios.mjs";
@@ -113,6 +113,8 @@ async function cleanup() {
       R.report.meta.cost_usd = Math.round(usd * 10000) / 10000;
     },
   });
+  // What could not be removed is a failed check each: the run exits 1 with resources left.
+  cleanupChecks(R, done);
   const since = Math.max(0, ...done.cancelled.map((y) => y.at));
   await archilSweep(R.report.created.filter((y) => y.kind === "agent").map((y) => y.id), done.cancelled.map((y) => y.run), since);
 }
@@ -163,7 +165,7 @@ async function archilSweep(agents, runs, since) {
   R.check(sc, "sweep_deleted", sweep.status === 0 && errs.length === 0 && remaining.length === 0, `${sweep.events.filter((e) => e.event === "deleted").length} deleted, ${errs.length} errors, remaining ${JSON.stringify(remaining)}`);
 }
 
-try { await cleanup(); } catch (e) { R.report.cleanup.push({ error: mask(String(e?.stack ?? e)).slice(0, 400) }); }
+try { await cleanup(); } catch (e) { R.check("cleanup", "crashed", false, `cleanup threw, what it made may be left: ${mask(String(e?.stack ?? e)).slice(0, 400)}`); }
 const report = R.finish();
 console.log(`# ${join(OUT, "summary.md")}`);
 process.exit(report.summary.fail ? 1 : 0);

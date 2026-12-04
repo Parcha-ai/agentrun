@@ -54,7 +54,7 @@ the harness can drive (true, or the reason it can't). `open(client, runId, {hell
 |---|---|---|---|
 | `prompt(text, {expect})` gives `{ttftMs, firstTextMs, turnMs, tools[], text, aborted, end}` | RPC events | turn and item notifications (tool times are the server's `startedAtMs`/`completedAtMs`) | the session's events (time to first token: the model's `first` less the send; tool times the runner's; the turn ends at `idle`), the screen for the answer's text and as the fallback |
 | `abort()` | `abort` | `turn/interrupt` | Esc (acknowledged by a model end `stopped`) |
-| `shell(cmd)` (a person's `!`) | `bash` RPC | n/a | `!` mode, run in the sandbox (journaled `Bash` on claude, `shell` on agy) |
+| `shell(cmd)` (a person's `!`) | `bash` RPC | n/a | `!` mode, run in the sandbox (journaled `Bash` on claude, `shell` on agy); its output is only the lines between two sentinels the shell prints, never the echoed command |
 | `conversation()`, `newConversation()` | `get_state`, `new_session` | thread id, `thread/start` | the host's `ready.pty` |
 | join and reattach | a second socket | a second socket | `hello {pty: "last"}` |
 | `ping()`, `echo()`, `text()` | n/a | n/a | wire round trip, key-to-frame, the screen |
@@ -81,8 +81,12 @@ On a terminal kind whose markers are `calibrated: false`, every check read from 
 - `--computer JSON` (default `{"kind":"sandbox","provider":"e2b"}`) and `--repo owner/name`.
 - `--max-cost-usd 2` (per run).
 - `--codex-model`, `--pi-model`, `--claude-model`, `--agy-model`.
-- `--mcp-url URL --mcp-name NAME` (the agent MCP scenario) and `--expect-web-search`.
-- `--cli PATH` (the `agentrun` CLI under test; without it the TUI walk is a SKIP), `--no-tui`, `--node PATH`,
+- `--mcp-url URL --mcp-name PREFIX` (the agent MCP scenario) and `--expect-web-search`. The server is saved as
+  `PREFIX-<tag>` (default prefix `qamcp`), so two runs never share one. A server that already has the name is never
+  overwritten: the scenario fails `agent_mcp/server_name_free` and saves nothing. Cleanup deletes only the name the run
+  saved.
+- `--cli PATH` (the `agentrun` CLI under test; without it the TUI walk is a SKIP; a relative path is resolved against
+  the harness's cwd before the launcher changes directory), `--no-tui`, `--node PATH`,
   `--tmux-prefix P`, `--park-run KIND:RUN` (repeatable).
 - `--record` writes the wire transcripts. `--keep` skips cleanup. `--limits JSON` overrides `LIMITS`.
   `--out DIR`, `--tag T`, `--ledger FILE` (every created id is appended to the ledger before anything is deleted).
@@ -108,6 +112,11 @@ refused (409 `run_not_final`) while any of its runs is live, and on the computer
 a run's sandbox. Then it reads each run's cost, archives each agent, deletes its Archil disk (412 is retried while a
 claim lets go) and deletes the agent. A 409 that names a run nobody recorded gets that run recorded, cancelled and the
 delete retried. Last, it deletes the MCP servers it made (lib/cleanup.mjs).
+
+What it can't remove is a failed check each: a delete answered with an error (`cleanup/agent_deleted`,
+`cleanup/archil_disk_deleted`, `cleanup/mcp_server_deleted`), a cancel with no answer or a 5xx
+(`cleanup/run_cancelled`), and a step that threw, after which the rest still runs. A cleanup that throws outright is
+`cleanup/crashed`. So a run that leaves anything behind exits 1. With nothing left, it is one pass, `cleanup/removed`.
 
 Then it checks the server's own cleanup. It lists the runs' sandboxes under both namings until none is left or
 `--janitor-wait-s` has passed since the last cancel was answered:
@@ -136,7 +145,12 @@ AUTOQA_PTY_HOST=packages/serve/dist/runner/pty-host.js AUTOQA_XTERM=... node scr
 
 `drivers.test.mjs` runs pi and Codex against scripted sockets, packs and unpacks Archil labels and matches provider
 sandboxes by run id, and checks every kind's caps. It runs cleanup against a scripted API and clock: cancels come
-before any delete, an unrecorded run is found and cancelled, and the server-cleanup wait counts from the last cancel. It
+before any delete, an unrecorded run is found and cancelled, the server-cleanup wait counts from the last cancel, and
+what it can't remove (a 500, a step that throws) is a failed check each. Against a scripted API and session it runs
+the agent MCP scenario (a name of the run's own, never an existing server's), the web_fetch cases on a terminal kind
+(judged by the journal's result, a SKIP without one) and the tools scenario (an answer without the file's token
+fails, the edited file read back apart). It runs the TUI launcher with a relative `--cli` from another directory, and
+reads a `!` line's output between its sentinels, never the echoed command. It
 also maps the pane refusals to SKIPs, and holds the pi driver to the commands a pi pane's front takes from its client. It reads Claude Code's and agy's live screens (`test/fixtures/*.screens.json`)
 by their markers and their sessions' events as turns, and drives a pty session from scripted events with a text
 stand-in for the terminal. It runs the pty driver against a real headless terminal twice: once on a recorded host

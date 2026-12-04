@@ -3,16 +3,20 @@
 // token from where the harness was told (a file's variable or an env variable), by name, in its own process only.
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { mask, now, sleep } from "./core.mjs";
 import { makeAgent } from "./scenarios.mjs";
 
 export function tuiKit(o, out, tag) {
-  const launch = join(out, "launch.sh");
+  // Every path the launcher names is made absolute against the harness's own cwd first: launch.sh cds into the TUI's
+  // directory before it runs the CLI, and tmux starts it from its own cwd. A bare --node (no slash) stays a PATH lookup.
+  const cli = o.cli ? resolve(o.cli) : "";
+  const node = o.node?.includes("/") ? resolve(o.node) : o.node;
+  const launch = resolve(out, "launch.sh");
   const tokenLines = o["token-env"]
     ? `export AGENTRUN_API_KEY="$${o["token-env"]}"`
-    : `set -a; . ${JSON.stringify(o["token-file"])}; set +a\nexport AGENTRUN_API_KEY="$${o["token-var"]}"; unset ${o["token-var"]}`;
-  writeFileSync(launch, `#!/bin/bash\n# launch.sh CWD agentrun-args...: the CLI against ${o.base}, the token read by name into this child only.\nC=$1; shift\n${tokenLines}\nexport AGENTRUN_BASE_URL=${JSON.stringify(o.base)} XDG_CONFIG_HOME=${JSON.stringify(join(out, "cfg"))}\ncd "$C" && exec ${JSON.stringify(o.node)} ${JSON.stringify(o.cli)} "$@"\n`, { mode: 0o700 });
+    : `set -a; . ${JSON.stringify(resolve(o["token-file"] ?? ""))}; set +a\nexport AGENTRUN_API_KEY="$${o["token-var"]}"; unset ${o["token-var"]}`;
+  writeFileSync(launch, `#!/bin/bash\n# launch.sh CWD agentrun-args...: the CLI against ${o.base}, the token read by name into this child only.\nC=$1; shift\n${tokenLines}\nexport AGENTRUN_BASE_URL=${JSON.stringify(o.base)} XDG_CONFIG_HOME=${JSON.stringify(resolve(out, "cfg"))}\ncd "$C" && exec ${JSON.stringify(node)} ${JSON.stringify(cli)} "$@"\n`, { mode: 0o700 });
   const tmux = (...a) => spawnSync("tmux", a, { encoding: "utf8" });
   const sessions = [];
   const screen = (s, hist = 0) => mask(tmux("capture-pane", "-p", "-t", s, ...(hist ? ["-S", `-${hist}`] : [])).stdout ?? "");
@@ -40,9 +44,9 @@ export function tuiKit(o, out, tag) {
       keys(s, "Enter");
     }
   };
-  const has = (word) => spawnSync(o.node, [o.cli, word, "--help"], { encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENTRUN_BASE_URL: o.base } }).status === 0;
+  const has = (word) => spawnSync(node, [cli, word, "--help"], { encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENTRUN_BASE_URL: o.base } }).status === 0;
   const killAll = () => { for (const s of sessions) tmux("kill-session", "-t", s); };
-  return { tmux, screen, save, start, until, keys, typeLine, has, killAll };
+  return { launch, tmux, screen, save, start, until, keys, typeLine, has, killAll };
 }
 
 /** One kind's TUI walk. */

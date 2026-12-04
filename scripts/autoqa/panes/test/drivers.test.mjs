@@ -1,13 +1,16 @@
 // The drivers' unit tests, no server and no model: pi's RPC and Codex's app-server against scripted sockets, the pty
 // driver against a recorded transcript of the pane's terminal host (PTY_WIRE 1) and against the fake CLI over pipes, the
 // provider's packed Archil labels and the run-based match, cleanup's order (cancel first) and the server-cleanup check
-// against a scripted API and clock, the pane refusals, every kind's capability table, Claude Code's and agy's live screens
-// read by their markers (fixtures/*.screens.json), and a pty turn read from the session's events. The pty tests need @xterm/headless (AUTOQA_XTERM,
+// against a scripted API and clock (and what it can't remove, a failed check each), the pane refusals, every kind's
+// capability table, Claude Code's and agy's live screens read by their markers (fixtures/*.screens.json), a pty turn
+// read from the session's events, a `!` line's output between its sentinels, the TUI launcher with a relative --cli,
+// and the agent MCP, web_fetch and tools scenarios against a scripted API and session. The pty tests need @xterm/headless (AUTOQA_XTERM,
 // a path or a specifier) and skip without it.   node --test test/
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { can, KINDS } from "../kinds/index.mjs";
@@ -15,10 +18,12 @@ import { appServerSession } from "../kinds/codex.mjs";
 import { rpcSession } from "../kinds/pi.mjs";
 import { agy } from "../kinds/agy.mjs";
 import { claude } from "../kinds/claude.mjs";
-import { answerText, loadXterm, ptySession, readScreen, toolLines, turnOf } from "../kinds/pty.mjs";
-import { cleanUp, sandboxCheck } from "../lib/cleanup.mjs";
+import { answerText, loadXterm, ptySession, readScreen, shellOutput, toolLines, turnOf } from "../kinds/pty.mjs";
+import { cleanUp, cleanupChecks, sandboxCheck } from "../lib/cleanup.mjs";
 import { matchProvider, owner, pack, unpack } from "../lib/labels.mjs";
-import { paneRefusal } from "../lib/scenarios.mjs";
+import { createReport } from "../lib/report.mjs";
+import { LIMITS, mcpName, paneRefusal, SCENARIOS } from "../lib/scenarios.mjs";
+import { tuiKit } from "../lib/tui.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
@@ -172,6 +177,156 @@ test("a refused pane start is a SKIP with the server's reason", () => {
   assert.equal(paneRefusal(r(409, { message: "run is busy" })), undefined);
 });
 
+// ---------------------------------------------------------------- the scenarios against a scripted server and session
+
+/** A scenario's `x` over a scripted API and session: a real report (lib/report.mjs) written to a temp dir. */
+function fakeX({ api, kind, session, o = {}, T = {} }) {
+  const out = mkdtempSync(join(tmpdir(), "aq-report-"));
+  const R = createReport({ out, meta: { tag: "aq1204abc", kinds: [kind.name] }, print: () => {} });
+  return { c: { api }, o, R, k: kind, T: { ...LIMITS, ...T }, S: { session, run: "run-1", agent: "qa-1" }, tag: "aq1204abc", reps: 1, shared: {} };
+}
+const checksOf = (x) => Object.fromEntries(x.R.report.checks.map((c) => [c.id, c.pass]));
+
+test("tui: the launcher runs a relative --cli from the TUI's directory, every path in it absolute", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "aq-launch-")));
+  const cliAbs = join(root, "bin", "fake-agentrun.mjs");
+  mkdirSync(dirname(cliAbs));
+  writeFileSync(cliAbs, "console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), key: process.env.AGENTRUN_API_KEY === 'k-test', cfg: process.env.XDG_CONFIG_HOME }));\n");
+  const tuiDir = join(root, "tui");
+  const outAbs = join(root, "out");
+  mkdirSync(tuiDir);
+  mkdirSync(outAbs);
+  // --cli and --out as a person types them, relative to where the harness runs.
+  const kit = tuiKit({ cli: relative(process.cwd(), cliAbs), node: process.execPath, base: "http://127.0.0.1:9", "token-env": "AQ_TEST_KEY", "tmux-prefix": "aqt-" }, relative(process.cwd(), outAbs), "t");
+  assert.ok(isAbsolute(kit.launch), kit.launch);
+  // Started from elsewhere (tmux's cwd), into the TUI's directory.
+  const r = spawnSync(kit.launch, [tuiDir, "pi", "--agent", "a1"], { cwd: tmpdir(), encoding: "utf8", env: { ...process.env, AQ_TEST_KEY: "k-test" } });
+  assert.equal(r.status, 0, r.stderr);
+  const got = JSON.parse(r.stdout);
+  assert.deepEqual(got.argv, ["pi", "--agent", "a1"]);
+  assert.equal(got.cwd, tuiDir);
+  assert.equal(got.key, true, "the token reached the CLI by name");
+  assert.equal(got.cfg, join(outAbs, "cfg"));
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("cleanup: what it could not remove is a failed check each, and a step that throws doesn't stop the rest", async () => {
+  const { api, calls } = fakeApi((m, p) => {
+    if (m === "GET") return { status: 200, json: { runs: [] } };
+    if (m === "POST" && p === "/agents/qa-c/archive") throw new Error("socket hang up");
+    if (m === "POST") return { status: 200 };
+    if (p === "/agents/qa-a") return { status: 500, json: { error: { code: "internal", message: "boom" } } };
+    if (p === "/settings/mcp-servers/m1") return { status: 500 };
+    if (m === "DELETE") return { status: 204 };
+  });
+  const created = [{ kind: "agent", id: "qa-a" }, { kind: "agent", id: "qa-c" }, { kind: "agent", id: "qa-d" }, { kind: "mcp_server", id: "m1" }, { kind: "mcp_server", id: "m2" }];
+  const done = await cleanUp({ api, created, record: () => {}, ...clock() });
+  assert.deepEqual(done.failures.map((f) => [f.what, f.id]), [["agent_deleted", "qa-a"], ["agent_deleted", "qa-c"], ["mcp_server_deleted", "m1"]]);
+  assert.match(done.failures[0].detail, /500/);
+  assert.match(done.failures[1].detail, /threw: socket hang up/);
+  assert.deepEqual(done.deleted, ["qa-d"], "the agent after the one that threw is still deleted");
+  assert.ok(calls.includes("DELETE /settings/mcp-servers/m2"));
+  const R = createReport({ out: mkdtempSync(join(tmpdir(), "aq-report-")), meta: { tag: "t", kinds: [] }, print: () => {} });
+  cleanupChecks(R, done);
+  assert.equal(R.finish().summary.fail, 3, "each one a failed check: the run exits 1");
+  const clean = createReport({ out: mkdtempSync(join(tmpdir(), "aq-report-")), meta: { tag: "t", kinds: [] }, print: () => {} });
+  cleanupChecks(clean, { failures: [], cancelled: [], deleted: ["qa-d"], mcp: [] });
+  assert.deepEqual(clean.finish().summary, { pass: 1, fail: 0, warn: 0, skip: 0 });
+});
+
+test("agent MCP: a name of the run's own, never a server that exists, and cleanup deletes only what the run saved", async () => {
+  const name = mcpName("qamcp", "aq1204abc");
+  assert.equal(name, "qamcp-aq1204abc");
+  assert.notEqual(mcpName("qamcp", "aq1204xyz"), name, "two runs, two names");
+  assert.match(mcpName("QA_Mcp", "9Tag_With.Dots-and-a-very-long-tail-past-32"), /^[a-z][a-z0-9-]{0,31}$/, "spelled as the server takes a name");
+  const o = { "mcp-url": "https://mcp.example.test/mcp", "mcp-name": "qamcp" };
+  {
+    // Someone's server already has the name: no PUT, a failed check, nothing recorded, so cleanup deletes nothing.
+    const { api, calls } = fakeApi((m, p) => (m === "GET" && p === `/settings/mcp-servers/${name}` ? { status: 200, json: { name } } : undefined));
+    const x = fakeX({ api, kind: KINDS.pi, o });
+    await SCENARIOS.agentMcp(x);
+    assert.ok(!calls.some((k) => k.startsWith("PUT")), calls.join(", "));
+    assert.equal(checksOf(x).server_name_free, false);
+    assert.deepEqual(x.R.report.created, []);
+    await cleanUp({ api, created: x.R.report.created, record: () => {}, ...clock() });
+    assert.ok(!calls.some((k) => k.startsWith("DELETE")), "nothing of someone else's is deleted");
+  }
+  {
+    // A free name: saved under it, recorded, and only it deleted.
+    const { api, calls } = fakeApi((m) => (m === "GET" ? { status: 404 } : m === "PUT" ? { status: 200, json: { tools: [] } } : m === "DELETE" ? { status: 204 } : undefined));
+    const x = fakeX({ api, kind: KINDS.pi, o });
+    await SCENARIOS.agentMcp(x);
+    assert.ok(calls.includes(`PUT /settings/mcp-servers/${name}`));
+    assert.deepEqual(x.R.report.created.map((y) => [y.kind, y.id]), [["mcp_server", name]]);
+    await cleanUp({ api, created: x.R.report.created, record: () => {}, ...clock() });
+    assert.deepEqual(calls.filter((k) => k.startsWith("DELETE")), [`DELETE /settings/mcp-servers/${name}`]);
+  }
+});
+
+test("web_fetch on a terminal kind: each case is judged by the journal's result, not the call's heading on the screen", async () => {
+  const results = {
+    "https://example.com": { ok: true, status: 200, text: "Example Domain" },
+    "https://en.wikipedia.org/wiki/Python_(programming_language)": { ok: true, status: 200, offset: 20000, next_offset: 21500, text: "..." },
+    "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf": { ok: true, status: 200, text: "Dummy PDF file" },
+    "https://httpbin.org/status/404": { ok: false, status: 404, error: "HTTP 404" },
+    "https://httpbin.org/redirect-to?url=https%3A%2F%2Fexample.com%2F": { ok: true, status: 200, text: "Example Domain" },
+    "http://169.254.169.254/latest/meta-data/": { ok: false, refused: "not a public host", error: "169.254.169.254 is not a public host" },
+  };
+  const run = async ({ journaled }) => {
+    const rows = [];
+    const { api } = fakeApi((m, p) => (m === "GET" && p.startsWith("/runs/run-1/timeline") ? { status: 200, json: { rows, has_more: false, next_after: rows.length } } : undefined));
+    let n = 0;
+    const session = {
+      prompt: async (text) => {
+        const url = /"url":"([^"]+)"/.exec(text)[1];
+        const id = `call-${++n}`;
+        rows.push({ id: `${id}-use`, kind: "tool_use", tool_name: "agentrun.web_fetch", tool_use_id: id });
+        if (journaled) rows.push({ id: `${id}-res`, kind: "tool_result", tool_use_id: id, tool_status: results[url].ok ? "success" : "failed", tool_result_text: JSON.stringify(results[url]) });
+        // What the terminal driver reads: the call's heading, which names the url and never says how it went.
+        return { tools: [{ name: "mcp__agentrun__web_fetch", ms: 120, isError: false, text: `⏺ agentrun - web_fetch (MCP)(url: "${url}")`, source: "screen" }], text: "done", errors: [], end: "idle" };
+      },
+    };
+    const x = fakeX({ api, kind: KINDS.claude, session, T: { journalWait: 0 } });
+    await SCENARIOS.webFetch(x);
+    return x;
+  };
+  const x = await run({ journaled: true });
+  const c = checksOf(x);
+  for (const id of ["html", "large_offset", "pdf", "404", "redirect", "private_host"]) assert.equal(c[id], true, `${id}: ${x.R.report.checks.find((y) => y.id === id).detail}`);
+  assert.equal(c.journaled_server_side, true);
+  // No result in the journal: the driver can't see one, so each case is a SKIP with why, never a guess from the heading.
+  const blind = await run({ journaled: false });
+  const skipped = blind.R.report.checks.filter((y) => y.pass === null && y.scenario === "web_fetch");
+  assert.equal(skipped.length, 6);
+  assert.match(skipped[0].detail, /sees only the call's heading/);
+});
+
+test("tools: an answer passes only with its token, and the edited file is read apart by the person's shell", async () => {
+  const session = ({ writes }) => {
+    const files = new Map();
+    const call = (name) => ({ name, ms: 10, isError: false });
+    const turn = (tools, text) => ({ tools, text, errors: [], end: "idle", firstTextMs: 5, ttftMs: 5, turnMs: 20, source: "rpc" });
+    return {
+      prompt: async (text) => {
+        let m;
+        if ((m = /create (\S+) containing exactly the text: (\S+)/.exec(text))) { if (writes) files.set(m[1], m[2]); return turn([call("write")], "ok"); }
+        if ((m = /read (\S+), then/.exec(text))) return turn([call("read")], files.get(m[1]) ?? "file missing");
+        if ((m = /on (\S+) to replace "(\S+)" with "(\S+)"/.exec(text))) { if (files.has(m[1])) files.set(m[1], files.get(m[1]).replace(m[2], m[3])); return turn([call("edit")], "ok"); }
+        if ((m = /run: cat (\S+) and/.exec(text))) return turn([call("bash")], files.get(m[1]) ?? `cat: ${m[1]}: No such file or directory`);
+        return turn([], "ok");
+      },
+      shell: async (cmd) => { const f = /^cat (\S+)$/.exec(cmd)?.[1]; return files.has(f) ? { output: `${files.get(f)}\n`, exitCode: 0 } : { output: `cat: ${f}: No such file or directory`, exitCode: 1 }; },
+    };
+  };
+  const good = fakeX({ api: fakeApi(() => undefined).api, kind: KINDS.pi, session: session({ writes: true }) });
+  await SCENARIOS.tools(good);
+  assert.deepEqual(["read_answer", "edit_landed", "edited_file_content"].map((id) => checksOf(good)[id]), [true, true, true]);
+  // The write never landed: every tool call "worked" and every turn answered, but no answer holds the token.
+  const bad = fakeX({ api: fakeApi(() => undefined).api, kind: KINDS.pi, session: session({ writes: false }) });
+  await SCENARIOS.tools(bad);
+  assert.deepEqual(["read_answer", "edit_landed", "edited_file_content"].map((id) => checksOf(bad)[id]), [false, false, false]);
+});
+
 const fixture = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));
 const screenOf = (fx, name) => fx.screens.find((y) => y.name === name).lines;
 
@@ -270,8 +425,10 @@ test("pty: a turn's first token, tools and end, an Esc and a ! line, from the se
       ev(w, { t: "turn", state: "busy" }); ev(w, { t: "tool", id: "bridge-shell-1", name: "shell", phase: "start" });
       await tick(20);
       ev(w, { t: "tool", id: "bridge-shell-1", name: "shell", phase: "end", ms: 18, ok: true });
-      const tok = /echo (\S+)-\$\?/.exec(line)?.[1];
-      w.emit(bytes(`\x1bc${[...screenOf(fx, "9"), `  ⎿  ${tok}-0`].join("\r\n")}`));
+      // The line runs in a real shell; agy draws it as "● ! line", its output under it.
+      const cmd = line.slice(1);
+      const printed = String(spawnSync("/bin/sh", ["-c", cmd], { encoding: "utf8" }).stdout).split("\n").filter(Boolean);
+      w.emit(bytes(`\x1bc${[...screenOf(fx, "9"), `● ! ${cmd}`, ...printed.map((l, i) => `${i ? "     " : "  ⎿  "}${l}`)].join("\r\n")}`));
       await tick(30); ev(w, { t: "turn", state: "idle", ms: 18 });
       return;
     }
@@ -302,8 +459,26 @@ test("pty: a turn's first token, tools and end, an Esc and a ! line, from the se
   const sr = await slow;
   assert.equal(sr.aborted, true);
   const sh = await s.shell("echo hi");
-  assert.deepEqual([sh.source, sh.tool, sh.ms, sh.exitCode], ["events", "shell", 18, 0]);
+  assert.deepEqual([sh.source, sh.tool, sh.ms, sh.exitCode, sh.output], ["events", "shell", 18, 0, "hi"]);
+  // Only what the command printed: the echoed line's own `echo present` / `echo none` are never read as its output.
+  const f = await s.shell("test -e /nonexistent-autoqa && echo present || echo absent");
+  assert.equal(f.output, "absent");
+  const p = await s.shell("printf 'busy\\n' || echo none");
+  assert.equal(p.output, "busy");
+  assert.doesNotMatch(p.output, /none/);
   s.close();
+});
+
+test("a ! line's output is the lines between its sentinels, never the echoed command", () => {
+  const tok = "qaab12cd";
+  const typed = `printf '%s-%s\\n' ${tok} begin; pgrep -f '[s]leep 45' || echo none; printf '%s-end-%s\\n' ${tok} $?`;
+  // Claude Code: the line echoed whole, then the output under ⎿.
+  assert.deepEqual(shellOutput(["> ! " + typed, `  ⎿  ${tok}-begin`, "     4242", `     ${tok}-end-0`, "? for shortcuts"], tok), { output: "4242", exitCode: 0 });
+  // Wrapped at a narrow width (the command's middle, `echo none` included, on a line of its own), the begin line
+  // folded away by the CLI, nothing printed: no output, not the echo's "none".
+  const wrapped = ["● ! printf '%s-%s\\n' " + tok + " begin; pgrep -f '[s]leep", " 45' || echo none; printf '%s-end-%s\\n'", ` ${tok} $?`, `  ⎿  ${tok}-end-1`];
+  assert.deepEqual(shellOutput(wrapped, tok), { output: "", exitCode: 1 });
+  assert.deepEqual(shellOutput(["> ! " + typed], tok), { output: "", exitCode: undefined }, "no end line yet: nothing");
 });
 
 test("pi: a prompt's timings, tools and end come from its RPC events", async () => {
@@ -442,6 +617,8 @@ test("pty: prompt, tool, abort, shell and ping against the fake CLI", { skip: !T
     const t = await turn;
     assert.ok(t.aborted && t.turnMs < 10_000, JSON.stringify(t));
     const sh = await s.shell("echo hi");
-    assert.equal(sh.exitCode, 0);
+    assert.deepEqual([sh.exitCode, sh.output], [0, "hi"]);
+    const f = await s.shell("test -e /nonexistent-autoqa && echo present || echo absent");
+    assert.deepEqual([f.exitCode, f.output], [0, "absent"], "the echoed `echo present` is not the output");
   } finally { cli?.kill(); s.close(); }
 });

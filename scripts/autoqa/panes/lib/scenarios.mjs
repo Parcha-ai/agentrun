@@ -4,7 +4,7 @@
 import { can } from "../kinds/index.mjs";
 import { now, sleep, stats } from "./core.mjs";
 
-export const LIMITS = { coldUp: 60_000, firstShell: 10_000, warmShell: 500, attachOpen: 2_000, firstFrame: 2_000, joinUp: 5_000, ttft: 15_000, turn: 30_000, tool: 1_500, webFetch: 8_000, abort: 3_000, stop: 15_000, clientClosed: 20_000, tuiFirstDraw: 30_000, tuiJoinDraw: 15_000, wake: 60_000 };
+export const LIMITS = { coldUp: 60_000, firstShell: 10_000, warmShell: 500, attachOpen: 2_000, firstFrame: 2_000, joinUp: 5_000, ttft: 15_000, turn: 30_000, tool: 1_500, webFetch: 8_000, abort: 3_000, stop: 15_000, clientClosed: 20_000, tuiFirstDraw: 30_000, tuiJoinDraw: 15_000, wake: 60_000, journalWait: 5_000 };
 
 const WEB_CASES = [
   { id: "html", args: { url: "https://example.com" }, ok: true, expect: /Example Domain/i },
@@ -88,10 +88,51 @@ export async function startPane(x, sc, agent, content = `autoqa ${x.k.name}`) {
 const token = (x, what) => `${what}-${x.k.name}-${Math.random().toString(36).slice(2, 7)}`;
 const toolCall = (x, op, args, then = "done") => `Call the tool ${x.k.tools[op]} once with exactly these arguments: ${JSON.stringify(args)}. Then reply with just: ${then}`;
 
+/** The run's timeline, every page (`after` its `next_after` while `has_more`), a row changed in place kept once.
+ *  `whole`: calls=whole, each tool_result row with its output (`tool_result_text`). */
+async function timeline(x, runId, { whole = false } = {}) {
+  const rows = new Map();
+  let after;
+  for (let page = 0; page < 50; page++) {
+    const q = [whole ? "calls=whole" : "", after !== undefined ? `after=${after}` : ""].filter(Boolean).join("&");
+    const got = (await x.c.api("GET", `/runs/${runId}/timeline${q ? `?${q}` : ""}`)).json;
+    for (const r of got?.rows ?? []) rows.set(r.id ?? `seq-${r.seq}`, r);
+    if (!got?.has_more || got.next_after === undefined || got.next_after === after) break;
+    after = got.next_after;
+  }
+  return [...rows.values()];
+}
+
 /** Timeline rows of the run's journaled tool calls (the pane MCP's), with their server-side ms where the row has one. */
 async function toolRows(x, runId, match) {
-  const tl = await x.c.api("GET", `/runs/${runId}/timeline`);
-  return (tl.json?.rows ?? []).filter((r) => r.kind === "tool_use" && match.test(r.tool_name ?? "")).map((r) => ({ name: r.tool_name, ms: r.duration_ms ?? r.ms ?? (r.ended_at && r.started_at ? Date.parse(r.ended_at) - Date.parse(r.started_at) : null), status: r.status }));
+  return (await timeline(x, runId)).filter((r) => r.kind === "tool_use" && match.test(r.tool_name ?? "")).map((r) => ({ id: r.tool_use_id, name: r.tool_name, ms: r.duration_ms ?? r.ms ?? (r.ended_at && r.started_at ? Date.parse(r.ended_at) - Date.parse(r.started_at) : null), status: r.tool_status ?? r.status }));
+}
+
+/** The journaled calls matching `match`, each with its result as the server recorded it: `status` (success, failed),
+ *  `refused`, and `text` (the output whole, else its preview); `done` once its tool_result row is there. */
+export async function toolResults(x, runId, match) {
+  const rows = await timeline(x, runId, { whole: true });
+  const results = new Map(rows.filter((r) => r.kind === "tool_result" && r.tool_use_id).map((r) => [r.tool_use_id, r]));
+  return rows.filter((r) => r.kind === "tool_use" && match.test(r.tool_name ?? "")).map((u) => {
+    const res = results.get(u.tool_use_id);
+    return { id: u.tool_use_id, name: u.tool_name, done: !!res, status: res?.tool_status ?? null, refused: res?.refused === true, text: res?.tool_result_text ?? res?.tool_result_preview ?? null };
+  });
+}
+
+/** The first call journaled after the first `from` that has its result, waited for up to `ms`. */
+async function nextResult(x, runId, match, from, ms) {
+  for (const end = now() + ms; ;) {
+    const got = (await toolResults(x, runId, match)).slice(from).find((y) => y.done);
+    if (got || now() >= end) return got;
+    await sleep(500);
+  }
+}
+
+/** The MCP server name this harness run saves under: --mcp-name and the run's tag, as the server spells a name
+ *  (lowercase letters, digits and dashes, a letter first, at most 32), so two runs never share one. */
+export function mcpName(prefix, tag) {
+  const flat = `${prefix || "qamcp"}-${tag}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^[^a-z]+/, "");
+  return (flat || "qamcp").slice(0, 32).replace(/-+$/, "");
 }
 
 // ---------------------------------------------------------------- scenarios
@@ -241,8 +282,19 @@ export const SCENARIOS = {
         if (call?.ms !== null && call?.ms !== undefined) x.R.time(`${x.k.name}_tool_${op}_ms`, call.ms);
         x.R.time(`${x.k.name}_ttft_ms`, r.ttftMs ?? r.firstTextMs);
         x.R.time(`${x.k.name}_turn_ms`, r.turnMs);
-        if (i === 0 && op === "read") x.R.check(sc, "read_answer", r.text.includes(mark) || r.firstTextMs !== null, `answer ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
-        if (i === 0 && op === "bash") x.R.check(sc, "edit_landed", r.text.includes(`${mark}-edited`) || r.firstTextMs !== null, `cat after edit: ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
+        // An answer counts only when it holds the token: "file missing" is an answer too.
+        if (i === 0 && op === "read") x.R.check(sc, "read_answer", r.text.includes(mark), `answer ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
+        if (i === 0 && op === "bash") x.R.check(sc, "edit_landed", r.text.includes(`${mark}-edited`), `cat after edit: ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
+      }
+      // The edited file read apart from the model, by the person's shell: exactly the edited text, nothing else.
+      if (i === 0) {
+        const shellCan = can(x.k, "userShell");
+        if (shellCan !== true) x.R.skip(sc, "edited_file_content", `${shellCan}: the file is read only through the model (edit_landed)`, K);
+        else {
+          const got = await s.shell(`cat ${f}`);
+          const lines = String(got.output ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+          x.R.check(sc, "edited_file_content", lines.length === 1 && lines[0] === `${mark}-edited`, `cat ${f}: ${JSON.stringify(String(got.output ?? "").slice(0, 120))}`, { ...K, severity: sev });
+        }
       }
     }
     for (const op of ["write", "read", "edit", "bash"]) {
@@ -341,16 +393,27 @@ export const SCENARIOS = {
     const rowsBefore = (await toolRows(x, x.S.run, /web_fetch/)).length;
     let calls = 0;
     for (const w of WEB_CASES) {
+      // A terminal kind's driver sees the call's heading on the screen, not its result: the result is the journal's.
+      const journalFrom = x.k.screen ? (await toolResults(x, x.S.run, /web_fetch/)).length : 0;
       const t = await s.prompt(toolCall(x, "web_fetch", w.args), { timeoutMs: 120_000 });
       const call = t.tools.find((c) => /web_fetch/.test(c.name));
       if (call) calls++;
       if (call?.ms != null) x.R.time(`${x.k.name}_web_fetch_ms`, call.ms);
-      const body = call?.text ?? s.text?.().split("\n").slice(-40).join("\n") ?? "";
+      let body = call?.text ?? "";
+      let isError = call?.isError;
+      let from = "the driver";
+      if (x.k.screen) {
+        const j = await nextResult(x, x.S.run, /web_fetch/, journalFrom, x.T.journalWait);
+        if (!j) { x.R.skip(sc, w.id, `the terminal driver sees only the call's heading, and the journal holds no web_fetch result for it (${call ? "a call on the screen" : "no call on the screen"})`, K); continue; }
+        body = j.text ?? "";
+        isError = j.status === "failed";
+        from = `the journal (${j.status}${j.refused ? ", refused" : ""})`;
+      }
       let res = {};
       try { res = JSON.parse(body.slice(body.indexOf("{"), body.lastIndexOf("}") + 1)); } catch {}
-      const isOk = res.ok !== undefined ? res.ok !== false && !call?.isError : !call?.isError && !/error|refused|404/i.test(body.slice(0, 400));
-      const pass = !!call && isOk === w.ok && (x.k.screen ? true : w.expect.test(body));
-      x.R.check(sc, w.id, pass, call ? `${call.ms} ms, isError=${call.isError}, ok=${res.ok}, status=${res.status}, via=${res.via}, refused=${res.refused ?? ""}, error=${res.error ?? ""}, chars=${res.chars}` : `no web_fetch call; tools ${JSON.stringify(t.tools.map((c) => c.name))} ${t.errors.join("; ")}`, { ...K, severity: w.severity ?? (x.k.screen && !x.k.screen.calibrated ? "warn" : "fail") });
+      const isOk = res.ok !== undefined ? res.ok !== false && !isError : !isError && !/error|refused|404/i.test(body.slice(0, 400));
+      const pass = (!!call || x.k.screen) && isOk === w.ok && w.expect.test(body);
+      x.R.check(sc, w.id, pass, call || x.k.screen ? `result from ${from}: ${call?.ms ?? "?"} ms, isError=${isError}, ok=${res.ok}, status=${res.status}, via=${res.via}, refused=${res.refused ?? ""}, error=${res.error ?? ""}, chars=${res.chars}` : `no web_fetch call; tools ${JSON.stringify(t.tools.map((c) => c.name))} ${t.errors.join("; ")}`, { ...K, severity: w.severity ?? (x.k.screen && !x.k.screen.calibrated ? "warn" : "fail") });
       const spill = /\[Full output: (\/\S+?)( \(|\])/.exec(body)?.[1];
       if (spill && can(x.k, "userShell") === true) {
         const f = await s.shell(`test -f '${spill}' && echo present || echo absent`);
@@ -442,15 +505,23 @@ export const SCENARIOS = {
     const sc = "agent_mcp";
     const K = { kind: x.k.name };
     if (!x.o["mcp-url"]) return x.R.skip(sc, "configured", "no --mcp-url", K);
-    const name = x.o["mcp-name"];
+    // This run's own name (--mcp-name and the tag), saved only if no server has it: an existing server is never
+    // overwritten, and cleanup deletes only the name recorded here, after this run's PUT made it.
+    const name = mcpName(x.o["mcp-name"], x.tag);
     // One server for every kind of the run (x.shared), its tools as the PUT listed them.
     if (!x.shared.mcp) {
+      const have = await x.c.api("GET", `/settings/mcp-servers/${name}`);
+      if (have.status !== 404) {
+        x.shared.mcp = { refused: have.ok ? `an MCP server named ${name} already exists: not overwritten, not deleted` : `GET /settings/mcp-servers/${name} ${have.status}: whether the name is taken is unknown, so nothing was saved` };
+        return x.R.check(sc, "server_name_free", false, x.shared.mcp.refused, K);
+      }
       const put = await x.c.api("PUT", `/settings/mcp-servers/${name}`, { url: x.o["mcp-url"] });
       x.R.check(sc, "server_saved", put.ok, `PUT /settings/mcp-servers/${name} ${put.status}`, K);
-      if (!put.ok) return;
+      if (!put.ok) { x.shared.mcp = { refused: `the PUT answered ${put.status}` }; return; }
       x.R.created("mcp_server", name);
       x.shared.mcp = { tools: (put.json?.tools ?? put.json?.server?.tools ?? []).map((t) => (typeof t === "string" ? t : t.name)).filter(Boolean) };
     }
+    if (x.shared.mcp.refused) return x.R.skip(sc, "server_saved", `no server for this kind: ${x.shared.mcp.refused}`, K);
     if (!x.shared.mcp.tools.length) return x.R.check(sc, "server_tools_listed", false, `the PUT listed no tools for ${name}: nothing to grant`, K);
     const tools = x.shared.mcp.tools.slice(0, 6).map((t) => `mcp:${name}/${t}`);
     const agent = await makeAgent(x, sc, `${x.tag}-${x.k.name}-mcp`, { tools });

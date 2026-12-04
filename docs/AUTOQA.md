@@ -435,13 +435,16 @@ What it checks for each kind, on the kind's own wire:
   - **join**: a second viewer on the same session.
   - **reattach**.
   - **prompt**: time to first token and turn time.
-  - **tools**: read, write, edit and bash through the model, each timed.
+  - **tools**: read, write, edit and bash through the model, each timed. The answers must hold the file's token, and
+    the edited file is read back through the person's shell.
   - **stream** and **bigOutput**.
   - **abort**: the ack, the turn ending, and the sandbox process gone.
-  - **webFetch**: six cases, including private hosts and spill files.
+  - **webFetch**: six cases, including private hosts and spill files. On Claude Code and agy, whose screen shows only
+    the call's heading, each case is judged by the result the server journaled, and is a SKIP without one.
   - **webSearch**.
   - **paneTools**: the offered tools and MCP servers, and the push refusal.
-  - **agentMcp**: an agent's MCP server reaches its pane.
+  - **agentMcp**: an agent's MCP server reaches its pane. The server is saved under a name of the run's own, never
+    over an existing one.
   - **idle**, with `--idle-wait-s`: with every session closed, the pane parks, lets its claim go and holds no sandbox.
   - **stop**.
   - **tui**: the real CLI in tmux. Cold draw, a prompt, Esc, a resize, a second terminal, leave, `--run`.
@@ -456,7 +459,7 @@ session events (hello `events: true`), and the answer's text from the screen. Wi
 reads all of it from the screen, through markers calibrated on Claude Code 2.1.286 and agy 1.5.14.
 
 Cleanup cancels every pane run first: an agent's DELETE is refused while any of its runs is live. Then it removes the
-agents, their Archil disks and the MCP servers. It also checks the server's own sandbox cleanup. A run's sandbox still
+agents, their Archil disks and the MCP servers. Anything it can't remove is a failed check, so the run exits 1. It also checks the server's own sandbox cleanup. A run's sandbox still
 listed `--janitor-wait-s` after the last cancel was answered is `archil/server_cleaned_up`. That is a FAIL on the
 computers provider, which releases a run's sandbox when the run ends, and a WARN on an earlier pane server, which never
 deleted them. Provider sandboxes are matched by the run ids the harness made. The harness then deletes the leftovers
