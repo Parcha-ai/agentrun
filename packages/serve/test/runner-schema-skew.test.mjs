@@ -346,7 +346,7 @@ test("the runner floor (0037) is breaking for runners and changes no table: this
   const all = migrationsIn();
   const floor = all.find((m) => m.version === 37);
   assert.deepEqual([floor?.name, floor?.breaking], ["runner_floor", true], "0037_runner_floor.sql, -- runners: breaking");
-  assert.deepEqual(all.filter((m) => m.version === 36 || m.version === 37).map((m) => m.version), [36, 37], "0036 then 0037, in order");
+  assert.deepEqual(all.slice(35, 37).map((m) => m.version), [36, 37], "0036 then 0037, in order");
   const statements = floor.sql.replace(/--.*$/gm, "").split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
   assert.deepEqual(statements, ["UPDATE store_meta SET schema_version = 37 WHERE singleton = 1"], "no statement but the version store_meta keeps, as every migration sets it");
   const state = { version: 37, runnerFloor: floorAt(37) };
@@ -356,21 +356,33 @@ test("the runner floor (0037) is breaking for runners and changes no table: this
   assert.equal(runnerOn(state, 37), "opens", "this build's runner opens it");
 });
 
-// The panes' tables (0038, EXPERIMENTAL) are breaking for runners: a runner of the build before them reads a pane run's
-// launch without its `pane` and would run it as an ordinary run, so the floor rises to 38 and that runner stops claiming.
-// Their `cli` check admits the four CLIs a pane is built for in one migration, so a later pane needs none of its own.
-test("the panes' migration (0038) is breaking for runners: the floor rises to 38, a runner that knows only 37 is refused, and its CLI check admits codex, pi, claude and agy", () => {
+test("the conversation opener column (0038) is additive: the floor at 38 stays 37, and a runner that knows 38, or only 37, opens it", () => {
   const all = migrationsIn();
-  const panes = all.find((m) => m.version === 38);
-  assert.deepEqual([panes?.name, panes?.breaking], ["agent_panes", true], "0038_agent_panes.sql says \"-- runners: breaking\" in its leading comment");
+  const opener = all.find((m) => m.version === 38);
+  assert.deepEqual([opener?.name, opener?.breaking], ["trigger_conversation_opener", false], "0038_trigger_conversation_opener.sql, additive");
+  const state = { version: 38, runnerFloor: floorAt(38) };
+  assert.equal(state.runnerFloor, 37);
+  assert.equal(runnerOn(state, 36), "refused", "a runner of a build before the floor");
+  assert.equal(runnerOn(state, 37), "opens", "a runner that knows 37 opens it: it reads no conversation");
+  assert.equal(runnerOn(state, 38), "opens", "a runner that knows 38 opens it");
+});
+
+// The panes' tables (0039, EXPERIMENTAL) are breaking for runners: a runner of the build before them reads a pane run's
+// launch without its `pane` and would run it as an ordinary run, so the floor rises to 39 and that runner stops claiming.
+// Their `cli` check admits the four CLIs a pane is built for in one migration, so a later pane needs none of its own.
+test("the panes' migration (0039) is breaking for runners: the floor rises to 39, a runner that knows only 38 is refused, and its CLI check admits codex, pi, claude and agy", () => {
+  const all = migrationsIn();
+  const panes = all.find((m) => m.version === 39);
+  assert.deepEqual([panes?.name, panes?.breaking], ["agent_panes", true], "0039_agent_panes.sql says \"-- runners: breaking\" in its leading comment");
   assert.equal(all.filter((m) => m.version === 37).length, 1, "one 0037, the runner floor");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [37, 38], "0037 then 0038, in order");
+  assert.equal(all.filter((m) => m.version === 38).length, 1, "one 0038, the conversation opener");
+  assert.deepEqual(all.slice(-2).map((m) => m.version), [38, 39], "0038 then 0039, in order");
   assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_attaches[\s\S]*CHECK \(cli IN \('codex', 'pi', 'claude', 'agy'\)\)/);
   assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_panes/);
-  const state = { version: 38, runnerFloor: floorAt(38) };
-  assert.equal(state.runnerFloor, 38);
-  assert.equal(runnerOn(state, 37), "refused", "a runner of the build before the panes, which would run a pane run as an ordinary one");
-  assert.equal(runnerOn(state, 38), "opens", "this build's runner");
+  const state = { version: 39, runnerFloor: floorAt(39) };
+  assert.equal(state.runnerFloor, 39);
+  assert.equal(runnerOn(state, 38), "refused", "a runner of the build before the panes, which would run a pane run as an ordinary one");
+  assert.equal(runnerOn(state, 39), "opens", "this build's runner");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

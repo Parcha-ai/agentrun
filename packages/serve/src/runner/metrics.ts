@@ -8,9 +8,10 @@
 // passes its decisions. `effort` is the level the run ran at and `model`, on a harness other than pi, the model its
 // revision named — both as storedMetrics added them, resolved by the caller from the run's launch and harness.
 import { type DecisionLike, type EntryLike, runMetricsWithDecisions, type RunMetrics, timelineOf } from "../timeline/index.js";
-import { billedToPlan, costOfParts, type CostParts, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { billedToPlan, costOfParts, type CostParts, type RateOf, ratedRecords, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
+import { servedProviderOfHost } from "../model-charger.js";
 import { anthropicModelId } from "../provider.js";
 import { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } from "./workflow-first.js";
 
@@ -307,14 +308,16 @@ export function costIsBooked(entries: readonly EntryLike[], cli: boolean): boole
 
 /** What the run has spent and holds as its cap reads it (the kernel's sessionSpendOf over every session's records: a
  *  request still out at its hold and bound), for a run whose cost is its booking: the figure a gate holds it to (the
- *  runs list says bookedListSpend). Null when one session's is unknown, never 0 for it. */
-export function bookedCapSpend(entries: readonly EntryLike[]): number | null {
+ *  runs list says bookedListSpend). Null when one session's is unknown, never 0 for it. On a run with rates (`rateOf`,
+ *  its limits' rateOfLimits), the host's dollars: each session's records at their providers' rates (the kernel's
+ *  ratedRecords), as its cap reads them. */
+export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf): number | null {
   let spent = 0;
   // Every conversation that holds booking records, keyed or not, as bookedSpend reads them.
   const booking = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn).map((e) => Number(e.conversationId)));
   for (const conversation of booking) {
     const records = entries.filter((e) => Number(e.conversationId) === conversation && e.kind !== KINDS.sessionKey).map((e) => ({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] }));
-    const read = sessionSpendOf(records).spentUsd;
+    const read = sessionSpendOf(rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records).spentUsd;
     if (read === null) return null;
     spent += read;
   }
