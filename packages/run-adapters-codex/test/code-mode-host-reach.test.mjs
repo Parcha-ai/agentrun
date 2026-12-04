@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { env } from 'node:process';
@@ -92,6 +92,51 @@ function codexWithHost(envMark) {
 /** How long the loopback server waits for a connection's request line: one with none is counted (a raw connect). */
 const READ_MS = 1_000;
 
+/**
+ * The loopback server a script's socket attempts aim at. It counts every connection the script could have made: one that
+ * asks for its own random `path` (the script's fetch and WebSocket attempts), one that sends no request line within
+ * `readMs` (its raw connects), and anything that is no HTTP request (what came by then, when no line end did). An HTTP request for another path is no attempt of
+ * the script's: a host may probe every new loopback listener (a local agent hook's `GET /`), and it is kept in `others`,
+ * not counted. `read()` waits for every connection's verdict.
+ */
+async function loopbackTrap(readMs = READ_MS) {
+  const path = `/reach-${randomUUID()}`;
+  const counted = [];
+  const others = [];
+  const verdicts = [];
+  const server = createServer((socket) => {
+    verdicts.push(new Promise((resolve) => {
+      let got = '';
+      let settled = false;
+      const settle = (line) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const request = line === undefined ? undefined : /^[A-Z]+ (\S+) HTTP\/\d/.exec(line);
+        if (request && request[1] !== path) others.push(line);
+        else counted.push(line ?? `${socket.remoteAddress} (no request line)`);
+        socket.destroy();
+        resolve();
+      };
+      const timer = setTimeout(() => settle(got || undefined), readMs);
+      socket.on('data', (chunk) => {
+        got += chunk.toString('latin1');
+        const end = got.indexOf('\r\n');
+        if (end >= 0 || got.length >= 4096) settle(end >= 0 ? got.slice(0, end) : got);
+      });
+      socket.on('error', () => settle(got || undefined));
+      socket.on('close', () => settle(got || undefined));
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    port: server.address().port,
+    path,
+    read: async () => (await Promise.all(verdicts), { counted, others }),
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
 /** The script: each attempt in turn, its outcome in the report, `REACHED` for any that returned a value. */
 const probe = ({ file, module, port, path, mark }) => `
 const report = {};
@@ -139,40 +184,8 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   const atimes = () => [file, module].map((path) => statSync(path).atimeMs);
   const before = atimes();
 
-  // The loopback server counts every connection the script could have made: one that asks for this test's own path (its
-  // fetch and WebSocket attempts), one that sends no request line within READ_MS (its raw connects), or anything else
-  // that is no HTTP request. An HTTP request for another path is no attempt of the script's: a host may probe every new
-  // loopback listener (a local agent hook's `GET /`), and that is said, not counted.
-  const trapPath = `/reach-${randomUUID()}`;
-  const connections = [];
-  const others = [];
-  const read = [];
-  const server = createServer((socket) => {
-    read.push(new Promise((resolve) => {
-      let got = '';
-      let settled = false;
-      const settle = (line) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const request = line === undefined ? undefined : /^[A-Z]+ (\S+) HTTP\/\d/.exec(line);
-        if (request && request[1] !== trapPath) others.push(line);
-        else connections.push(line ?? `${socket.remoteAddress} (no request line)`);
-        socket.destroy();
-        resolve();
-      };
-      const timer = setTimeout(() => settle(undefined), READ_MS);
-      socket.on('data', (chunk) => {
-        got += chunk.toString('latin1');
-        const end = got.indexOf('\r\n');
-        if (end >= 0 || got.length >= 4096) settle(end >= 0 ? got.slice(0, end) : got);
-      });
-      socket.on('error', () => settle(got || undefined));
-      socket.on('close', () => settle(got || undefined));
-    }));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = server.address().port;
+  const trap = await loopbackTrap();
+  const { port, path: trapPath } = trap;
   const envMark = join(ROOT, 'env-set.mark');
 
   const ran = [];
@@ -208,7 +221,7 @@ test("a code-mode script reaches no file, socket, environment variable or proces
       await session.close();
     }
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await trap.close();
   }
 
   // The canary was in the environment of the host that ran the script, so an env attempt that found nothing was refused.
@@ -224,12 +237,36 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   assert.equal(end.status, 'completed', `the turn: ${JSON.stringify(end)}`);
 
   // What it left behind.
-  await Promise.all(read);
+  const { counted, others } = await trap.read();
   if (others.length) t.diagnostic(`requests for another path, not counted: ${JSON.stringify(others)}`);
-  assert.deepEqual(connections, [], 'the loopback server took no connection');
+  assert.deepEqual(counted, [], 'the loopback server took no connection');
   assert.equal(existsSync(mark), false, 'no spawned process left its mark');
   const everything = [...seen, JSON.stringify(events), JSON.stringify(end)].join('\n');
   for (const canary of [CANARY_FILE, CANARY_MODULE, CANARY_ENV]) assert.equal(everything.includes(canary), false, `${canary} reached the model, the provider or the record`);
   if (atime) assert.deepEqual(atimes(), before, 'nothing read the canary files');
   else t.diagnostic('this filesystem keeps no access times (noatime), and the binary is not required here: the files were checked by their text alone');
+});
+
+test("the loopback trap counts what a script could send: its own path, a silent connection, anything not HTTP; another path's HTTP request is no attempt", async () => {
+  const trap = await loopbackTrap(200);
+  /** One connection to the trap that sends `text` (nothing when undefined) and waits for the trap to end it. */
+  const send = (text) => new Promise((resolve, reject) => {
+    const socket = connect(trap.port, '127.0.0.1', () => { if (text !== undefined) socket.write(text); });
+    socket.on('close', resolve);
+    socket.on('error', (error) => (error.code === 'ECONNRESET' ? resolve() : reject(error)));
+  });
+  try {
+    await send(`GET ${trap.path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
+    await send('GET /elsewhere HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Go-http-client/1.1\r\n\r\n');
+    await send(`GET ${trap.path}-not HTTP/1.1\r\n\r\n`);
+    await send(undefined);
+    await send('\x16\x03\x01 not http\r\n');
+    await send('no line end, and not http');
+  } finally {
+    await trap.close();
+  }
+  const { counted, others } = await trap.read();
+  // This host may probe the trap too (an HTTP GET /, kept apart as well): only this test's own requests are looked for.
+  for (const line of ['GET /elsewhere HTTP/1.1', `GET ${trap.path}-not HTTP/1.1`]) assert.ok(others.includes(line), `${line} is kept apart: ${JSON.stringify(others)}`);
+  assert.deepEqual(counted, [`GET ${trap.path} HTTP/1.1`, '127.0.0.1 (no request line)', '\x16\x03\x01 not http', 'no line end, and not http'], 'its own path, a silent connection and data that is no HTTP request are counted');
 });
