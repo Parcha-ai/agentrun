@@ -6,8 +6,9 @@
 //  - the turn's `POST /v1beta/models/<model>:streamGenerateContent?alt=sse`, <model> the wire id of the model the session
 //    set (`gemini-4-neon` for agy's `gemini-4-neon-high`), its body `contents`, `systemInstruction`, `generationConfig`
 //    and `tools` holding `functionDeclarations` alone;
-//  - a side call with no tools on `gemini-3.1-flash-lite-preview` (a title), sent here on the session's own model
-//    (ProxyRoute.upstreamPath), so nothing reaches a model the session does not run;
+//  - a call with no tools on `gemini-3.1-flash-lite-preview` (its title), whatever model the session runs: not in the
+//    table, so refused (403) and never paid for. agy ends its turns as before and asks it at most twice more;
+//  - past its context limit, a compaction on the session's own model with its tools (a turn's request);
 //  - for its own `search_web` tool, a call offering Google's hosted `googleSearch`: refused (a hosted tool), as is any
 //    other tool that is not a function declaration.
 // agy offers its model its own tools beside ours (read_file, run_command, write_file, ...), and has no setting that turns
@@ -35,7 +36,8 @@ import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startMod
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
-/** The model agy 1.5.14 sends its side calls (a session's title) on, whatever model the session runs. */
+/** The model agy 1.5.14 asks a session's title on, whatever model the session runs. No route holds it: the title is
+ *  refused (403), so a run pays for no title. */
 export const AGY_SIDE_MODEL = "gemini-3.1-flash-lite-preview";
 
 /** The keys a generateContent request may carry: the API's own client-side ones. `cachedContent` (a cache the provider
@@ -52,8 +54,8 @@ const RESPONSE_PART_KEYS: ReadonlySet<string> = new Set(["inlineData"]);
 const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"]);
 /** The thinking levels a request leaves with: the ones a gateway answers on Gemini 4 natively, with the usage it billed.
  *  On a thinking budget, or at MINIMAL, it answers by a translation that reports every token count as 0 (measured on
- *  `gemini-4-neon`), so a request asking either goes at LOW: agy asks a budget on its title call and MINIMAL on the call
- *  that rates a command. */
+ *  `gemini-4-neon`), so a request asking either goes at LOW: agy asks a budget on its title call (refused, on its own
+ *  model) and MINIMAL on the call that rates a command. */
 const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 /** The tokens a request keeps for its answer when its output is limited. */
 const ANSWER_TOKENS_LEAST = 1024;
@@ -67,18 +69,13 @@ export const AGY_OUTPUT_SHARE = { inFlight: 2, least: 32_768, most: 65_535 } as 
 const streamPath = (model: string): string => `/v1beta/models/${model}:streamGenerateContent`;
 const wholePath = (model: string): string => `/v1beta/models/${model}:generateContent`;
 
-/** The routes: the session's model, streamed (`alt=sse`) or whole, and agy's side model sent on the session's. Nothing
- *  else: no model list, no token count, no file or cache API. */
+/** The routes: the session's model, streamed (`alt=sse`) or whole. Nothing else: not agy's title model
+ *  (AGY_SIDE_MODEL), no model list, no token count, no file or cache API. */
 export function geminiRoutes(model: string): readonly ProxyRoute[] {
-  const routes: ProxyRoute[] = [
+  return Object.freeze([
     { method: "POST", path: streamPath(model), query: ["alt=sse"] },
     { method: "POST", path: wholePath(model) },
-  ];
-  if (model !== AGY_SIDE_MODEL) {
-    routes.push({ method: "POST", path: streamPath(AGY_SIDE_MODEL), query: ["alt=sse"], upstreamPath: streamPath(model) });
-    routes.push({ method: "POST", path: wholePath(AGY_SIDE_MODEL), upstreamPath: wholePath(model) });
-  }
-  return Object.freeze(routes);
+  ]);
 }
 
 export interface GeminiPolicyOptions {
@@ -407,7 +404,7 @@ function addNote(body: Record<string, unknown>, text: string): Record<string, un
  *  LiteLLM (1.106.12, the gateway's) holds each request's worst case against its key before the request runs, its input
  *  counted from `messages`, `prompt` or `input` alone. A native Gemini body has none of them (`contents`), so it holds the
  *  model's whole context window as input: 1,048,576 tokens, $3.46 on gemini-4-neon, more than a run key's budget, which
- *  the hold then takes whole, so agy's next request, or its side call beside the turn, is refused (`budget_exceeded`).
+ *  the hold then takes whole, so agy's next request, or a call beside the turn, is refused (`budget_exceeded`).
  *  The gateway builds Gemini's request from the API's own fields and drops `input`: Gemini reads, and bills, the request
  *  as it was. */
 export function gatewayInputOf(body: Record<string, unknown>): string {
@@ -431,8 +428,8 @@ export function gatewayInputOf(body: Record<string, unknown>): string {
 
 /** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
  *  No retry mends it while the run's requests hold the key, and agy would write the error up as its answer. Only on the
- *  turn's own request: a side call (a title) refused beside a turn whose hold took most of the key goes to agy as it came,
- *  and agy finishes its turn without it; a key that is spent ends the run on the turn's next request. */
+ *  turn's own request: a side call (one with no tools) refused beside a turn whose hold took most of the key goes to agy
+ *  as it came; a key that is spent ends the run on the turn's next request. */
 export function gatewayFinal(status: number, text: string, request: { answering: boolean } = { answering: true }): { message: string; code: string } | undefined {
   if (!request.answering) return undefined;
   if (status < 400 || status >= 500) return undefined;
@@ -455,7 +452,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
     apply: (body) => applyGemini(body, options),
     // The turn's own request offers tools (ours, after apply; with none of ours left, function calling turned off); a
-    // side call (a title) offers none and sets no toolConfig.
+    // side call (its command rating) offers none and sets no toolConfig.
     answers: (body) => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined,
     // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
     // (Gemini documents none of its own).

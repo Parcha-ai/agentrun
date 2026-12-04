@@ -228,8 +228,12 @@ export type ToolEntry = {
   needs: readonly string[];
   /** Variables of which it needs any one, by name: all missing, each is named, and the words say "or". */
   needsOneOf?: readonly string[];
-  /** Whether a workflow's model node may name it. */
+  /** Whether a workflow's model node may name it: the runner binds it for the node through the run's ToolHost alone
+   *  (runner/workflow-spec.ts). */
   nodes: boolean;
+  /** Bound from the run's workspace (a file or shell tool) or its computer (the browser), never through a ToolHost alone:
+   *  no workflow model node takes it yet, and one naming it is refused in the claim's reason (nodeToolUnbound). */
+  workspaceOrComputer?: true;
   /** What the name stands for, bound in the run's process once. */
   bind(host: ToolHost): Promise<ToolBinding>;
   /** What a workflow's `call` node `via: "tool"` naming it runs: its interpolated `args` in, the value its `out` schema
@@ -285,11 +289,13 @@ const webFetchEntry = (name: string): ToolEntry => ({
 });
 
 /** A file or shell tool: listed here for its words and its rules, bound by the run's workspace registry
- *  (workspace/run-tools.ts), never by this table. */
+ *  (workspace/run-tools.ts), never by this table. No workflow model node takes one: the workflow loop claims no
+ *  workspace, so the runner binds none for a node. */
 const fileTool = (summary: string, sandboxOnly = false): ToolEntry => ({
   summary,
   needs: [],
-  nodes: !sandboxOnly,
+  nodes: false,
+  workspaceOrComputer: true,
   ...(sandboxOnly ? { sandboxOnly: true as const } : {}),
   bind: async () => ({ tools: [], extensions: [] }),
 });
@@ -519,6 +525,7 @@ const browserTool: ToolEntry = {
   // (its reconcile, its release and drain, its live view hang off that run's lifecycle). A node naming it is refused when
   // its definition is saved (runnable.ts), never accepted and then failed at its run.
   nodes: false,
+  workspaceOrComputer: true,
   // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
   bind: async (host) => {
@@ -960,9 +967,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   ),
 });
 
-/** Every name a revision may name, those a workflow's model node may, and those a workflow's call node may run. */
+/** Every name a revision may name, those a workflow's model node may (the one set a save, capabilities' node_tools and
+ *  the runner's claim read), and those a workflow's call node may run. */
 export const BOUND_TOOLS: readonly string[] = Object.keys(TOOLS).filter((name) => !TOOLS[name]!.callOnly);
 export const NODE_TOOLS: readonly string[] = BOUND_TOOLS.filter((name) => TOOLS[name]!.nodes);
+/** Why a workflow's model node does not take `tool`, one bound from the run's workspace or computer
+ *  (ToolEntry.workspaceOrComputer): the reason a save refuses it in (runnable.ts) and a claim (runner/workflow-spec.ts
+ *  nodeToolUnboundText). */
+export const nodeToolUnbound = (tool: string): string => `A workflow's model node names ${tool}, which the runner does not bind for a model node yet (it needs the run's workspace or computer)`;
 export const CALL_TOOLS: readonly string[] = Object.keys(TOOLS).filter((name) => TOOLS[name]!.effect !== undefined);
 /** Whether `name` is one of `allowed`. */
 export const allows = (allowed: readonly string[], name: string): boolean => allowed.includes(name);

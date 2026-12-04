@@ -308,8 +308,10 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
     setBase(unchanged ? (({ tool_settings: _saved, ...rest }) => rest)(sent) : sent);
     if (unchanged) setF(({ tool_settings: _saved, ...rest }) => rest);
   };
-  // A save under way holds nothing: a new agent's save opens its page itself.
-  const guard = useUnsavedChangesGuard(!saving && dirty);
+  // A save under way still holds, even when the form reads as saved again (a change undone after Save, which the save
+  // still carries): one that fails has only this form to say so. A new agent's save that lands lets go of the hold before
+  // it opens the agent's page (AgentsPage).
+  const guard = useUnsavedChangesGuard(dirty || saving);
   // The model a definition that names none runs on, for this harness (the server's default for it).
   const fallback = harnessDefault(f.harness ?? "pi", caps.harnesses);
   // A server signed in to a ChatGPT plan (a harness offers its models): the cap says it counts dollars, which the plan's
@@ -621,7 +623,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
         {problem?.kind === "other" && <p className="w-full text-right font-mono text-small text-destructive-text" role="alert">{problem.message}</p>}
       </footer>
       <ConfirmDialog open={guard.asking} title="Leave without saving?" confirm="Leave" cancel="Stay" onConfirm={guard.leave} onCancel={guard.stay}>
-        {creating ? "This new agent is not saved yet." : "Your changes to this agent are not saved."} Leave drops them; Stay keeps them here.
+        {saving ? (creating ? "This new agent is being created. If it fails, Leave drops it; Stay keeps it here." : "A save is on its way. Leave drops any change it does not carry, and every change if it fails; Stay keeps them here.") : `${creating ? "This new agent is not saved yet." : "Your changes to this agent are not saved."} Leave drops them; Stay keeps them here.`}
       </ConfirmDialog>
     </div>
   );
