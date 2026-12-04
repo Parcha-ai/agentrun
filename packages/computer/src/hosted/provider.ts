@@ -1266,7 +1266,7 @@ export class HostedProvider implements ComputerProvider {
 			const find = bake.find.bind(bake);
 			const found = await this.#call(`the lookup of the baked image ${name}`, (ctx) => find(name, ctx), this.#timeouts.createMs);
 			if (!found.ok) throw new BakeFailed(found.error);
-			if (found.value !== undefined && !refused(key, found.value.image)) return found.value;
+			if (found.value !== undefined && !refused(key, found.value)) return found.value;
 		}
 		const { build, snapshot: snapshotOf } = bake;
 		if (this.#built !== undefined && build !== undefined) {
@@ -1275,8 +1275,9 @@ export class HostedProvider implements ComputerProvider {
 			const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
 			const made = await this.#call(`the build of the baked image ${name}`, (ctx) => build.call(bake, { name, image, daemon: bytes, sha256, entrypoint }, ctx), BAKE_BUILD_MS);
 			if (!made.ok) throw new BakeFailed(made.error);
-			// One this process refused, answered again (its delete failed): never started from, and no build over it here.
-			if (refused(key, made.value.image)) throw new BakeFailed({ code: "refused", message: `the build of ${name} answered ${made.value.image}, an image whose daemon was refused here, so creates install the daemon` });
+			// The build this process refused, answered again (its delete failed): never started from, and no build over it
+			// here. A new build under the same name has an id of its own (BakedImage.build), and is taken.
+			if (refused(key, made.value)) throw new BakeFailed({ code: "refused", message: `the build of ${name} answered ${made.value.image}${made.value.build === undefined ? "" : ` (build ${made.value.build})`}, a build whose daemon was refused here, so creates install the daemon` });
 			return made.value;
 		}
 		if (snapshotOf === undefined) throw new BakeFailed({ code: "unsupported", message: `${this.#label} makes no image of a machine` });

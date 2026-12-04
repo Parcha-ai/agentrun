@@ -213,14 +213,15 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 			if (!posted.ok && posted.error.code !== "exists") throw new HostError(posted.error.code, posted.error.message);
 			const id = await untilActive(name, until, ctx.signal);
 			await keepPool({ id, name }, ctx.signal);
-			return { image: name };
+			// Its snapshot id is this build's alone: a new build under the name is another (BakedImage.build).
+			return { image: name, build: id };
 		},
 		async find(name: string, ctx: HostCall): Promise<BakedImage | undefined> {
 			const found = await read(name, ctx.signal);
 			if (found === undefined) return undefined;
 			if (found.state === "active") {
 				await keepPool({ id: found.id as string, name }, ctx.signal);
-				return { image: name };
+				return { image: name, build: found.id as string };
 			}
 			if (found.state === "inactive") orThrow(await rest.json("POST", snapshotUrl(found.id as string, "/activate"), {}, ctx.signal));
 			// One a build left failed is deleted, so the next bake of the name builds it.

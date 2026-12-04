@@ -32,6 +32,8 @@ export type Baked = { ok: true; image: string } | { ok: false; error: Pick<Compu
 /** What a key holds: the image made, the bake in flight, or the last failure. */
 interface Entry {
 	image?: string;
+	/** The vendor's id of the image's build (BakedImage.build), where it has one. */
+	build?: string;
 	/** When the vendor drops the image, in ms since the epoch: none, never. */
 	expiresAt?: number;
 	making?: Promise<Baked>;
@@ -63,8 +65,8 @@ export function bakeOnce(key: string, make: () => Promise<BakedImage>, failed: (
 	if (entry.making !== undefined) return entry.making;
 	if (entry.failure !== undefined && entry.failedAt !== undefined && Date.now() - entry.failedAt < BAKE_RETRY_MS) return Promise.resolve({ ok: false, error: entry.failure });
 	const making = make().then(
-		({ image: made, expiresAt }): Baked => {
-			BAKES.set(key, { image: made, ...(expiresAt === undefined ? {} : { expiresAt: expiresAt.getTime() }) });
+		({ image: made, build, expiresAt }): Baked => {
+			BAKES.set(key, { image: made, ...(build === undefined ? {} : { build }), ...(expiresAt === undefined ? {} : { expiresAt: expiresAt.getTime() }) });
 			return { ok: true, image: made };
 		},
 		(error: unknown): Baked => {
@@ -83,20 +85,26 @@ export function evict(key: string, image: string): void {
 	if (BAKES.get(key)?.image === image) BAKES.delete(key);
 }
 
-/** The images refused for the daemon they hold (refuse), each with its key: a set of `key image` lines. */
+/**
+ * The builds refused for the daemon they hold (refuse), each with its key: a set of `key image build` lines, the build
+ * `*` (every build of the image) where the vendor gave the image no build id.
+ */
 const REFUSED = new Set<string>();
 
 /**
- * The key's image refused for the daemon it holds: evicted, and remembered for this process whether or not the vendor's
- * copy was deleted, so a find that answers it again is never taken (refused), and the next bake makes a new build.
+ * The key's image refused for the daemon it holds: evicted, and its build remembered for this process whether or not
+ * the vendor's copy was deleted, so a find or a build that answers that build again is never taken (refused), while a
+ * new build under the same ref (Daytona builds under one name) is.
  */
 export function refuse(key: string, image: string): void {
+	const entry = BAKES.get(key);
+	const build = entry?.image === image ? entry.build : undefined;
 	evict(key, image);
-	REFUSED.add(`${key} ${image}`);
+	REFUSED.add(`${key} ${image} ${build ?? "*"}`);
 }
 
-/** Whether image was refused for key in this process (refuse). */
-export const refused = (key: string, image: string): boolean => REFUSED.has(`${key} ${image}`);
+/** Whether baked, as a find or a build answered it, is a build refused for key in this process (refuse). */
+export const refused = (key: string, { image, build }: BakedImage): boolean => REFUSED.has(`${key} ${image} *`) || (build !== undefined && REFUSED.has(`${key} ${image} ${build}`));
 
 /**
  * How long an old daemon build's image is kept past its last use (or its making, where the vendor reports no use) where

@@ -173,9 +173,14 @@ export interface BakeBuild {
 	entrypoint: { path: string; script: string };
 }
 
-/** An image a bake made or found: its ref, as create takes it, and when the vendor drops it, if it does. */
+/**
+ * An image a bake made or found: its ref, as create takes it, and when the vendor drops it, if it does. build: the
+ * vendor's id of this one build, where a ref holds one build after another (Daytona's snapshot id, under a name a new
+ * build reuses), so a refusal is of that build alone.
+ */
 export interface BakedImage {
 	image: string;
+	build?: string;
 	expiresAt?: Date;
 }
 

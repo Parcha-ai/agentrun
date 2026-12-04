@@ -78,6 +78,8 @@ function recorder(routes = {}) {
 const provider = (fetch, options = {}) => new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: TIMEOUTS, pause: async () => {}, ...options });
 const base = (fields = {}) => ({ id: "snap-base", name: "agentrun-debian", imageName: DIGEST, state: "active", cpu: 2, gpu: 0, mem: 4, disk: 10, entrypoint: ["sleep", "infinity"], ...fields });
 const snapshot = (fields = {}) => ({ id: "snap-built", name: NAME, imageName: "", state: "active", cpu: 2, gpu: 0, mem: 4, disk: 10, ...fields });
+/** What a build or a find of the bake answers: its name, and the snapshot's id as this build's own (BakedImage.build). */
+const BUILT = { image: NAME, build: "snap-built" };
 /** A log stream that opens at once and sends nothing. */
 const opening = () => {
 	const listeners = {};
@@ -134,7 +136,7 @@ test("Daytona bakes on exec alone: a hook with build, find, images and forget, n
 test("a build: the base snapshot read, push access, one signed put of the context (the daemon and baked-start, root's, 0755), then POST /snapshots with a five-line Dockerfile FROM the base's digest, polled to active", async () => {
 	const { requests, fetch } = withPut(buildRoutes());
 	const built = await provider(fetch).host.bake.build(buildReq(), CALL);
-	assert.deepEqual(built, { image: NAME });
+	assert.deepEqual(built, BUILT);
 	const order = requests.map(({ method, host, path }) => `${method} ${host === "storage.daytona.test" ? "storage" : path}`);
 	assert.deepEqual(order.slice(0, 4), ["GET /api/snapshots/agentrun-debian", "GET /api/object-storage/push-access", "PUT storage", "POST /api/snapshots"]);
 	assert.ok(order.slice(4).every((one) => one === `GET /api/snapshots/${NAME}`), order.join(", "));
@@ -204,7 +206,7 @@ test("a build from a base that is not pinned to a digest, not active, or Daytona
 
 test("a build whose name Daytona holds (409) polls that snapshot; one whose build fails is deleted and throws vendor in Daytona's state", async () => {
 	const taken = withPut(buildRoutes({ post: { status: 409, body: { statusCode: 409, message: "Snapshot with name already exists" } } }));
-	assert.deepEqual(await provider(taken.fetch).host.bake.build(buildReq(), CALL), { image: NAME });
+	assert.deepEqual(await provider(taken.fetch).host.bake.build(buildReq(), CALL), BUILT);
 	const failed = withPut(buildRoutes({ states: ["building", "build_failed"] }));
 	const thrown = await provider(failed.fetch)
 		.host.bake.build(buildReq(), CALL)
@@ -219,7 +221,7 @@ test("a build whose name Daytona holds (409) polls that snapshot; one whose buil
 
 test("find: an active snapshot is the image; an inactive one is activated and none for now; a failed one deleted; none named, none", async () => {
 	const cases = [
-		[{ body: snapshot() }, { image: NAME }, []],
+		[{ body: snapshot() }, BUILT, []],
 		[{ body: snapshot({ state: "inactive" }) }, undefined, ["POST /api/snapshots/snap-built/activate"]],
 		[{ body: snapshot({ state: "error" }) }, undefined, ["DELETE /api/snapshots/snap-built"]],
 		[{ body: snapshot({ state: "build_failed" }) }, undefined, ["DELETE /api/snapshots/snap-built"]],
@@ -412,7 +414,7 @@ test("warmPool 0, the default: no pool call at all, in build, find or forget", a
 test("warmPool n: once the build is active, a pool of n on its snapshot's name in the provider's target; once, and after the snapshot read active", async () => {
 	const { requests, fetch } = withPut({ ...buildRoutes(), "GET /api/warm-pools": { body: OTHERS }, "POST /api/warm-pools": (request) => ({ body: { id: "pool-ours", ...request.body, currentSize: 0 } }) });
 	const notes = [];
-	assert.deepEqual(await provider(fetch, { target: "us", warmPool: 2, onNote: (note) => notes.push(note) }).host.bake.build(buildReq(), CALL), { image: NAME });
+	assert.deepEqual(await provider(fetch, { target: "us", warmPool: 2, onNote: (note) => notes.push(note) }).host.bake.build(buildReq(), CALL), BUILT);
 	assert.deepEqual(poolCalls(requests), ["GET /api/warm-pools", `POST /api/warm-pools ${JSON.stringify({ snapshot: NAME, pool: 2, target: "us" })}`]);
 	const order = requests.map(({ method, path }) => `${method} ${path}`);
 	assert.ok(order.indexOf("GET /api/warm-pools") > order.lastIndexOf(`GET /api/snapshots/${NAME}`), `after the build read active: ${order.join(", ")}`);
@@ -452,7 +454,7 @@ test("find of an active bake keeps its pool at n: none is made, another size is 
 			"POST /api/warm-pools": (request) => ({ body: { id: "pool-ours", ...request.body } }),
 			"PATCH /api/warm-pools/pool-ours": (request) => ({ body: { ...ours[0], ...request.body } }),
 		});
-		assert.deepEqual(await provider(fetch, { target: "us", warmPool: "3" }).host.bake.find(NAME, CALL), { image: NAME });
+		assert.deepEqual(await provider(fetch, { target: "us", warmPool: "3" }).host.bake.find(NAME, CALL), BUILT);
 		assert.deepEqual(poolCalls(requests), ["GET /api/warm-pools", ...expected], JSON.stringify(ours));
 	}
 	const building = recorder({ [`GET /api/snapshots/${NAME}`]: { body: snapshot({ state: "building" }) }, "GET /api/warm-pools": { body: OTHERS } });
@@ -499,7 +501,7 @@ test("forget deletes the pools on exactly that snapshot's name, by id, before th
 test("a pool that cannot be made is a note, never the bake's failure: the build still answers its image", async () => {
 	const { fetch } = withPut({ ...buildRoutes(), "GET /api/warm-pools": { body: [] }, "POST /api/warm-pools": { status: 400, body: { statusCode: 400, message: "Warm pool quota exceeded" } } });
 	const notes = [];
-	assert.deepEqual(await provider(fetch, { target: "us", warmPool: 2, onNote: (note) => notes.push(note) }).host.bake.build(buildReq(), CALL), { image: NAME });
+	assert.deepEqual(await provider(fetch, { target: "us", warmPool: 2, onNote: (note) => notes.push(note) }).host.bake.build(buildReq(), CALL), BUILT);
 	assert.equal(notes.length, 1, JSON.stringify(notes));
 	assert.equal(notes[0].computer, NAME);
 	assert.match(notes[0].note, /warm pool of 2 .*Warm pool quota exceeded/);
