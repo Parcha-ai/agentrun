@@ -29,7 +29,7 @@ function gone(pid) {
 
 async function host(t, script, extra = {}) {
   const asks = [];
-  const h = await startPtyHost({ program: (ask) => (asks.push(ask), sh(typeof script === "function" ? script(ask) : script)), ...extra });
+  const h = await startPtyHost({ program: async (ask) => (asks.push(ask), sh(typeof script === "function" ? await script(ask) : script)), ...extra });
   t.after(() => h.stop());
   return { h, asks };
 }
@@ -223,4 +223,53 @@ test("what a new terminal's program is asked: `last` with none running goes on w
   await again.control("ready");
   assert.deepEqual(asks, [{ continue: true }, {}, { pick: true }, { resume: "conv-9" }], "a `last` with a terminal running attaches it, asking nothing");
   for (const v of [first, fresh, picker, named, again]) v.ws.close();
+});
+
+test("a text frame that is no JSON object (null, a number, a list) is ignored, and the viewer and its host go on", async (t) => {
+  const { h } = await host(t, "echo up; exec cat");
+  const v = await viewer(h);
+  await v.control("ready");
+  for (const frame of ["null", "7", "[]", '"hello"']) v.ws.send(frame);
+  v.say({ t: "ping", n: 1 });
+  assert.equal((await v.until((s) => s.controls.find((c) => c.t === "pong"), "the pong")).n, 1);
+  v.type("still\r");
+  await v.sees("still");
+});
+
+test("a socket's hello is taken once: more hellos while its terminal starts start nothing more", async (t) => {
+  const { h, asks } = await host(t, async () => (await new Promise((resolve) => setTimeout(resolve, 200)), "exec cat"));
+  const ws = new WebSocket(`ws://127.0.0.1:${h.port}`, { headers: { authorization: `Bearer ${h.token}` } });
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  for (let n = 0; n < 3; n++) ws.send(JSON.stringify({ t: "hello", v: PTY_WIRE, pty: "new", cols: 80, rows: 24 }));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(asks.length, 1, "one terminal asked for");
+  assert.equal(h.terminals().length, 1);
+});
+
+test("a terminal's id is its host's own: a host started after another never answers the first's ids", async (t) => {
+  const { h: first } = await host(t, "exec cat");
+  const a = await viewer(first);
+  const id = (await a.control("ready")).pty;
+  const { h: second } = await host(t, "exec cat");
+  const b = await viewer(second);
+  assert.notEqual((await b.control("ready")).pty, id, "the second host's first terminal has another id");
+  const c = await viewer(second, { pty: id });
+  assert.match((await c.control("error")).message, /no terminal/);
+});
+
+test("a stop while a terminal is starting ends that terminal too, when its start lands", async (t) => {
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const { h } = await host(t, async () => (await gate, "echo started; exec sleep 300"));
+  const ws = new WebSocket(`ws://127.0.0.1:${h.port}`, { headers: { authorization: `Bearer ${h.token}` } });
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  ws.send(JSON.stringify({ t: "hello", v: PTY_WIRE, pty: "new", cols: 80, rows: 24 }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const stopped = h.stop();
+  release();
+  await stopped;
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(h.terminals(), [], "no terminal outlives the stop");
 });

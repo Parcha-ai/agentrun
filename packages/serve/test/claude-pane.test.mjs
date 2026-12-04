@@ -7,6 +7,7 @@
 // model is a scripted Anthropic API on loopback, and the sandbox the stand-in whose process calls run on this machine over
 // a folder bound at /workspace. Nothing leaves this machine.
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,9 +18,9 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA } = await import("../dist/runner/claude-attach.js");
-const { claudeProjectFolder, claudeDriver, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
-const { boxCwdOf } = await import("../dist/runner/pane-sh.js");
+const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed } = await import("../dist/runner/claude-attach.js");
+const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf } = await import("../dist/runner/pane-drivers.js");
+const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
 const { CLAUDE_CLI, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 
@@ -58,8 +59,28 @@ test("a Claude Code pane: its CLI's words, its driver, its conversations' folder
   assert.equal(boxCwdOf("/srv/data/pane-workspace", "/srv/data/pane-workspace"), "/workspace");
   assert.equal(boxCwdOf("/srv/data/pane-workspace/src", "/srv/data/pane-workspace"), "/workspace/src");
   assert.equal(boxCwdOf("/elsewhere", "/srv/data/pane-workspace"), "/workspace");
+  assert.equal(RUNNER_CWD_ENV, PREFIX_CWD_ENV, "the prefix reads the working directory the pane sets");
+  assert.equal(PANE_SH, fileURLToPath(new URL("../dist/runner/pane-sh.js", import.meta.url)), "the prefix's program is the package's own dist/runner/pane-sh.js");
   assert.equal(linkScript("/workspace"), "");
   assert.match(linkScript("/srv/it's"), /ln -s \/workspace '\/srv\/it'\\''s'/);
+});
+
+test("a Claude pane of an agent with its own MCP server: the driver hands it on, the policy offers its granted tool, its settings allow it, and its MCP config names it on the pane's token", async (t) => {
+  const handle = { name: "agentrun", url: "http://127.0.0.1:4100/mcp", token: "pane-token", tokenEnv: "AGENTRUN_MCP_TOKEN", tools: ["web_search"], timeoutSec: 600, servers: [{ name: "calc", url: "http://127.0.0.1:4100/mcp/calc", tools: ["add"] }] };
+  const mcp = claudeMcpOf(handle);
+  assert.deepEqual(mcp.servers, handle.servers, "the driver hands the agent's servers on");
+  const offered = claudeOffered(["read"], "sandbox", mcp);
+  assert.ok(offered.includes("mcp__calc__add"), "the granted tool is offered");
+  assert.ok(offered.includes("mcp__agentrun__web_search") && offered.includes("mcp__sandbox__read"));
+  assert.ok(!claudeOffered(["read"], "sandbox", { ...mcp, servers: [] }).includes("mcp__calc__add"), "no server, no tool");
+  const config = claudeMcpConfig({ name: "sandbox", url: "http://127.0.0.1:4200/mcp", token: "sandbox-token" }, mcp);
+  assert.deepEqual(Object.keys(config.mcpServers), ["sandbox", "agentrun", "calc"]);
+  assert.deepEqual(config.mcpServers.calc, { type: "http", url: "http://127.0.0.1:4100/mcp/calc", headers: { Authorization: "Bearer pane-token" } });
+  const home = mkdtempSync(join(tmpdir(), "claude-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  await claudeHomeFiles(home, "/srv/data/pane-workspace", ["sandbox", "agentrun", "calc"]);
+  assert.ok(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).permissions.allow.includes("mcp__calc"));
+  assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", mcp }).connect, [4100], "its port, once");
 });
 
 test("the conversation a new terminal goes on with: the newest that grew on this claim, else the journal's last", async (t) => {

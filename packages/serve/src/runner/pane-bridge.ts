@@ -107,7 +107,8 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
     if (req.method !== "POST" || !bearerIs(req.headers.authorization, token)) return void res.writeHead(req.method !== "POST" ? 405 : 401).end();
     const operation = operations[req.url ?? ""];
     if (!operation) return void res.writeHead(404).end();
-    return void bridgeRequest(req, res, operation);
+    // Whatever it throws ends this request alone, never the runner.
+    return void bridgeRequest(req, res, operation).catch(() => res.destroy());
   });
   await new Promise<void>((resolve, reject) => bridge.once("error", reject).listen(0, LOOPBACK, () => resolve()));
   const url = `http://${LOOPBACK}:${(bridge.address() as AddressInfo).port}`;
@@ -126,8 +127,15 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
  *  they come, then `{done}` or `{failed, code?}`, a file's failure keeping Node's code), the sandbox busy and the pane in
  *  use until it ends; a client gone aborts it. */
 async function bridgeRequest(req: IncomingMessage, res: ServerResponse, run: Operation): Promise<void> {
-  let text = "";
-  for await (const chunk of req) text += chunk;
+  // The body's bytes whole before they are decoded, so a character split between two pieces stays itself. A client gone
+  // before its body ends (a cancelled call, the bridge closed) ends the request here.
+  const pieces: Buffer[] = [];
+  try {
+    for await (const chunk of req) pieces.push(chunk as Buffer);
+  } catch {
+    return void res.destroy();
+  }
+  const text = Buffer.concat(pieces).toString("utf8");
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(text) as Record<string, unknown>;

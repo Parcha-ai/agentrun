@@ -270,10 +270,13 @@ export const claudeDriver: PaneDriver<ModelRoute, string> = {
       route: model,
       binary: prepared,
       ...(host.paneClaude?.spawn ? { spawn: host.paneClaude.spawn as never } : {}),
-      ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec } } : {}),
+      ...(mcp ? { mcp: claudeMcpOf(mcp) } : {}),
     });
   },
 };
+
+/** The pane's MCP server as the Claude driver hands it to Claude Code: with the agent's own servers it serves. */
+export const claudeMcpOf = (mcp: PaneMcpHandle) => ({ name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec, servers: mcp.servers });
 
 /** The driver of each CLI a pane runs. */
 export const PANE_DRIVERS: Readonly<Record<AttachCli, PaneDriver<any, any>>> = { [CODEX_CLI]: codexDriver, [PI_CLI]: piDriver, [CLAUDE_CLI]: claudeDriver } as Record<AttachCli, PaneDriver<any, any>>;

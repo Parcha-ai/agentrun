@@ -177,6 +177,11 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
   const snapshotBytes: number[] = [];
   let stopping = false;
   let made = 0;
+  // A terminal's id is this host's own: a client that kept an id from an earlier host of the session never attaches to
+  // another conversation by it.
+  const hostId = randomBytes(4).toString("hex");
+  // Terminals being started: the stop waits for each and ends it with the rest.
+  const starting = new Set<Promise<unknown>>();
 
   const send = (viewer: Viewer, data: string | Buffer, t: Terminal | undefined) => {
     if (viewer.ws.readyState !== viewer.ws.OPEN) return;
@@ -197,7 +202,16 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     t.proc.resize(size.cols, size.rows);
   };
 
-  const open = async (ask: PtyAsk, size: { cols: number; rows: number }): Promise<Terminal> => {
+  const open = (ask: PtyAsk, size: { cols: number; rows: number }): Promise<Terminal> => {
+    if (stopping) return Promise.reject(new Error("the session is stopping"));
+    const started = start(ask, size);
+    const held = started.catch(() => undefined);
+    starting.add(held);
+    void held.finally(() => starting.delete(held));
+    return started;
+  };
+
+  const start = async (ask: PtyAsk, size: { cols: number; rows: number }): Promise<Terminal> => {
     const program = await opts.program(ask);
     const env = { TERM: "xterm-256color", COLORTERM: "truecolor", ...program.env };
     // The screen first: the CLI's first bytes are read on a later turn of the event loop, by the listener set below.
@@ -209,7 +223,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       screen.dispose();
       throw error;
     }
-    const id = `t${++made}`;
+    const id = `t${++made}-${hostId}`;
     const t: Terminal = { id, proc, screen, viewers: new Set(), size, lastUsed: Date.now(), ...(ask.resume ? { resume: ask.resume } : {}) };
     counts.spawned += 1;
     terms.set(id, t);
@@ -272,6 +286,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
   wss.on("connection", (ws) => {
     const viewer: Viewer = { ws, decoder: new StringDecoder("utf8"), size: DEFAULT_SIZE };
     let t: Terminal | undefined;
+    let helloed = false;
     let touched = false;
     const helloBy = setTimeout(() => ws.close(4400, "no hello"), HELLO_MS);
     helloBy.unref?.();
@@ -301,6 +316,8 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       } catch {
         return;
       }
+      // Only an object is a message: null, a number, a string or a list is ignored.
+      if (typeof message !== "object" || message === null || Array.isArray(message)) return;
       if (message.t === "ping") return control(viewer, { t: "pong", n: message.n ?? null }, t);
       if (message.t === "resize") {
         const size = sizeOf(message);
@@ -309,7 +326,9 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
         t.lastUsed = Date.now();
         return fit(t, size);
       }
-      if (message.t !== "hello" || t) return;
+      // One hello a socket: one more while its terminal starts starts nothing.
+      if (message.t !== "hello" || helloed) return;
+      helloed = true;
       clearTimeout(helloBy);
       const asked = Date.now();
       viewer.size = sizeOf(message) ?? DEFAULT_SIZE;
@@ -357,6 +376,8 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     stats: () => ({ terminals: terms.size, viewers: [...terms.values()].reduce((n, t) => n + t.viewers.size, 0), ...counts, echoMs: [...echoMs], attachMs: [...attachMs], snapshotBytes: [...snapshotBytes] }),
     stop: async () => {
       stopping = true;
+      // A terminal still starting is in `terms` once its start lands, and ends with the rest.
+      await Promise.all([...starting]);
       const ending = [...terms.values()].map((t) => new Promise<void>((resolve) => {
         if (t.ended) return resolve();
         t.proc.onExit(() => resolve());
