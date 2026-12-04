@@ -369,11 +369,12 @@ function answerFields(text: string): AnswerFields {
 }
 
 /** The usage an answer reports: its last `usageMetadata`, once a candidate said why it finished (or the prompt was
- *  blocked), and only when it counts the prompt. Input is the prompt less the tokens read from the provider's cache;
- *  output is the answer and its thoughts. */
+ *  blocked) or the stream ended in its error event (streamFailureOf: what it reported before the error, booked as the
+ *  proxy books any provider's), and only when it counts the prompt. Input is the prompt less the tokens read from the
+ *  provider's cache; output is the answer and its thoughts. */
 export function geminiUsage(text: string): ProxyUsage | undefined {
   const fields = answerFields(text);
-  if (fields.finish === undefined && !fields.blocked) return undefined;
+  if (fields.finish === undefined && !fields.blocked && streamFailureOf(text) === undefined) return undefined;
   const usage = fields.usage;
   if (!usage) return undefined;
   // A request always has a prompt: a usage counting none (a gateway's translation writes every count as 0) counted

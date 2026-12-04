@@ -260,9 +260,77 @@ test("an answer OpenRouter ends before its finish is an error, streamed or whole
   assert.match(streamed.at(-1).error.message, /finish_reason/);
   assert.ok(!streamed.some((chunk) => chunk.candidates?.[0]?.finishReason), "no chunk says the answer finished");
   assert.ok(!streamed.some((chunk) => chunk.candidates?.[0]?.content?.parts?.some((part) => part.functionCall)), "no partial call is sent");
+  // The model had begun (text, a call): a whole answer cut short is a gateway's 504, its cost unknown, never a refusal.
   const whole = await post(send, WHOLE, { contents: [{ role: "user", parts: [{ text: "x" }] }] });
-  assert.equal(whole.status, 502);
-  assert.match((await whole.json()).error.message, /finish_reason/);
+  assert.equal(whole.status, 504);
+  assert.match((await whole.json()).error.message, /began its answer[\s\S]*finish_reason/);
+});
+
+test("a failure is booked by when it came: before the model began, a refusal at nothing; after it began (its text, reasoning agy did not ask to see, or a whole answer's), work cut short at what OpenRouter reported, else an unknown cost", async (t) => {
+  const failure = (extra = {}) => ({ id: "gen-1", error: { code: 502, message: "upstream failed" }, choices: [{ index: 0, delta: {}, finish_reason: "error" }], ...extra });
+  const reported = { usage: { prompt_tokens: 30, completion_tokens: 7, total_tokens: 37 } };
+  const or = await openRouter(t, [
+    { sse: [failure()] },
+    { sse: [delta({ content: "half" }), failure()] },
+    { sse: [delta({ reasoning: "thinking it over" }), failure()] },
+    { sse: [delta({ content: "half" }), failure(reported)] },
+    { sse: [delta({ content: "half" }), failure()] },
+  ]);
+  const real = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    return real(url.startsWith("https://openrouter.ai/api/") ? `${or.base}/${url.slice("https://openrouter.ai/api/".length)}` : input, init);
+  };
+  t.after(() => (globalThis.fetch = real));
+  const provider = providerFor("gemini-generate", { OPENROUTER_API_KEY: KEY }, { provider: "openrouter", modelId: "google/gemini-4-neon" }, "agy", { forwardsRoute: true });
+  const booked = [];
+  const key = "proxy-key-for-test";
+  const proxy = await startModelProxy(
+    {
+      policy: geminiPolicy({ model: provider.modelId, tools: [], auth: "x-goog-api-key" }),
+      hooks: { beforeRequest: async () => undefined, afterRequest: async (usage, _ticket, ended) => void booked.push({ usage, ended }) },
+      model: provider.modelId,
+      origin: provider.origin,
+      credential: async () => await provider.credential(),
+      fetch: provider.fetch,
+      price: () => 0.01,
+    },
+    key,
+  );
+  t.after(() => proxy.close());
+  const ask = async (path) => {
+    const before = booked.length;
+    const answer = await real(`${proxy.url}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hello" }] }], generationConfig: { maxOutputTokens: 100 } }) });
+    const text = await answer.text();
+    const end = Date.now() + 5000;
+    while (booked.length === before && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(booked.length, before + 1, "booked once");
+    return { status: answer.status, chunks: path === STREAM ? chunksOf(text) : [], booking: booked.at(-1) };
+  };
+  const shown = (b) => JSON.stringify(b);
+
+  const refused = await ask(STREAM);
+  assert.equal(refused.chunks.at(-1).error.code, 502, "agy is told the failure in Gemini's error");
+  assert.deepEqual([refused.booking.ended.end, refused.booking.ended.label, refused.booking.usage.usd], ["nothing", "refused", 0], shown(refused.booking));
+
+  const cut = await ask(STREAM);
+  assert.equal(cut.chunks.at(-1).error.code, 502);
+  assert.equal(cut.booking.usage.usd, null, `text streamed, then the failure: an unknown cost ${shown(cut.booking)}`);
+  assert.notEqual(cut.booking.ended.label, "refused");
+
+  const hidden = await ask(STREAM);
+  assert.deepEqual(hidden.chunks[0].candidates[0].content.parts, [{ text: "", thought: true }], "a thought of no text tells it began, none of its words");
+  assert.ok(!JSON.stringify(hidden.chunks).includes("thinking it over"), "reasoning agy did not ask for is never sent");
+  assert.equal(hidden.chunks.at(-1).error.code, 502);
+  assert.equal(hidden.booking.usage.usd, null, `reasoning only, then the failure: an unknown cost ${shown(hidden.booking)}`);
+
+  const counted = await ask(STREAM);
+  assert.deepEqual(counted.chunks.at(-1).usageMetadata, { promptTokenCount: 30, candidatesTokenCount: 7, totalTokenCount: 37 }, "the usage OpenRouter reported rides with the error");
+  assert.deepEqual([counted.booking.usage.input, counted.booking.usage.output, counted.booking.usage.usd, counted.booking.ended.label], [30, 7, 0.01, "error"], shown(counted.booking));
+
+  const whole = await ask(WHOLE);
+  assert.equal(whole.status, 504);
+  assert.deepEqual([whole.booking.ended.end, whole.booking.ended.label, whole.booking.usage.usd], ["lost", "gateway_timeout", null], shown(whole.booking));
 });
 
 test("the model proxy's stall bound hears every chunk OpenRouter sends, the ones held back from the client too", async (t) => {

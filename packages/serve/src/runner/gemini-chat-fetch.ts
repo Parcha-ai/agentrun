@@ -253,11 +253,17 @@ class Answer {
   usage: Json | undefined;
   id: string | undefined;
   failed: { status: number; message: string } | undefined;
+  /** Whether the model began its answer: any text, reasoning or tool call came, or a usage counting output. A failure
+   *  after it is the model's work cut short, never a refusal. */
+  began = false;
 
   /** One chunk of OpenRouter's stream: the Gemini parts to send now (text, and thoughts when asked). */
   add(chunk: Json, thoughts: boolean): Json[] {
     if (typeof chunk.id === "string") this.id = chunk.id;
-    if (isPlain(chunk.usage)) this.usage = chunk.usage;
+    if (isPlain(chunk.usage)) {
+      this.usage = chunk.usage;
+      if (typeof chunk.usage.completion_tokens === "number" && chunk.usage.completion_tokens > 0) this.began = true;
+    }
     if (isPlain(chunk.error)) {
       const status = typeof chunk.error.code === "number" && chunk.error.code >= 400 && chunk.error.code < 600 ? chunk.error.code : 502;
       this.failed = { status, message: typeof chunk.error.message === "string" ? chunk.error.message : "the model's answer failed" };
@@ -267,6 +273,8 @@ class Answer {
     if (!choice) return parts;
     if (choice.finish_reason !== undefined && choice.finish_reason !== null) this.finish = choice.finish_reason;
     const delta = isPlain(choice.delta) ? choice.delta : isPlain(choice.message) ? choice.message : {};
+    const filled = (value: unknown) => (typeof value === "string" && value.length > 0) || (Array.isArray(value) && value.length > 0);
+    if (["content", "reasoning", "reasoning_details", "tool_calls"].some((field) => filled(delta[field]))) this.began = true;
     if (Array.isArray(delta.reasoning_details)) this.details.push(...delta.reasoning_details.filter(isPlain));
     if (thoughts && typeof delta.reasoning === "string" && delta.reasoning) parts.push({ text: delta.reasoning, thought: true });
     if (typeof delta.content === "string" && delta.content) parts.push({ text: delta.content });
@@ -366,6 +374,9 @@ async function* chunksOf(body: ReadableStream<Uint8Array>): AsyncGenerator<Json>
 /** The fetch: Gemini's generateContent, streamed or whole, answered through OpenRouter's chat completions. */
 /** The words of an answer OpenRouter ended before it said why it finished. */
 const UNFINISHED = "OpenRouter ended the answer before finishing it (no finish_reason), so it is not taken as whole";
+/** A whole answer that failed after the model began it: answered 504, as a gateway that gave up on a provider still at
+ *  work, so the proxy books it at an unknown cost (the provider bills what it ran), never at nothing. */
+const BEGAN_THEN = "OpenRouter failed after the model began its answer, so what it cost is unknown:";
 
 export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
   const send = options.fetch ?? fetch;
@@ -430,7 +441,7 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
       for await (const chunk of chunks) {
         heard?.();
         parts.push(...answer.add(chunk, thoughts));
-        if (answer.failed) return errorResponse(answer.failed.status, cut(answer.failed.message));
+        if (answer.failed) return answer.began ? errorResponse(504, cut(`${BEGAN_THEN} ${answer.failed.message}`)) : errorResponse(answer.failed.status, cut(answer.failed.message));
       }
       // Text pieces joined into one part, as a whole answer has them.
       const joined: Json[] = [];
@@ -440,19 +451,29 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
         else joined.push({ ...part });
       }
       // An answer OpenRouter ended before its finish is no answer: its text may be cut and a tool call's arguments partial.
-      if (answer.finish === undefined) return errorResponse(502, UNFINISHED);
+      if (answer.finish === undefined) return answer.began ? errorResponse(504, `${BEGAN_THEN} ${UNFINISHED}`) : errorResponse(502, UNFINISHED);
       return Response.json(chunkOf([...joined, ...answer.end()], version, answer.id, finishOf(answer.finish), answer.usageMetadata()));
     }
 
     const encoder = new TextEncoder();
     const line = (object: Json) => encoder.encode(`data: ${JSON.stringify(object)}\r\n\r\n`);
+    let sent = false;
+    // The answer's end in Gemini's error event (what agy and the turn's watch read as a failure), with the usage OpenRouter
+    // reported before it (the proxy books it). A model that began with nothing sent yet (reasoning agy did not ask to
+    // see, a tool call's arguments) is told by a thought of no text first, so the proxy books it as work cut short, never
+    // a free refusal.
+    const fail = (controller: ReadableStreamDefaultController<Uint8Array>, status: number, message: string) => {
+      if (answer.began && !sent) controller.enqueue(line(chunkOf([{ text: "", thought: true }], version, answer.id)));
+      const usage = answer.usageMetadata();
+      controller.enqueue(line({ ...geminiError(status, message), ...(usage ? { usageMetadata: usage } : {}) }));
+    };
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
           for (;;) {
             const next = await chunks.next();
             if (next.done) {
-              if (answer.finish === undefined) controller.enqueue(line(geminiError(502, UNFINISHED)));
+              if (answer.finish === undefined) fail(controller, 502, UNFINISHED);
               else controller.enqueue(line(chunkOf(answer.end(), version, answer.id, finishOf(answer.finish), answer.usageMetadata())));
               controller.close();
               return;
@@ -460,12 +481,13 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
             heard?.();
             const parts = answer.add(next.value, thoughts);
             if (answer.failed) {
-              controller.enqueue(line(geminiError(answer.failed.status, cut(answer.failed.message))));
+              fail(controller, answer.failed.status, cut(answer.failed.message));
               controller.close();
               await chunks.return(undefined);
               return;
             }
             if (parts.length) {
+              sent = true;
               controller.enqueue(line(chunkOf(parts, version, answer.id)));
               return;
             }
