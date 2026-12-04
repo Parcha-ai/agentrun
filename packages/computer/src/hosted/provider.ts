@@ -92,6 +92,7 @@ import {
 	INSTALL_LINE,
 	INSTALL_REFUSED,
 	installerOf,
+	READY_DONE,
 	START_REFUSED,
 } from "./scripts.js";
 import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
@@ -1563,6 +1564,8 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	async #fromBaked(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const pid1 = this.host.facts.daemon === "pid1";
+		// A bridge that carries ready (HostFacts.readyInBridge): ready && stdio is the start's one command (#readyRefused).
+		if (!pid1 && this.host.facts.readyInBridge) return this.#start(spec, ref, commands, want, signal, mark, undefined, { argv: commands.readyStdio, sha256, baked });
 		const at = performance.now();
 		const ran = await runToExit(this.host, ref.id, pid1 ? commands.verify : commands.ready, {
 			ms: this.#timeouts.execMs,
@@ -1573,11 +1576,7 @@ export class HostedProvider implements ComputerProvider {
 		if (!ran.ok) return ran;
 		const printed = `${ran.value.stdout} ${ran.value.stderr}`.trim();
 		const read = /^sha256 ([0-9a-f]{64})$/m.exec(ran.value.stdout)?.[1];
-		if (read !== sha256) {
-			await this.#forgetBaked(baked);
-			const why = read === undefined ? `reads back no sha256 (exit ${ran.value.exitCode}: ${printed.slice(0, 300)})` : `reads sha256 ${read}, not ${sha256}`;
-			return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
-		}
+		if (read !== sha256) return this.#bakedMismatch(baked, sha256, read, `exit ${ran.value.exitCode}: ${printed}`);
 		if (pid1) {
 			if (ran.value.exitCode !== 0) return this.#fail("refused", `readying the daemon from the baked image ${baked.image} failed (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}`);
 			return this.#start(spec, ref, commands, want, signal, mark);
@@ -1590,19 +1589,43 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
+	 * A baked image whose daemon read back another sha256 than this create's, or none (read undefined; printed, what the
+	 * command said): the image forgotten, and the create refused in those words.
+	 */
+	async #bakedMismatch(baked: { key: string; image: string }, sha256: string, read: string | undefined, printed: string): Promise<Result<never>> {
+		await this.#forgetBaked(baked);
+		const why = read === undefined ? `reads back no sha256 (${printed.slice(0, 300)})` : `reads sha256 ${read}, not ${sha256}`;
+		return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
+	}
+
+	/**
+	 * A bridge that carried ready and ended before hello with no READY_DONE: ready failed, so init was never started.
+	 * Refused in ready's words, read from the bridge's stderr, as a one-shot ready's are: another sha256 (verify's exit
+	 * 7) or none forgets the image; a bus that would not close, or another failure, keeps it (its daemon was ours).
+	 */
+	async #readyRefused(said: string, ready: BridgeReady): Promise<Result<never>> {
+		const read = /^sha256 ([0-9a-f]{64})$/m.exec(said)?.[1];
+		if (read !== ready.sha256) return this.#bakedMismatch(ready.baked, ready.sha256, read, said.trim());
+		const start = this.#startSaid({ exitCode: undefined, stdout: said, stderr: "" });
+		return start.ok ? this.#fail("refused", `starting the daemon failed: ${said.trim().slice(0, 500)}`) : start;
+	}
+
+	/**
 	 * What start printed (a child's start, boot or ready), read: the session buses it closed, for the create's notes; or a
 	 * refusal in its words: a bus that would not close (START_REFUSED), or another failure. Install's lines (who
-	 * installed it, what it reads) are not its words.
+	 * installed it, what it reads) are not its words. exitCode undefined: a failure whose code was not read (ready in a
+	 * bridge that ended).
 	 */
-	#startSaid({ exitCode, stdout, stderr }: { exitCode: number; stdout: string; stderr: string }): Result<string[]> {
+	#startSaid({ exitCode, stdout, stderr }: { exitCode: number | undefined; stdout: string; stderr: string }): Result<string[]> {
 		const lines = stdout.split("\n").filter((line) => !INSTALL_LINE.test(line));
+		const code = exitCode === undefined ? "" : ` (exit ${exitCode})`;
 		if (exitCode !== 0 && lines.includes(START_REFUSED)) {
 			const said = `${lines.filter((line) => line !== START_REFUSED).join("\n")} ${stderr}`.trim();
-			return this.#fail("refused", `closing the session buses in /tmp to the computer's user failed (exit ${exitCode}): ${said.slice(0, 300)}`);
+			return this.#fail("refused", `closing the session buses in /tmp to the computer's user failed${code}: ${said.slice(0, 300)}`);
 		}
 		if (exitCode !== 0) {
 			const said = `${lines.filter((line) => !line.startsWith("closed ")).join("\n")} ${stderr}`.trim();
-			return this.#fail("refused", `starting the daemon failed (exit ${exitCode}): ${said.slice(0, 500)}`);
+			return this.#fail("refused", `starting the daemon failed${code}: ${said.slice(0, 500)}`);
 		}
 		const found = closedSocketsOf(stdout);
 		return ok(found.length > 0 ? [`session buses in /tmp closed to the computer's user: ${found.join(", ")}`] : []);
@@ -1624,11 +1647,12 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * The rest of #prepare from the daemon's upload on (sha256 given: boot installs it) or its install on: init started,
-	 * its first connection checked. ready: init was started already (a child's ready, #fromBaked). Over a bridge, the reads
-	 * from inside are sent with its hello (openBridge early) but for a desktop, whose display starts first; and the
-	 * create's last convergence starts then (#bridged).
+	 * its first connection checked. ready: init was started already (a child's ready, #fromBaked), or a BridgeReady: the
+	 * first bridge runs ready itself (#openWhenListening). Over a bridge, the reads from inside are sent with its hello
+	 * (openBridge early) but for a desktop, whose display starts first; and the create's last convergence starts then
+	 * (#bridged).
 	 */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string, ready = false): Promise<Result<string[]>> {
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string, ready: boolean | BridgeReady = false): Promise<Result<string[]>> {
 		/** What the start said, for the create's notes: who installed the daemon (boot), the session buses closed. */
 		const started: string[] = [];
 		let at = performance.now();
@@ -1665,10 +1689,13 @@ export class HostedProvider implements ComputerProvider {
 			this.#bridged.get(ref.id)?.();
 		};
 		// To the daemon's hello: its first connection open (or its dial in), from init's start where it is not started here.
-		const opened = this.#dialing ? await this.#whenDialed(ref, dialNotes, signal) : await this.#openWhenListening(ref, signal, early);
+		const carried = typeof ready === "object" ? ready : undefined;
+		const opened: Opened & { said?: string[]; refused?: true } = this.#dialing ? await this.#whenDialed(ref, dialNotes, signal) : await this.#openWhenListening(ref, signal, early, carried);
 		marked(mark, "hello", at);
+		// ready's words, from the bridge that carried it: the session buses it closed.
+		started.push(...(opened.said ?? []));
 		if (!opened.ok) {
-			if (opened.error.code === "aborted" || this.#dialing) return opened;
+			if (opened.error.code === "aborted" || this.#dialing || opened.refused) return opened;
 			const why = await this.#initWords(ref);
 			return this.#fail(opened.error.code, `the daemon did not answer: ${opened.error.message}${why ? `; init wrote: ${why}` : ""}`);
 		}
@@ -1804,8 +1831,11 @@ export class HostedProvider implements ComputerProvider {
 		return { version: VERSION, ...(uid === undefined || gid === undefined ? {} : { uid, gid }), arch: this.host.facts.arch, kind, groups };
 	}
 
-	/** One stdio bridge into the machine, after hello, unchecked; its client says so once the machine is deleted. */
-	async #open(ref: ComputerRef, signal?: AbortSignal, helloMs = this.#timeouts.helloMs, early?: (client: ComputerConnection["client"]) => void): Promise<Opened> {
+	/**
+	 * One stdio bridge into the machine, after hello, unchecked; its client says so once the machine is deleted. argv:
+	 * the bridge's command (default stdio; ready-stdio for a bridge that carries ready), stderr given what it says there.
+	 */
+	async #open(ref: ComputerRef, signal?: AbortSignal, helloMs = this.#timeouts.helloMs, early?: (client: ComputerConnection["client"]) => void, argv: readonly string[] = hostedCommands().stdio, stderr?: (text: string) => void): Promise<Opened> {
 		const { requestMs } = this.#timeouts;
 		if (this.#dialing) {
 			// A dial machine's connection is over the socket it dialed, which the hub holds under its name: a drop fails the
@@ -1821,7 +1851,7 @@ export class HostedProvider implements ComputerProvider {
 			}
 			return ok(deletedSaid(this.host, ref, this.#label, requestMs, { ...connection, hello: hello.value }));
 		}
-		const opened = await openBridge(this.host, ref.id, { argv: hostedCommands().stdio, name: ref.name, version: VERSION, requestMs, helloMs, ...(signal ? { signal } : {}), ...(early ? { early } : {}) });
+		const opened = await openBridge(this.host, ref.id, { argv, name: ref.name, version: VERSION, requestMs, helloMs, ...(signal ? { signal } : {}), ...(early ? { early } : {}), ...(stderr ? { stderr } : {}) });
 		if (!opened.ok) return opened;
 		// A host with download takes a read past one chunk out through it, not the bridge (./download.ts).
 		const download = this.host.download?.bind(this.host);
@@ -1831,15 +1861,48 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all.
+	 * #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all. ready: the first
+	 * bridge carries ready (ready-stdio), its words read from its stderr (said: the session buses it closed). One that
+	 * ends before hello with no READY_DONE is ready's refusal, in its words (refused: never tried again, never a hello
+	 * timeout); with READY_DONE, init was started and the bridge alone missed the daemon, so it is tried again as stdio
+	 * alone: ready, and init's start, run once.
 	 */
-	async #openWhenListening(ref: ComputerRef, signal?: AbortSignal, early?: (client: ComputerConnection["client"]) => void): Promise<Opened> {
+	async #openWhenListening(ref: ComputerRef, signal?: AbortSignal, early?: (client: ComputerConnection["client"]) => void, ready?: BridgeReady): Promise<Opened & { said?: string[]; refused?: true }> {
 		const until = Date.now() + this.#timeouts.helloMs;
+		let carried = ready;
+		let said: string[] = [];
 		for (;;) {
-			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early);
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return opened;
+			let words = "";
+			let passed = () => {};
+			const done = new Promise<void>((resolve) => (passed = resolve));
+			const heard = (text: string) => {
+				words += text;
+				if (words.split("\n").includes(READY_DONE)) passed();
+			};
+			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard);
+			if (carried !== undefined) {
+				if (opened.ok) {
+					// ready passed (the bridge runs only after it), and said so before the first frame; stderr is read on its
+					// own, so its words may trail hello's answer by a moment.
+					let timer: ReturnType<typeof setTimeout> | undefined;
+					await Promise.race([done, new Promise<void>((resolve) => (timer = setTimeout(resolve, this.#timeouts.requestMs)))]);
+					clearTimeout(timer);
+					return { ...opened, said: this.#readyNotes(words) };
+				}
+				if (!opened.notListening) return opened;
+				if (!words.split("\n").includes(READY_DONE)) return { ...(await this.#readyRefused(words, carried)), refused: true };
+				said = this.#readyNotes(words);
+				carried = undefined;
+			}
+			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return { ...opened, said };
 			await pause(LISTEN_RETRY_MS, signal);
 		}
+	}
+
+	/** ready's words in a bridge's stderr, for the create's notes: the session buses it closed. */
+	#readyNotes(said: string): string[] {
+		const read = this.#startSaid({ exitCode: 0, stdout: said, stderr: "" });
+		return read.ok ? read.value : [];
 	}
 
 	/**
@@ -2714,6 +2777,13 @@ interface Expected {
 	/** The isolation declared for this computer: a GPU computer's own where its GPUs declare one (Modal's gVisor). */
 	isolation?: ComputerCapabilities["isolation"];
 	gpu?: boolean;
+}
+
+/** A start whose bridge carries ready (HostFacts.readyInBridge): ready-stdio's argv, and what a refusal holds and forgets. */
+interface BridgeReady {
+	argv: readonly string[];
+	sha256: string;
+	baked: { key: string; image: string };
 }
 
 /** The probe's kernel against the isolation declared: gVisor exactly where it says gvisor, never where it says vm. */

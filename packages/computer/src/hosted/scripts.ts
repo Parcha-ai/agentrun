@@ -319,6 +319,27 @@ const READY_SCRIPT = [
 	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
 ].join("\n");
 
+/** What ready-stdio says on stderr once ready passed, before the bridge: init was started. */
+export const READY_DONE = "ready: the daemon read back and init started";
+
+/**
+ * ready-stdio: [d, r, then ready's arguments]. A host whose bridge carries ready (HostFacts.readyInBridge): ready, then
+ * the bridge (stdio's d and r), in one command, joined by && alone, so a ready that fails runs no bridge and the command
+ * exits with ready's code. Every word ready says goes to stderr, none to stdout, where the protocol's first frame is the
+ * first byte the client reads. Once ready passed it says READY_DONE (init was started: a bridge that then ends before
+ * hello is the bridge's, and is tried again as stdio alone, never ready twice), then waits, bounded, for init's socket,
+ * since stdio dials once and init has only just started.
+ */
+const READY_STDIO_SCRIPT = [
+	"# agentrun-computer: ready-stdio",
+	"d=$1; r=$2; shift 2",
+	ROOT,
+	`sh -c ${quote(READY_SCRIPT)} sh "$@" >&2 &&`,
+	`\techo "${READY_DONE}" >&2 &&`,
+	'\t{ i=0; until $p test -S "$r/computerd.sock" || [ "$i" -ge 100 ]; do sleep 0.05 2>/dev/null || sleep 1; i=$((i + 1)); done; } &&',
+	`\texec sh -c ${quote(STDIO_SCRIPT)} sh "$d" "$r"`,
+].join("\n");
+
 /**
  * A pid1 machine's main process: waits, bounded, for the daemon this create installed to be moved into place executable
  * (the marker beside it, `<daemon>.installed`, holds this create's nonce: a daemon the image had at the path, or one an
@@ -377,6 +398,8 @@ export interface HostedCommands {
 	verify: string[];
 	/** child, from a baked image: rootOnly, the daemon read back (verify, no marker), the session buses, then init: one command. */
 	ready: string[];
+	/** child, from a baked image, on a host whose bridge carries ready: ready && the bridge, ready's words on stderr. */
+	readyStdio: string[];
 }
 
 /**
@@ -411,11 +434,13 @@ export function hostedCommands({
 	const atomicArgs = atomic ? ["1", sha256, nonce] : workspace ? ["", "", ""] : [];
 	const folder = workspace ? [WORKSPACE, user] : ["", ""];
 	const startArgs = [String(sockets.length), ...sockets, INIT_LOG, ...argvOf(INIT_SCRIPT, init)];
+	// A child has no entrypoint waiting on a marker: no nonce.
+	const readyArgs = [String(rootOnly.length), ...rootOnly, WORK, SOCKET_DIR, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs];
 	return {
 		install: argvOf(INSTALL_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, ...atomicArgs, ...(workspace ? [WORKSPACE, user] : [])]),
 		verify: argvOf(VERIFY_SCRIPT, [DAEMON_IN_COMPUTER, sha256, nonce, ...folder]),
-		// A child has no entrypoint waiting on a marker: no nonce.
-		ready: argvOf(READY_SCRIPT, [String(rootOnly.length), ...rootOnly, WORK, SOCKET_DIR, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs]),
+		ready: argvOf(READY_SCRIPT, readyArgs),
+		readyStdio: argvOf(READY_STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR, ...readyArgs]),
 		start: argvOf(START_SCRIPT, startArgs),
 		boot: argvOf(BOOT_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, "1", sha256, "", ...folder, ...startArgs]),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),

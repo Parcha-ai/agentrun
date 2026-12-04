@@ -320,12 +320,13 @@ export type Opened = Result<ComputerConnection> & { notListening?: true };
  * its stdin in order, and close kills it. Hello is asked within helloMs; a bridge that ended before hello, with no
  * daemon to reach, is notListening. early: called with the client once hello is sent, before its answer, so requests
  * made there go with it (the writes waiting are sent in one write: on Daytona one input call); their answers are the
- * caller's to read, and fail gone where the bridge does.
+ * caller's to read, and fail gone where the bridge does. stderr: given each piece of what the bridge writes there, as it
+ * comes (a bridge that carries ready says ready's words there).
  */
 export async function openBridge(
 	host: MachineHost,
 	id: string,
-	{ argv, name, version, requestMs, helloMs, signal, early }: { argv: readonly string[]; name: string; version: string; requestMs: number; helloMs: number; signal?: AbortSignal; early?: (client: DaemonClient) => void },
+	{ argv, name, version, requestMs, helloMs, signal, early, stderr: heard }: { argv: readonly string[]; name: string; version: string; requestMs: number; helloMs: number; signal?: AbortSignal; early?: (client: DaemonClient) => void; stderr?: (text: string) => void },
 ): Promise<Opened> {
 	const fail = failFor(host.descriptor.id);
 	// Never signalled, only raced: the bridge lives on after this call. It has no command timeout, so one the vendor
@@ -348,7 +349,11 @@ export async function openBridge(
 	})();
 	void (async () => {
 		try {
-			for await (const chunk of proc.stderr) stderr = (stderr + Buffer.from(chunk).toString("utf8")).slice(-4096);
+			for await (const chunk of proc.stderr) {
+				const text = Buffer.from(chunk).toString("utf8");
+				stderr = (stderr + text).slice(-4096);
+				heard?.(text);
+			}
 		} catch {
 			// Its words are what came before.
 		}

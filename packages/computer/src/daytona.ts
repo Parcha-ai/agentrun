@@ -349,6 +349,9 @@ class DaytonaHost implements MachineHost {
 			// A sandbox name Daytona holds is refused 409 (create's named call: exists), so on exec no create lists first and
 			// the convergence reads run beside the start. A dial machine's token and socket go by the name: it lists first.
 			...(options.connect === "dial" ? { connect: options.connect } : { uniqueNames: true as const }),
+			// A session command is a session, a command and a log stream: ready runs in the bridge's own, so a built image's
+			// start is one command (ready && stdio), not a process/execute and then the bridge.
+			...(options.connect === "exec" ? { readyInBridge: true as const } : {}),
 		};
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);

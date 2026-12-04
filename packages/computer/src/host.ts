@@ -382,4 +382,10 @@ export interface HostFacts {
 	 * before create answers.
 	 */
 	uniqueNames?: true;
+	/**
+	 * The bridge carries ready: a child's create from a baked image runs ready in the bridge's own command (ready && the
+	 * daemon's stdio, ready's words on stderr) rather than as a command before it, where each command is a round trip of
+	 * its own (Daytona's session commands). The same check, as root, before init, with this create's sha256 its argument.
+	 */
+	readyInBridge?: true;
 }
