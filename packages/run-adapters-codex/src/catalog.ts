@@ -9,6 +9,7 @@
 // stays.
 import { basename } from 'node:path';
 import type { MachineSpawn, SessionProcess } from './host/process.js';
+import { CODE_MODE_CATALOG } from './versions.js';
 
 /** The catalog's file in `CODEX_HOME`. */
 export const MODEL_CATALOG_FILE = 'model-catalog.json';
@@ -108,4 +109,29 @@ export async function patchlessCatalog(spawn: (options: MachineSpawn) => Session
   const bytes = new TextEncoder().encode(catalog);
   read.set(key, bytes);
   return { bytes };
+}
+
+/** The catalog id the pinned Codex runs `model` as: the longest one `model` starts with; else, for `<namespace>/<rest>`
+ *  (a namespace of letters, digits, `_` and `-`, a rest with no `/`), the longest one `rest` starts with; else none, and
+ *  Codex runs it as a model it does not know. Case-sensitive. Probed on the pinned binary (`codex debug prompt-input`
+ *  per id), and checked against it on a table of ids by test/own-codemode.test.mjs. */
+function catalogIdOf(model: string): string | undefined {
+  const longest = (id: string) => Object.keys(CODE_MODE_CATALOG).filter((slug) => id.startsWith(slug)).sort((a, b) => b.length - a.length)[0];
+  const whole = longest(model);
+  if (whole !== undefined) return whole;
+  const slash = model.indexOf('/');
+  if (slash < 1) return undefined;
+  const rest = model.slice(slash + 1);
+  return /^[A-Za-z0-9_-]+$/.test(model.slice(0, slash)) && !rest.includes('/') ? longest(rest) : undefined;
+}
+
+/**
+ * Whether the pinned Codex runs its own code mode for `model`: its catalog marks the id it finds `model` as
+ * `code_mode_only` (CODE_MODE_CATALOG). Then the model calls every tool from a code-mode script (`exec`, run by Codex's
+ * code-mode host). On any other model (a classic one, or one the catalog does not list: a gateway's or a route's own id)
+ * Codex offers each tool on its own and no code mode at all.
+ */
+export function codexRunsCodeMode(model: string): boolean {
+  const id = catalogIdOf(model);
+  return id !== undefined && CODE_MODE_CATALOG[id] === true;
 }

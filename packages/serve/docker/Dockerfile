@@ -141,6 +141,7 @@ RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-d
  && rm -rf /tmp/pnpm-store
 COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
+COPY packages/dsl/schema packages/dsl/schema
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/web/src/text-urls.ts packages/web/src/

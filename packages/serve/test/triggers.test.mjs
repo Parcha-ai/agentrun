@@ -162,7 +162,7 @@ test("run now with the same Idempotency-Key twice starts one run; without a key 
   assert.match(keyless.body.error.message, /Idempotency-Key/);
 });
 
-test("a trigger that would start an uncapped run, a workflow's included, or fire on a source this server has no kind for is refused, by field; a capped one on a workflow is taken", { timeout: 120_000 }, async (t) => {
+test("a trigger that would fire on a source this server has no kind for is refused, by field; one with no cap of its own and none on its agent is taken, a workflow's included, as is a capped one on a workflow", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t, { triggerClock: fakeClock("2026-06-01T00:00:00Z") });
   await made(api, "capped");
   assert.equal((await api("POST", "/agents", flowAgent("flow"))).status, 201);
@@ -174,12 +174,9 @@ test("a trigger that would start an uncapped run, a workflow's included, or fire
     return answer.body.error.fields[0].message;
   };
   const { max_cost_usd: _, ...uncapped } = schedule("capped", { every_s: 600 }).target;
-  assert.match(await refused({ ...schedule("capped", { every_s: 600 }), target: uncapped }, "target.max_cost_usd", "missing"), /set the agent's/);
-  // A workflow's: with no cap of its own and none on the agent, refused as an agent's is.
   const onFlow = schedule("flow", { every_s: 600 });
   onFlow.target.input = { question: "What is six times seven?" };
   const { max_cost_usd: __, ...flowUncapped } = onFlow.target;
-  assert.match(await refused({ ...onFlow, target: flowUncapped }, "target.max_cost_usd", "missing"), /set the agent's/);
   await refused({ ...schedule("capped", { every_s: 600 }), source: { kind: "slack" } }, "source.kind", "not_an_option");
   await refused(schedule("capped", { every_s: 30 }), "source.every_s", "invalid");
   await refused(schedule("capped", { cron: "* * * * * *" }), "source.cron", "invalid");
@@ -192,7 +189,14 @@ test("a trigger that would start an uncapped run, a workflow's included, or fire
   // A capped one on a workflow agent is taken, as one on an agentic agent is: a workflow run's spend is capped (#1861).
   const taken = await api("POST", "/triggers", onFlow);
   assert.equal(taken.status, 201, JSON.stringify(taken.body));
-  assert.deepEqual((await api("GET", "/triggers")).body.triggers.map((trigger) => [trigger.target.agent_id, trigger.target.max_cost_usd]), [["flow", 0.5]]);
+  // With no cap of its own and none on the agent, an agentic agent's or a workflow's is taken too: its runs start with
+  // no cap, as a run started directly with none does. None is made up for it.
+  for (const target of [uncapped, flowUncapped]) {
+    const plain = await api("POST", "/triggers", { ...schedule(target.agent_id, { every_s: 600 }), name: `uncapped ${target.agent_id}`, target });
+    assert.equal(plain.status, 201, JSON.stringify(plain.body));
+  }
+  const kept = (await api("GET", "/triggers")).body.triggers.map((trigger) => JSON.stringify([trigger.target.agent_id, trigger.target.max_cost_usd ?? null]));
+  assert.deepEqual(kept.sort(), [["capped", null], ["flow", 0.5], ["flow", null]].map((row) => JSON.stringify(row)).sort());
   assert.deepEqual((await api("GET", "/capabilities")).body.features.triggers, { routes: true, sources: ["schedule", "webhook", "github", "composio", "email", "feed"], targets: ["start_run", "message_run"], min_every_s: 60, history_kept: 200, catchup_window_s: 3600, failures_to_pause: 5, public_url: false, webhook: { signing: "standard-webhooks/v1", signatures: ["standard", "github"], tolerance_s: 300, max_body_bytes: 262144, payload_kept_bytes: 16384, at_rest: "sealed" } });
   // A server started with no seal key handed over has one all the same (bootSealKey, in its data directory): what it keeps is always sealed.
   assert.equal((await api("GET", "/capabilities")).body.features.webhooks.at_rest, "sealed");

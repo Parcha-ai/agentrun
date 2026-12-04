@@ -1,14 +1,15 @@
 # Workflow views
 
-The workflow graph, a run's live graph with its node drawer, and the workflow editor, as one set of React views that
-any AgentRun console can render. They live in the console's sources until they are published as a package of their
-own; the console imports them as `@/workflow-ui/...`, and its type-check, tests and build cover them.
+The workflow graph, a run's live graph with its node drawer, the workflow editor and a node's property form
+(`components/NodeForm.tsx`), as one set of React views that any AgentRun console can render. They live in the
+console's sources until they are published as a package of their own; the console imports them as `@/workflow-ui/...`,
+and its type-check, tests and build cover them.
 
 Two rules keep them ready to leave:
 
-- They import nothing from outside this folder but the DSL's sources (`@dsl/...`) and a few npm packages the console
-  depends on. Their buttons, chips, dialog and text field are their own, in the design system's token classes only
-  (`ui/`).
+- They import nothing from outside this folder but the DSL's sources (`@dsl/...`), the DSL's workflow JSON Schema
+  (`lib/workflowSchema.ts`, the one module that reads it) and a few npm packages the console depends on. Their
+  buttons, chips, dialog, fields, picker and switch are their own, in the design system's token classes only (`ui/`).
 - They ask nothing of a server themselves. Every request goes through a function the host passes them (`client.ts`):
   the editor's check, a run graph's read, pause and resume, and a run file's bytes. An image of a run's file is the Blob
   the host's read gives, drawn from an object URL the views revoke when it goes, never the server's URL in an
