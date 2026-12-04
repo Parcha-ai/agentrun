@@ -92,8 +92,8 @@ export type CodexAttachOptions = {
   /** For tests: the Codex binary (else the pinned one, fetched and checked), and the box's (else fetched and checked in the box). */
   readonly binary?: string;
   readonly boxBinary?: string;
-  /** For tests: the pane's jail program (else the image's, PANE_JAIL). Never a way around it: app-server runs under
-   *  `<jail> pane ...` always. */
+  /** For tests: the pane's jail program (else the image's, PANE_JAIL). app-server runs under `<jail> pane ...` wherever
+   *  the jail holds (pane-jail.ts paneIsolation), and without it only for what the host can't give. */
   readonly jail?: string;
   /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
   readonly policy?: (tools: readonly string[]) => ProviderPolicy;

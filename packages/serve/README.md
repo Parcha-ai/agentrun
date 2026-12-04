@@ -1294,7 +1294,7 @@ the run's sandbox, never in the jail.
 That last rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
 Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
 does, the CLI runs in the jail. Where neither does (an older kernel, no uid of the pane's own, or no jail installed),
-the CLI runs without it, as the server's own user (a server running as root too). The server's log then says
+the CLI runs without it, as the server's own user (a server running as root, or root's group, too). The server's log then says
 `pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
 the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
 it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
