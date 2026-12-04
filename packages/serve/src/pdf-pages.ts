@@ -9,7 +9,7 @@
 // takes.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -151,6 +151,24 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
   return { name, pageCount, dpi: used, pages, text };
 }
 
+/** At most `limit` bytes of `file` from its start, read once: a file that grows while it is read is never read past them. */
+async function readCapped(file: string, limit: number): Promise<Uint8Array> {
+  const handle = await open(file, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < limit) {
+      const { bytesRead, buffer } = await handle.read({ buffer: Buffer.alloc(Math.min(1 << 20, limit - total)) });
+      if (bytesRead === 0) break;
+      chunks.push(buffer.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    return new Uint8Array(Buffer.concat(chunks, total));
+  } finally {
+    await handle.close();
+  }
+}
+
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const MAX_IMAGE_BYTES = 16 << 20;
 
@@ -175,8 +193,9 @@ export const imageLoader = (given: Workspace | string, documents?: string) => as
   }
   const found = named && documents ? await confined(documents, ref) : undefined;
   if (found !== undefined) {
-    if ((await stat(found)).size > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
-    return { bytes: new Uint8Array(await readFile(found)), mime };
+    const read = await readCapped(found, MAX_IMAGE_BYTES + 1);
+    if (read.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    return { bytes: read, mime };
   }
   if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory${documents ? " or the documents directory" : ""}`);
   throw new Error(`the run's work directory has no file ${ref}${documents ? ", nor has the documents directory" : ""}`);

@@ -261,6 +261,8 @@ test("a decision's image loads from the run's folder first, then the documents f
   await assert.rejects(load("../outside.png"), /not a path under the run's work directory or the documents directory/, "a .. never leaves either root");
   await assert.rejects(load("link.png"), /has no file link\.png, nor has the documents directory/, "a link out of the documents folder is not followed out");
   await assert.rejects(imageLoader(work)("inside.png"), /the run's work directory has no file inside\.png$/, "with no documents folder, only the run's folder");
+  await writeFile(join(docs, "big.png"), Buffer.alloc((16 << 20) + 1));
+  await assert.rejects(load("big.png"), /the image big\.png is over 16 MiB/, "an image in the documents folder is read no further than the cap");
 });
 
 /** A steady lease (these cases are about where a run works, not leases), commands handed over within 30 ms. */
