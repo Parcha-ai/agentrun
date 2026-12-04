@@ -4,12 +4,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { route } from "../App";
 import { AgentEditor } from "./AgentEditor";
-import { ToolCard } from "./NodeDrawer";
+import { ToolCard } from "@/workflow-ui/components/NodeDrawer";
 import { RunBar } from "./RunBar";
 import { type Agent, type AgentFields, editBody } from "@/lib/agentForm";
 import { SERVED_AGENT } from "@/test/agent";
 import { ClientError } from "@/lib/client";
-import type { Effect } from "@/lib/runGraph";
+import type { Effect } from "@/workflow-ui/lib/runGraph";
 import { callNodeTools, toolBlockers, toolGates } from "@/lib/toolSettings";
 import { pick } from "@/test/picker";
 
@@ -181,7 +181,7 @@ describe("a workflow agent's tool permissions in its editor", () => {
 describe("a call node refused mid-run by the gate", () => {
   it("shows the gate's refusal as the call's error", () => {
     const e: Effect = { node: "/root", executionPath: "/root", item: null, tool: "web_fetch", status: "failed", input: { url: "https://public.example/" }, output: null, error: "Permission denied: web_fetch is set to deny on this server. Don't retry it.", startedAt: "2026-11-05T10:00:00Z", endedAt: "2026-11-05T10:00:01Z" };
-    const html = renderToStaticMarkup(createElement(ToolCard, { e, fileUrl: (r: string) => r, zoom: () => {} }));
+    const html = renderToStaticMarkup(createElement(ToolCard, { e, readFile: async () => new Blob([]), zoom: () => {} }));
     expect(html).toContain("Permission denied: web_fetch is set to deny on this server. Don&#x27;t retry it.");
   });
 });

@@ -56,6 +56,7 @@ On a box with a local key broker that holds the model key, point the gateway row
 out of every process: `AGENT_MODEL_BASE_URL=<broker>/v1` and `AGENT_MODEL_API_KEY=<dummy>` for pi and codex (the
 gateway form, with `AGENT_MODEL=<model>`), and `ANTHROPIC_BASE_URL=<broker>` and `ANTHROPIC_API_KEY=<dummy>` for
 claude-agent. `<dummy>` is a random string, never a word (see [Model and key caveats](#model-and-key-caveats): a word as a key stops learning).
+How the broker takes model ids is `AGENT_MODEL_GATEWAY_IDS`: unset, a revision's `agent-model/<id>` (the advertised `default_model` among them) goes to the broker as `<id>` and a namespaced id (`fireworks/kimi-k3`) goes whole; `AGENT_MODEL_GATEWAY_IDS=bare` also sends `<provider>/<id>` as `<id>`. QA states which it ran.
 Through a broker, the OpenRouter-native forms (codex managed through OpenRouter, pi's `openrouter/<vendor>/<model>`)
 are not covered; QA reports them as a gap.
 
@@ -287,8 +288,9 @@ land (native and picked web search and tool settings, monid on every harness, th
    an unavailable tool says why in `reason`, and `missing` names the variables a tool short of a key still needs.
 2. `web_fetch` refuses loopback,
    private, link-local and metadata addresses and ports other than 80/443, at the first hop and after a redirect; a
-   refused URL is never sent to Parallel, Firecrawl or Exa. With no Parallel key `web_fetch` reads through keyless
-   Firecrawl (`via: "firecrawl-keyless"`), which is sent the URL; Firecrawl refusing it, the guarded direct fetch.
+   refused URL is never sent to Parallel, Firecrawl or Exa. With no Parallel key the engine behind the built-in
+   `web_fetch` is keyless Firecrawl (`via: "firecrawl-keyless"`), which is sent the URL; Firecrawl refusing it, the
+   guarded direct fetch.
 3. A tool key reaches only a run that names a tool it unlocks, over the pipe, never in any process's environment; a saved
    key exists on disk only sealed (no plaintext under the data directory).
 4. On claude-agent and codex, the host tools (`read`, `write`, `edit`, `web_fetch`, and
@@ -296,7 +298,7 @@ land (native and picked web search and tool settings, monid on every harness, th
    crash comes back interrupted, never re-run.
 5. A monid endpoint's call (`monid:<provider>/<endpoint>`) is sent once and never retried; a wallet refusal (402) or a workspace control (`BLOCKED`) comes back
    by name; an answer over 60,000 characters is filed under `work/evidence/monid/`.
-6. On pi with no native search, `web_search` searches through Firecrawl where the server holds a Firecrawl key, else
+6. On pi with no native search, the engine behind the built-in `web_search` is Firecrawl where the server holds a Firecrawl key, else
    Parallel where it holds a Parallel key (either fee a `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
    the server), with Exa's keyless endpoint behind it (only `{query, numResults}`, over IPv4). Firecrawl's free limit
    spent turns it off for the run and Exa answers the same call; both off, `web_search` answers `search is unavailable

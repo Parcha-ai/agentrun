@@ -4,12 +4,14 @@
 // from the frame; the decisions are the receipts, each joined to its graph node by its execution path (`graphNodeOf`);
 // the calls are the node log the runner keeps on the run's journal (KINDS.nodeEffect, each call's start and end).
 //
-// Where the frame and the receipts come from: while the run goes, its live view (pause.ts `live.json`); once the run
-// ended, the store.
+// Where the frame and the receipts come from: the run's journal in the one store, while it goes and once it ended: the
+// driver document's pin as the runner last saved it, and each decision's receipt as it landed.
 import type { Context } from "@earendil-works/chord/context";
-import { llmAnswers, type NodeLine, readLiveView } from "./pause.js";
+import { PartCache } from "./graph-served.js";
+import { llmAnswers, type NodeLine } from "./pause.js";
 import { KINDS } from "./runner/journal-kinds.js";
 import { costWordsOf, usageParts } from "./runner/metrics.js";
+import type { DecisionsRead } from "./store-reads/decisions.js";
 import type { Store } from "./store/store.js";
 
 export type GraphNodeStatus = "pending" | "working" | "done" | "failed" | "stopped" | "escalated" | "not_run" | "needs_review";
@@ -20,11 +22,11 @@ const MODEL_KINDS = new Set(["agent", "decide", "extract", "report"]);
 
 export type GraphInput = {
   run: { id: string; agent: string; revision: string; status: string; paused: boolean; startedAt: string; endedAt: string | null };
-  /** The run has ended: a node it never reached is `not_run`, not `pending`, and its store is read, lock-free. */
+  /** The run has ended: a node it never reached is `not_run`, not `pending`, and each node's status, the outcome and an
+   *  escalation are the run's view as readWorkflowRun reads it over the journal; while it goes, each node's status is
+   *  `nodeStatus` over the pin the runner saved last. */
   ended: boolean;
   workflow: unknown;
-  /** The run's directory: its node log is there. */
-  root: string;
   /** The run's input: what a map's items are read from before its state has them. */
   input: unknown;
   /** The model nodes' cost from the run's rows: its usage row's `usage`, in its own words (a bound with its exact part,
@@ -33,7 +35,8 @@ export type GraphInput = {
   modelCost: { usd: number | null; so_far_usd?: number; unpriced?: number; upper_bound?: true } | undefined;
   /** How many of its llm calls' answers its node log held when its rows were last read: their cost is in `modelCost`. */
   llmRead?: number;
-  /** The one store and a context: an ended run's view, pin and decisions are read from its journal (store.readJournal). */
+  /** The one store and a context: the run's pin and decisions, and an ended run's view, are read from its journal
+   *  (store.readJournal). */
   store: Store;
   context: Context;
 };
@@ -55,6 +58,49 @@ const labelOf = (item: unknown): string | undefined => {
 
 
 
+/** The run's pin frame: its driver document's `state.pin`, as readWorkflowRun reads it over the journal; empty before
+ *  the runner saved one. A live run's page reads it too, for where each decision in flight is asked (in-flight.ts). */
+export async function driverPin(store: Store, id: string, context: Context): Promise<Frame> {
+  const reads = store.readJournal(id);
+  try {
+    const driver = await reads.findDocument({ kind: "agentrun.driver", scope: { kind: "session" }, key: id } as never, "current", context);
+    const value = driver ? ((await reads.document(driver.id, "current", context))?.value as { state?: { pin?: Frame } } | undefined) : undefined;
+    return value?.state?.pin ?? {};
+  } finally {
+    await reads.close(context);
+  }
+}
+
+/** Each run's decision receipts as its graph last read them, by store and run. A row is written once (workflow/decisions.ts),
+ *  so a poll reads the rows' count and only the rows written since (decisionsAfterOverStore), and what it reads does not
+ *  grow with the run's decisions; what is kept is what a read of every row gives. At most RECEIPTS_KEPT_BYTES per store,
+ *  the run read longest ago out first. A purged or deleted run's are dropped (forgetGraphReceipts), and a read begun
+ *  before that keeps nothing (servedSince). */
+const RECEIPTS_KEPT_BYTES = 16 * 1024 * 1024;
+const receiptsKept = new WeakMap<Store, PartCache>();
+type KeptReceipts = DecisionsRead & { rows: Array<Record<string, unknown>>; bytes: number };
+
+/** Run `runId`'s receipts dropped from what the graph keeps of `store`'s (store-view.ts forgetServed): whether it kept any. */
+export const forgetGraphReceipts = (store: Store, runId: string): boolean => receiptsKept.get(store.origin)?.delete(runId) ?? false;
+
+async function receiptsOf(store: Store, id: string, context: Context): Promise<Array<Record<string, unknown>>> {
+  const [{ decisionsAfterOverStore }, { servedSince }] = await Promise.all([import("./store-reads/decisions.js"), import("./store-reads/journal.js")]);
+  const since = servedSince(store);
+  let kept = receiptsKept.get(store.origin);
+  if (!kept) receiptsKept.set(store.origin, (kept = new PartCache(RECEIPTS_KEPT_BYTES)));
+  const known = kept.get(id) as KeptReceipts | undefined;
+  const read = await decisionsAfterOverStore(store, id, known, context);
+  const before = read.from === 0 ? [] : known!.rows.slice(0, read.from);
+  const rows = [...before, ...read.rows];
+  // Kept when the read starts where the kept one ended (or from the start) and no run was forgotten since it began; an
+  // older snapshot's leaves it be.
+  if (read.whole && (read.from === 0 || read.from === known?.next) && servedSince(store) === since) {
+    const bytes = (read.from === 0 ? 0 : known!.bytes) + read.rows.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(row)), 0);
+    kept.set(id, { countId: read.countId, next: read.next, rows, bytes }, bytes + 256);
+  }
+  return rows;
+}
+
 export async function runGraph(given: GraphInput) {
   const { graphNodeOf, nodeStatus, workflowGraph } = await import("@parcha/agentrun-dsl/graph");
   const { id } = given.run;
@@ -62,29 +108,22 @@ export async function runGraph(given: GraphInput) {
   let view: { status: Record<string, string>; escalatedAt?: { path: string }; escalation?: { kind: string | null } };
   let pin: Frame;
   let receipts: Array<Record<string, unknown>>;
-  let readAt = new Date().toISOString();
+  const readAt = new Date().toISOString();
   if (given.ended) {
     // From the one store's journal (store.readJournal): the run's view and pin as readWorkflowRun reads them, and its
     // decisions as receipts.
     const { store, context } = given;
-    const [{ decisionsOverStore }, { readWorkflowRunOver }] = await Promise.all([import("./store-reads/decisions.js"), import("./store-reads/workflow.js")]);
+    const { readWorkflowRunOver } = await import("./store-reads/workflow.js");
     // The one reader of a workflow run's view over A (node status, outcome, escalation): the workflow-loop builder's.
     view = (await readWorkflowRunOver(store, id, context)) ?? { status: {} };
-    const reads = store.readJournal(id);
-    try {
-      // The pin frame is the driver document's `state.pin`, as readWorkflowRun reads it internally over the journal.
-      const driver = await reads.findDocument({ kind: "agentrun.driver", scope: { kind: "session" }, key: id } as never, "current", context);
-      const driverValue = driver ? ((await reads.document(driver.id, "current", context))?.value as { state?: { pin?: Frame } } | undefined) : undefined;
-      pin = driverValue?.state?.pin ?? {};
-    } finally {
-      await reads.close(context);
-    }
-    receipts = await decisionsOverStore(store, id, context);
+    pin = await driverPin(store, id, context);
+    receipts = await receiptsOf(store, id, context);
   } else {
-    const live = await readLiveView(given.root);
-    pin = (live?.pin as Frame | undefined) ?? {};
-    receipts = live?.receipts ?? [];
-    if (live?.at) readAt = live.at;
+    // While it goes, the same journal: the pin the runner saved last and the decisions answered so far, so a decision
+    // shows the moment its receipt lands.
+    const { store, context } = given;
+    pin = await driverPin(store, id, context);
+    receipts = await receiptsOf(store, id, context);
     view = { status: nodeStatus(graph, { pin: pin as never, result: null }) as Record<string, string> };
   }
   // The call nodes' effects, as the runner logged each one's start and end on the run's journal (KINDS.nodeEffect).

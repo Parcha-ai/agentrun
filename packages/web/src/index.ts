@@ -68,6 +68,9 @@ export {
   FIRECRAWL_SCRAPE_CREDITS,
   FIRECRAWL_SEARCH_CREDITS,
   firecrawlFeeOf,
+  firecrawlOwnerChargeOf,
+  firecrawlOwnerFeeOf,
+  OWNER_PAID,
   PARALLEL_EXTRACT_USD,
   PARALLEL_SEARCH_INCLUDED,
   PARALLEL_SEARCH_MODE_USD,
@@ -113,7 +116,6 @@ export {
 export {
   type Admit,
   type FetchTry,
-  type Pages,
   type Readers,
   type Via,
   type WebFetchOptions,
@@ -124,6 +126,7 @@ export {
   ADMIT_MS,
   FETCH_ORDER,
   hostOf,
+  Pages,
   PAGES_HELD,
   webFetch,
   webFetchText,
@@ -152,7 +155,7 @@ export { WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, WEB_SEARCH_DESCRIPTION, WE
 export { fetchPage, readDirect } from "./providers/direct.js";
 export { type ExaSettings, EXA_DEFAULTS } from "./providers/exa.js";
 export { type ExaLimited, exaSearch } from "./providers/exa-keyless.js";
-export { type FirecrawlSettings, FIRECRAWL_DEFAULTS } from "./providers/firecrawl.js";
+export { type FirecrawlSettings, FIRECRAWL_API_URL, FIRECRAWL_DEFAULTS } from "./providers/firecrawl.js";
 export { type FirecrawlFailed, type FirecrawlOptions, firecrawlFetch, firecrawlScrape, firecrawlSearch } from "./providers/firecrawl-keyless.js";
 export type { Words } from "./providers/mcp.js";
 export {

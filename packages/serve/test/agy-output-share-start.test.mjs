@@ -8,8 +8,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { scratch } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
+import { schemaProblems } from "./schema-support.mjs";
 
 const [{ shareShortOf }, { startRun }, { DATA_ENV }, { modelKeyUsdOf }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/runs-over-store.js"), import("../dist/files.js"), import("../dist/run-limits.js")]);
+const { openapiDocument } = await import("../dist/openapi.js");
+// What the served document says input_invalid's details hold.
+const DOC = openapiDocument(() => undefined);
+const INVALID_DETAILS = DOC.components.schemas.ErrorBody.properties.details["x-agentrun-serve-details"].input_invalid;
 
 const GATEWAY = "https://gateway.invalid";
 const AGY = { model: "gemini-4-neon", instructions: "Answer." };
@@ -17,8 +22,9 @@ const envOf = async (t) => ({ [DATA_ENV]: join(await scratch(t), "agents"), AGEN
 
 test("agy on Gemini 4 Neon: $0.50 for model requests cannot pay for one request at 32,768 output tokens; $1 can", async (t) => {
   const env = await envOf(t);
-  const words = await shareShortOf(env, "agy", AGY, 0.5);
-  assert.match(words ?? "", /^This run's budget for model requests \(\$0\.50\) cannot pay for one request on gemini-4-neon: each of agy's requests is sent with room for at least 32,768 output tokens, which costs up to \$0\.55 there\. Give the run at least \$0\.55 for model requests\.$/);
+  const short = await shareShortOf(env, "agy", AGY, 0.5);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.5, leastUsd: 0.55 });
+  assert.match(short?.message ?? "", /^This run's budget for model requests \(\$0\.50\) cannot pay for one request on gemini-4-neon: each of agy's requests is sent with room for at least 32,768 output tokens, which costs up to \$0\.55 there\. Give the run at least \$0\.55 for model requests\.$/);
   assert.equal(await shareShortOf(env, "agy", AGY, 1), undefined);
 });
 
@@ -57,6 +63,10 @@ test("a run of agy whose cap cannot pay for one request is refused at its start,
   const asked = [];
   await assert.rejects(startRun(store, startDeps(env, asked), entryOf(), { input: { content: "hi" }, max_cost_usd: 0.5 }), (error) => {
     assert.equal(error.code, "input_invalid", error.message);
+    // Its reason and both figures as numbers, so a caller says what to change without reading the words.
+    assert.deepEqual(error.extra.details, { reason: "model_budget_short", model_budget_usd: 0.5, least_usd: 0.55 });
+    assert.deepEqual(schemaProblems(DOC, INVALID_DETAILS, error.extra.details), [], "the document gives these details");
+    assert.deepEqual(error.extra.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "max_cost_usd", reason: "invalid" }]);
     assert.ok(JSON.stringify(error.details ?? error).includes("max_cost_usd"), JSON.stringify(error.details));
     assert.ok(JSON.stringify(error.details ?? error).includes("cannot pay for one request on gemini-4-neon"), JSON.stringify(error.details));
     return true;
@@ -73,6 +83,8 @@ test("a run on its own model key whose limits keep most of its cap for computer 
   const limited = { input: { content: "hi" }, limits: { time_usd: 2, other_usd: 0.5, allowances: [] } };
   await assert.rejects(startRun(store, startDeps(env, asked), entryOf(), limited, { ownModelKey: true }), (error) => {
     assert.equal(error.code, "input_invalid", error.message);
+    assert.equal(error.extra.details.reason, "model_budget_short");
+    assert.equal(error.extra.details.model_budget_usd, 0.5, "the budget the key holds, not the cap");
     assert.ok(JSON.stringify(error.details ?? error).includes("\"limits\""), JSON.stringify(error.details));
     return true;
   });
@@ -97,7 +109,7 @@ test("the run's input counts toward its first request: a long one tips a run the
   const env = await envOf(t);
   // 32,768 output tokens on Neon cost $0.54; with a 20,000-byte input the first request needs some $0.61.
   assert.equal(await shareShortOf(env, "agy", AGY, 0.6, "hi"), undefined);
-  assert.match((await shareShortOf(env, "agy", AGY, 0.6, "x".repeat(20_000))) ?? "", /costs up to \$0\.6\d there/);
+  assert.match((await shareShortOf(env, "agy", AGY, 0.6, "x".repeat(20_000)))?.message ?? "", /costs up to \$0\.6\d there/);
 });
 
 test("under limits, the time budget is no model budget, but a model allowance is", async () => {

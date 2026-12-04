@@ -24,16 +24,18 @@
 //   the disk (storedFolder, holdSynced).
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
-import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
+import { type StepMarks, stepNow } from "../step-marks.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
 export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number };
 
 /** Where the runner keeps a synced folder: what the delta writes (SyncSink), and what a push and a full pull read. */
 export interface FolderStore extends SyncSink {
-  /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws). */
-  entries(): AsyncIterable<StoredEntry>;
+  /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws).
+   *  `onPage`: told each page of the store's listing read, where it lists in pages (storedFolder's mark). */
+  entries(onPage?: () => void): AsyncIterable<StoredEntry>;
   /** File `path`'s bytes, the `size` its listing gave (fewer where it is shorter now), in ranges as they are read: a few
    *  MiB each, so what is held is one range, never the file. */
   read(path: string, size: number): AsyncIterable<Uint8Array>;
@@ -68,16 +70,19 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
  * byte is read: over one, it throws in words naming the folder's size and the cap. A file the listing has where
  * sync.json records a link is that link, made by an exec on an Archil mount (the file API lists one as a file, and an
  * Archil computer's release records it: recordMeta). A link sync.json records where the listing has a directory, or at a
- * path no sink takes, is not the folder's.
+ * path no sink takes, is not the folder's. `listing`: told, once the listing is read whole, how many pages of the store's
+ * it took and how many entries it listed (its step mark's fields, computer.stored).
  */
-export async function storedFolder(store: FolderStore): Promise<StoredFolder> {
+export async function storedFolder(store: FolderStore, listing?: (counts: { readonly pages: number; readonly entries: number }) => void): Promise<StoredFolder> {
   const listed: StoredEntry[] = [];
   let bytes = 0;
-  for await (const entry of store.entries()) {
+  let pages = 0;
+  for await (const entry of store.entries(() => void (pages += 1))) {
     listed.push(entry);
     if (entry.type === "file") bytes += entry.size;
     if (listed.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   }
+  listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
   const recorded = (await store.readMeta()) ?? { modes: {}, links: {} };
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
@@ -98,9 +103,9 @@ export function notingStore(store: FolderStore, note: (words: string) => void): 
     if (!got.ok) note(got.error.message);
     return got;
   };
-  async function* listed(): AsyncGenerator<StoredEntry> {
+  async function* listed(onPage?: () => void): AsyncGenerator<StoredEntry> {
     try {
-      yield* store.entries();
+      yield* store.entries(onPage);
     } catch (error) {
       note(message(error));
       throw error;
@@ -327,7 +332,7 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
   const { putStream } = store;
   return {
-    entries: () => store.entries(),
+    entries: (onPage) => store.entries(onPage),
     read: (path, size) => store.read(path, size),
     readMeta: () => store.readMeta(),
     put: (path, body) => fenced(() => store.put(path, body)),
@@ -339,12 +344,28 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
 }
 
 /** The sync of the folder `held` holds when it runs, one at a time (syncingClient's after each change, and the final one
- *  at release), as syncingClient takes it. `held` is set before the first. */
-export function syncOf(held: HeldFolder): () => Promise<Result<void>> {
+ *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
+ *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
+ *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
+ *  one call (`coalesced`), and `failed` where it failed. */
+export function syncOf(held: HeldFolder, mark?: StepMarks): (asked?: SyncAsked) => Promise<Result<void>> {
   let last: Promise<unknown> = Promise.resolve();
-  return () => {
+  return (asked) => {
     const run = last
-      .then(() => held.folder!.sync())
+      .then(async () => {
+        const at = stepNow();
+        const why = asked?.why ?? "claim";
+        const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
+        let listed = 0;
+        try {
+          const synced = await held.folder!.sync(mark ? { listed: (entries) => void (listed = entries) } : {});
+          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1 });
+          return synced;
+        } catch (error) {
+          mark?.("computer.sync", at, { why, listed, coalesced, failed: 1 });
+          throw error;
+        }
+      })
       .then((synced) => (synced.ok ? ok(undefined) : fail(synced.error.code, synced.error.message)), (error: unknown) => fail("refused", message(error)));
     last = run;
     return run;

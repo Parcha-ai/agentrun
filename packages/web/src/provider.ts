@@ -19,6 +19,9 @@ export type NativeSearch = (query: string, n: number, signal?: AbortSignal) => P
  *  a call's bounds, and the client the run knows of (WebClient). Each is the run's, never another provider's. */
 export type ProviderParts = {
   key?: string;
+  /** The key is the run owner's own, billed by the provider to that account (WebConfig.ownerPaid): its requests cost
+   *  the run's cap nothing. */
+  ownerPaid?: true;
   endpoint?: string;
   send?: typeof fetch;
   settings?: unknown;

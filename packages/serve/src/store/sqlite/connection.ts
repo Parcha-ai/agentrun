@@ -11,6 +11,7 @@ import { inMemory } from "./memory.js";
 import { ONE_ANSWER_INDEX } from "../schema.js";
 import { AnswerTaken, type ConstraintRule, Fenced, RunFinal, StoreBusy, StoreClosed, StoreConstraint, StoreDeadline, StoreOwned, StoreWorkerLost } from "../store.js";
 import type { CheckpointResult, Mode, Params, Reply, Request, Statement, StatementResult, WorkerError } from "./worker.js";
+import { serveFile } from "../../serve-file.js";
 
 export type { Params, Statement, StatementResult } from "./worker.js";
 
@@ -254,7 +255,7 @@ export class Connection implements SqliteDatabase, StoreConnection {
   /** Starts the worker and opens `file` in it; `owner` takes the store's owner lock too (StoreOwned when another holds it). */
   static async open(file: string, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS, owner = false }: { busyTimeoutMs?: number; owner?: boolean } = {}): Promise<Connection> {
     const execArgv = workerExecArgv(process.execArgv);
-    const worker = new Worker(new URL("./worker.js", import.meta.url), execArgv ? { execArgv } : {});
+    const worker = new Worker(serveFile("dist/store/sqlite/worker.js"), execArgv ? { execArgv } : {});
     const connection = new Connection(worker);
     try {
       await connection.#send({ op: "open", file, busyTimeoutMs, owner });

@@ -20,7 +20,7 @@
   "servers": [
     {
       "url": "https://api.agentrun.ai/v2",
-      "description": "Hosted. Keys `ar_live_...`, or a console OAuth token."
+      "description": "Hosted: an AgentRun API key, whose prefix depends on the deployment, or a console OAuth token."
     },
     {
       "url": "http://127.0.0.1:7340/v2",
@@ -1557,7 +1557,7 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Hosted: an Agentrun API key (`ar_live_` prefix; `parcha-` keys stay valid) or a console OAuth token.\nLocal: the token `agentrun-serve` writes to its data directory, mode 0600.\n"
+        "description": "Hosted: an AgentRun API key (its prefix depends on the deployment) or a console OAuth token.\nLocal: the token `agentrun-serve` writes to its data directory, mode 0600.\n"
       }
     },
     "parameters": {

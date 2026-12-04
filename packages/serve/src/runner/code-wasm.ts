@@ -15,6 +15,7 @@ import { Worker } from "node:worker_threads";
 import { type CodeNode, type TransformOutcome, transformScript, WorkflowCodeError } from "@parcha/agentrun-dsl";
 import { CODE_NODE_FAILED_CODE } from "./code-nodes-off.js";
 import type { CodeJob, CodeJobAnswer } from "./code-wasm-worker.js";
+import { serveFile } from "../serve-file.js";
 
 /** How long one code node may run in its engine. */
 export const CODE_NODE_TIMEOUT_MS = 30_000;
@@ -282,7 +283,7 @@ class Engines {
 
   #make(): Thread {
     // No process flags: the thread needs none, and some it would inherit refuse a worker started from a file.
-    const worker = new Worker(new URL("./code-wasm-worker.js", import.meta.url), { execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 512 } });
+    const worker = new Worker(serveFile("dist/runner/code-wasm-worker.js"), { execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 512 } });
     const thread: Thread = { worker };
     worker.on("message", (answer: CodeJobAnswer) => this.#settle(thread, answer));
     // Named by its code (ERR_WORKER_OUT_OF_MEMORY past its heap), else its name: never its message.

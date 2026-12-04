@@ -81,6 +81,12 @@ variables, and those work as written: `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (the on
 `OTEL_LOGS_EXPORTER=none` to send traces alone. What a record holds is in
 [AgentRun Server](../packages/serve/README.md#logs-over-otlp).
 
+To keep the logs in Sentry and send them to a collector of your own as well (Grafana Loki through an OpenTelemetry
+Collector, say), set `AGENTRUN_OTLP_LOGS_ENDPOINT` to that collector (`http://collector.example:4318`). Every record
+goes to both; the collector gets no header and no key, and the traces stay as they are. Setting
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` instead would move the logs: an OTLP endpoint of your own replaces the one the DSN
+names, for traces too. See [AgentRun Server](../packages/serve/README.md#logs-over-otlp).
+
 ### The server's requests
 
 The server traces each API request it answers too, one span per request named by its route's template

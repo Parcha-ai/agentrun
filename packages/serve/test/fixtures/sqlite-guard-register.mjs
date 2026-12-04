@@ -7,3 +7,19 @@ import { registerHooks } from "node:module";
 import { resolve } from "./sqlite-guard-hooks.mjs";
 
 registerHooks({ resolve });
+
+// A test process in which any read of the store was missed by its read-ahead (read-ahead.ts readAheadFallbacks.missed:
+// a reader built outside its snapshot made a read its list did not, and was built again inside one) exits failed, so a
+// view or a timeline whose read-ahead list falls behind its build fails the suite whichever test showed it. A read ahead
+// that failed is not counted here: the oracles force the old path that way.
+let fallbacks;
+try {
+  ({ readAheadFallbacks: fallbacks } = await import("../../dist/read-ahead.js"));
+} catch {
+  // Not built: every test reading dist fails on its own.
+}
+process.on("exit", () => {
+  if (!fallbacks?.missed) return;
+  process.stderr.write(`read-ahead: ${fallbacks.missed} read(s) missed in this process (event=read_ahead_missed lines above); the read-ahead list must make every read its build makes\n`);
+  process.exitCode = 1;
+});

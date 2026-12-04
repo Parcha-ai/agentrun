@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError } from "../errors.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners } from "../store/store.js";
+import { serveFile } from "../serve-file.js";
 
 /** How often a runner says again that it is there. */
 export const PRESENCE_RENEW_MS = 10_000;
@@ -31,7 +32,7 @@ export async function liveRelays(runners: Pick<Runners, "live">): Promise<RelayR
 
 /** This build's version (the serve package's), which every runner says on its row (runners.version) for the server's
  *  capacity read (GET /v2/capacity). */
-export const RUNNER_VERSION: string = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+export const RUNNER_VERSION: string = (JSON.parse(readFileSync(serveFile("package.json"), "utf8")) as { version: string }).version;
 
 /** Where a runner's relay takes the dials the server relays to it (dial-relay.ts). */
 export interface RelayAt {
@@ -205,6 +206,20 @@ const BETA = /^beta\.\d+$/;
  *  which no release or canary carries. A dev build's own runners refuse the mark with it until the release that carries
  *  LEARN_FLOOR, whose package.json says the floor. */
 export function knowsLearn(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(LEARN_FLOOR, version, server);
+}
+
+/** The first release that knows a message's `said` (messagesaid/1): its runner keeps `said` in the run's learning in
+ *  place of `content`. A runner before it reads the message without it and keeps the whole `content`. */
+export const SAID_FLOOR = "0.1.0-beta.64";
+
+/** Whether a runner whose row says `version` knows a message's `said` (SAID_FLOOR), by knowsLearn's rule. */
+export function knowsSaid(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(SAID_FLOOR, version, server);
+}
+
+/** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
+function knowsSince(floor: string, version: string | null, server: string): boolean {
   if (version === null) return false;
   const parsed = VERSION.exec(version);
   if (parsed === null) return false;
@@ -212,7 +227,19 @@ export function knowsLearn(version: string | null, server: string = RUNNER_VERSI
   const pre = parsed[4];
   if (pre !== undefined && CANARY.test(pre)) return version === server;
   if (pre !== undefined && !BETA.test(pre)) return false;
-  return buildAtLeast(version, LEARN_FLOOR);
+  return buildAtLeast(version, floor);
+}
+
+/** features.messages.said and .learn (GET /capabilities) on a server of build `build`: true while every runner seen within
+ *  RUNNER_STALE_MS (Runners.live, refusing or not) knows the field (knowsSaid, knowsLearn). The runner that ends a run
+ *  reads both, never the server: in a deploy that rolls the server before its runners, an earlier runner keeps the
+ *  message's whole `content`, so the server offers neither field until every live runner knows it. A stale row (a runner
+ *  that died without its close) does not count. With no runner there both are true: nothing runs until one comes, and
+ *  learn: false is taken then too (refuseLearnWhileEarlierRunner). The runner beside a server (no --no-runner) says this
+ *  build on its row, and is read by the same rule as any other, as learn: false's refusal reads it. */
+export async function messageFieldsKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<{ said: boolean; learn: boolean }> {
+  const live = await runners.live(RUNNER_STALE_MS);
+  return { said: live.every((row) => knowsSaid(row.version, build)), learn: live.every((row) => knowsLearn(row.version, build)) };
 }
 
 /** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner that does not
@@ -230,10 +257,25 @@ export function knowsLearn(version: string | null, server: string = RUNNER_VERSI
  *  included, until the release that carries the floor. The refusal is 503 `unavailable`, retryable: nothing is written,
  *  and once every runner knows the mark the same message is taken. */
 export async function refuseLearnWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
-  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knowsLearn(row.version, build));
+  await refuseWhileEarlierRunner(runners, build, knowsLearn, "learn: false", LEARN_FLOOR);
+}
+
+/** Refuses a message sent with `said` (runs-over-store.ts message, messagesaid/1) while a runner that does not know the
+ *  field (knowsSaid, a release of SAID_FLOOR or later or a canary of this server's own build) is there, by
+ *  refuseLearnWhileEarlierRunner's rule: such a runner reads the message without `said` and keeps its whole `content`,
+ *  the host's text around the person's words, as the owner's correction. Every live row counts, refusing or not; with
+ *  no runner there nothing is refused. 503 `unavailable`, retryable: nothing is written, and once every runner knows
+ *  `said` the same message is taken. */
+export async function refuseSaidWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsSaid, "said", SAID_FLOOR);
+}
+
+/** The refusal both fields share: 503 `unavailable` naming each live runner whose build does not know `field`. */
+async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string): Promise<void> {
+  const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build));
   if (earlier.length === 0) return;
   const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
-  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know learn: false (a release ${LEARN_FLOOR} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */

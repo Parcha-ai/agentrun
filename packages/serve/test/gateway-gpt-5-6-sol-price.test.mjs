@@ -29,7 +29,7 @@ test("gpt-5.6-sol through the gateway, bare and under agent-model/, is priced at
   for (const [env, ref] of [[{ AGENT_MODEL: "gpt-5.6-sol" }, undefined], [{}, `${MODEL_PROVIDER}/gpt-5.6-sol`]]) {
     const what = ref ?? "gpt-5.6-sol";
     const { models, model, unpriced } = await runModels({ ...ON_GATEWAY, ...env }, ref);
-    assert.equal(model.modelId, what);
+    assert.equal(model.modelId, "gpt-5.6-sol", `${what}: the gateway's id, never the route prefix`);
     assert.deepEqual(models.getModel(model.provider, model.modelId)?.cost, GATEWAY, what);
     assert.deepEqual([...unpriced], [], `${what}: priced`);
     assert.deepEqual(await unpricedModels({ ...ON_GATEWAY, ...env }, ref), [], `${what}: the launch check has its price`);

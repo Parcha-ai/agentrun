@@ -568,7 +568,7 @@ test("claim secrets (claimSecrets) on a runner holding the seal key: a run that 
   // The store's saved keys, as a runner reads them: each read is a sealed key opened with the seal key, if saved. None is
   // saved here, so each read is counted by name and nothing is opened.
   const reads = [];
-  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
+  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined), getMany: async (names) => (reads.push(...names), new Map()) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
   const revision = { kind: "agentic", body: { model: MODEL, tools: ["web_search"] } };
   const plane = { web_search: "parallel", web_fetch: "parallel" };
   await claimSecrets(depsOn({}), revision, { plane });
@@ -591,7 +591,7 @@ test("claim secrets (claimSecrets) on a runner holding the seal key: a run that 
 test("tier keys (tierModelKeys, subagentTierKeys) on a runner holding the seal key: on a --faux runner, where every tier's model is the faux model, they open no saved key at all; off faux they open the tiers' models' keys", async () => {
   // Each saved key the runner would open, counted by name; none is saved, so nothing is opened.
   const reads = [];
-  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
+  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined), getMany: async (names) => (reads.push(...names), new Map()) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
   const host = { AGENT_MODEL_FAST: "openrouter/anthropic/claude-haiku-5.5" };
   const calls = [
     ["tierModelKeys", (env) => tierModelKeys(depsOn(env), ["fast"])],
@@ -613,7 +613,7 @@ test("tier keys (tierModelKeys, subagentTierKeys) on a runner holding the seal k
 
 test("an SDK run's compile turn (sdkCompileEnv) on a --faux runner, whose model is the faux model, opens no saved key and is not skipped for want of a gateway key; off faux it opens the saved model keys, and with none it is skipped", async () => {
   const reads = [];
-  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
+  const depsOn = (env) => ({ store: { sealedKeys: { get: async (name) => (reads.push(name), undefined), getMany: async (names) => (reads.push(...names), new Map()) }, settings: { get: async () => undefined } }, sealKey: Buffer.alloc(32, 7), env });
   const claim = { runId: "run-1", turn: 1, attempt: 1 };
   const gateway = { AGENT_MODEL_BASE_URL: "https://gateway.invalid/v1" };
   const off = await sdkCompileEnv(depsOn(gateway), claim);
@@ -700,7 +700,7 @@ const CURSOR_BODY = { harness: "cursor", model: "cursor/default" };
 test("claim secrets (claimSecrets): a held Cursor run its model kept from running opens no saved CURSOR_API_KEY and is laid none; the same run not held opens it and is laid it", async () => {
   // The store's saved keys, as a runner holding the seal key reads them: each read counted by name, nothing saved.
   const reads = [];
-  const sealed = { store: { sealedKeys: { get: async (name) => (reads.push(name), undefined) }, settings: { get: async () => undefined } }, sealKey: SEAL_KEY, env: {} };
+  const sealed = { store: { sealedKeys: { get: async (name) => (reads.push(name), undefined), getMany: async (names) => (reads.push(...names), new Map()) }, settings: { get: async () => undefined } }, sealKey: SEAL_KEY, env: {} };
   const revision = { kind: "agentic", body: { ...CURSOR_BODY, tools: [] } };
   const held = { hold: { minutes: 5, refused: REFUSAL } };
   await claimSecrets(sealed, revision, {});

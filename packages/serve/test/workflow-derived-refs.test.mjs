@@ -1,0 +1,48 @@
+// A step that reads a key no earlier step writes (an `as` renamed under it, say), checked with no run input: validate
+// warns, naming the code and the node's JSON Pointer, from the keys the input schema declares; the save takes the
+// workflow, since an input schema that allows extra properties lets a real input carry the key; a run's start checks its
+// real input and refuses one that does not carry it, as before.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { flowAgent, serve } from "./support.mjs";
+
+const renamed = () => ({
+  v: 2, name: "renamed",
+  schemas: {
+    In: { type: "object", required: ["question"], properties: { question: { type: "string" } } },
+    Llm: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Llm", path: "reply" },
+  root: { node: "chain", steps: [
+    { node: "call", label: "ask", via: "tool", tool: "llm", args: { prompt: "{question}" }, out: "Llm", as: "answer2", deadline_s: 60 },
+    { node: "call", label: "reply", via: "tool", tool: "llm", args: { prompt: "Rewrite: {answer.text}" }, out: "Llm", as: "reply", deadline_s: 60 },
+  ] },
+});
+const WARNING = 'STATE_PATH_UNPRODUCED at /root/steps/1: root.steps[1] (reply): interpolates {answer.text} but no upstream node produces "answer"';
+
+test("validate warns on a read of a key no earlier step writes, the save takes the workflow, and the start with the real input refuses it", async (t) => {
+  const { api } = await serve(t);
+  const checked = await api("POST", "/workflows/validate", { workflow: renamed(), tools: ["llm"] });
+  assert.equal(checked.status, 200, JSON.stringify(checked.body));
+  assert.deepEqual([checked.body.ok, checked.body.issues, checked.body.warnings], [true, [], [WARNING]], JSON.stringify(checked.body));
+  // Asked as a save asks (no tools), the same.
+  assert.deepEqual((await api("POST", "/workflows/validate", { workflow: renamed() })).body.warnings, [WARNING]);
+  const saved = await api("POST", "/agents", flowAgent("renamed", renamed(), { tools: ["llm"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  // The start checks the real input: one without `answer` is refused before anything runs, at the step that reads it.
+  const refused = await api("POST", "/agents/renamed/runs", { input: { question: "What is it?" } });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "input_invalid");
+  assert.equal(refused.body.error.message, "the workflow does not take this input: STATE_PATH_UNPRODUCED at /root/steps/1");
+  assert.deepEqual(refused.body.error.fields.map((f) => f.field), ["input at /root/steps/1"]);
+  assert.deepEqual((await api("GET", "/runs")).body.runs, [], "a refused start makes no run");
+});
+
+test("a workflow whose steps read only declared keys and earlier writes has no reference warning", async (t) => {
+  const { api } = await serve(t);
+  const fixed = renamed();
+  fixed.root.steps[0].as = "answer";
+  const checked = await api("POST", "/workflows/validate", { workflow: fixed, tools: ["llm"] });
+  assert.deepEqual([checked.body.ok, checked.body.issues, checked.body.warnings ?? []], [true, [], []], JSON.stringify(checked.body));
+});

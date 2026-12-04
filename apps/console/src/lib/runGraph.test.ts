@@ -1,7 +1,7 @@
 import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchPausedRun, batchRunAt, kybRun } from "@/demo/dwf/runs";
-import { itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, toneOf, usd, verdictOf } from "./runGraph";
+import { itemCounts, itemLabel, itemOutcome, itemStates, type RunGraph, runMarks, toneOf, usd, verdictOf } from "@/workflow-ui/lib/runGraph";
 
 const MAP = "/root/steps/0";
 
@@ -43,6 +43,21 @@ describe("runMarks", () => {
     expect(Object.values(m.status!)).not.toContain("working");
     expect(m.items![MAP].some((it) => it.status === "held")).toBe(true);
     expect(m.items![MAP].some((it) => it.status === "working")).toBe(false);
+  });
+  it("holds the begun map item of a cap-parked (input_required) run, as the server serves it, and pins a paused one; a running run's stays working", () => {
+    for (const [status, paused] of [["input_required", false], ["paused", true]] as const) {
+      const g = batchRunAt(BATCH_MID);
+      g.run = { ...g.run, status, paused };
+      const working = g.nodes[MAP].items!.find((it) => it.status === "working")!;
+      for (const m of [runMarks(g, null), runMarks(g, { path: MAP, item: working.index })]) {
+        expect(Object.values(m.status!), status).not.toContain("working");
+        expect(m.items![MAP].some((it) => it.status === "working"), status).toBe(false);
+        expect(m.items![MAP].find((it) => it.index === working.index)!.status, status).toBe("held");
+      }
+    }
+    const going = runMarks(batchRunAt(BATCH_MID), null);
+    expect(going.status![MAP]).toBe("working");
+    expect(going.items![MAP].some((it) => it.status === "working")).toBe(true);
   });
   it("holds a selected in-flight item's body too, not only the rest of the graph", () => {
     const g = batchPausedRun();

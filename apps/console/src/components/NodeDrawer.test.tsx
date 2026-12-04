@@ -1,11 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { workflowGraph } from "@dsl/graph";
-import { NodeDrawer, ToolCard } from "@/components/NodeDrawer";
-import type { Decision, Effect, RunGraph } from "@/lib/runGraph";
+import { NodeDrawer, ToolCard } from "@/workflow-ui/components/NodeDrawer";
+import type { Decision, Effect, RunGraph } from "@/workflow-ui/lib/runGraph";
 
 const effect = (over: Partial<Effect>): Effect => ({ node: "/root", executionPath: "/root", item: null, tool: "check", status: "done", input: {}, output: null, startedAt: "2026-11-01T00:00:00Z", endedAt: "2026-11-01T00:00:01Z", ...over });
-const html = (e: Effect) => renderToStaticMarkup(<ToolCard e={e} fileUrl={(r) => r} zoom={() => {}} />);
+/** These views draw no run file: a read is a failure of the test. */
+const unread = async (ref: string): Promise<Blob> => { throw new Error(`read ${ref}`); };
+const html = (e: Effect) => renderToStaticMarkup(<ToolCard e={e} readFile={unread} zoom={() => {}} />);
 
 describe("ToolCard", () => {
   it("shows a finished call's false, 0 or empty answer as its output, never as running", () => {
@@ -35,7 +37,7 @@ describe("NodeDrawer, a map item", () => {
       workflow, graph, decisions: [d], effects: [], totals: { cost_usd: 0.0001, decisions: 1, effects: 0, elapsed_ms: 2000 },
       nodes: { "/root": { status: "done", items: [{ index: 0, status: "done", executionPath: "/root/items/0" }] } },
     };
-    const h = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path: "/root", item: 0 }} onSelect={() => {}} onClose={() => {}} fileUrl={(r) => r} />);
+    const h = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path: "/root", item: 0 }} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
     expect(h).toContain("Which branch fits?");
     expect(h).toContain("Took &quot;no&quot;");
   });
@@ -56,7 +58,7 @@ describe("NodeDrawer, a model node's model", () => {
     };
     const header = (path: string) => {
       const host = document.createElement("div");
-      host.innerHTML = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path, item: null }} onSelect={() => {}} onClose={() => {}} fileUrl={(r) => r} />);
+      host.innerHTML = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path, item: null }} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
       return host.querySelector("header p")?.textContent;
     };
     expect(header("/root/steps/0")).toBe("extract · fast · gpt-6-luna");
@@ -76,7 +78,7 @@ describe("NodeDrawer, an MCP call node", () => {
   });
   const drawer = (tool: string) => {
     const host = document.createElement("div");
-    host.innerHTML = renderToStaticMarkup(<NodeDrawer data={run(tool)} selected={{ path: "/root", item: null }} onSelect={() => {}} onClose={() => {}} fileUrl={(r) => r} />);
+    host.innerHTML = renderToStaticMarkup(<NodeDrawer data={run(tool)} selected={{ path: "/root", item: null }} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
     return host;
   };
   it("its header and its tool call read <tool> on <server>, each with an MCP mark, never the raw mcp: key", () => {

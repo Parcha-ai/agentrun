@@ -12,7 +12,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { keptEnv, scratch as serverScratch, server as serve } from "./support.mjs";
+import { keptEnv, refusedPort, scratch as serverScratch, server as serve } from "./support.mjs";
 
 const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 
@@ -120,16 +120,29 @@ test("whoami with a key the server refuses: the server's answer, the CLI's words
   assert.deepEqual(pieces(r.err, key), [], "no piece of the key");
 });
 
-test("whoami with no key for a remote server, or a server not reached: exit 4 and exit 3, as every command", async () => {
+test("a server not reached stays not reached while the servers of tests running beside it take ports: exit 3, never another server's answer", async (t) => {
+  const { env } = scratch();
+  const port = await refusedPort(t);
+  // What a test running beside this one does: a server of its own on whatever port it is given, here this one, on each
+  // address a server listens on. One that took the port would answer the key with its own refusal, and whoami would end 4.
+  for (const host of ["127.0.0.1", "0.0.0.0", "::"]) {
+    const beside = createServer((req, res) => req.resume().on("end", () => res.writeHead(403, { "content-type": "application/json" }).end('{"error":{"code":"forbidden","message":"The delegated credential lacks the required scope."}}')));
+    beside.on("error", () => {});
+    await new Promise((resolve) => { beside.once("error", resolve); beside.listen(port, host, resolve); });
+    t.after(() => beside.close());
+  }
+  const unreached = await cli({ ...env, AGENTRUN_API_KEY: keyOf() }, ["whoami", "--base-url", `http://127.0.0.1:${port}/v2`]); // key-gate: loopback-rule a port of this test's own that refuses
+  assert.equal(unreached.code, 3, unreached.err);
+  assert.match(unreached.err, /Cannot reach the server at .+ \(ECONNREFUSED\)/);
+});
+
+test("whoami with no key for a remote server, or a server not reached: exit 4 and exit 3, as every command", async (t) => {
   const { env } = scratch();
   const none = await cli(env, ["whoami", "--base-url", "https://staging-api.example.test"]);
   assert.equal(none.code, 4, none.err);
   assert.match(none.err, /agentrun login --to https:\/\/staging-api\.example\.test\/v2/);
 
-  const gone = createServer();
-  await new Promise((resolve) => gone.listen(0, "127.0.0.1", resolve));
-  const address = `http://127.0.0.1:${gone.address().port}/v2`; // key-gate: loopback-rule this test's own server, closed again
-  await new Promise((resolve) => gone.close(resolve));
+  const address = `http://127.0.0.1:${await refusedPort(t)}/v2`; // key-gate: loopback-rule a port of this test's own that refuses
   const unreached = await cli({ ...env, AGENTRUN_API_KEY: keyOf() }, ["whoami", "--base-url", address]);
   assert.equal(unreached.code, 3, unreached.err);
   assert.match(unreached.err, /Cannot reach the server at .+ \(ECONNREFUSED\), the address --base-url names/);

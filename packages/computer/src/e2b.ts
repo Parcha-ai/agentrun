@@ -10,9 +10,10 @@ import { boxE2bTemplate } from "./box-image.js";
 import { E2B } from "./descriptors/e2b.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { installedProxy, type ProxyEnv, proxyFor, proxyForDomain } from "./env-proxy.js";
-import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { createHash } from "node:crypto";
+import { type HostCall, HostError, type HostFacts, type ListedBake, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { deadlineOf, HostedProvider, type HostedOptions, type HostedTimeouts, isoOf, MAX_LABEL, timeoutsOf } from "./hosted/provider.js";
-import { httpsBase } from "./hosted/rest.js";
+import { httpsBase, type Rest, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
 import { connectOf } from "./descriptor.js";
 import { dateOf, DOMAIN, isWhole, sizeRefusals } from "./hosted/values.js";
@@ -89,6 +90,8 @@ export interface E2BProviderOptions extends Omit<HostedOptions, "maxLifetimeMs">
 	 * which every connection goes over.
 	 */
 	connect?: "exec" | "dial";
+	/** The fetch of the two calls the SDK has no method for (a snapshot's template by its name, then the template, for its age); global fetch by default. */
+	fetch?: typeof fetch;
 }
 
 /**
@@ -235,6 +238,11 @@ const positive = (value: unknown): number | undefined => (typeof value === "numb
 /** One chunk of the SDK's output into a stream, unless the stream has ended. */
 const push = (stream: PassThrough, data: Uint8Array) => void (stream.writableEnded || stream.write(data));
 
+/** A snapshot's name as a bake names it: its team (`team/`) and its tag (`:default`) aside. */
+const bareName = (full: string): string => full.replace(/:[^:/]*$/, "").split("/").at(-1) ?? full;
+/** The most pages of E2B's snapshots a sweep's listing reads (MachineBake.images). */
+const SNAPSHOT_PAGES = 50;
+
 /** E2B's sandboxes as a MachineHost (../host.ts). */
 class E2BHost implements MachineHost {
 	readonly descriptor = E2B;
@@ -245,13 +253,16 @@ class E2BHost implements MachineHost {
 	readonly #Sandbox: SdkSandboxClass;
 	readonly #connection: E2BConnectionOptions;
 	readonly #requestMs: number;
+	/** E2B's API over fetch, the key in its X-API-KEY header as the SDK sends it: for a snapshot's template alone (#lastUse). */
+	readonly #rest: Rest;
 	/** Each sandbox create or connect gave, by id, for envd's commands and files: let go of at its delete. */
 	readonly #sandboxes = new Map<string, Sandbox>();
 
-	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial") {
+	constructor(Sandbox: E2BSandboxClass, connection: E2BConnectionOptions, requestMs: number, connect: "exec" | "dial", fetcher: typeof fetch) {
 		this.#Sandbox = Sandbox as SdkSandboxClass;
 		this.#connection = connection;
 		this.#requestMs = requestMs;
+		this.#rest = rest({ base: connection.apiUrl, headers: () => ({ "X-API-KEY": connection.apiKey, Accept: "application/json" }), vendor: E2B.id, fetch: fetcher, timeoutMs: requestMs });
 		this.facts = {
 			daemon: "child",
 			isolation: "microvm",
@@ -270,6 +281,97 @@ class E2BHost implements MachineHost {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
 			this.upload = (id, path, bytes, ctx) => this.#upload(id, path, bytes, ctx);
 		}
+		// Snapshots where the SDK has them (e2b 2.x's Sandbox.createSnapshot and deleteSnapshot), scoped to the key's
+		// account: a hash of the API and the key, never the key itself.
+		// listSnapshots, where the SDK has it, finds a bake's image by its name after a restart (MachineBake.find).
+		const sdk = this.#Sandbox as Partial<Pick<SdkSandboxClass, "createSnapshot" | "deleteSnapshot" | "listSnapshots">>;
+		if (connect === "exec" && typeof sdk.createSnapshot === "function" && typeof sdk.deleteSnapshot === "function") {
+			this.bake = {
+				scope: createHash("sha256").update(`e2b\n${connection.domain}\n${connection.apiUrl}\n${connection.apiKey}`).digest("hex"),
+				snapshot: (id, name, ctx) => this.#snapshot(id, name, ctx),
+				// E2B keeps a snapshot until it is deleted: images lists the old builds' for the adapter to delete (MachineBake.images).
+				...(typeof sdk.listSnapshots === "function"
+					? { find: (name: string, ctx: HostCall) => this.#findSnapshot(name, ctx), images: (prefix: string, ctx: HostCall) => this.#listedSnapshots(prefix, ctx) }
+					: {}),
+				forget: async (image, ctx) => {
+					await this.#Sandbox.deleteSnapshot(image, this.#api(ctx.timeoutMs, ctx.signal));
+				},
+			};
+		}
+	}
+
+	/**
+	 * A bake's image by its name (MachineBake.find): listSnapshots asked for that name, and the snapshot one of whose
+	 * names is it, its team (`team/`) and tag (`:default`) aside. E2B keeps one template per name: a bake of the same name
+	 * again builds over it, never beside it.
+	 */
+	async #findSnapshot(name: string, ctx: HostCall): Promise<{ image: string } | undefined> {
+		const { signal, ...api } = this.#api(ctx.timeoutMs, ctx.signal);
+		const items = await this.#Sandbox.listSnapshots({ ...api, name }).nextItems(signal ? { signal } : {});
+		const found = items.find((one) => one.names.some((full) => bareName(full) === name));
+		return found === undefined ? undefined : { image: found.snapshotId };
+	}
+
+	/**
+	 * This key's snapshots whose names start with prefix (MachineBake.images), their team and tag aside: listSnapshots
+	 * page by page (E2B lists the key's team's alone), each with the id the listing answered (team/name:tag, what
+	 * deleteSnapshot takes) and its last use, read by #lastUse from the name it listed. A listing past SNAPSHOT_PAGES
+	 * pages fails: none is deleted.
+	 */
+	async #listedSnapshots(prefix: string, ctx: HostCall): Promise<ListedBake[]> {
+		const { signal, ...api } = this.#api(ctx.timeoutMs, ctx.signal);
+		const pages = this.#Sandbox.listSnapshots(api);
+		const listed: { image: string; name: string; full: string }[] = [];
+		for (let page = 0; pages.hasNext; page++) {
+			if (page === SNAPSHOT_PAGES) throw new HostError("vendor", `E2B's listing of snapshots ran past ${SNAPSHOT_PAGES} pages`);
+			for (const { snapshotId, names } of await pages.nextItems(signal ? { signal } : {})) {
+				const full = names.find((one) => bareName(one).startsWith(prefix));
+				if (full !== undefined) listed.push({ image: snapshotId, name: bareName(full), full });
+			}
+		}
+		const read: ListedBake[] = [];
+		for (const { image, name, full } of listed) {
+			const lastUsedAt = await this.#lastUse(full, ctx);
+			read.push({ image, name, ...(lastUsedAt === undefined ? {} : { lastUsedAt }) });
+		}
+		return read;
+	}
+
+	/**
+	 * A snapshot's last use, from its template (two calls the SDK has no method for): the template's id by the name the
+	 * listing gave (GET /templates/aliases/{team/name}), then the template (GET /templates/{templateID}; it takes no
+	 * snapshot id, team/name:tag, and answers 404). Its lastSpawnedAt, else its createdAt: live on 12-03, a sandbox made
+	 * from a snapshot left lastSpawnedAt null and spawnCount 0, so in practice a snapshot's age counts from its making.
+	 * updatedAt is no use of it. None when the answer has neither. A refusal throws.
+	 */
+	async #lastUse(full: string, ctx: HostCall): Promise<Date | undefined> {
+		const alias = await this.#rest.json("GET", this.#rest.url(`/templates/aliases/${encodeURIComponent(full)}`), { timeoutMs: ctx.timeoutMs }, ctx.signal);
+		if (!alias.ok) throw new HostError(alias.error.code, alias.error.message);
+		const { templateID } = (alias.value ?? {}) as { templateID?: unknown };
+		if (typeof templateID !== "string" || templateID === "") throw new HostError("vendor", `E2B named no template for the snapshot ${full}`);
+		const answer = await this.#rest.json("GET", this.#rest.url(`/templates/${encodeURIComponent(templateID)}`), { timeoutMs: ctx.timeoutMs }, ctx.signal);
+		if (!answer.ok) throw new HostError(answer.error.code, answer.error.message);
+		const template = (answer.value ?? {}) as Record<string, unknown>;
+		for (const field of ["lastSpawnedAt", "createdAt"]) {
+			const at = typeof template[field] === "string" ? dateOf(template[field]) : undefined;
+			if (at !== undefined) return at;
+		}
+		return undefined;
+	}
+
+	readonly bake?: MachineBake;
+
+	/**
+	 * The seed as a snapshot (Sandbox.createSnapshot), which Sandbox.create takes as its template: full, memory and disk,
+	 * so a sandbox made from it resumes in ms where a filesystem snapshot cold-boots. Nothing of ours runs in the seed when
+	 * it is taken (provider.ts #seed: the daemon installed and read back, init never started, every command exited), so
+	 * a resume starts none: init and computerd start in each sandbox after its create, new processes. The clones share
+	 * the seed's kernel memory, its boot_id too (README, E2B). The mode is said, never the SDK's default. The name is the bake's own (account, image and daemon build): a bake of it
+	 * again, after a restart that found none, builds over that template, so E2B keeps one per name whatever the restarts.
+	 */
+	async #snapshot(id: string, name: string, ctx: HostCall): Promise<{ image: string }> {
+		const info = await this.#Sandbox.createSnapshot(id, { ...this.#api(ctx.timeoutMs, ctx.signal), name, mode: "full" });
+		return { image: info.snapshotId };
 	}
 
 	errorCode(error: unknown): ComputerErrorCode {
@@ -508,7 +610,7 @@ export class E2BProvider extends HostedProvider {
 	constructor(options: E2BProviderOptions) {
 		// A caller who still names the option is told it is gone, whatever its value: it once let public traffic in.
 		if (typeof options === "object" && options !== null && Object.hasOwn(options, "publicStream")) throw new Error(PUBLIC);
-		const { apiKey, Sandbox, domain = DEFAULT_DOMAIN, apiUrl, template, kind = "desktop", maxLifetimeMs = HOBBY_MAX_MS, connect, ...rest } = options;
+		const { apiKey, Sandbox, domain = DEFAULT_DOMAIN, apiUrl, template, kind = "desktop", maxLifetimeMs = HOBBY_MAX_MS, connect, fetch: fetcher, ...rest } = options;
 		const via = connectOf(E2B, { connect });
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the E2B API key, is required: the provider reads no environment, so the caller passes it");
 		const lacks = ["create", "connect", "getInfo", "setTimeout", "kill", "list"].filter((name) => typeof (Sandbox as unknown as Record<string, unknown>)?.[name] !== "function");
@@ -523,7 +625,7 @@ export class E2BProvider extends HostedProvider {
 		if (named !== undefined && (typeof named !== "string" || !TEMPLATE.test(named))) {
 			throw new Error(`the E2B template (${settingName("template")}) is the name or id of an E2B template, such as "${boxE2bTemplate()}" (the box template), not ${JSON.stringify(template)}`);
 		}
-		super(new E2BHost(Sandbox, connectionOptions({ apiKey, domain, ...(api === undefined ? {} : { apiUrl: api }) }), timeoutsOf(rest.timeouts).requestMs, via), { ...rest, kind, maxLifetimeMs });
+		super(new E2BHost(Sandbox, connectionOptions({ apiKey, domain, ...(api === undefined ? {} : { apiUrl: api }) }), timeoutsOf(rest.timeouts).requestMs, via, fetcher ?? fetch), { ...rest, kind, maxLifetimeMs });
 		this.#template = named;
 	}
 }

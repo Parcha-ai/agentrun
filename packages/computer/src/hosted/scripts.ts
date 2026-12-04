@@ -272,6 +272,49 @@ export function closedSocketsOf(output: string): string[] {
 const LOG_SCRIPT = ["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
 
 /**
+ * verify: [d, e, n, k, u]. A machine started from a baked image (one with the daemon already at d, put there by install
+ * in a seed: ./bake.ts) holds the daemon to this create's expected sha256 before anything starts it: the path root's
+ * alone (`held`), then the binary's sha256, printed as install prints it, and compared with e. A daemon that is not
+ * there, not root's alone, or reads another sha256 fails it with its words (exit 6, or 7 for the sha256), and nothing
+ * else is done. Then, as install does: k, when set, a synced folder's directory, made u's (uid:gid), 0700; n, when set,
+ * this create's nonce, written to the marker a pid1 entrypoint waits for, so the entrypoint starts the daemon only once
+ * it was read back here.
+ */
+const VERIFY_SCRIPT = [
+	"# agentrun-computer: verify",
+	// Not x: held() assigns x.
+	"d=$1; e=$2; n=${3-}; k=${4-}; u=${5-}",
+	ROOT,
+	HELD,
+	'held "$d" || exit 6',
+	'w=$(sha256sum "$d" | cut -c1-64)',
+	'echo "sha256 $w"',
+	'[ -n "$e" ] && [ "$w" = "$e" ] || { echo "the daemon at $d reads sha256 $w, not ${e:-none}, so it is not started"; exit 7; }',
+	'[ -z "$k" ] || { [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; exit 8; }',
+	`[ -z "$n" ] || { printf '%s\\n' "$n" | $p tee "$d.installed" >/dev/null; } || { echo "the daemon at $d was read back, but its marker was not written"; exit 5; }`,
+].join("\n");
+
+/**
+ * ready: a child's whole start from a baked image, one command: [r, r root-only paths, verify's five arguments, then
+ * start's arguments]. The host's root-only paths made root's alone (when r is above 0), the daemon read back (verify),
+ * then start (the session buses closed, then init), each as its own script does it, each step only once the one before
+ * it passed: a daemon that reads another sha256 starts nothing. Each keeps its words (verify's `sha256` line, start's
+ * `closed` lines and START_REFUSED). One command where the upload path runs boot after the upload: on a vendor whose
+ * command is a round trip, each is time before the computer answers. A root-only path holds no space.
+ */
+const READY_SCRIPT = [
+	"# agentrun-computer: ready",
+	'c=$1; shift; r=; while [ "$c" -gt 0 ]; do r="$r $1"; shift; c=$((c - 1)); done',
+	// Split on spaces alone, never expanded here: root-only reads its paths as given.
+	"set -f",
+	`[ -z "$r" ] || sh -c ${quote(ROOT_ONLY_SCRIPT)} sh $r || exit $?`,
+	"set +f",
+	`sh -c ${quote(VERIFY_SCRIPT)} sh "$1" "$2" "$3" "$4" "$5" || exit $?`,
+	"shift 5",
+	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
+].join("\n");
+
+/**
  * A pid1 machine's main process: waits, bounded, for the daemon this create installed to be moved into place executable
  * (the marker beside it, `<daemon>.installed`, holds this create's nonce: a daemon the image had at the path, or one an
  * earlier install left, has none, or another, and is never started), then becomes it with exec, so init is the machine's main process and the machine ends when init does. It starts init as start does a
@@ -325,6 +368,10 @@ export interface HostedCommands {
 	log: string[];
 	/** pid1: the machine's command. */
 	entrypoint: string[];
+	/** pid1, from a baked image: the daemon there read back and held to sha256, then the marker the entrypoint waits for. */
+	verify: string[];
+	/** child, from a baked image: rootOnly, the daemon read back (verify, no marker), the session buses, then init: one command. */
+	ready: string[];
 }
 
 /**
@@ -357,12 +404,15 @@ export function hostedCommands({
 	const init = initScriptArgs({ deadline, user, display, maxDeadline, network, windowManager, publicEgress });
 	const initArgs = ["init", ...initFlags({ deadline, user, maxDeadline, network, windowManager, publicEgress })];
 	const atomicArgs = atomic ? ["1", sha256, nonce] : workspace ? ["", "", ""] : [];
+	const folder = workspace ? [WORKSPACE, user] : ["", ""];
 	const startArgs = [String(sockets.length), ...sockets, INIT_LOG, ...argvOf(INIT_SCRIPT, init)];
 	return {
 		install: argvOf(INSTALL_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, ...atomicArgs, ...(workspace ? [WORKSPACE, user] : [])]),
-		start: argvOf(START_SCRIPT, startArgs),
+		verify: argvOf(VERIFY_SCRIPT, [DAEMON_IN_COMPUTER, sha256, nonce, ...folder]),
 		// A child has no entrypoint waiting on a marker: no nonce.
-		boot: argvOf(BOOT_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, "1", sha256, "", workspace ? WORKSPACE : "", workspace ? user : "", ...startArgs]),
+		ready: argvOf(READY_SCRIPT, [String(rootOnly.length), ...rootOnly, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs]),
+		start: argvOf(START_SCRIPT, startArgs),
+		boot: argvOf(BOOT_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, "1", sha256, "", ...folder, ...startArgs]),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),
 		log: argvOf(LOG_SCRIPT, [INIT_LOG]),
 		sockets: argvOf(SOCKETS_SCRIPT, sockets),
@@ -472,7 +522,7 @@ const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringi
 /**
  * What the daemon reports of itself, read back through it: hello, its credentials (no capability in any set,
  * no_new_privs, no groups, a seccomp filter), its network (its own loopback alone, from its /proc/self/net/dev), its
- * working directory and binary. Each read is bounded by timeoutMs and the caller's signal. `gate`: the network of a
+ * working directory and binary, the four sent together. Each read is bounded by timeoutMs and the caller's signal. `gate`: the network of a
  * computer just started, whatever it is, whose probe is the network gate too (isolation.ts readNetworkGate: no route
  * out, no resolver it can reach), its report the value's `probe`, so the first call never goes out before it passed.
  */
@@ -480,7 +530,15 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
-	const status = await connection.client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() });
+	// Every read is from inside, none tries an outside address: all four are sent together, and their answers are held to
+	// what was declared in this order, the first that failed answering for them all, as when they ran one by one.
+	const { client } = connection;
+	const [status, net, cwd, exe] = await Promise.all([
+		client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
+		gate !== undefined ? readNetworkGate(client, gate, timeoutMs, bounded()) : readOwnNetwork(client, timeoutMs, bounded()).then((read) => (read.ok ? ok({ drift: read.value, report: undefined }) : read)),
+		client.call("files.stat", { path: "/proc/self/cwd" }, { signal: bounded() }),
+		client.call("files.stat", { path: "/proc/self/exe" }, { signal: bounded() }),
+	]);
 	if (!status.ok) return fail(status.error.code === "aborted" && !signal?.aborted ? "timeout" : status.error.code, `reading the daemon's /proc/self/status: ${status.error.message}`);
 	const fields = new Map<string, string>();
 	for (const line of Buffer.from(status.value.data, "base64").toString("utf8").split("\n")) {
@@ -502,23 +560,15 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 		if (value === undefined || !/^0+$/.test(value)) found.push(`daemon ${set}: declared no capabilities, read back ${show(value)}`);
 	}
 	if (fields.get("Seccomp") !== "2") found.push(`daemon seccomp: declared 2 (the filter that refuses vsock and io_uring), read back ${show(fields.get("Seccomp"))}`);
-	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe).
-	let probe: ProbeReport | undefined;
-	if (gate !== undefined) {
-		const net = await readNetworkGate(connection.client, gate, timeoutMs, bounded());
-		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
-		found.push(...net.value.drift);
-		probe = net.value.report;
-	} else {
-		const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
-		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
-		found.push(...net.value);
-	}
-	for (const [path, want, what] of [
-		["/proc/self/cwd", WORK, "working directory"],
-		["/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
+	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe);
+	// with a gate, also no way out (readNetworkGate), its report the value's probe.
+	if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
+	found.push(...net.value.drift);
+	const probe = net.value.report;
+	for (const [stat, path, want, what] of [
+		[cwd, "/proc/self/cwd", WORK, "working directory"],
+		[exe, "/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
 	] as const) {
-		const stat = await connection.client.call("files.stat", { path }, { signal: bounded() });
 		if (!stat.ok) return fail(stat.error.code === "aborted" && !signal?.aborted ? "timeout" : stat.error.code, `reading the daemon's ${path}: ${stat.error.message}`);
 		if (stat.value.target !== want) found.push(`daemon ${what}: declared ${want}, read back ${show(stat.value.target)}`);
 	}

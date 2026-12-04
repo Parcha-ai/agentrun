@@ -6,13 +6,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
@@ -30,9 +31,10 @@ const steps = STEPS.map(name => {
 const step = steps.join('\n');
 
 // Stub verify-published: --allow-absent exits 3 (absent), 0 (EXISTING, or published by an earlier run: the same bytes are there)
-// or 1 (MISMATCH: other bytes); --pins --self, the wait for the launcher and the packages it pins, logs its start and passes
-// once they are listed: at once, a second later for a package in PINS_LATE, or never for one in PINS_NEVER (exit 1, as the real wait's budget
-// running out); a plain verification waits a little, so the waits can be seen to overlap, then passes unless the package is BAD. For a
+// or 1 (MISMATCH: other bytes); --pins, the wait before the launcher's upload for the packages it pins, logs its start (`deps`) and
+// passes once npm serves them: at once, a second later for a package in DEPS_LATE, or never for one in DEPS_NEVER (exit 1); --pins
+// --self, the wait for the launcher and the packages it pins, logs its start and passes once they are served: at once, a second
+// later for a package in PINS_LATE, or never for one in PINS_NEVER (exit 1, as the real wait's budget running out); a plain verification waits a little, so the waits can be seen to overlap, then passes unless the package is BAD. For a
 // package in KILL_CHECK, --allow-absent first kills the check that runs it, so that check ends without saying what it found.
 const verifier = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 const [, , , pkg, flag] = process.argv;
@@ -44,8 +46,12 @@ if (flag === '--allow-absent') {
   if (has('MISMATCH')) { log('mismatch'); process.exit(1); }
   process.exit(3);
 }
-if (flag === '--pins') {
-  if (process.argv[5] !== '--self') { console.error('the launcher waits for itself too: ' + process.argv.slice(2).join(' ')); process.exit(2); }
+if (flag === '--pins' && process.argv[5] === undefined) {
+  log('deps');
+  if (has('DEPS_NEVER')) { log('deps-never'); console.error('Registry never served the tarball of @scope/a@0.1.0-beta.99: HTTP 404'); process.exit(1); }
+  setTimeout(() => { log('deps-served'); process.exit(0); }, has('DEPS_LATE') ? 1000 : 0);
+} else if (flag === '--pins') {
+  if (process.argv[5] !== '--self') { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
   log('pins');
   if (has('PINS_NEVER')) { log('pins-never'); console.error('Registry packuments never listed @scope/a@0.1.0-beta.99 (full: HTTP 404)'); process.exit(1); }
   setTimeout(() => { log('pins-listed'); process.exit(0); }, has('PINS_LATE') ? 1000 : 0);
@@ -124,6 +130,11 @@ console.log('| tag move |');
 `;
 const MOVE_LINE = '| tag move |\n';
 const FLOOR = '0.1.0-beta.68';
+// The real archive check (scripts/release-prebuilt.mjs --check-archive), run from the scratch directory as its root.
+const archiveCheck = `import { execFileSync } from 'node:child_process';
+try { execFileSync(process.execPath, [${JSON.stringify(fileURLToPath(new URL('./release-prebuilt.mjs', import.meta.url)))}, ...process.argv.slice(2)], { stdio: 'inherit' }); }
+catch (error) { process.exitCode = error.status ?? 1; }
+`;
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
 // npm's dist-tags for each package unless a run names its own: older than every version this release publishes.
 const DIST_TAGS = { '@scope/a': { latest: '0.1.0-beta.98' }, '@scope/b': { latest: '0.1.0-beta.98' }, '@scope/launcher': { latest: '0.4.37', next: '0.4.37' } };
@@ -200,7 +211,17 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/release-cut.mjs'), cut);
     await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
     await writeFile(join(dir, 'scripts/release-tag-move.mjs'), move);
-    await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: ['a', 'b', 'c'].map(directory => ({ directory, filename: `${directory}.tgz` })) }));
+    await writeFile(join(dir, 'scripts/release-prebuilt.mjs'), archiveCheck);
+    // The archives, and the receipt and the plan that name each one's sha256, as the verify job leaves them.
+    await mkdir(join(dir, '.release/packages'));
+    const archives = [];
+    for (const directory of ['a', 'b', 'c']) {
+      const bytes = `the verified archive of ${directory}\n`;
+      await writeFile(join(dir, '.release/packages', `${directory}.tgz`), bytes);
+      archives.push({ directory, name: manifests[directory].name, version: manifests[directory].version, filename: `${directory}.tgz`, sha256: createHash('sha256').update(bytes).digest('hex') });
+    }
+    await writeFile(join(dir, '.release/verification.json'), JSON.stringify({ status: 'passed', packages: archives.map(({ directory, ...entry }) => entry) }));
+    await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: archives }));
     // Stub npm: records every command line, and each publish as it starts and, a moment later, as it ends, so publishes that
     // overlap can be seen to; a package named in PUBLISH_FAILS is refused, as npm refuses a publish it cannot complete. A dist-tag
     // add or rm is logged as `tagged <directory> <tag>` or `untagged <directory> <tag>` (the fake registry's dist-tags follow
@@ -217,7 +238,8 @@ async function publishRuns(runs) {
       current = run;
       asked.length = 0;
       registryAsked.length = 0;
-      const { hosted, floor = FLOOR, distTags, landed, ...env } = run;
+      const { hosted, floor = FLOOR, distTags, landed, tampered, ...env } = run;
+      if (tampered) await writeFile(join(dir, '.release/packages', `${tampered}.tgz`), 'other bytes\n');
       await writeFile(join(dir, 'packages/c/package.json'), JSON.stringify({ ...manifests.c, agentrun: { hostedServeFloor: floor } }));
       const output = join(dir, 'github-output');
       const summary = join(dir, 'step-summary');
@@ -276,20 +298,23 @@ test('every package is checked, then published at once, then every published pac
 // npm does not check dependencies at publish. beta.81's step waited, one layer after another, for npm to list the packages each
 // package pins: 18 of its 20 minutes. Only the launcher waits now: beta.84 published it at once, npm listed it at 10:49:33Z, minutes
 // before the serve it pins, and `npx @parcha/agentrun` failed with ETARGET (notarget) until serve was listed.
-// The launcher now goes up beside the others under a holding tag nobody installs from, so npm lists it while it lists serve, and
-// its own tag moves to it once npm lists it and its pins: a moved tag shows in about 6 s (beta.136, beta.137), where listing the
-// launcher took 2.5 to 4 minutes after serve.
-test('only the launcher waits for the registry to list the packages it pins and itself; it goes up beside the others under the holding tag, and its tag moves once they are listed', async () => {
-  const { status, stderr, events, npm } = await publish({ PINS_LATE: 'c' });
+// The launcher goes up under a holding tag nobody installs from, and its own tag moves to it once npm lists and serves it and its
+// pins: a moved tag shows in about 6 s (beta.136, beta.137). It goes up only once npm serves what it pins: an upload under any tag
+// is installed by its exact version once npm lists it, and beta.151's launcher, listed under the holding tag before serve, failed
+// `npx @parcha/agentrun@0.4.119` with ETARGET at 13:31:15Z.
+test('only the launcher waits for the registry: it goes up under the holding tag once npm serves the packages it pins, after the others, and its tag moves once npm serves it too', async () => {
+  const { status, stderr, events, npm } = await publish({ DEPS_LATE: 'c', PINS_LATE: 'c' });
   assert.equal(status, 0, stderr);
-  assert.deepEqual(events.filter(event => /^pins/.test(event)), ['pins c', 'pins-listed c'], 'no other package asks for its pins');
-  assert.ok(events.indexOf('publish-start c') < Math.max(events.indexOf('publish a'), events.indexOf('publish b')), `the launcher goes up beside the others: ${events.join(', ')}`);
-  assert.ok(events.indexOf(`tagged c ${HOLD}`) < events.indexOf('pins c'), 'under the holding tag, before the wait');
+  assert.deepEqual(events.filter(event => /^(deps|pins)/.test(event)), ['deps c', 'deps-served c', 'pins c', 'pins-listed c'], 'no other package asks for its pins');
+  assert.ok(Math.max(events.indexOf('publish a'), events.indexOf('publish b')) < events.indexOf('deps c'), `the others go up first: ${events.join(', ')}`);
+  assert.ok(events.indexOf('deps-served c') < events.indexOf('publish-start c'), `the launcher goes up once npm serves its pins: ${events.join(', ')}`);
+  assert.ok(events.indexOf(`tagged c ${HOLD}`) < events.indexOf('pins c'), 'under the holding tag, before its own wait');
   assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
   assert.deepEqual(events.filter(event => /^verified /.test(event)).sort(), ['verified a', 'verified b', 'verified c']);
   assert.ok(events.indexOf('pins-listed c') < events.indexOf('older-launchers latest') && events.indexOf('older-launchers latest') < events.indexOf('tagged c latest'), `then it waits for the older releases' launchers, then its tag moves: ${events.join(', ')}`);
   assert.ok(events.indexOf('tagged c latest') < events.indexOf(`untagged c ${HOLD}`) && events.indexOf(`untagged c ${HOLD}`) < events.indexOf('wait c'), 'then the holding tag goes, before the verification');
   assert.deepEqual(npm.filter(line => line.startsWith('dist-tag ')), [moved('latest'), UNHELD], 'one move and one removal');
+  assert.deepEqual(npm.filter(line => line.includes('.release/packages/c.tgz')), [published('c', HOLD)], 'one upload of the launcher, under the holding tag');
 });
 
 // The listing lag is measured from the time each upload ended, so the step records it as npm accepts each one, the launcher's too;
@@ -350,6 +375,17 @@ test('pins npm never lists hold the launcher back as a refused publish: it stays
   assert.match(stderr, /npm refused publishing c; every package published was verified/);
 });
 
+test('pins npm never serves keep the launcher from going up at all: nothing installs its exact version, the others are published and verified, and the step fails naming it', async () => {
+  const { status, stdout, stderr, events, npm, receipts } = await publish({ DEPS_NEVER: 'c' });
+  assert.equal(status, 1);
+  assert.ok(events.includes('deps-never c'), 'it waited for its pins');
+  assert.ok(!events.includes('publish-start c') && !events.includes('pins c'), `the launcher never went up: ${events.join(', ')}`);
+  assert.deepEqual(npm.filter(line => line.includes('.release/packages/c.tgz') || /\bdist-tag\b/.test(line)), [], 'no upload of it and no tag moved');
+  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
+  assert.match(stdout, /never served the tarball of @scope\/a@0\.1\.0-beta\.99/, 'its log says which pin npm never served');
+  assert.match(stderr, /npm refused publishing c; every package published was verified/);
+});
+
 test('a failed verification fails the release, after every published package was verified', async () => {
   const { status, stderr, events, receipts } = await publish({ BAD: 'b' });
   assert.notEqual(status, 0);
@@ -365,6 +401,13 @@ test('a resumed release skips a version already published with the same bytes, a
   assert.ok(events.includes('publish b') && events.includes('verified b') && events.includes('publish c') && events.includes('verified c'));
 });
 
+test('an archive that is not the one the release verified stops the release: nothing is published, and the step fails naming it', async () => {
+  const { status, stderr, events, npm } = await publish({ tampered: 'b' });
+  assert.notEqual(status, 0);
+  assert.deepEqual(publishes(events), []);
+  assert.deepEqual(npm, [], 'npm is never asked');
+  assert.match(stderr, /the archive check of b stopped the release: The archive of @scope\/b, b\.tgz, is not the one the release verified: sha256 [0-9a-f]{64}, verified [0-9a-f]{64}, planned [0-9a-f]{64}; nothing was published/);
+});
 test('a version already published with other bytes is never published over, and nothing is published', async () => {
   const { status, stderr, events, npm, receipts } = await publish({ MISMATCH: 'b' });
   assert.equal(status, 1);
