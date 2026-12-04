@@ -21,6 +21,10 @@ const cgroup = (files) => (path) => {
   return files[name];
 };
 
+/** What containerMemory reads: the fullest level's figures, its level, and what each level read holds (`levels`, by
+ *  level in MiB; the fullest alone when omitted). */
+const reading = (level, usedMib, limitMib, levels = { [level]: usedMib }) => ({ usedBytes: usedMib * MIB, limitBytes: limitMib * MIB, level, usedAt: new Map(Object.entries(levels).map(([at, mib]) => [at, mib * MIB])) });
+
 const fieldsOf = (line) => Object.fromEntries(line.split(" ").slice(1).map((pair) => pair.split("=")));
 
 test("cgroup v2: the container's memory is memory.current less the inactive page cache, of memory.max", () => {
@@ -29,7 +33,7 @@ test("cgroup v2: the container's memory is memory.current less the inactive page
     "memory.max": `${1024 * MIB}\n`,
     "memory.stat": `anon ${700 * MIB}\nfile ${200 * MIB}\nactive_file ${50 * MIB}\ninactive_file ${100 * MIB}\n`,
   });
-  assert.deepEqual(containerMemory("/cg", read), { usedBytes: 800 * MIB, limitBytes: 1024 * MIB });
+  assert.deepEqual(containerMemory("/cg", read), reading("v2:/", 800, 1024));
 });
 
 test("cgroup v1: memory.usage_in_bytes less total_inactive_file, of memory.limit_in_bytes", () => {
@@ -38,7 +42,7 @@ test("cgroup v1: memory.usage_in_bytes less total_inactive_file, of memory.limit
     "memory/memory.limit_in_bytes": `${2048 * MIB}`,
     "memory/memory.stat": `cache ${200 * MIB}\ntotal_inactive_file ${150 * MIB}\n`,
   });
-  assert.deepEqual(containerMemory("/cg", read), { usedBytes: 450 * MIB, limitBytes: 2048 * MIB });
+  assert.deepEqual(containerMemory("/cg", read), reading("v1:/", 450, 2048));
 });
 
 test("a container with no limit, or no cgroup to read, has no memory to guard", () => {
@@ -50,7 +54,7 @@ test("a container with no limit, or no cgroup to read, has no memory to guard", 
 
 test("a stat file without the inactive page cache counts all the usage", () => {
   const read = cgroup({ "memory.current": `${512 * MIB}`, "memory.max": `${1024 * MIB}`, "memory.stat": "anon 1\n" });
-  assert.deepEqual(containerMemory("/cg", read), { usedBytes: 512 * MIB, limitBytes: 1024 * MIB });
+  assert.deepEqual(containerMemory("/cg", read), reading("v2:/", 512, 1024));
 });
 
 test("the gate refuses from 85% of the limit, and claims again only below 80%", async () => {
@@ -224,7 +228,7 @@ test("under the host's cgroup namespace, the memory is read in the process's own
     "system.slice/docker-abc.scope/memory.current": `${900 * MIB}`,
     "system.slice/docker-abc.scope/memory.stat": `inactive_file ${100 * MIB}\n`,
   });
-  assert.deepEqual(containerMemory("/cg", v2, () => "0::/system.slice/docker-abc.scope\n"), { usedBytes: 800 * MIB, limitBytes: 1024 * MIB });
+  assert.deepEqual(containerMemory("/cg", v2, () => "0::/system.slice/docker-abc.scope\n"), reading("v2:/system.slice/docker-abc.scope", 800, 1024));
   const pod = cgroup({
     "kubepods/pod1/c1/memory.max": "max",
     "kubepods/pod1/c1/memory.current": "1",
@@ -232,14 +236,14 @@ test("under the host's cgroup namespace, the memory is read in the process's own
     "kubepods/pod1/memory.current": `${1800 * MIB}`,
     "kubepods/pod1/memory.stat": "inactive_file 0\n",
   });
-  assert.deepEqual(containerMemory("/cg", pod, () => "0::/kubepods/pod1/c1\n"), { usedBytes: 1800 * MIB, limitBytes: 2048 * MIB }, "the pod's limit when the container has none");
+  assert.deepEqual(containerMemory("/cg", pod, () => "0::/kubepods/pod1/c1\n"), reading("v2:/kubepods/pod1", 1800, 2048), "the pod's limit when the container has none");
   const v1 = cgroup({
     "memory/memory.limit_in_bytes": "9223372036854771712",
     "memory/docker/abc/memory.limit_in_bytes": `${512 * MIB}`,
     "memory/docker/abc/memory.usage_in_bytes": `${500 * MIB}`,
     "memory/docker/abc/memory.stat": `total_inactive_file ${50 * MIB}\n`,
   });
-  assert.deepEqual(containerMemory("/cg", v1, () => "12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n0::/\n"), { usedBytes: 450 * MIB, limitBytes: 512 * MIB }, "v1's memory controller's line");
+  assert.deepEqual(containerMemory("/cg", v1, () => "12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n0::/\n"), reading("v1:/docker/abc", 450, 512), "v1's memory controller's line");
   assert.equal(containerMemory("/cg", v2, () => "0::/\n"), undefined, "its own namespace's root, with no limit: none");
   const both = cgroup({
     "kubepods/pod1/c1/memory.max": `${512 * MIB}`,
@@ -249,21 +253,21 @@ test("under the host's cgroup namespace, the memory is read in the process's own
     "kubepods/pod1/memory.current": `${900 * MIB}`,
     "kubepods/pod1/memory.stat": "inactive_file 0\n",
   });
-  assert.deepEqual(containerMemory("/cg", both, () => "0::/kubepods/pod1/c1\n"), { usedBytes: 900 * MIB, limitBytes: 1024 * MIB }, "a parent fuller than the container's own limit is the one read");
+  assert.deepEqual(containerMemory("/cg", both, () => "0::/kubepods/pod1/c1\n"), reading("v2:/kubepods/pod1", 900, 1024, { "v2:/kubepods/pod1/c1": 100, "v2:/kubepods/pod1": 900 }), "a parent fuller than the container's own limit is the one read");
   const v1both = cgroup({
     "memory/docker/abc/memory.limit_in_bytes": `${512 * MIB}`,
     "memory/docker/abc/memory.usage_in_bytes": `${100 * MIB}`,
     "memory/docker/memory.limit_in_bytes": `${1024 * MIB}`,
     "memory/docker/memory.usage_in_bytes": `${950 * MIB}`,
   });
-  assert.deepEqual(containerMemory("/cg", v1both, () => "4:memory:/docker/abc\n"), { usedBytes: 950 * MIB, limitBytes: 1024 * MIB }, "and on cgroup v1");
+  assert.deepEqual(containerMemory("/cg", v1both, () => "4:memory:/docker/abc\n"), reading("v1:/docker", 950, 1024, { "v1:/docker/abc": 100, "v1:/docker": 950 }), "and on cgroup v1");
   const ownFuller = cgroup({
     "a/memory.max": `${100 * MIB}`,
     "a/memory.current": `${95 * MIB}`,
     "memory.max": `${1024 * MIB}`,
     "memory.current": `${200 * MIB}`,
   });
-  assert.deepEqual(containerMemory("/cg", ownFuller, () => "0::/a\n"), { usedBytes: 95 * MIB, limitBytes: 100 * MIB }, "the container's own when it is the fuller");
+  assert.deepEqual(containerMemory("/cg", ownFuller, () => "0::/a\n"), reading("v2:/a", 95, 100, { "v2:/a": 95, "v2:/": 200 }), "the container's own when it is the fuller");
 });
 
 test("the runner beside a server (the CLI's start) pauses on its container's memory as the runner subcommand does: its run waits, a launch is taken, and below 80% it claims", { timeout: 90_000 }, async (t) => {

@@ -3159,6 +3159,10 @@ export interface operations {
         runner?: "refused";
       };
       runner_refused?: string;
+      read_ahead?: {
+        missed: number;
+        failed: number;
+      };
     };
   };
   getLearnedWorkflowReplay: {

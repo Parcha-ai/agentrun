@@ -385,6 +385,10 @@ export interface CodexHarness extends Harness {
   warm(ctx: DriveContext): () => Promise<void>;
 }
 
+/** Marks the abort listener a session's start at open puts on its drive's signal, so a test can tell it from others
+ *  without reading stacks (which a bundle renames): it goes once the drive takes the start, or once the session lets it go. */
+const EARLY_START_LISTENER: unique symbol = Symbol.for('agentrun.codex.early-start-listener');
+
 export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   const builtinsOn = options.builtins ?? false;
   if (options.sandboxMode !== undefined) {
@@ -402,7 +406,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   /** Nothing left to do: no turn a crash cut off, nothing in the inbox. */
   const idle = (ctx: DriveContext) => !recoveryNote(ctx.state()) && ctx.pending().length === 0;
   /** Each drive's early start (warm), until its drive takes it. */
-  const earlyStarts = new WeakMap<DriveContext, Promise<EarlyStart | undefined>>();
+  const earlyStarts = new WeakMap<DriveContext, { started: Promise<EarlyStart | undefined>; unlisten: () => void }>();
 
   return {
     name: options.name ?? 'codex',
@@ -441,12 +445,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (!ctx.signal.aborted) log('codex: the app-server could not start before the first message: the drive starts it', { error: String((err as Error)?.message ?? err).slice(0, 200) });
         return undefined;
       });
-      earlyStarts.set(ctx, started);
+      // A drive stopped before it took its start (the session closed, its host's signal) leaves nothing running. The
+      // listener goes once the drive takes the start or the session lets it go: the host's signal outlives both.
+      const onAbort = Object.assign(() => void letGo(), { [EARLY_START_LISTENER]: true });
+      const unlisten = () => ctx.signal.removeEventListener('abort', onAbort);
       const letGo = async () => {
+        unlisten();
         await (await started)?.close();
       };
-      // A drive stopped before it took its start (the session closed, its host's signal) leaves nothing running.
-      ctx.signal.addEventListener('abort', () => void letGo(), { once: true });
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+      earlyStarts.set(ctx, { started, unlisten });
       return letGo;
     },
   };
@@ -489,6 +497,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   async function startAppServer(ctx: DriveContext, spec: CodexMachine, machine: SessionMachine, mode: () => Promise<SandboxMode>, rollout?: { path: string; bytes: () => Uint8Array }): Promise<{ proc: SessionProcess; sandboxMode: SandboxMode }> {
     const { dirs, root: cwd } = machine;
     const home = dirs.home;
+    // A stopped drive or open wipes nothing: a late start on a session folder another drive is using would take its
+    // CODEX_HOME from under it.
+    ctx.signal.throwIfAborted();
     await machine.files.wipe();
     const sandboxMode = await mode();
     const config = codexConfig({
@@ -636,10 +647,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   /** The drive's early start, if `warm` made one and it started: the drive's own (`usable`), or closed. One whose process
    *  or link ended before the drive came is closed too, and the drive starts its own as it does with none. */
   async function takeEarly(ctx: DriveContext, usable: boolean): Promise<EarlyStart | undefined> {
-    const started = earlyStarts.get(ctx);
-    if (!started) return undefined;
+    const entry = earlyStarts.get(ctx);
+    if (!entry) return undefined;
     earlyStarts.delete(ctx);
-    const early = await started;
+    // The drive holds the start from here (its own stop and finally end it): the session's signal needs no hold on it.
+    entry.unlisten();
+    const early = await entry.started;
     if (!early) return undefined;
     const alive = early.alive();
     if (usable && alive && early.claim()) return early;
@@ -673,35 +686,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     const { steps, machine } = early ?? (await attach(ctx, spec, deadline, inDrive));
     const { dirs, root: cwd } = machine;
     const codexHome = dirs['codex-home'];
-    // The Drive's manifest (`hw.sandbox-files`): what the Files panel shows, kept in the log so it reads with no VM.
-    const driveId = ctx.docs?.read(SANDBOX_DOC).value.driveId;
-    const driveFiles = new DriveFiles(ctx, machine, { ...(typeof driveId === 'string' ? { driveId } : {}), log });
-
-    // The session's thread and its rollout, as the log has them. A thread
-    // whose first line (session_meta) never reached the log cannot be
-    // resumed: the drive starts a new one. A path the log holds is checked
-    // again: only a canonical one is ever uploaded or tailed.
-    const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
-    const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
-    const resume = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
-    // Settled before Codex starts (below): a host call the rollout left with no output gets one.
-    let lines = resume ? restored : [];
-    // The restored rollout's length in bytes, where the tail starts. Its bytes are made only for the upload (rolloutFile), never
-    // kept: the drive's frame lives as long as the drive, and a long run's rollout would be held there a second time.
-    let rolloutLength = 0;
-    const rolloutFile = (): Uint8Array => {
-      const bytes = new TextEncoder().encode(rolloutText(lines));
-      rolloutLength = bytes.length;
-      return bytes;
-    };
-
-    // A `never` tool waits for the journal: its call is in the log before its intent (the barrier ran first, below).
-    // The host's gate first, inside the bridge: after the call's line is in the log (the barrier) and before its intent, so
-    // a refused or parked call leaves no intent, and a parked one's line is there for the resume to settle it.
-    // A code-mode script's calls (Codex's own `exec-<uuid>` ids) answer the script, not the model: outside the turn's split.
-    const bridge = toolBridge(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
-    /** What the model must hear about this attach (a lost Drive), once per invocation, with its first message; acknowledged after that turn. */
-    let notes = machine.notes.length && !invocation.notesShown ? machine.notes.map((n) => `[Sandbox] ${n}`).join('\n') : undefined;
     let proc: SessionProcess | undefined;
     let tail: MachineTail | undefined;
     let tailBroken = false;
@@ -713,6 +697,38 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     // alive for the rest of the session, one more for each turn.
     const unlisten: (() => void)[] = [];
     try {
+      // From here every path out goes through the finally: a throw in the setup below (the Files manifest, the log's
+      // thread, the tool bridge) still closes the machine, its model steps and an early start's process.
+      if (early) proc = early.proc;
+      // The Drive's manifest (`hw.sandbox-files`): what the Files panel shows, kept in the log so it reads with no VM.
+      const driveId = ctx.docs?.read(SANDBOX_DOC).value.driveId;
+      const driveFiles = new DriveFiles(ctx, machine, { ...(typeof driveId === 'string' ? { driveId } : {}), log });
+
+      // The session's thread and its rollout, as the log has them. A thread
+      // whose first line (session_meta) never reached the log cannot be
+      // resumed: the drive starts a new one. A path the log holds is checked
+      // again: only a canonical one is ever uploaded or tailed.
+      const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
+      const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
+      const resume = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
+      // Settled before Codex starts (below): a host call the rollout left with no output gets one.
+      let lines = resume ? restored : [];
+      // The restored rollout's length in bytes, where the tail starts. Its bytes are made only for the upload (rolloutFile), never
+      // kept: the drive's frame lives as long as the drive, and a long run's rollout would be held there a second time.
+      let rolloutLength = 0;
+      const rolloutFile = (): Uint8Array => {
+        const bytes = new TextEncoder().encode(rolloutText(lines));
+        rolloutLength = bytes.length;
+        return bytes;
+      };
+
+      // A `never` tool waits for the journal: its call is in the log before its intent (the barrier ran first, below).
+      // The host's gate first, inside the bridge: after the call's line is in the log (the barrier) and before its intent, so
+      // a refused or parked call leaves no intent, and a parked one's line is there for the resume to settle it.
+      // A code-mode script's calls (Codex's own `exec-<uuid>` ids) answer the script, not the model: outside the turn's split.
+      const bridge = toolBridge(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
+      /** What the model must hear about this attach (a lost Drive), once per invocation, with its first message; acknowledged after that turn. */
+      let notes = machine.notes.length && !invocation.notesShown ? machine.notes.map((n) => `[Sandbox] ${n}`).join('\n') : undefined;
       if (resume) {
         // Validate before the bridge can approve or dispatch another effect. Earlier versions could retain a synthetic
         // result without a native ordinal; preserve that history and refuse rather than repair it or replay its effect.
@@ -730,12 +746,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         });
       }
       let sandboxMode: SandboxMode = 'read-only';
-      if (early) proc = early.proc;
+      // An early start's process is `proc` already (above, for the finally); a start of the drive's own becomes it here.
+      let child: SessionProcess;
+      if (early) child = early.proc;
       else {
         const verdict = async (): Promise<SandboxMode> => (builtinsOn ? (options.sandboxMode ?? (await sandboxVerdict(ctx, spec, machine, journal))) : 'read-only');
-        ({ proc, sandboxMode } = await startAppServer(ctx, spec, machine, verdict, resume ? { path: resume.path, bytes: rolloutFile } : undefined));
+        ({ proc: child, sandboxMode } = await startAppServer(ctx, spec, machine, verdict, resume ? { path: resume.path, bytes: rolloutFile } : undefined));
+        proc = child;
       }
-      const child = proc;
 
       // Everything the drive waits on also ends when the child dies, the link is lost or the drive stops.
       const stopped = new Promise<never>((_, reject) => {

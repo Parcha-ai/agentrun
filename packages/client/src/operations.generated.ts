@@ -5864,6 +5864,10 @@ export type GetHealthResponse = {
     runner?: "refused";
   };
   runner_refused?: string;
+  read_ahead?: {
+    missed: number;
+    failed: number;
+  };
 };
 
 /** The MCP endpoint: this API's tools, for a coding agent (POST /mcp). */

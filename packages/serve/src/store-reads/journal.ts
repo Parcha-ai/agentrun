@@ -3,9 +3,10 @@
 // its own database file ("SELECT record FROM entries ORDER BY id") and fed the same pure renderer; these read the one store instead.
 // The renderer and the hearing keep their words; only where the entries come from changes.
 import { createHash } from "node:crypto";
+import { inspect } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOf, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -238,13 +239,14 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
   // as a CLI's calls do. A grade's feedback round's words read as the reviewer's message (withFeedback), marked as no
   // message of the job's (feedbackMarked).
-  const render = (catalog?: ReadonlyMap<string, string>) => feedbackMarked(timelineOf(withPaidCosts(withFeedback(piShaped(entries))), catalog ? { ...read, catalog } : read), entries);
-  const first = render();
+  timelineRenders.seen?.(runId);
+  const render = async (catalog?: ReadonlyMap<string, string>) => feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(entries))), catalog ? { ...read, catalog } : read), entries);
+  const first = await render();
   const catalog = await runCatalog(store, runId, first);
   // An MCP tool whose `mcp__<server>__<tool>` is too long is called by its hashed wire name, which reads as no tool's own:
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
-  const rendered = hashed.size ? render(hashed) : first;
+  const rendered = hashed.size ? await render(hashed) : first;
   const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
@@ -606,6 +608,69 @@ export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: 
   return { bytes: cuts?.bytes ?? 0, texts: kept.length, sets: cuts?.sets.size ?? 0, kept };
 }
 
+/** For tests: told each time a run's timeline is rendered (runTimeline), with the run's id. */
+export const timelineRenders: { seen?: (runId: string) => void } = {};
+
+/** Refused: a Whole served, logged or turned into text. */
+export class WholeRefused extends Error {
+  constructor(how: string) {
+    super(`a run's whole timeline is never ${how}: it is unredacted; serve its rows through the run's redactor`);
+    this.name = "WholeRefused";
+  }
+}
+
+/** A run's timeline rendered whole: settled as asked, no text cap and no redactor, so every held value and secret the run
+ *  wrote is in it. It is never served or logged: JSON, text and inspection of it throw (WholeRefused), and it is no row
+ *  list to the type checker. Two readers take from it, each through its own redactor or schema: answerOfWhole (a
+ *  structured answer's raw text) and wholeAnswers (a cut final answer's text, served through `whole.serve`). */
+export class Whole {
+  readonly #rows: readonly TimelineEvent[];
+  /** Each id's last row's text, indexed in one pass the first time a text is asked for. */
+  #textById: Map<string, string | null> | undefined;
+  constructor(rows: readonly TimelineEvent[]) {
+    this.#rows = rows;
+  }
+  /** The text of row `id` (its last row of that id), else undefined (no such row) or null (no text). */
+  textOf(id: string): string | null | undefined {
+    if (!this.#textById) {
+      this.#textById = new Map();
+      for (const row of this.#rows) this.#textById.set(row.id, row.text);
+    }
+    return this.#textById.get(id);
+  }
+  /** The rows to `read`, a reader that gives back no row of them. */
+  readWith<T extends string | null>(read: (rows: readonly TimelineEvent[]) => T): T {
+    return read(this.#rows);
+  }
+  toJSON(): never {
+    throw new WholeRefused("serialized");
+  }
+  toString(): never {
+    throw new WholeRefused("made text");
+  }
+  [Symbol.toPrimitive](): never {
+    throw new WholeRefused("made text");
+  }
+  [inspect.custom](): never {
+    throw new WholeRefused("logged");
+  }
+}
+
+/** How a view renders its run's Whole, once per rendering asked (settled or not, text caps): `wholeOf(options)` renders it
+ *  over `records` (the records the view read, so the journal is read once) the first time those options are asked for,
+ *  and gives the same Whole after. Nothing is rendered until a reader asks. */
+export type WholeOf = (options: Pick<TimelineOptions, "settled" | "caps">) => Promise<Whole>;
+export function wholeOfRecords(store: Store, runId: string, context: Context, records?: Records): WholeOf {
+  const made = new Map<string, Promise<Whole>>();
+  return (options) => {
+    const read = { settled: options.settled, caps: { ...options.caps, text: Number.POSITIVE_INFINITY } };
+    const key = JSON.stringify([options.settled ?? "unset", read.caps]);
+    let whole = made.get(key);
+    if (!whole) made.set(key, (whole = runTimeline(store, runId, context, read, records).then((rows) => new Whole(rows))));
+    return whole;
+  };
+}
+
 /** `rows` (runTimeline's, rendered with `options`) with each final answer whole, as main served a run's answer: the renderer
  *  cuts a row's text at CAPS.text, and its redactor (`options.redact`, key-refusal.ts redacted) reads only the head a row
  *  shows and cuts the rest, ending what it cut in "..." (short of the cap when it replaced a held value there), or giving
@@ -614,7 +679,7 @@ export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: 
  *  of the rows' redactor, the same row by its id (its entry's), and given through `whole.serve`, which reads every byte
  *  of it and never cuts. Every other row is as it was. What it read is kept only while no run's text was forgotten since
  *  `since` (servedSince, taken before the read began). */
-export async function wholeAnswers(store: Store, runId: string, context: Context, rows: TimelineEvent[], options: TimelineOptions, whole: WholeAnswer, since: number): Promise<TimelineEvent[]> {
+export async function wholeAnswers(store: Store, runId: string, context: Context, rows: TimelineEvent[], options: TimelineOptions, whole: WholeAnswer, since: number, wholeOf: WholeOf = wholeOfRecords(store, runId, context)): Promise<TimelineEvent[]> {
   // The rows' redactor gives exactly "[redacted]" for a text whose head it read was all held or secret-shaped values: the
   // rest of the answer is past what it read, so that row is read again too.
   const cut = (row: TimelineEvent) => row.kind === "final_answer" && row.text !== null && (row.text.length >= CAPS.text || row.text.endsWith("...") || row.text === "[redacted]");
@@ -623,7 +688,7 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
   let kept = answersServed.get(store.origin);
   if (!kept) answersServed.set(store.origin, (kept = new ByteLru<string>(() => answerBudget.bytes, (key, served) => CUT_ENTRY + 2 * (key.length + served.length))));
   const keyOf = (row: TimelineEvent) => `${runId}\0${row.id}\0${whole.key}`;
-  let uncut: Map<string, string | null> | undefined;
+  let uncut: Whole | undefined;
   const out: TimelineEvent[] = [];
   for (const row of rows) {
     if (!cut(row)) {
@@ -633,8 +698,8 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
     const key = keyOf(row);
     let served = kept.get(key);
     if (served === undefined) {
-      uncut ??= new Map((await runTimeline(store, runId, context, { settled: options.settled, caps: { ...options.caps, text: Number.POSITIVE_INFINITY } })).map((one) => [one.id, one.text]));
-      const text = uncut.get(row.id);
+      uncut ??= await wholeOf(options);
+      const text = uncut.textOf(row.id);
       if (text === undefined || text === null) {
         out.push(row);
         continue;

@@ -107,15 +107,38 @@ test("the work during a hold names at most DOING_NAMED, and keeps only the last 
   assert.deepEqual(new LoopDoing(() => 0).during(1_000), [], "nothing under way, nothing ended: none");
 });
 
-test("the gauge line: the loop's delay median, 99th percentile and longest, heap used and total, resident memory, and the work under way", () => {
+test("the gauge line: the loop's delay median, 99th percentile and longest, heap used and total, resident memory, the work under way, and the reads built again inside a snapshot", () => {
   assert.equal(SERVER_GAUGE_EVERY_MS, 60_000);
-  const line = serverGaugeLine({ p50Ms: 10.4, p99Ms: 210.6, maxMs: 27_695.2, heapUsedBytes: 512 * MIB, heapTotalBytes: 700 * MIB, rssBytes: 1_100 * MIB, inFlight: 7 });
+  const line = serverGaugeLine({ p50Ms: 10.4, p99Ms: 210.6, maxMs: 27_695.2, heapUsedBytes: 512 * MIB, heapTotalBytes: 700 * MIB, rssBytes: 1_100 * MIB, inFlight: 7, readAhead: { missed: 2, failed: 1 } });
   assert.match(line, /event=server_gauge /);
   const fields = fieldsOf(line);
   assert.deepEqual(
-    [fields.loop_p50_ms, fields.loop_p99_ms, fields.loop_max_ms, fields.heap_used_mib, fields.heap_total_mib, fields.rss_mib, fields.in_flight],
-    ["10", "211", "27695", "512", "700", "1100", "7"],
+    [fields.loop_p50_ms, fields.loop_p99_ms, fields.loop_max_ms, fields.heap_used_mib, fields.heap_total_mib, fields.rss_mib, fields.in_flight, fields.read_ahead_missed, fields.read_ahead_failed],
+    ["10", "211", "27695", "512", "700", "1100", "7", "2", "1"],
   );
+});
+
+test("the gauge says the reads built again inside a snapshot over each interval, 0 when none were", async () => {
+  const lines = [];
+  const counts = { missed: 5, failed: 3 };
+  const gauge = startServerGauge({ write: (line) => lines.push(line), inFlight: () => 0, everyMs: 30, fallbacks: () => counts });
+  const said = async (n) => {
+    for (let i = 0; i < 200 && lines.length < n; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+  await said(1);
+  counts.missed += 2;
+  counts.failed += 1;
+  const at = lines.length;
+  await said(at + 1);
+  const next = lines.length;
+  await said(next + 1);
+  gauge.stop();
+  const of = (line) => [fieldsOf(line).read_ahead_missed, fieldsOf(line).read_ahead_failed];
+  assert.deepEqual(of(lines[0]), ["0", "0"], "the counts before the gauge started are not this interval's");
+  assert.ok(lines.slice(at - 1).some((line) => of(line)[0] === "2" && of(line)[1] === "1"), lines.join("\n"));
+  assert.deepEqual(of(lines.at(-1)), ["0", "0"], "an interval with none says 0");
+  const total = lines.reduce((sum, line) => sum + Number(of(line)[0]), 0);
+  assert.equal(total, 2, "each said once");
 });
 
 test("the gauge says its line every interval until stopped, with this process's figures", async () => {
@@ -130,6 +153,25 @@ test("the gauge says its line every interval until stopped, with this process's 
   assert.ok(Number(fields.rss_mib) > 0 && Number(fields.heap_used_mib) > 0);
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(lines.length, said, "none after its stop");
+});
+
+test("the gauge's counts are the process's own: a read ahead that failed in a view is said on the next line", async () => {
+  const { readAheadSaid } = await import("../dist/read-ahead.js");
+  const lines = [];
+  const gauge = startServerGauge({ write: (line) => lines.push(line), inFlight: () => 0, everyMs: 30 });
+  const warn = console.warn;
+  const warned = [];
+  console.warn = (line) => warned.push(line);
+  try {
+    readAheadSaid("view", "run-9")("StoreDeadline", "failed");
+  } finally {
+    console.warn = warn;
+  }
+  for (let i = 0; i < 200 && !lines.some((line) => fieldsOf(line).read_ahead_failed === "1"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  gauge.stop();
+  assert.ok(lines.some((line) => fieldsOf(line).read_ahead_failed === "1"), lines.join("\n"));
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /^at=\S+ event=read_ahead_failed reader=view run=run-9 read=StoreDeadline$/);
 });
 
 test("a delay the monitor recorded reads past its own 20 ms sampling interval, never below 0", () => {

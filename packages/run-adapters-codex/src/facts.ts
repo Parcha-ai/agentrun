@@ -5,6 +5,9 @@ import { codexPolicy } from "./host/policy.js";
 import { codexSchemaProblems } from "./schema.js";
 import { CODEX_BASE_INPUT_TOKENS, CODEX_INSTALL, CODEX_VERSION } from "./versions.js";
 
+/** The Codex version this adapter pins: what a host names its state seed's folder by, read without loading the adapter. */
+export { CODEX_VERSION };
+
 export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",

@@ -239,9 +239,10 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
   const { api } = await serve(t);
   const good = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages", "llm"] });
   assert.deepEqual([good.status, good.body.ok, good.body.issues], [200, true, []]);
+  // A call node's tool its tools leave out is a warning, never an issue: its run binds it anyway (tools.ts grantedTools).
   const unlisted = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages"] });
-  assert.equal(unlisted.body.ok, false);
-  assert.deepEqual(unlisted.body.issues.map((i) => [i.path, i.code]), [["/root/steps/2", "TOOL_NOT_LISTED"]]);
+  assert.deepEqual([unlisted.body.ok, unlisted.body.issues], [true, []], JSON.stringify(unlisted.body));
+  assert.deepEqual(unlisted.body.warnings.filter((w) => w.startsWith("TOOL_NOT_LISTED")), ['TOOL_NOT_LISTED: call node "summary" at /root/steps/2 uses the tool llm, which the revision\'s tools do not list; its run binds it anyway']);
   const bad = docsFlow();
   bad.root.steps[0].itemsPath = "";
   const wrong = await api("POST", "/workflows/validate", { workflow: bad });
@@ -255,9 +256,26 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
   assert.ok(field, JSON.stringify(saved.body.error.fields));
   assert.equal(field.code, "NODE_FIELD_INVALID");
   assert.match(field.message, /itemsPath/);
-  // A call node's tool its tools leave out is validate's TOOL_NOT_LISTED above, but the run binds it anyway (tools.ts
-  // grantedTools): the save takes it.
+});
+
+test("validate answers what a save refuses, no more: a call node's tool its tools leave out is a warning and saves; an unknown schema is refused by both at one path", async (t) => {
+  const { api } = await serve(t);
+  // The run binds a call node's tool whether the revision's tools list it or not (tools.ts grantedTools): validate warns,
+  // the save of the same body takes it.
+  const unlisted = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages"] });
+  assert.deepEqual([unlisted.status, unlisted.body.ok, unlisted.body.issues], [200, true, []], JSON.stringify(unlisted.body));
+  assert.ok(unlisted.body.warnings.some((w) => w.startsWith("TOOL_NOT_LISTED") && w.includes("/root/steps/2") && w.includes("the tool llm")), JSON.stringify(unlisted.body.warnings));
   assert.equal((await api("POST", "/agents", flowAgent("unlisted", docsFlow(), { tools: ["pdf_pages"] }))).status, 201);
+  // A schema the workflow does not define: validate's issues are the save's 422 fields, code for code, path for path.
+  const unknown = docsFlow();
+  unknown.root.steps[2].out = "Missing";
+  const checked = await api("POST", "/workflows/validate", { workflow: unknown, tools: ["pdf_pages"] });
+  assert.equal(checked.body.ok, false, JSON.stringify(checked.body));
+  const saved = await api("POST", "/agents", flowAgent("unknown", unknown, { tools: ["pdf_pages"] }));
+  assert.equal(saved.status, 422, JSON.stringify(saved.body));
+  const refused = saved.body.error.fields.filter((f) => f.field.startsWith("definition.workflow")).map((f) => [f.field.slice("definition.workflow".length), f.code]);
+  assert.deepEqual(refused, [["/root/steps/2", "SCHEMA_UNKNOWN"]], JSON.stringify(saved.body.error.fields));
+  assert.deepEqual(checked.body.issues.map((i) => [i.path, i.code]), refused);
 });
 
 test("a map's items name the branch each route in its body took for them", async (t) => {

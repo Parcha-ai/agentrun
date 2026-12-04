@@ -2,8 +2,8 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { workflowGraph } from "@dsl/graph";
-import { NodeDrawer } from "@/components/NodeDrawer";
-import type { Decision, RunGraph } from "@/lib/runGraph";
+import { NodeDrawer } from "@/workflow-ui/components/NodeDrawer";
+import type { Decision, RunGraph } from "@/workflow-ui/lib/runGraph";
 
 // A decision's evidence and images come from pages the provider fetched: a URL there is server data, never trusted. Only an
 // http or https one is a link (or an image's source); any other is said as text, with no <a> and no <img>.

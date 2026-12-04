@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ciVerdict, gateSubject, onMain, readCiVerdict, requiredChecks } from './release-ci-gate.mjs';
+import { BURST, ciVerdict, gateSubject, getJson, onMain, readCiVerdict, requiredChecks } from './release-ci-gate.mjs';
 
 const sha = 'a'.repeat(40);
 const required = ['verify', 'lean'];
@@ -65,6 +65,74 @@ test('main holds a commit when the compare of it with main says main is at it or
   assert.equal(await holds(null), false);
 });
 
+// A fake GitHub that answers `sequence` in order: a number is that status, an Error is a request that got no answer, anything else is the JSON.
+const replies = (sequence, calls = []) => async (url) => {
+  calls.push(url);
+  const next = sequence.shift();
+  if (next instanceof Error) throw next;
+  return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => structuredClone(next) };
+};
+const timedOut = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+const burst = n => Array(n).fill(502);
+
+test('the cut\'s reads wait out a burst of 5xx answers: 5, 10, 20, 40, 60 and 60 s apart, at most 195 s of waiting over 7 attempts', async () => {
+  assert.deepEqual(BURST, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]);
+  assert.equal(BURST.reduce((sum, ms) => sum + ms, 0), 195_000);
+  assert.ok(BURST.every(ms => ms <= 60_000));
+  // A cut failed on 2026-12-04 because GitHub answered 502 three times, 10 s apart. Six failed answers in a row are waited out now.
+  let waited = [];
+  const calls = [];
+  const wait = async ms => { waited.push(ms); };
+  const held = await onMain({ repository: 'o/r', sha, token: 't', fetchImpl: replies([502, 503, 502, 504, 502, 502, { status: 'identical' }], calls), wait });
+  assert.equal(held, true);
+  assert.equal(calls.length, 7);
+  assert.deepEqual(waited, BURST);
+  waited = [];
+  const verdict = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: replies([...burst(6), rules(), { workflow_runs: [] }, { workflow_runs: [] }, { workflow_runs: [run({ jobs: undefined })] }, { jobs: run().jobs }]), wait });
+  assert.deepEqual(verdict, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] }, 'main\'s required checks read after a burst of six');
+  assert.deepEqual(waited, BURST);
+  // A 429 and a request that got no answer are part of a burst too.
+  waited = [];
+  assert.equal(await onMain({ repository: 'o/r', sha, token: 't', fetchImpl: replies([429, timedOut(), 500, timedOut(), 429, 502, { status: 'ahead' }]), wait }), true);
+  assert.deepEqual(waited, BURST);
+  // A burst that does not end gives up closed after the 7th attempt, naming the last status, having waited 195 s.
+  waited = [];
+  calls.length = 0;
+  await assert.rejects(onMain({ repository: 'o/r', sha, token: 't', fetchImpl: replies(burst(8), calls), wait }), /^Error: GitHub answered 502 for repos\/o\/r\/compare\/a{40}\.\.\.main$/);
+  assert.equal(calls.length, 7);
+  assert.deepEqual(waited, BURST);
+  waited = [];
+  await assert.rejects(onMain({ repository: 'o/r', sha, token: 't', fetchImpl: replies([...burst(6), timedOut()]), wait }), /GitHub answered TimeoutError/);
+  assert.deepEqual(waited, BURST);
+});
+
+test('an answer that is not a burst is asked 3 times, 10 s apart, and other reads keep 3 attempts 10 s apart for any failure', async () => {
+  let waited = [];
+  const wait = async ms => { waited.push(ms); };
+  for (const status of [401, 403, 404, 422]) {
+    const calls = [];
+    waited = [];
+    await assert.rejects(onMain({ repository: 'o/r', sha, token: 't', fetchImpl: replies([status, status, status, { status: 'identical' }], calls), wait }), new RegExp(`GitHub answered ${status}`));
+    assert.equal(calls.length, 3, `${status}`);
+    assert.deepEqual(waited, [10_000, 10_000], `${status}`);
+  }
+  // A burst that turns into a refusal stops at the refusal's third attempt.
+  waited = [];
+  await assert.rejects(onMain({ repository: 'o/r', sha, token: 't', fetchImpl: replies([502, 502, 403, { status: 'identical' }]), wait }), /GitHub answered 403/);
+  assert.deepEqual(waited, [5_000, 10_000]);
+  // Without `waits`, a read is the one it was: 3 attempts 10 s apart, a burst or not.
+  for (const failed of [502, 429, timedOut(), 404]) {
+    const calls = [];
+    waited = [];
+    await assert.rejects(getJson('https://api.github.com/repos/o/r/releases', { fetchImpl: replies([failed, failed, failed, []], calls), wait }), /GitHub answered/);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(waited, [10_000, 10_000]);
+  }
+  waited = [];
+  assert.deepEqual(await getJson('https://api.github.com/repos/o/r/releases', { fetchImpl: replies([502, 503, [{ id: 1 }]]), wait, waits: BURST }), [{ id: 1 }]);
+  assert.deepEqual(waited, [5_000, 10_000]);
+});
+
 test('every check the main ruleset requires is one, lean as well as verify', () => {
   assert.deepEqual(requiredChecks(rules()), ['verify', 'lean']);
   assert.deepEqual(requiredChecks([...rules(['verify']), ...rules(['lean', 'verify'])]), ['verify', 'lean'], 'two rulesets: the union');
@@ -107,7 +175,7 @@ test('anything that is not a pass of every required check on this commit, pushed
   stops([run({ id: 3, head_sha: 'd'.repeat(40) }), run({ id: 8, status: 'queued', jobs: undefined })], /run 8 on a{40} is queued/);
 });
 
-test('the reader reads main\'s required checks, the push runs of the exact sha and the newest run\'s latest jobs, retries, and gives up closed after three', async () => {
+test('the reader reads main\'s required checks, the push runs of the exact sha and the newest run\'s latest jobs, retries, and gives up closed after a burst', async () => {
   const calls = [];
   const answers = (sequence) => async (url) => { calls.push(url); const next = sequence.shift(); return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => structuredClone(next) }; };
   const listed = { workflow_runs: [run({ jobs: undefined })] };
@@ -142,13 +210,13 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   assert.match(calls[4], /event=push&branch=main/);
   calls.length = 0;
   // A queue read that fails after its retries (the listing, the run's jobs, or the compare) leaves the verdict to the push run.
-  for (const [failing, at] of [['listing', [502, 502, 502]], ['jobs', [{ workflow_runs: [queued({ jobs: undefined })] }, 502, 502, 502]], ['compare', [{ workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, 404, 404, 404]]]) {
+  for (const [failing, at] of [['listing', burst(7)], ['jobs', [{ workflow_runs: [queued({ jobs: undefined })] }, ...burst(7)]], ['compare', [{ workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, 404, 404, 404]]]) {
     const fallback = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), ...at, listed, { jobs: run().jobs }]), wait: async () => {} });
     assert.deepEqual(fallback, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] }, `the queue's ${failing} failed`);
     calls.length = 0;
   }
   // When the push run does not pass either, the refusal names the unread queue run and the push run.
-  const both = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), 502, 502, 502, listed, { jobs: [job('verify', 'failure'), job('lean')] }]), wait: async () => {} });
+  const both = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), ...burst(7), listed, { jobs: [job('verify', 'failure'), job('lean')] }]), wait: async () => {} });
   assert.equal(both.pass, false);
   assert.match(both.reason, /^the merge-queue run of a{40} could not be read \(GitHub answered 502 for .*event=merge_group.*\); ci\.yml run 7: verify is failure$/);
   calls.length = 0;
@@ -194,8 +262,8 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   assert.equal(calls.filter(url => /runs\?per_page=100$/.test(url)).length, 1);
   calls.length = 0;
   // Main's required checks are not the queue's: a failed read of them still stops the release.
-  await assert.rejects(readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([502, 502, 502]), wait: async () => {} }), /GitHub answered 502/);
-  assert.equal(calls.length, 3);
+  await assert.rejects(readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers(burst(7)), wait: async () => {} }), /GitHub answered 502/);
+  assert.equal(calls.length, 7);
 });
 
 test('a tag main has is its own subject; a release cut off main is vouched for by its one parent, when main has that; anything else stops', async () => {

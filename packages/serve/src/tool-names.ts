@@ -25,6 +25,9 @@ const ENDPOINT = "[A-Za-z0-9_.:{}-][A-Za-z0-9_.:{}/-]{0,199}";
 const PLAIN = `[a-z][a-z0-9_-]{0,63}(?:\\.${TOOL})?`;
 const MCP_PREFIX = "mcp:";
 const MONID_PREFIX = "monid:";
+/** The provider a granted monid endpoint's call is charged by (runner/monid-run.ts), whatever provider monid lists it under:
+ *  the name a run's allowance for monid takes (prices.ts budgetProviders). */
+export const MONID_PROVIDER = "monid";
 const ALL = "*";
 
 /** An MCP server's name. */
