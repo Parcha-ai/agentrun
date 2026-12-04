@@ -23,8 +23,9 @@ import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, PlatformEnded, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { FrameTooLarge } from "./run-channel.js";
+import type { EndableRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { FINAL_STATES, type Fenced, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
@@ -105,7 +106,10 @@ const CLAIM_REFUSED = "claim-refused";
  *  none can go on. */
 const TOO_LARGE = "frame-too-large";
 /** The failed ends no resume can mend: a parked run that ends with one of these fails, never tries again. */
-const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE]);
+/** A failed end's code when the runner ended the run for the machine's cause (PlatformEnded: memory-pressure.ts
+ *  memoryEnder): a resume would start the run the runner just ended. */
+const PLATFORM_ENDED = "platform-ended";
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, PLATFORM_ENDED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -365,6 +369,10 @@ export interface Runner {
   readonly incarnation?: string;
   /** The claims this runner holds and has not lost. */
   held(): Claim[];
+  /** The runs it holds that it may end for its machine's memory (memory-pressure.ts memoryEnder): each held run, not lost,
+   *  stopping or ending, whose loop knows its own processes (Loop.processes). A run's `end` resolves once its end is done, its
+   *  processes gone: true when it ended for the machine's cause, false when it ended on its own terms first. */
+  endable(): EndableRun[];
   /** Stops claiming, lets each held run go on to its own end for up to drainMs, then stops every loop left where it can
    *  resume, flushes and releases their runs. `loopsStopping`: told once, RUNNER_RENEWALS_SERVED_MS into the close or
    *  once the drain is over and every loop left has been told to stop, whichever comes first, with the end of a whole
@@ -403,6 +411,10 @@ interface Held {
   handingBack?: Promise<void>;
   /** start() has returned: the run's end (its sweep, flush and release) is under way. A Fenced answer now is no lost claim. */
   ending: boolean;
+  /** Its start threw PlatformEnded (the runner killed its processes for its machine's memory, endable) and its end was
+   *  written: `failed` in the cause's words, or `stopped`/`cancelled` for a person's stop or cancel that was waiting.
+   *  Unset when it ended on its own terms. */
+  platformEnded?: "failed" | "stopped" | "cancelled";
   /** The write that ends the run has landed (the loop's own end commit, or the runner's end of it): the claim is spent,
    *  and renewed no more. Until then an ending claim is still renewed, while its end waits (its census, censusMs). */
   landed: boolean;
@@ -1264,11 +1276,16 @@ export function startRunner(options: RunnerOptions): Runner {
         // A loop that failed with no end written: a person's stop waiting now is the run's end (stopped, its row taken),
         // never refused as a failed run's; else the run ends failed with why. Either way its end is in the journal.
         const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
+        // Ended for the platform's cause once that end is written; a person's stop or cancel waiting ends it as theirs,
+        // and says so.
+        const platform = end.error.code === PLATFORM_ENDED;
         if (stop) {
           if (!(await endStopped(claim, stop, landed))) return;
           end = { state: "stopped" };
+          if (platform) held.platformEnded = stop.kind === "cancel" ? "cancelled" : "stopped";
         } else {
           await endRun(claim, { state: "failed", summary: end.error.message }, [], "withdrawn", landed);
+          if (platform) held.platformEnded = "failed";
         }
       }
       if (end.state === "ended" || end.state === "stopped" || end.state === "failed") {
@@ -1474,7 +1491,7 @@ export function startRunner(options: RunnerOptions): Runner {
         // for good: the run fails in its words, whatever woke it.
         end = error instanceof FrameTooLarge
           ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
-          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : "loop-threw", message: message(error) } };
+          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : "loop-threw", message: message(error) } };
       }
       await finish(held, end, threw);
     })();
@@ -1972,6 +1989,18 @@ export function startRunner(options: RunnerOptions): Runner {
     name,
     ...(incarnation ? { incarnation } : {}),
     held: () => [...runs.values()].filter((held) => !held.fence.lost && !held.ending).map((held) => held.claim),
+    endable: () =>
+      [...runs.values()]
+        .filter((held) => !held.fence.lost && !held.ending && !held.stopping && held.loop.processes && held.loop.endFor)
+        .map((held) => ({
+          runId: held.claim.runId,
+          processes: () => held.loop.processes!(),
+          end: async (cause: string) => {
+            await held.loop.endFor!(cause);
+            await held.done;
+            return held.platformEnded ?? false;
+          },
+        })),
     async close(loopsStopping?: (by: number) => void) {
       if (closed || killed) return;
       closed = true;

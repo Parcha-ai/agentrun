@@ -440,6 +440,7 @@ __all__ = [
     "GetGitHubConnectionResponseObject2InstallationsItem",
     "GetHealthResponse",
     "GetHealthResponseChecks",
+    "GetHealthResponseReadAhead",
     "GetLearnedWorkflowReplayResponse",
     "GetLearnedWorkflowReplayResponseOutcomes",
     "GetLearnedWorkflowReplayResponseScore",
@@ -9632,6 +9633,7 @@ class _GetHealthResponseRequired(TypedDict):
 
 class GetHealthResponse(_GetHealthResponseRequired, total=False):
     runner_refused: str
+    read_ahead: GetHealthResponseReadAhead
 
 
 class _GetHealthResponseChecksRequired(TypedDict):
@@ -9641,6 +9643,11 @@ class _GetHealthResponseChecksRequired(TypedDict):
 
 class GetHealthResponseChecks(_GetHealthResponseChecksRequired, total=False):
     runner: Literal["refused"]
+
+
+class GetHealthResponseReadAhead(TypedDict):
+    missed: int
+    failed: int
 
 
 class _CallMcpBodyRequired(TypedDict):

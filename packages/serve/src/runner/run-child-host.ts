@@ -57,6 +57,7 @@ import { childLearningOf } from "./child-learning.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
@@ -90,7 +91,9 @@ import { logLine } from "../print.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import { processesOf, procRows, type RunProcesses } from "./memory-pressure.js";
+import { SUBREAPER_PERL, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed, FrameTooLarge } from "./run-channel.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
@@ -314,6 +317,10 @@ export class SlotHold {
     } finally {
       this.#kills.delete(reaping);
     }
+  }
+  /** Settled: the slot is going back, and nothing of it is this run's any more. */
+  get settled(): boolean {
+    return this.#settled;
   }
   async settle(): Promise<void> {
     this.#settled = true;
@@ -1186,7 +1193,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         store,
         {
           ...deps.computerDeps, mode, noExec, workspace, sealKey,
-          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
+          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
           // on the run's ledger in its process beside it (heldComputeLedgers).
@@ -1352,6 +1359,9 @@ export interface ChildLoopsOptions {
   readonly log: (line: string) => void;
   /** The program a run's process starts with (default this Node and dist/runner/run-child.js under dist/secrets.js). */
   readonly argv?: readonly string[];
+  /** The argv in front of it that makes a run's process (process isolation) its tree's subreaper (subreaper.ts); default
+   *  subreaperPrefix(), false for none. */
+  readonly subreaper?: readonly string[] | false;
   /** The runs' GenAI tracing: this runner's (otel/tracer.ts), from its OTEL_* env, by default. A run's process posts its
    *  trace's calls here (tracePosts) and exports nothing itself. A test gives its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
@@ -1430,6 +1440,9 @@ const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
  *  the runner (staysInRunner). */
 export function childLoops(options: ChildLoopsOptions): LoopFactory {
+  if (options.isolation.kind !== "uid" && process.platform === "linux" && (options.subreaper ?? subreaperPrefix()) === undefined) {
+    options.log(`runner: no ${SUBREAPER_PERL} to make each run's process its tree's subreaper: a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
+  }
   // Each slot locked on the data directory too: another runner on it whose range overlaps this one's never runs a run
   // on a slot this one holds.
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
@@ -1549,15 +1562,31 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   const up = new Promise<void>((resolve) => (ready = resolve));
   /** This run's hold on its slot (uid isolation), bound at its spawn and settled before the slot goes back. */
   let hold: SlotHold | undefined;
-  /** Kills the run's process and every process it started: its group (process isolation; a program that left the group
-   *  with setsid escapes it, a local install's limit), or every process of its own slot's uid while it holds the slot
-   *  (uid isolation: never a slot it gave back, which another run may hold). */
+  /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
+  let endedFor: string | undefined;
+  /** Kills the run's process and every process it started: under process isolation its group, and every process and
+   *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
+   *  the tools that CLI starts are in that CLI's group, and an orphan is the run's process's child, its subreaper), all
+   *  read before any is killed, so a tool whose parent dies first is still in a group the kill names. That is the end
+   *  for memory (endFor), with the run's process alive. At a run's own end the kill comes once its process has exited:
+   *  its orphans are init's then, and only its own group and the groups of what is left of its tree are reached (a
+   *  harness host kills its CLI's group itself when it closes). Under uid isolation every process of its own slot's uid
+   *  while it holds the slot (never a slot it gave back, which another run may hold). */
   const kill = async (): Promise<void> => {
     if (isolation.kind === "uid") return hold?.kill();
     if (child?.pid === undefined) return;
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {}
+    const tree = processesOf({ root: child.pid }, procRows());
+    const groups = new Set([child.pid, ...tree.map((row) => row.pgid)].filter((group) => group > 1 && group !== process.pid));
+    for (const group of groups) {
+      try {
+        process.kill(-group, "SIGKILL");
+      } catch {}
+    }
+    for (const row of tree) {
+      try {
+        if (row.pid !== process.pid) process.kill(row.pid, "SIGKILL");
+      } catch {}
+    }
   };
   /** Ends the run's process: its channel closed (its loop ended), a grace to exit, then everything it left killed and, on
    *  a slot, the slot reaped. */
@@ -1710,6 +1739,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           mark("runner.tracing", at);
           let extra: Record<string, string> = {};
           let argv = [...(options.argv ?? childArgv())];
+          // Process isolation: the run's process its tree's subreaper (subreaper.ts), so its orphans stay under it. Under
+          // uid isolation every process of the slot's uid is the run's already.
+          const reaper = isolation.kind === "uid" ? undefined : options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
+          if (reaper) argv = [...reaper, ...argv];
           // A claim that resumes a run whose last runner ended before giving its folders back finds them its last slot's,
           // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
           // server's, then given to this slot.
@@ -1841,6 +1874,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             return (await Promise.race([ended, died])) as LoopEnd;
           } catch (error) {
             if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
+            // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
+            if (endedFor !== undefined) throw new PlatformEnded(endedFor);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
             // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
             if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(cut(`the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`));
@@ -1895,6 +1930,18 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
+    },
+    // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
+    // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once
+    // it has exited.
+    processes(): RunProcesses | undefined {
+      if (isolation.kind === "uid") return hold !== undefined && !hold.settled ? { uid: slotId(hold.slot) } : undefined;
+      return child?.pid !== undefined && child.exitCode === null && child.signalCode === null ? { root: child.pid } : undefined;
+    },
+    async endFor(cause: string): Promise<void> {
+      if (endedFor !== undefined || !started) return;
+      endedFor = cause;
+      await kill();
     },
     closing(): void {
       // The close's cut of the release, to the run's process: a loop a person's stop already stops gets no shutdown stop.

@@ -1390,6 +1390,26 @@ export function timelineOf(entries: readonly EntryLike[], options: TimelineOptio
   return usage ? [...projector.rows(), usage] : [...projector.rows()];
 }
 
+/** How many entries timelineOfYielding renders between yields to the event loop. */
+export const TIMELINE_YIELD_EVERY = 256;
+
+/** timelineOf, the same rows, letting the event loop run every `every` entries: a long run's rows rendered outside a store
+ *  snapshot cost its own request time, never every other request's. */
+export async function timelineOfYielding(entries: readonly EntryLike[], options: TimelineOptions = {}, every = TIMELINE_YIELD_EVERY): Promise<TimelineEvent[]> {
+  const projector = createProjector(options);
+  let since = 0;
+  for (const entry of entries) {
+    projector.push(entry);
+    if (++since >= every) {
+      since = 0;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  if (options.settled) for (const [id, call] of projector.open()) projector.interrupt(call, id);
+  const usage = projector.usage(options.turnCut === true);
+  return usage ? [...projector.rows(), usage] : [...projector.rows()];
+}
+
 /** The id of the call a run's turn ended waiting on a person by, or undefined: its last meaningful row is a successful tool
  *  result for a tool that ends its turn (registerTurnEnding — ask_person is serve's). This is the one rule the view reads a
  *  run `input_required` on a question by (the waiting row withAsks appends sits right after this same result), so the

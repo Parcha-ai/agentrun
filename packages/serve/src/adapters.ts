@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { calculateCost, type Model, type ModelCost, type Usage } from "@earendil-works/pi-ai";
 import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parcha/agentrun-kernel";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
-import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
+import { CODEX_VERSION, facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
@@ -539,21 +539,22 @@ async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parch
   return binary;
 }
 
-/** `root` (every version's seed under it) removed now, synchronously, when it is this process's user's: its files and
- *  folders made writable first (a run of this user may have taken that away), links removed, never followed. One of
- *  another user's stays, said. */
-function dropStateSeeds(root: string, log: (line: string) => void): void {
-  const st = lstatSync(root, { throwIfNoEntry: false });
+/** The seed in `dir` (this runner's Codex version's) removed now, synchronously, when it is this process's user's: its
+ *  files and folders made writable first (a run of this user may have taken that away), links removed, never followed.
+ *  One of another user's stays, said. Other versions' seeds, and the work folders of makes under way in other runners on
+ *  this data, are not this runner's: they stay (a make sweeps a work folder once it is old). */
+function dropStateSeed(dir: string, log: (line: string) => void): void {
+  const st = lstatSync(dir, { throwIfNoEntry: false });
   if (!st) return;
-  if (st.uid !== process.getuid?.()) return log(`the Codex state seeds in ${root} are uid ${st.uid}'s, not this runner's: left as they are`);
+  if (st.uid !== process.getuid?.()) return log(`the Codex state seed in ${dir} is uid ${st.uid}'s, not this runner's: left as it is`);
   const writable = (path: string): void => {
     const at = lstatSync(path, { throwIfNoEntry: false });
     if (!at || at.isSymbolicLink()) return;
     chmodSync(path, at.isDirectory() ? 0o700 : 0o600);
     if (at.isDirectory()) for (const name of readdirSync(path)) writable(join(path, name));
   };
-  writable(root);
-  rmSync(root, { recursive: true, force: true });
+  writable(dir);
+  rmSync(dir, { recursive: true, force: true });
 }
 
 /** Where a runner keeps the seed of Codex's state databases for the data `data` (state-seed.ts): beside the installs. */
@@ -588,10 +589,10 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
   // The data its runs are given (DATA_ENV), so the binary and the seed's folder are the ones they look at.
   const env: NodeJS.ProcessEnv = { ...given, [DATA_ENV]: data };
   try {
-    // First, before anything is awaited (the claims start beside this): whatever seed is on the data is removed, never
-    // taken. A run of the data owner's uid (this runner's, or an earlier one's under AGENTRUN_RUN_USER=same) could have
+    // First, before anything is awaited (the claims start beside this): the seed of this runner's Codex version is
+    // removed, never taken. A run of the data owner's uid (this runner's, or an earlier one's under AGENTRUN_RUN_USER=same) could have
     // written it, rows and stamp; only a make of this start's own is given to runs.
-    dropStateSeeds(codexStateSeedRoot(dataOf(env)), log);
+    dropStateSeed(join(codexStateSeedRoot(dataOf(env)), CODEX_VERSION), log);
     if (env[CODEX_STANDIN_ENV] || !harnessOf(env, codexFacts.id)?.installs) return;
     const codex = await load();
     let binary: { path: string } | undefined;
@@ -611,7 +612,7 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
     reachableBySlots(harnessesOf(dataOf(env)));
     const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)), ...(signal ? { signal } : {}) });
     if (signal?.aborted) return;
-    log("dir" in out ? `Codex ${codex.CODEX_VERSION}'s state seed ${out.made ? `made in ${out.ms} ms` : "made by another runner on this data"}: each Codex run starts on a copy of it` : `no state seed for Codex ${codex.CODEX_VERSION} (${out.why}): each Codex run makes its own databases`);
+    log("dir" in out ? `Codex ${codex.CODEX_VERSION}'s state seed made in ${out.ms} ms: each Codex run starts on a copy of it` : `no state seed for Codex ${codex.CODEX_VERSION} (${out.why}): each Codex run makes its own databases`);
   } catch (error) {
     if (signal?.aborted) return;
     log(`no state seed for Codex (${String((error as Error)?.message ?? error).slice(0, 200)}): each Codex run makes its own databases`);

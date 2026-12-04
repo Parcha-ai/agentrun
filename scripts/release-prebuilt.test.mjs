@@ -4,11 +4,12 @@
 // attestation; anything else builds them in the verify job.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import * as prebuilt from './release-prebuilt.mjs';
 
 const { adoptReceipts, artifactName, attestationArgs, attestedBy, checkArchive, findPrebuilt, JOB, queueBundles, RECEIPT_FILES, receiptName, SIGN_JOB, SMOKE_JOB, signatureSummary, timedChecks, trustArchives, waitMinutes, WORKFLOW } = prebuilt;
@@ -175,6 +176,10 @@ function tgz(t, files) {
   const staging = mkdtempSync(join(tmpdir(), 'release-prebuilt-pack-'));
   t.after(() => rmSync(staging, { recursive: true, force: true }));
   for (const [name, text] of Object.entries(files)) { mkdirSync(join(staging, 'package'), { recursive: true }); writeFileSync(join(staging, 'package', name), text); }
+  // A fixed mtime: tar records each file's, so the same files packed a second apart would be other bytes, and a test that packs twice
+  // would see two different archives.
+  for (const name of Object.keys(files)) utimesSync(join(staging, 'package', name), 0, 0);
+  utimesSync(join(staging, 'package'), 0, 0);
   execFileSync('tar', ['-czf', join(staging, 'out.tgz'), '-C', staging, 'package']);
   return readFileSync(join(staging, 'out.tgz'));
 }
@@ -328,6 +333,40 @@ test('each of the run\'s bundles is tried in turn, and gh runs only within the c
   ran.length = 0; at = 201_000;
   assert.equal(await check('/w/.release/tree'), 'the signature checks used their 200 s', 'none once it is spent');
   assert.deepEqual(ran, []);
+  // The clock starts at the first gh, not when the check is made: the receipts and the archives' sha256 are read before it.
+  ran.length = 0; at = 1_000; refusing.clear();
+  const later = attestedBy({ repository: REPO, parent: PARENT, ref, bundles: ['/t/a.json'], run, now: () => at, budget: 200_000 });
+  at = 101_000;
+  assert.equal(await later('/w/.release/tree'), true);
+  assert.deepEqual(ran, [['/t/a.json', 120_000]], 'the whole budget is left at the first gh');
+  ran.length = 0; at = 281_000;
+  await later('/w/.release/tree');
+  assert.deepEqual(ran, [['/t/a.json', 20_000]], 'and it runs from there');
+});
+
+// The budget is a hard limit: gh is killed with SIGKILL at its timeout, which a child can't trap and then exit 0 after the
+// deadline, and a gh killed at its timeout is a refusal, said as such.
+test('a gh killed at its timeout is a refusal, and the kill is SIGKILL', async () => {
+  const ref = `refs/heads/${QUEUE_BRANCH}`;
+  const options = [];
+  for (const [killed, said] of [
+    [{ killed: true, signal: 'SIGKILL', code: null, stderr: '' }, 'gh: killed (SIGKILL) at its 120 s limit'],
+    [{ killed: true, signal: 'SIGTERM', code: null, stderr: 'Loaded 1 attestation from /t/a.json\n' }, 'gh: killed (SIGTERM) at its 120 s limit'],
+    [{ killed: false, signal: 'SIGSEGV', code: null, stderr: '' }, 'gh: ended by SIGSEGV'],
+  ]) {
+    const run = async (command, args, given) => { options.push(given); throw Object.assign(new Error('Command failed'), killed); };
+    assert.equal(await attestedBy({ repository: REPO, parent: PARENT, ref, bundles: ['/t/a.json'], run })('/w/.release/tree'), said, JSON.stringify(killed));
+  }
+  for (const given of options) assert.equal(given.killSignal, 'SIGKILL');
+});
+
+test('with a real child that traps SIGTERM, the check ends at the budget', { skip: process.platform === 'win32' }, async () => {
+  const ref = `refs/heads/${QUEUE_BRANCH}`;
+  // The child ignores SIGTERM and would exit 0 after 5 s: a pass, late, had it been sent SIGTERM.
+  const run = (command, args, options) => promisify(execFile)('sh', ['-c', 'trap "" TERM; sleep 5'], options);
+  const started = Date.now();
+  assert.equal(await attestedBy({ repository: REPO, parent: PARENT, ref, bundles: ['/t/a.json'], run, budget: 1_000 })('/w/.release/tree'), 'gh: killed (SIGKILL) at its 1 s limit');
+  assert.ok(Date.now() - started < 4_000, `ended at the limit, not when the child chose to (${Date.now() - started} ms)`);
 });
 
 // The queue run's attestation, read once (queueBundles): the bundle whose provenance names the run findPrebuilt chose. That field is

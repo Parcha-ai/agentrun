@@ -219,6 +219,11 @@ const HEALTH = {
       },
     },
     runner_refused: { type: "string", description: "With `checks.runner`: why no runner here can take a run, in the runners' own words and their fix.", "x-agentrun-serve": "runners/1" },
+    read_ahead: {
+      type: "object", additionalProperties: false, required: ["missed", "failed"], "x-agentrun-serve": "serve/1",
+      description: "The read-aheads of a run's view that went wrong since the server started, counts alone (absent while it is warming). `missed`: a read the read-ahead did not make, so the view was built again inside one store transaction; any is a bug. `failed`: a read-ahead the store failed, tried once more, then answered as an error.",
+      properties: { missed: { type: "integer", minimum: 0 }, failed: { type: "integer", minimum: 0 } },
+    },
   },
 };
 /** GET /live's answer (liveness.ts Live; listen-first.ts while the server is warming). */
@@ -4575,7 +4580,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         bytes: { type: "integer", minimum: 0, description: "Its size now." },
         finished: { type: "boolean", description: "false while it is still being written: it plays up to its last whole fragment. true once its recording stopped, and for every file once the run has ended and the file has stopped changing (a few seconds after the end)." },
       }, "One video of a computer's screen during the run (H.264 in fragmented MP4)."),
-      description: "On the run read (and an archive's or unarchive's answer) alone, never in a list: the videos of the run's screen, where its agent's computer says `record: true` (a desktop, a phone or a browser, whose every session is a computer of its own), each computer's files in the order they were recorded; empty when nothing was recorded, and for a run whose words are withheld. Read from the files on the machine whose runner recorded them. The video shows everything on the screen: see the agent's `computer.record`.",
+      description: "On the run read (and an archive's or unarchive's answer) alone, never in a list: the videos of the run's screen, where its agent's computer says `record: true` (a desktop, a phone or a browser, whose every session is a computer of its own), each computer's files in the order they were recorded; empty when nothing was recorded, and for a run whose words are withheld. Read from the files on the server's machine, where a runner beside it records, and on an Archil server (Mode 2) from the run's disk, where its runner puts each file once it is finished: a server apart from its runner lists a file once its recording has stopped. The video shows everything on the screen: see the agent's `computer.record`.",
       "x-agentrun-serve": "runvideo/1",
     },
     input: {

@@ -75,7 +75,8 @@ import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
-import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, withoutFeedbackRounds } from "./store-reads/journal.js";
+import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
+import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
@@ -380,7 +381,8 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<
     return known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }) : undefined;
   };
   if (!(await store.runs.get(runId))) return undefined;
-  const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) => store.snapshot((snapshot) => storeRunIn(snapshot, runId, deps, cut, since)));
+  const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
+    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since), readAheadSaid("view", runId)));
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
@@ -425,6 +427,34 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
   return lookingBackOf(stored, (await journalRecords(store.readJournal(stored.id), BACKGROUND_CONTEXT)).entries, () => store.commands(stored.id, 0));
 }
 
+/** The reads storeRunIn makes of run `runId` for `deps`, made in its snapshot ahead of the build (outsideSnapshot): the
+ *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
+ *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
+async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
+  const context = BACKGROUND_CONTEXT;
+  const read = await readRun(store, runId, context);
+  const stored = await store.runs.get(runId);
+  if (!read || !stored) return;
+  // The run's journal, read once: runReflect and wholeAnswers read it again by the same calls, which find it kept.
+  const records = await journalRecords(store.readJournal(runId), context);
+  // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
+  // in any state, so they are read for every run (one indexed read).
+  await store.commands(runId, 0);
+  if (!FINAL_STATES.includes(stored.state)) await absorbedOfRecords(store, runId, records);
+  const launch = await launchOf(store, runId);
+  await store.agents.revision(read.revision);
+  await store.agents.revisions(read.agent);
+  await runLearningEnd(store, runId);
+  const [liveRow] = await store.live.read([runId]);
+  // runTimeline's catalog (its MCP pins and its revision's monid pin, when a row names an MCP tool).
+  await store.mcp.pin(runId);
+  await store.agents.revision(stored.revisionId);
+  if (!deps.factory) return;
+  await store.runs.changesHead();
+  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, deps.now?.() ?? Date.now()), liveRow?.updatedAt, deps.now ?? Date.now);
+  if (stored.state === "running") await factoryChildren(store, runId, records, (text) => text);
+}
+
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
 async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
@@ -454,7 +484,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const terminal = row.state !== "running";
   // Its structured answer, from the final answer as the journal keeps it: never the served text, which a held value
   // (a number among them) or a long answer's cut would have changed, so a block that meets the schema reads as written.
-  const rawAnswer = outputSchema !== undefined && terminal ? answerOf(await runTimeline(store, runId, context, { settled: true, caps: { text: Number.POSITIVE_INFINITY } }, records)) : null;
+  // Rendered whole (no text cap, no redactor) at most once per rendering, over the records above: the structured answer
+  // and a cut final answer read the same Whole when they ask for the same rendering.
+  const wholeOf = wholeOfRecords(store, runId, context, records);
+  const rawAnswer = outputSchema !== undefined && terminal ? (await wholeOf({ settled: true })).readWith(answerOf) : null;
   const structured = outputSchema !== undefined && terminal ? (rawAnswer !== null ? structuredAnswer(rawAnswer, outputSchema) : { why: "the run gave no final answer" }) : undefined;
   // The timeline, then the waiting row a run asking a question shows (withAsks), as the file path's rows carried it, so a
   // run waiting on a question reads the same status and pending.
@@ -466,7 +499,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
-  const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values), since));
+  const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values), since, wholeOf));
   const revisions = await store.agents.revisions(row.agent);
   const version = revisions.findIndex((r) => r.id === row.revision) + 1;
   const ended = await runLearningEnd(store, runId);
