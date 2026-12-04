@@ -47,6 +47,8 @@ test("a server started with --faux and --faux-jev runs a workflow's judge node o
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
     await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 15_000).unref())]);
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    // A killed server is gone only once it has exited: the removal waits for that too.
+    await exited;
   });
   t.after(() => rmSync(home, { recursive: true, force: true }));
   let out = "";
