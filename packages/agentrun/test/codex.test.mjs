@@ -50,7 +50,7 @@ c.on("data", (d) => {
 `;
 
 async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
-  const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined };
+  const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [] };
   let status = "queued";
   const server = createServer(async (req, res) => {
     let body = "";
@@ -73,6 +73,12 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
     const up = readyAtMs === undefined ? ++seen.probes > readyAfter : (++seen.probes, Date.now() - seen.firstProbe >= readyAtMs);
     if (!up) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     seen.attachedAt ??= Date.now();
+    // How each session connection ended: its first bytes after the handshake, and whether it ended (a FIN) or was reset.
+    const session = { first: undefined, ended: false, reset: false };
+    seen.sessions.push(session);
+    socket.once("data", (chunk) => (session.first = [...chunk.subarray(0, 8)]));
+    socket.once("end", () => (session.ended = true));
+    socket.once("error", () => (session.reset = true));
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
     socket.pipe(socket);
   });
@@ -108,6 +114,22 @@ test("agentrun codex --agent: a pane asked for, the TUI attached through the ser
   assert.deepEqual(seen.other, [], "nothing asked of the run at the TUI's exit");
   assert.match(out.err, /run run-7's session goes on\. To attach again: agentrun codex --run run-7\n  To end it: agentrun runs stop run-7\n/);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN), "the token is never printed");
+});
+
+test("the CLI's check that the session is up closes its WebSocket as one closes (a masked close, 1000), never a bare hang-up the server logs as a reset", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-probe-close");
+  const { seen, base } = await standIn(t, { readyAfter: 1 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex]);
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.sessions.length, 2, "the check's connection, then the TUI's");
+  const [check] = seen.sessions;
+  assert.deepEqual(check.first?.slice(0, 2), [0x88, 0x82], `a final close frame, masked, two bytes long: ${JSON.stringify(check.first)}`);
+  const [m0, m1, , , c0, c1] = check.first.slice(2);
+  assert.equal(((c0 ^ m0) << 8) | (c1 ^ m1), 1000, "status 1000, a normal close");
+  assert.deepEqual([check.ended, check.reset], [true, false], "ended with a FIN, not reset");
 });
 
 test("agentrun codex attaches within a moment of the session coming up, and reads the run no more than every 2 s while it waits", { timeout: 60_000 }, async (t) => {

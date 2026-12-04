@@ -35,6 +35,8 @@ const READ_MS = 2_000;
 /** How often the run is read while the TUI is attached: its end ends the TUI, which would only try to reconnect. */
 const WATCH_MS = 5_000;
 const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
+/** A client's WebSocket close: final, masked (a zero mask), status 1000. */
+const CLOSE_FRAME = Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]);
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
 
@@ -226,7 +228,16 @@ function dial(base) {
 function probe(base, path, token) {
   return new Promise((resolve) => {
     const { socket, ready } = dial(base);
-    const done = (status) => (socket.destroy(), resolve(status));
+    let settled = false;
+    // A session's handshake answered is closed as a WebSocket closes (a masked close, 1000), so the session reads a close
+    // and not a reset; anything after it (the session's own close) ends the socket.
+    const done = (status) => {
+      if (settled) return void socket.destroy();
+      settled = true;
+      if (status === 101) socket.end(CLOSE_FRAME);
+      else socket.destroy();
+      resolve(status);
+    };
     socket.setTimeout(15_000, () => done(0));
     socket.once("error", () => done(0));
     socket.once(ready, () => {
