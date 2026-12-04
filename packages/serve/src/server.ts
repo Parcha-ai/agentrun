@@ -110,7 +110,7 @@ import { hostFix, hostName, isLoopbackName, loopbackNames, movedFix } from "./ho
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
-import { type ComputerOf, computerView, type JournalEntry, lapsedOf, sessionIn } from "./computer-view.js";
+import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredViewer, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
@@ -6876,10 +6876,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
               const link = await liveViewerLink(store, sealKey, run.id, answers(run.id));
               return link === undefined ? undefined : { kind: "browser" as const, viewer: link.viewer };
             }
-            // A parked run takes no take-over: its desktop or phone is kept, its screen closed. Its row says parked before
-            // its runner lets the view go, so a viewer still up in that gap is not offered.
-            if (parked) return undefined;
-            return computerViewerLink(store, sealKey, run.id, answers(run.id));
+            return offeredViewer(await computerViewerLink(store, sealKey, run.id, answers(run.id)), parked);
           },
           computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own)),
           session: (kind) => sessionIn(kind, entries, run.terminal || (parked && kind !== "browser")),
