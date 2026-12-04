@@ -333,13 +333,16 @@ function endingReader(id: FetchProvider, guard: Guard | undefined): Reader {
   return { held: () => undefined, read: (url, options) => run.read!(url, options) };
 }
 
-/** The part `part` names of a page read once (webRead), as a WebPage, how it came after it; a read that failed as it is. */
+/** The part `part` names of a page read once (webRead), as a WebPage, how it came after it; a read that failed as it is.
+ *  Each is the call's own, its links array included: the read is the run's, shared by every call for the page, and a
+ *  caller that changes its answer changes no other call's. */
 export function webPart(read: WebRead | WebUnread, part: Part = {}): WebPage {
-  if (!read.ok) return read;
+  if (!read.ok) return { ...read, links: [...read.links] };
   const { via, ...page } = read;
   const said = missesOf(read);
   for (const id of AHEAD) delete page[id];
-  return { ...partOfRead(page, part), via, ...said };
+  const own = partOfRead(page, part);
+  return { ...own, links: [...own.links], via, ...said };
 }
 
 const AHEAD_IDS: ReadonlySet<string> = new Set(AHEAD);
