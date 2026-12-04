@@ -153,6 +153,9 @@ export type Settled = Ended | { end: "charged"; usd: number | null };
 export interface CapOptions {
   /** The run's cap, read before every paid check, so a raise holds from the next one. Undefined: no cap. */
   capUsd(): number | undefined;
+  /** Its host's ceiling (`ceiling_usd`), read with the cap: the wrap-up counts what is left against the higher of the two
+   *  (capReachOf). Undefined: the cap alone. */
+  ceilingUsd?(): number | undefined;
   /** What the run has spent when the cap opens (null: unknown). openCap reads it from `marks`. */
   spentUsd?: number | null;
   now?: () => number;

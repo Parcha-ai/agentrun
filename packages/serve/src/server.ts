@@ -116,7 +116,7 @@ import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
-import { capOfBody, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
+import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -1346,8 +1346,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  provider an allowance may name (prices.ts budgetProviders), so a caller sends one only to a server that takes it.
      *  `raises`: a run's start takes `raises: "never"` (raises/1, paid-calls.ts Ledger.raises), so a caller sends it only
      *  to a server that takes it. `cap_pricing`: a run's start takes `cap_pricing: "expected"` (cappricing/1, the kernel
-     *  cap's capPricing), likewise. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true },
+     *  cap's capPricing), likewise. `ceiling`: a run's start and a raise take `ceiling_usd` (ceiling/1), how far its host
+     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). */
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -5374,7 +5375,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing"]);
+    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"]);
     issues.push(...holdIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
@@ -5389,6 +5390,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.effort !== undefined && !(EFFORTS as readonly unknown[]).includes(body.effort)) issues.push({ field: "effort", reason: "not_an_option", message: `effort is one of ${EFFORTS.join(", ")}` });
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
     issues.push(...limitsIssues(body, knownProviders));
+    // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
+    issues.push(...ceilingIssues(body, capOfBody(body)));
     if (body.cap_pricing !== undefined && body.cap_pricing !== "expected") issues.push({ field: "cap_pricing", reason: "not_an_option", message: `cap_pricing is "expected": the run's cap prices its model requests at what their cache is expected to make them cost, and its booked spend can pass the cap by what a cache miss cost. Absent: every request is priced at its worst case.` });
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
     if (body.file_ids !== undefined && !Array.isArray(body.file_ids)) issues.push({ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" });
@@ -6666,8 +6669,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["max_cost_usd", "limits"]);
+        const extra = unknownFields(body, ["max_cost_usd", "limits", "ceiling_usd"]);
         if (extra.length) throw invalid(extra);
+        // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the
+        // raised cap alone.
+        const ceiling = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
           const run = await needRun(id);
@@ -6677,10 +6683,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
         const cap = body.max_cost_usd;
         if (!(typeof cap === "number" && Number.isFinite(cap) && cap > 0)) throw invalid([{ field: "max_cost_usd", reason: cap === undefined ? "missing" : "wrong_type", message: "max_cost_usd is a number above 0" }]);
+        const ceilingIssued = ceilingIssues(body, cap);
+        if (ceilingIssued.length) throw invalid(ceilingIssued);
         const run = await needRun(id);
         const now = run.maxCostUsd;
         if (now === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
-        const { resumed, messageId, note } = await raiseCap(store, run, cap);
+        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling);
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }

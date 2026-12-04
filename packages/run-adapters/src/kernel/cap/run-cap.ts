@@ -67,6 +67,9 @@ export interface RunCapOptions {
   /** Whether a provider's charges are billed off the run's model key (BeforeRequestOptions.offModelKey): left out of the
    *  key's spend and holds. Undefined: every charge counts against it. */
   offModelKey?(provider: string): boolean;
+  /** Whether a raise by its host grows the run's model key too (BeforeRequestOptions.keyGrows): a request the key cannot
+   *  hold then parks the run for room. Undefined: refused for good. */
+  keyGrows?(): boolean;
   /** How the run's model requests are priced (BeforeRequestOptions.capPricing): "expected", the input expected read
    *  from the cache at the cache-read rate. Absent: the worst case. */
   readonly capPricing?: "expected";
@@ -161,6 +164,7 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.absorbs ? { absorbs: options.absorbs } : {}),
     ...(options.modelKeyUsd ? { modelKeyUsd: options.modelKeyUsd } : {}),
     ...(options.offModelKey ? { offModelKey: options.offModelKey } : {}),
+    ...(options.keyGrows ? { keyGrows: options.keyGrows } : {}),
   });
   /** Whether the run's charges are told apart by provider: on a run with allowances, with providers the host absorbs, or
    *  with providers billed off its model key (offModelKey), whose spend and holds the key's check leaves out by name. */

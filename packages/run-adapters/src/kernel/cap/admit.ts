@@ -166,7 +166,7 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
       return p ? p.cost(p.least) : Number.NaN;
     },
     note(request: ModelCapRequest) {
-      const note = noteFor(request, { capUsd: options.capUsd(), spentUsd: ledger.spent(), heldUsd: ledger.held(), costs: ownCosts(request.model.id), told });
+      const note = noteFor(request, { capUsd: options.capUsd(), ceilingUsd: options.ceilingUsd?.(), spentUsd: ledger.spent(), heldUsd: ledger.held(), costs: ownCosts(request.model.id), told });
       if (note) offered = note;
       return note;
     },
