@@ -226,7 +226,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
    *  handed over once it has (run). A task not made yet is asked again, less often each time, until it answers or the
    *  Harness closes. One still not made past the bound (stopHandOverMs) closes the Harness: the claim lets the run go as
    *  a lost claim does, and the next claim is given the stop row again. A pause the engine took while a stop is on
-   *  record does not park the claim (pausedHere), so the stop's outcome or the Harness's close is what ends it. */
+   *  record does not park the claim, nor does a pause the run was parked at (takePauses), so the stop's outcome or the
+   *  Harness's close is what ends it. */
   let cancelling = false;
   const requestCancel = (): void => {
     if (cancelling || harnessClosed || !(workflows && harness && runId)) return;
@@ -355,8 +356,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
 
   /** The pause and resume rows this claim found waiting, applied before the workflow runs, as raises are: the newest
    *  decides. A pause in force (one taken now, or the journal's with no resume) parks the run again without running a
-   *  step, whatever woke it (a raise, any other row); a resume is taken in a resume entry, which clears the paused words,
-   *  and the workflow goes on from its journal. True when the run parks. */
+   *  step, whatever woke it (a raise, any other row), unless a person's stop is on record; a resume is taken in a resume
+   *  entry, which clears the paused words, and the workflow goes on from its journal. True when the run parks. */
   const takePauses = async (claim: Claim, journal: Journal, context: Context): Promise<boolean> => {
     const rows = pausing.splice(0);
     // Only a run coming back from parked can be paused by its journal: a fresh run with no pause or resume row is not read.
@@ -364,6 +365,15 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     journalPaused = await pausedByJournal(journal, context);
     const take = rows.map((row) => row.id);
     const inForce = rows.length > 0 ? rows[rows.length - 1]!.kind === "pause" : journalPaused;
+    if (inForce && stopReason?.kind === "command") {
+      // A person's stop (the claim's first delivery hands it over before this) ends the run, never parks it again: parked,
+      // its row would stay untaken and wake the run at the runner's next poll, and every claim would write one more pause
+      // entry. The pause stays in force, so no step sends anything while the stop's cancel ends the workflow's task, and
+      // the rows are taken in the stopped end's commit.
+      pausing.unshift(...rows);
+      journalPaused = true;
+      return false;
+    }
     if (inForce) {
       // Written each time, so the run's row goes back to parked in the pause's words whatever woke it (the claim made it
       // running, and the runner's release keeps the state the loop committed).
@@ -475,8 +485,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     if (stopReason?.kind === "command") requestCancel();
 
     // The engine took this claim's pause: the task stays pending, so its wait never answers; the claim closes its Harness
-    // and parks paused. A person's stop that came meanwhile ends the run instead, through the task's outcome.
-    const pausedHere = new Promise<"paused">((resolve) => { pauseTaken = () => { if (stopReason === undefined) resolve("paused"); }; });
+    // and parks paused, unless a stop is on record by then (below).
+    const pausedHere = new Promise<"paused">((resolve) => { pauseTaken = () => resolve("paused"); });
     let outcome;
     try {
       const running = startWorkflowRevision({
@@ -486,21 +496,28 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       });
       // Its wait ends once the Harness closes; a paused claim is no longer waiting on it.
       running.catch(() => undefined);
-      const ran = await Promise.race([running, pausedHere]);
+      let ran = await Promise.race([running, pausedHere]);
       if (ran === "paused") {
         // Its model requests booked first, as the end's are: one that answered just before the engine took the pause may
         // still be booking, and closing the Harness under it would leave its booking to the resume's claim.
         await spec.settle?.().catch(() => undefined);
-        await closeHarness();
-        return await parkPaused(claim);
+        // A stop on record by now, whether it came before the engine took the pause or while the bookings settled, ends
+        // the run instead: a person's stop through the task's outcome (its cancel ends the paused task), a lost claim or a
+        // shutdown through the Harness's close. Parked, a person's stop would be left untaken for another claim.
+        if (stopReason === undefined) {
+          await closeHarness();
+          return await parkPaused(claim);
+        }
+        ran = await running;
       }
       outcome = ran;
     } catch (error) {
       await closeHarness();
       // A pause handed to the workflow whose run stopped short of it (no task took it within the hand-over's bound, the
       // claim lost meanwhile, the Session failed): it parks paused all the same, and the resume's claim goes on from the
-      // journal (a refusal the same step met waits for the resume's claim to meet again).
-      if (heldPause) return await parkPaused(claim);
+      // journal (a refusal the same step met waits for the resume's claim to meet again). Not with a person's stop on
+      // record (its cancel not taken within its bound): the claim lets the run go, and the next claim takes the stop.
+      if (heldPause && stopReason?.kind !== "command") return await parkPaused(claim);
       if (heldRefusal) return await parkAtCap(claim, heldRefusal);
       // The Session failed at a storage error, or the claim's context aborted (a lost claim, a shutdown): nothing more is
       // written, and the next claim resumes the workflow from its journal.

@@ -186,6 +186,26 @@ function bookingGate() {
   };
 }
 
+/** The workflow extension (workflowsOf) telling, once, when its task's engine has taken a pause (`taken`: a stop's "pause"
+ *  first answers "paused") and when the loop first hands its task a person's stop (`cancelAsked`: its first "cancel"). */
+function pauseTakenSeen() {
+  const taken = Promise.withResolvers();
+  const cancelAsked = Promise.withResolvers();
+  const workflowsOf = (host) => {
+    const real = createWorkflowExtension(host);
+    return {
+      ...real,
+      stop: async (harness, key, action, context, source) => {
+        if (action === "cancel") cancelAsked.resolve();
+        const answer = await real.stop(harness, key, action, context, source);
+        if (action === "pause" && answer === "paused") taken.resolve();
+        return answer;
+      },
+    };
+  };
+  return { taken: taken.promise, cancelAsked: cancelAsked.promise, workflowsOf };
+}
+
 /** Every entry of the run's journal on `conversationId`, oldest first. */
 async function entriesOf(server, conversationId) {
   const reads = server.readJournal("run-1");
@@ -217,6 +237,18 @@ async function rowWhen(server, done, what, ms = 30_000) {
 }
 const pausedRow = (row) => row.state === "parked" && row.runner === null;
 const endedRow = (row) => ["ended", "failed", "stopped"].includes(row.state) && row.runner === null;
+/** The run's row once `done` holds, else as it is `ms` from now: for a test whose wait running out is part of what it
+ *  shows (a run claimed again and again). */
+async function rowWithin(server, done, ms) {
+  const from = Date.now();
+  for (;;) {
+    const row = await server.runs.get("run-1");
+    if (done(row) || Date.now() - from > ms) return row;
+    await sleep(20);
+  }
+}
+/** How many agentrun.pause entries the run's root holds. */
+const pauseEntries = async (server) => (await entriesOf(server, ROOT_CONVERSATION_ID)).filter((entry) => entry.kind === KINDS.pause).length;
 /** A pause or resume row, as the server writes it (runs-over-store.ts pauseOrResume). */
 const send = (server, kind) => server.command("run-1", { kind, body: {} });
 
@@ -290,18 +322,7 @@ test("a pause the engine takes while the request that answered before it is stil
   origin.hold("first.1");
   const arrived = origin.arrived("first.1");
   const gate = bookingGate();
-  const taken = Promise.withResolvers();
-  const workflowsOf = (host) => {
-    const real = createWorkflowExtension(host);
-    return {
-      ...real,
-      stop: async (harness, key, action, context, source) => {
-        const answer = await real.stop(harness, key, action, context, source);
-        if (action === "pause" && answer === "paused") taken.resolve();
-        return answer;
-      },
-    };
-  };
+  const { taken, workflowsOf } = pauseTakenSeen();
   const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf }, gate.specWith);
   t.after(() => gate.open());
   await arrived;
@@ -310,7 +331,7 @@ test("a pause the engine takes while the request that answered before it is stil
   gate.arm();
   origin.release("first.1");
   await gate.reached();
-  await taken.promise;
+  await taken;
   // The engine has taken the pause with the booking held: the claim has its Harness to close and the run to park. The
   // booking ends well inside the bound a claim waits for its bookings (CLOSE_MS, 2 s).
   await sleep(300);
@@ -325,6 +346,38 @@ test("a pause the engine takes while the request that answered before it is stil
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.deepEqual(await bookedTurns(server), [1, 2, 3], "each request booked once");
   assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+// A person's stop that comes while the claim waits for its bookings, after the engine took the pause and before the claim
+// parks: the stop ends the run in that claim. Parked instead, the stop would wait for another claim to take it, and the
+// run would carry a pause entry it never stood at.
+test("a stop that comes while a pause's claim waits for its bookings: the run ends stopped in that claim, with no pause entry written", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.1");
+  const arrived = origin.arrived("first.1");
+  const gate = bookingGate();
+  const { taken, cancelAsked, workflowsOf } = pauseTakenSeen();
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf }, gate.specWith);
+  t.after(() => gate.open());
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  gate.arm();
+  origin.release("first.1");
+  await gate.reached();
+  await taken;
+  // The claim waits for the held booking (CLOSE_MS, 2 s, at most); the stop reaches it meanwhile (the loop hands it to
+  // the task as a cancel), then the booking ends.
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await cancelAsked;
+  gate.open();
+  const row = await rowWithin(server, endedRow, 100 * TIMING.pollMs);
+  // A claim that parks writes a pause entry: none means the claim that took the pause ended the run.
+  const entries = await pauseEntries(server);
+  assert.equal(entries, 0, `the claim did not park on the pause: ${entries} pause entries (${JSON.stringify({ state: row.state, runner: row.runner, epoch: row.epoch })})`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(await bookedTurns(server), [1], "the request that answered before the pause is booked once");
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 0, "second.1": 0 }, "nothing more was sent");
 });
 
 test("a pause sent before the run starts: it parks with no request sent, and a resume runs it whole", async (t) => {
@@ -376,6 +429,35 @@ test("paused stays paused: a raise that wakes it is taken, and the run parks aga
   const ended = await rowWhen(server, endedRow, "the resumed run ends");
   assert.equal(ended.state, "ended");
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+});
+
+// A person's stop (the row POST /runs/{id}/stop writes) wakes a paused run like any row. The claim that takes it ends the
+// run stopped and never parks it again: a claim that parked it would leave the stop untaken, and the run would be claimed
+// again at every poll, each claim writing one more pause entry, for as long as the runner runs. Read over 200 of the
+// runner's polls (20 ms here) after the stop is sent.
+test("a stop sent to a run a pause parked: the claim it wakes ends the run stopped, and the run keeps its one pause entry", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const { server } = await worldWith(t, origin);
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const parked = await rowWhen(server, pausedRow, "the run parks, paused");
+  assert.equal(await pauseEntries(server), 1, "the pause parked the run once");
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  const row = await rowWithin(server, endedRow, 100 * TIMING.pollMs);
+  const entries = await pauseEntries(server);
+  assert.equal(entries, 1, `no claim parked the run again: ${entries} pause entries, its epoch ${parked.epoch} -> ${row.epoch} (${JSON.stringify({ state: row.state, runner: row.runner })})`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  // A claim moves the run's epoch one, and its end (the run's release) one more: one claim took the stop (two at most, if
+  // the first is lost on the test's 1 s lease), never the claim after claim of a run parked again.
+  assert.ok(row.epoch - parked.epoch <= 4, `one claim took the stop: epoch ${parked.epoch} -> ${row.epoch}`);
+  await sleep(100 * TIMING.pollMs);
+  const later = await server.runs.get("run-1");
+  assert.deepEqual([await pauseEntries(server), later.epoch, later.state], [1, row.epoch, "stopped"], "no claim since: still one pause entry");
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "nothing more was sent");
 });
 
 /** Waits for each of `steps` to reach the origin; a run that ends first fails it. */
@@ -643,5 +725,28 @@ test("a stop whose workflow task is not made here within the hand-over's bound: 
   assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.ok(asks.at(-1) >= 1_500, `the claim asked until the bound: ${JSON.stringify(asks)}`);
   // The first node's held request may be sent again by the next claim before the stop lands there; it is never answered.
+  assert.equal(origin.counts["second.1"], 0, `the second node's request was never sent: ${JSON.stringify(origin.counts)}`);
+});
+
+// A pause the engine took, then a person's stop whose cancel this claim's task never takes within the hand-over's bound:
+// the claim lets the run go as a lost claim does, never parked on the pause, and the next claim takes the stop. Parked,
+// the run would carry a pause entry for a pause the stop ends.
+test("a stop on record, a pause the engine took, and a cancel not taken here within the hand-over's bound: the next claim ends the run stopped, and no pause entry is written", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const asks = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: cancelNotLiveInOneClaim(asks), stopHandOverMs: 1_500 });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const row = await rowWithin(server, endedRow, 15_000);
+  const entries = await pauseEntries(server);
+  assert.equal(entries, 0, `no claim parked the run on the pause: ${entries} pause entries (${JSON.stringify({ state: row.state, runner: row.runner, epoch: row.epoch })})`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok(asks.at(-1) >= 1_500, `the first claim asked until the bound: ${JSON.stringify(asks)}`);
   assert.equal(origin.counts["second.1"], 0, `the second node's request was never sent: ${JSON.stringify(origin.counts)}`);
 });
