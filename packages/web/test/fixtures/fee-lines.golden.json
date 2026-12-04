@@ -199,13 +199,13 @@
         "chars": 42
       },
       "cost": {
-        "usd": 0.001,
+        "usd": 0,
         "lines": [
           {
             "name": "Parallel's search",
             "by": "parallel",
-            "usd": 0.001,
-            "basis": "Parallel's list price for a fast search"
+            "usd": 0,
+            "basis": "not billed (Parallel answered 400, which it does not bill)"
           }
         ]
       }
@@ -1084,13 +1084,13 @@
         "chars": 60
       },
       "cost": {
-        "usd": 0.007,
+        "usd": 0,
         "lines": [
           {
             "name": "Exa's search",
             "by": "exa",
-            "usd": 0.007,
-            "basis": "Exa's list price for a auto search of 3 results"
+            "usd": 0,
+            "basis": "not billed (Exa answered 400, which it does not bill)"
           }
         ]
       }
@@ -1508,11 +1508,11 @@
         {
           "provider": "firecrawl",
           "outcome": "error",
-          "error": "Firecrawl's fetch answered 400",
+          "error": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099",
           "failure": {
-            "class": "error",
-            "code": "HTTP_400",
-            "message": "Firecrawl's fetch answered 400"
+            "class": "refused",
+            "code": "CAP_REFUSED",
+            "message": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099"
           }
         }
       ],
@@ -1522,8 +1522,8 @@
       },
       "injection": "unjudged",
       "out": {
-        "bytes": 316,
-        "chars": 316
+        "bytes": 494,
+        "chars": 494
       },
       "cost": {
         "usd": 0,
@@ -1545,7 +1545,7 @@
         "settled": 0
       }
     ],
-    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"firecrawl\":\"Firecrawl's fetch answered 400\"}\nFirecrawl gave no page (Firecrawl's fetch answered 400); no provider after it read the page."
+    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"firecrawl\":\"the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099\"}\nFirecrawl gave no page (the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099); no provider after it read the page."
   },
   "firecrawl fetch, a hold that buys none, settle failed": {
     "receipt": {
@@ -1556,11 +1556,11 @@
         {
           "provider": "firecrawl",
           "outcome": "error",
-          "error": "Firecrawl's fetch answered 400",
+          "error": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099",
           "failure": {
-            "class": "error",
-            "code": "HTTP_400",
-            "message": "Firecrawl's fetch answered 400"
+            "class": "refused",
+            "code": "CAP_REFUSED",
+            "message": "the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099"
           }
         }
       ],
@@ -1570,8 +1570,8 @@
       },
       "injection": "unjudged",
       "out": {
-        "bytes": 316,
-        "chars": 316
+        "bytes": 494,
+        "chars": 494
       },
       "cost": {
         "usd": 0,
@@ -1593,7 +1593,7 @@
         "settled": "failed"
       }
     ],
-    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"firecrawl\":\"Firecrawl's fetch answered 400\"}\nFirecrawl gave no page (Firecrawl's fetch answered 400); no provider after it read the page."
+    "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"firecrawl\":\"the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099\"}\nFirecrawl gave no page (the run's cap had too little left for one Firecrawl request: it held $0, and Firecrawl's scrape costs at least $0.00099); no provider after it read the page."
   },
   "firecrawl fetch, owner paid": {
     "receipt": {

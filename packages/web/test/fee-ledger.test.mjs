@@ -54,11 +54,20 @@ test("a FeeLedger's line is the request's hold until its Pay says what the cap c
   assert.equal(fees.lines().length, 1, "lines() is a copy");
 });
 
-test("a FeeLedger's line: billed with no words of its provider's stays the fee, a 4xx included", async () => {
+test("a FeeLedger's line: billed with no words of its provider's stays the fee", async () => {
   const fees = new web.FeeLedger();
   await fees.pay(payWith(web.settledCharge), FEE, async () => ({ billed: true }));
+  assert.deepEqual(fees.lines(), [FEE]);
+});
+
+test("a FeeLedger's line for an answer its provider does not bill (a 4xx) is what the cap booked, $0, saying why", async () => {
+  const fees = new web.FeeLedger();
+  await fees.pay(payWith(web.settledCharge), FEE, async () => ({ billed: false, why: "Exa answered 404, which it does not bill" }));
   await fees.pay(payWith(web.settledCharge), FEE, async () => ({ billed: false }));
-  assert.deepEqual(fees.lines(), [FEE, FEE]);
+  assert.deepEqual(fees.lines(), [
+    { ...FEE, usd: 0, basis: "not billed (Exa answered 404, which it does not bill)" },
+    { ...FEE, usd: 0, basis: "not billed (its provider does not bill this answer)" },
+  ]);
 });
 
 test("a FeeLedger's line for a request never sent is $0, saying why", async () => {
@@ -124,5 +133,5 @@ test("a keyed provider's request tells its Pay what it said, never a Response: b
   for (let i = 0; i < 3; i++) await client.post("/search", { query: "widgets", numResults: 1 });
   const failing = exaClient("exa-key-canary", async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } }); }, pay, "https://api.example");
   await assert.rejects(failing.post("/search", { query: "widgets", numResults: 1 }));
-  assert.deepEqual(sent, [{ billed: true }, { billed: false }, { billed: true }, { unbilled: "ENOTFOUND" }]);
+  assert.deepEqual(sent, [{ billed: true }, { billed: false, why: "Exa answered 404, which it does not bill" }, { billed: true }, { unbilled: "ENOTFOUND" }]);
 });

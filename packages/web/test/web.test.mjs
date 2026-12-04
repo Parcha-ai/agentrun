@@ -165,16 +165,16 @@ test("keyless Exa past its daily count, a 429 naming a wait of 65,796 s (Exa's a
   ], "exa-keyless daily");
 });
 
-test("Parallel on the run's key, each search sent through the cap at its price: a 429 holds it for its Retry-After, a 402 turns it off", async (t) => {
+test("Parallel on the run's key, each search sent through the cap at its price: a 429 holds it for its Retry-After, a 402 turns it off; neither is billed, and its receipt says $0", async (t) => {
   const f = await fakes(t);
   process.env.AGENTRUN_TEST_FAUX_PARALLEL_SEARCH = "ok;429@20;402";
   const price = web.PARALLEL_SEARCH_USD;
   const w = web.createWeb({ ...f.config, keys: { parallel: CANARY }, order: { search: ["parallel"], fetch: [] } });
   await run(f, w, [
     { query: "widgets", at: 0, asks: ["parallel"], tries: [["parallel", "ok"]], by: "parallel", usd: price },
-    { query: "gadgets", at: 0, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: price },
+    { query: "gadgets", at: 0, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: 0, check: (_answer, receipt) => assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0, "not billed (Parallel answered 429, which it does not bill)"]]) },
     { query: "sprockets", at: 5_000, asks: [], tries: [["parallel", "held"]], by: null, usd: 0, check: (answer) => assert.equal(answer.error, searchBusy(15)) },
-    { query: "widgets", at: 21_000, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: price },
+    { query: "widgets", at: 21_000, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: 0, check: (_answer, receipt) => assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0, "not billed (Parallel answered 402, which it does not bill)"]]) },
     { query: "gadgets", at: 22_000, asks: [], tries: [["parallel", "held"]], by: null, usd: 0, check: (answer) => assert.equal(answer.error, SEARCH_UNAVAILABLE) },
   ], "parallel");
   assert.deepEqual(f.cap.fees.map((fee) => fee.usd), [price, price, price], "the cap was asked once for each search sent");
@@ -266,7 +266,7 @@ test("Parallel's extract on the run's key with the direct fetch behind it: a pub
     { url: PUBLIC, set: mode(""), asks: ["parallel"], tries: [["parallel", "ok"]], by: "parallel", usd: price },
     { url: EVIL, set: mode(""), asks: [], tries: [["parallel", "error"], ["direct", "error"]], by: null, usd: 0, check: (answer) => assert.equal(answer.parallel, "not tried: the URL did not pass the public-host guard") },
     { url: NOTES, set: mode("errors"), asks: ["parallel", "direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: price },
-    { url: `${PUBLIC}?run=a`, set: mode("401"), asks: ["parallel", "direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: price },
+    { url: `${PUBLIC}?run=a`, set: mode("401"), asks: ["parallel", "direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: 0, check: (_answer, receipt) => assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0, "not billed (Parallel answered 401, which it does not bill)"]]) },
     { url: `${PUBLIC}?run=b`, set: mode(""), asks: ["direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: 0, check: (answer) => assert.equal(answer.parallel, "not tried: refused earlier in this run") },
   ], "fetch parallel");
 });
