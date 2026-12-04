@@ -23,14 +23,15 @@ function keptOn(keep: unknown): { question: string; confidence: boolean } | unde
 }
 
 /** `id`: the schema the node at `path` names; `scope`: whose schemas they are (schemaScope); `asked`: whether the node
- *  asks its schema's properties as questions (a judge or a sift). */
-export function SchemaEditor({ doc, path, id, scope, asked, onDoc }: {
-  doc: WorkflowDocument; path: string; id: string; scope: string; asked: boolean; onDoc: (next: WorkflowDocument, result: EditResult) => void;
+ *  asks its schema's properties as questions (a judge or a sift). `owner`: the pointer that names it here, when that is
+ *  not the node's `out` (the workflow's `/output/schemaId`). */
+export function SchemaEditor({ doc, path, id, scope, asked, owner = `${path}/out`, onDoc }: {
+  doc: WorkflowDocument; path: string; id: string; scope: string; asked: boolean; owner?: string; onDoc: (next: WorkflowDocument, result: EditResult) => void;
 }) {
   const [error, setError] = React.useState<string>();
   const schemas = schemasOf(doc, scope);
   const schema = schemas[id] as Record<string, unknown>;
-  const others = schemaUsers(doc, id, scope).filter((user) => user !== `${path}/out`);
+  const others = schemaUsers(doc, id, scope).filter((user) => user !== owner);
   const keep = nodeAt(doc, path)?.keep;
   const kept = keptOn(keep);
   /** Write the schema as `next`; with `renamed`, a question's old and new id, a keep that keeps on it follows, in the

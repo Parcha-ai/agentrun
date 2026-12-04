@@ -50,7 +50,7 @@ export function completions(doc: WorkflowDocument, path: string, field: string, 
   for (const { name, from } of namesInScope(doc, path, field)) {
     if (!name.startsWith(prefix) || out.has(name)) continue;
     const label = nodeAt(doc, from)?.label;
-    out.set(name, { name, from: from === "input" ? "The workflow's input" : from === "engine" ? "The item this node is on" : typeof label === "string" ? `${label} (${from})` : from });
+    out.set(name, { name, from: from === "input" ? "The workflow's input" : from === "engine" ? (name === "item_index" ? "The place of the item this node is on, from 0" : "The item this node is on") : typeof label === "string" ? `${label} (${from})` : from });
   }
   return [...out.values()];
 }

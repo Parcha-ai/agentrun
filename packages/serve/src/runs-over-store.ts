@@ -41,7 +41,7 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -218,6 +218,8 @@ export async function message(
   if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
   // And a runner that does not know said would keep the whole content in its place.
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
+  // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
+  if (moment.harness !== undefined) await refuseHarnessWhileEarlierRunner(store.runners, moment.harness);
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   const launchBody = await controlLaunchBody(store, moment.id);
   if (isObject(launchBody) && launchBody.cli_learning) throw new ApiError("not_continuable", "Continue in the original CLI session.");
@@ -503,6 +505,10 @@ export interface StartDeps {
    *  runnersRefused); undefined while one can, or none is there yet. prepareLaunch, which holds no store, refuses a start
    *  with it (runner_refused); a reader that holds the store calls refuseWhileNoRunner on its runners instead. */
   runnersRefused?(): Promise<string | undefined>;
+  /** Why a run of `harness` would fail on a runner here now, a runner of an earlier build that does not run it being
+   *  there (runner/presence.ts harnessBehind); undefined while every one runs it. prepareLaunch refuses a start with it
+   *  (503 unavailable, retryable). */
+  harnessBehind?(harness: string): Promise<string | undefined>;
   /** The create body's field issues, before the agent is read (server.ts runBodyIssues). */
   runBodyIssues(body: Json): InputIssue[];
   /** The revision a run starts on (server.ts pinnedOf): the body's pin, else the agent's current; undefined when none. */
@@ -1065,6 +1071,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // right and before anything is pinned or made for it (runner/presence.ts).
   const refused = await deps.runnersRefused?.();
   if (refused !== undefined) throw new ApiError("runner_refused", refused);
+  // Nor one a runner of an earlier build would claim and fail for good, for a harness its build does not run: refused for
+  // now, retryable, while such a runner is there (a deploy that rolls the server before its runners).
+  const harness = harnessOfBody(revision.body);
+  const behind = await deps.harnessBehind?.(harness);
+  if (behind !== undefined) throw new ApiError("unavailable", behind, { retry_after_ms: PRESENCE_RENEW_MS });
   const place = resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.

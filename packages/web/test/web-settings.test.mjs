@@ -19,7 +19,7 @@ function parallelWeb(t, settings) {
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
   const send = async (url, init) => (sent.push({ path: new URL(String(url)).pathname, body: JSON.parse(init.body) }), fakeParallel(url, init));
-  const w = web.createWeb({ order: { search: ["parallel"], fetch: ["parallel"] }, keys: { parallel: CANARY }, ...(settings ? { settings: { parallel: settings } } : {}), send: { parallel: send }, guard, pay: async (fee, go) => (fees.push(fee), go()) });
+  const w = web.createWeb({ order: { search: ["parallel"], fetch: ["parallel"] }, keys: { parallel: CANARY }, ...(settings ? { settings: { parallel: settings } } : {}), send: { parallel: send }, guard, pay: async (fee, go) => (fees.push(fee), web.settledCharge(await go(fee.usd), fee.usd)) });
   return { w, sent, fees };
 }
 

@@ -470,13 +470,15 @@ test("enforced, a verdict that admits after its waits: the body is applied while
   assert.deepEqual(peerLines(), []);
 });
 
-test("a socket the pinned process's child keeps across exec is refused at the first look, though the child lets go of it later: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
+test("a socket the pinned process's child keeps across exec is refused at the first look, with no wait: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
   const { p, port, sent, peerLines } = await proxyFor(t);
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
-  // The child execs into another program at once, keeps the socket, and lets go of it 400 ms later, inside the wait.
-  const child = Number((await harness.run('exec-keep 400')).split(' ')[1]);
+  // The child execs into another program at once and keeps the socket until the test ends. It is refused at the first
+  // look: a proxy that waited for it would refuse after its rescans (asserted none below). A release on a timer raced the
+  // scan itself, which on a host with many processes outlasts a short one and reads a child that has let go.
+  const child = Number((await harness.run('exec-keep keep')).split(' ')[1]);
   t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
   const parent = exeOf(harness.pid);
   for (let i = 0; i < 200 && exeOf(child) === parent; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -495,9 +497,9 @@ test("a socket the pinned process's child keeps across exec and marks close-on-e
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
-  // The child execs into another program at once, keeps the socket, marks it close-on-exec as a child's copy is marked
-  // in the middle of its exec, and lets go of it 400 ms later, inside the wait.
-  const child = Number((await harness.run('exec-keep-cloexec 400')).split(' ')[1]);
+  // The child execs into another program at once, keeps the socket, and marks it close-on-exec as a child's copy is
+  // marked in the middle of its exec, and keeps it until the test ends.
+  const child = Number((await harness.run('exec-keep-cloexec keep')).split(' ')[1]);
   t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
   for (let i = 0; i < 400 && !cloexecOf(child, 9); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(cloexecOf(child, 9), "the exec'd child holds the socket close-on-exec before the request goes");
