@@ -83,21 +83,42 @@ func confine(p policy) ([]layer, error) {
 // owns the files the rest keep out of reach, and a real or saved id other than the effective one is one the program
 // could switch to (setresuid is not filtered), which resets the parent-death signal.
 func refuseRoot() (string, error) {
-	var u, g [3]uint32
-	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRESUID, uintptr(unsafe.Pointer(&u[0])), uintptr(unsafe.Pointer(&u[1])), uintptr(unsafe.Pointer(&u[2]))); e != 0 {
-		return "", fmt.Errorf("getresuid: %w", e)
-	}
-	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRESGID, uintptr(unsafe.Pointer(&g[0])), uintptr(unsafe.Pointer(&g[1])), uintptr(unsafe.Pointer(&g[2]))); e != 0 {
-		return "", fmt.Errorf("getresgid: %w", e)
-	}
-	groups, err := syscall.Getgroups()
+	uids, gids, groups, err := ids()
 	if err != nil {
-		return "", fmt.Errorf("getgroups: %w", err)
-	}
-	if err := idsRefused([3]int{int(u[0]), int(u[1]), int(u[2])}, [3]int{int(g[0]), int(g[1]), int(g[2])}, groups); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("uid %d, gid %d", u[0], g[0]), nil
+	if err := idsRefused(uids, gids, groups); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("uid %d, gid %d", uids[0], gids[0]), nil
+}
+
+// ids are this process's real, effective and saved uids and gids, and its supplementary groups.
+func ids() (uids, gids [3]int, groups []int, err error) {
+	var u, g [3]uint32
+	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRESUID, uintptr(unsafe.Pointer(&u[0])), uintptr(unsafe.Pointer(&u[1])), uintptr(unsafe.Pointer(&u[2]))); e != 0 {
+		return uids, gids, nil, fmt.Errorf("getresuid: %w", e)
+	}
+	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRESGID, uintptr(unsafe.Pointer(&g[0])), uintptr(unsafe.Pointer(&g[1])), uintptr(unsafe.Pointer(&g[2]))); e != 0 {
+		return uids, gids, nil, fmt.Errorf("getresgid: %w", e)
+	}
+	if groups, err = syscall.Getgroups(); err != nil {
+		return uids, gids, nil, fmt.Errorf("getgroups: %w", err)
+	}
+	return [3]int{int(u[0]), int(u[1]), int(u[2])}, [3]int{int(g[0]), int(g[1]), int(g[2])}, groups, nil
+}
+
+// effectiveCaps is this thread's effective capability set (capget, version 3: two 32-bit words).
+func effectiveCaps() (uint64, error) {
+	hdr := struct {
+		version uint32
+		pid     int32
+	}{0x20080522, 0} // _LINUX_CAPABILITY_VERSION_3, this thread
+	var data [2]struct{ effective, permitted, inheritable uint32 }
+	if _, _, e := syscall.RawSyscall(syscall.SYS_CAPGET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0])), 0); e != 0 {
+		return 0, fmt.Errorf("capget: %w", e)
+	}
+	return uint64(data[0].effective) | uint64(data[1].effective)<<32, nil
 }
 
 // idsRefused is why the jail won't run as real, effective and saved `uids` and `gids` with supplementary `groups`.

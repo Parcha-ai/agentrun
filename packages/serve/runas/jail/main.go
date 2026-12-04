@@ -27,6 +27,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -233,9 +234,53 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 }
 
 // cmdProbeRows is the probe past its exec: it runs only under the filter its probe loaded.
+// rowsState is what probe-rows finds of itself before it runs a row.
+type rowsState struct {
+	seccomp, noNewPrivs int
+	uids, gids          [3]int
+	groups              []int
+	capEff              uint64
+}
+
+// rowsRefused is why probe-rows won't run its rows: they run only where every layer holds, as probe leaves them (a
+// filter, no_new_privs, no root id and no capability), never with root's reach or a capability's.
+func rowsRefused(s rowsState) error {
+	if s.seccomp != 2 {
+		return errors.New("no seccomp filter")
+	}
+	if s.noNewPrivs != 1 {
+		return errors.New("no no_new_privs")
+	}
+	if err := idsRefused(s.uids, s.gids, s.groups); err != nil {
+		return err
+	}
+	if s.capEff != 0 {
+		return fmt.Errorf("effective capabilities %#x", s.capEff)
+	}
+	return nil
+}
+
+// rowsStateNow reads rowsState off this process.
+func rowsStateNow() (rowsState, error) {
+	var s rowsState
+	mode, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 21, 0, 0) // PR_GET_SECCOMP
+	nnp, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 39, 0, 0)  // PR_GET_NO_NEW_PRIVS
+	s.seccomp, s.noNewPrivs = int(mode), int(nnp)
+	var err error
+	if s.uids, s.gids, s.groups, err = ids(); err != nil {
+		return s, err
+	}
+	s.capEff, err = effectiveCaps()
+	return s, err
+}
+
 func cmdProbeRows(args []string, stdout, stderr io.Writer) int {
-	if mode, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 21, 0, 0); mode != 2 || len(args) != 4 { // PR_GET_SECCOMP
-		say(stderr, "probe-rows runs only under probe")
+	s, err := rowsStateNow()
+	if err == nil {
+		err = rowsRefused(s)
+	}
+	if err != nil || len(args) != 4 {
+		say(stderr, "probe-rows runs only under probe: %v", err)
 		return exitUsage
 	}
 	victim, _ := strconv.Atoi(args[0])

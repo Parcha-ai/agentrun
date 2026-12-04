@@ -263,7 +263,8 @@ func escapeRows(t target) []row {
 	}
 	add(try("userfaultfd", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_KEYCTL, 0, ^uintptr(2), 0) // KEYCTL_GET_KEYRING_ID, KEY_SPEC_SESSION_KEYRING
-	add(try("keyctl", e))
+	// The filter answers EPERM; an answer about the keyring itself (a revoked session keyring: EKEYREVOKED) came from it.
+	add(row{Row: "keyctl", Blocked: e == syscall.EPERM, Answer: errText(e)})
 	id, _, e := syscall.RawSyscall(syscall.SYS_SHMGET, 0, 4096, 0o1000|0o600) // IPC_PRIVATE, IPC_CREAT
 	if e == 0 {
 		syscall.RawSyscall(syscall.SYS_SHMCTL, id, 0, 0) // IPC_RMID
@@ -281,10 +282,12 @@ func escapeRows(t target) []row {
 	add(try("clear the parent-death signal", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_PERSONALITY, 0x0040000, 0, 0) // ADDR_NO_RANDOMIZE
 	add(try("turn off address randomization", e))
-	target := []byte("/\x00")
+	// A target that can't exist: the kernel looks it up before any permission check, so where nothing blocks the call
+	// it answers ENOENT and mounts nothing, whoever runs it. The filter answers EPERM before any lookup.
+	target := []byte("/proc/self/agentrun-jail-no-such-mount-target\x00")
 	fstype := []byte("tmpfs\x00")
 	_, _, e = syscall.RawSyscall6(syscall.SYS_MOUNT, uintptr(unsafe.Pointer(&fstype[0])), uintptr(unsafe.Pointer(&target[0])), uintptr(unsafe.Pointer(&fstype[0])), 0, 0, 0)
-	add(try("mount", e))
+	add(row{Row: "mount", Blocked: e == syscall.EPERM, Answer: errText(e)})
 	_, _, e = syscall.RawSyscall(syscall.SYS_UNSHARE, syscall.CLONE_NEWUSER, 0, 0)
 	if e == syscall.EINVAL { // a process with threads: refused for its shape, not by any policy
 		e = 0
