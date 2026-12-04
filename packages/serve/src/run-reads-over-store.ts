@@ -45,6 +45,9 @@ export interface RunReadsDeps {
   /** The run's recordings folder on this machine, read-only (run-recordings.ts recordingsWorkspace): null when it recorded
    *  nothing. */
   recordings(store: RunReadsStore, runId: string): Promise<Workspace | null>;
+  /** The 410 a read of the run's files answers once a purge of it has begun (agent-delete.ts purgeBegun: its own
+   *  tombstone, or its agent's purge mark), or undefined. Unset: no read asks (unlessPurged). */
+  gone?(store: RunReadsStore, runId: string): Promise<ApiError | undefined>;
   /** The environment the plane re-check reads (tool-plane.ts recheckPlane): the server's keys as it holds them. */
   readonly env: NodeJS.ProcessEnv;
   /** The run's open live browser viewer, when its runner serves one (its link), or undefined. The runner publishes the
@@ -83,9 +86,11 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  const workspace = await deps.runWorkspace(store, runId);
-  // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
-  const { files, deep } = workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
+  const { files, deep } = await unlessPurged(store, runId, deps, async () => {
+    const workspace = await deps.runWorkspace(store, runId);
+    // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
+    return workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
+  });
   files.sort((a, b) => a.path.localeCompare(b.path));
   const listed = files.slice(0, FILE_LIST_CAP);
   const truncated = deep || files.length > FILE_LIST_CAP;
@@ -109,10 +114,29 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   const rel = checkedPath(decodedPath(rawPath), "the run's own, not a file it wrote");
   const recording = rel.startsWith(`${RECORDINGS}/`) ? rel.slice(RECORDINGS.length + 1) : undefined;
-  const workspace = await (recording === undefined ? deps.runWorkspace : deps.recordings)(store, runId);
-  if (!workspace) throw new ApiError("not_found", "no such file");
-  if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
-  return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
+  return unlessPurged(store, runId, deps, async () => {
+    const workspace = await (recording === undefined ? deps.runWorkspace : deps.recordings)(store, runId);
+    if (!workspace) throw new ApiError("not_found", "no such file");
+    if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
+    return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
+  });
+}
+
+/** `read` of run `runId`'s files, as a purge of it allows (GREP-3P2): refused with the purge's 410 (deps.gone) when one
+ *  began before it, so no folder is asked for on a disk its agent's purge deleted; and when its disk fails under it
+ *  (UNAVAILABLE) and a purge began since, as an agent's purge deletes its disk before it writes its runs' tombstones. A
+ *  410 is no fault: no Sentry issue. A disk failing with no purge begun, and any other failure, is the read's own. */
+async function unlessPurged<T>(store: RunReadsStore, runId: string, deps: RunReadsDeps, read: () => Promise<T>): Promise<T> {
+  const before = await deps.gone?.(store, runId);
+  if (before) throw before;
+  try {
+    return await read();
+  } catch (error) {
+    if (!isWorkspaceError(error, "UNAVAILABLE")) throw error;
+    // The disk's failure stands when the store can't be asked again.
+    const since = await deps.gone?.(store, runId).catch(() => undefined);
+    throw since ?? error;
+  }
 }
 
 /** Why a cut read of a file of an ended run is withheld (403) when its census can't say where the secrets the run was
