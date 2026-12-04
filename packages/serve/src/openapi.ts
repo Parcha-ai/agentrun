@@ -3003,16 +3003,16 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/runs/{run_id}/pause": {
     post: {
       operationId: "pauseRun", tags: ["runs"], summary: "Pause a workflow run",
-      description: "What is in flight finishes; no node, model call or decision starts until the run is resumed. The run's status reads `paused`, and stays so across a restart of the server. 501 for an agentic run, 409 not_continuable for an ended one.",
-      parameters: [ref("parameters/RunId")],
+      description: "What is in flight finishes; no node, model call or decision starts until the run is resumed. The run's status reads `paused`, and stays so across a restart of the server. 501 for an agentic run, 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second pause, so it never undoes a resume sent since.",
+      parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
       responses: { "200": json(PAUSED, "The run, paused."), ...errors(401, 404, 409, 429, 500, 501) },
     },
   },
   "/runs/{run_id}/resume": {
     post: {
       operationId: "resumeRun", tags: ["runs"], summary: "Resume a paused workflow run",
-      description: "501 unsupported_here for an agentic run, which never pauses here; 409 not_continuable for an ended one.",
-      parameters: [ref("parameters/RunId")],
+      description: "501 unsupported_here for an agentic run, which never pauses here; 409 not_continuable for an ended one. Under an Idempotency-Key a retry answers as the first request did and writes no second resume, so it never undoes a pause sent since.",
+      parameters: [ref("parameters/RunId"), ref("parameters/IdempotencyKey")],
       responses: { "200": json(PAUSED, "The run, going again."), ...errors(401, 404, 409, 429, 500, 501) },
     },
   },

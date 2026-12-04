@@ -5532,6 +5532,9 @@ export interface SendMessageParams {
 export type SendMessageResponse = MessageResult;
 
 /** Pause a workflow run (POST /runs/{run_id}/pause). */
+export interface PauseRunParams {
+  "Idempotency-Key"?: string;
+}
 export type PauseRunResponse = {
   run_id: string;
   paused: boolean;
@@ -5577,6 +5580,9 @@ export interface ReadRunFileParams {
 }
 
 /** Resume a paused workflow run (POST /runs/{run_id}/resume). */
+export interface ResumeRunParams {
+  "Idempotency-Key"?: string;
+}
 export type ResumeRunResponse = {
   run_id: string;
   paused: boolean;
@@ -8217,10 +8223,10 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getRunLearningDiff: {"method":"GET","path":"/runs/{run_id}/learning/diff","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   sendMessage: {"method":"POST","path":"/runs/{run_id}/messages","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
-  resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8623,13 +8629,13 @@ export function resources(call: Call) {
       /** Send the run a message (POST /runs/{run_id}/messages). */
       message: (runId: string, body: SendMessageBody, params?: SendMessageParams, options?: RequestOptions): Promise<SendMessageResponse> => call("sendMessage", [runId], body, params, options),
       /** Pause a workflow run (POST /runs/{run_id}/pause). */
-      pause: (runId: string, options?: RequestOptions): Promise<PauseRunResponse> => call("pauseRun", [runId], undefined, undefined, options),
+      pause: (runId: string, params?: PauseRunParams, options?: RequestOptions): Promise<PauseRunResponse> => call("pauseRun", [runId], undefined, params, options),
       /** Raise a run's spend cap (PATCH /runs/{run_id}). */
       raiseCap: (runId: string, body: RaiseRunCapBody, options?: RequestOptions): Promise<RaiseRunCapResponse> => call("raiseRunCap", [runId], body, undefined, options),
       /** One file's raw bytes (GET /runs/{run_id}/files/{path}). */
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). */
-      resume: (runId: string, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, undefined, options),
+      resume: (runId: string, params?: ResumeRunParams, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, params, options),
       /** Start a run (POST /agents/{agent_id}/runs). */
       start: (agentId: string, body: CreateRunBody, params?: CreateRunParams, options?: RequestOptions): Promise<CreateRunResponse> => call("createRun", [agentId], body, params, options),
       /** Start a held run's agent (POST /runs/{run_id}/start). */

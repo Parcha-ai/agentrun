@@ -1191,6 +1191,8 @@ Pause a workflow run.
 
 Route: `POST /runs/{run_id}/pause`.
 
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
+
 ### `agentrun runs raise-cap RUN_ID`
 
 Raise a run's spend cap.
@@ -1217,6 +1219,8 @@ Route: `GET /runs/{run_id}/files/{path}`. It prints the answer's bytes as they a
 Resume a paused workflow run.
 
 Route: `POST /runs/{run_id}/resume`.
+
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ### `agentrun runs start AGENT_ID`
 
