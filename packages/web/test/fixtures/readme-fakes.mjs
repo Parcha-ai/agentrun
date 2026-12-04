@@ -28,9 +28,8 @@ const noFake = (id) => async () => {
 };
 const sendOf = () => Object.fromEntries(["parallel", "exa", "firecrawl", "firecrawl-keyless", "exa-keyless"].map((id) => [id, FAKES[id] ?? noFake(id)]));
 
-/** Names a sample may fetch: each public, but the private addresses a guard refuses. */
-const PRIVATE = { localhost: ["127.0.0.1"], "metadata.google.internal": ["169.254.169.254"] };
-const lookup = async (host) => PRIVATE[host] ?? ["93.184.216.34"];
+/** Every name a sample fetches resolves to one public address; the guard sample refuses an address literal. */
+const lookup = async () => ["93.184.216.34"];
 const PAGE = "<html><head><title>A public page</title></head><body><h1>A public page</h1><p>Widgets, Inc. is registered in Delaware, file 1234567.</p></body></html>";
 const fetchImpl = async () => new Response(PAGE, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
 /** The sample's guard on the table: its own fetch and check, given this resolver and transport. */
