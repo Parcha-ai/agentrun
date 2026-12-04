@@ -41,9 +41,13 @@ async function collector(t, status = 200) {
   return { requests, port: server.address().port };
 }
 
-/** The child, with `env` over this process's environment less every OTEL_ variable, writing `lines`. */
+/** Whether a variable of the shell's turns logs on or sends them somewhere: every OTEL_ and SENTRY_ one (SENTRY_DSN derives
+ *  an endpoint) and the second endpoint. The child never inherits one; each case sets its own. */
+const OWN_LOGS = (name) => name.startsWith("OTEL_") || name.startsWith("SENTRY_") || name === "AGENTRUN_OTLP_LOGS_ENDPOINT";
+
+/** The child, with `env` over this process's environment less every variable OWN_LOGS names, writing `lines`. */
 function child(env, lines) {
-  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_")));
+  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !OWN_LOGS(name)));
   return new Promise((resolve, reject) => {
     const proc = spawn(process.execPath, [CHILD, JSON.stringify(lines)], { env: { ...base, ...env }, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
