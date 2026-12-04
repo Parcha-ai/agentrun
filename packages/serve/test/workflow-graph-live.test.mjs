@@ -44,18 +44,29 @@ test("a workflow run's graph shows each decision as it lands, and the run reads 
   const id = (await api("POST", "/agents/judged/runs", { input: { items: ["alpha", "bravo FAUX_HOLD"] } })).body.run_id;
   t.after(() => rm(hold, { force: true }));
 
-  // The first decision lands on the run's timeline while the second is held, so the run cannot end before the reads below.
-  const decisionRows = async () => (await api("GET", `/runs/${id}/timeline`)).body.rows.filter((row) => /decision/i.test(String(row.kind ?? row.type ?? ""))).length;
+  // The second item's decision is in flight, held: the first has landed and the run cannot end before the reads below.
+  const timeline = async () => (await api("GET", `/runs/${id}/timeline`)).body;
   for (const end = Date.now() + 60_000; ; ) {
-    if ((await decisionRows()) >= 1) break;
-    assert.ok(Date.now() < end, "the first item's decision lands within a minute");
+    const page = await timeline();
+    const landed = page.rows.filter((row) => /decision/i.test(String(row.kind ?? row.type ?? ""))).length;
+    if (landed >= 1 && (page.in_flight ?? []).length >= 1) break;
+    assert.ok(Date.now() < end, `the first decision lands and the second is held within a minute: ${JSON.stringify({ landed, in_flight: page.in_flight })}`);
     await sleep(100);
   }
-  const graph = (await api("GET", `/runs/${id}/graph`)).body;
+  // The graph catches up with what the runner saved: the decision that landed, the first item done, the second working.
+  // Saved progress and receipts land a moment apart, so the graph is read until it shows them, never once.
+  let graph;
+  let first;
+  const shown = (g) => ({ decisions: g.decisions.length, items: g.nodes["/root/steps/0"].items.map((i) => i.status), status: g.run.status, ended: g.run.endedAt });
+  for (const end = Date.now() + 30_000; ; ) {
+    graph = (await api("GET", `/runs/${id}/graph`)).body;
+    const now = shown(graph);
+    first ??= now;
+    if (now.decisions === 1 && now.items[0] === "done" && now.items[1] === "working") break;
+    assert.ok(Date.now() < end, `the graph shows the decision that landed while the run goes: first read ${JSON.stringify(first)}, last ${JSON.stringify(now)}`);
+    await sleep(100);
+  }
   assert.equal(graph.run.endedAt, null, "the run is still going: its second decision is held");
-  assert.equal(graph.decisions.length, 1, "the graph shows the decision that landed, before the run ends");
-  assert.equal(graph.nodes["/root/steps/0"].items[0].status, "done", "the first item reads done while the second waits");
-  assert.equal(graph.nodes["/root/steps/0"].items[1].status, "working", "the second item reads working");
   assert.equal(graph.run.status, "working", "the graph's run reads working while a runner holds it");
   assert.equal((await api("GET", `/runs/${id}`)).body.status, "working", "the run reads working while a runner holds it");
 
