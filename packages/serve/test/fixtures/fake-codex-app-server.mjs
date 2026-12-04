@@ -10,6 +10,12 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from "node:path";
 import { WebSocket } from "ws";
 
+// Asked its version (the pane jail's probe, runner/pane-jail.ts paneIsolation), it answers as Codex does: exit 0.
+if (process.argv[2] === "--version") {
+  process.stdout.write("codex-cli 0.0.0-stand-in\n");
+  process.exit(0);
+}
+
 const home = process.env.CODEX_HOME;
 const thread = join(home, "sessions", "2026", "11", "30", "rollout-pane.jsonl");
 mkdirSync(join(home, "sessions", "2026", "11", "30"), { recursive: true });
