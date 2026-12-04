@@ -1,0 +1,111 @@
+// AgentRun, as the bridge reaches it: its public API only. A Slack message is a signed POST to the webhook trigger
+// (/v2/hooks/{trigger_id}, the Standard Webhooks scheme, under the secret the console showed once when the trigger was
+// made); the firing it makes (GET /v2/triggers/{id}/firings/{key}) is read until it names its run, and the run is read,
+// followed and stopped, with the API key through the typed client.
+import { createHmac } from "node:crypto";
+import { AgentRun } from "@parcha/agentrun-client";
+import type { Inbound } from "./inbound.js";
+
+/** A firing, as the hook and the firing read answer it. */
+export interface Firing {
+  key: string;
+  status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
+  nominal_at: string;
+  at: string;
+  run_id: string | null;
+  reason: string | null;
+  error: { code: string; message: string } | null;
+  conversation?: string;
+}
+
+export interface LinkOptions {
+  /** The AgentRun address, the console's (`https://host`, or with a path prefix): its API is under /v2. */
+  url: string;
+  apiKey: string;
+  triggerId: string;
+  /** The trigger's signing secret (`whsec_...`). */
+  secret: string;
+  fetch?: typeof fetch;
+}
+
+/** The webhook-signature of `body` sent as `id` at `timestamp`, under `secret`: Standard Webhooks' v1, an HMAC-SHA256 of
+ *  `{id}.{timestamp}.{body}` keyed by the secret's bytes (a `whsec_` secret's base64 after its prefix). */
+export function signatureOf(secret: string, id: string, timestamp: string, body: string): string {
+  const key = Buffer.from(secret.startsWith("whsec_") ? secret.slice("whsec_".length) : secret, "base64");
+  return `v1,${createHmac("sha256", key).update(`${id}.${timestamp}.${body}`).digest("base64")}`;
+}
+
+/** The body the trigger is sent for `message`: its conversation, whether it may open a run, what the run is told, and
+ *  who and where (kept as the firing's attrs). */
+export const bodyOf = (message: Inbound): string =>
+  JSON.stringify({ conversation: message.conversation, opens: message.opens, text: message.text, user: message.user, channel: message.channel, team: message.team });
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+  });
+
+export class AgentRunLink {
+  readonly client: AgentRun;
+  readonly #origin: string;
+  readonly #api: string;
+  readonly #triggerId: string;
+  readonly #secret: string;
+  readonly #fetch: typeof fetch;
+
+  constructor(options: LinkOptions) {
+    this.#fetch = options.fetch ?? globalThis.fetch;
+    this.client = new AgentRun({ baseUrl: options.url, apiKey: options.apiKey, fetch: this.#fetch });
+    this.#api = this.client.baseUrl;
+    this.#origin = this.#api.replace(/\/v2$/, "");
+    this.#triggerId = options.triggerId;
+    this.#secret = options.secret;
+  }
+
+  /** The run's page in the console. */
+  consoleUrl(runId: string): string {
+    return `${this.#origin}/#/runs/${encodeURIComponent(runId)}`;
+  }
+
+  /** `message` sent to the trigger, signed: the firing it made, or undefined for a request the trigger already took and
+   *  ignored (a duplicate). Throws with the server's words when it refuses the request. */
+  async send(message: Inbound): Promise<Firing | undefined> {
+    const body = bodyOf(message);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const response = await this.#fetch(`${this.#api}/hooks/${encodeURIComponent(this.#triggerId)}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "agentrun-slack",
+        "webhook-id": message.webhookId,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": signatureOf(this.#secret, message.webhookId, timestamp, body),
+      },
+      body,
+      signal: AbortSignal.timeout(30_000),
+    });
+    const answer = (await response.json().catch(() => undefined)) as (Firing & { ok?: string; error?: { code?: string; message?: string } }) | undefined;
+    if (!response.ok) throw new Error(`the trigger refused the message (${response.status}${answer?.error?.code ? ` ${answer.error.code}` : ""}${answer?.error?.message ? `: ${answer.error.message}` : ""})`);
+    if (!answer || answer.ok === "duplicate" || typeof answer.key !== "string") return undefined;
+    return answer;
+  }
+
+  /** The trigger's firing `key`, read again. */
+  async firing(key: string, signal?: AbortSignal): Promise<Firing> {
+    return (await this.client.local.getTriggerFiring(this.#triggerId, key, signal ? { signal } : undefined)) as Firing;
+  }
+
+  /** The run `firing` reached: its run_id once it names one, read again until it does (or it was skipped or failed,
+   *  undefined, the firing as it ended beside it), for at most `timeoutMs`. */
+  async runOf(firing: Firing, { timeoutMs = 60_000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ runId?: string; firing: Firing }> {
+    let current = firing;
+    for (const end = Date.now() + timeoutMs; ; ) {
+      if (current.run_id) return { runId: current.run_id, firing: current };
+      if (["skipped", "failed", "missed"].includes(current.status)) return { firing: current };
+      if (Date.now() >= end || signal?.aborted) return { firing: current };
+      await sleep(200, signal);
+      current = await this.firing(current.key, signal);
+    }
+  }
+}
