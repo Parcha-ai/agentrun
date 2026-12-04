@@ -4,12 +4,28 @@
 // viewer that falls behind, and the stop.
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 import { PTY_WIRE, startPtyHost } from "../dist/runner/pty-host.js";
 
 const ENV = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
 const sh = (script) => ({ file: "/bin/sh", args: ["-c", script], cwd: "/", env: ENV });
+
+/** Whether `pid` is gone: no such process, or one that ended and waits to be reaped (an orphan's reaper may lag). */
+function gone(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error.code === "ESRCH") return true;
+    throw error;
+  }
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").startsWith("Z");
+  } catch {
+    return true;
+  }
+}
 
 async function host(t, script, extra = {}) {
   const asks = [];
@@ -135,7 +151,7 @@ test("terminals by id: new starts another with the asked resume, an id attaches 
   const two = (await b.control("ready")).pty;
   await b.sees("resume=conv-42");
   assert.notEqual(one, two);
-  assert.deepEqual(asks, [{}, { resume: "conv-42" }]);
+  assert.deepEqual(asks, [{ continue: true }, { resume: "conv-42" }]);
   const c = await viewer(h, { pty: one });
   assert.equal((await c.control("ready")).pty, one);
   await c.sees("resume=none");
@@ -182,9 +198,29 @@ test("the stop ends a CLI that ignores TERM, and what it started, with KILL; let
   await h.stop();
   assert.ok(Date.now() - started < 6_000);
   assert.equal(h.terminals().length, 0);
-  for (const gone of [pid, child]) assert.throws(() => process.kill(gone, 0), { code: "ESRCH" }, `pid ${gone} still runs`);
+  for (const ended of [pid, child]) {
+    const by = Date.now() + 2_000;
+    while (!gone(ended) && Date.now() < by) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(gone(ended), `pid ${ended} still runs`);
+  }
   await v.until((s) => s.closed, "the close");
   const late = new WebSocket(`ws://127.0.0.1:${h.port}`, { headers: { authorization: `Bearer ${h.token}` } });
   const [error] = await once(late, "error");
   assert.match(error.message, /ECONNREFUSED/);
+});
+
+test("what a new terminal's program is asked: `last` with none running goes on with the CLI's latest conversation; `new` starts one; `pick` asks the CLI's own picker; a resume names one", async (t) => {
+  const { h, asks } = await host(t, "echo UP; exec cat");
+  const first = await viewer(h);
+  await first.sees("UP");
+  const fresh = await viewer(h, { pty: "new" });
+  await fresh.sees("UP");
+  const picker = await viewer(h, { pty: "new", pick: true });
+  await picker.sees("UP");
+  const named = await viewer(h, { pty: "new", resume: "conv-9" });
+  await named.sees("UP");
+  const again = await viewer(h);
+  await again.control("ready");
+  assert.deepEqual(asks, [{ continue: true }, {}, { pick: true }, { resume: "conv-9" }], "a `last` with a terminal running attaches it, asking nothing");
+  for (const v of [first, fresh, picker, named, again]) v.ws.close();
 });

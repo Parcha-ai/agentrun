@@ -8,7 +8,7 @@
 import { join } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
-import { CODEX_CLI, CODEX_WIRE, PI_CLI, type AttachCli } from "../attach-clis.js";
+import { CLAUDE_CLI, CODEX_CLI, CODEX_WIRE, PI_CLI, type AttachCli } from "../attach-clis.js";
 import type { ModelRef } from "../model.js";
 import { modelOn, providerFor } from "../provider.js";
 import type { RunLaunch } from "../run-launch.js";
@@ -28,6 +28,9 @@ export type PaneHost = AdapterSpecDeps & {
   readonly paneTimes?: PaneTimes;
   readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> };
   readonly panePi?: { readonly binary?: string };
+  /** Claude Code's pane: its CLI (else the claude-agent install's, harness-install.ts), its working directory on the runner
+   *  (else <data>/pane-workspace), and a test's spawn of its terminals. */
+  readonly paneClaude?: { readonly binary?: string; readonly cwd?: string; readonly spawn?: unknown };
   readonly paneWeb?: (env: NodeJS.ProcessEnv) => NonNullable<PaneMcpOptions["web"]>;
 };
 
@@ -101,6 +104,11 @@ export interface PaneDriver<M = unknown, P = unknown> {
   /** Where in its home the CLI keeps its conversations, files it only ever appends to: mirrored into the run's journal as
    *  they grow and written back at the next claim. */
   readonly sessions: string;
+  /** Where they are on this runner, when that depends on it (Claude Code keys them by its working directory): else
+   *  `sessions`. */
+  sessionsOf?(host: PaneHost): string;
+  /** Which files under it are conversations (a path under it, with "/"): else every file. */
+  keep?(path: string): boolean;
   /** Started as the claim starts, alongside the workspace's mount and the repository's clone (a binary fetched). */
   prepare?(host: PaneHost): Promise<P>;
   model(ask: PaneModelAsk): Promise<PaneModelChoice<M>>;
@@ -179,8 +187,69 @@ export const piDriver: PaneDriver<PiRoute, undefined> = {
   },
 };
 
+/** The folder Claude Code keeps a working directory's conversations in, under its home: the path with every character but
+ *  a letter or digit made `-`. */
+export const claudeProjectFolder = (cwd: string) => join(".claude", "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
+
+/** Claude Code's working directory on a runner: an empty folder of the server's, the same at every claim (its
+ *  conversations' folder is keyed by it). */
+export const claudeCwd = (host: PaneHost) => host.paneClaude?.cwd ?? join(host.data, "pane-workspace");
+
+/** The pinned Claude Code CLI of the server's claude-agent install, installed on first use as a Claude Code run's claim
+ *  installs it (harness-install.ts), and checked against the harness's pins (its sha256 and version). */
+async function installedClaude(host: PaneHost): Promise<string> {
+  const claude = await import("@parcha/agentrun-harness-claude");
+  const install = await import("../harness-install.js");
+  const entry = install.HARNESS_INSTALLS[CLAUDE_CLI]!;
+  const pins = { version: claude.CLAUDE_AGENT_SDK_VERSION, platform: claude.claudeAgentPlatform() };
+  const dir = install.installDirOf(host.data, CLAUDE_CLI);
+  const settled = await (host.installSettled ?? install.claimSettled)(entry, dir, pins);
+  if (settled !== "installed") {
+    const lock = host.harnessLocks?.[CLAUDE_CLI];
+    await (host.installForClaim ?? install.installForClaim)(entry, dir, async () => pins, lock ? { lock } : {});
+  }
+  const cli = await install.claudeCliOf(dir, pins);
+  const checked = await claude.verifyClaudeAgentCliAsync(cli);
+  if (checked instanceof Error) throw checked;
+  return (checked as { path: string }).path;
+}
+
+/** Claude Code (claude-attach.ts): the CLI whole on the runner under the pane's terminal host, `agentrun claude` a
+ *  terminal of it, on the run's route on Anthropic's Messages. Its conversations are its home's
+ *  .claude/projects/<its working directory>/<id>.jsonl; a new terminal goes on with the last one that grew. */
+export const claudeDriver: PaneDriver<PiRoute, string> = {
+  cli: CLAUDE_CLI,
+  name: "Claude Code",
+  home: "claude-home",
+  sessions: join(".claude", "projects"),
+  sessionsOf: (host) => claudeProjectFolder(claudeCwd(host)),
+  keep: (path) => path.endsWith(".jsonl"),
+  prepare: async (host) => host.paneClaude?.binary ?? installedClaude(host),
+  model: async ({ launch, revisionModel, env, host, redact }) => {
+    const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", ["anthropic-messages"], undefined, redact);
+    return { model: route, name: route.model, plan: Boolean(route.provider.plan) };
+  },
+  start: async ({ common, home, previous, restored, model, prepared, mcp, host }) => {
+    const { startClaudeAttach } = await import("./claude-attach.js");
+    const last = previous.filter((e) => e.kind === ROLLOUT).at(-1)?.data as { path?: unknown } | undefined;
+    const path = typeof last?.path === "string" && restored.has(last.path) ? last.path : undefined;
+    const latest = path && !path.includes("/") && path.endsWith(".jsonl") ? path.slice(0, -".jsonl".length) : undefined;
+    if (prepared === undefined) throw new Error("Claude Code's CLI was not prepared.");
+    return startClaudeAttach({
+      ...common,
+      home,
+      cwd: claudeCwd(host),
+      ...(latest ? { latest } : {}),
+      route: model,
+      binary: prepared,
+      ...(host.paneClaude?.spawn ? { spawn: host.paneClaude.spawn as never } : {}),
+      ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec } } : {}),
+    });
+  },
+};
+
 /** The driver of each CLI a pane runs. */
-export const PANE_DRIVERS: Readonly<Record<AttachCli, PaneDriver<any, any>>> = { [CODEX_CLI]: codexDriver, [PI_CLI]: piDriver } as Record<AttachCli, PaneDriver<any, any>>;
+export const PANE_DRIVERS: Readonly<Record<AttachCli, PaneDriver<any, any>>> = { [CODEX_CLI]: codexDriver, [PI_CLI]: piDriver, [CLAUDE_CLI]: claudeDriver } as Record<AttachCli, PaneDriver<any, any>>;
 
 /** The driver of a launch's pane. Throws for a CLI no driver runs (a launch written by a newer server). */
 export function paneDriverOf(cli: unknown): PaneDriver<any, any> {

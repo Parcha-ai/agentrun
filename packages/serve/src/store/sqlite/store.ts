@@ -690,9 +690,10 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
       if ((await connection.all<{ pk: number }>("SELECT pk FROM pragma_table_info('imported_templates') WHERE name = 'id'")).some((column) => column.pk > 0)) {
         await connection.write(uploadKeysUpgrade().map((sql) => ({ sql })), { full: true });
       }
-      // An agent_attaches an earlier build of this version made takes a Codex pane's hand-over alone: made again taking a pi
-      // pane's too (schema.ts attachClisUpgrade). A runner of that build writes 'codex' alone, so none waits.
-      if (!(await connection.all<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_attaches'")).some((table) => table.sql.includes("'pi'"))) {
+      // An agent_attaches an earlier build of this version made takes a Codex pane's hand-over alone (or a pi pane's too):
+      // made again taking a pi pane's and a Claude Code pane's (schema.ts attachClisUpgrade). A runner of that build writes
+      // what its check took, so none waits.
+      if (!(await connection.all<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_attaches'")).some((table) => table.sql.includes("'claude-agent'"))) {
         await connection.write(attachClisUpgrade().map((sql) => ({ sql })), { full: true });
       }
       await backfillNativeCommandOwners(connection);

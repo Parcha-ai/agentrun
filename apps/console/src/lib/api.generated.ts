@@ -1234,7 +1234,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    pane?: "codex" | "pi";
+    pane?: "codex" | "pi" | "claude-agent";
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1280,7 +1280,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    pane?: "codex" | "pi";
+    pane?: "codex" | "pi" | "claude-agent";
   };
   RunError: {
     code: components["RunErrorCode"];

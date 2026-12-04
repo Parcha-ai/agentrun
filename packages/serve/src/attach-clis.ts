@@ -1,5 +1,6 @@
 // EXPERIMENTAL (agent-attach.ts, runner/pane-loop.ts): a pane, a run that is a person's own CLI session, its agent loop on
 // the runner and its tools in a sandbox, attached from the person's machine; and the server's switch for the experiment.
+import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import type { ComputerKind } from "./computer-setting.js";
 import type { InputIssue } from "./errors.js";
@@ -22,13 +23,18 @@ export const CODEX_WIRE = codexFacts.wire;
 
 /** pi's attach CLI: its harness's id (harness.ts HARNESSES). Its TUI is `agentrun pi`'s, built from pi's own components. */
 export const PI_CLI: AttachCli = "pi";
+/** Claude Code's attach CLI: its harness's id, read from its facts. It has no protocol a TUI of ours could draw: the CLI
+ *  runs whole on the runner, under the pane's terminal host (runner/claude-attach.ts), and `agentrun claude` is a
+ *  terminal of it. */
+export const CLAUDE_CLI = claudeFacts.id as AttachCli;
 /** The CLIs a pane runs. */
-export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI];
+export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI, CLAUDE_CLI];
 
 /** Each CLI as a person says it, and the command on their machine that attaches to its pane. */
 export const PANE_CLI_WORDS: Readonly<Record<AttachCli, { readonly name: string; readonly command: string; readonly where: string }>> = {
   [CODEX_CLI]: { name: "Codex", command: `agentrun ${CODEX_CLI}`, where: "in Codex" },
   [PI_CLI]: { name: "pi", command: `agentrun ${PI_CLI}`, where: "in its pi session" },
+  [CLAUDE_CLI]: { name: "Claude Code", command: "agentrun claude", where: "in its Claude Code session" },
 } as Record<AttachCli, { name: string; command: string; where: string }>;
 /** A CLI's words, Codex's for one no pane runs (as before there were others). */
 const wordsOf = (cli: unknown) => (PANE_CLI_WORDS as Record<string, (typeof PANE_CLI_WORDS)[AttachCli] | undefined>)[String(cli)] ?? PANE_CLI_WORDS[CODEX_CLI];

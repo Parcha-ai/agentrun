@@ -371,7 +371,7 @@ export const LEARNING_ROWS: readonly string[] = [
  *  HAND_BACKS is; a runner that finds none hands over no session (the attach is refused, the run goes on). */
 const agentAttachesTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name} (
     run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
-    cli TEXT NOT NULL CHECK (cli IN ('codex', 'pi')),
+    cli TEXT NOT NULL CHECK (cli IN ('codex', 'pi', 'claude-agent')),
     host TEXT,
     port INTEGER NOT NULL,
     sealed BLOB NOT NULL,
@@ -381,9 +381,10 @@ const agentAttachesTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name}
     PRIMARY KEY (run_id, cli)
   ) STRICT`;
 export const AGENT_ATTACHES = agentAttachesTable("agent_attaches");
-/** An agent_attaches an earlier build of this version made, its check taking 'codex' alone, made again at a server's
- *  open (sqlite/store.ts) with the check that takes 'pi' too (Postgres's 0039_agent_attaches_pi.sql), each row copied.
- *  The version stays: a runner of the earlier build writes 'codex' alone, which the wider check takes. */
+/** An agent_attaches an earlier build of this version made, its check taking 'codex' alone (or 'codex' and 'pi'), made
+ *  again at a server's open (sqlite/store.ts) with the check that takes 'pi' and 'claude-agent' too (Postgres's
+ *  0039_agent_attaches_pi.sql and 0040_agent_attaches_claude.sql), each row copied. The version stays: a runner of an
+ *  earlier build writes what its check took, which the wider check takes. */
 export function attachClisUpgrade(): readonly string[] {
   return [
     "DROP TABLE IF EXISTS agent_attaches_clis",

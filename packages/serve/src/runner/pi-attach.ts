@@ -26,10 +26,10 @@
 // capability token minted here (32 random bytes), handed over sealed under the run's claim (`hand`): every frame a
 // client sends goes to pi's stdin, every line pi writes goes to every client. The bridge's token sits in this process's
 // private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
@@ -39,10 +39,10 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { PI_CLI } from "../attach-clis.js";
 import { sessionModel, type SessionLike } from "../port-models.js";
-import { type AttachTouch, BOX_CWD, BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
+import { type AttachTouch, BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
-import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
+import { bearerIs, startPaneBridge } from "./pane-bridge.js";
 
 /** The tools the session's pi offers its model: pi's own four, every one run in the sandbox through the bridge. */
 export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
@@ -111,13 +111,6 @@ function pinnedPi(): string {
   return join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
 }
 
-/** Whether `header` is `Bearer <token>`, compared in constant time. */
-function bearerIs(header: unknown, token: string): boolean {
-  const given = Buffer.from(typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : "");
-  const want = Buffer.from(token);
-  return given.length === want.length && timingSafeEqual(given, want);
-}
-
 /** pi's models.json: the run's model as its one model, under PI_PROVIDER at the proxy, its key from `keyEnv`. */
 export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyEnv: string): unknown {
   const model = sessionModel(route.provider.api, proxyUrl, route.model, { provider: PI_PROVIDER, ...(route.like ? { like: route.like } : {}), reasoning: route.like?.reasoning ?? false }) as unknown as Record<string, unknown>;
@@ -134,32 +127,6 @@ export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyE
       },
     },
   };
-}
-
-/** One call of the bridge's: the request's JSON body, its answer streamed back as JSON lines (`{output}`, base64 bytes as
- *  they come, then `{done}` or `{failed, code?}`, a file's failure keeping Node's code), the sandbox busy and the pane in
- *  use until it ends; a client gone aborts it. */
-async function bridgeRequest(req: IncomingMessage, res: ServerResponse, run: (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>): Promise<void> {
-  let text = "";
-  for await (const chunk of req) text += chunk;
-  let body: Record<string, unknown>;
-  try {
-    body = JSON.parse(text) as Record<string, unknown>;
-    if (body === null || typeof body !== "object" || Array.isArray(body)) throw new Error("not an object");
-  } catch {
-    return void res.writeHead(400).end("a JSON object");
-  }
-  const aborted = new AbortController();
-  res.on("close", () => { if (!res.writableFinished) aborted.abort(new Error("the tool call's client went")); });
-  res.writeHead(200, { "content-type": "application/x-ndjson" });
-  const send = (value: unknown) => { if (!res.destroyed) res.write(`${JSON.stringify(value)}\n`); };
-  try {
-    send({ done: (await run(body, (data) => send({ output: data.toString("base64") }), aborted.signal)) ?? {} });
-  } catch (error) {
-    const code = (error as { code?: unknown })?.code;
-    send({ failed: (error as Error)?.message ?? String(error), ...(typeof code === "string" ? { code } : {}) });
-  }
-  res.end();
 }
 
 /** Starts the pane's pi session: the bridge, the run's model proxy, pi over `agentDir`, the front, then the hand-over.
@@ -186,52 +153,9 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // The session's sandbox, got when a tool call first needs one.
     const box = sharedBox<CodexBox>(() => opts.makeBox(), opts.boxIdleMs ?? BOX_IDLE_MS, log && ((line) => log(`pi-attach: ${line}`)));
     stops.push(() => box.drop("the session stopped"));
-    /** `work` on the sandbox's client, the sandbox busy and the pane in use while it runs. */
-    const inBox = async <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => {
-      box.busy();
-      opts.touch?.start();
-      try {
-        return await work((await box.get(() => undefined)).client);
-      } finally {
-        box.idle();
-        opts.touch?.end(Date.now());
-      }
-    };
-
-    // The bridge: pi's tool operations, on loopback behind their own token (pi is this process's child). Each path's
-    // body names a path in the sandbox (absolute, as pi's tools resolve it in /workspace) or a command.
-    const bridgeToken = randomBytes(32).toString("base64url");
-    const bridgeTokenFile = join(opts.dir, "bridge-token");
-    await writeFile(bridgeTokenFile, bridgeToken, { mode: 0o600 });
-    const pathOf = (body: Record<string, unknown>) => {
-      if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
-      return body.path;
-    };
-    const operations: Record<string, (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>> = {
-      "/probe": (body, _output, signal) => inBox(async (client) => {
-        const got = await boxProbe(client, pathOf(body), signal);
-        return { readable: got.readable, writable: got.writable, head: got.head.toString("base64") };
-      }),
-      "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), output, signal)),
-      "/write": (body, _output, signal) => inBox(async (client) => {
-        if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
-        await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
-      }),
-      "/exec": (body, output, signal) => inBox(async (client) => {
-        if (typeof body.command !== "string") throw new Error("exec takes a command");
-        const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
-        return { exitCode: await boxExec(client, body.command, cwd, output, signal) };
-      }),
-    };
-    const bridge = createServer((req, res) => {
-      if (req.method !== "POST" || !bearerIs(req.headers.authorization, bridgeToken)) return void res.writeHead(req.method !== "POST" ? 405 : 401).end();
-      const operation = operations[req.url ?? ""];
-      if (!operation) return void res.writeHead(404).end();
-      return void bridgeRequest(req, res, operation);
-    });
-    await new Promise<void>((resolve, reject) => bridge.once("error", reject).listen(0, "127.0.0.1", () => resolve()));
-    stops.push(() => new Promise<void>((resolve) => { bridge.closeAllConnections(); bridge.close(() => resolve()); }));
-    const bridgePort = (bridge.address() as AddressInfo).port;
+    // The bridge (pane-bridge.ts): pi's tool operations, on loopback behind their own token (pi is this process's child).
+    const bridge = await startPaneBridge({ box, dir: opts.dir, ...(opts.touch ? { touch: opts.touch } : {}) });
+    stops.push(() => bridge.close());
 
     // The run's model proxy: the pane's booking admits and books each request, under the policy that admits the tools
     // the session offers (pi's four, and the pane's MCP server's by pi's names for them).
@@ -296,7 +220,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
       cwd: "/",
       env: {
         PATH: opts.path ?? "/usr/bin:/bin", HOME: work, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
-        [keyEnv]: proxyKey, AGENTRUN_PANE_BRIDGE: `http://127.0.0.1:${bridgePort}`, AGENTRUN_PANE_BRIDGE_TOKEN_FILE: bridgeTokenFile,
+        [keyEnv]: proxyKey, ...bridge.env,
         ...(opts.mcp ? { [mcpTokenEnv]: opts.mcp.token } : {}),
       },
       stdio: ["pipe", "pipe", "pipe"],

@@ -149,7 +149,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             await rm(home, { recursive: true, force: true });
             const sessionHome = join(home, driver.home);
-            const sizes = await restoreThreads(sessionHome, previous, driver.sessions);
+            const sessions = driver.sessionsOf?.(host) ?? driver.sessions;
+            const sizes = await restoreThreads(sessionHome, previous, sessions);
             // What the CLI needs before its start (Codex's runner binary), made now, while the workspace is mounted and
             // the repository cloned (it needs neither).
             const prepared = driver.prepare ? driver.prepare(host) : Promise.resolve(undefined);
@@ -335,7 +336,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
 
             // The threads mirrored as they grow; one read at a time.
             let mirroring = Promise.resolve();
-            mirror = () => (mirroring = mirroring.then(() => mirrorThreads(sessionHome, sizes, (path, text) => append(ROLLOUT, { path, text }), driver.sessions)));
+            mirror = () => (mirroring = mirroring.then(() => mirrorThreads(sessionHome, sizes, (path, text) => append(ROLLOUT, { path, text }), sessions, driver.keep)));
 
             // Until a stop, the session's own end, or idleMs with nothing using it.
             const ended = session.ended.then((why) => `${name}'s session ended: ${why}`);
@@ -428,13 +429,14 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
   return sizes;
 }
 
-/** Each conversation file under `home`'s `under` folder read past what was mirrored (`sizes`, by path), up to its last whole line,
- *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again. */
-export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, under: string = SESSIONS): Promise<void> {
+/** Each conversation file under `home`'s `under` folder (those `keep` takes, when given) read past what was mirrored
+ *  (`sizes`, by path), up to its last whole line, that growth handed to `put` and counted. A file that shrank (replaced) is
+ *  not read again. */
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, under: string = SESSIONS, keep?: (path: string) => boolean): Promise<void> {
   const root = join(home, under);
   for (const at of await filesUnder(root)) {
     const path = relative(root, at).split(sep).join("/");
-    if (!safePath(path)) continue;
+    if (!safePath(path) || (keep && !keep(path))) continue;
     const from = sizes.get(path) ?? 0;
     const size = (await stat(at)).size;
     if (size <= from) continue;
