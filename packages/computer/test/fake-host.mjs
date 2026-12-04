@@ -172,6 +172,19 @@ const START = Date.now();
  *    there.
  *  - onBoot(m): with facts.connect "dial" (no exec, no upload), called once a create's machine has started init from its
  *    boot env (MachineRequest.boot): the dialer (fake-dial-host.mjs).
+ *  - bake: a host with a bake hook (src/host.ts MachineBake): "ok" (its snapshot keeps the machine's daemon and its
+ *    root-only paths as an image, fake.images, which a create of that image starts with in place, its marker gone),
+ *    "fail" (the snapshot throws), or "hold" (the snapshot answers once fake.releaseBake() is called); bakeScope, the
+ *    hook's scope (default one of this fake's own); expiresIn, ms after which the vendor drops an image it made.
+ *    fake.tamper(image) makes an image's daemon read another sha256 from then on; fake.bakes lists each snapshot,
+ *    fake.forgotten each image the hook was asked to delete. find: the hook has find (MachineBake.find), which answers
+ *    the held image of that name and lists each name asked in fake.finds; images: the images the vendor holds as the
+ *    fake starts, [ref, { name, daemon, lastUsedAt? }] pairs, as another process's bake left them. listImages: the
+ *    hook has images (MachineBake.images), which answers the held images whose names start with the prefix, with their
+ *    lastUsedAt (a Date) where they have one, or throws when listImages is "fail"; each prefix asked is in fake.listings.
+ *    fake.bakes[i].ran lists the commands run on the seed before its snapshot, and .open its processes still open then.
+ *    idByName: the snapshot's id is its name's (`team/<name>:default`), as E2B answers it, so a bake of a name made
+ *    before builds over it: the same id, now the new build's.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -208,10 +221,18 @@ export function fakeHost({
 	idle,
 	backstop = false,
 	onBoot = () => {},
+	bake,
+	bakeScope = `fake-scope-${++counter}`,
+	expiresIn,
+	find = false,
+	images = [],
+	listImages = false,
+	idByName = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [] };
+	const heldBakes = [];
+	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -416,13 +437,14 @@ export function fakeHost({
 		return error("unsupported", `${method} is not a method`);
 	}
 
-	/** One process: what it writes, its stdin, its end. */
+	/** One process: what it writes, its stdin, its end. m.open counts the machine's processes that have not exited. */
 	function processOf(m, what) {
 		const out = feed();
 		const err = feed();
 		const done = deferred();
 		let exitCode;
 		const chunks = [];
+		m.open = (m.open ?? 0) + 1;
 		const proc = {
 			m,
 			out,
@@ -435,6 +457,7 @@ export function fakeHost({
 				if (exitCode !== undefined) return;
 				if (stderr) err.push(stderr);
 				exitCode = code;
+				m.open--;
 				out.end();
 				err.end();
 				done.resolve(code);
@@ -471,6 +494,19 @@ export function fakeHost({
 		const [uid, gid] = user.split(":").map(Number);
 		Object.assign(m.box, { uid, gid });
 		m.init = { deadline, user, display: shown, max, network, windowManager, publicEgress };
+	}
+
+	/** verify's arguments, [d, e, n, k, u], on m: the daemon there read back (another sha256 for one fake.tamper reached),
+	 *  held to e; then the synced folder and the marker. Its words and exit code, as the script's. */
+	function verified(m, [daemon, expected, nonce, workspace, owner]) {
+		fake.verified = [...(fake.verified ?? []), { machine: m.id, expected, nonce }];
+		if (m.daemon === undefined) return { out: `the daemon at ${daemon} is not root's alone: ${daemon} is missing, owner none\n`, code: 6 };
+		const read = m.daemon.tampered ? "1".repeat(64) : createHash("sha256").update(m.daemon.bytes).digest("hex");
+		let out = `sha256 ${read}\n`;
+		if (read !== expected) return { out: `${out}the daemon at ${daemon} reads sha256 ${read}, not ${expected || "none"}, so it is not started\n`, code: 7 };
+		if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
+		if (nonce) m.daemon.marker = nonce;
+		return { out, code: 0 };
 	}
 
 	/**
@@ -645,6 +681,37 @@ export function fakeHost({
 			});
 			return proc;
 		}
+		if (kind === "verify") {
+			// verify: [d, e, n, k, u]: the daemon in place read back and held to e, then the folder and the marker.
+			queueMicrotask(() => {
+				const said = verified(m, script.args);
+				proc.out.push(said.out);
+				if (said.code === 0 && m.pid1) maybeEntry(m);
+				proc.exit(said.code);
+			});
+			return proc;
+		}
+		if (kind === "ready") {
+			// ready: [r, r root-only paths, verify's five, then start's]: each step only once the one before passed.
+			const args = [...script.args];
+			const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
+			const verify = args.splice(0, 5);
+			queueMicrotask(() => {
+				if (rootOnly.length > 0) {
+					if (rootOnlyFail !== undefined) {
+						proc.out.push(`${rootOnlyFail}\n`);
+						return proc.exit(5);
+					}
+					m.rootOnly = rootOnly;
+				}
+				const said = verified(m, verify);
+				proc.out.push(said.out);
+				if (said.code !== 0) return proc.exit(said.code);
+				const [code, stderr] = startOn(m, proc, args);
+				proc.exit(code, stderr);
+			});
+			return proc;
+		}
 		if (kind === "read-stage") {
 			// read-stage: [uid, gid, path, copy, max]: the file as the daemon's user reads it, at most max bytes of it (head
 			// -c), copied to a path of root's.
@@ -781,7 +848,14 @@ export function fakeHost({
 					startInit(m, { deadline: flag("--deadline"), user: flag("--user"), display: m.boot.DISPLAY ?? "", max: flag("--max-deadline"), network: flag("--network"), windowManager: args.includes("--window-manager"), publicEgress: args.includes("--public-egress") ? flag("--public-egress") : "" });
 					queueMicrotask(() => onBoot(m));
 				}
-				if (req.command) {
+				// A baked image's machine starts with the daemon the seed had, in place, and no marker: no create's nonce.
+				const baked = fake.images.get(req.image);
+				if (baked !== undefined) {
+					m.daemon = { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
+					delete m.daemon.marker;
+					m.bakedFrom = req.image;
+				}
+				if (req.command && scriptOfWords(req.command)?.kind === "entrypoint") {
 					// The entrypoint's words: the daemon, the wait, the home, the display, the nonce, then --gate <path> or not,
 					// then init's.
 					const args = req.command.slice(4);
@@ -902,6 +976,57 @@ export function fakeHost({
 						m.labels[DEADLINE_LABEL] = m.endsAt.toISOString();
 					},
 				}),
+		...(bake === undefined
+			? {}
+			: {
+					bake: {
+						scope: bakeScope,
+						...(find
+							? {
+									async find(name, ctx) {
+										await step("find", ctx);
+										fake.finds.push(name);
+										const held = [...fake.images.entries()].find(([, one]) => one.name === name);
+										return held === undefined ? undefined : { image: held[0] };
+									},
+								}
+							: {}),
+						...(listImages
+							? {
+									async images(prefix, ctx) {
+										await step("images", ctx);
+										fake.listings.push(prefix);
+										if (listImages === "fail") throw new Error("503: the listing is down");
+										return [...fake.images.entries()]
+											.filter(([, one]) => one.name?.startsWith(prefix))
+											.map(([image, { name, lastUsedAt }]) => ({ image, name, ...(lastUsedAt === undefined ? {} : { lastUsedAt }) }));
+									},
+								}
+							: {}),
+						async snapshot(id, name, ctx) {
+							const m = machines.get(id);
+							await step("snapshot", ctx, m);
+							if (gone(m)) throw new NotFound(`machine ${id} not found`);
+							// What the seed had at the snapshot: init or not, its processes still open, every command run on it.
+							const ran = fake.events.filter(({ machine, what }) => machine === id && what.startsWith("run ")).map(({ what }) => what);
+							fake.bakes.push({ machine: id, name, timeoutMs: ctx.timeoutMs, init: m.init !== undefined, open: m.open ?? 0, ran, daemon: m.daemon === undefined ? undefined : { ...m.daemon } });
+							if (bake === "hold") {
+								const wait = deferred();
+								heldBakes.push(wait);
+								await wait.promise;
+							}
+							if (bake === "fail") throw new Error("500: the snapshot could not be made");
+							const image = idByName ? `team/${name}:default` : `baked-${++counter}`;
+							fake.images.set(image, { daemon: { ...m.daemon }, rootOnly: m.rootOnly, from: id, name });
+							return { image, ...(expiresIn === undefined ? {} : { expiresAt: new Date(Date.now() + expiresIn) }) };
+						},
+						async forget(image, ctx) {
+							await step("forget", ctx);
+							fake.forgotten.push(image);
+							fake.images.delete(image);
+						},
+					},
+				}),
 	};
 
 	fake.host = host;
@@ -928,6 +1053,17 @@ export function fakeHost({
 		if (stream === "hang") m.hung = true;
 		else for (const bridge of m.bridges ?? []) bridge.exit(255);
 	};
+	/** Lets every held snapshot go on. */
+	fake.releaseBake = async () => {
+		for (const one of heldBakes.splice(0)) one.resolve();
+		await new Promise((done) => setTimeout(done, 10));
+	};
+	/** An image whose daemon reads another sha256 from now on, in every machine made from it after this. */
+	fake.tamper = (image) => {
+		fake.images.get(image).tampered = true;
+	};
+	/** The machines a bake made (seeds): those whose request carried no computer name label. */
+	fake.seeds = () => [...machines.values()].filter((m) => m.request !== undefined && m.request.labels["agentrun.computer"] === undefined);
 	/** Every machine not deleted. */
 	fake.live = () => [...machines.values()].filter((m) => !m.deleted);
 	fake.creates = () => fake.calls.filter(([name]) => name === "create").length;

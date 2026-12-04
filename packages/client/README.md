@@ -64,17 +64,17 @@ to `{ body, etag }`: pass `etag` as the next write's `If-Match`.
 
 ## Examples
 
-Create an agent, start a run with a spend cap and wait for it:
+Create an agent, start a run and wait for it:
 
 ```ts
 await client.agents.create({ definition: { id: "notes", version: 1, name: "Notes", instructions: "Write what you are asked to a file.", skills: [], tools: ["write", "ask_person"] } });
-const started = await client.runs.start("notes", { input: { content: "Write notes.md about the Moon." }, max_cost_usd: 0.5 });
+const started = await client.runs.start("notes", { input: { content: "Write notes.md about the Moon." } });
 const run = await client.runs.wait(started.run_id, { timeoutMs: 120_000 });
 console.log(run.status, run.cost.usd);
 ```
 
 `runs.wait` resolves once the run ends (`completed`, `failed`, `cancelled`) or waits on a person (`input_required`,
-`paused`). Answer a question, or raise the cap of a run stopped at it, then wait again:
+`paused`). Answer a question, or raise the cap of a run paused at it (a cap the person asked for), then wait again:
 
 ```ts
 if (run.pending?.kind === "question") await client.runs.message(run.run_id, { content: "Europe" });

@@ -1116,7 +1116,9 @@ function createProjector(options: TimelineOptions) {
         const thinking = scrubUrls(redactText(textOf(message, "thinking", "thinking")));
         if (thinking) add(make("thinking", conv, `${base}:${first("thinking")}`, { summary: `Thinking: ${cut(firstSentence(thinking), caps.thinking)}`, text: thinking }));
         const text = redactText(textOf(message));
-        const final = message.stopReason === "stop" && !blocks.some((block) => block.type === "toolCall");
+        // A text the model's output limit cut is the answer its run ends on, unfinished (the run's read says so, result.cut),
+        // so it is the turn's answer as a finished one is: what audits, learning and a workflow's hand-back read.
+        const final = (message.stopReason === "stop" || (message.stopReason === "length" && text !== "")) && !blocks.some((block) => block.type === "toolCall");
         // A final stop's text block is its answer even when empty: the model ended its turn on purpose, with nothing to
         // say. A message with no text block (a request the adapter bridge writes without content) shows none.
         // An answer its turn goes on from is a text_block (provisional, below), an empty one too.
@@ -1383,6 +1385,26 @@ export function endedUsage<T extends { kind: string; summary?: string | null }>(
 export function timelineOf(entries: readonly EntryLike[], options: TimelineOptions = {}): TimelineEvent[] {
   const projector = createProjector(options);
   for (const entry of entries) projector.push(entry);
+  if (options.settled) for (const [id, call] of projector.open()) projector.interrupt(call, id);
+  const usage = projector.usage(options.turnCut === true);
+  return usage ? [...projector.rows(), usage] : [...projector.rows()];
+}
+
+/** How many entries timelineOfYielding renders between yields to the event loop. */
+export const TIMELINE_YIELD_EVERY = 256;
+
+/** timelineOf, the same rows, letting the event loop run every `every` entries: a long run's rows rendered outside a store
+ *  snapshot cost its own request time, never every other request's. */
+export async function timelineOfYielding(entries: readonly EntryLike[], options: TimelineOptions = {}, every = TIMELINE_YIELD_EVERY): Promise<TimelineEvent[]> {
+  const projector = createProjector(options);
+  let since = 0;
+  for (const entry of entries) {
+    projector.push(entry);
+    if (++since >= every) {
+      since = 0;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
   if (options.settled) for (const [id, call] of projector.open()) projector.interrupt(call, id);
   const usage = projector.usage(options.turnCut === true);
   return usage ? [...projector.rows(), usage] : [...projector.rows()];

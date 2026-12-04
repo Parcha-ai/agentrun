@@ -4,6 +4,10 @@
 // one resolver (archil-key.ts: the server's
 // ARCHIL_API_KEY, else the sealed row), with no claim around it: no exec, no spill sweep, no mount credential, no mount.
 //
+// A Mode 2 run's recordings (serverRecordingsWorkspace): its recordings folder on the same disk (recordingsKey, beside its
+// folder), where its runner puts each finished file (recordings-disk.ts), read-only the same way. Mode 1 has none there:
+// its recordings are in the folder on this machine (run-recordings.ts recordingsWorkspace).
+//
 // Read-only: read, list, stat and grep work as the run's own Workspace answers them (a link is never followed). Every
 // call that would change the folder, run something in it, or put it in a computer is refused with REFUSED in plain words:
 // only the run's runner writes its folder.
@@ -18,7 +22,7 @@ import { archilApiKey } from "./archil-key.js";
 import { archilWorkspace } from "./archil.js";
 import type { Processes } from "./attach.js";
 import { localWorkspace } from "./local.js";
-import { runFolder, runKey } from "./paths.js";
+import { recordingsKey, runFolder, runKey } from "./paths.js";
 import type { ProviderTell } from "./provider-error-words.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
@@ -48,7 +52,7 @@ const refuse = async (): Promise<never> => {
 const refusedProcesses: Processes = { start: refuse, read: refuse, write: refuse, signal: refuse, wait: refuse, list: refuse };
 
 /** `workspace` with its reads only: read, list, stat and grep pass through; everything else is refused. */
-export function readOnlyWorkspace(workspace: Workspace): Workspace {
+export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep">): Workspace {
   return {
     read: (path, range) => workspace.read(path, range),
     list: (dir) => workspace.list(dir),
@@ -94,19 +98,7 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
     if (!there?.isDirectory()) return null;
     workspace = localWorkspace(folder);
   } else {
-    // The account key by the one resolver, and the disk made with it as the claim makes it; no exec image, since the
-    // server's view runs nothing.
-    let disk: ArchilDisk;
-    let tell: ProviderTell;
-    try {
-      const { value } = await archilApiKey({ env: options.env ?? {}, keys: store.sealedKeys, sealKey: options.sealKey });
-      disk = (options.makeDisk ?? archilDisk)({ disk: diskId!, region: settings.region, s3BaseUrl: settings.s3Url, key: () => value });
-      // Archil's words on the log line are cut of the account key, as of every secret's shape.
-      tell = { runId, log: options.log ?? serverLog, secrets: [value] };
-    } catch (error) {
-      if (error instanceof ArchilClaimRefused) throw new WorkspaceError("UNAVAILABLE", `the server can't read this run's files: ${error.message}`, { cause: error });
-      throw new WorkspaceError("UNAVAILABLE", `the server can't make this server's Archil disk: ${(error as Error)?.message ?? error}`, { cause: error });
-    }
+    const { disk, tell } = await serverDiskOf(store, runId, diskId!, settings, options);
     // A folder of the file API is there when its parent lists it (the root itself always stats as a folder).
     const key = runKey(run.agentId, runId);
     const cut = key.lastIndexOf("/");
@@ -114,4 +106,35 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
     workspace = archilWorkspace(disk, key, { tell });
   }
   return readOnlyWorkspace(workspace);
+}
+
+/** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver
+ *  (archil-key.ts), the disk made with it as the claim makes it, with no exec image (the server's view runs nothing), and
+ *  where Archil's words go, cut of the key. A key not saved, or no seal key, is UNAVAILABLE in words naming what to save. */
+async function serverDiskOf(store: Pick<Store, "sealedKeys">, runId: string, diskId: string, settings: NonNullable<Awaited<ReturnType<typeof loadArchilSettings>>>, options: ServerRunWorkspaceOptions): Promise<{ disk: ArchilDisk; tell: ProviderTell }> {
+  try {
+    const { value } = await archilApiKey({ env: options.env ?? {}, keys: store.sealedKeys, sealKey: options.sealKey });
+    const disk = (options.makeDisk ?? archilDisk)({ disk: diskId, region: settings.region, s3BaseUrl: settings.s3Url, key: () => value });
+    // Archil's words on the log line are cut of the account key, as of every secret's shape.
+    return { disk, tell: { runId, log: options.log ?? serverLog, secrets: [value] } };
+  } catch (error) {
+    if (error instanceof ArchilClaimRefused) throw new WorkspaceError("UNAVAILABLE", `the server can't read this run's files: ${error.message}`, { cause: error });
+    throw new WorkspaceError("UNAVAILABLE", `the server can't make this server's Archil disk: ${(error as Error)?.message ?? error}`, { cause: error });
+  }
+}
+
+/**
+ * Run `runId`'s recordings folder on its Archil disk as the server reads it, read-only (Mode 2): null in Mode 1, when there
+ * is no such run, or when the run has no disk yet. The folder need not be there: a listing of it is then empty. A key not
+ * saved, or no seal key, is UNAVAILABLE, as serverRunWorkspace says.
+ */
+export async function serverRecordingsWorkspace(store: Pick<Store, "runs" | "settings" | "sealedKeys">, runId: string, options: ServerRunWorkspaceOptions): Promise<Workspace | null> {
+  const settings = await loadArchilSettings(store, options.env);
+  if (settings === undefined) return null;
+  const run = await store.runs.get(runId);
+  if (run === undefined) return null;
+  const diskId = await runDiskIdOf(store, runId, run.agentId);
+  if (diskId === undefined) return null;
+  const { disk, tell } = await serverDiskOf(store, runId, diskId, settings, options);
+  return readOnlyWorkspace(archilWorkspace(disk, recordingsKey(run.agentId, runId), { tell }));
 }

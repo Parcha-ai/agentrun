@@ -318,7 +318,7 @@ export async function writeCut({ root = defaultRoot, sha, files, message, who = 
  * The cut in this checkout, with nothing read from GitHub: resolve `sha`, the files, the commit and a local tag `v<version>`. Returns
  * `{ tag, commit, tree, parent, version, previous, files, folded }`, or `{ skip: true, reason }` when no fragment at `sha` is unreleased:
  * nothing is written or tagged then. `check(full)` runs once there is something to cut, before anything is written, and throws to
- * refuse it. ci.yml's merge queue run cuts its own commit this way (`--local`), to build the archives of the cut release-cut.yml will make.
+ * refuse it. The merge queue's release-archives.yml run cuts its own commit this way (`--local`), to build the archives of the cut release-cut.yml will make.
  */
 export async function cutHere({ root = defaultRoot, sha, date, when, check = async () => {} }) {
   const git = gitIn(root);
@@ -385,7 +385,7 @@ export async function prepareCut({ root = defaultRoot, sha, date, when, reposito
   });
 }
 
-/** The step outputs of a cut (GITHUB_OUTPUT lines): release-cut.yml's tag, and the tree ci.yml's release-archives job names its artifact for. */
+/** The step outputs of a cut (GITHUB_OUTPUT lines): release-cut.yml's tag, and the tree release-archives.yml's release-archives job names its artifact for. */
 export const cutOutputs = cut => `tag=${cut.tag}\ncommit=${cut.commit}\nparent=${cut.parent}\ntree=${cut.tree}`;
 
 /** What the npm-release approver reads in the run's summary: the cut's parent, the diff, and each changelog's new section. */

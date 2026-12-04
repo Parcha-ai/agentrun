@@ -2483,6 +2483,12 @@ class SqliteStore implements Store {
         const row = await db.get<{ sealed: Uint8Array }>("SELECT sealed FROM sealed_keys WHERE name = ?", name);
         return row === undefined ? undefined : Uint8Array.from(row.sealed);
       },
+      getMany: async (names) => {
+        const asked = [...new Set(names)];
+        if (asked.length === 0) return new Map();
+        const rows = await db.all<{ name: string; sealed: Uint8Array }>(`SELECT name, sealed FROM sealed_keys WHERE name IN (${asked.map(() => "?").join(", ")})`, ...asked);
+        return new Map(rows.map((row) => [row.name, Uint8Array.from(row.sealed)]));
+      },
       put: async (name, sealed) => {
         await db.write([{ sql: "INSERT INTO sealed_keys (name, sealed, updated_at) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at", params: [name, sealed, now()] }]);
       },
@@ -2567,6 +2573,16 @@ class SqliteStore implements Store {
       },
       forRun: async (runId) =>
         (await db.all<RunAttemptRecord>("SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId)).map(attemptOf),
+      forRuns: async (runIds) => {
+        const out = new Map<string, RunAttemptRow[]>(runIds.map((runId) => [runId, []]));
+        if (runIds.length === 0) return out;
+        const rows = await db.all<RunAttemptRecord>(
+          `SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id IN (${runIds.map(() => "?").join(", ")}) ORDER BY run_id, epoch`,
+          ...runIds,
+        );
+        for (const row of rows.map(attemptOf)) out.get(row.runId)?.push(row);
+        return out;
+      },
     };
 
     const PAIRED = "SELECT id, name, hello, driver, labels, pairing_id, created_at, seen_at, revoked_at FROM paired_computers";

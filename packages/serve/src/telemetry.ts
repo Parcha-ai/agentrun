@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tempOf, writeDurableSync } from "./server-fs.js";
+import { serveFile } from "./serve-file.js";
 
 /** Where events go: PostHog's capture route, behind this project's own name. */
 export const TELEMETRY_URL = "https://telemetry.agentrun.ai/i/v0/e/";
@@ -24,7 +25,7 @@ export const TELEMETRY_FILE = ".telemetry.json";
 export const HEARTBEAT_MS = 24 * 60 * 60 * 1000;
 /** How long one send may take before it is dropped. */
 const SEND_TIMEOUT_MS = 3_000;
-const ownVersion = (): string => (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+const ownVersion = (): string => (JSON.parse(readFileSync(serveFile("package.json"), "utf8")) as { version: string }).version;
 
 export const TELEMETRY_NOTICE =
   "AgentRun sends anonymous usage counts (a random id, the version, the platform, how many runs as a range): never prompts, files, keys or names. Nothing was sent at this start. Turn it off with AGENTRUN_TELEMETRY=0 or DO_NOT_TRACK=1. Every field: https://github.com/Parcha-ai/agentrun/blob/main/docs/telemetry.md";

@@ -87,6 +87,9 @@ export interface RunAttempts {
   lapsed(runId: string, epoch: number): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
+  /** Several runs' claims, each run's by epoch, in one read (a runner's batch of claims, runner.ts lostRunnersOf): every
+   *  run asked for is in the map, one with no claims as []. */
+  forRuns(runIds: readonly string[]): Promise<Map<string, RunAttemptRow[]>>;
 }
 
 /** A command the server wrote for a run (stop, cancel, steer, approve, deny, raise): one row, read by the run's runner in id order
@@ -1634,6 +1637,9 @@ export interface SealedSecrets {
 export interface SealedKeys {
   /** The sealed bytes saved under `name`, or undefined when none is. */
   get(name: string): Promise<Uint8Array | undefined>;
+  /** The sealed bytes saved under each of `names` that has a row, by name, in one read: the rows `get` would read for
+   *  those names, none other. */
+  getMany(names: readonly string[]): Promise<Map<string, Uint8Array>>;
   /** Saves `sealed` under `name`, inserted or replaced in place. */
   put(name: string, sealed: Uint8Array): Promise<void>;
   /** Saves `sealed` under `name` only where no row is, in one statement: of two writers racing on one name, one's bytes

@@ -196,16 +196,20 @@ function referenceLoop({ script, tools, hooks }, deps) {
           const text = "say" in next ? next.say : "sayLastResult" in next ? lastResult(await journalEntries(journal, context)) : [...messagesOf(await journalEntries(journal, context))].reverse().find((m) => m.role === "steer")?.text ?? "";
           if (MUTANT === "steer-at-end") await writeSteersNow();
           const last = step === script.length - 1;
-          // The run's last answer cut at the model's output limit is unfinished: the run ends failed, saying so (a mutant
-          // ends it as ever). One the run goes on from is a message like any other.
+          // The run's last answer cut at the model's output limit is the run's answer, unfinished: the run ends on it (a
+          // mutant, length-failed, fails it as before). One the run goes on from is a message like any other.
           // The answer keeps its stop, and the loop's end commit (KINDS.end) keeps why, typed, read from that stop and never
-          // the words: the run's error names it (a mutant, length-no-stop, keeps none).
-          if (last && next.cut && MUTANT !== "length-ended") {
-            const summary = cutAtLimit();
+          // the words: the run's read names it (a mutant, length-no-stop, keeps none).
+          if (last && next.cut) {
             await append(KINDS.message, { role: "model", text, stopReason: "length" });
-            const run = { state: "failed", summary };
+            if (MUTANT === "length-failed") {
+              const run = { state: "failed", summary: cutAtLimit() };
+              await append(KINDS.end, { ...run, stop: OUTPUT_LIMIT }, { run });
+              return { state: "failed", error: { code: "length", message: run.summary } };
+            }
+            const run = { state: "ended" };
             await append(KINDS.end, { ...run, ...(MUTANT === "length-no-stop" ? {} : { stop: OUTPUT_LIMIT }) }, { run });
-            return { state: "failed", error: { code: "length", message: summary } };
+            return { state: "ended" };
           }
           await append(KINDS.message, { role: "model", text }, last ? { run: { state: "ended" } } : undefined);
           if (last) return { state: "ended" };

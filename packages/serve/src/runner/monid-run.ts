@@ -25,7 +25,7 @@ import { fauxFetch } from "../decisions.js";
 import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
-import { monidNameOf } from "../tool-names.js";
+import { MONID_PROVIDER, monidNameOf } from "../tool-names.js";
 import type { MonidPinBody } from "../store/index.js";
 import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
@@ -143,7 +143,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   // left as a crash leaves it: the run is stopping or its claim is going.
   const estimated = async (ledger: PaidBooking, callId: string | undefined, name: string, at: Endpoint, input: Json, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<Estimated> => {
     const client = await clientOf();
-    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: "monid", reported: true }, async () => {
+    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: MONID_PROVIDER, reported: true }, async () => {
       const refused = await going();
       return refused === undefined ? client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal) : uncharged({ error: refused });
     }, (outcome) => {
@@ -188,7 +188,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   /** One paid step for the call `callId` of `name` on the run's ledger `ledger`: held at `held.usd`, `send` run, settled at
    *  what monid says it charged; a charge above the hold is logged (overHold) and left to the run's cap. */
   const paidCall = async (ledger: PaidBooking, callId: string | undefined, name: string, held: Held, send: () => Promise<MonidAnswer>) => {
-    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: "monid", reported: true }, send, (outcome) => {
+    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true }, send, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);
       return usd === undefined ? 0 : usd;

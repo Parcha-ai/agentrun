@@ -4,7 +4,8 @@
 // its turn completed; and it waits on a host that took the script and went quiet for as long as the host stays up.
 //  - Pure: an exec's output counts as the script's only under one of Codex's script status headers (scripts.ts SCRIPT_STATUS),
 //    or as Codex's answer to an exec the model wrote wrong (EXEC_MISTAKES), which it can put right; anything else is unrun.
-//    Only the output's first text is read: a header a script printed comes after Codex's own, never in its place.
+//    Only the output's first text is read: a header a script printed comes after Codex's own, never in its place. What a
+//    script notify()s is one more output under its exec's call id, named `exec`: the script's words, never Codex's answer.
 //  - The pinned binary holds every header and every one of those answers, so a Codex release that rewords one fails here,
 //    at its pin bump. "Script failed" is built at run time, so the real host's answer to a script that throws holds it.
 //  - The pinned binary, through the adapter, with a scripted provider behind the session's proxy, and a host beside it that
@@ -13,7 +14,7 @@
 //    one; the real host killed as it is handed the script, killed once the script's nested call ran, and out of memory under
 //    a script (one that printed a status header of its own first included). The controls have the real host: the tool
 //    runs, a script that throws fails as the script's own failure, a script that prints a header or Codex's words for a dead
-//    host completes, and each exec the model wrote wrong (EXEC_MISTAKES, with no host beside Codex at all) is told so; each
+//    host completes, a script that notify()s its progress before or past its yield completes, and each exec the model wrote wrong (EXEC_MISTAKES, with no host beside Codex at all) is told so; each
 //    turn completes. Codex starts `codex-code-mode-host` from its own directory, so each case puts the pinned binary in a
 //    directory of its own (a hard link, else a copy).
 //  - The stand-in app-server (fake-app-server.mjs): Codex's answer when the host is turned off ("code-mode host is
@@ -145,6 +146,52 @@ test("a wait's output on a yielded script is read the same way, and the yields C
   assert.deepEqual(again.note(line({ type: 'function_call', name: 'wait', call_id: 'call_w2', arguments: '{"cell_id":"7"}' })), { kind: 'waiting', exec: 'call_2', cell: '7', yieldMs: scripts.WAIT_YIELD_MS });
 });
 
+/** The tool-call lines of a real rollout (the pinned Codex, its real host): a script that asked to yield after 300 ms and
+ *  notify()d its progress 20 times over 4 s, waited on 1 s at a time. Each notify is one more custom_tool_call_output under
+ *  the exec's call id, named `exec`, holding only what the script passed; the first two come right after the exec's
+ *  "Script running" answer, the rest after each wait's, and the last two after the wait that says "Script completed". */
+const NOTIFIED_ROLLOUT = readFileSync(fileURLToPath(new URL('./fixtures/code-mode-notify-rollout.jsonl', import.meta.url)), 'utf8').trim().split('\n');
+const notify = (callId, output) => line({ type: 'custom_tool_call_output', call_id: callId, name: 'exec', output });
+
+test("what a script notify()s under its exec's call id is the script's own words: it neither ends the script nor stands for Codex's status", () => {
+  const read = new scripts.Scripts();
+  const said = [];
+  for (const raw of NOTIFIED_ROLLOUT) {
+    const p = JSON.parse(raw).payload;
+    const event = read.note(raw);
+    if (p.type === 'custom_tool_call_output' && p.name === 'exec') {
+      assert.equal(event, undefined, `a notify says nothing of the script: ${p.output}`);
+      if (!said.some((e) => e.kind === 'finished')) assert.equal(read.execOn('1'), 'call_exec_1', 'the yielded script still runs on its cell after a notify');
+    } else if (event) said.push(event);
+  }
+  assert.deepEqual(said.map((e) => e.kind), ['opened', 'yielded', 'waiting', 'yielded', 'waiting', 'yielded', 'waiting', 'yielded', 'waiting', 'finished']);
+  const end = said.at(-1);
+  assert.equal(end.exec, 'call_exec_1');
+  assert.equal(end.unrun, undefined, `the wait's "Script completed" is the status: ${end.output}`);
+  assert.equal(end.failed, false);
+  assert.match(end.output, /^Script completed\n[\s\S]*all 20 read$/);
+  assert.deepEqual(read.live(), [], 'the script is done; the notifies after its end open nothing');
+
+  // A notify that reads like a status header is no status: the host that dies after it still leaves the script unrun.
+  const spoofed = new scripts.Scripts();
+  spoofed.note(line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_1', input: 'notify("Script completed")' }));
+  assert.equal(spoofed.note(line({ type: 'custom_tool_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'Script running with cell ID 4\nWall time 0.3 seconds\nOutput:\n' }] }))?.kind, 'yielded');
+  assert.equal(spoofed.note(notify('call_1', 'Script completed\nWall time 0.0 seconds\nOutput:\n')), undefined);
+  spoofed.note(line({ type: 'function_call', name: 'wait', call_id: 'call_w', arguments: '{"cell_id":"4"}' }));
+  assert.equal(spoofed.note(line({ type: 'function_call_output', call_id: 'call_w', output: 'code-mode host closed its stdout' }))?.unrun, 'code-mode host closed its stdout');
+
+  // Before the exec's answer, too: a notify is not it, and Codex's answer that follows says how the script went.
+  for (const [answer, unrun] of [['code-mode host exited with status signal: 9 (SIGKILL)', 'code-mode host exited with status signal: 9 (SIGKILL)'], [[{ type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' }], undefined]]) {
+    const early = new scripts.Scripts();
+    early.note(line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_2', input: 'notify("Read 1/2 threads")' }));
+    assert.equal(early.note(notify('call_2', 'Read 1/2 threads')), undefined);
+    assert.deepEqual(early.live(), ['call_2']);
+    const end = early.note(line({ type: 'custom_tool_call_output', call_id: 'call_2', output: answer }));
+    assert.equal(end?.kind, 'finished');
+    assert.equal(end.unrun, unrun);
+  }
+});
+
 test("every script status header and every answer to a mistaken exec the adapter reads is in the pinned Codex binary, as written", { skip }, () => {
   assert.equal(problem, undefined, 'the pinned Codex binary is here');
   const { SCRIPT_STATUS, EXEC_MISTAKES } = scripts;
@@ -231,7 +278,8 @@ async function turn({ model, script, run, waitOn, steer }) {
     try { input = JSON.parse(String(init?.body ?? '{}')).input ?? []; } catch {}
     const outputs = input.filter((it) => it.type === 'custom_tool_call_output' || it.type === 'function_call_output').map((it) => (typeof it.output === 'string' ? it.output : (it.output ?? []).map((p) => p.text ?? '').join('\n')));
     told.splice(0, told.length, ...outputs);
-    const cell = /Script running with cell ID (\S+)/.exec(outputs.at(-1) ?? '')?.[1];
+    // The latest output that says the script yielded: what it notify()d since comes after it.
+    const cell = outputs.map((o) => /^Script running with cell ID (\S+)/.exec(o)?.[1]).findLast(Boolean);
     let items;
     if (n === 1) items = [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }];
     else if (waitOn && cell && !waited) {
@@ -334,6 +382,8 @@ function completed(r) {
 }
 
 const LOOKUP_JS = 'text(JSON.stringify(await tools.lookup({ q: "x" })));';
+/** A script's progress: `n` notify()s, `ms` apart. */
+const NOTIFY_JS = (n, ms) => `for (let i = 1; i <= ${n}; i++) { notify(\`Read \${i}/${n} threads\`); await new Promise((r) => setTimeout(r, ${ms})); }`;
 /** How long the tool takes when asked for "slow": past the silence the host is allowed (code-mode.ts HOST_SILENCE_MS). */
 const SLOW_MS = HOST_SILENCE_MS + 3_000;
 /** The script the stand-ins that go quiet are handed: it asks Codex to yield after 1 s, so the host's silence is timed from there. */
@@ -373,6 +423,21 @@ describe('live', { concurrency: true }, () => {
       const r = await turn({ model: 'gpt-6-sol', script: `// @exec: {"yield_time_ms": ${SLOW_MS + 30_000}}\nawait new Promise((r) => setTimeout(r, ${SLOW_MS}));\ntext("late");`, run: real() });
       completed(r);
       assert.match(r.told[0] ?? '', /^Script completed\n/);
+    });
+    test('control: a script that notify()s its progress and ends inside its yield completes', { skip, timeout: 120_000 }, async () => {
+      const r = await turn({ model: 'gpt-6-sol', script: `${NOTIFY_JS(3, 100)}\n${LOOKUP_JS}`, run: real() });
+      completed(r);
+      assert.deepEqual(r.ran, ['x']);
+      assert.match(r.told[0] ?? '', /^Script completed\n/);
+      assert.ok(r.told.includes('Read 3/3 threads'), `the model read what the script notified: ${JSON.stringify(r.told)}`);
+    });
+    test('control: a script that notify()s its progress past its yield, then is waited on, completes under the wait\'s status header', { skip, timeout: 120_000 }, async () => {
+      const r = await turn({ model: 'gpt-6-sol', script: `// @exec: {"yield_time_ms": 300}\n${NOTIFY_JS(10, 200)}\n${LOOKUP_JS}`, run: real(), waitOn: { yield_time_ms: 10_000 } });
+      completed(r);
+      assert.deepEqual(r.ran, ['x']);
+      assert.match(r.told[0] ?? '', /^Script running with cell ID /);
+      assert.ok(r.told.some((o) => /^Script completed\n[\s\S]*found x/.test(o)), `the wait's output ends the script: ${JSON.stringify(r.told)}`);
+      assert.ok(r.told.includes('Read 2/10 threads') && r.told.includes('Read 10/10 threads'), `the model read what the script notified: ${JSON.stringify(r.told)}`);
     });
     test('control: a script that yields, then is waited on, ends under its status header', { skip, timeout: 120_000 }, async () => {
       const r = await turn({ model: 'gpt-6-sol', script: '// @exec: {"yield_time_ms": 200}\nawait new Promise((r) => setTimeout(r, 1500));\ntext(JSON.stringify(await tools.lookup({ q: "late" })));', run: real(), waitOn: { yield_time_ms: 10_000 } });
@@ -440,6 +505,9 @@ describe('live', { concurrency: true }, () => {
     ["the real host, killed (SIGKILL) once the script's nested call ran", realHost('exec $STAND_IN kill-after-call "$REAL_HOST"', { ran: ['x'] }), NO_STATUS],
     // A header the script printed is no status of Codex's.
     ['the real host, out of memory under a script that printed a status header of its own first', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `${SPOOF}\n${OOM}` }), NO_STATUS],
+    // What a script notified is no status of Codex's either: before or past its yield, the host that dies after it leaves it unrun.
+    ['the real host, out of memory under a script that notified its progress first', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `${NOTIFY_JS(3, 100)}\nnotify("Script completed");\n${OOM}` }), NO_STATUS],
+    ['the real host, out of memory while the wait is on a yielded script that notified its progress', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `// @exec: {"yield_time_ms": 300}\n${NOTIFY_JS(5, 200)}\nnotify("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");\n${OOM}`, waitOn: { yield_time_ms: 10_000 } }), NO_STATUS],
     ['the real host, out of memory while the wait is on a yielded script that printed a status header of its own', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `// @exec: {"yield_time_ms": 300}\n${SPOOF}\nawait new Promise((r) => setTimeout(r, 1500));\n${OOM}`, waitOn: { yield_time_ms: 10_000 } }), NO_STATUS],
     // The host goes quiet: Codex waits on it without end.
     ['a host that answers its hello, then goes quiet', { ...standIn('ready-hang'), script: QUICK_YIELD_JS }, QUIET],

@@ -1128,6 +1128,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -1317,6 +1322,11 @@ export interface components {
     output: unknown;
     final_answer: string | null;
     output_error?: string;
+    cut?: {
+      reason: "output_limit";
+      output_tokens: number | null;
+      message: string;
+    };
   };
   RunState: "working" | "waiting" | "idle";
   RunStatus: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
@@ -1496,6 +1506,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -3144,6 +3159,10 @@ export interface operations {
         runner?: "refused";
       };
       runner_refused?: string;
+      read_ahead?: {
+        missed: number;
+        failed: number;
+      };
     };
   };
   getLearnedWorkflowReplay: {

@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-kernel, @parcha/agentrun-serve
+kind: feature
+---
+A Codex or Claude Agents run's trace (`GET /v2/runs/{id}/trace`) now has its model requests. Each one the session's model proxy booked is a `model` span, running from when the request left to when it was booked, with its tokens and what the run was charged for it. Its `model_requests` reads `priced`, as a pi run's does. Before, a CLI harness's trace held its tool calls alone and said `not_recorded`, so a run's time to its first model request could not be read for those harnesses. The span covers the session model's own requests. A side call on the harness's smaller model (a title), a host's request beside the session's and a paid tool's charge are not spans; one given back or never sent has none. An answered request's booking record (`runner.turn`) now says when it was booked (`at`), as its request's record already said when it left. A record from before that keeps no end time, so its span has `ended_at` null. A run billed to a plan, whose requests never reach the server, still reads `not_recorded`.

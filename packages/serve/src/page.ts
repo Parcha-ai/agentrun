@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { ApiError } from "./errors.js";
 import { CONSOLE_MOVED, preRouteOf } from "./pre-routes.js";
 import { hostPort, hostRefusedPage, movedPage } from "./host-check.js";
+import { serveFile } from "./serve-file.js";
 
 // img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
 // icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. Everything else is this origin's.
@@ -34,7 +35,7 @@ export function hstsHeaders(publicUrl: string | undefined): Record<string, strin
   }
 }
 /** The console's build, beside the server. */
-const CONSOLE_DIR = fileURLToPath(new URL("./console/", import.meta.url));
+const CONSOLE_DIR = fileURLToPath(serveFile("dist/console/"));
 /** The kinds of file Vite builds the console into; any other is not served. */
 const CONSOLE_TYPES: Record<string, string> = { ".html": HTML, ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2", ".woff": "font/woff" };
 /** A segment of an asset's path as sent: no dot segment, no hidden file, no percent-encoding, no separator. */

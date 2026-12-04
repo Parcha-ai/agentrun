@@ -10,7 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { checkLifetime, computerNameFor as nameOf, pullTar, readFile } from "../dist/index.js";
+import { checkLifetime, computerNameFor as nameOf, pullTar, readFile, sweep } from "../dist/index.js";
 import { TREE_COPY_BYTES } from "../dist/hosted/download.js";
 import { HostError } from "../dist/host.js";
 import { MAX_READ_BYTES } from "../dist/surface/index.js";
@@ -606,82 +606,282 @@ test("a retried create, and another instance's create of the same request, answe
 	assert.equal(fake.machines.size, 1, "one machine");
 });
 
-test("create waits while the machine starts, and until the listing shows it twice", async () => {
-	const { provider, fake } = setup({}, { starting: 3, unlisted: 2 });
+/** Resolves once the host's listing has gone quietMs with no call: create's background listing check has ended. */
+async function listingQuiet(fake, quietMs = 60) {
+	const lists = () => fake.calls.filter(([name]) => name === "list").length;
+	for (let before = -1; before !== lists(); ) {
+		before = lists();
+		await new Promise((done) => setTimeout(done, quietMs));
+	}
+}
+
+/** onNote, the listing check's notes it is told (network none's tripwire says its own), and a promise of the first. */
+function noted() {
+	const notes = [];
+	let first;
+	const told = new Promise((done) => (first = done));
+	const onNote = (note) => {
+		if (!note.note.startsWith("the listing by the labels")) return;
+		notes.push(note);
+		first(note);
+	};
+	return { notes, told, onNote };
+}
+
+test("create waits while the machine starts, and answers before the listing shows it; the listing is checked after, beside the caller's first call", async () => {
+	const { provider, fake } = setup({}, { starting: 3, unlisted: 3 });
+	const listsBefore = () => fake.calls.filter(([name]) => name === "list").length;
 	made(await create(provider));
 	const m = only(fake);
 	assert.equal(m.state, "running");
-	assert.ok(fake.calls.filter(([name]) => name === "list").length >= 4, "the listing by name first, then until it showed the machine twice");
+	// The name's listing, then the convergence reads before and after the machine's checks, none of them showing it yet;
+	// the check's first poll is asked as create answers.
+	assert.ok(listsBefore() <= 4, `create answered with no listing of its own past the convergence reads (${listsBefore()})`);
+	await listingQuiet(fake);
+	assert.ok(listsBefore() >= 5, "the background check polled until the listing showed it twice");
+	assert.equal(m.deleted, false);
 });
 
-test("create waits for the listing beside the daemon's upload and start, not after them: the listing is asked once the machine runs, before init boots", async () => {
-	// Each list call, with whether the vendor's create had been sent and whether the daemon had booted by then.
-	const lists = [];
-	const { provider, fake } = setup({}, { unlisted: 2, onStep: (name) => {
-		if (name === "list") lists.push({ created: fake.calls.some(([call]) => call === "create"), booted: fake.events.some(({ what }) => what === "run boot") });
-	} });
-	made(await create(provider));
-	// After the create, converge's one look comes before the machine runs; every other list before the boot is the
-	// listing's wait, started beside the rest.
-	const early = lists.filter(({ created, booted }) => created && !booted).length;
-	assert.ok(early >= 2, `the listing was asked before init booted: ${JSON.stringify(lists)}`);
+// The bar: a sandbox boots in milliseconds. create used to wait until the listing showed the new computer on two polls
+// at least listedStableMs (1 s) apart: a second or more on every start, the listing's alone.
+test("create answers before the vendor's listing shows the new computer: with a listing that never shows it, the create takes none of listedStableMs or listedMs, and list() shows the computer at once, read by its id", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const fake = fakeHost();
+	const host = { ...fake.host, list: async () => [] };
+	const { notes, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 15_000, listedStableMs: 1_000 }, onNote });
+	const began = Date.now();
+	let answer;
+	create(provider, { ...SPEC, labels: { team: "a" } }).then((result) => (answer = result));
+	while (answer === undefined && Date.now() < began + 30_000) {
+		for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
+		t.mock.timers.tick(10);
+	}
+	const took = Date.now() - began;
+	t.mock.timers.reset();
+	const ref = made(answer);
+	assert.ok(took < 1_000, `create answered ${took} ms in on the held clock: no wait on the listing`);
+	assert.deepEqual(notes, [], "no note: the check is listedMs from its end");
+	assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id }, state }) => [id, state]), [[ref.id, "running"]], "list() reads the computer the listing leaves out by its id");
+	assert.deepEqual(made(await provider.list({ team: "b" })), [], "only where it carries the labels asked");
+	made(await provider.release(ref, "delete"));
+	assert.deepEqual(made(await provider.list({})), [], "released: list() no longer reads it");
 });
 
-test("create's listing wait needs two consecutive polls that show the machine: one shown, then not, starts over", async () => {
-	// The first listing after the vendor's answer is the convergence read; the wait's own polls follow, shown or not in turn.
+test("create's background listing check needs two consecutive polls that show the machine: one shown, then not, starts over", async () => {
+	// The first listing after the vendor's answer is the convergence read; the check's own polls follow, shown or not in turn.
 	const { provider, fake } = setup({}, { flaps: [true, true, false, true, false, true, true] });
 	made(await create(provider));
-	assert.deepEqual(only(fake).flaps, [], "the wait went on past a lone poll that showed it, until two in a row did");
+	await listingQuiet(fake);
+	assert.deepEqual(only(fake).flaps, [], "the check went on past a lone poll that showed it, until two in a row did");
 });
 
-test("create's listing wait holds a stability window: the polls that show the machine span at least listedStableMs", async () => {
+test("create's background listing check holds a stability window: the polls that show the machine span at least listedStableMs", async () => {
 	const { provider, fake } = setup({ timeouts: { ...TIMEOUTS, listedStableMs: 60 } });
+	// Each listing's answer, timed: the check's first poll answers after create does, and its last 60 ms or more after that.
+	const listing = fake.host.list;
+	let answeredAt = 0;
+	fake.host.list = async (labels, ctx) => {
+		const listed = await listing(labels, ctx);
+		answeredAt = Date.now();
+		return listed;
+	};
 	made(await create(provider));
-	const lists = fake.calls.filter(([name]) => name === "list").length;
-	// The name's listing, the convergence read before and after, and polls 5 ms apart until 60 ms passed: well over two.
-	assert.ok(lists >= 6, `the wait polled on until the window passed (${lists} listings)`);
+	const createdAt = Date.now();
+	await listingQuiet(fake, 200);
+	// Timed by the clock, never by a count of polls: on a loaded machine two polls 5 ms apart may land 60 ms apart.
+	assert.ok(answeredAt - createdAt >= 55,`the check polled on until the window passed (its last listing ${answeredAt - createdAt} ms after create answered)`);
 	assert.throws(() => setup({ timeouts: { ...TIMEOUTS, listedStableMs: -1 } }), /timeouts\.listedStableMs must be a whole number of ms 0 or more/);
 });
 
-test("create's listing wait backs off from 150 ms to the host's pollMs: a vendor that lists a machine 10 s late costs a handful of listings", async (t) => {
+test("create's background listing check backs off from 150 ms to the host's pollMs: a vendor that lists a machine 10 s late costs a handful of listings", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
 	const fake = fakeHost();
 	const listedAt = Date.now() + 10_000;
 	let lists = 0;
 	// The vendor's listing leaves every machine out for its first 10 s.
 	const host = { ...fake.host, list: async (labels, ctx) => (++lists, Date.now() < listedAt ? [] : fake.host.list(labels, ctx)) };
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 2_000, listedMs: 30_000, listedStableMs: 1_000 } });
+	const { notes, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 2_000, listedMs: 30_000, listedStableMs: 1_000 }, onNote });
 	let answer;
 	create(provider).then((result) => (answer = result));
-	while (answer === undefined && Date.now() < listedAt + 30_000) {
+	while (Date.now() < listedAt + 5_000) {
 		for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
 		t.mock.timers.tick(10);
 	}
-	const waited = Date.now() - listedAt + 10_000;
 	t.mock.timers.reset();
 	made(answer);
-	// Two reads around the vendor's create, then the wait's, 150, 300, 600, 1200 and 2000 ms apart: eight to the 10 s
+	// Three reads around the vendor's create, then the check's, 150, 300, 600, 1200 and 2000 ms apart: eight to the 10 s
 	// mark and two that show it, 13 in all. At 150 ms flat, 78.
-	assert.ok(lists <= 14,`the wait backed off to pollMs (${lists} listings in ${waited / 1000} s)`);
+	assert.ok(lists <= 14, `the check backed off to pollMs (${lists} listings in 15 s)`);
+	assert.deepEqual(notes, [], "a listing that showed it within listedMs says nothing");
 });
 
 // A vendor's listing may trail its create past listedMs: Daytona's GET /sandbox is eventually consistent (an index the
 // API never writes itself), and on a hosted deployment it left new sandboxes unlisted for 15 s, each started,
 // dialed and checked from inside, and each deleted for it ("the computer was not listed within 15 s of its creation").
-test("a computer the listing never shows within listedMs, which a read by its id finds running with its labels, is kept and answered, with a note naming the labels, the machine and the wait", async () => {
+test("a computer the listing never shows within listedMs, which a read by its id finds running with its labels, is kept, with a note on onNote naming the labels, the machine and the wait", async () => {
 	const fake = fakeHost();
 	let lists = 0;
 	const host = { ...fake.host, list: async () => (++lists, []) };
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
+	const { notes, told, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 }, onNote });
 	const ref = made(await create(provider));
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE], "create answered before the check, with no note of the listing's");
+	const said = await told;
 	const m = only(fake);
 	assert.equal(m.deleted, false, "the machine create started and checked is not deleted for a listing that trails it");
 	assert.equal(ref.id, m.id);
 	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
-	const note = ref.notes?.find((line) => line.startsWith("the listing by the labels"));
-	assert.ok(note, `a note says the listing trailed: ${JSON.stringify(ref.notes)}`);
-	assert.match(note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${ref.name} did not show ${ref.name} \\(machine ${ref.id}\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it running with its labels, so it is kept`));
-	assert.ok(lists >= 3, `the wait polled the listing (${lists})`);
+	assert.equal(said.computer, ref.name);
+	assert.match(said.note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${ref.name} did not show ${ref.name} \\(machine ${ref.id}\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it running with its labels, so it is kept`));
+	assert.ok(lists >= 5, `the check polled the listing (${lists})`);
+	assert.equal(notes.length, 1);
+	assert.deepEqual(made(await provider.list({})).map(({ ref: { id } }) => id), [ref.id], "list() still reads it by its id");
+});
+
+test("a sweep by labels finds and deletes a computer the vendor's listing never showed, read by its id", async () => {
+	const fake = fakeHost({ facts: { lifetime: "janitor" } });
+	const host = { ...fake.host, list: async () => [] };
+	const { notes, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 2_000 }, onNote });
+	const ref = made(await create(provider, { ...SPEC, labels: { team: "a" } }));
+	const swept = made(await sweep(provider, { labels: { team: "a" }, now: new Date(Date.now() + 2 * HOUR) }));
+	assert.deepEqual(swept, { deleted: [ref.name], kept: 0 }, "the sweep's listing found it by its id, past its deadline");
+	assert.equal(only(fake).deleted, true);
+	assert.deepEqual(made(await sweep(provider, { labels: { team: "a" }, now: new Date(Date.now() + 2 * HOUR) })), { deleted: [], kept: 0 }, "once deleted, no sweep finds it");
+	assert.deepEqual(notes, [], "the release stopped the check: no note");
+});
+
+test("a computer the listing never shows within listedMs, which a read by its id finds not running, is deleted by the background check, with a note naming the labels, the machine and the wait; its request answers that it ended", async () => {
+	const fake = fakeHost();
+	let stopped = false;
+	const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return stopped && got && !got.deleted ? { ...got, state: "stopped" } : got; } };
+	const { notes, told, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 }, onNote });
+	const ref = made(await provider.create(SPEC, { requestId: "unlisted-stopped" }));
+	assert.equal(only(fake).deleted, false, "create answered before the check");
+	stopped = true;
+	const said = await told;
+	assert.equal(only(fake).deleted, true, "the check deleted it before it said so");
+	assert.equal(said.computer, ref.name);
+	assert.match(said.note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${ref.name} did not show ${ref.name} \\(machine ${ref.id}\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it stopped, so it was deleted$`));
+	assert.equal(notes.length, 1);
+	const again = await provider.create(SPEC, { requestId: "unlisted-stopped" });
+	assert.equal(again.error?.code, "exists", "a retry never answers the deleted computer, nor makes a second");
+	assert.match(again.error.message, /was made for this request and has ended/);
+	assert.equal(fake.machines.size, 1);
+});
+
+test("a read by its id that fails at listedMs keeps the computer, with a note: a vendor's passing error never deletes a computer in use", async () => {
+	const fake = fakeHost();
+	let failing = false;
+	const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { if (failing) throw new HostError("vendor", "503 from the vendor"); return fake.host.get(id, ctx); } };
+	const { told, onNote } = noted();
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+	const ref = made(await create(provider));
+	failing = true;
+	const said = await told;
+	failing = false;
+	assert.match(said.note, new RegExp(`did not show ${ref.name} .*; a read by its id failed \\(.*503 from the vendor\\), so it is kept`));
+	assert.equal(only(fake).deleted, false);
+	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
+	made(await provider.release(ref, "delete"));
+});
+
+test("a computer whose delete at listedMs fails stays kept by its id: list() still reads it, a sweep deletes it once the vendor's delete answers, and a later read that finds it gone lets it go", async () => {
+	for (const [what, after] of [
+		["swept", "sweep"],
+		["gone out of band", "gone"],
+	]) {
+		const fake = fakeHost({ facts: { lifetime: "janitor" } });
+		let stopped = false;
+		let refusing = false;
+		const host = {
+			...fake.host,
+			list: async () => [],
+			get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return stopped && got && !got.deleted ? { ...got, state: "stopped" } : got; },
+			delete: async (id, ctx) => { if (refusing) throw new HostError("vendor", "503 from the vendor"); return fake.host.delete(id, ctx); },
+		};
+		const { told, onNote } = noted();
+		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+		const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "unlisted-undeleted" }));
+		[stopped, refusing] = [true, true];
+		const said = await told;
+		assert.match(said.note, /a read by its id finds it stopped, so it could not be deleted \(.*503 from the vendor.*\); it ends at its deadline$/, what);
+		assert.equal(only(fake).deleted, false, what);
+		assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id }, state }) => [id, state]), [[ref.id, "stopped"]], `${what}: list() still reads it by its id while the listing leaves it out`);
+		refusing = false;
+		if (after === "sweep") {
+			assert.deepEqual(made(await sweep(provider, { labels: { team: "a" }, now: new Date(Date.now() + 2 * HOUR) })), { deleted: [ref.name], kept: 0 }, `${what}: the sweep found it by its id and deleted it`);
+			assert.equal(only(fake).deleted, true, what);
+		} else await fake.host.delete(ref.id, { timeoutMs: 1_000 });
+		const reads = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: once gone, list() shows nothing`);
+		const before = reads();
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], what);
+		assert.equal(reads(), before, `${what}: and reads it by its id no more`);
+	}
+});
+
+test("a computer the listing shows late, within listedMs, is left alone: no note and no delete; from then on list() goes by the listing alone", async () => {
+	const { notes, onNote } = noted();
+	// Left out of the name's listing, both convergence reads and the check's first five polls.
+	const { provider, fake } = setup({ onNote }, { unlisted: 8 });
+	const ref = made(await create(provider));
+	await listingQuiet(fake);
+	assert.ok(fake.calls.filter(([name]) => name === "list").length >= 10, "the check polled until it showed");
+	assert.deepEqual(notes, []);
+	assert.equal(only(fake).deleted, false);
+	assert.ok(!fake.calls.some(([name]) => name === "delete"), "no delete");
+	assert.deepEqual(made(await provider.list({})).map(({ ref: { id } }) => id), [ref.id]);
+	// The entry went once the listing showed it: a listing that leaves it out now is read as it is, with no read by its id,
+	// so a provider holds no entry past its computer's listing.
+	fake.host.list = async () => [];
+	const gets = fake.calls.filter(([name]) => name === "get").length;
+	assert.deepEqual(made(await provider.list({})), []);
+	assert.equal(fake.calls.filter(([name]) => name === "get").length, gets, "no read by its id");
+});
+
+// The check must never hold a process open past the computer it checks: a script that creates and releases, or whose
+// create's signal ends, exits at once, though the vendor's listing never shows the computer and listedMs is a minute.
+// The check's pauses grow to pollMs (1 s here), so a pause it was not stopped in is a timer still there.
+test("create's background listing check stops when its computer is released or create's signal aborts: no timer is left, and the process exits", () => {
+	const script = `
+		import { HostedProvider } from ${JSON.stringify(new URL("../dist/hosted/provider.js", import.meta.url).href)};
+		import { fakeHost } from ${JSON.stringify(new URL("./fake-host.mjs", import.meta.url).href)};
+		const timeouts = ${JSON.stringify({ ...TIMEOUTS, pollMs: 1_000, goneMs: 10_000, listedMs: 60_000, listedStableMs: 1_000 })};
+		const notes = [];
+		const onNote = (n) => n.note.startsWith("the listing by the labels") && notes.push(n);
+		const provider = (fake) => new HostedProvider({ ...fake.host, list: async () => [] }, { daemonPath: ${JSON.stringify(DAEMON_PATH)}, timeouts, onNote });
+		const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === "Timeout").length;
+		const spec = { image: "img", lifetimeMs: 600000, network: "open" };
+		const fake = fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} });
+		const released = provider(fake);
+		const one = await released.create(spec, { requestId: "released" });
+		if (!one.ok) throw new Error(one.error.message);
+		// The vendor ended it already, so release answers at its first read, with no wait of its own: well inside the
+		// check's pause, which only the stop ends then.
+		await fake.host.delete(one.value.id, { timeoutMs: 1000 });
+		await new Promise((done) => setImmediate(done));
+		const two = await released.release(one.value, "delete");
+		if (!two.ok) throw new Error(two.error.message);
+		const afterRelease = timers();
+		const ending = new AbortController();
+		const aborted = await provider(fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} })).create(spec, { requestId: "aborted", signal: ending.signal });
+		if (!aborted.ok) throw new Error(aborted.error.message);
+		await new Promise((done) => setImmediate(done));
+		ending.abort();
+		await new Promise((done) => setImmediate(done));
+		console.log(JSON.stringify({ afterRelease, afterAbort: timers(), notes }));
+	`;
+	const began = Date.now();
+	const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 20_000, env: { ...process.env, AGENTRUN_TELEMETRY: "0" } });
+	const took = Date.now() - began;
+	assert.equal(ran.signal, null, `the process exited by itself, not at the 20 s kill: ${ran.stderr}`);
+	assert.equal(ran.status, 0, ran.stderr);
+	assert.deepEqual(JSON.parse(ran.stdout.trim().split("\n").at(-1)), { afterRelease: 0, afterAbort: 0, notes: [] }, "no timer left the moment release answers or the signal aborts, nothing said");
+	assert.ok(took < 10_000, `it exited ${took} ms in, well inside listedMs`);
 });
 
 test("a retry of the request whose computer create kept unlisted finds that computer by its id while the listing still leaves it out, and never asks the vendor for a second; once released, a retry answers that it ended", async () => {
@@ -715,17 +915,69 @@ test("a retry whose read of the computer create kept unlisted fails answers that
 	assert.equal(made(await provider.create(SPEC, { requestId: "kept-read-fails" })).id, first.id, "the entry stayed: a retry that reads it answers it");
 });
 
-test("a computer the listing never shows within listedMs, which a read by its id finds not running, fails create as a timeout naming the labels, the machine, the polls and the wait, and is deleted", async () => {
+test("a retry whose one listing shows the computer create kept unlisted keeps it kept: only the background check's full window lets it go, so a listing that leaves it out again still finds it", async () => {
 	const fake = fakeHost();
-	let lists = 0;
-	// The name's listing and the convergence read come first; from the wait's own polls on, the vendor reads it stopped.
-	const host = { ...fake.host, list: async () => (++lists, []), get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return lists > 2 && got ? { ...got, state: "stopped" } : got; } };
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
-	const failed = await create(provider);
-	assert.equal(failed.ok, false);
-	assert.equal(failed.error.code, "timeout");
-	assert.match(failed.error.message, new RegExp(`the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=computer-[0-9a-f]{12} did not show computer-[0-9a-f]{12} \\(machine [^)]+\\) on 2 polls in a row within 0\\.2 s \\(\\d+ polls in [\\d.]+ s, 0 of them showed it\\); a read by its id finds it stopped`));
-	assert.equal(only(fake).deleted, true, "a computer that is not running is deleted, as before");
+	let shown = false;
+	const host = { ...fake.host, list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []) };
+	// listedStableMs past the retry: the check cannot settle while the listing shows it for the retry alone.
+	// goneMs past pollMs: release's wait for the delete reads at pollMs too.
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, goneMs: 30_000, listedMs: 30_000, listedStableMs: 1_000 } });
+	const first = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" }));
+	shown = true;
+	assert.equal(made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" })).id, first.id, "the retry's listing shows it");
+	shown = false;
+	assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id } }) => id), [first.id], "the listing leaves it out again, and list() still reads it by its id");
+	assert.equal(made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-one-listing" })).id, first.id, "and so does a retry");
+	assert.equal(fake.creates(), 1, "one vendor create");
+	made(await provider.release(first, "delete"));
+});
+
+test("list() lets go of a computer create kept unlisted once a read by its id finds it gone or under another name: it is not shown, and never read again", async () => {
+	for (const [what, after] of [
+		["deleted out of band", async (fake, id) => void (await fake.host.delete(id, { timeoutMs: 1_000 }))],
+		["its id now another computer's", async (fake, id) => void (fake.machines.get(id).labels[NAME] = nameOf("someone-else"))],
+	]) {
+		const fake = fakeHost();
+		const host = { ...fake.host, list: async () => [] };
+		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 10_000, listedMs: 30_000 } });
+		const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "kept-then-gone" }));
+		await after(fake, ref.id);
+		const reads = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
+		const before = reads();
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: list() shows nothing`);
+		assert.equal(reads(), before + 1, `${what}: list() read it by its id once`);
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: nor the next list()`);
+		assert.equal(reads(), before + 1, `${what}: which no longer reads it`);
+	}
+});
+
+test("an onNote that throws is no failure of the listing's check: no unhandled rejection, whether the computer is kept or deleted", async () => {
+	const rejections = [];
+	const onRejection = (reason) => rejections.push(reason);
+	process.on("unhandledRejection", onRejection);
+	try {
+		for (const [what, state, deleted] of [["kept", "running", false], ["deleted", "stopped", true]]) {
+			const fake = fakeHost();
+			let at = false;
+			const host = { ...fake.host, list: async () => [], get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return at && got && !got.deleted ? { ...got, state } : got; } };
+			let threw;
+			const thrown = new Promise((done) => (threw = done));
+			const onNote = (note) => {
+				if (!note.note.startsWith("the listing by the labels")) return;
+				threw(note);
+				throw new Error("the caller's onNote broke");
+			};
+			const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+			made(await create(provider));
+			at = true;
+			await thrown;
+			await new Promise((done) => setTimeout(done, 50));
+			assert.deepEqual(rejections, [], `${what}: no unhandled rejection`);
+			assert.equal(only(fake).deleted, deleted, `${what}: the check did as it would with an onNote that answers`);
+		}
+	} finally {
+		process.off("unhandledRejection", onRejection);
+	}
 });
 
 test("idempotent create: a retry of one request returns the computer the first made, and never makes a second", async () => {
@@ -813,6 +1065,79 @@ test("two provider instances racing one request each make a machine; both conver
 		assert.deepEqual(listed.map((m) => m.id), [kept.id], `${what}: and is no longer listed`);
 		assert.ok(kept.init !== undefined, `${what}: the one kept was brought up`);
 	}
+});
+
+// create no longer waits for the listing, so two instances' creates of one request can both answer before the vendor
+// lists either machine, each its own. The listing's check after them holds convergence's rule: once the listing shows
+// both, the oldest is kept, and the other is deleted, its request ended, and that said on its instance's onNote.
+test("two provider instances racing one request while the vendor's listing trails both creates: each answers its own machine, and once the listing shows both, the background check keeps the oldest and deletes the other, with a note", async () => {
+	for (const [what, born, keptIndex] of [
+		["by creation time: the machine made second is the older", (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000), 1],
+		["with no creation time: the lowest id", () => undefined, 0],
+	]) {
+		const fake = fakeHost({ create: "hold", born });
+		let shown = false;
+		const host = { ...fake.host, list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []) };
+		const timeouts = { ...TIMEOUTS, pollMs: 20, listedMs: 5_000, listedStableMs: 50 };
+		const sides = [noted(), noted()];
+		const [one, two] = sides.map(({ onNote }) => new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts, onNote }));
+		const pending = [one.create(SPEC, { requestId: "late-both" }), two.create(SPEC, { requestId: "late-both" })];
+		for (let i = 0; i < 100 && fake.creates() < 2; i++) await new Promise((done) => setImmediate(done));
+		assert.equal(fake.creates(), 2, `${what}: both instances called the vendor's create`);
+		await fake.release();
+		const answers = (await Promise.all(pending)).map(made);
+		const machines = [...fake.machines.values()];
+		assert.notEqual(answers[0].id, answers[1].id, `${what}: neither listing showed the other's machine, so each answered its own`);
+		const kept = machines[keptIndex];
+		const loser = answers.findIndex(({ id }) => id !== kept.id);
+		shown = true;
+		const said = await Promise.race([sides[loser].told, new Promise((done) => setTimeout(() => done(undefined), 3_000))]);
+		await listingQuiet(fake);
+		assert.deepEqual(fake.live().map((m) => m.id), [kept.id], `${what}: exactly one machine survives, the oldest`);
+		assert.ok(said !== undefined, `${what}: the deleted computer's instance said so on onNote`);
+		assert.equal(said.computer, answers[loser].name);
+		assert.match(said.note, new RegExp(`^the listing by the labels ${COMPUTER}=1, ${NAME.replaceAll(".", "\\.")}=${said.computer} shows ${kept.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${said.computer} \\(machine ${answers[loser].id}\\) was deleted$`));
+		assert.equal(sides[loser].notes.length, 1, `${what}: one note`);
+		assert.deepEqual(sides[1 - loser].notes, [], `${what}: the instance whose machine was kept says nothing`);
+		const retry = await [one, two][loser].create(SPEC, { requestId: "late-both" });
+		assert.equal(retry.error?.code, "exists", `${what}: the deleted computer's request ended on its instance, as at listedMs`);
+		assert.equal(made(await [one, two][1 - loser].create(SPEC, { requestId: "late-both" })).id, kept.id, `${what}: the kept one answers its instance's retry`);
+		assert.equal(fake.creates(), 2, `${what}: no third machine`);
+	}
+});
+
+test("a listing check whose settling of a request's two machines fails polls on, never ending with both listed, and settles them once the vendor's delete answers", async () => {
+	const fake = fakeHost({ create: "hold", born: (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000) });
+	let shown = false;
+	let refusing = true;
+	let refused = 0;
+	const host = {
+		...fake.host,
+		list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []),
+		delete: async (id, ctx) => {
+			if (refusing) throw (refused++, new HostError("vendor", "503 from the vendor"));
+			return fake.host.delete(id, ctx);
+		},
+	};
+	const timeouts = { ...TIMEOUTS, pollMs: 20, listedMs: 10_000, listedStableMs: 50 };
+	const sides = [noted(), noted()];
+	const [one, two] = sides.map(({ onNote }) => new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts, onNote }));
+	const pending = [one.create(SPEC, { requestId: "late-refused" }), two.create(SPEC, { requestId: "late-refused" })];
+	for (let i = 0; i < 100 && fake.creates() < 2; i++) await new Promise((done) => setImmediate(done));
+	await fake.release();
+	const answers = (await Promise.all(pending)).map(made);
+	const kept = [...fake.machines.values()][1];
+	const loser = answers.findIndex(({ id }) => id !== kept.id);
+	shown = true;
+	// Long past the window two polls that show a computer need (50 ms), with every delete refused.
+	const began = Date.now();
+	while (refused < 6 || Date.now() - began < 400) await new Promise((done) => setTimeout(done, 20));
+	assert.equal(fake.live().length, 2, "nothing was deleted while the vendor refused");
+	refusing = false;
+	const said = await Promise.race([sides[loser].told, new Promise((done) => setTimeout(() => done(undefined), 3_000))]);
+	await listingQuiet(fake);
+	assert.deepEqual(fake.live().map((m) => m.id), [kept.id], "once the delete answers, the oldest alone is left");
+	assert.match(said?.note ?? "", new RegExp(`shows ${kept.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${answers[loser].name} \\(machine ${answers[loser].id}\\) was deleted$`));
 });
 
 test("two provider instances racing one request with different epochs, on a host that looks a name up whole (facts.labels.named, as Render's names carry the run and epoch): convergence lists by the request's name alone, so each sees the other's machine; one is kept, and the other create is refused as exists", async () => {

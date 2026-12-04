@@ -6,8 +6,9 @@ import { CLAUDE_LOGIN_PROVIDER } from "../dist/claude-login.js";
 import { PLAN_PROVIDER } from "../dist/chatgpt-plan.js";
 import { FAL_TOOL } from "../dist/fal-gateway-models.js";
 import { MODEL_KEYS } from "../dist/model.js";
-import { budgetProviders, pricesInForce } from "../dist/prices.js";
-import { capOfBody, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
+import { budgetProviders, offKeyProviders, pricesInForce, timeProviders, TOOL_PROVIDERS } from "../dist/prices.js";
+import { MONID_PROVIDER } from "../dist/tool-names.js";
+import { capOfBody, launchAllowancesOf, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, modelKeyUsdOf, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
 
 const fields = (issues) => issues.map((issue) => [issue.field, issue.reason]);
 // The providers a server prices, as their charges name them: an allowance names one of them, letter for letter.
@@ -95,7 +96,7 @@ test("an allowance names a provider this server prices, as its charges name it: 
   assert.deepEqual(issuesOf({ limits: { time_usd: 1, other_usd: 1 } }, () => assert.fail("read")), []);
 });
 
-test("the providers an allowance may name: each GET /settings/prices lists, each model provider whose key this server takes, and fal, whose jobs the built-in fal tool makes", () => {
+test("the providers an allowance may name: each GET /settings/prices lists, each model provider whose key this server takes, fal, whose jobs the built-in fal tool makes, and monid, which charges each granted endpoint's call", () => {
   const env = { AGENTRUN_BROWSER_USD_PER_HOUR_NEWBROWSER: "1" };
   const known = budgetProviders(env);
   // Read from the server's own price table and model keys, so the list can't drift from what it prices.
@@ -104,10 +105,13 @@ test("the providers an allowance may name: each GET /settings/prices lists, each
   assert.ok(listed.includes("daytona") && listed.includes("newbrowser"), JSON.stringify(listed));
   // And each provider a gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS): azure. And fal, the name
   // each of the built-in fal tool's jobs is charged by (fal-gateway.ts), so a run's fal allowance pays them.
-  assert.deepEqual([...known].sort(), [...new Set([...listed, ...MODEL_KEYS.map((key) => key.id), "azure", FAL_TOOL])].sort());
+  // And monid, the name each granted monid endpoint's call is charged by (runner/monid-run.ts), so its allowance pays them.
+  assert.deepEqual([...known].sort(), [...new Set([...listed, ...MODEL_KEYS.map((key) => key.id), "azure", FAL_TOOL, MONID_PROVIDER])].sort());
   assert.ok(known.has("anthropic"));
   assert.ok(known.has("fal"));
   assert.deepEqual(issuesOf({ limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "fal", usd: 1 }] } }, () => known, "limits"), [], "a run's fal allowance is taken");
+  assert.deepEqual(issuesOf({ limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "monid", usd: 1 }] } }, () => known, "limits"), [], "a run's monid allowance is taken");
+  assert.equal(issuesOf({ limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "Monid", usd: 1 }] } }, () => known, "limits")[0]?.reason, "not_an_option", "letter for letter");
   // Never another case, nor a plan's sign-in, which bills its owner's plan and never a run.
   for (const provider of ["Daytona", "ANTHROPIC", PLAN_PROVIDER, CLAUDE_LOGIN_PROVIDER, ""]) assert.ok(!known.has(provider), provider);
 });
@@ -168,4 +172,20 @@ test("kept budgets that are not budgets read as none", () => {
   for (const kept of [undefined, null, 5, { time_usd: 1 }, { time_usd: 1, other_usd: -1 }, { time_usd: 1, other_usd: 1, allowances: [{ provider: "x", usd: 0 }] }, { time_usd: 1, other_usd: 1, allowances: [{ provider: "x", usd: 1 }, { provider: "x", usd: 1 }] }, { time_usd: 1, other_usd: 1, allowances: "x" }]) {
     assert.equal(runLimitsOf(kept), undefined, JSON.stringify(kept));
   }
+});
+
+test("a run's model-key budget leaves out monid's allowance, as it does computer and browser time's: monid's calls go out on the server's monid key; fal's jobs go out on the model key, so fal's allowance stays in", () => {
+  const env = {};
+  const off = offKeyProviders(env);
+  assert.ok(off.has("monid") && !off.has("fal") && !off.has("anthropic"), JSON.stringify([...off]));
+  for (const provider of timeProviders(env)) assert.ok(off.has(provider), provider);
+  assert.deepEqual([...TOOL_PROVIDERS], ["fal", "monid"]);
+  const limits = { timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "anthropic", usd: 1 }, { provider: "fal", usd: 0.25 }, { provider: "monid", usd: 3 }, { provider: "daytona", usd: 4 }] };
+  // other_usd + anthropic's + fal's: never monid's $3 nor daytona's $4.
+  assert.equal(modelKeyUsdOf(limits, off), 1.75);
+  // And the cap leaves their charges out of the key's spend (the kernel's offModelKey), beside its budget.
+  const cap = launchAllowancesOf({ limits }, off, () => true);
+  assert.equal(cap.modelKeyUsd(), 1.75);
+  assert.ok(cap.offModelKey("monid") && cap.offModelKey("daytona") && !cap.offModelKey("fal") && !cap.offModelKey("anthropic"));
+  assert.equal(launchAllowancesOf({ limits }).offModelKey, undefined, "no key budget, nothing left out of it");
 });

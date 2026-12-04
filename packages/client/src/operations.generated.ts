@@ -544,6 +544,11 @@ export type RunSummary = {
     needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
+    allowance?: {
+      provider: string | null;
+      allowance_left_usd: number | null;
+      pool_left_usd: number;
+    };
     said: string;
     at: string;
     node?: string | null;
@@ -908,6 +913,11 @@ export type Run = {
     needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
+    allowance?: {
+      provider: string | null;
+      allowance_left_usd: number | null;
+      pool_left_usd: number;
+    };
     said: string;
     at: string;
     node?: string | null;
@@ -968,6 +978,11 @@ export type RunResult = {
   output: unknown;
   final_answer: string | null;
   output_error?: string;
+  cut?: {
+    reason: "output_limit";
+    output_tokens: number | null;
+    message: string;
+  };
 };
 
 export type CancelResult = {
@@ -5849,6 +5864,10 @@ export type GetHealthResponse = {
     runner?: "refused";
   };
   runner_refused?: string;
+  read_ahead?: {
+    missed: number;
+    failed: number;
+  };
 };
 
 /** The MCP endpoint: this API's tools, for a coding agent (POST /mcp). */

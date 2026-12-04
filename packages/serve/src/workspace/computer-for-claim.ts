@@ -204,7 +204,7 @@ export interface ComputerForClaimDeps {
    *  this claim attaches is recorded through a watch of its own, with or without a viewer, until its release, the run's
    *  end or its park; a browser's sessions each by the run's browser tool, through its ClaimBrowser's `record`. Absent:
    *  nothing is recorded. */
-  readonly recordings?: Pick<RecordInput, "folder" | "say" | "ffmpeg" | "limits">;
+  readonly recordings?: Pick<RecordInput, "folder" | "say" | "keep" | "ffmpeg" | "limits">;
   /** Told once, before the claim waits on its computer's image (a provider that makes its own: Docker's recipe built on
    *  a host that lacks it, or a named image pulled); never when the host has it. The run's caller says it on the run's
    *  timeline. Absent: nothing is said. */
@@ -2011,6 +2011,9 @@ export async function computerForClaim(
         // A computer whose delete failed is held by no claim from here: its time is booked up to now, and no more.
         await meter?.stopAll();
         await revoke();
+        // Its recordings' files put on the run's disk (Mode 2) after the computer went, so neither the computer nor its
+        // time waits on an upload; the claim's release still does, so the runner never goes before they are there.
+        await Promise.all(recordings.map((one) => one.kept()));
       }
     })());
   // A park keeps the desktop, phone or sandbox this claim made or took back, while the claim still holds it (park(): one its
@@ -2097,6 +2100,8 @@ export async function computerForClaim(
         endHold();
         await keeps.computer.close();
         await meter?.stopAll();
+        // Its recordings' files on the run's disk before the claim lets its disk go, as the release waits for them.
+        await Promise.all(recordings.map((one) => one.kept()));
       })();
       await released;
       // Its delete, its interval's end and its mount credential's remove, where no claim takes it back.
@@ -2136,6 +2141,8 @@ export async function computerForClaim(
         await Promise.resolve(view?.close({ parked: cause, until: localUntil })).catch(() => undefined);
         endHold();
         await keeps.computer.close();
+        // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
+        await Promise.all(recordings.map((one) => one.kept()));
         if (keeps.provider.capabilities().parks === "pause") {
           const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
           if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
