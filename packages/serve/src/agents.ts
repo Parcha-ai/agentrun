@@ -72,3 +72,13 @@ export const answerOf = (error: unknown): ApiError =>
  *  is not one, nor a store the server's own stop closed; a transaction past its deadline is (something held the store
  *  that long). */
 export const logged = (error: unknown): boolean => !(error instanceof ApiError) && !(error instanceof AgentDeleting) && !(error instanceof AgentPurged) && !(error instanceof StoreClosed) && (!storeBusy(error) || error instanceof StoreDeadline);
+
+/** Whether a request's error is its own client hanging up before its body was read to its end (GREP-3KW): Node's
+ *  `aborted` (ECONNRESET) from the request's abortIncoming, or a premature close of it, met by a body reader (bodyOf,
+ *  Uploads.take and receive, readCapped). No fault, logged or answered: nobody is left to answer, and every reader keeps
+ *  nothing of a body it did not read whole. Any other error of such a request is still the server's own. */
+export const clientGone = (error: unknown, req: { readonly readableAborted: boolean }): boolean => {
+  if (!req.readableAborted) return false;
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === "ECONNRESET" || code === "ERR_STREAM_PREMATURE_CLOSE";
+};

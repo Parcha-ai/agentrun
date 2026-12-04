@@ -17,11 +17,11 @@
 //    (ModelProxyOptions.peers).
 import { spawn as spawnChild } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
-import type { AcquireMachine, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
+import type { AcquireMachine, AcquireMachineRequest, CacheDir, CacheFile, KillSignal, MachineSpawn, MachineTail, SessionMachine, SessionProcess } from "./process.js";
 import { brandMachine } from "./process.js";
 import { parentWatched, peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
@@ -61,8 +61,12 @@ function seedFiles(seed: MachineSeed | undefined): readonly CacheFile[] {
 }
 
 export interface LocalMachineOptions {
-  /** The session's own directory. The machine makes its private directories in it and deletes only those. */
+  /** The session's own directory. The machine makes its private directories in it and deletes only those. One machine
+   *  holds it at a time (a lease, in this process and in its numbered lease files `.lease-<n>`): an acquire on a
+   *  directory another machine holds waits for that one's close, up to `leaseWaitMs`, then refuses. */
   dir: string;
+  /** How long an acquire waits for the machine that holds its directory to close (LEASE_WAIT_MS). */
+  leaseWaitMs?: number;
   /** Codex's working directory: the host's workspace (absolute), where its file tools confine. Default `<dir>/work`.
    *  Never wiped: a drive wipes only the private directories. */
   cwd?: string;
@@ -234,6 +238,113 @@ export function withoutTurnsAfterStop<P extends Pick<SessionProcess, "send">>(pr
   } as P;
 }
 
+/** How long an acquire waits by default for the machine that holds its directory to close: a session's close kills its
+ *  Codex and waits for its tool calls, well within this. */
+export const LEASE_WAIT_MS = 30_000;
+
+/** The session directories a machine of this process holds (by their real path), each with what its close settles. */
+const leases = new Map<string, Promise<void>>();
+
+/** Whether process `pid` is there (one of another user's included). */
+const alive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/** Resolves when `held` settles or `ms` pass, whichever is first; rejects when `signal` aborts. Leaves nothing behind. */
+const waitOn = (held: Promise<void> | undefined, ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      done();
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => (done(), resolve()), Math.max(0, ms));
+    signal.addEventListener("abort", onAbort, { once: true });
+    void held?.then(() => (done(), resolve()));
+  });
+
+/** A lease file: `.lease-<n>`, n counting the machines that held the directory. */
+const LEASE_FILE = /^\.lease-([1-9][0-9]*)$/;
+
+/** The newest lease file in `base`: its number (0 when there is none) and the pid it holds (0 once released). */
+function newestLease(base: string): { n: number; pid: number } {
+  let n = 0;
+  for (const name of readdirSync(base)) {
+    const m = LEASE_FILE.exec(name);
+    if (m) n = Math.max(n, Number(m[1]));
+  }
+  return { n, pid: n === 0 ? 0 : Number(readFileSync(join(base, `.lease-${n}`), "utf8")) };
+}
+
+/** `file` made with this pid in it, whole at once (a link of a written file), unless it is there: then false. */
+function claim(file: string): boolean {
+  const written = `${file}.${process.pid}.${randomBytes(6).toString("hex")}`;
+  writeFileSync(written, String(process.pid), { flag: "wx", mode: 0o600 });
+  try {
+    linkSync(written, file);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    rmSync(written, { force: true });
+  }
+}
+
+/**
+ * `base` held by the machine being acquired, alone: in this process (the leases map, by its real path, so a link to it
+ * is the same directory) and against any other (its lease files). The newest lease file holds the pid of the machine's
+ * process, or nothing once released; one released, or whose process is gone, is followed by the next number, made at
+ * once with O_EXCL. A lease file is never removed or made again, so of the processes that find the same one free, one
+ * makes the next and the others see it; none can take a lease file another one made. Another holder is waited for, up
+ * to `waitMs` and while `signal` holds, then refused. The release it resolves with is idempotent.
+ */
+async function lease(base: string, signal: AbortSignal, waitMs: number): Promise<() => void> {
+  const key = realpathSync(base);
+  const end = Date.now() + waitMs;
+  for (;;) {
+    signal.throwIfAborted();
+    const held = leases.get(key);
+    if (!held) {
+      const newest = newestLease(base);
+      // No machine of this process holds it, so a lease of this pid's is one an earlier process of the same pid left.
+      if (newest.pid === process.pid || !alive(newest.pid)) {
+        const file = join(base, `.lease-${newest.n + 1}`);
+        // Another took this number first: look at the newest again at once.
+        if (!claim(file)) continue;
+        let release!: () => void;
+        leases.set(key, new Promise<void>((resolve) => (release = resolve)));
+        let done = false;
+        return () => {
+          if (done) return;
+          done = true;
+          try {
+            truncateSync(file, 0);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          } finally {
+            leases.delete(key);
+            release();
+          }
+        };
+      }
+    }
+    const left = end - Date.now();
+    if (left <= 0) throw new Error(`agentrun-harness-codex: the session directory ${base} is held by another session's machine, still open after ${waitMs} ms: a session's Codex never shares its directory`);
+    // In this process its close is waited for; another process's is looked for again shortly.
+    await waitOn(held, held ? left : Math.min(left, 100), signal);
+  }
+}
+
 /** A machine factory for sessions under `options.dir`: each acquire makes the directories fresh and starts a proxy. */
 export function localMachine(options: LocalMachineOptions): AcquireMachine {
   const from = options.env ?? process.env;
@@ -243,6 +354,19 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("agentrun-harness-codex: the session directory must be an absolute path");
     mkdirSync(base, { recursive: true, mode: 0o700 });
+    // Before anything is written in it: a session still open on the directory (a session of the same key opened again
+    // while the first one closes) would have its codex-home made over, or wiped, under its Codex.
+    // A drive's context always has its signal; a bare one (a caller of the factory's own) waits unstopped.
+    const release = await lease(base, ctx.signal ?? new AbortController().signal, options.leaseWaitMs ?? LEASE_WAIT_MS);
+    try {
+      return await acquireOn(base, release, ctx, model);
+    } catch (err) {
+      release();
+      throw err;
+    }
+  };
+
+  async function acquireOn(base: string, release: () => void, ctx: AcquireMachineRequest["ctx"], model: NonNullable<AcquireMachineRequest["model"]>): Promise<SessionMachine> {
     const dirs = Object.fromEntries(DIRS.map((d) => [d, sessionDir(base, d)])) as Record<CacheDir, string>;
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("agentrun-harness-codex: the working directory must be an absolute path");
     const root = options.cwd === undefined ? join(base, "work") : normalize(options.cwd);
@@ -429,12 +553,17 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       close: async () => {
         if (closed) return;
         closed = true;
-        for (const proc of children) proc.kill("SIGKILL");
-        await Promise.all([...children].map((p) => p.exited));
-        lost.abort();
-        await proxy.close();
+        try {
+          for (const proc of children) proc.kill("SIGKILL");
+          await Promise.all([...children].map((p) => p.exited));
+          lost.abort();
+          await proxy.close();
+        } finally {
+          // Its processes gone: the directory is the next session's.
+          release();
+        }
       },
     };
     return brandMachine(machine);
-  };
+  }
 }

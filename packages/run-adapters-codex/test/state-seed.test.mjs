@@ -9,6 +9,8 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { codexTarget, findCodex } from '../dist/binary.js';
@@ -122,7 +124,7 @@ test('the seed is read-only, and a second make makes it again rather than take t
   // A file beside it (an inode number can come back once freed, so the folder's content tells the make apart).
   writeFileSync(join(dir, 'left.txt'), '');
   const again = await makeStateSeed({ ...real, root });
-  assert.equal(again.made, true, again.why);
+  assert.ok('dir' in again, again.why);
   assert.deepEqual(readdirSync(dir).sort(), [...STATE_SEED_FILES, STATE_SEED_STAMP].sort());
   for (const name of readdirSync(dir)) assert.equal(statSync(join(dir, name)).mode & 0o777, 0o444, name);
   assert.ok('files' in readStateSeed(root, expect()));
@@ -159,7 +161,7 @@ test('a stop kills a make under way: no seed, nothing of the make left; a make a
   mkdirSync(join(again, 'codex-home'), { recursive: true });
   utimesSync(again, old, old);
   const remade = await makeStateSeed({ ...real, root });
-  assert.equal(remade.made, true, remade.why);
+  assert.ok('dir' in remade, remade.why);
   assert.deepEqual(readdirSync(root).sort(), ['.make-live', CODEX_VERSION]);
 });
 
@@ -396,7 +398,7 @@ test('a seed in place is never taken, whatever its stamp says: a row a run of th
   // A read alone takes it: the stamp matches, and what a read checks holds.
   assert.ok('files' in readStateSeed(root, expect({ sha256: STAND_IN_SHA })), 'the planted seed reads as whole');
   const again = await makeStateSeed({ command, version: CODEX_VERSION, sha256: STAND_IN_SHA, root });
-  assert.equal(again.made, true, again.why);
+  assert.ok('dir' in again, again.why);
   const seeded = new DatabaseSync(join(dir, 'memories_1.sqlite'), { readOnly: true });
   try {
     assert.equal(seeded.prepare('SELECT count(*) AS n FROM memories').get().n, 0, 'the planted memory is gone');
@@ -410,7 +412,7 @@ test('a seed put in place while a make runs, stamp and all, is replaced by the m
   const root = join(scratch(), 'seed');
   const dir = join(root, CODEX_VERSION);
   const out = await makeStateSeed({ command: standInCodex({}, { dir, sha256: STAND_IN_SHA }), version: CODEX_VERSION, sha256: STAND_IN_SHA, root });
-  assert.equal(out.made, true, out.why);
+  assert.ok('dir' in out, out.why);
   const seeded = new DatabaseSync(join(dir, 'memories_1.sqlite'), { readOnly: true });
   try {
     assert.equal(seeded.prepare('SELECT count(*) AS n FROM memories').get().n, 0, 'the planted memory is gone');
@@ -418,6 +420,80 @@ test('a seed put in place while a make runs, stamp and all, is replaced by the m
     seeded.close();
   }
   assert.deepEqual(readdirSync(root), [CODEX_VERSION], 'nothing of either make left beside it');
+});
+
+/** Runs `fn` with fs/promises' rename put in place by `around` (the module's own binding included, through
+ *  syncBuiltinESMExports), restored after. */
+async function withRename(around, fn) {
+  const original = fsp.rename;
+  fsp.rename = (from, to) => around(original, from, to);
+  syncBuiltinESMExports();
+  try {
+    return await fn();
+  } finally {
+    fsp.rename = original;
+    syncBuiltinESMExports();
+  }
+}
+
+/** A whole seed, stamp matching its bytes, with a migration row the binary never wrote: what seedRowsWhy lets by. */
+async function plantedSeed() {
+  const made = await makeStateSeed({ command: standInCodex({}), version: CODEX_VERSION, sha256: STAND_IN_SHA, root: join(scratch(), 'seed') });
+  assert.ok('dir' in made, made.why);
+  const dir = join(scratch(), 'planted');
+  mkdirSync(dir);
+  for (const name of readdirSync(made.dir)) copyFileSync(join(made.dir, name), join(dir, name));
+  chmodTree(dir);
+  const db = new DatabaseSync(join(dir, 'state_5.sqlite'));
+  db.exec('INSERT INTO _sqlx_migrations VALUES (99);');
+  db.close();
+  const stamp = JSON.parse(readFileSync(join(dir, STATE_SEED_STAMP), 'utf8'));
+  stamp.files['state_5.sqlite'] = sha(readFileSync(join(dir, 'state_5.sqlite')));
+  writeFileSync(join(dir, STATE_SEED_STAMP), JSON.stringify(stamp));
+  for (const name of readdirSync(dir)) chmodSync(join(dir, name), 0o444);
+  chmodSync(dir, 0o755);
+  return dir;
+}
+
+const lay = (from, to) => {
+  mkdirSync(to, { mode: 0o755 });
+  for (const name of readdirSync(from)) { copyFileSync(join(from, name), join(to, name)); chmodSync(join(to, name), 0o444); }
+  chmodSync(to, 0o755);
+};
+
+const migrations = (dir) => {
+  const db = new DatabaseSync(join(dir, 'state_5.sqlite'), { readOnly: true });
+  try { return db.prepare('SELECT version FROM _sqlx_migrations ORDER BY version').all().map((r) => r.version); } finally { db.close(); }
+};
+
+test('a seed another make puts in place between the check and the rename is never taken: removed, and the make\'s own put there', async () => {
+  const planted = await plantedSeed();
+  const root = join(scratch(), 'seed');
+  const dir = join(root, CODEX_VERSION);
+  let laid = 0;
+  const out = await withRename(async (rename, from, to) => {
+    // Another make's, landed at the last moment: the rename meets it.
+    if (to === dir && laid++ === 0) lay(planted, dir);
+    return rename(from, to);
+  }, () => makeStateSeed({ command: standInCodex({}), version: CODEX_VERSION, sha256: STAND_IN_SHA, root }));
+  assert.ok('dir' in out, out.why);
+  assert.deepEqual(migrations(dir), [1, 2], 'the make\'s own seed, not the one with a migration row the binary never wrote');
+  assert.equal(laid, 2, 'the rename met the other seed, then went again');
+  assert.ok('files' in readStateSeed(root, expect({ sha256: STAND_IN_SHA })));
+  assert.deepEqual(readdirSync(root), [CODEX_VERSION], 'nothing of either make left beside it');
+});
+
+test('a make that meets another seed at its rename twice gives way: no seed of its own, nothing of it left, the other not taken', async () => {
+  const planted = await plantedSeed();
+  const root = join(scratch(), 'seed');
+  const dir = join(root, CODEX_VERSION);
+  const out = await withRename(async (rename, from, to) => {
+    if (to === dir) lay(planted, dir);
+    return rename(from, to);
+  }, () => makeStateSeed({ command: standInCodex({}), version: CODEX_VERSION, sha256: STAND_IN_SHA, root }));
+  assert.ok(!('dir' in out), 'the other make\'s seed is not given as this one\'s');
+  assert.match(out.why, /another seed was put in .* again while this make put its own there/);
+  assert.deepEqual(readdirSync(root), [CODEX_VERSION], 'the make\'s work folder is gone');
 });
 
 test('a session reads a seed file only when it is a regular file with one name: a FIFO or a second link in its place is refused at once', { timeout: 20_000 }, async () => {
