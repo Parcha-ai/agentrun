@@ -33,7 +33,7 @@ import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./compute
 import { LAUNCH_LOST, SETUP_LOST } from "./files.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { CAPACITY_REASON } from "./computer-capacity.js";
-import { OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { HARNESS_ID_PATTERN, HARNESSES } from "./harness.js";
 import { HARNESS_KEY_REENTER } from "./server-keys.js";
 import { LEARNING_LABEL, LEARNING_MODES, LEARNING_REASONS, LEARNING_STATES, RUN_LEARNING_USE, SAID_MAX } from "./learning.js";
@@ -4714,16 +4714,16 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         output_tokens: { type: ["integer", "null"], minimum: 1, description: "What the cut answer used, when its harness reports it; null otherwise." },
         message: { type: "string", description: "The cut in words, for a person: \"The answer was cut at the model's output limit (N tokens).\"" },
       },
-      description: `On a completed run whose answer was cut at the model's output limit, and only then: \`final_answer\` is the text the model wrote before the cut, as it came, unfinished. Read from that answer's stop, never from its words. A run whose answer was cut at the output its cap left it fails instead (\`run_failed\`, in the cap's words). With an \`output_schema\`, a cut answer is not asked again: when it misses the schema, \`output_error\` says why beside this. Absent on every other run, and on a run that ended before this field was added.`,
+      description: `On a completed run whose answer was cut at the model's output limit, and only then: \`final_answer\` is the text the model wrote before the cut, as it came, unfinished. Read from that answer's stop, never from its words. A run whose answer was cut at the output its cap left it fails instead (\`run_failed\`, in the cap's words, \`details.reason\` \`cap_cut\`). With an \`output_schema\`, a cut answer is not asked again: when it misses the schema, \`output_error\` says why beside this. Absent on every other run, and on a run that ended before this field was added.`,
       "x-agentrun-serve": "cutanswer/1",
     },
   },
   RunError: {
     details: {
       type: "object", additionalProperties: false, required: ["reason"],
-      properties: { reason: { enum: [LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, OUTPUT_LIMIT, WORKFLOW_FAILED_REASON] } },
-      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started; \`${CAPACITY_REASON}\`, with \`computer_unavailable\`, the provider refused to create the run's computer for capacity (the one retryable failure); \`${OUTPUT_LIMIT}\`, with \`run_failed\`, on a run that failed before a cut answer ended a run completed (\`result.cut\`): the answer the run would end on was cut at the model's output limit, so it is unfinished, read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. No run ends so now; \`${WORKFLOW_FAILED_REASON}\`, with \`run_failed\`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's.`,
-      "x-agentrun-serve": "outputlimit/1",
+      properties: { reason: { enum: [LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, OUTPUT_LIMIT, CAP_CUT, WORKFLOW_FAILED_REASON] } },
+      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started; \`${CAPACITY_REASON}\`, with \`computer_unavailable\`, the provider refused to create the run's computer for capacity (the one retryable failure); \`${OUTPUT_LIMIT}\`, with \`run_failed\`, on a run that failed before a cut answer ended a run completed (\`result.cut\`): the answer the run would end on was cut at the model's output limit, so it is unfinished, read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. No run ends so now; \`${CAP_CUT}\`, with \`run_failed\`, in the cap's words: the answer the run would end on was cut at the output its spend cap left it (its request was sent with less output than it asked, for the cap, and the model stopped there), so it is unfinished, and a cap at least the one its message names lets it finish. Read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. The code stays \`run_failed\`: the cap stopped the answer, not the run's spend (\`spend_cap_reached\`); \`${WORKFLOW_FAILED_REASON}\`, with \`run_failed\`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's.`,
+      "x-agentrun-serve": "outputlimit/2",
     },
     limit: {
       enum: [...CAP_LIMITS],
