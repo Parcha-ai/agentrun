@@ -14,16 +14,13 @@ import (
 	"unsafe"
 )
 
-// policy is what the caller gives the jail for one child: its program, the paths that program may read and run, and its
-// limits.
+// policy is what the caller gives the jail for one child: the paths its program may read and run, and its limits.
 type policy struct {
-	program string // an absolute path to an ELF binary (a #! script can't run: its interpreter would get a closed path)
 	reads   []string
-	cpu     uint64 // RLIMIT_CPU in seconds; 0: none (the caller's own timer ends the script)
+	cpu     uint64 // RLIMIT_CPU in seconds, soft and hard alike: the kernel kills at it (the caller's deadline comes first)
 	memory  uint64 // RLIMIT_AS in bytes
 	files   uint64 // RLIMIT_NOFILE
 	threads uint64 // RLIMIT_NPROC's headroom over the tasks the uid runs when the jail starts
-	held    int    // the descriptor the jail execs the program through (holdProgram): RLIMIT_NOFILE's limit
 }
 
 // layer is one step of the confinement as it went: its name, whether it holds, and what it set or why it failed.
@@ -34,9 +31,9 @@ type layer struct {
 }
 
 // confine applies every layer to this thread, in order, and stops at the first that fails: the caller then runs
-// nothing. Each holds across the exec that follows on this same thread (runtime.LockOSThread in init, then execHeld),
-// and no step needs a capability.
-func confine(p *policy) ([]layer, error) {
+// nothing. Each holds across the exec that follows on this same thread (runtime.LockOSThread in init), and no step
+// needs a capability.
+func confine(p policy) ([]layer, error) {
 	var done []layer
 	step := func(name string, run func() (string, error)) error {
 		detail, err := run()
@@ -58,11 +55,10 @@ func confine(p *policy) ([]layer, error) {
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
 		{"session", newSession},
 		{"descriptors", closeAbove2},
-		{"exec", func() (string, error) { return holdProgram(p) }},
-		{"limits", func() (string, error) { return setLimits(*p) }},
+		{"limits", func() (string, error) { return setLimits(p) }},
 		{"no_new_privs", noNewPrivs},
 		{"landlock", func() (string, error) { return landlock(p.reads) }},
-		{"seccomp", func() (string, error) { return seccomp(p.held) }},
+		{"seccomp", func() (string, error) { return seccomp() }},
 	}
 	for _, s := range steps {
 		if err := step(s.name, s.run); err != nil {
@@ -80,67 +76,16 @@ func refuseRoot() (string, error) {
 	return "uid " + strconv.Itoa(os.Getuid()), nil
 }
 
-// holdProgram opens the program's folder at descriptor F, close-on-exec, where F is --files or, under a caller whose
-// own RLIMIT_NOFILE is lower, one under that. The jail execs the program through it (execHeld), the only exec the
-// filter lets through; the exec closes it, and RLIMIT_NOFILE at F (the limits layer, next) keeps any descriptor from
-// taking its number again. So the program runs once: it can't exec another program, or itself from a thread that
-// lacks the parent-death signal (the kernel starts every thread without it, and an exec makes that thread the
-// process's only one).
-func holdProgram(p *policy) (string, error) {
-	var lim syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
-		return "", err
-	}
-	f := p.files
-	if lim.Cur <= f {
-		f = lim.Cur - 1
-	}
-	if lim.Cur == 0 || f < 3 {
-		return "", fmt.Errorf("RLIMIT_NOFILE %d leaves no descriptor above stdio to exec through", lim.Cur)
-	}
-	dir := p.program[:strings.LastIndexByte(p.program, '/')+1]
-	fd, err := syscall.Open(dir, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", dir, err)
-	}
-	defer syscall.Close(fd)
-	if err := syscall.Dup3(fd, int(f), syscall.O_CLOEXEC); err != nil {
-		return "", fmt.Errorf("descriptor %d: %w", f, err)
-	}
-	p.files, p.held = f, int(f)
-	return fmt.Sprintf("%s held at descriptor %d, the one exec", dir, f), nil
-}
-
-// execHeld execs the program through the descriptor holdProgram left (execveat), with an empty environment: the jail's
-// one exec. It returns only if the exec fails.
-func execHeld(p policy, argv []string) error {
-	var lim syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
-		return err
-	}
-	if p.held < 3 || lim.Max > uint64(p.held) {
-		return fmt.Errorf("RLIMIT_NOFILE %d would let a descriptor take %d again", lim.Max, p.held)
-	}
-	name, err := syscall.BytePtrFromString(p.program[strings.LastIndexByte(p.program, '/')+1:])
-	if err != nil {
-		return err
-	}
-	args, err := syscall.SlicePtrFromStrings(argv)
-	if err != nil {
-		return err
-	}
-	env := []*byte{nil}
-	_, _, e := syscall.RawSyscall6(sysno("execveat"), uintptr(p.held), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&args[0])), uintptr(unsafe.Pointer(&env[0])), 0, 0)
-	return e
-}
-
 // caller is the process that started the jail, as it was when the jail started.
 var caller = os.Getppid()
 
 // dieWithCaller has the kernel SIGKILL the program when its caller goes, so a script that never ends on its own
-// never outlives the run that started it: the parent-death signal, which the exec keeps (the program is no setuid
-// binary, and no_new_privs makes none one). The kernel sends it when the caller's thread that started the jail ends:
-// the run's process starts it from its main thread. A caller already gone gets nothing run.
+// doesn't outlive the run that started it: the parent-death signal, which the exec keeps (the program is no setuid
+// binary, and no_new_privs makes none one), and which the filter keeps it from clearing. The kernel sends it when the
+// caller's thread that started the jail ends: the run's process starts it from its main thread. A program past its
+// engine can still drop it, by an exec from another thread (the kernel starts every thread without it); the CPU limit
+// (setLimits) then ends one that loops, and the caller's group kill one that doesn't. A caller already gone gets
+// nothing run.
 func dieWithCaller() (string, error) {
 	if err := prctl(1, uintptr(syscall.SIGKILL), 0, 0, 0); err != nil { // PR_SET_PDEATHSIG
 		return "", err
@@ -322,9 +267,11 @@ func setLimits(p policy) (string, error) {
 		{"FSIZE", syscall.RLIMIT_FSIZE, 0},
 		{"NOFILE", syscall.RLIMIT_NOFILE, p.files},
 	}
-	if p.cpu > 0 {
-		limits = append(limits, lim{"CPU", syscall.RLIMIT_CPU, p.cpu})
+	// Always a CPU limit: the end of a program that dropped its parent-death signal (dieWithCaller) and loops.
+	if p.cpu == 0 {
+		return "", errors.New("--cpu 0 would leave the program's CPU time unbounded")
 	}
+	limits = append(limits, lim{"CPU", syscall.RLIMIT_CPU, p.cpu})
 	var said []string
 	for _, l := range limits {
 		if err := syscall.Setrlimit(l.resource, &syscall.Rlimit{Cur: l.value, Max: l.value}); err != nil {
@@ -445,10 +392,9 @@ func landlock(reads []string) (string, error) {
 	return fmt.Sprintf("ABI %d, read and execute beneath %d paths", abi, len(reads)), nil
 }
 
-// seccomp loads the filter for this process: its pid is the one the program keeps after the exec, and `held` the
-// descriptor of its one exec.
-func seccomp(held int) (string, error) {
-	ins, err := program(native, uint32(os.Getpid()), uint32(held))
+// seccomp loads the filter for this process: its pid is the one the program keeps after the exec.
+func seccomp() (string, error) {
+	ins, err := program(native, uint32(os.Getpid()))
 	if err != nil {
 		return "", err
 	}

@@ -55,10 +55,7 @@ func run(t *testing.T, ins []insn, auditArch, nr uint32, args ...uint64) uint32 
 	return 0
 }
 
-const (
-	self = 4242
-	held = 64
-)
+const self = 4242
 
 // The calls arm64 has only in their *at forms (or, for fork and vfork, as clone).
 var amd64Only = map[string]bool{"fork": true, "vfork": true, "chmod": true, "chown": true, "lchown": true, "utime": true, "utimes": true, "futimesat": true, "inotify_init": true, "modify_ldt": true}
@@ -66,7 +63,7 @@ var amd64Only = map[string]bool{"fork": true, "vfork": true, "chmod": true, "cho
 func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
-			ins, err := program(a, self, held)
+			ins, err := program(a, self)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -96,7 +93,7 @@ func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			}
 			// The reads of a pid's scheduling run: a thread asks for its own by its tid, which no filter tells from another
 			// process's pid (glibc's pthread_getschedparam).
-			for _, name := range []string{"read", "write", "futex", "exit_group", "getpriority", "sched_getparam", "ioprio_get"} {
+			for _, name := range []string{"read", "write", "futex", "execve", "exit_group", "getpriority", "sched_getparam", "ioprio_get"} {
 				want(name, run(t, ins, a.audit, n(name), 77, 77), retAllow)
 			}
 			// Another process's pages and robust futex list, the LDT, the kernel log: refused whatever the arguments.
@@ -105,10 +102,6 @@ func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 					want(name, run(t, ins, a.audit, n(name), 77, 77), retEPERM)
 				}
 			}
-			// execveat only through the descriptor the jail holds: the jail's own exec, which closes it.
-			want("execveat(held)", run(t, ins, a.audit, n("execveat"), held, 0), retAllow)
-			want("execveat(AT_FDCWD)", run(t, ins, a.audit, n("execveat"), 0xffffff9c, 0), retEPERM)
-			want("execveat(3)", run(t, ins, a.audit, n("execveat"), 3, 0), retEPERM)
 			// prctl runs, but for setting the parent-death signal: the jail set it, and the program never clears it.
 			for option, answer := range map[uint64]uint32{1: retEPERM, 2: retAllow, 15: retAllow, 38: retAllow} {
 				want("prctl option "+strconv.Itoa(int(option)), run(t, ins, a.audit, n("prctl"), option, 0), answer)
@@ -155,7 +148,7 @@ func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			}
 			// Every other call the table reaches runs: the filter takes away only what it names.
 			named := map[uint32]bool{}
-			for _, name := range append(append(append(append([]string{}, denied...), selfOrCaller...), selfOnly...), "setpriority", "ioprio_set", "clone", "clone3", "fcntl", "ioctl", "personality", "prctl", "execveat") {
+			for _, name := range append(append(append(append([]string{}, denied...), selfOrCaller...), selfOnly...), "setpriority", "ioprio_set", "clone", "clone3", "fcntl", "ioctl", "personality", "prctl") {
 				if nr, ok := a.nums[name]; ok {
 					named[nr] = true
 				}
