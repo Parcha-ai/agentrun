@@ -81,6 +81,18 @@
 //   `toString`, `__proto__` and the rest) or `prototype`: rename, renameKey, renameBranch and setField refuse one, and
 //   insert and addBranch refuse a node with one anywhere inside it. A read of such a key that nothing wrote would find
 //   the prototype's value. An edit to a field's current value stays no change.
+// - setBranchCriteria writes a judged route branch's criteria; a route by value matches its branches by name and takes
+//   none.
+// - setSchema writes or removes a schema of the document, or of a child workflow (named by its workflow node's path).
+//   It refuses to remove a schema something names (schemaUsers lists them: the workflow's `input.schemaId` and
+//   `output.schemaId`, a node's `out` and `verify.out`, and a `$ref` to `#/definitions/<id>` in another schema), and it
+//   never renames one.
+// - namesInScope runs rename's scope rules backwards: a node may read its workflow's input keys, a map body's `item`
+//   and `item_index`, and every key whose readers include it, with that key's `<key>$answers` and `<key>$verify`. A
+//   map's `resultPath`, a loop's `until`, a `verify` and a child's `output.path` see more than the node's other fields,
+//   so namesInScope takes the field. It cannot list a key only a code node's returned record writes, nor the keys of an
+//   input whose schema lists no properties; the validator does not flag a read of either.
+// - placeholderNode makes the smallest node of a kind that holds no nodes: wrap makes containers of nodes that exist.
 
 import { workflowGraph } from "./graph.js";
 import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
@@ -149,6 +161,12 @@ export const EDIT_ERROR_CODES = [
   "UNWRAP_INVALID",
   /** The result would break a rule of the document's structure. */
   "STRUCTURE_INVALID",
+  /** The workflow has no schema with that id. */
+  "SCHEMA_NOT_FOUND",
+  /** A field or another schema still names the schema being removed. */
+  "SCHEMA_IN_USE",
+  /** The schema is not a JSON object. */
+  "SCHEMA_INVALID",
 ] as const;
 export type EditErrorCode = typeof EDIT_ERROR_CODES[number];
 
@@ -202,6 +220,17 @@ const MAX_ROUTE_BRANCHES = 240;
 const MAX_DEPTH = 128;
 /** State keys the engine gives a node, which no rename or fresh name may take. */
 const RESERVED_KEYS: ReadonlySet<string> = new Set(["item", "item_index", "report_markdown", "artifact", "state", "submission", "$host"]);
+
+/** The placeholder a required field takes in a new node: a value insert accepts and the validator flags until someone
+ *  fills it in (an empty text, an empty state map, a predicate with no name, a deadline of 0 seconds), or, for a loop's
+ *  `maxIters`, the smallest bound. placeholderNode and wrap fill fields from it. */
+export const FIELD_PLACEHOLDERS: Readonly<Record<string, unknown>> = Object.freeze({
+  instructions: "", code: "", out: "", type: "", itemsPath: "", describe: "", kind: "", stage: "", summary: "", via: "",
+  valuePath: "", state: Object.freeze({}), when: Object.freeze({ predicate: "" }), until: Object.freeze({ predicate: "" }),
+  deadline_s: 0, maxIters: 1,
+});
+/** A copy of a field's placeholder, to write into a document. */
+const placeholder = (field: string): unknown => structuredClone(FIELD_PLACEHOLDERS[field]);
 
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 const isNode = (value: unknown): value is Json => isObject(value) && typeof value.node === "string";
@@ -868,9 +897,9 @@ export function wrap(doc: WorkflowDocument, paths: readonly string[], kind: Wrap
   const container: Json =
     kind === "chain" ? { node: "chain", steps: nodes }
     : kind === "parallel" ? { node: "parallel", label, branches: nodes }
-    : kind === "map" ? { node: "map", label, itemsPath: "", as: fresh("results", names), body }
-    : kind === "loop" ? { node: "loop", label, body, until: { predicate: "" }, maxIters: 1 }
-    : { node: "route", label, valuePath: "", branches: { match: { body }, skip: { body: { node: "code", label: fresh("skip", names), code: "s => ({})" } } }, otherwise: "skip" };
+    : kind === "map" ? { node: "map", label, itemsPath: placeholder("itemsPath"), as: fresh("results", names), body }
+    : kind === "loop" ? { node: "loop", label, body, until: placeholder("until"), maxIters: placeholder("maxIters") }
+    : { node: "route", label, valuePath: placeholder("valuePath"), branches: { match: { body }, skip: { body: { node: "code", label: fresh("skip", names), code: "s => ({})" } } }, otherwise: "skip" };
   const draft = new Draft();
   return finish(draft, before, putInstead(draft, before, first, [container], picked.length));
 }
@@ -1061,4 +1090,179 @@ export function renameKey(doc: WorkflowDocument, path: string, name: string, opt
   checkUnshared(before, entries, entry, key);
   const carried = carry(draft, draft.update(before, [...entry.keys, field], () => name), entries, [entry], renameHead(key, name), key, undefined, field === "as" ? key : undefined);
   return { ...finish(draft, before, carried.doc), mentions: carried.mentions };
+}
+
+// ---- what an editor's property panel reads and writes --------------------------------------------------------------
+
+/** Write `criteria`, the text Jev reads to choose it, on branch `branch` of the judged route at `path`, in its place;
+ *  `undefined` removes it. A route by value matches its branches by name and takes no criteria. */
+export function setBranchCriteria(doc: WorkflowDocument, path: string, branch: string, criteria: string | undefined): EditResult {
+  const before = documentOf(doc);
+  const entry = find(entriesOf(before), path);
+  const node = entry.node;
+  if (node.node !== "route") throw new EditError("SLOT_INVALID", path, `a ${String(node.node)} node has no branches`);
+  if (isByValue(node)) throw new EditError("FIELD_INVALID", path, `${path} is a route by value: it matches its branches by name and takes no criteria`);
+  if (!isObject(node.branches) || typeof branch !== "string" || !Object.hasOwn(node.branches, branch) || !isObject(node.branches[branch])) throw new EditError("BRANCH_NOT_FOUND", path, `${path} has no branch "${String(branch)}"`);
+  if (criteria !== undefined && typeof criteria !== "string") throw new EditError("FIELD_INVALID", path, `a branch's criteria are a text: ${JSON.stringify(criteria)}`);
+  const draft = new Draft();
+  return finish(draft, before, draft.update(before, [...entry.keys, "branches", branch, "criteria"], () => criteria === undefined ? DELETE : criteria));
+}
+
+/** The workflow a scope names: the document for "", or the child of the workflow node at that path. */
+const scopeOf = (doc: Json, entries: Entry[], scope: string): { workflow: Json; pointer: string; keys: string[] } => {
+  if (scope === "") return { workflow: doc, pointer: "", keys: [] };
+  const entry = find(entries, scope);
+  if (entry.node.node !== "workflow" || !isObject(entry.node.workflow)) throw new EditError("SLOT_INVALID", scope, `a ${String(entry.node.node)} node holds no child workflow`);
+  return { workflow: entry.node.workflow, pointer: `${scope}/workflow`, keys: [...entry.keys, "workflow"] };
+};
+
+/** The pointers, in `value` (at `pointer`), of each `$ref` that names the workflow schema `id`: `#/definitions/<id>`,
+ *  which the validator resolves against the workflow's schemas unless the schema defines `id` itself. */
+const refsTo = (schema: unknown, id: string, pointer: string): string[] => {
+  if (isObject(schema) && isObject(schema.definitions) && Object.hasOwn(schema.definitions, id)) return [];
+  const out: string[] = [];
+  const visit = (value: unknown, at: string): void => {
+    if (Array.isArray(value)) value.forEach((inner, i) => visit(inner, `${at}/${i}`));
+    else if (isObject(value)) for (const [key, inner] of Object.entries(value)) {
+      if (key === "$ref" && inner === `#/definitions/${id}`) out.push(`${at}/${escape(key)}`);
+      else visit(inner, `${at}/${escape(key)}`);
+    }
+  };
+  visit(schema, pointer);
+  return out;
+};
+
+/** The JSON Pointers of the values that name schema `id` of a scope ("" for the document, or a workflow node's path
+ *  for its child's schemas): the workflow's `input.schemaId` and `output.schemaId`, a `$ref` from another of its
+ *  schemas, and the `out` and `verify.out` of its nodes (a workflow node's `out` names its parent's schema). */
+export function schemaUsers(doc: WorkflowDocument, id: string, scope = ""): string[] {
+  const before = documentOf(doc);
+  const entries = entriesOf(before);
+  const { workflow, pointer } = scopeOf(before, entries, scope);
+  const out: string[] = [];
+  if (isObject(workflow.input) && workflow.input.schemaId === id) out.push(`${pointer}/input/schemaId`);
+  if (isObject(workflow.output) && workflow.output.schemaId === id) out.push(`${pointer}/output/schemaId`);
+  if (isObject(workflow.schemas)) for (const [name, schema] of Object.entries(workflow.schemas)) if (name !== id) out.push(...refsTo(schema, id, `${pointer}/schemas/${escape(name)}`));
+  for (const entry of entries) {
+    if (entry.scope !== scope) continue;
+    if (entry.node.out === id) out.push(`${entry.path}/out`);
+    if (isObject(entry.node.verify) && entry.node.verify.out === id) out.push(`${entry.path}/verify/out`);
+  }
+  return out;
+}
+
+/** Write `schema` (copied) as schema `id` of a scope ("" for the document, or a workflow node's path for its child), in
+ *  its place when it exists; `undefined` removes it, unless something still names it (`schemaUsers`). */
+export function setSchema(doc: WorkflowDocument, id: string, schema: Record<string, unknown> | undefined, scope = ""): EditResult {
+  const before = documentOf(doc);
+  const entries = entriesOf(before);
+  const { workflow, keys } = scopeOf(before, entries, scope);
+  if (typeof id !== "string" || !id.trim() || id === "__proto__") throw new EditError("NAME_INVALID", scope, `a schema id is a non-empty name other than "__proto__": ${JSON.stringify(id)}`);
+  const schemas = isObject(workflow.schemas) ? workflow.schemas : undefined;
+  const draft = new Draft();
+  if (schema === undefined) {
+    if (!schemas || !Object.hasOwn(schemas, id)) throw new EditError("SCHEMA_NOT_FOUND", scope, `${scope || "the document"} has no schema "${id}"`);
+    const users = schemaUsers(before, id, scope);
+    if (users.length) throw new EditError("SCHEMA_IN_USE", scope, `schema "${id}" is named by ${users.join(", ")}`, users);
+    return finish(draft, before, draft.update(before, [...keys, "schemas", id], () => DELETE));
+  }
+  if (!isObject(schema)) throw new EditError("SCHEMA_INVALID", scope, `a schema is a JSON object: ${JSON.stringify(schema)}`);
+  if (!schemas) return finish(draft, before, draft.update(before, [...keys, "schemas"], () => ({ [id]: clone(schema) })));
+  return finish(draft, before, draft.update(before, [...keys, "schemas", id], () => clone(schema)));
+}
+
+/** A name a node may read, and what gives it: the path of the node that writes it, "input" (the workflow's input, or a
+ *  child's), or "engine" (a map body's `item` and `item_index`). */
+export type NameInScope = { name: string; from: string };
+
+/** The engine-owned keys a node writes beside `key`: a judge's, a pick's or a judged route's answers under
+ *  `<as>$answers`, and a verified node's verdict under `<key>$verify`. */
+const sidecarsOf = (node: Json, key: string): string[] => [
+  ...(key === node.as && (node.node === "judge" || node.node === "pick" || (node.node === "route" && !isByValue(node))) ? [`${key}$answers`] : []),
+  ...(node.verify !== undefined && key !== node.failedAs ? [`${key}$verify`] : []),
+];
+/** Whether the node sits in a map's body, in its own scope: it reads that map's `item` and `item_index`. */
+const inMapBody = (entries: Entry[], target: Entry): boolean => {
+  const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+  for (let at = target; ;) {
+    const parent = byPath.get(at.parentPath);
+    if (!parent || parent.scope !== target.scope) return false;
+    if (parent.node.node === "map" && at.slot === "body") return true;
+    at = parent;
+  }
+};
+
+/** The names the node at `path` may read, each with what gives it, by the scope rules rename carries a key along: its
+ *  workflow's input keys, a map body's `item` and `item_index`, and the keys (with their `<key>$answers` and
+ *  `<key>$verify`) of each node whose write it runs after and sees. With `field`, the names that one field of the node
+ *  reads, where it sees more than the rest: a map's `resultPath` its body's keys and item, a loop's `until` its body's
+ *  keys, `verify` the node's own `as`, and a workflow node's `workflow` (its child's `output.path`) the child's state. */
+export function namesInScope(doc: WorkflowDocument, path: string, field?: string): NameInScope[] {
+  const before = documentOf(doc);
+  const entries = entriesOf(before);
+  const target = find(entries, path);
+  const child = field === "workflow" && target.node.node === "workflow";
+  const out: NameInScope[] = [];
+  const seen = new Set<string>();
+  const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
+  for (const key of inputKeys(before, entries, child ? target.path : target.scope)) add(key, "input");
+  if (!child && (inMapBody(entries, target) || (field === "resultPath" && target.node.node === "map"))) for (const key of OWN_ITEM) add(key, "engine");
+  const modes: ReadMode[] = child ? ["childOutput"] : ["own", ...(field === "resultPath" || field === "until" || field === "verify" ? [field as ReadMode] : [])];
+  const reads = (readers: { entry: Entry; mode: ReadMode }[]): boolean => readers.some(({ entry, mode }) => entry === target && modes.includes(mode));
+  for (const writer of entries) {
+    const keys = keysWritten(writer.node);
+    if (!keys.length) continue;
+    // A key a node writes reaches its readers; its own `as` also reaches a route's branches and the node's verifier.
+    if (reads(readersOf(entries, writer).readers)) { for (const key of keys) for (const name of [key, ...sidecarsOf(writer.node, key)]) add(name, writer.path); }
+    else if (typeof writer.node.as === "string" && reads(readersOf(entries, writer, true).readers)) for (const name of [writer.node.as, ...sidecarsOf(writer.node, writer.node.as)]) add(name, writer.path);
+  }
+  return out;
+}
+
+/** A reference a node makes: the JSON Pointer of the value it sits in, and the name it reads (the head of its path). */
+export type NodeRead = { pointer: string; name: string };
+
+/** Each `{placeholder}` and state path the node at `path` reads, in its fields' order: the references rename carries,
+ *  found by the same walk. A workflow node's include its child's `output.path`, which reads the child's state. */
+export function readsOf(doc: WorkflowDocument, path: string): NodeRead[] {
+  const before = documentOf(doc);
+  const entry = find(entriesOf(before), path);
+  const out: NodeRead[] = [];
+  const collect: Rename = (head, at) => { out.push({ pointer: `${path}${at}`, name: head }); return head; };
+  renameReads(entry.node, "own", collect);
+  if (entry.node.node === "workflow") renameReads(entry.node, "childOutput", collect);
+  return out;
+}
+
+/** The `{placeholder` open at `offset` in `text`: the index of its `{` and the name typed after it up to the cursor, by
+ *  the placeholder grammar (letters, digits, "_", "." and "$"; a reference may start with `state.`). Undefined when no
+ *  placeholder's name holds the cursor. The placeholder may already be closed after it. */
+export function openPlaceholderAt(text: string, offset: number): { start: number; prefix: string } | undefined {
+  if (typeof text !== "string" || !Number.isInteger(offset) || offset < 0 || offset > text.length) return undefined;
+  let start = offset;
+  while (start > 0 && /[A-Za-z0-9_.$]/.test(text[start - 1])) start -= 1;
+  if (start === 0 || text[start - 1] !== "{") return undefined;
+  return { start: start - 1, prefix: text.slice(start, offset) };
+}
+
+/** `base`, or `<base>_<n>` for the smallest n from 2, so that no label, key, reference, input key or word of code of any
+ *  scope of the document holds it, nor an engine key or a name `Object.prototype` has. `base` is a state key name. */
+export function freshName(doc: WorkflowDocument, base: string): string {
+  const before = documentOf(doc);
+  if (typeof base !== "string" || !KEY_NAME.test(base)) throw new EditError("NAME_INVALID", "", `a name takes letters, digits and "_" only: ${JSON.stringify(base)}`);
+  const entries = entriesOf(before);
+  const used = new Set<string>([...Object.getOwnPropertyNames(Object.prototype), "prototype"]);
+  for (const scope of new Set(["", ...entries.map((entry) => entry.scope)])) for (const name of namesUsed(before, entries, scope)) used.add(name);
+  return fresh(base, used);
+}
+
+/** The smallest node of `kind` for `doc`: its required fields in the schema's order, a fresh name as its label (and its
+ *  `as`, where it needs one), and each other field's placeholder. A container is made by wrapping nodes that exist. */
+export function placeholderNode(doc: WorkflowDocument, kind: string): WorkflowNodeJson {
+  if (typeof kind !== "string" || !KINDS.has(kind)) throw new EditError("NODE_INVALID", "", `no node kind "${String(kind)}"`);
+  if (SLOT_FIELDS[kind]) throw new EditError("NODE_INVALID", "", `a ${kind} holds nodes; wrap makes one of nodes that exist`);
+  const name = freshName(doc, kind);
+  const node: Json = {};
+  for (const field of requiredFields({ node: kind })) node[field] = field === "node" ? kind : field === "label" || field === "as" ? name : placeholder(field);
+  return node;
 }
