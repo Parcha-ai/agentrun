@@ -147,3 +147,50 @@ test("webFetch given no pages keeps nothing: each call reads the page", async ()
   for (let n = 0; n < 2; n++) assert.equal((await web.webFetch(`${HOST}none`, { guard, order: ["direct"] })).ok, true);
   assert.deepEqual(dialled, [`${HOST}none`, `${HOST}none`]);
 });
+
+// The page cache is an object: Pages, one a Web, each page an entry being read or read, its least recently used order
+// kept in it alone. A caller of webFetch who keeps pages across calls makes one with new Pages().
+
+/** webFetch, direct only, on a fake network whose every page is `page <url>`; `dialled` lists each request. */
+function directFetch() {
+  const dialled = [];
+  const lookup = async () => ["93.184.216.34"];
+  const fetchImpl = async (url) => (dialled.push(url.href), new Response(`page ${url.href}`, { status: 200, headers: { "content-type": "text/plain" } }));
+  const guard = { fetch: (url, options) => publicFetch(url, { lookup, fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup, ...options }), html: readPage };
+  return { dialled, fetch: (url, options = {}) => web.webFetch(url, { guard, order: ["direct"], ...options }) };
+}
+
+test("new Pages() is a run's pages for webFetch: it holds each page by its key, the least recently used first, at most PAGES_HELD ended reads", async () => {
+  const held = new web.Pages();
+  const { dialled, fetch } = directFetch();
+  assert.deepEqual([held.size, [...held.keys()]], [0, []]);
+  for (let n = 0; n <= web.PAGES_HELD; n++) await fetch(`${HOST}${n}#part`, { pages: held });
+  await fetch("HTTP://Pages.Example/1", { pages: held });
+  assert.equal(dialled.length, web.PAGES_HELD + 1, "page 1 came from the pages");
+  assert.deepEqual([...held.keys()], [2, 3, 4, 5, 6, 7, 8, 1].map((n) => `${HOST}${n}`), "page 0 went first; page 1, used again, is last");
+  assert.equal(held.size, web.PAGES_HELD);
+  assert.deepEqual([held.has(`${HOST}1#other`), held.has(`${HOST}0`), held.has("not a url")], [true, false, false]);
+});
+
+test("a read under way is in its pages until it ends; one that fails then leaves them", async () => {
+  const held = new web.Pages();
+  let fail;
+  const lookup = async () => ["93.184.216.34"];
+  const fetchImpl = () => new Promise((resolve) => (fail = () => resolve(new Response("down", { status: 503 }))));
+  const guard = { fetch: (url, options) => publicFetch(url, { lookup, fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup, ...options }), html: readPage };
+  const reading = web.webFetch(`${HOST}down`, { guard, order: ["direct"], pages: held });
+  assert.equal(held.has(`${HOST}down`), true, "kept from the read's start");
+  for (let turn = 0; !fail && turn < 1_000; turn++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(fail, "the fetch was sent");
+  fail();
+  assert.equal((await reading).ok, false);
+  assert.deepEqual([held.has(`${HOST}down`), held.size], [false, 0]);
+});
+
+test("webFetch given anything but a Pages for its pages, a Map among them, is refused before anything is read", async () => {
+  const { dialled, fetch } = directFetch();
+  for (const pages of [new Map(), {}, "pages"]) {
+    await assert.rejects(fetch(`${HOST}map`, { pages }), { name: "TypeError", message: "webFetch: pages must be a Pages (new Pages())" });
+  }
+  assert.deepEqual(dialled, []);
+});
