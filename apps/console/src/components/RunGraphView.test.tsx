@@ -44,7 +44,7 @@ describe("RunGraphView", () => {
     const host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
-    act(() => root!.render(createElement(RunGraphView, { data: escalated.body as unknown as RunGraph, fileUrl: (ref: string) => ref, initial: { path: "/root/steps/0" } })));
+    act(() => root!.render(createElement(RunGraphView, { data: escalated.body as unknown as RunGraph, readFile: async () => new Blob([]), initial: { path: "/root/steps/0" } })));
     const drawer = host.querySelector<HTMLElement>("[data-node-drawer]")!;
     expect(drawer.querySelector('aside[aria-label="Node details"]')).toBeTruthy();
     // Beside the graph from lg, under it below: the shadow is the breakpoint's, on a positioned box.
@@ -61,7 +61,7 @@ describe("RunGraphView", () => {
     const host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
-    act(() => root!.render(createElement(RunGraphView, { data, fileUrl: (ref: string) => ref })));
+    act(() => root!.render(createElement(RunGraphView, { data, readFile: async () => new Blob([]) })));
     expect(host.textContent).toContain("Decisions");
     expect(host.querySelector('[role="status"]')?.textContent ?? "").toMatch(/graph is withheld/);
   });
@@ -75,7 +75,7 @@ describe("RunGraphView", () => {
     const host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
-    act(() => root!.render(createElement(RunGraphView, { data, fileUrl: (ref: string) => ref })));
+    act(() => root!.render(createElement(RunGraphView, { data, readFile: async () => new Blob([]) })));
     expect(host.textContent).toContain("Decisions");
     expect([...host.querySelectorAll('[role="status"]')].map((node) => node.textContent).join(" ")).toMatch(/agent and revision are withheld/);
   });
@@ -89,7 +89,7 @@ describe("RunGraphView", () => {
     const host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
-    act(() => root!.render(createElement(RunGraphView, { data, fileUrl: (ref: string) => ref })));
+    act(() => root!.render(createElement(RunGraphView, { data, readFile: async () => new Blob([]) })));
     expect(host.textContent).toContain("Decisions");
     expect([...host.querySelectorAll('[role="status"]')].map((node) => node.textContent).join(" ")).toMatch(/node states are withheld/);
   });

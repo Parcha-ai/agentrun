@@ -8,8 +8,9 @@ import { SEAL_KEY_ENV } from "../dist/tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../dist/trigger-launch-hook.js";
 import { RELAY_SIGNING_KEY_ENV } from "../dist/live-reach.js";
 import { COMPOSIO_KEY_ENV } from "../dist/composio-made.js";
+import { SECOND_LOGS_ENDPOINT } from "../dist/otel/logs-on.js";
 
-const RUNNER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
+const RUNNER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
 
 test("a run's environment holds none of the runner's own secrets, by any way a run could read it: each named here, from the environment and from the launcher's pipe", (t) => {
   assert.equal(LAUNCH_HOOK_SECRET_ENV, "AGENTRUN_LAUNCH_HOOK_SECRET");

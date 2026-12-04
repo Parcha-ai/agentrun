@@ -191,6 +191,12 @@ export interface ModelRequest {
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
    *  plus what the provider adds), undefined when it was not measured. */
   inputTokensMax?: number;
+  /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the model proxy's
+   *  `cachedAfter`): an expectation, never a bound. Absent: none expected. */
+  inputTokensCached?: number;
+  /** When that cache is no longer expected warm, in ms since the epoch (the earlier answer's read and CACHE_WARM_MS): a
+   *  host that admits the request later (a wait for room) prices it uncached from then. Absent: no expiry. */
+  inputTokensCachedUntil?: number;
   /** The most output tokens the request asks for, when its body says (the proxy's policy reads it). */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
@@ -273,8 +279,12 @@ export interface ModelUsage {
   /** A request a crash cut off: it left, and no answer came back to this run. Its tokens are unknown (0 here) and its
    *  price is null; the provider may have billed it. */
   cut?: boolean;
-  /** A cut request its host held a figure for: booked at that hold (runner.ts CUT_AT_HOLD), the most it can have cost. */
+  /** A cut request its host held a figure for: booked at that hold (runner.ts CUT_AT_HOLD), the most it can have cost.
+   *  Also a request our side stopped part way and booked at its hold (runner.ts STOPPED_RULE, `atMost`). */
   atMostUsd?: number;
+  /** A request our side stopped part way, told with its end: the figure it was booked at by what streamed (runner.ts
+   *  STOPPED_RULE), its cost, an estimate below its hold. */
+  stoppedBookedUsd?: number;
   /** A paid step's hold given back unused (a workflow call node's, its effect never sent the paid request it held for):
    *  nothing was sent and nothing charged, at usd 0. Its record says so, so no reader takes it for a $0 charge or an
    *  unpriced one. */
@@ -330,7 +340,7 @@ export interface ModelPort {
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by. */
-export type NoteRequest = { inputTokensMax?: number; outputTokensAsked?: number; outputTokensLeast?: number };
+export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */

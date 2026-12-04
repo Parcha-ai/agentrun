@@ -540,8 +540,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       },
       settle: async () => {
         const left = await hooks.bookingsSettled();
-        // Past the bound: the end is written, and each request still unbooked counts at its hold and bound (never less).
-        if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended; each counts at its hold and bound`);
+        // Past the bound: the end or the pause is written, and each request still unbooked counts at its hold and bound
+        // (never less).
+        if (left > 0) console.warn(`[runner] ${claim.runId}: ${left} model request(s) still unbooked ${CLOSE_MS} ms after the workflow ended or paused; each counts at its hold and bound`);
       },
       release: async () => {
         for (const proxy of proxies) await proxy.close().catch(() => undefined);

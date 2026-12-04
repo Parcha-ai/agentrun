@@ -55,8 +55,8 @@ const labelOf = (item: unknown): string | undefined => {
 
 
 /** The run's pin frame: its driver document's `state.pin`, as readWorkflowRun reads it over the journal; empty before
- *  the runner saved one. */
-async function driverPin(store: Store, id: string, context: Context): Promise<Frame> {
+ *  the runner saved one. A live run's page reads it too, for where each decision in flight is asked (in-flight.ts). */
+export async function driverPin(store: Store, id: string, context: Context): Promise<Frame> {
   const reads = store.readJournal(id);
   try {
     const driver = await reads.findDocument({ kind: "agentrun.driver", scope: { kind: "session" }, key: id } as never, "current", context);
