@@ -5,7 +5,7 @@
 // records) until the cutover binds CapMarks to those records and createCap's own ledger goes.
 import type { BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
-import { inputBound, mostOutput, pricingOf } from "./price.js";
+import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
 import { money, raiseFigure, roomLeftUsd, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { OutputShare } from "../../types.js";
@@ -191,8 +191,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const share = request.outputShare && spentUsd !== null ? sharedOutput(asked, request.outputShare, unspent) : undefined;
     // A share the cap's room sized below the request's own ask (not its model key's: a higher cap would not raise that)
     // is the cap's cut too. Its share sends it whole once the run has its whole cost left for each request the turn sends
-    // together (shareWholeUsd), beside what the cap's room already leaves out.
+    // together (shareWholeUsd), beside what the cap already leaves out: the run's spend and what its paid tools hold (on a
+    // run with allowances, all of the cap but what its room leaves the turn's requests), and the host's keep-back.
     const shareWhole = share && request.outputShare && capLeft <= unspent ? shareWholeUsd(asked, request.outputShare, share) : undefined;
+    const besideShare = room ? capUsd - capLeft : spentUsd !== null && isFigure(toolHeld) ? spentUsd + toolHeld : undefined;
     const judge = (input: number | undefined) => {
       try {
         const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input };
@@ -205,8 +207,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // sends it whole (beside what the run had spent and held as it was admitted; on a run with allowances, beside all
         // of the cap but what its allowance and the pool left it).
         const taken = room ? capUsd - roomLeftUsd(room) : spentUsd !== null && heldUsd !== null ? spentUsd + heldUsd : undefined;
+        const keepBack = isFigure(keepUsd) && keepUsd > 0 ? keepUsd + 2 * FIT_TOLERANCE : 0;
         const capCut = shareWhole !== undefined
-          ? { capUsd, raiseToUsd: raiseFigure(capUsd, capUsd - capLeft + shareWhole) }
+          ? besideShare !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, besideShare + shareWhole + keepBack) } : undefined
           : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
         return { holdUsd: judged.heldUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: judged.stoppedUsd, ...(capCut ? { capCut } : {}) };
       } catch (error) {
