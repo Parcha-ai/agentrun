@@ -11,7 +11,7 @@ import { openDrive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, toolBridge } from "@parcha/agentrun-kernel/process";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { defineTool } from "@earendil-works/pi-durable";
-import { fitSearch, searchText, webFetchText } from "@parcha/agentrun-web";
+import { fitSearch, searchText, webFetchText } from "@parcha/agentrun-web/server";
 import { webSearchTool } from "../dist/web-search.js";
 import { webFetchTool } from "../dist/web-fetch.js";
 import { forModel, TOOL_VALUE } from "../dist/result.js";

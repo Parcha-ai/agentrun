@@ -2,7 +2,8 @@
 // answer from the fixture, in the tools' own shapes and through the guarded paths' own checks. Only the eval's own
 // in-process runner binds it (runner/beside.ts), so no other server's runs ever see a fake.
 import { GUARD, RATE_LIMITED } from "./web-run.js";
-import { askedUrl, clip, type Hit, type Page, type Part, partProblem, type Search, searchArgs, snippetOf, TITLE_CAP, webFetch, type WebPage } from "@parcha/agentrun-web";
+import type { Hit, Page, Part, Search, WebPage } from "@parcha/agentrun-web";
+import { askedUrl, clip, partProblem, searchArgs, snippetOf, TITLE_CAP, webFetch } from "@parcha/agentrun-web/server";
 import type { Plane } from "./tool-plane.js";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 

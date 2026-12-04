@@ -22,7 +22,7 @@ import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES } from "./b
 import { isWorkspaceError, localWorkspace, type Workspace } from "./workspace/index.js";
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
-import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web";
+import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web/server";
 import { fetchOptions, robotsOf } from "./web-run.js";
 import { harnessIds, onAdapter } from "./harness-table.js";
 import { META_TOOLS } from "./meta-tool-names.js";
@@ -38,7 +38,7 @@ import { browserPrice, browserSpend } from "./browser-cost.js";
 import { sessionEnds } from "./browser-sessions.js";
 import { sessionRecordings } from "./computer-record.js";
 import { forModel } from "./result.js";
-import { fetchFor, WEB_FETCH_TOOL, webFetchTool } from "./web-fetch.js";
+import { fetchAskOf, fetchFor, WEB_FETCH_TOOL, webFetchTool } from "./web-fetch.js";
 import { searchFor, type SearchOn, WEB_SEARCH_TOOL, webSearchTool } from "./web-search.js";
 import { fakeFetch, fakeSaveOptions, fakeSearch, type WebFake } from "./web-fake.js";
 import { LENGTH_TYPES, SAVE_MAX_BYTES, type SaveSlots, WEB_SAVE_TOOL, webSaveTool } from "./web-save.js";
@@ -212,8 +212,11 @@ function installTool(host: Pick<ToolHost, "install">, name: string, tool: ToolRe
 }
 
 /** What a call node's effect gets from the run's process: its signal, environment and work directory, one completion
- *  on the run's models (the `llm` tool's), and the ledger its paid requests are booked in (paid-calls.ts). */
-export type EffectRun = { signal: AbortSignal; env: NodeJS.ProcessEnv; work: string; complete?: Complete; ledger?: Ledger; search?: SearchOn };
+ *  on the run's models (the `llm` tool's), and the ledger its paid requests are booked in (paid-calls.ts). `workspace`:
+ *  the work directory as the run's Workspace, which a tool that reads or writes the run's files goes through (on Archil,
+ *  the run's folder on its disk, with no folder of this machine's at `work`); absent, the folder on this machine at
+ *  `work`. */
+export type EffectRun = { signal: AbortSignal; env: NodeJS.ProcessEnv; work: string; workspace?: Workspace; complete?: Complete; ledger?: Ledger; search?: SearchOn };
 
 /** What a tool's own ask (ToolEntry.asks) reads: the run's host, and how many calls of a tool the run has run to a good
  *  end, from the run's record (its journal), so a pause and a new host count them all; `made`, the arguments of those
@@ -228,8 +231,12 @@ export type ToolEntry = {
   needs: readonly string[];
   /** Variables of which it needs any one, by name: all missing, each is named, and the words say "or". */
   needsOneOf?: readonly string[];
-  /** Whether a workflow's model node may name it. */
+  /** Whether a workflow's model node may name it: the runner binds it for the node through the run's ToolHost alone
+   *  (runner/workflow-spec.ts). */
   nodes: boolean;
+  /** Bound from the run's workspace (a file or shell tool) or its computer (the browser), never through a ToolHost alone:
+   *  no workflow model node takes it yet, and one naming it is refused in the claim's reason (nodeToolUnbound). */
+  workspaceOrComputer?: true;
   /** What the name stands for, bound in the run's process once. */
   bind(host: ToolHost): Promise<ToolBinding>;
   /** What a workflow's `call` node `via: "tool"` naming it runs: its interpolated `args` in, the value its `out` schema
@@ -281,15 +288,17 @@ const webFetchEntry = (name: string): ToolEntry => ({
   // A call node's Page is the workflow's, not a model's context: it reads the most of a part by default, from the page
   // the run read (its Web's pages) where it holds the URL. Its request to Parallel, when it makes one, is booked under the call
   // (paid-calls.ts); a part from what the run read makes none and books nothing.
-  effect: async (args, run) => bookedIn(run.ledger, async () => fetchFor(run.env, args.url, { ...(await fetchOptions(run.env, FAUX_ENV)), offset: args.offset as number | undefined, maxChars: (args.max_chars as number | undefined) ?? TEXT_CAP, ...(typeof args.objective === "string" ? { objective: args.objective } : {}), signal: run.signal })),
+  effect: async (args, run) => bookedIn(run.ledger, async () => fetchFor(run.env, args.url, { ...(await fetchOptions(run.env, FAUX_ENV)), ...fetchAskOf({ offset: args.offset as number | undefined, maxChars: (args.max_chars as number | undefined) ?? TEXT_CAP, objective: args.objective }), signal: run.signal })),
 });
 
 /** A file or shell tool: listed here for its words and its rules, bound by the run's workspace registry
- *  (workspace/run-tools.ts), never by this table. */
+ *  (workspace/run-tools.ts), never by this table. No workflow model node takes one: a workflow run's claim opens its
+ *  Workspace for its call nodes and decisions alone, so the runner binds none for a node. */
 const fileTool = (summary: string, sandboxOnly = false): ToolEntry => ({
   summary,
   needs: [],
-  nodes: !sandboxOnly,
+  nodes: false,
+  workspaceOrComputer: true,
   ...(sandboxOnly ? { sandboxOnly: true as const } : {}),
   bind: async () => ({ tools: [], extensions: [] }),
 });
@@ -519,6 +528,7 @@ const browserTool: ToolEntry = {
   // (its reconcile, its release and drain, its live view hang off that run's lifecycle). A node naming it is refused when
   // its definition is saved (runnable.ts), never accepted and then failed at its run.
   nodes: false,
+  workspaceOrComputer: true,
   // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
   bind: async (host) => {
@@ -895,8 +905,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     bind: async (host) => installTool(host, "web-search", booking(webSearchTool(host.env, host.search, host.web && ((args, provider) => fakeSearch(host.web!, args, provider)))) as unknown as ToolRegistration),
     effect: async (args, run) => bookedIn(run.ledger, () => searchFor(run.env, args, run.signal, run.search)),
   },
-  // web_save (web-save.ts). It makes no paid request, so nothing books it. No node or call node names it: a workflow's
-  // effect has only a local work path, not the run's Workspace.
+  // web_save (web-save.ts). It makes no paid request, so nothing books it. No node or call node names it.
   [WEB_SAVE_TOOL]: {
     summary: `Download one public file into the run's work/ (a bare name under media/), never overwriting: { url, path } -> { ok: true, path, bytes, content_type, duration_s?, url } (duration_s the length in seconds of an ${LENGTH_TYPES}) or { ok: false, url, refused | error }; at most ${SAVE_MAX_BYTES / (1024 * 1024)} MiB, a media type only when its bytes agree.`,
     needs: [],
@@ -911,7 +920,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   // claim lays its reader, claim-secrets.ts layGatewayRunKey), or, on a server that names no gateway, straight to fal on
   // the server's own FAL_KEY; at the agent's own price for the model (its tool settings' fal.models), its outputs saved as
   // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
-  // the gateway alone. No node names it: a workflow's effect has no run Workspace.
+  // the gateway alone. No node or call node names it.
   [FAL_TOOL]: {
     summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, at the agent's price for the model (its tool settings' fal.models): { model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
     needs: [],
@@ -949,7 +958,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   },
   [PDF_PAGES_TOOL]: callOnly(
     "A workflow call: { path, maxPages?, dpi? } -> { name, pageCount, dpi, pages: [{ page, image }], text }; the document's first pages drawn as PNGs under work/pages/<stem>/<dpi>/ (the dpi lowered so a page's long side is at most 1568 px), from the server's documents (--documents) or the run's work directory.",
-    (args, run) => pdfPages(args, { work: localWorkspace(run.work), documents: run.env[DOCUMENTS_ENV], signal: run.signal }),
+    (args, run) => pdfPages(args, { work: run.workspace ?? localWorkspace(run.work), documents: run.env[DOCUMENTS_ENV], signal: run.signal }),
   ),
   [LLM_TOOL]: callOnly(
     "A workflow call: { prompt, system?, maxTokens?, tier? } -> { text, model, usage, cost_usd }; one completion on the model of the tier (default), no tools and no loop.",
@@ -960,9 +969,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   ),
 });
 
-/** Every name a revision may name, those a workflow's model node may, and those a workflow's call node may run. */
+/** Every name a revision may name, those a workflow's model node may (the one set a save, capabilities' node_tools and
+ *  the runner's claim read), and those a workflow's call node may run. */
 export const BOUND_TOOLS: readonly string[] = Object.keys(TOOLS).filter((name) => !TOOLS[name]!.callOnly);
 export const NODE_TOOLS: readonly string[] = BOUND_TOOLS.filter((name) => TOOLS[name]!.nodes);
+/** Why a workflow's model node does not take `tool`, one bound from the run's workspace or computer
+ *  (ToolEntry.workspaceOrComputer): the reason a save refuses it in (runnable.ts) and a claim (runner/workflow-spec.ts
+ *  nodeToolUnboundText). */
+export const nodeToolUnbound = (tool: string): string => `A workflow's model node names ${tool}, which the runner does not bind for a model node yet (it needs the run's workspace or computer)`;
 export const CALL_TOOLS: readonly string[] = Object.keys(TOOLS).filter((name) => TOOLS[name]!.effect !== undefined);
 /** Whether `name` is one of `allowed`. */
 export const allows = (allowed: readonly string[], name: string): boolean => allowed.includes(name);

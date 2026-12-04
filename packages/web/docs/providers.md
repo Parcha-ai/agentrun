@@ -99,8 +99,8 @@ bills a search's text and highlights at nothing. These were measured live on 202
 | auto, 12 results, highlights | $0.009 |
 | instant, 12 results, text | $0.006 |
 
-`exaFeeOf` books a search at what Exa bills for it. The per-page contents price applies to `/contents`, and to a
-search's summaries.
+`exaFeeOf` (from `@parcha/agentrun-web/server`) books a search at what Exa bills for it. The per-page contents price
+applies to `/contents`, and to a search's summaries.
 
 **Highlights run short of the cap.** With `maxCharacters` at 3,000 (the default before highlights went bare), Exa's
 highlights came back 245 to 592 characters per result. Text from the page's start fills the cap. So `snippet: "text"` gives the agent more characters, and

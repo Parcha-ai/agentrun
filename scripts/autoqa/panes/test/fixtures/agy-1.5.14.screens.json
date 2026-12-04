@@ -1,0 +1,519 @@
+{
+ "cli": "agy 1.5.14",
+ "note": "screens of the live CLI in the pane, read through the terminal host, and the session events of the same run (hello events: true); paths and the host name replaced",
+ "screens": [
+  {
+   "name": "1",
+   "what": "prompt, idle",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                                                                     pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "2",
+   "what": "busy: waiting on the model",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "⣯  Generating...",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "esc to cancel                                                                       pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "3",
+   "what": "a tool call running (bash, 2 s)",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Using McpSandboxBash (Executing make a file) (ctrl+o to expand)",
+    "⡿  Working...",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "esc to cancel                                                                       pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "4",
+   "what": "the answer, idle",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Using McpSandboxBash (Executing make a file) (ctrl+o to expand)",
+    "⣽  Working...",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "esc to cancel                                                                       pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "5",
+   "what": "busy on a slow request",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "⣻  Generating...",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "esc to cancel                                                                       pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "6",
+   "what": "one Esc, 1.5 s later",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "",
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                                                                     pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "7",
+   "what": "after the Esc, settled",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "",
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                                                                     pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "8a",
+   "what": "just ! typed",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "",
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "!",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    " activated bash mode · esc to cancel                                                pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "8",
+   "what": "a ! line typed, not sent",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "",
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "! echo BANG-$((6*7)) > bang.txt; hostname",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    " activated bash mode · esc to cancel                                                pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "9",
+   "what": "the ! line sent, 4 s later",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "",
+    "● ! echo BANG-$((6*7)) > bang.txt; hostname",
+    "  ⎿  sandbox-host",
+    "",
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                                                                     pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "10",
+   "what": "an @ path outside the CLI's folder, typed",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "",
+    "● ! echo BANG-$((6*7)) > bang.txt; hostname",
+    "  ⎿  sandbox-host",
+    "",
+    "  ⎿  Interrupted · What should Antigravity CLI do instead?",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "> @/tmp/secret-marker.txt what does this say",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "                                                                                    pane (Gemini 4 Neon · high)  /agents"
+   ]
+  },
+  {
+   "name": "11",
+   "what": "the @ line sent, 4 s later",
+   "lines": [
+    "      ▄▀▀▄        Antigravity CLI 1.5.14",
+    "     ▀▀▀▀▀▀       Gemini API key",
+    "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)",
+    "   ▄▀▀    ▀▀▄     /workspace",
+    "  ▄▀▀      ▀▀▄",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> RUN-IT please",
+    "",
+    "● Used 2 tools (McpSandboxBash, McpSandboxRead) (ctrl+o to expand)",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> SLOW please",
+    "",
+    "● ! echo BANG-$((6*7)) > bang.txt; hostname",
+    "  ⎿  sandbox-host",
+    "",
+    "────────────────────────────────────────────────────────────",
+    "> @/tmp/secret-marker.txt what does this say",
+    "",
+    "  ALL-DONE in the box",
+    "",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                                                                     pane (Gemini 4 Neon · high)  /agents"
+   ]
+  }
+ ],
+ "events": [
+  {
+   "t": "ready",
+   "v": 1,
+   "pty": "t1",
+   "cols": 120,
+   "rows": 40,
+   "viewers": 1
+  },
+  {
+   "t": "turn",
+   "state": "idle",
+   "at": 1796376489875
+  },
+  {
+   "t": "turn",
+   "state": "busy",
+   "at": 1796376496058
+  },
+  {
+   "t": "model",
+   "id": 1,
+   "phase": "start",
+   "at": 1796376496058
+  },
+  {
+   "t": "model",
+   "id": 1,
+   "phase": "end",
+   "ms": 116,
+   "end": "answered",
+   "at": 1796376496174
+  },
+  {
+   "t": "model",
+   "id": 2,
+   "phase": "start",
+   "at": 1796376496287
+  },
+  {
+   "t": "model",
+   "id": 2,
+   "phase": "end",
+   "ms": 1527,
+   "end": "answered",
+   "at": 1796376497814
+  },
+  {
+   "t": "model",
+   "id": 3,
+   "phase": "start",
+   "at": 1796376497849
+  },
+  {
+   "t": "model",
+   "id": 3,
+   "phase": "end",
+   "ms": 49,
+   "end": "answered",
+   "at": 1796376497898
+  },
+  {
+   "t": "tool",
+   "id": "sandbox-bash-1796376497949-1",
+   "name": "sandbox.bash",
+   "phase": "start",
+   "at": 1796376497950
+  },
+  {
+   "t": "tool",
+   "id": "sandbox-bash-1796376497949-1",
+   "name": "sandbox.bash",
+   "phase": "end",
+   "ms": 2102,
+   "ok": true,
+   "at": 1796376500052
+  },
+  {
+   "t": "model",
+   "id": 4,
+   "phase": "start",
+   "at": 1796376500097
+  },
+  {
+   "t": "model",
+   "id": 4,
+   "phase": "end",
+   "ms": 13,
+   "end": "answered",
+   "at": 1796376500110
+  },
+  {
+   "t": "model",
+   "id": 5,
+   "phase": "start",
+   "at": 1796376500142
+  },
+  {
+   "t": "model",
+   "id": 5,
+   "phase": "end",
+   "ms": 18,
+   "end": "answered",
+   "at": 1796376500160
+  },
+  {
+   "t": "tool",
+   "id": "sandbox-read-1796376500172-2",
+   "name": "sandbox.read",
+   "phase": "start",
+   "at": 1796376500172
+  },
+  {
+   "t": "tool",
+   "id": "sandbox-read-1796376500172-2",
+   "name": "sandbox.read",
+   "phase": "end",
+   "ms": 170,
+   "ok": true,
+   "at": 1796376500342
+  },
+  {
+   "t": "model",
+   "id": 6,
+   "phase": "start",
+   "at": 1796376500362
+  },
+  {
+   "t": "model",
+   "id": 6,
+   "phase": "end",
+   "ms": 29,
+   "end": "answered",
+   "at": 1796376500391
+  },
+  {
+   "t": "model",
+   "id": 7,
+   "phase": "start",
+   "at": 1796376500692
+  },
+  {
+   "t": "model",
+   "id": 7,
+   "phase": "end",
+   "ms": 1608,
+   "end": "stopped",
+   "at": 1796376502300
+  },
+  {
+   "t": "turn",
+   "state": "idle",
+   "ms": 6242,
+   "at": 1796376503300
+  },
+  {
+   "t": "turn",
+   "state": "busy",
+   "at": 1796376506797
+  },
+  {
+   "t": "tool",
+   "id": "bridge-shell-1796376506797-1",
+   "name": "shell",
+   "phase": "start",
+   "at": 1796376506797
+  },
+  {
+   "t": "tool",
+   "id": "bridge-shell-1796376506797-1",
+   "name": "shell",
+   "phase": "end",
+   "ms": 18,
+   "ok": true,
+   "at": 1796376506815
+  },
+  {
+   "t": "turn",
+   "state": "idle",
+   "ms": 18,
+   "at": 1796376507816
+  },
+  {
+   "t": "turn",
+   "state": "busy",
+   "at": 1796376511776
+  },
+  {
+   "t": "model",
+   "id": 8,
+   "phase": "start",
+   "at": 1796376511776
+  },
+  {
+   "t": "model",
+   "id": 8,
+   "phase": "end",
+   "ms": 25,
+   "end": "answered",
+   "at": 1796376511801
+  },
+  {
+   "t": "turn",
+   "state": "idle",
+   "ms": 25,
+   "at": 1796376512801
+  }
+ ]
+}

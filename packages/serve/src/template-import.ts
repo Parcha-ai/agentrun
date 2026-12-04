@@ -12,6 +12,7 @@ import { manifestOf } from "./manifest.js";
 import { workspaceNow } from "./workspace-scope.js";
 import { checkWorkflowPackage, MANIFEST, memoryFiles, type Package, PackageError, readPackage, type TemplateRegistry } from "./templates.js";
 import { isObject, type Json, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** The settings key that holds the GitHub accounts this server's owner trusts as publishers, lower-cased. */
 export const TRUSTED_PUBLISHERS = "templates.trusted_publishers";
@@ -199,7 +200,7 @@ function refusalOf(error: unknown): never {
 /** The body POST /v2/templates/import takes, checked: 422 naming each field that is wrong. A GitHub source ({source}), or
  *  the package's files ({files}, an upload); on an API-only server, the files alone. */
 function bodyOf(body: Json, apiOnly: boolean): { source: GithubSource; dryRun: boolean; trustPublisher: boolean } | { files: unknown; dryRun: boolean } {
-  const issues = unknownFields(body, ["source", "files", "dry_run", "trust_publisher"]);
+  const issues = unknownFields(body, BODY_FIELDS.importTemplate);
   if (body.dry_run !== undefined && typeof body.dry_run !== "boolean") issues.push({ field: "dry_run", reason: "wrong_type", message: "dry_run is true or false" });
   if (body.trust_publisher !== undefined && typeof body.trust_publisher !== "boolean") issues.push({ field: "trust_publisher", reason: "wrong_type", message: "trust_publisher is true or false" });
   if (typeof body.source === "string" && body.source.length > 1024) issues.push({ field: "source", reason: "too_long", message: "source is at most 1024 characters" });

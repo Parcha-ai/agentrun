@@ -116,6 +116,54 @@ function chargersOf(records: readonly SessionRecord[], servedBy: ((host: string)
   return out;
 }
 
+/** The host's dollars one of a provider's dollars counts at against a run's cap (serve's `limits.rates`): by the provider
+ *  a charge names, undefined for one that names none. A figure above 0. */
+export type RateOf = (provider: string | undefined) => number;
+
+/** `records` as a run's cap reads them on a run with rates: each figure a turn counts at (its runner.request's
+ *  `heldUsd`, its runner.turn's `usd`, `heldUsd` and `bookedUsd`) multiplied by the rate of the provider that charged it
+ *  (chargersOf's: its `charged_by`, or the provider `servedBy` names for the deployment that served it), and a turn no
+ *  provider is named for at `rateOf(undefined)`. Never written and never reported: what is booked stays its provider's
+ *  dollars, and only the cap's readers (ratedSessions) read these. */
+export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, servedBy?: (host: string) => string | undefined): SessionRecord[] {
+  const chargers = chargersOf(records, servedBy);
+  const numbered = new Map<SessionRecord, number>();
+  records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
+    const turn = (r.data as { turn?: unknown } | undefined)?.turn;
+    numbered.set(r, typeof turn === "number" ? turn : i + 1);
+  });
+  const scaled = (value: unknown, rate: number): unknown => (typeof value === "number" ? value * rate : value);
+  return records.map((record) => {
+    if (record.kind !== RUNNER_RECORDS.request && record.kind !== RUNNER_RECORDS.turn) return record;
+    const data = (record.data ?? {}) as { turn?: unknown; usd?: unknown; heldUsd?: unknown; bookedUsd?: unknown };
+    const turn = record.kind === RUNNER_RECORDS.request ? numbered.get(record) : typeof data.turn === "number" ? data.turn : undefined;
+    const rate = rateOf(turn === undefined ? undefined : chargers.get(turn));
+    const figures = record.kind === RUNNER_RECORDS.request ? (["heldUsd"] as const) : (["usd", "heldUsd", "bookedUsd"] as const);
+    const out: Record<string, unknown> = { ...data };
+    for (const key of figures) if (key in data) out[key] = scaled(data[key], rate);
+    return { ...record, data: out } as SessionRecord;
+  });
+}
+
+/** `sessions` as a run's cap reads them on a run with rates (ratedRecords): each session's records at their providers'
+ *  rates, and what was spent beside them at `rateOf(undefined)`, the rate of a charge naming no provider. Read only by the
+ *  cap (runCap's booking, and its host's readers of the spend it judges: the end past the cap, the wrap-up). */
+export function ratedSessions(sessions: RunSessions, rateOf: RateOf, servedBy?: (host: string) => string | undefined): RunSessions {
+  const beside = sessions.beside;
+  return {
+    keys: () => sessions.keys(),
+    read: async (key) => ratedRecords(await sessions.read(key), rateOf, servedBy),
+    ...(beside
+      ? {
+          beside: async () => {
+            const usd = await beside.call(sessions);
+            return typeof usd === "number" ? usd * rateOf(undefined) : usd;
+          },
+        }
+      : {}),
+  };
+}
+
 /** The error a waiter leaves with when its client goes. */
 const gone = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new Error("the request's client went while it waited for room under the run's cap"));
 

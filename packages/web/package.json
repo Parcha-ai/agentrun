@@ -23,6 +23,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
     "./text-urls": {
       "types": "./dist/text-urls.d.ts",
       "default": "./dist/text-urls.js"

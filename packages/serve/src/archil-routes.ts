@@ -38,6 +38,7 @@ import { agentDirName } from "./workspace/paths.js";
 import { WorkspaceError } from "./workspace/workspace.js";
 import { ARCHIL_API_KEY_ENV, archilApiKey } from "./workspace/archil-key.js";
 import { launchDiskProblem, noDiskWords } from "./workspace/run-disk.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** The routes, by their operation names. */
 export const ARCHIL_ROUTES: ReadonlySet<string> = new Set(["getWorkspaceArchil", "putWorkspaceArchil", "deleteWorkspaceArchil", "testWorkspaceArchil", "getAgentArchil", "deleteAgentArchil"]);
@@ -132,7 +133,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     refuseWhileEnv();
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new ApiError("input_invalid", "the body is a JSON object: { region, s3Url?, image?, keys? }");
     const given = body as Record<string, unknown>;
-    const issues: InputIssue[] = unknownFields(given, ["region", "s3Url", "image", "keys"]).map((issue) =>
+    const issues: InputIssue[] = unknownFields(given, BODY_FIELDS.putWorkspaceArchil).map((issue) =>
       issue.field === "diskId" ? { ...issue, message: "There is no server-wide disk: each agent has its own, made on its first run, and a run may name another (archil_disk on its start)." } : issue);
     issues.push(...archilSettingsIssues(given));
     const keys = given.keys ?? {};

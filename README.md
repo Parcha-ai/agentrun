@@ -423,8 +423,8 @@ computer:
 
 | Kind | What the agent can do | Providers |
 | --- | --- | --- |
-| `none` | Read and write files in its run folder; no shell (with Archil, commands run on Archil's exec) | none needed |
-| `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy) |
+| `none` | Read and write files in its run folder; no shell (with Archil in an AWS region, `bash` runs on Archil's exec; Archil's GCP region has no exec) | none needed |
+| `sandbox` | Run code, install packages, keep processes in the background, on Linux | Docker, Archil (with Archil on, in an AWS region), Daytona, Modal, E2B, Cloudflare (through a relay Worker you deploy) |
 | `desktop` | See a Linux screen, move the mouse, type | Orgo, E2B, Docker (your own image with an X server), and on dial Daytona, Modal, Cloudflare and Fly Machines (the box image's desktop) |
 | `phone` | Tap, swipe, type, open apps and read the screen on Android | phone harness (a rented cloud Android) |
 | `browser` | Browse the web, and hand the controls to you at any point | Browserbase, Kernel |
@@ -443,7 +443,9 @@ has Docker, and no computer otherwise. Remote computers bill through your own ac
   first run (the run waits once while the image is pulled), so they are ready once the keys work. A Modal sandbox starts
   from our public box image, which has it, so it is ready once the keys work too. An E2B sandbox and desktop start from
   our public box template, so they are ready once the keys work as well. Orgo's desktop, a phone and a browser mount
-  nothing and still run.
+  nothing and still run. Archil's own sandbox needs no other account: it runs on the Archil key and region the server
+  already holds (AWS regions only), mounts the run's folder from the agent's disk, and is paused while the run waits for
+  a person (kept up to 10 minutes), then resumed with its processes as they were.
 - **Watching and taking over.** A browser run streams to the run's **Screen** tab through your own server, never
   through a vendor link. Take the controls, then hand them back. The agent can also stop and ask you to take over, for
   a login or a captcha.

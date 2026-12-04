@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RunDetail } from "./RunDetail";
 import { keptUntilOf, useRunScreen, type ScreenView } from "./RunScreen";
 import { messageFeatures, runFixture } from "@/fixtures";
-import { ClientError } from "@/lib/client";
+import { ClientError, createClient } from "@/lib/client";
 import type { Run, RunComputer, TimelineRow } from "@/lib/v2";
 
 // The run page's Screen tab, over GET /v2/runs/{id}/computer (owner session only, no-store): `off` (no browser, or it
@@ -983,7 +983,7 @@ describe("the Screen tab plays a finished run's recording", () => {
   const done = { ...f.run, status: "completed", state: "idle" } as Run;
   const rec = (path: string, finished = true) => ({ path, computer: "desk", seconds: 12.5, bytes: 4096, finished });
   const URL_OF = (path: string) => `/v2/runs/${RUN}/files/${path}`;
-  async function played(run: Run, read: () => Promise<RunComputer>, fileUrl: ((path: string) => string) | null = URL_OF) {
+  async function played(run: Run, read: () => Promise<RunComputer>, fileUrl: ((path: string) => string | undefined) | null = URL_OF) {
     const host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
     await act(async () => {
@@ -1075,6 +1075,16 @@ describe("the Screen tab plays a finished run's recording", () => {
     expect(p.video()).toBeNull();
     expect(p.panel.querySelector("iframe")).toBeTruthy();
     expect(p.panel.textContent).toContain("Recording");
+  });
+
+  it("a recording at a path the client refuses is neither played nor exported, and the rest of the page draws", async () => {
+    // The client's own fileUrl, as the run page is given it: a "." or ".." segment would climb out of the run's files, so
+    // such a path has no URL, and the recordings beside it still play and export.
+    const client = createClient({ fetch: (async () => new Response(null, { status: 204 })) as typeof fetch });
+    const p = await played(onDesktop([rec("../x.mp4"), rec("recordings/desk.mp4")]), closedDesktop, (path) => client.fileUrl(RUN, path));
+    expect(p.video()!.getAttribute("src")).toBe(URL_OF("recordings/desk.mp4"));
+    expect(p.exports().map((a) => [a.getAttribute("href"), a.textContent?.trim()])).toEqual([[`${URL_OF("recordings/desk.mp4")}?download=1`, "Export"]]);
+    expect(p.panel.innerHTML).not.toContain("x.mp4");
   });
 
   it("a finished run with no file route says its words, with no player", async () => {

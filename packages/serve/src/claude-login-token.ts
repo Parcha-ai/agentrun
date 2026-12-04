@@ -226,7 +226,7 @@ async function saveHeld(file: string, held: HeldPair, options: RenewLoginOptions
   // dropped only once a read shows the file gone or holding another pair.
   if (current === "unread") {
     heldPairs.set(file, held);
-    say({ claude_login: "renewed", saved: "no", reason: "file_unread" });
+    say({ claude_login: "renewed", saved: "no", reason: "file_unread", level: "error" });
     return "held";
   }
   // The file holds this very pair: another ask of this process saved it since this one took it from heldPairs. Saved,
@@ -247,14 +247,14 @@ async function saveHeld(file: string, held: HeldPair, options: RenewLoginOptions
   const lock = owned ? await owned() : "own";
   if (lock !== "own") {
     heldPairs.set(file, held);
-    say({ claude_login: "renewed", saved: "no", reason: lockWord(lock) });
+    say({ claude_login: "renewed", saved: "no", reason: lockWord(lock), ...lockLevel(lock) });
     return "held";
   }
   try {
     await replaceFile(file, JSON.stringify({ ...current.json, claudeAiOauth: { ...current.oauth, ...held.fields } }));
   } catch {
     heldPairs.set(file, held);
-    say({ claude_login: "renewed", saved: "no", reason: "held" });
+    say({ claude_login: "renewed", saved: "no", reason: "held", level: "error" });
     return "held";
   }
   forget();
@@ -278,7 +278,7 @@ async function saveHeldUnderLock(dir: string, file: string, held: HeldPair, opti
     try {
       locks = await takeRefreshLocks(dir, fs, updateMs);
     } catch {
-      say({ claude_login: "renewed", saved: "no", reason: "held" });
+      say({ claude_login: "renewed", saved: "no", reason: "held", level: "error" });
       return "held";
     }
     if (locks) {
@@ -405,6 +405,9 @@ type LockRead = "own" | "lost" | "unread";
 
 /** The log word for a lock not read as its holder's own. */
 const lockWord = (state: Exclude<LockRead, "own">): string => (state === "lost" ? "lock_lost" : "lock_unread");
+/** A lock read's level field (print.ts logLine): a lock another holder took is a race, no level; one whose read failed is a
+ *  file read of the server's own that failed, error. */
+const lockLevel = (state: Exclude<LockRead, "own">): Record<string, string> => (state === "lost" ? {} : { level: "error" });
 
 /** `path` read for the removal of a lock or mark this holder made: a read that fails for a reason other than the path
  *  being gone is made once more, so one transient failure never leaves it standing for the stale time; none when it is
@@ -635,10 +638,10 @@ async function renewUnderLock(dir: string, file: string, seen: string, refresh: 
           const after = await locks.owned();
           // Written back (or held) before the line is said: a log that throws never loses the pair the post rotated.
           const renewed = await writeBack(file, refresh, answer, options);
-          if (after !== "own") say({ claude_login: lockWord(after), at: "after_post" });
+          if (after !== "own") say({ claude_login: lockWord(after), at: "after_post", ...lockLevel(after) });
           return renewed;
         }
-        say({ claude_login: lockWord(before), at: "before_post" });
+        say({ claude_login: lockWord(before), at: "before_post", ...lockLevel(before) });
       } finally {
         await locks.release().catch(() => undefined);
       }
@@ -647,7 +650,7 @@ async function renewUnderLock(dir: string, file: string, seen: string, refresh: 
     const now = await credentialsRead(file, fs.readFile);
     if (typeof now === "string" || now.oauth.accessToken !== seen) return undefined;
     if (Date.now() > giveUp) {
-      say({ claude_login: "renew_failed", reason: "locked" });
+      say({ claude_login: "renew_failed", reason: "locked", level: "warn" });
       throw new Error("another holder kept the login's refresh lock");
     }
     await sleep(LOCK_POLL_MS);
@@ -674,7 +677,7 @@ async function postRefresh(oauth: Record<string, unknown>, refresh: string, opti
     // rejects as fetch's network error, a failed post like any other: nothing saved, the refresh token not taken as refused.
     response = await (options.fetch ?? globalThis.fetch)(loginRefresh.tokenUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(options.callMs ?? REFRESH_CALL_MS) });
   } catch (error) {
-    say({ claude_login: "renew_failed", reason: (error as Error)?.name === "TimeoutError" ? "timeout" : "network" });
+    say({ claude_login: "renew_failed", reason: (error as Error)?.name === "TimeoutError" ? "timeout" : "network", level: "warn" });
     throw new Error("the login's renewal request got no answer");
   }
   let parsed: unknown;
@@ -689,12 +692,12 @@ async function postRefresh(oauth: Record<string, unknown>, refresh: string, opti
     const code = typeof answer.error === "string" && /^[a-z_]{1,40}$/.test(answer.error) ? answer.error : undefined;
     // The CLI's own: a refresh token refused as invalid_grant is dead, and never sent again.
     if (code === "invalid_grant") dead.add(refresh);
-    say({ claude_login: "renew_refused", status: String(response.status), ...(code ? { error: code } : {}) });
+    say({ claude_login: "renew_refused", status: String(response.status), ...(code ? { error: code } : {}), level: "warn" });
     throw new Error(`the login's renewal was answered ${response.status}${code ? ` (${code})` : ""}`);
   }
   const { access_token: access, refresh_token: next, expires_in: expiresIn, refresh_token_expires_in: refreshExpiresIn, scope } = answer;
   if (typeof access !== "string" || access === "" || typeof expiresIn !== "number" || !(expiresIn > 0)) {
-    say({ claude_login: "renew_failed", reason: "answer" });
+    say({ claude_login: "renew_failed", reason: "answer", level: "warn" });
     throw new Error("the login's renewal answer held no token");
   }
   // Anthropic took the refresh token and answered another: the one posted is spent, and never posted again, whatever
