@@ -135,8 +135,9 @@ test("create with an Archil mount: the image's root helper mounts the folder wit
 	}
 	const nonces = vendor.named("run").map(([, , , opts]) => opts.env.AGENTRUN_EXIT_MARK);
 	assert.equal(new Set(nonces).size, nonces.length, "no nonce is used twice");
-	// Each shell's grace runs out. Every exec the create made had been let go of first, so what it started still runs.
-	await vendor.exits();
+	// Each shell's grace runs out. Every exec the create made had been let go of first, so what it started still runs. The
+	// bridge of the connection create checked stays open, kept for the first connect.
+	await vendor.exits(undefined, ({ kind }) => kind !== "stdio");
 	const exits = vendor.named("exit");
 	assert.ok(exits.length > 0);
 	for (const [, , proc, { attached }] of exits) {

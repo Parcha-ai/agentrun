@@ -135,8 +135,9 @@ function deferred() {
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
  * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["pause", id],
  * ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake host), spawned (the real processes it
- * started), machineOf(id), exits(ms) (a promise of every shell exit pending now, rejected after ms naming each shell
- * still open: its command's kind, its sandbox, whether it is attached and whether its process ended).
+ * started), machineOf(id), exits(ms, which) (a promise of every shell exit pending now, or those which(state) keeps,
+ * rejected after ms naming each shell still open; a shell's state is its command's kind, its sandbox, whether it is
+ * attached and whether its process ended).
  */
 export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
@@ -411,8 +412,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		/** Every call of a name, as recorded. */
 		named: (name) => calls.filter(([what]) => what === name),
 		/** Every shell exit pending now, settled: each process's grace run out. A shell that never exits fails it in words. */
-		exits: (ms = 20_000) => {
-			const now = [...pending];
+		exits: (ms = 20_000, which = () => true) => {
+			const now = [...pending].filter(([, state]) => which(state()));
 			let timer;
 			const late = new Promise((_, fail) => {
 				timer = setTimeout(() => {
