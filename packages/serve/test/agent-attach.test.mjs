@@ -175,17 +175,17 @@ test("the server's proxy refuses a bad handshake and a session host it does not 
   assert.equal(await ask(randomBytes(16).toString("base64")), "HTTP/1.1 404 Not Found", "a runner host outside the server's reach is never dialled");
 });
 
-test("the attach is not served in a workspace: a request that names one, or whose token must, is refused before the run is read", async (t) => {
+test("the attach is not served in a workspace, Codex's or pi's: a request that names one, or whose token must, is refused before the run is read", async (t) => {
   const [scoped, free] = [token(), token()];
   const before = process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI;
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
   t.after(() => (before === undefined ? delete process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI : (process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = before)));
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "scoped", token: scoped }, { id: "free", token: free }], workspaceTokens: ["scoped"] });
   const { port } = new URL(server.url);
-  const status = async (bearer, extra = []) => {
+  const status = async (bearer, extra = [], cli = "codex") => {
     const client = connect(Number(port), "127.0.0.1");
     await once(client, "connect");
-    client.write(["GET /v2/runs/run-none/attach/codex HTTP/1.1", `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+    client.write([`GET /v2/runs/run-none/attach/${cli} HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${bearer}`, ...extra, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
     let text = "";
     client.on("data", (chunk) => (text += chunk));
     await once(client, "close");
@@ -195,6 +195,11 @@ test("the attach is not served in a workspace: a request that names one, or whos
   assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "that token, naming one");
   assert.equal(await status(free, ["AgentRun-Workspace: org-1"]), "HTTP/1.1 403 Forbidden", "a free token naming one");
   assert.equal(await status(free), "HTTP/1.1 404 Not Found", "a free token naming none reaches the run's lookup (no such run)");
+  // pi's attach is the same route, refused the same way.
+  assert.equal(await status(scoped, [], "pi"), "HTTP/1.1 403 Forbidden", "pi: a token that must name a workspace, naming none");
+  assert.equal(await status(scoped, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: that token, naming one");
+  assert.equal(await status(free, ["AgentRun-Workspace: org-1"], "pi"), "HTTP/1.1 403 Forbidden", "pi: a free token naming one");
+  assert.equal(await status(free, [], "pi"), "HTTP/1.1 404 Not Found", "pi: a free token naming none reaches the run's lookup");
 });
 
 test("the session's policy admits the tools each request offers, a namespace's among them, and nothing it does not", () => {
