@@ -93,6 +93,9 @@ test("a create from a built image carries no env and no command (a warm pool ser
 		"held inside to this create's sha256, its argument",
 	);
 	assert.deepEqual(uploadsOf(fake, ref.id), [], "no upload");
+	// No install ran in a built image: ready makes init's home and socket folder (live 12-04: without them init could
+	// not enter /work, and no hello came).
+	assert.deepEqual(m.made, ["/work", "/run/agentrun"], "init's home and socket folder made by ready");
 	assert.equal(m.init?.user, "2510:2510", "init started by ready");
 	assert.deepEqual(ref.notes, ["session buses in /tmp closed to the computer's user: /tmp/dbus-Y8OW6E3FDx"], "ready closed the session buses before init");
 	for (const step of ["upload", "install", "init", "verify"]) assert.equal(marks.includes(step), false, `no ${step} mark: ${marks.join(", ")}`);

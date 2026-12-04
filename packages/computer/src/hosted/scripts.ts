@@ -295,12 +295,14 @@ const VERIFY_SCRIPT = [
 ].join("\n");
 
 /**
- * ready: a child's whole start from a baked image, one command: [r, r root-only paths, verify's five arguments, then
- * start's arguments]. The host's root-only paths made root's alone (when r is above 0), the daemon read back (verify),
- * then start (the session buses closed, then init), each as its own script does it, each step only once the one before
- * it passed: a daemon that reads another sha256 starts nothing. Each keeps its words (verify's `sha256` line, start's
- * `closed` lines and START_REFUSED). One command where the upload path runs boot after the upload: on a vendor whose
- * command is a round trip, each is time before the computer answers. A root-only path holds no space.
+ * ready: a child's whole start from a baked image, one command: [r, r root-only paths, init's home and socket folder,
+ * verify's five arguments, then start's arguments]. The host's root-only paths made root's alone (when r is above 0),
+ * the daemon read back (verify), init's home and socket folder made as install makes them (an image a vendor built
+ * from a Dockerfile holds neither: no install ran in it), then start (the session buses closed, then init), each step
+ * only once the one before it passed: a daemon that reads another sha256 starts and makes nothing. Each keeps its words
+ * (verify's `sha256` line, start's `closed` lines and START_REFUSED). One command where the upload path runs boot after
+ * the upload: on a vendor whose command is a round trip, each is time before the computer answers. A root-only path
+ * holds no space.
  */
 const READY_SCRIPT = [
 	"# agentrun-computer: ready",
@@ -309,8 +311,11 @@ const READY_SCRIPT = [
 	"set -f",
 	`[ -z "$r" ] || sh -c ${quote(ROOT_ONLY_SCRIPT)} sh $r || exit $?`,
 	"set +f",
+	'h=$1; s=$2; shift 2',
 	`sh -c ${quote(VERIFY_SCRIPT)} sh "$1" "$2" "$3" "$4" "$5" || exit $?`,
 	"shift 5",
+	ROOT,
+	'$p mkdir -p "$h" "$s" || { echo "making $h and $s failed"; exit 5; }',
 	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
 ].join("\n");
 
@@ -410,7 +415,7 @@ export function hostedCommands({
 		install: argvOf(INSTALL_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, ...atomicArgs, ...(workspace ? [WORKSPACE, user] : [])]),
 		verify: argvOf(VERIFY_SCRIPT, [DAEMON_IN_COMPUTER, sha256, nonce, ...folder]),
 		// A child has no entrypoint waiting on a marker: no nonce.
-		ready: argvOf(READY_SCRIPT, [String(rootOnly.length), ...rootOnly, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs]),
+		ready: argvOf(READY_SCRIPT, [String(rootOnly.length), ...rootOnly, WORK, SOCKET_DIR, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs]),
 		start: argvOf(START_SCRIPT, startArgs),
 		boot: argvOf(BOOT_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, "1", sha256, "", ...folder, ...startArgs]),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),

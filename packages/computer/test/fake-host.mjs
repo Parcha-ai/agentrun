@@ -693,9 +693,11 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "ready") {
-			// ready: [r, r root-only paths, verify's five, then start's]: each step only once the one before passed.
+			// ready: [r, r root-only paths, init's home and socket folder, verify's five, then start's]: each step only once
+			// the one before passed. The folders made are m.made.
 			const args = [...script.args];
 			const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
+			const folders = args.splice(0, 2);
 			const verify = args.splice(0, 5);
 			queueMicrotask(() => {
 				if (rootOnly.length > 0) {
@@ -708,6 +710,7 @@ export function fakeHost({
 				const said = verified(m, verify);
 				proc.out.push(said.out);
 				if (said.code !== 0) return proc.exit(said.code);
+				m.made = folders;
 				const [code, stderr] = startOn(m, proc, args);
 				proc.exit(code, stderr);
 			});
