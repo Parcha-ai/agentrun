@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, existsSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -185,7 +185,8 @@ test("threads: the mirror reads, as the runner, only regular files beneath Codex
 test("threads: on a host with no /proc/self/fd (macOS) a thread file is still read, and still only the one at its own path", async (t) => {
   const outside = scratch(t, "pane-own-runner");
   writeFileSync(join(outside, "secret.jsonl"), '{"runner":"secret"}\n');
-  const home = scratch(t, "pane-own-home");
+  // Its real path: a Mac's TMPDIR is under /var, a link to /private/var.
+  const home = realpathSync(scratch(t, "pane-own-home"));
   writeFileSync(join(home, "own.jsonl"), '{"own":1}\n');
   const noProc = (at) => ownGrowth(at, 0, false);
   assert.equal((await noProc(join(home, "own.jsonl")))?.toString("utf8"), '{"own":1}\n', "its own thread, read without /proc");

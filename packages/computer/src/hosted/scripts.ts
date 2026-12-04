@@ -18,12 +18,15 @@ const CAPS = ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"];
 /** Root for what follows: the command's own user when it is root, else passwordless sudo, which the install checked. */
 export const ROOT = 'p=; [ "$(id -u)" = 0 ] || p="sudo -n"';
 
+/** held()'s words when the daemon's path is not root's alone: missing, another owner's, or writable by another user. */
+export const NOT_HELD = "is not root's alone:";
+
 /** Whether the daemon at d is root's alone: the binary and every directory above it owned by root and writable by no
  *  group or other user (and so no symbolic link, no ACL). Else a user who could rename an entry on the path could put
  *  another binary there, which init and every bridge would run as root. Only root can change an owner or a mode, so a
  *  path that holds once holds until root changes it. Prints why it does not, and fails. `ls -ldn` is in BusyBox and
  *  coreutils alike; a trailing `.` (an SELinux label) is allowed, a `+` (an ACL) is not. */
-const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d is not root\'s alone: $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
+const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d ' + NOT_HELD + ' $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
 
 /** Installs the uploaded daemon root-owned and read-only to its user, makes its home and socket directory (init gives
  *  them to the daemon's user), and prints who installed it and the installed binary's sha256. As root, or through passwordless sudo; else
@@ -295,12 +298,14 @@ const VERIFY_SCRIPT = [
 ].join("\n");
 
 /**
- * ready: a child's whole start from a baked image, one command: [r, r root-only paths, verify's five arguments, then
- * start's arguments]. The host's root-only paths made root's alone (when r is above 0), the daemon read back (verify),
- * then start (the session buses closed, then init), each as its own script does it, each step only once the one before
- * it passed: a daemon that reads another sha256 starts nothing. Each keeps its words (verify's `sha256` line, start's
- * `closed` lines and START_REFUSED). One command where the upload path runs boot after the upload: on a vendor whose
- * command is a round trip, each is time before the computer answers. A root-only path holds no space.
+ * ready: a child's whole start from a baked image, one command: [r, r root-only paths, init's home and socket folder,
+ * verify's five arguments, then start's arguments]. The host's root-only paths made root's alone (when r is above 0),
+ * the daemon read back (verify), init's home and socket folder made as install makes them (an image a vendor built
+ * from a Dockerfile holds neither: no install ran in it), then start (the session buses closed, then init), each step
+ * only once the one before it passed: a daemon that reads another sha256 starts and makes nothing. Each keeps its words
+ * (verify's `sha256` line, start's `closed` lines and START_REFUSED). One command where the upload path runs boot after
+ * the upload: on a vendor whose command is a round trip, each is time before the computer answers. A root-only path
+ * holds no space.
  */
 const READY_SCRIPT = [
 	"# agentrun-computer: ready",
@@ -309,9 +314,33 @@ const READY_SCRIPT = [
 	"set -f",
 	`[ -z "$r" ] || sh -c ${quote(ROOT_ONLY_SCRIPT)} sh $r || exit $?`,
 	"set +f",
+	'h=$1; s=$2; shift 2',
 	`sh -c ${quote(VERIFY_SCRIPT)} sh "$1" "$2" "$3" "$4" "$5" || exit $?`,
 	"shift 5",
+	ROOT,
+	'$p mkdir -p "$h" "$s" || { echo "making $h and $s failed"; exit 5; }',
 	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
+].join("\n");
+
+/** What ready-stdio says on stderr once ready passed, before the bridge: init was started. */
+export const READY_DONE = "ready: the daemon read back and init started";
+
+/**
+ * ready-stdio: [d, r, then ready's arguments]. A host whose bridge carries ready (HostFacts.readyInBridge): ready, then
+ * the bridge (stdio's d and r), in one command, joined by && alone, so a ready that fails runs no bridge and the command
+ * exits with ready's code. Every word ready says goes to stderr, none to stdout, where the protocol's first frame is the
+ * first byte the client reads. Once ready passed it says READY_DONE (init was started: a bridge that then ends before
+ * hello is the bridge's, and is tried again as stdio alone, never ready twice), then waits, bounded, for init's socket,
+ * since stdio dials once and init has only just started.
+ */
+const READY_STDIO_SCRIPT = [
+	"# agentrun-computer: ready-stdio",
+	"d=$1; r=$2; shift 2",
+	ROOT,
+	`sh -c ${quote(READY_SCRIPT)} sh "$@" >&2 &&`,
+	`\techo "${READY_DONE}" >&2 &&`,
+	'\t{ i=0; until $p test -S "$r/computerd.sock" || [ "$i" -ge 100 ]; do sleep 0.05 2>/dev/null || sleep 1; i=$((i + 1)); done; } &&',
+	`\texec sh -c ${quote(STDIO_SCRIPT)} sh "$d" "$r"`,
 ].join("\n");
 
 /**
@@ -372,6 +401,8 @@ export interface HostedCommands {
 	verify: string[];
 	/** child, from a baked image: rootOnly, the daemon read back (verify, no marker), the session buses, then init: one command. */
 	ready: string[];
+	/** child, from a baked image, on a host whose bridge carries ready: ready && the bridge, ready's words on stderr. */
+	readyStdio: string[];
 }
 
 /**
@@ -406,11 +437,13 @@ export function hostedCommands({
 	const atomicArgs = atomic ? ["1", sha256, nonce] : workspace ? ["", "", ""] : [];
 	const folder = workspace ? [WORKSPACE, user] : ["", ""];
 	const startArgs = [String(sockets.length), ...sockets, INIT_LOG, ...argvOf(INIT_SCRIPT, init)];
+	// A child has no entrypoint waiting on a marker: no nonce.
+	const readyArgs = [String(rootOnly.length), ...rootOnly, WORK, SOCKET_DIR, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs];
 	return {
 		install: argvOf(INSTALL_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, ...atomicArgs, ...(workspace ? [WORKSPACE, user] : [])]),
 		verify: argvOf(VERIFY_SCRIPT, [DAEMON_IN_COMPUTER, sha256, nonce, ...folder]),
-		// A child has no entrypoint waiting on a marker: no nonce.
-		ready: argvOf(READY_SCRIPT, [String(rootOnly.length), ...rootOnly, DAEMON_IN_COMPUTER, sha256, "", ...folder, ...startArgs]),
+		ready: argvOf(READY_SCRIPT, readyArgs),
+		readyStdio: argvOf(READY_STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR, ...readyArgs]),
 		start: argvOf(START_SCRIPT, startArgs),
 		boot: argvOf(BOOT_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, "1", sha256, "", ...folder, ...startArgs]),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),
@@ -437,6 +470,21 @@ export function dialLaunch({ rootOnly = [], attach }: { rootOnly?: readonly stri
 		shellLine(hostedCommands().sockets),
 		`${attach === undefined ? "" : `AGENTRUN_ATTACH_URL=${quote(attach)} `}exec ${AGENTRUN_DIAL}`,
 	].join(" && ");
+}
+
+/** Where a built bake's image holds its entrypoint (bakedStart): beside the daemon, in the directory that is root's alone. */
+export const BAKED_START = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.lastIndexOf("/"))}/baked-start`;
+
+/**
+ * A built bake's entrypoint (MachineBake.build): it idles, and starts nothing. A machine of the image waits as it is,
+ * in the vendor's warm pool or not, with no env (a pool serves no create that has one), until a create runs ready in
+ * it: the daemon held root's alone and its sha256 compared with the create's, inside, before init starts (the same
+ * start as any baked image's). A sleep, exec'd, so the vendor's first process is the one that holds the machine up;
+ * 2147483647 s, not `infinity`, which BusyBox's sleep does not take. Its sha256 is a part of the bake's name, so
+ * another entrypoint is another image.
+ */
+export function bakedStart(): string {
+	return ["#!/bin/sh", "# agentrun-computer: baked-start", "exec sleep 2147483647"].join("\n");
 }
 
 export interface ChildCommandOptions {
@@ -520,25 +568,34 @@ export interface DaemonExpected {
 const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringify(value));
 
 /**
+ * daemonDrift's four reads from inside, sent together: its /proc/self/status, its network (with a gate, the gate's
+ * probe), its working directory and its binary, each bounded by timeoutMs and the signal from now. None tries an outside
+ * address. Started on their own, they may go with the bridge's hello (openBridge early), and daemonDrift reads them.
+ */
+export function daemonReads(client: ComputerConnection["client"], timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec) {
+	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
+	return Promise.all([
+		client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
+		gate !== undefined ? readNetworkGate(client, gate, timeoutMs, bounded()) : readOwnNetwork(client, timeoutMs, bounded()).then((read) => (read.ok ? ok({ drift: read.value, report: undefined as ProbeReport | undefined }) : read)),
+		client.call("files.stat", { path: "/proc/self/cwd" }, { signal: bounded() }),
+		client.call("files.stat", { path: "/proc/self/exe" }, { signal: bounded() }),
+	]);
+}
+
+/** daemonReads' answers, before daemonDrift holds them to what was declared. */
+export type DaemonReads = ReturnType<typeof daemonReads>;
+
+/**
  * What the daemon reports of itself, read back through it: hello, its credentials (no capability in any set,
  * no_new_privs, no groups, a seccomp filter), its network (its own loopback alone, from its /proc/self/net/dev), its
  * working directory and binary, the four sent together. Each read is bounded by timeoutMs and the caller's signal. `gate`: the network of a
  * computer just started, whatever it is, whose probe is the network gate too (isolation.ts readNetworkGate: no route
  * out, no resolver it can reach), its report the value's `probe`, so the first call never goes out before it passed.
  */
-export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec): Promise<Result<string[]> & { probe?: ProbeReport }> {
+export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec, reads?: DaemonReads): Promise<Result<string[]> & { probe?: ProbeReport }> {
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
-	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
-	// Every read is from inside, none tries an outside address: all four are sent together, and their answers are held to
-	// what was declared in this order, the first that failed answering for them all, as when they ran one by one.
-	const { client } = connection;
-	const [status, net, cwd, exe] = await Promise.all([
-		client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
-		gate !== undefined ? readNetworkGate(client, gate, timeoutMs, bounded()) : readOwnNetwork(client, timeoutMs, bounded()).then((read) => (read.ok ? ok({ drift: read.value, report: undefined }) : read)),
-		client.call("files.stat", { path: "/proc/self/cwd" }, { signal: bounded() }),
-		client.call("files.stat", { path: "/proc/self/exe" }, { signal: bounded() }),
-	]);
+	const [status, net, cwd, exe] = await (reads ?? daemonReads(connection.client, timeoutMs, signal, gate));
 	if (!status.ok) return fail(status.error.code === "aborted" && !signal?.aborted ? "timeout" : status.error.code, `reading the daemon's /proc/self/status: ${status.error.message}`);
 	const fields = new Map<string, string>();
 	for (const line of Buffer.from(status.value.data, "base64").toString("utf8").split("\n")) {

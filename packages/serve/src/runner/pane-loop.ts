@@ -18,7 +18,7 @@
 // The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
 // (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
-import { constants, existsSync } from "node:fs";
+import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -514,13 +514,17 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               wake?.();
             });
             while (!stopped && !deps.signal.aborted && sessionEnd === undefined) {
+              // One wait per tick: its abort listener goes with it, whether the timer, a wake or the abort ends it, so a
+              // long-lived pane holds one at a time.
               await new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, mirrorMs);
-                wake = () => {
+                const done = () => {
                   clearTimeout(timer);
+                  deps.signal.removeEventListener("abort", done);
                   resolve();
                 };
-                deps.signal.addEventListener("abort", wake, { once: true });
+                const timer = setTimeout(done, mirrorMs);
+                wake = done;
+                deps.signal.addEventListener("abort", done, { once: true });
               });
               await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its session files could not be mirrored: ${(error as Error)?.message ?? error}`));
               if (clock.unusedFor(Date.now()) >= idleMs) break;
@@ -655,14 +659,17 @@ const charStart = (bytes: Buffer): number => {
   return at;
 };
 
-/** Whether this host names an open handle's path (/proc/self/fd, Linux); macOS doesn't. */
-const PROC_FD = existsSync("/proc/self/fd");
+/** Whether a handle's path is checked through /proc/self/fd: everywhere but macOS, which has none. A Linux host without
+ *  /proc keeps this check, which then reads nothing. */
+const PROC_FD = process.platform !== "darwin";
 
 /** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
  *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. Where the
  *  host names a handle's path (`procFd`), that path must be `at`; elsewhere (macOS), `at` must be its own real path (no
  *  link above it) and the file there the handle's own, by device and inode: with no other name, a file a link led the
- *  open to elsewhere is never the one at `at`. */
+ *  open to elsewhere is never the one at `at`. The macOS check doesn't hold against a folder above `at` swapped for a
+ *  link while it reads (the open can go through the link while the checks after it see the real folder); it runs only on macOS,
+ *  where a pane has no jail. */
 export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Promise<Buffer | undefined> {
   const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
   if (!file) return undefined;

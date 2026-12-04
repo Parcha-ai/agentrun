@@ -640,8 +640,16 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   401, 403, 404, 409, 422, 500, 501, 524, 529, measured), and on the 9th failure in a row of one it does (408, 429, 502,
   503, 504). A gateway that can't be reached counts as the proxy's own 502. Each answer still reaches agy and is booked
   as it came, so a gateway timeout keeps its unknown cost. A turn answer starts the count again; a side call neither
-  counts nor resets it. The run's words carry the status, never the gateway's own. An error a gateway sends inside a
-  stream that began 200 still completes the run.
+  counts nor resets it. The run's words carry the status, never the gateway's own. A stream that began 200 and ends in
+  an error event fails the turn's request too: as the status it names when none of the model's words came before it,
+  and as one agy asks again whatever its code when some did (measured: agy retries those, its answer each try's words
+  and the error). Only a stream that ends clean starts the count again.
+- **A turn's request the proxy refuses fails the run**: a turn's request the proxy refuses before it is sent (a
+  provider-hosted tool, a provider-fetched part, a cache, a thinking level it does not send) ends the run with
+  `model_request_refused` in the refusal's words, with or without a gateway; agy would write the 400 or 403 up as its
+  answer. Only the session's own request: its key, from the agy process the peer check admits. Another process that
+  read the key, a side call's refusal, and one refused before its body is read (another model, such as the title's)
+  end nothing.
 - **Its own tools are never offered**: agy declares its own tools (`run_command`, `write_file`, `edit_file`,
   `invoke_subagent`, `swarm`, `run_workflow`, ...) beside AgentRun's. The proxy takes out every function declaration
   but AgentRun's, by the name agy gives them at that start (`mcp_<server>_<tool>`). With none of AgentRun's left, it
