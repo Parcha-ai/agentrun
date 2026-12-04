@@ -2470,7 +2470,6 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 			// close is the bridge's own, whose client answers its calls in its own words.
 			const ended = new AbortController();
 			const gone: ComputerError = { code: "gone", message: "the connection was closed" };
-			const goneSaid = new Promise<{ ok: false; error: ComputerError }>((settle) => ended.signal.addEventListener("abort", () => settle({ ok: false, error: gone }), { once: true }));
 			const release = () => {
 				if (mine) return mine;
 				const last = --leases === 0;
@@ -2481,7 +2480,16 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 				call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
 					if (ended.signal.aborted) return Promise.resolve({ ok: false, error: gone });
 					const signal = options?.signal ? AbortSignal.any([options.signal, ended.signal]) : ended.signal;
-					return Promise.race([connection.client.call(method, params, { ...options, signal }), goneSaid]);
+					// Each call listens for the lease's end only while it runs, so a finished call leaves nothing on the lease.
+					return new Promise((answer, fail) => {
+						const onEnd = () => answer({ ok: false, error: gone });
+						ended.signal.addEventListener("abort", onEnd, { once: true });
+						const done = () => ended.signal.removeEventListener("abort", onEnd);
+						connection.client.call(method, params, { ...options, signal }).then(
+							(result) => (done(), answer(result)),
+							(error: unknown) => (done(), fail(error)),
+						);
+					});
 				},
 				close() {
 					void release().catch(() => undefined);
