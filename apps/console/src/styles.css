@@ -70,7 +70,7 @@
   .trace-hatch { background-image: repeating-linear-gradient(135deg, transparent 0 3px, hsl(var(--card) / 0.6) 3px 5px); }
 }
 
-/* The workflow graph (src/lib/wfGraph.ts): who works colours a card's swatch, a
+/* The workflow graph (src/workflow-ui/lib/wfGraph.ts): who works colours a card's swatch, a
    run's state its box, and an item's cell. Decision providers: Jev pink, Parallel teal, OpenRouter indigo (tokens.css). Outside a layer: Tailwind keeps it whole. */
 svg.wf { display: block; max-width: 100%; height: auto; margin: 0 auto; font-family: "JetBrains Mono", monospace; }
 .wf .wire { fill: none; stroke: hsl(var(--border-strong) / 0.55); stroke-width: 1.5; }

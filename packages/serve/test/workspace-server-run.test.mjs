@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { ARCHIL_API_KEY_ROW, runFolder, runKey, serverRunWorkspace } from "../dist/workspace/index.js";
+import { ARCHIL_API_KEY_ROW, recordingsKey, runFolder, runKey, serverRecordingsWorkspace, serverRunWorkspace } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
 
@@ -119,4 +119,19 @@ test("Mode 2: an ARCHIL_API_KEY in the server's environment is the account key, 
   assert.equal(made.at(-1).key(), "fake-test-key");
   const unsaved = await mode2(t, { saveKey: false });
   assert.notEqual(await serverRunWorkspace(unsaved.store, "run-1", { ...unsaved.options, sealKey: undefined, env: { ARCHIL_API_KEY: "fake-test-key" } }), null, "no saved key and no seal key needed");
+});
+
+test("Mode 2: a run's recordings folder on its disk, beside its folder, read-only; none in Mode 1 or for an unknown run", async (t) => {
+  const { store, disk, made, options } = await mode2(t);
+  disk.files.set(`${recordingsKey("agent-1", "run-1")}/c1.mp4`, Buffer.from("video"));
+  const recordings = await serverRecordingsWorkspace(store, "run-1", options);
+  assert.equal(Buffer.from(await recordings.read("c1.mp4")).toString(), "video");
+  assert.deepEqual((await recordings.list("")).map((one) => one.name), ["c1.mp4"]);
+  assert.equal(made.at(-1).disk, DISK, "the agent's disk, as the run's folder is read");
+  await assert.rejects(recordings.write("c2.mp4", "x"), (error) => error.code === "REFUSED");
+  assert.deepEqual(await (await serverRecordingsWorkspace(store, "run-2", options)).list(""), [], "a run that kept none: an empty listing");
+  assert.equal(await serverRecordingsWorkspace(store, "run-404", options), null, "no such run");
+  const mode1 = await storeOn(t);
+  await queued(mode1.store, "run-1");
+  assert.equal(await serverRecordingsWorkspace(mode1.store, "run-1", { data: mode1.dir, sealKey: undefined }), null, "Mode 1: the folder on this machine is the one");
 });

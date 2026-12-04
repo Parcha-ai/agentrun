@@ -4,12 +4,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { route } from "../App";
 import { AgentEditor } from "./AgentEditor";
-import { ToolCard } from "./NodeDrawer";
+import { ToolCard } from "@/workflow-ui/components/NodeDrawer";
 import { RunBar } from "./RunBar";
 import { type Agent, type AgentFields, editBody } from "@/lib/agentForm";
 import { SERVED_AGENT } from "@/test/agent";
 import { ClientError } from "@/lib/client";
-import type { Effect } from "@/lib/runGraph";
+import type { Effect } from "@/workflow-ui/lib/runGraph";
 import { callNodeTools, toolBlockers, toolGates } from "@/lib/toolSettings";
 import { pick } from "@/test/picker";
 

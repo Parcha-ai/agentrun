@@ -31,6 +31,7 @@ import { openAccount } from "../email/account.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
+import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
@@ -56,6 +57,7 @@ import { childLearningOf } from "./child-learning.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
@@ -89,7 +91,9 @@ import { logLine } from "../print.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import { processesOf, procRows, type RunProcesses } from "./memory-pressure.js";
+import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -136,6 +140,9 @@ const commandGraceMs = (releaseBound: number, releaseMargin: number): number => 
 /** How long a run's process has to exit once its loop ended, at the least: a lost create's recovery under way in it ends
  *  first (run-child.ts), so its exit is given the release's bound when that is longer (LoopDeps.releaseBoundMs). */
 const EXIT_GRACE_MS = 5_000;
+
+/** How many times killBelow reads the tree again after a kill. */
+const KILL_BELOW_ROUNDS = 3;
 
 /** How this runner's runs are kept apart: each a process of its own, and with the helper each a uid of its own. */
 export type RunIsolation =
@@ -312,6 +319,10 @@ export class SlotHold {
     } finally {
       this.#kills.delete(reaping);
     }
+  }
+  /** Settled: the slot is going back, and nothing of it is this run's any more. */
+  get settled(): boolean {
+    return this.#settled;
   }
   async settle(): Promise<void> {
     this.#settled = true;
@@ -1107,6 +1118,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // install from before installs were shared too.
       await shareInstall(installDirOf(deps.data, harness));
     },
+    // The claim's own harness, whatever the process names: its image's install checked against its seal here, for this
+    // claim, with what the process walks again by stat (harness-look.ts).
+    harnessLook: async () => {
+      const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
+      return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim);
+    },
     computer: (ask: HeldComputerAsk) => projectCall(async () => {
       const made = await archilOf();
       const mode: 1 | 2 = made === undefined ? 1 : 2;
@@ -1120,7 +1137,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         store,
         {
           ...deps.computerDeps, mode, noExec, workspace, sealKey,
-          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
+          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
           // on the run's ledger in its process beside it (heldComputeLedgers).
@@ -1286,6 +1303,9 @@ export interface ChildLoopsOptions {
   readonly log: (line: string) => void;
   /** The program a run's process starts with (default this Node and dist/runner/run-child.js under dist/secrets.js). */
   readonly argv?: readonly string[];
+  /** The argv in front of it that makes a run's process (process isolation) its tree's subreaper (subreaper.ts); default
+   *  subreaperPrefix(), false for none. */
+  readonly subreaper?: readonly string[] | false;
   /** The runs' GenAI tracing: this runner's (otel/tracer.ts), from its OTEL_* env, by default. A run's process posts its
    *  trace's calls here (tracePosts) and exports nothing itself. A test gives its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
@@ -1364,11 +1384,27 @@ const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
  *  the runner (staysInRunner). */
 export function childLoops(options: ChildLoopsOptions): LoopFactory {
+  const given = options.isolation.kind === "uid" || options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
+  if (options.isolation.kind !== "uid" && options.subreaper !== false && process.platform === "linux" && given === undefined) {
+    options.log(`runner: no ${SUBREAPER_PERL} to make each run's process its tree's subreaper: a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
+  }
+  // The shim tried once here (subreaper.ts probeSubreaper): where the kernel refuses its prctl, every run under it would
+  // fail to start, so the runner says so once and starts its runs without it.
+  const reaper: Promise<readonly string[] | undefined> = given === undefined
+    ? Promise.resolve(undefined)
+    : probeSubreaper(given).then((probe) => {
+        if (probe.ok) return given;
+        options.log(`runner: ${given[0]} could not make a run's process its tree's subreaper (${probe.why}): runs start without it, and a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
+        return undefined;
+      });
   // Each slot locked on the data directory too: another runner on it whose range overlaps this one's never runs a run
   // on a slot this one holds.
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
   const here = resolveRunnerLoop(options.deps);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
+  // The image's installs checked against their seals now, off the claim path, so a first claim's look (held.ts
+  // harnessLook) reads only what changed since.
+  warmHarnessLooks(options.deps.env ?? process.env);
   return createDispatchLoop({
     // A run started while its agent's learning round was open reads its seed again first, here in its runner, before
     // its process reads its launch (learning-reseed.ts).
@@ -1383,7 +1419,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, options.log)("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
-      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login);
+      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login, reaper);
       return own;
     },
   });
@@ -1463,7 +1499,8 @@ export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: 
 }
 
 /** `login`: the Claude login this run's claim read (staysInRunner), the one its runner hands the run (ClaimReads). */
-export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined): Loop {
+/** `reaper`: the shim childLoops tried (probeSubreaper), else the one options name, untried. */
+export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined, reaper?: Promise<readonly string[] | undefined>): Loop {
   const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
   const log = (line: string) => options.log(cut(line));
@@ -1480,19 +1517,58 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   const up = new Promise<void>((resolve) => (ready = resolve));
   /** This run's hold on its slot (uid isolation), bound at its spawn and settled before the slot goes back. */
   let hold: SlotHold | undefined;
-  /** Kills the run's process and every process it started: its group (process isolation; a program that left the group
-   *  with setsid escapes it, a local install's limit), or every process of its own slot's uid while it holds the slot
-   *  (uid isolation: never a slot it gave back, which another run may hold). */
+  /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
+  let endedFor: string | undefined;
+  /** Kills the run's process and every process it started: under process isolation its group, and every process and
+   *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
+   *  the tools that CLI starts are in that CLI's group, and an orphan is the run's process's child, its subreaper), all
+   *  read before any is killed, so a tool whose parent dies first is still in a group the kill names. That is the end
+   *  for memory (endFor), with the run's process alive. At a run's own end what is under its process is killed first,
+   *  while it is alive (killBelow), and this once it has exited, for what its last moments left. Under uid isolation every process of its own slot's uid
+   *  while it holds the slot (never a slot it gave back, which another run may hold). */
   const kill = async (): Promise<void> => {
     if (isolation.kind === "uid") return hold?.kill();
     if (child?.pid === undefined) return;
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {}
+    const tree = processesOf({ root: child.pid }, procRows());
+    const groups = new Set([child.pid, ...tree.map((row) => row.pgid)].filter((group) => group > 1 && group !== process.pid));
+    for (const group of groups) {
+      try {
+        process.kill(-group, "SIGKILL");
+      } catch {}
+    }
+    for (const row of tree) {
+      try {
+        if (row.pid !== process.pid) process.kill(row.pid, "SIGKILL");
+      } catch {}
+    }
   };
-  /** Ends the run's process: its channel closed (its loop ended), a grace to exit, then everything it left killed and, on
-   *  a slot, the slot reaped. */
+  /** Kills every process under the run's process while it is alive (process isolation), it left alone: its tree's
+   *  subreaper (subreaper.ts), it holds the orphans of its tree, a daemon's among them, until it exits, and init holds them
+   *  after. Read again after each kill, a few times, for a process forked between the read and the kill. */
+  const killBelow = (): void => {
+    const proc = child;
+    const root = proc?.pid;
+    if (proc === undefined || root === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
+    for (let round = 0; round < KILL_BELOW_ROUNDS; round++) {
+      const below: ReturnType<typeof procRows> = processesOf({ root }, procRows()).filter((row) => row.pid !== root && row.pid !== process.pid);
+      if (below.length === 0) return;
+      for (const group of new Set<number>(below.map((row) => row.pgid))) {
+        if (group <= 1 || group === root || group === process.pid) continue;
+        try {
+          process.kill(-group, "SIGKILL");
+        } catch {}
+      }
+      for (const row of below) {
+        try {
+          process.kill(row.pid, "SIGKILL");
+        } catch {}
+      }
+    }
+  };
+  /** Ends the run's process: what it left under it killed while it is alive (killBelow), its channel closed (its loop
+   *  ended), a grace to exit, then everything left killed and, on a slot, the slot reaped. */
   const end = async (slot: number | undefined, tops: readonly string[]): Promise<boolean> => {
+    if (isolation.kind !== "uid") killBelow();
     let timer: NodeJS.Timeout | undefined;
     const grace = Math.max(EXIT_GRACE_MS, loopDeps.releaseBoundMs ?? releaseBoundMs());
     const gone = exited ? Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, grace)))]) : Promise.resolve();
@@ -1641,6 +1717,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           mark("runner.tracing", at);
           let extra: Record<string, string> = {};
           let argv = [...(options.argv ?? childArgv())];
+          // Process isolation: the run's process its tree's subreaper (subreaper.ts), so its orphans stay under it. Under
+          // uid isolation every process of the slot's uid is the run's already.
+          const shim = isolation.kind === "uid" ? undefined : reaper ? await reaper : options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
+          if (shim) argv = [...shim, ...argv];
           // A claim that resumes a run whose last runner ended before giving its folders back finds them its last slot's,
           // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
           // server's, then given to this slot.
@@ -1665,7 +1745,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           }
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
-          const env = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}) });
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}) });
+          // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
+          const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
           at = stepNow();
           child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
@@ -1770,6 +1852,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             return (await Promise.race([ended, died])) as LoopEnd;
           } catch (error) {
             if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
+            // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
+            if (endedFor !== undefined) throw new PlatformEnded(endedFor);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
             // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
             if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(cut(`the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`));
@@ -1824,6 +1908,18 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
+    },
+    // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
+    // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once
+    // it has exited.
+    processes(): RunProcesses | undefined {
+      if (isolation.kind === "uid") return hold !== undefined && !hold.settled ? { uid: slotId(hold.slot) } : undefined;
+      return child?.pid !== undefined && child.exitCode === null && child.signalCode === null ? { root: child.pid } : undefined;
+    },
+    async endFor(cause: string): Promise<void> {
+      if (endedFor !== undefined || !started) return;
+      endedFor = cause;
+      await kill();
     },
     closing(): void {
       // The close's cut of the release, to the run's process: a loop a person's stop already stops gets no shutdown stop.

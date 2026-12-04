@@ -1,5 +1,6 @@
 import { ClientError } from "./clientError";
 import type { Permission, SecretMeta } from "./v2";
+import { mcpCallTool } from "@/workflow-ui/lib/mcpTool";
 
 /** A tool as a remote MCP server lists it (`tools/list`, through the server's preview). */
 /** A tool as a server lists it; on a saved server's read, with its permission as this server applies it to an agent that
@@ -123,10 +124,7 @@ export type ComposioTools = { toolkit: string; no_auth: boolean; tools: { slug: 
 export const PREVIEW_SCOPE_NOTE = "These are the tools the server offers, not what this credential allows: a read-only token still sees its write tools. A call the credential can't make is refused by the server when a run makes it.";
 
 export const mcpGrant = (server: string, tool: string) => `mcp:${server}/${tool}`;
-export function grantOf(name: string): { server: string; tool: string } | null {
-  const m = /^mcp:([^/]+)\/(.+)$/.exec(name);
-  return m ? { server: m[1]!, tool: m[2]! } : null;
-}
+export const grantOf = mcpCallTool;
 
 /** Why the server refuses a grant of `tool` on `harness`, in its words, as its read of the saved server serves them
  *  (`grantable`, `reason` and `grant_problems`: packages/serve/src/mcp-servers-store.ts, the same checks as the save's
@@ -218,8 +216,8 @@ export function signInOf(query: string | undefined): { server: string; ok: boole
 }
 
 /** An MCP server's tool as a workflow's call node names it (`tool: "mcp:<server>/<tool>"`, the tool settings' key): its
- *  server and its tool, or null for any other tool. */
-export const mcpCallTool = grantOf;
+ *  server and its tool, or null for any other tool. The workflow views' parse (workflow-ui/), which a grant shares. */
+export { mcpCallTool };
 
 /** A row's MCP tool, `mcp:<server>/<tool>` (the name the server's rows carry), read `<server> · <tool>`; null for any other name. */
 export function mcpToolLabel(name: string): string | null {

@@ -73,10 +73,10 @@ export interface RunBookingOptions {
   /** The run's stop (a stop, a cancel, a lost claim): every waiter but an owed step leaves the line at it, admitted for
    *  nothing. */
   stopped?: AbortSignal;
-  /** Whether the run's cap tells charges apart by who charges for them now (a run with allowances): each request is then
-   *  asked with what each provider has charged (`spentByUsd`, by each runner.request's `charged_by`), and each step in
-   *  flight names its provider (InFlight.chargedBy: a paid call's `charged_by`, a model request's admission's). False
-   *  or absent: neither, as a run with no allowances is asked. */
+  /** Whether the run's cap tells charges apart by who charges for them now (a run with allowances, or with charges billed
+   *  off its model key): each request is then asked with what each provider has charged (`spentByUsd`, by each
+   *  runner.request's `charged_by`), and each step in flight names its provider (InFlight.chargedBy: a paid call's
+   *  `charged_by`, a model request's admission's). False or absent: neither, as a run with no allowances is asked. */
   charges?(): boolean;
   /** The provider whose money a model request drew, by the host of the deployment its gateway's response said served it
    *  (the runner.turn's `servedHost`): undefined for a host it does not name. A turn it names is booked to that provider,

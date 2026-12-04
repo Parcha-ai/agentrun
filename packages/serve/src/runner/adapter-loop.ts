@@ -3776,11 +3776,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             parkOn = callId;
           }
           else {
-            // An answer cut at the model's output limit is unfinished: the run fails, saying so, never ended (loop.ts cutOf,
-            // the direct loop's rule: the words are loop-contract's cutAtLimit). A cut at the model's own limit keeps that on
-            // its end (EndData.stop), so the run's read names it by the answer's stop, never by its words.
+            // An answer cut at the output the run's cap left it is unfinished for the cap: the run fails in the cap's words
+            // (loop.ts cutOf `cap`, cutWords), never ended. One the model's own output limit cut is the run's answer as it
+            // came: the run ends on it, its end keeping the cut (EndData.stop, the cut's output), so the run's read says so
+            // by the answer's stop, never by words (result.cut). Either is the last answer: one the run went on from is none.
             const answerCut = cutOf(settledEntries);
-            const cut = answerCut && cutWords(answerCut);
+            const cut = answerCut?.by === "cap" ? cutWords(answerCut) : undefined;
+            const limitCut = answerCut?.by === "limit" ? answerCut : undefined;
             // The rows the runner has not handed on yet (its next poll may be half a second away): handed on now, so a
             // message sent while the turn worked is one of the run's turns below, never refused by its end. Bounded: a
             // command that waits on this loop cannot hold its end.
@@ -3811,12 +3813,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // in the same session, never a second time (outputRetried reads the record, so a later claim does not ask
             // either), and not once the run is wrapping up at its cap (the room left is its answer's, and a retry that
             // could not fit would park the run for the retry's sake). The run's result then says why (output_error).
-            const miss = cut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(lastAnswerText(settledEntries), spec.outputSchema);
+            // A cut answer is not asked again: what a retry would ask for is the same long answer, which the limit would cut
+            // again. One that misses the schema is served with why (output_error) beside its cut.
+            const miss = cut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(lastAnswerText(settledEntries), spec.outputSchema);
             if (miss !== undefined && !(await wrapUp())) {
               turn = sendOutputRetry(miss);
               continue;
             }
-            data = cut ? { state: "failed", summary: cut, ...(answerCut?.by === "limit" ? { stop: OUTPUT_LIMIT } : {}) } : { state: "ended" };
+            data = cut ? { state: "failed", summary: cut } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : { state: "ended" };
           }
           break;
         }
@@ -3858,7 +3862,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // That end is kept before the step's first ask, so a claim that finds its turn open ends the run on it (jobEndKept).
         // Kept with its time: from then on every reader serves it, and the run's end is written at it (writeEnd `keptAt`).
         if (!lookingBack && !feedbackNow) keptAt = await keepJobEnd(harness, root, spec, data, failedWith);
-        const step = await endOfRunStep(claim, spec, data.state === "failed" ? "failed" : "completed", overCap, keptAt);
+        // A cut answer (OUTPUT_LIMIT) ends the run on an answer it did not finish: its learning reads it failed, as every
+        // route does, so it compiles nothing and counts toward no compile (learn/compile.ts completedRun).
+        const step = await endOfRunStep(claim, spec, data.state === "failed" || data.stop === OUTPUT_LIMIT ? "failed" : "completed", overCap, keptAt);
         // A stop or cancel the runner took during the step (one that raced the read refusing it, its row written while the
         // run still read as going on) cuts the look-back alone: the run ends on its job's end, the row taken by that end.
         // A step that runs always has its job's end kept (`keptAt`), so a stop there never ends the run stopped.
@@ -4618,7 +4624,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
     };
     try {
-      const [patch, read] = await Promise.all([patched(), cost]);
+      const [answered, read] = await Promise.all([patched(), cost]);
+      // A cut end's metrics keep its stop, which learning reads off the run's row (learn/compile.ts cutRun); metrics
+      // unknown (null) or absent are left as they are.
+      const metrics = answered.metrics;
+      const patch = data.stop === OUTPUT_LIMIT && metrics !== null && typeof metrics === "object" && !Array.isArray(metrics) ? { ...answered, metrics: { ...metrics, stop: OUTPUT_LIMIT } } : answered;
       return read ? { ...patch, ...read } : patch;
     } finally {
       bound.clearTimeout(timer);

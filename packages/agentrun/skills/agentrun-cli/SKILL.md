@@ -56,19 +56,21 @@ agentrun agents create --body @agent.json
 
 Ask the person before you create or change an agent. `agentrun server capabilities` lists the harnesses, models and tools this server has.
 
-### 2. Start a run with a spend cap and wait for it
+### 2. Start a run and wait for it
 
 ```sh
-agentrun runs start notes --max-cost-usd 5 --body '{"input": {"content": "Write notes.md with three facts about the Moon."}}' --wait > out.json
+agentrun runs start notes --body '{"input": {"content": "Write notes.md with three facts about the Moon."}}' --wait > out.json
 # exit 0 completed (result.final_answer); 1 failed or cancelled (error says why); 8 it waits on a person (recipe 3)
 ```
+
+Don't set `--max-cost-usd` (`max_cost_usd`) unless the person explicitly asks for a spending cap: a cap too small for the task pauses the run partway (recipe 5).
 
 `--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes.
 
 ### 3. Answer a run that asks
 
 ```sh
-agentrun runs start notes --max-cost-usd 5 --body '{"input": {"content": "Ask me which region to cover, then write region.md about it."}}' --wait > out.json
+agentrun runs start notes --body '{"input": {"content": "Ask me which region to cover, then write region.md about it."}}' --wait > out.json
 # exit 8: it waits on a person; out.json has pending.kind question and pending.question, what it asks
 ```
 
@@ -89,16 +91,16 @@ run=$(node -p 'require("./out.json").run_id')
 agentrun runs files "$run"
 agentrun runs read-file "$run" region.md
 agentrun runs get "$run" > out.json && node -p 'JSON.stringify(require("./out.json").cost)'
-# exit 0: files lists each path, read-file prints one file, cost.usd is what it spent and cap_usd its cap
+# exit 0: files lists each path, read-file prints one file, cost.usd is what it spent and cap_usd its cap, null when it has none
 ```
 
 `cost.usd` is null while the cost is unknown: never report it as $0. Tell the person the outcome and give them the run's `console_url`.
 
-### 5. Raise a cap or approve a call
+### 5. Raise a cap the person set, or approve a call
 
 A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json.
 
-A cap too small for the task stops the run before a request it cannot pay for. No request is sent that the cap cannot cover, a cache miss included:
+When the person set a cap, one too small for the task stops the run before a request it cannot pay for. No request is sent that the cap cannot cover, a cache miss included. Here, a $0.05 cap the person asked for:
 
 ```sh
 agentrun runs start notes --max-cost-usd 0.05 --body '{"input": {"content": "Write moon.md with everything known about the Moon."}}' --wait > out.json

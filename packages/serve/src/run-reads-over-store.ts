@@ -259,8 +259,6 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
     run: { id: runId, agent: facts.agentId, revision: facts.revision, status, paused: status === "paused", startedAt: facts.createdAt, endedAt: facts.endedAt },
     ended,
     workflow,
-    // No run directory now: the store and a context carry the journal the graph reads.
-    root: "",
     input: launch?.input ?? {},
     // Its usage row's cost in its own words (a bound with its exact part), for the graph's join; none before it ended or
     // before any request (nothing spent), unknown for a row that says nothing.

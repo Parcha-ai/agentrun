@@ -1226,8 +1226,9 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
  *  place. Through a gateway (AGENT_MODEL_BASE_URL), `prefer` when the gateway lists it as `harness` sends it there
  *  (gatewayUnserved), else it is not used and a warning says why. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
  *  or AGENT_MODEL_STRONG, else the default of a model key it holds), unless that is a gateway's own id with no provider,
- *  which no definition can name: then no model, and the agent runs on the server's default (a warning when the tier's
- *  model is not that default). No model either when the package names none or the server has none. */
+ *  which no definition can name: then no model, and the agent runs on its harness's default (hostModel with no tier:
+ *  AGENT_MODEL_PI for pi, AGENT_MODEL_CODEX for codex, else AGENT_MODEL), with a warning only when the tier's model is not that default. No model
+ *  either when the package names none or the server has none. */
 export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model"], harness: string): Promise<{ model?: string; warning?: string; refused?: { why: string; fix: string } }> {
   if (!model) return {};
   // Through a gateway, only the gateway knows what it serves: a preferred model it does not list is not picked, and the
@@ -1242,11 +1243,12 @@ export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model
   }
   const tier = MODEL_TIERS[model.tier]!;
   const id = hostModel(env, tier, harness);
-  // A gateway's own id (no provider) is no "provider/model-id" a definition can name: the agent is left to the server's
-  // default, which is the gateway's model, and a tier model other than the default is said. The warning says the one
-  // model the agent runs on, never the tier's when it is left out.
+  // A gateway's own id (no provider) is no "provider/model-id" a definition can name: the agent is left to the model an
+  // agent naming none runs on with this harness (its own default, else the server's), and a tier model other than that
+  // one is said. The warning says the one model the agent runs on, never the tier's when it is left out.
   const bare = Boolean(id && !MODEL_REF.test(id));
-  const runsOn = bare && id !== env.AGENT_MODEL ? `The ${model.tier} tier's model ${id} is this gateway's own id, which an agent's definition can't name, so the agent runs on this server's default model.`
+  const fallback = hostModel(env, "default", harness);
+  const runsOn = bare && id !== fallback ? `The template's ${model.tier} model, ${id}, can't be set on an agent here, so the agent runs on ${fallback ?? "this server's default model"}.`
     : skipped ? (bare || !id ? "The agent runs on this server's default model." : `The agent runs on this server's model for the ${model.tier} tier.`)
     : undefined;
   const warning = [skipped, runsOn, skipped ? "overrides.model picks another the gateway serves." : undefined].filter(Boolean).join(" ");

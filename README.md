@@ -325,8 +325,8 @@ step is never run again; a write a crash cut off mid-call is marked interrupted 
 
 - **Approvals.** Each tool is allowed, asks you first, or is denied. A call that asks waits on the run's page until you
   answer. "Never ask" lets an agent run unattended, and a deny set on the server still holds over it.
-- **Spend caps.** Give a run a cap and it pauses there instead of failing, and tells you the least it needs to go on.
-  A cost AgentRun can't price reads "unknown", never $0.
+- **Spend caps, when you want one.** Give a run a cap and it pauses there instead of failing, and tells you the least it
+  needs to go on. A cost AgentRun can't price reads "unknown", never $0.
 - **Questions.** An agent can stop and ask you, and the run waits until you answer.
 - **One console.** Each run has a live Timeline, its files and, for a browser, a screen you can take over.
 
@@ -477,7 +477,7 @@ flowchart LR
 ## From the terminal and from code
 
 `npx @parcha/agentrun` is also the server's CLI. Run these in a second terminal while the server is up; the CLI finds
-it and its token by itself. The script makes an agent, starts a run capped at $1, lets the agent ask you a question,
+it and its token by itself. The script makes an agent, starts a run, lets the agent ask you a question,
 answers it, and reads the file the agent wrote. With Docker on, the first run waits for the sandbox image.
 
 ```sh
@@ -489,8 +489,8 @@ cat > agent.json <<'EOF'
 EOF
 npx @parcha/agentrun agents create --body @agent.json
 
-# 2. Start a capped run and wait. It stops to ask you which region (exit code 8: it waits on you).
-npx @parcha/agentrun runs start notes --max-cost-usd 1 --wait \
+# 2. Start a run and wait. It stops to ask you which region (exit code 8: it waits on you).
+npx @parcha/agentrun runs start notes --wait \
   --body '{"input": {"content": "Ask me which region to cover, then write region.md about it."}}' > out.json
 
 # 3. Answer, wait for it to finish, and read what it wrote.
@@ -520,7 +520,7 @@ export AGENTRUN_API_KEY=$(cat ~/.agentrun/.token)
 import { AgentRun } from "@parcha/agentrun-client";
 
 const client = new AgentRun(); // AGENTRUN_BASE_URL and AGENTRUN_API_KEY
-const started = await client.runs.start("notes", { input: { content: "Ask me which region to cover, then write region.md about it." }, max_cost_usd: 1 });
+const started = await client.runs.start("notes", { input: { content: "Ask me which region to cover, then write region.md about it." } });
 let run = await client.runs.wait(started.run_id);
 if (run.pending?.kind === "question") await client.runs.message(run.run_id, { content: "Europe" });
 run = await client.runs.wait(run.run_id);

@@ -3233,8 +3233,7 @@ export const COMMANDS = [
       },
       "input": {
         "content": "Research https://stripe.com and write the brief."
-      },
-      "max_cost_usd": 1
+      }
     },
     "raw": false,
     "summary": "Start a run of an agent another system owns, given inline"
@@ -3919,8 +3918,7 @@ export const COMMANDS = [
     "example": {
       "input": {
         "content": "Research https://stripe.com and write the brief."
-      },
-      "max_cost_usd": 1
+      }
     },
     "raw": false,
     "summary": "Start a run"
