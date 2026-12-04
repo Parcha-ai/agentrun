@@ -830,7 +830,7 @@
     "booked": [],
     "text": "{\"ok\":false,\"url\":\"http://public.example/\",\"status\":0,\"title\":\"\",\"text\":\"\",\"links\":[],\"error\":\"no provider in the order read the page, and it holds no direct fetch\",\"via\":\"none\",\"parallel\":\"the cap does not hold Parallel's extract\"}\nParallel gave no page (the cap does not hold Parallel's extract); no provider after it read the page."
   },
-  "exa search, booked at its reported cost": {
+  "exa search, list price, a lower cost reported": {
     "receipt": {
       "op": "search",
       "asked": "widgets delaware",
@@ -915,7 +915,7 @@
     "booked": null,
     "text": "{\"provider\":\"exa\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\",\"published\":\"2025-01-02\"},{\"url\":\"https://news.example/2\",\"title\":\"Widgets news\",\"snippet\":\"Widgets moved.\"}]}\nCite the URL of each result you rely on."
   },
-  "exa search, reported cost, settle failed": {
+  "exa search, list price, a lower cost reported, settle failed": {
     "receipt": {
       "op": "search",
       "asked": "widgets delaware",
@@ -961,7 +961,7 @@
     ],
     "text": "{\"provider\":\"exa\",\"objective\":\"widgets delaware\",\"queries\":[\"widgets delaware\"],\"results\":[{\"url\":\"https://registry.example/1\",\"title\":\"Widgets, Inc.\",\"snippet\":\"Registered in Delaware.\",\"published\":\"2025-01-02\"},{\"url\":\"https://news.example/2\",\"title\":\"Widgets news\",\"snippet\":\"Widgets moved.\"}]}\nCite the URL of each result you rely on."
   },
-  "exa search, cost past its hold": {
+  "exa search, list price, a cost past it reported": {
     "receipt": {
       "op": "search",
       "asked": "widgets delaware",
@@ -1289,7 +1289,7 @@
     ],
     "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
   },
-  "firecrawl fetch, held at less": {
+  "firecrawl fetch, held above its fee": {
     "receipt": {
       "op": "fetch",
       "asked": "http://public.example/",
@@ -1331,7 +1331,7 @@
     ],
     "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
   },
-  "firecrawl fetch, held at less, settle failed": {
+  "firecrawl fetch, held above its fee, settle failed": {
     "receipt": {
       "op": "fetch",
       "asked": "http://public.example/",
@@ -1368,6 +1368,90 @@
         "name": "Firecrawl's scrape",
         "by": "firecrawl",
         "hold": 1,
+        "settled": "failed"
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, held at less": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.00297,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.00297,
+            "basis": "Firecrawl reported 3 credits (hold 50 credits), at the key's plan price"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0.05,
+        "settled": 0.00297
+      }
+    ],
+    "text": "{\"ok\":true,\"url\":\"http://public.example/\",\"status\":200,\"title\":\"T\",\"text\":\"Page text.\",\"chars\":10,\"links\":[],\"via\":\"firecrawl\"}"
+  },
+  "firecrawl fetch, held at less, settle failed": {
+    "receipt": {
+      "op": "fetch",
+      "asked": "http://public.example/",
+      "provider": "firecrawl",
+      "tries": [
+        {
+          "provider": "firecrawl",
+          "outcome": "ok"
+        }
+      ],
+      "classifier": "off",
+      "wall": {
+        "verdict": "unjudged"
+      },
+      "injection": "unjudged",
+      "out": {
+        "bytes": 127,
+        "chars": 127
+      },
+      "cost": {
+        "usd": 0.05,
+        "lines": [
+          {
+            "name": "Firecrawl's scrape",
+            "by": "firecrawl",
+            "usd": 0.05,
+            "basis": "Firecrawl's most for a scrape: 200 credits at the key's plan price, held at the $0.05 the cap had left; its settle failed, so the hold stands (Firecrawl reported 3 credits (hold 50 credits), at the key's plan price)"
+          }
+        ]
+      }
+    },
+    "booked": [
+      {
+        "name": "Firecrawl's scrape",
+        "by": "firecrawl",
+        "hold": 0.05,
         "settled": "failed"
       }
     ],

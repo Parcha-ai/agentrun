@@ -46,6 +46,17 @@ const CREDIT = 0.00099;
 const firecrawlPage = (creditsUsed) => json({ success: true, data: { markdown: "Page text.", metadata: { title: "T", sourceURL: PUBLIC, url: PUBLIC, statusCode: 200, ...(creditsUsed === undefined ? {} : { creditsUsed }) } } });
 const firecrawlWeb = (send, pay, extra = {}) => createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl"] }, keys: { firecrawl: "fc-key-canary-6d2b" }, send: { firecrawl: send }, guard: guardOf(), now: () => START, ...(pay ? { pay } : {}), ...extra });
 
+/** One call under a cap that holds `usd` for a fee with a least (Firecrawl's scrape) and the price for any other. The
+ *  case throws unless there was exactly one such fee and the hold was on `side` of it: "below" is a hold the call fits
+ *  its request to, "above" one it does not. */
+async function heldAgainst(usd, side, options, call) {
+  const fees = [];
+  const cap = capOf({ ...options, heldOf: (fee) => (fee.least ? (fees.push(fee.usd), usd) : undefined) });
+  const out = await outcome(cap, call(cap));
+  if (fees.length !== 1 || !(side === "below" ? usd < fees[0] : usd > fees[0])) throw new Error(`a hold of $${usd} is not ${side} the fee: fees with a least ${JSON.stringify(fees)}`);
+  return out;
+}
+
 /** A decision provider whose every request throws an error with `code`. */
 const failingDecider = (code) => deciderFrom({ id: "fake", needs: [], decide: async () => { throw Object.assign(new Error(`decide failed: ${code}`), { code }); } }, { price: { requestUsd: 0.0002 } });
 
@@ -97,21 +108,25 @@ export const CASES = {
   "parallel fetch, settle failed": (cap = capOf({ settleFails: () => true })) => outcome(cap, fetch(fakeWeb({ pay: cap.pay }))),
   "parallel fetch, 502": (cap = capOf()) => outcome(cap, fetch(fakeWeb({ pay: cap.pay, order: PARALLEL_ONLY, send: { parallel: parallelWith("/v1/extract", status(502)) } }))),
   "parallel fetch, refused by the cap": (cap = capOf({ refuses: () => true })) => outcome(cap, fetch(fakeWeb({ pay: cap.pay, order: PARALLEL_ONLY }))),
-  // Exa reports what a request cost: booked at it, its settle failing, a 4xx, a cost past the hold.
-  "exa search, booked at its reported cost": (cap = capOf()) => outcome(cap, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS, costDollars: { total: 0.004 } })), cap.pay))),
+  // Exa's client reads no cost from an answer: whatever costDollars says, below its list price or past it, the line and
+  // the booking stay at list price. A 4xx, a 5xx.
+  "exa search, list price, a lower cost reported": (cap = capOf()) => outcome(cap, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS, costDollars: { total: 0.004 } })), cap.pay))),
   "exa search, unmetered": () => outcome(null, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS, costDollars: { total: 0.004 } }))))),
-  "exa search, reported cost, settle failed": (cap = capOf({ settleFails: () => true })) => outcome(cap, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS, costDollars: { total: 0.004 } })), cap.pay))),
-  "exa search, cost past its hold": (cap = capOf()) => outcome(cap, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS, costDollars: { total: 9 } })), cap.pay))),
+  "exa search, list price, a lower cost reported, settle failed": (cap = capOf({ settleFails: () => true })) => outcome(cap, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS, costDollars: { total: 0.004 } })), cap.pay))),
+  "exa search, list price, a cost past it reported": (cap = capOf()) => outcome(cap, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS, costDollars: { total: 9 } })), cap.pay))),
   "exa search, no cost reported": (cap = capOf()) => outcome(cap, search(exaWeb(exaSend(() => json({ requestId: "r1", results: EXA_HITS })), cap.pay))),
   "exa search, 400": (cap = capOf()) => outcome(cap, search(exaWeb(exaSend(() => json({ error: "bad", tag: "INVALID_REQUEST_BODY" }, 400)), cap.pay))),
   "exa search, 500": (cap = capOf()) => outcome(cap, search(exaWeb(exaSend(() => json({ error: "down" }, 500)), cap.pay))),
   "exa fetch, booked": (cap = capOf()) => outcome(cap, fetch(exaWeb(exaSend(() => json({ requestId: "r2", results: [{ id: PUBLIC, url: PUBLIC, title: "Read by Exa", text: "The page." }], statuses: [{ id: PUBLIC, status: "success", source: "cached" }], costDollars: { total: 0.001 } })), cap.pay))),
   "exa fetch, never left, settle failed": (cap = capOf({ settleFails: () => true })) => outcome(cap, fetch(exaWeb(exaSend(throws("ENOTFOUND")), cap.pay))),
-  // Firecrawl's scrape has a least: held at less than its price, then charged the credits it reported within that hold.
+  // Firecrawl's scrape ($0.198, 200 credits) has a least: a hold below it is fitted to (the request asks for no more
+  // credits than the hold buys), a hold above it is not; either way it is charged the credits it reported.
   "firecrawl fetch, booked": (cap = capOf()) => outcome(cap, fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
-  "firecrawl fetch, held at less": (cap = capOf({ heldOf: (fee) => (fee.least ? 1 : undefined) })) => outcome(cap, fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
-  "firecrawl fetch, held at less, settle failed": (cap = capOf({ heldOf: (fee) => (fee.least ? 1 : undefined), settleFails: () => true })) => outcome(cap, fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
-  "firecrawl fetch, held at less, no credits reported": (cap = capOf({ heldOf: (fee) => (fee.least ? 0.1 : undefined) })) => outcome(cap, fetch(firecrawlWeb(exaSend(() => firecrawlPage()), cap.pay))),
+  "firecrawl fetch, held above its fee": () => heldAgainst(1, "above", {}, (cap) => fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
+  "firecrawl fetch, held above its fee, settle failed": () => heldAgainst(1, "above", { settleFails: () => true }, (cap) => fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
+  "firecrawl fetch, held at less": () => heldAgainst(0.05, "below", {}, (cap) => fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
+  "firecrawl fetch, held at less, settle failed": () => heldAgainst(0.05, "below", { settleFails: () => true }, (cap) => fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
+  "firecrawl fetch, held at less, no credits reported": () => heldAgainst(0.1, "below", {}, (cap) => fetch(firecrawlWeb(exaSend(() => firecrawlPage()), cap.pay))),
   "firecrawl fetch, a hold that buys none": (cap = capOf({ heldOf: (fee) => (fee.least ? 0 : undefined) })) => outcome(cap, fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
   "firecrawl fetch, a hold that buys none, settle failed": (cap = capOf({ heldOf: (fee) => (fee.least ? 0 : undefined), settleFails: () => true })) => outcome(cap, fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay))),
   "firecrawl fetch, owner paid": (cap = capOf()) => outcome(cap, fetch(firecrawlWeb(exaSend(() => firecrawlPage(3)), cap.pay, { ownerPaid: ["firecrawl"] }))),
