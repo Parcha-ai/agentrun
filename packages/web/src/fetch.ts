@@ -69,6 +69,10 @@ export function hostOf(url: unknown): string | undefined {
 /** What a failed admission says on the page. */
 const ADMIT_FAILED = "web_fetch could not check its limit on new pages from this host, so it did not fetch the page; try again";
 
+/** What a page says that the direct fetch reached on a host never admitted: its guard followed a redirect without asking
+ *  beforeRedirect, which @parcha/pi-browser's publicFetch asks from 0.1.0-beta.118 (the peer this package names). */
+const ADMIT_SKIPPED = "refused: the public-host guard followed a redirect to a host this run's limit on new pages was never checked for, because its fetch ignores beforeRedirect; use @parcha/pi-browser 0.1.0-beta.118 or later";
+
 /** How long a read waits for its admission (Admit) by default: a count its process or its runner keeps, and at most one
  *  read of the host's robots.txt under a shorter bound of its own. Past it the read is refused as one whose admission
  *  failed. A read is shared by the calls for its page (Pages),
@@ -102,8 +106,10 @@ async function refusedBy(admit: Admit | undefined, url: unknown, ms: number): Pr
  *  redirect within a host admitted already is not asked about again. Refused, it throws the guard's kind of refusal
  *  (isRefused) in the admission's words: the fetch stops there, the target unsent, and the page says them as a read of
  *  that host refused at its start does. `refusal()` is that refusal, typed for the receipt. `before`, a beforeRedirect the
- *  read was given, is asked first. */
-function redirectsAdmitted(admit: Admit, admitMs: number, url: unknown, before: GuardOptions["beforeRedirect"]): { ask(target: string): Promise<void>; refusal(): Failure | undefined } {
+ *  read was given, is asked first. `skipped(end)` is the refusal of a page the fetch ended at on a host never admitted
+ *  (ADMIT_SKIPPED): a guard whose fetch ignores beforeRedirect followed a redirect without asking, so its page is not
+ *  read out, as one whose admission refused it would not be. */
+function redirectsAdmitted(admit: Admit, admitMs: number, url: unknown, before: GuardOptions["beforeRedirect"]): { ask(target: string): Promise<void>; refusal(): Failure | undefined; skipped(end: unknown): Failure | undefined } {
   const admitted = new Set([hostOf(url)]);
   let refused: string | undefined;
   return {
@@ -116,6 +122,10 @@ function redirectsAdmitted(admit: Admit, admitMs: number, url: unknown, before: 
       admitted.add(host);
     },
     refusal: () => (refused === undefined ? undefined : failure("refused", "ADMIT", refused)),
+    skipped(end) {
+      const host = hostOf(end);
+      return host === undefined || admitted.has(host) ? undefined : failure("refused", "ADMIT_SKIPPED", ADMIT_SKIPPED);
+    },
   };
 }
 
@@ -167,6 +177,13 @@ async function readOnce(url: unknown, { readers, order, guard, checkMs, options,
       const redirects = admit ? redirectsAdmitted(admit, admitMs, url, options.beforeRedirect) : undefined;
       // Its failure, typed, is the receipt's, never the page's: a redirect the admission refused, typed as that refusal.
       const { failure: given, ...read } = (await reader.read(url, redirects ? { ...options, beforeRedirect: redirects.ask } : options)) as (Read | Unread) & { failure?: Failure };
+      // A page read on a host never admitted (a guard that ignores beforeRedirect) is refused, unread: it fails closed.
+      const skipped = read.ok ? redirects?.skipped(read.url) : undefined;
+      if (skipped) {
+        for (const miss of logged) log?.(miss.event, { said: miss.said, direct: "failed" });
+        tries.push({ provider: id, outcome: "error", error: skipped.message, failure: skipped });
+        return { ok: false, url: askedUrl(url), status: 0, title: "", text: "", links: [], refused: skipped.message, via: id, ...said };
+      }
       const failure = (read.ok ? undefined : redirects?.refusal()) ?? given;
       // Why a provider ahead gave no page is logged as well as said, never with the URL.
       for (const miss of logged) log?.(miss.event, { said: miss.said, direct: read.ok ? "read" : "failed" });

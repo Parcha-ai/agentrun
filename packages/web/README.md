@@ -86,7 +86,7 @@ Every call returns its `answer` (what the model reads) and a `receipt` (what hap
 - A spending cap: `pay(fee, send)` sends a request when its fee fits and throws `PaidRefused` when it does not.
 - A per-host budget or robots.txt check: `admit(host, url)` returns words to refuse a read. A redirect to another
   host is admitted before it is followed, so the guard's fetch must honour `beforeRedirect`, as pi-browser's does from
-  0.1.0-beta.118.
+  0.1.0-beta.118. With a guard that ignores it, a page the fetch ends on at a host never admitted is refused, unread.
 - The page guard (`pageGuard: true`) asks the decider whether a fetched page is a wall or holds instructions aimed
   at an AI reader, and warns the model. It never drops the page.
 - The tools' descriptions and JSON Schemas for a model: `WEB_SEARCH_DESCRIPTION`, `WEB_SEARCH_PARAMETERS`,
