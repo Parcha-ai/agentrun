@@ -4834,12 +4834,11 @@ export const COMMANDS = [
         "agent_id": "due-diligence",
         "input": {
           "content": "Research https://stripe.com again and say what changed this week."
-        },
-        "max_cost_usd": 1
+        }
       }
     },
     "raw": false,
-    "summary": "Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run"
+    "summary": "Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run"
   },
   {
     "command": [
@@ -4954,7 +4953,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The triggers: schedules and signed webhooks that start an agent's capped runs or message a run"
+    "summary": "The triggers: schedules and signed webhooks that start an agent's runs or message a run"
   },
   {
     "command": [

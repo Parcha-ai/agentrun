@@ -1332,7 +1332,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** /settings/slack: one Slack incoming-webhook URL each of `events` is posted to as a readable message (slack.ts); the
        *  URL kept sealed, never shown. */
       slack: { routes: true, events: [...SLACK_EVENTS], at_rest: "sealed" },
-      /** /triggers: what starts an agent's capped runs with no caller (triggers.ts). */
+      /** /triggers: what starts an agent's runs with no caller (triggers.ts). */
       /** A backend SDK run's start (sdk/runs.ts): the fields it takes, and the most seconds it stays open. */
       sdk_runs: { started_at: true, title: true, labels: true, max_open_s: SDK_MAX_OPEN_MS / 1000 },
       triggers: { routes: true, sources: [...SOURCE_KINDS], targets: [...TARGET_KINDS], min_every_s: MIN_EVERY_S, history_kept: HISTORY_KEPT, catchup_window_s: CATCHUP_WINDOW_S, failures_to_pause: FAILURES_TO_PAUSE, webhook: { signing: "standard-webhooks/v1", signatures: [...SCHEME_NAMES], tolerance_s: HOOK_TOLERANCE_S, max_body_bytes: webhook.push!.maxBodyBytes, payload_kept_bytes: PAYLOAD_KEPT_BYTES, at_rest: "sealed" } },
@@ -3152,7 +3152,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // TODO(switch): rebuild the webhook catch-up over the store's run rows (listRuns + the run view's status) so an end a
   // stopped server never delivered is queued at the next start; deferred (webhooks stay until route-1's triggers8 merges).
 
-  // Schedules: each firing starts its run as POST /agents/{id}/runs does, capped, under the firing's key (triggers.ts).
+  // Schedules: each firing starts its run as POST /agents/{id}/runs does, under the firing's key (triggers.ts).
   // Firings an earlier server left due are driven again now, beside the recovery above.
   // Connect GitHub: the server's one GitHub App, in the store's trigger_settings (adapter github, scope server), where the
   // runner reads it per claim (runner/github-app.ts).
@@ -5320,7 +5320,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run of `entry`'s agent from a create's body, checked as POST /agents/{id}/runs checks it: that route's, and a
    *  trigger's firing's, which names itself as the run's `trigger`. Under `origin`, a key that already started a run
    *  gets that run (the agent store's run_origins). */
-  /** `capped`: the run must have a cap (a trigger's), its own or else its agent's default. */
   /** `from`: who the run's first message is from when the person did not write it (a trigger's firing). */
   async function startRunOf(entry: AgentEntry, body: Json, options: StartOptions = {}): Promise<RunRow> {
     // Every check the old start made, in the same order and words, now lives in the run write half (runs-over-store.startRun,

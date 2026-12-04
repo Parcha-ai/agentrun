@@ -1,7 +1,7 @@
 // Triggers: what starts a run with no caller. A trigger is a source (one of the registry's adapters,
 // trigger-adapters.ts: a schedule on a clock, a signed webhook pushed to the server) and a target (a run of an agent,
-// always capped, or a message to one run). They live in the store (store.triggers): each trigger a row, and its firings
-// rows of their own, so a burst of firings for one trigger writes that trigger's rows only. Every change is one store
+// under its own or its agent's cap when it has one, or a message to one run). They live in the store (store.triggers):
+// each trigger a row, and its firings rows of their own, so a burst of firings for one trigger writes that trigger's rows only. Every change is one store
 // transaction.
 // A firing starts exactly once. Its key is fixed by what it fires for: the trigger and its nominal time (a schedule), or
 // the trigger and the caller's Idempotency-Key (run now) or the sender's id (a webhook). A key already recorded is not

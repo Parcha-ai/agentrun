@@ -389,15 +389,17 @@ describe("a new schedule", () => {
     await t.click(/^Create schedule$/);
     expect(t.issue("target.max_cost_usd")).toBe(message);
   });
-  it("says a missing cap under its field and sends nothing", async () => {
+  it("needs no cap: with the field empty and no agent default, the schedule is sent with none", async () => {
     const { v2, calls } = server();
     const t = await open(v2, { trigger: null });
     await t.set("cron", "30 1 * * *");
     await t.set("agent", "triage");
     await t.set("content", "Triage.");
     await t.click(/^Create schedule$/);
-    expect(t.issue("target.max_cost_usd")).toBe("A cost cap is needed: every run a schedule starts is capped.");
-    expect(calls.filter((c) => c.method === "POST")).toEqual([]);
+    expect(t.issue("target.max_cost_usd")).toBeNull();
+    const [made] = calls.filter((c) => c.method === "POST");
+    expect(made, JSON.stringify(calls)).toBeDefined();
+    expect((made!.body as { target: Record<string, unknown> }).target.max_cost_usd).toBeUndefined();
   });
   it("says a one time already passed in words on the time field, and clears it once a time ahead is picked (#2248)", async () => {
     const message = "Pick a time in the future: 2026-11-09T09:30:00Z has already passed.";
@@ -732,10 +734,10 @@ describe("every create form's run target", () => {
   // The agent, what each run is asked and (with no default cap on the agent) the cap are required on every form: the
   // email form marks them as the schedule, webhook and feed forms do.
   for (const kind of ["schedule", "webhook", "feed", "email"] as const) {
-    it(`the ${kind} form marks its agent, what each run is asked and its cap required`, async () => {
+    it(`the ${kind} form marks its agent and what each run is asked required, and its cap optional`, async () => {
       const t = await open(server().v2, { trigger: null, kind });
       const labels = [...t.host.querySelectorAll("label")].map((l) => l.textContent ?? "").filter((x) => /^(Agent|Each run is asked|Cost cap)/.test(x));
-      expect(labels).toEqual(["Agent *", "Each run is asked *", "Cost cap, US dollars a run *"]);
+      expect(labels).toEqual(["Agent *", "Each run is asked *", "Cost cap, US dollars a run"]);
     });
   }
 });
