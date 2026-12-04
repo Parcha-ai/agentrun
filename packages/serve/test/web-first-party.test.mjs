@@ -82,6 +82,12 @@ test("the web section names the tools that are on and says to use them for every
   assert.ok(system.indexOf(webSection(["web_search"])) > system.indexOf("Do the task."), "after the agent's own instructions");
 });
 
+test("with web_search on, the web section keeps a granted tool for data web_search does not return, such as a place's search rankings", () => {
+  const keeps = /A tool you were given for data web_search does not return, such as a search engine's rankings for a place, is still the one to use for that data\./;
+  for (const web of [["web_search"], ["web_search", "web_fetch"]]) assert.match(webSection(web), keeps, JSON.stringify(web));
+  assert.doesNotMatch(webSection(["web_fetch"]), /rankings/, "web_fetch alone says nothing of search data");
+});
+
 const PI = { build: adapterRunSpecFromLaunch };
 // Each CLI harness's model on a dead loopback port: the spec is built, never run, so no model request is made.
 const DEAD = "http://127.0.0.1:9";
