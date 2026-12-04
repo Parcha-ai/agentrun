@@ -1,6 +1,6 @@
 import { insert, move, type WorkflowDocument } from "@dsl/edit";
 import { ArrowDownToLine, CircleAlert, MoreHorizontal, Plus, TriangleAlert } from "lucide-react";
-import { type CSSProperties, Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { branchAdder, type InsertPoint, insertPoints, movesTo, nodeActions, nodeAt, type NodeAction, tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
@@ -18,8 +18,24 @@ export type IssueMarks = Record<string, { severity: "error" | "warning"; message
 const nameOf = (n: GraphNode | undefined, path: string) => (n ? n.label ?? n.kind : path);
 /** Half an insert point's side, in pixels; the points sit this far (in the drawing's units) off a node's box. */
 const HALF = 10, ABOVE = 16, BELOW = 14;
+/** The least room, in pixels, a panel keeps between itself and the edge of the view. */
+const MARGIN = 8;
 const GROUPS: NodeAction["group"][] = ["edit", "move", "wrap", "unwrap", "branch", "delete"];
 type Open = { palette: InsertPoint } | { menu: string } | { branch: string } | null;
+
+/** The part of the view an element inside `el` shows in: the window, cut by each ancestor that clips or scrolls. What
+ *  is past a scrolling ancestor's bottom is reached by scrolling it; what is over its top is not. */
+function viewOf(el: Element): { top: number; bottom: number } {
+  let top = 0, bottom = window.innerHeight;
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const overflow = getComputedStyle(p).overflowY;
+    if (!overflow || overflow === "visible") continue;
+    const r = p.getBoundingClientRect();
+    top = Math.max(top, r.top);
+    bottom = Math.min(bottom, r.bottom);
+  }
+  return { top, bottom };
+}
 
 /** The editing controls drawn over the workflow's graph: a button on each node's card that selects it and drags it, the
  *  insert points between and around the nodes, the selected node's menu, the palette an insert point opens, and a mark
@@ -78,12 +94,30 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
   const sel = selected ? byPath.get(selected) : undefined;
   const selCard = selected ? layout.cards[selected] : undefined;
   const menuAt = selCard && { left: px(selCard.x + selCard.w) + 4, top: px(selCard.y) };
-  // A panel opens under what opened it, or over it in the drawing's lower half, so it stays in the drawing.
-  const panelAt = (left: number, top: number, below: number) =>
-    top > px(layout.h) / 2 ? { left, bottom: px(layout.h) - top } : { left, top: top + below };
+  // Where the open panel hangs from, in the drawing: its left, the top of what opened it, and how far under that top
+  // the panel starts when it opens downward.
+  const paletteAt = open && "palette" in open ? spot(open.palette) : null;
+  const anchor = paletteAt ? { left: paletteAt.x + HALF + 4, top: paletteAt.y - HALF, below: 0 } : menuAt ? { ...menuAt, below: 32 } : null;
+  // A panel opens downward when the view has the room for it there, else upward when it has the room above; with room
+  // for neither, downward, raised as far as the view's top lets it, as what is over the view's top cannot be scrolled
+  // to. A panel sits beside what opened it, so raising it hides no insert point.
+  const [place, setPlace] = useState({ up: false, raise: 0 });
+  useLayoutEffect(() => {
+    const panel = layer.current?.querySelector(":is([role=dialog], [role=menu])[data-canvas-panel]");
+    if (!panel || !anchor || !layer.current) return;
+    const height = panel.getBoundingClientRect().height + MARGIN;
+    const top = layer.current.getBoundingClientRect().top + anchor.top;
+    const view = viewOf(layer.current);
+    const below = view.bottom - (top + anchor.below), above = top - view.top;
+    const next = height <= below ? { up: false, raise: 0 } : height <= above ? { up: true, raise: 0 }
+      : { up: false, raise: Math.max(0, Math.min(height - below, top + anchor.below - view.top)) };
+    setPlace((was) => (was.up === next.up && was.raise === next.raise ? was : next));
+  }, [open, anchor?.top, anchor?.below, layout, scale]); // eslint-disable-line react-hooks/exhaustive-deps
+  const panelAt = ({ left, top, below }: { left: number; top: number; below: number }) =>
+    place.up ? { left, bottom: px(layout.h) - top } : { left, top: top + below - place.raise };
 
   return (
-    <div ref={layer} className="pointer-events-none absolute inset-0" onKeyDown={(e) => {
+    <div ref={layer} data-canvas-layer="" className="pointer-events-none absolute inset-0" onKeyDown={(e) => {
       if (e.key !== "Escape" || (!open && !moving)) return;
       e.preventDefault();
       if (open) close();
@@ -156,19 +190,18 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
           </button>
         );
       })}
-      {open && "palette" in open && (() => {
-        const at = spot(open.palette);
+      {open && "palette" in open && anchor && (() => {
         const p = open.palette;
-        return at && <NodePalette doc={doc} kinds={kinds} className="absolute" style={panelAt(at.x + HALF + 4, at.y - HALF, 0)}
+        return <NodePalette doc={doc} kinds={kinds} className="absolute" style={panelAt(anchor)}
           place={(node) => (d) => insert(d, p.parentPath, p.slot, p.index, node)} onPick={(run) => edit(run, { adds: true })} onClose={close} />;
       })()}
-      {open && "branch" in open && menuAt && (
-        <NodePalette doc={doc} kinds={kinds} className="absolute" style={panelAt(menuAt.left, menuAt.top, 32)}
+      {open && "branch" in open && anchor && (
+        <NodePalette doc={doc} kinds={kinds} className="absolute" style={panelAt(anchor)}
           place={(node) => branchAdder(open.branch, byPath.get(open.branch)?.kind === "route" ? freshBranch(nodeAt(doc, open.branch)) : undefined)(node)}
           onPick={(run) => edit(run, { adds: true })} onClose={close} />
       )}
-      {open && "menu" in open && open.menu === sel?.path && menuAt && (
-        <NodeMenu doc={doc} node={sel} style={panelAt(menuAt.left, menuAt.top, 32)} onClose={close}
+      {open && "menu" in open && open.menu === sel?.path && anchor && (
+        <NodeMenu doc={doc} node={sel} style={panelAt(anchor)} onClose={close}
           onRun={(a) => edit(a.run, { adds: a.adds })}
           onMoveTo={() => { setOpen(null); setMoving(sel.path); setFocusOn("[data-move-target]"); }}
           onAddBranch={sel.kind === "route" || sel.kind === "parallel" ? () => setOpen({ branch: sel.path }) : undefined} />

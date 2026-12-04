@@ -63,6 +63,50 @@ const typeInto = async (control: HTMLInputElement | HTMLTextAreaElement, value: 
 };
 const leave = async (control: Element) => { await act(async () => { control.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); }); };
 
+describe("the canvas: where a panel opens", () => {
+  const rect = (top: number, height: number, left = 0, width = 200) =>
+    ({ top, bottom: top + height, left, right: left + width, height, width, x: left, y: top, toJSON: () => ({}) }) as DOMRect;
+  it("opens the palette under its insert point when there is no room above it in the view", async () => {
+    await mount(json(chain("a")));
+    await press(named("Insert after a"));
+    const palette = named("Node kinds")!;
+    expect(palette.style.top).not.toBe("");
+    expect(palette.style.bottom).toBe("");
+  });
+  it("opens it over the point when the room is above and not below", async () => {
+    // The drawing sits low in the view, and the palette is taller than what is left under it.
+    const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.matches("[role=dialog]")) return rect(0, 300);
+      if (this.matches("[data-canvas-layer]")) return rect(window.innerHeight - 150, 140);
+      return rect(0, 0);
+    });
+    try {
+      await mount(json(chain("a")));
+      await press(named("Insert after a"));
+      const palette = named("Node kinds")!;
+      expect(palette.style.bottom).not.toBe("");
+      expect(palette.style.top).toBe("");
+    } finally { spy.mockRestore(); }
+  });
+  it("with room for it neither above nor below, opens it downward, raised to end in the view", async () => {
+    const layerTop = 100, height = window.innerHeight - 60;
+    const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.matches("[role=dialog]")) return rect(0, height);
+      if (this.matches("[data-canvas-layer]")) return rect(layerTop, 140);
+      return rect(0, 0);
+    });
+    try {
+      await mount(json(chain("a")));
+      await press(named("Insert after a"));
+      const palette = named("Node kinds")!;
+      expect(palette.style.bottom).toBe("");
+      const top = layerTop + parseFloat(palette.style.top);
+      expect(top).toBeGreaterThanOrEqual(0);
+      expect(top + height).toBeLessThanOrEqual(window.innerHeight);
+    } finally { spy.mockRestore(); }
+  });
+});
+
 describe("the canvas: inserting from the palette", () => {
   it("writes exactly insert's document, a node of the picked kind with its required fields, and selects it", async () => {
     const doc = chain("a", "b");
