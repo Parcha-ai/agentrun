@@ -261,6 +261,38 @@ describe("the canvas: the selected node's form", () => {
     await keyOn(canvas(), { key: "z", ctrlKey: true, shiftKey: true });
     expect(text()).toBe(texts[0]);
   });
+  it("makes each of its edits one step of the canvas's undo, and keeps the keyboard on its field", async () => {
+    const { texts, text } = await mount(json(keyed));
+    await select("draft");
+    const field = (name: string) => box.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[data-node-form='/root/steps/0'] [data-field='${name}'] :is(input, textarea)`)!;
+    const label = field("label");
+    label.focus();
+    await typeInto(label, "summary");
+    await keyOn(label, { key: "Enter" });
+    expect(document.activeElement).toBe(field("label"));
+    await typeInto(field("instructions"), "Write it well.");
+    await leave(field("instructions"));
+    expect(texts).toHaveLength(2);
+    expect(JSON.parse(text()).root.steps[0]).toMatchObject({ label: "summary", instructions: "Write it well." });
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(texts[0]);
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(json(keyed));
+  });
+  it("starts again on another node that comes to its path, with none of the last node's drafts", async () => {
+    const c = { ...code("c"), code: "(s) => ({ ...s, c: 1 })" };
+    const doc = flow({ node: "chain", steps: [code("a"), code("b"), c] });
+    const { retype } = await mount(json(doc));
+    await select("b");
+    const codeOf = () => box.querySelector<HTMLTextAreaElement>("[data-node-form='/root/steps/1'] [data-field='code'] textarea")!;
+    await typeInto(codeOf(), "(s) => ({ ...s, half: 1 })");
+    expect(codeOf().value).toBe("(s) => ({ ...s, half: 1 })");
+    // The host deletes the first step: the node at /root/steps/1 is now c.
+    await retype(json(flow({ node: "chain", steps: [code("b"), c] })));
+    expect(selectedPath()).toBe("/root/steps/1");
+    expect(box.querySelector<HTMLInputElement>("[data-node-form='/root/steps/1'] [data-field='label'] input")!.value).toBe("c");
+    expect(codeOf().value).toBe("(s) => ({ ...s, c: 1 })");
+  });
   it("shows the server's issue on the field its path is in", async () => {
     vi.useFakeTimers();
     const validate = vi.fn(async (): Promise<WorkflowCheck> => ({ ok: false, issues: [{ path: "/root/steps/1/out", code: "schema_unknown", message: "out names no schema" }], warnings: [] }));

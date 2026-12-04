@@ -9,7 +9,7 @@ import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/field";
 import type { ValidateWorkflow, WorkflowCheck } from "../client";
-import { docText, issueMarks, selectionAfter, tryEdit } from "../lib/canvas";
+import { docText, issueMarks, nodeAt, selectionAfter, tryEdit } from "../lib/canvas";
 import { metaOf } from "../lib/runGraph";
 import { cn } from "../lib/cn";
 import { useHistory } from "../lib/useHistory";
@@ -130,16 +130,25 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     setRefusal(null);
     history.commit(docText(tried.result.doc));
     setPicked(selectionAfter(tried.result, how.subject ?? selectedPath, how.adds));
-    canvas.current?.focus({ preventScroll: true });
+    if (!how.keepFocus) canvas.current?.focus({ preventScroll: true });
   };
   const step = (go: () => boolean) => { if (editable && go()) setRefusal(null); };
-  // The form's edit is the canvas's: one step of the history, and the node keeps the selection. The keyboard stays in
-  // the form.
+  // The node the form is drawn for, as JSON. A node at its path that the form did not write is another node to the form
+  // (one a delete, move or wrap brought there, or one typed or undone), and the form starts again on it: the last one's
+  // drafts and refusals are not this one's.
+  const formNode = (doc: WorkflowDocument, path: string | null) => (path ? JSON.stringify(nodeAt(doc, path) ?? null) : "");
+  const formSeen = useRef({ path: "", node: "", key: 0 });
+  if (editable) {
+    const node = formNode(parsed.value as WorkflowDocument, selectedPath);
+    if (formSeen.current.path !== (selectedPath ?? "") || formSeen.current.node !== node) formSeen.current = { path: selectedPath ?? "", node, key: formSeen.current.key + 1 };
+  }
+  // The form's edit is a canvas edit, through the same path: one step of the history each, and the node keeps the
+  // selection. The keyboard stays in the form, and the form stays as it is on the node it wrote.
   const formEdit = (next: WorkflowDocument, result: EditResult | RenameResult) => {
     if (!editable) return;
-    setRefusal(null);
-    history.commit(docText(next));
-    setPicked(selectionAfter(result, selectedPath));
+    const path = selectionAfter(result, selectedPath);
+    formSeen.current = { ...formSeen.current, path: path ?? "", node: formNode(next, path) };
+    apply(() => result, { keepFocus: true });
   };
   const formIssues = useMemo<NodeFormIssue[]>(() => [...issues.filter((i) => i.severity === "error"), ...(serverIssues ?? [])]
     .map((i) => ({ path: i.path, message: i.message })), [issues, serverIssues]);
@@ -290,7 +299,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
         </div>
         {!readOnly && nodeForm && <aside aria-label="Node properties" className="max-h-[70vh] min-w-0 overflow-auto border-t p-4 2xl:max-h-none 2xl:w-96 2xl:shrink-0 2xl:border-l 2xl:border-t-0">
           {!parsed.ok ? <p role="status" className="font-mono text-small text-muted-foreground">Fix the JSON to edit a node's properties.</p>
-            : selectedPath ? <NodeForm doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} />
+            : selectedPath ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} />
               : <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
         </aside>}
         </div>

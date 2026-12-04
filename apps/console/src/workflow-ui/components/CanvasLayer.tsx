@@ -10,8 +10,9 @@ import { NodePalette, panelClass, panelKeys, type Run } from "./NodePalette";
 
 type GraphNode = { path: string; kind: string; label?: string };
 /** An edit the canvas asks the editor for. `adds`: the selection goes to the node it adds. `subject`: the node the
- *  selection follows through the edit, when it is not the selected one (a node dragged without being selected). */
-export type CanvasEdit = (run: Run, how?: { adds?: boolean; subject?: string }) => void;
+ *  selection follows through the edit, when it is not the selected one (a node dragged without being selected).
+ *  `keepFocus`: the keyboard stays where it is (a property form's field) instead of going to the canvas. */
+export type CanvasEdit = (run: Run, how?: { adds?: boolean; subject?: string; keepFocus?: boolean }) => void;
 export type IssueMarks = Record<string, { severity: "error" | "warning"; messages: string[] }>;
 
 const nameOf = (n: GraphNode | undefined, path: string) => (n ? n.label ?? n.kind : path);
