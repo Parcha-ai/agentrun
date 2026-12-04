@@ -1,6 +1,11 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buttonVariants as consoleButtonVariants } from "@/components/ui/button";
+import { Chip as ConsoleChip } from "@/components/ui/chip";
+import { buttonVariants } from "@/workflow-ui/ui/button";
+import { Chip, type ChipTone } from "@/workflow-ui/ui/chip";
 import { RunGraphView } from "@/workflow-ui/components/RunGraphView";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import type { WorkflowCheck } from "@/workflow-ui/client";
@@ -19,6 +24,16 @@ const IMPORT = /(?:^|\n)\s*(?:import|export)\s[^;]*?from\s+["']([^"']+)["']|(?:^
 const importsOf = (sources: { path: string; text: string }[]) =>
   sources.flatMap(({ path, text }) => [...text.matchAll(IMPORT)].map((match) => ({ path, spec: match[1] ?? match[2] ?? match[3]! })));
 const imports = importsOf(files);
+
+/** A source without its comments: client.ts's first line says the views fetch nothing, and saying so is not a call. A `//`
+ *  counts as a comment only at a line's start or after a space, so the `//` of a URL in a string never hides the code
+ *  after it. */
+const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|\s)\/\/.*$/gm, "$1");
+/** The browser's ways to reach a server; a view that names one asks a server something itself. */
+const NETWORK = /\b(fetch|XMLHttpRequest|EventSource|WebSocket|sendBeacon)\b/g;
+/** Each use of a network API in the sources' code, as "file: name". */
+const networkOf = (found: { path: string; text: string }[]) =>
+  found.flatMap(({ path, text }) => [...code(text).matchAll(NETWORK)].map((match) => `${path}: ${match[1]}`));
 
 /** The npm packages the views may import: each one the console's own runtime dependency. */
 const NPM = ["react", "@headlessui/react", "class-variance-authority", "clsx", "lucide-react", "tailwind-merge"];
@@ -61,9 +76,64 @@ describe("the workflow views' folder", () => {
     const planted = [{ path: "ui/chip.tsx", text }];
     expect(outsideOf(importsOf(planted))).toEqual(["ui/chip.tsx: @/lib/setup", "ui/chip.tsx: @/lib/a", "ui/chip.tsx: ../../lib/b", "ui/chip.tsx: @/lib/c"]);
   });
+  it("lets through what it may import: the DSL's sources, its npm packages and its own files", () => {
+    const line = (...parts: string[]) => parts.join("");
+    const text = [
+      line("import { graphOf } from ", '"@dsl/graph"', ";"),
+      line("import { useState } from ", '"react"', ";"),
+      line("import { X } from ", '"lucide-react/icons"', ";"),
+      line("import { cn } from ", '"../lib/cn"', ";"),
+      line("export { Chip } from ", '"./chip"', ";"),
+    ].join("\n");
+    const planted = [{ path: "ui/chip.tsx", text }];
+    expect(importsOf(planted)).toHaveLength(5);
+    expect(outsideOf(importsOf(planted))).toEqual([]);
+  });
+  it("calls no network API in its code: no fetch, XMLHttpRequest, EventSource, WebSocket or sendBeacon", () => {
+    expect(files.length).toBeGreaterThan(0);
+    expect(networkOf(files)).toEqual([]);
+  });
+  it("finds a network call in a handler or at a module's top, and passes one a comment names", () => {
+    const planted = [
+      { path: "components/RunGraphView.tsx", text: 'onClick={() => { void fetch(`/runs/${id}/pause`, { method: "POST" }); }}' },
+      { path: "components/NodeDrawer.tsx", text: 'const ping = window.fetch("/health");\nconst s = new EventSource(url);' },
+      { path: "lib/runGraph.ts", text: "navigator.sendBeacon(u);\nconst w = new WebSocket(u);\nconst x = new XMLHttpRequest();" },
+      { path: "client.ts", text: '// The views fetch nothing themselves.\n/* nor open an EventSource */\nconst docs = "https://example.com"; fetch(docs);' },
+    ];
+    expect(networkOf(planted)).toEqual([
+      "components/RunGraphView.tsx: fetch",
+      "components/NodeDrawer.tsx: fetch",
+      "components/NodeDrawer.tsx: EventSource",
+      "lib/runGraph.ts: sendBeacon",
+      "lib/runGraph.ts: WebSocket",
+      "lib/runGraph.ts: XMLHttpRequest",
+      "client.ts: fetch",
+    ]);
+  });
   it("takes only npm packages the console itself depends on", () => {
     const dependencies = Object.keys(manifest.dependencies);
     for (const name of NPM) expect(dependencies, name).toContain(name);
+  });
+});
+
+// The views' buttons and chips are copies of the console's, so that they import nothing of its; a copy that drifts makes
+// the same page draw two kinds of button.
+describe("the workflow views' own buttons and chips", () => {
+  it("draw as the console's do: each button variant and size, each chip tone", () => {
+    const variants = ["outline", "primary", "solid", "destructive", "ghost"] as const;
+    const sizes = ["xs", "sm", "md", "lg", "icon"] as const;
+    for (const variant of [undefined, ...variants]) {
+      for (const size of [undefined, ...sizes]) {
+        expect(buttonVariants({ variant, size }), `${variant} ${size}`).toBe(consoleButtonVariants({ variant, size }));
+      }
+    }
+    const tones: ChipTone[] = ["active", "success", "warning", "error", "muted", "plain", "info"];
+    for (const tone of [undefined, ...tones]) {
+      for (const label of [false, true]) {
+        const props = { tone, label, title: "t", className: "x", children: "words" };
+        expect(renderToStaticMarkup(createElement(Chip, props)), `${tone} ${label}`).toBe(renderToStaticMarkup(createElement(ConsoleChip, props)));
+      }
+    }
   });
 });
 

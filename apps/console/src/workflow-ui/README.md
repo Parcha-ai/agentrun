@@ -13,3 +13,8 @@ Two rules keep them ready to leave:
   the editor's check, a run graph's read, pause and resume, and a run file's URL.
 
 `src/workflowUi.test.tsx` holds both.
+
+One dependency is not code yet: their styles. The views use the console's stylesheet and Tailwind config: the graph's
+`svg.wf` and `.wf ...` rules in `src/styles.css`, the `--wf-*` colour tokens in `src/tokens.css`, the `caps` utility,
+and the design system's token scales (`rounded-action`, `h-control-*`, `text-micro`). A console that renders them
+today has to bring those along; when the views are published, their stylesheet goes with them.

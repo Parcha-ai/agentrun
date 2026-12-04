@@ -17,7 +17,13 @@ describe("what a node ran on", () => {
     expect(ranOnWords({ model: "chatgpt/gpt-6.1-sol", tier: "strong" })).toBe("ran on gpt-6.1-sol · on your ChatGPT plan (the strong tier)");
   });
   it("says each model as the console's model label does, the workflow views keeping their own words for it", () => {
-    for (const model of ["gpt-6-luna", "chatgpt/gpt-6.1-sol", "chatgpt/", "ollama/qwen3:8b", "ollama/", "openrouter/chatgpt/x"]) {
+    // Every provider the label treats apart (the plan, Ollama), a near miss of each, and a gateway's nesting, crossed with
+    // ids of each shape, so a new place in either copy that the other lacks shows here.
+    const providers = ["", "chatgpt", "ollama", "Chatgpt", "chatgpt-x", "ollamas", "openrouter", "openai", "openrouter/chatgpt", "chatgpt/ollama", "ollama/chatgpt"];
+    const ids = ["", "x", "gpt-6.1-sol", "qwen3:8b", "a/b", "chatgpt", "ollama/"];
+    const models = providers.flatMap((provider) => ids.flatMap((id) => [`${provider}/${id}`, `${provider}${id}`])).filter(Boolean);
+    expect(models.length).toBeGreaterThan(100);
+    for (const model of new Set(models)) {
       expect(kindWithModel("extract", { model }), model).toBe(`extract · ${modelLabel(model, null).text}`);
     }
   });
