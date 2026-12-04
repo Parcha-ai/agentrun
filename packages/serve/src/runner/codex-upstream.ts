@@ -94,12 +94,17 @@ type Client = {
   readonly no: number;
   readonly handlers: { message(message: RpcMessage): void; ended(reason: string): void };
   readonly subs: Set<string>;
+  /** The TUI's requests still unanswered: its own id (keyOf) to the id each went to app-server under. */
+  readonly asked: Map<string, string>;
   used: number;
   open: boolean;
   initialized: boolean;
 };
 type Pending = { readonly client: Client; readonly id: RequestId; readonly method: string };
 type Held = { readonly message: RpcMessage; readonly threadId: string; to?: Client; timer?: NodeJS.Timeout };
+
+/** app-server's methods that name an earlier request of the same connection by its id (`params.requestId`). */
+export const CANCELS: readonly string[] = ["thread/search/cancel", "thread/search/stream/cancel", "thread/sample/cancel", "userVerification/cancel"];
 
 const INIT_ID = "agentrun-upstream-initialize";
 const OWN = "agentrun-upstream-";
@@ -207,6 +212,7 @@ export function startUpstream(opts: UpstreamOptions): Upstream {
       const asked = typeof id === "string" ? pending.get(id) : undefined;
       if (!asked) return void log?.(`codex-upstream: an answer to no request of a TUI's (${String(id).slice(0, 80)}): dropped`);
       pending.delete(id as string);
+      asked.client.asked.delete(keyOf(asked.id));
       if (SUBSCRIBING.includes(asked.method)) {
         claims -= 1;
         const threadId = (message.result as { thread?: { id?: unknown } } | undefined)?.thread?.id;
@@ -268,6 +274,10 @@ export function startUpstream(opts: UpstreamOptions): Upstream {
         continue;
       }
       if (!line.trim()) continue;
+      if (line.length > maxLine) {
+        log?.(`codex-upstream: app-server wrote a line longer than ${maxLine} characters: dropped`);
+        continue;
+      }
       let message: unknown;
       try {
         message = JSON.parse(line);
@@ -316,7 +326,7 @@ export function startUpstream(opts: UpstreamOptions): Upstream {
   return {
     ready,
     attach(handlers) {
-      const client: Client = { no: ++clientNo, handlers, subs: new Set(), used: ++used, open: !ended, initialized: false };
+      const client: Client = { no: ++clientNo, handlers, subs: new Set(), asked: new Map(), used: ++used, open: !ended, initialized: false };
       if (ended) queueMicrotask(() => handlers.ended("app-server has ended"));
       else clients.add(client);
       return {
@@ -357,7 +367,15 @@ export function startUpstream(opts: UpstreamOptions): Upstream {
           }
           const upstreamId = `c${client.no}-${++seq}`;
           pending.set(upstreamId, { client, id, method });
+          client.asked.set(keyOf(id), upstreamId);
           if (SUBSCRIBING.includes(method)) claims += 1;
+          // A cancel names its request by the TUI's own id: app-server knows it by the id it went on. One this TUI has
+          // no open request under names an id no request has, so it cancels nothing (never another TUI's).
+          const params = message.params as { requestId?: unknown } | undefined;
+          if (CANCELS.includes(method) && params && typeof params === "object" && "requestId" in params) {
+            const target = isId(params.requestId) ? client.asked.get(keyOf(params.requestId)) : undefined;
+            return write({ ...message, id: upstreamId, params: { ...params, requestId: target ?? `${OWN}none-${++seq}` } });
+          }
           write({ ...message, id: upstreamId });
         },
         close() {

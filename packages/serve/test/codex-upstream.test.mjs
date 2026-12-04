@@ -348,3 +348,39 @@ test("app-server's end closes every TUI's end, said why; a TUI that comes after 
   await settle();
   assert.equal(late.ends.length, 1);
 });
+
+test("a cancel names the request it cancels by the TUI's own id: it reaches app-server under the id that request went on, and one naming a request of another TUI's, or none still open, cancels nothing", { timeout: 10_000 }, async (t) => {
+  const a = await ready(t);
+  const one = tui(a.upstream);
+  const two = tui(a.upstream);
+  one.send({ id: 7, method: "thread/search", params: { query: "x" } });
+  two.send({ id: 7, method: "thread/search", params: { query: "y" } });
+  await settle();
+  const [mine, theirs] = sent(a, "thread/search").map((m) => m.id);
+  one.send({ id: 8, method: "thread/search/cancel", params: { requestId: 7 } });
+  await settle();
+  assert.equal(sent(a, "thread/search/cancel")[0].params.requestId, mine, "one's cancel names one's search, as app-server knows it");
+  for (const method of ["thread/sample/cancel", "thread/search/stream/cancel", "userVerification/cancel"]) {
+    two.send({ id: 9, method, params: { requestId: 7 } });
+    await settle();
+    assert.equal(sent(a, method)[0].params.requestId, theirs, method);
+  }
+  a.say({ id: mine, result: { threads: [] } });
+  await settle();
+  one.send({ id: 10, method: "thread/search/cancel", params: { requestId: 7 } });
+  one.send({ id: 11, method: "thread/search/cancel", params: { requestId: theirs } });
+  await settle();
+  for (const cancel of sent(a, "thread/search/cancel").slice(1)) assert.ok(![mine, theirs].includes(cancel.params.requestId), `a finished or foreign request is cancelled under no open id: ${JSON.stringify(cancel.params)}`);
+});
+
+test("stdout: a line over the limit is dropped wherever the pipe splits it, its newline in the chunk that crosses the limit included", { timeout: 10_000 }, async (t) => {
+  const a = await ready(t, { maxLine: 1000 });
+  const one = tui(a.upstream);
+  const big = JSON.stringify({ method: "thread/started", params: { thread: { id: "big", pad: "p".repeat(1200) } } });
+  a.output.write(big.slice(0, 600));
+  a.output.write(`${big.slice(600)}\n${JSON.stringify({ method: "skills/changed", params: {} })}\n`);
+  a.output.write(`${big}\n`);
+  await settle();
+  assert.deepEqual(one.got.map((m) => m.method), ["skills/changed"], "the long lines never reach a TUI");
+  assert.equal(a.lines.filter((line) => /longer than 1000/.test(line)).length, 2);
+});
