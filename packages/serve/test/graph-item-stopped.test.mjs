@@ -2,6 +2,7 @@
 // mid-flight reads stopped, and so does its call, which the node log ends `stopped` (runner/workflow-spec.ts runEffectOf,
 // runner/code-wasm.ts). A call that ran past its own deadline still failed, and so did its item.
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -31,10 +32,13 @@ const askEach = (deadline) => ({
 });
 
 /** A served run of askEach over `prompts`, ended, and its graph. */
-async function askedRun(t, prompts, deadline = 60) {
+const askedRun = (t, prompts, deadline = 60) => servedRun(t, askEach(deadline), { prompts });
+
+/** A served run of `workflow` on `input`, ended, and its graph. */
+async function servedRun(t, workflow, input) {
   const { api } = await serve(t);
-  assert.equal((await api("POST", "/agents", flowAgent("ask-each", askEach(deadline), { tools: ["llm"] }))).status, 201);
-  const started = await api("POST", "/agents/ask-each/runs", { input: { prompts } });
+  assert.equal((await api("POST", "/agents", flowAgent(workflow.name, workflow, { tools: ["llm"] }))).status, 201);
+  const started = await api("POST", `/agents/${workflow.name}/runs`, { input });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const id = started.body.run_id;
   await follow(api, id, ["completed", "failed", "stopped"], { deadlineMs: 60_000 });
@@ -69,6 +73,42 @@ test("a call that ran past its own deadline failed: it and its item read failed,
   assert.equal(run.status, "failed", JSON.stringify(run));
   assert.deepEqual(graph.nodes["/root"].items.map((item) => item.status), ["failed"], JSON.stringify({ items: graph.nodes["/root"].items, effects: graph.effects.map((e) => [e.status, e.endedAt, e.error]) }));
   assert.deepEqual(callsOf(graph), [{ item: 0, status: "failed", ended: true }], JSON.stringify(graph.effects));
+});
+
+/** A map over `docs`, two at a time, each item a nested map that collects its failures (one llm call per prompt in
+ *  `inner`), then one llm call on `then`. */
+const innerThenAsk = {
+  v: 2, name: "inner-then-ask",
+  schemas: {
+    In: { type: "object", required: ["docs"], properties: { docs: { type: "array", items: { type: "object", required: ["inner", "then"], properties: { inner: { type: "array", items: { type: "string" } }, then: { type: "string" } } } } } },
+    Llm: { type: "object", required: ["text"], properties: { text: { type: "string" } } },
+    Any: {},
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Any", path: "results" },
+  root: { node: "map", label: "each", itemsPath: "docs", as: "results", maxConcurrency: 2,
+    body: { node: "chain", steps: [
+      { node: "map", label: "inner", itemsPath: "item.inner", as: "inner_answers", onItemFailure: "collect", failedAs: "inner_failed",
+        body: { node: "call", label: "ask inner", via: "tool", tool: "llm", args: { prompt: "{item}" }, out: "Llm", as: "answer", deadline_s: 60 } },
+      { node: "call", label: "ask then", via: "tool", tool: "llm", args: { prompt: "{item.then}" }, out: "Llm", as: "answer", deadline_s: 60 },
+    ] } },
+};
+
+test("an item whose nested map collected a failed call, then cut by a sibling's failure: it reads stopped, the sibling failed", async (t) => {
+  const dir = await scratch(t);
+  const now = join(dir, "now");
+  const started = join(dir, "started");
+  await writeFile(now, "");
+  // Item 0's nested call fails at once and its map collects it; its next call marks `started` and waits. Item 1's call
+  // fails once `started` is there, which fails the map and cuts item 0's call.
+  const { run, graph } = await servedRun(t, innerThenAsk, { docs: [
+    { inner: [`Fail once ${now} exists.`], then: `Take your time, and mark ${started} as you start.` },
+    { inner: [], then: `Fail once ${started} exists.` },
+  ] });
+  assert.equal(run.status, "failed", JSON.stringify(run));
+  const ends = graph.effects.map((e) => [e.executionPath, e.status]);
+  assert.deepEqual(graph.nodes["/root"].items.map((item) => item.status), ["stopped", "failed"], JSON.stringify({ items: graph.nodes["/root"].items, ends }));
+  assert.deepEqual(ends.map(([, status]) => status).sort(), ["failed", "failed", "stopped"], JSON.stringify(ends));
 });
 
 /** A map over `docs`, two at a time: pages (a call), then check (a decision) on what pages read. */

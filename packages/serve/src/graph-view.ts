@@ -196,7 +196,12 @@ export async function runGraph(given: GraphInput) {
   const callsEnded = (status: string) => [...lastCall].flatMap(([path, line]) => (line.t === "effect.end" && line.status === status ? [path] : []));
   const decisionsLeft = (status: string) => Object.entries(pin.decisions ?? {}).flatMap(([where, requests]) =>
     !done.has(where) && isObject(requests) && Object.values(requests).some((r) => isObject(r) && r.status === status) ? [where] : []);
-  const failedAt = [...callsEnded("failed"), ...decisionsLeft("failed")];
+  // A failure a nested map collected ended its own item only, never the item around it (readWorkflowRun's failedNodes):
+  // no mark inside a collected item, nor at a committed path, counts.
+  const collected = Object.keys(pin.failures ?? {});
+  const uncollected = (at: string) => !done.has(at) && !collected.some((item) => at === item || at.startsWith(`${item}/`));
+  const stepsFailed = Object.entries(pin.steps ?? {}).flatMap(([at, step]) => (isObject(step) && step.status === "failed" ? [at] : [])).filter(uncollected);
+  const failedAt = [...callsEnded("failed"), ...decisionsLeft("failed")].filter(uncollected);
   const cutAt = [...callsEnded("stopped"), ...decisionsLeft("requested")];
   // The run's real input first: a map over an input list has its whole list, in order, from the start.
   const candidates = [given.input, ...Object.values(pin.states ?? {})];
@@ -225,7 +230,7 @@ export async function runGraph(given: GraphInput) {
       if (pin.failures && Object.hasOwn(pin.failures, exec)) status = "failed";
       else if ([...interrupted].some(inside)) status = "needs_review";
       else if (own.status === "done" || steps.every((step) => done.has(`${exec}/body${step}`)) || isObject(pin.states) && (Object.hasOwn(pin.states, exec) || Object.hasOwn(pin.states, `${exec}/body`))) status = "done";
-      else if (Object.values(pin.steps ?? {}).some((step, i) => isObject(step) && step.status === "failed" && inside(Object.keys(pin.steps!)[i]!))) status = "failed";
+      else if (stepsFailed.some(inside)) status = "failed";
       // Begun and left unfinished by an ended run: in a map that failed, failed by its own mark (a call or a decision that
       // failed in it); else cut off by the run's end or a sibling's failure: stopped, or escalated with its map. Only a
       // failed map's marks count: a run logged before a cut call's end said stopped ends every cut call failed.
