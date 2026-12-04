@@ -64,7 +64,7 @@ import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/a
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
-import { journalRecords, recordOf } from "./runner/journal-reader.js";
+import { journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -554,6 +554,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   };
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], skip, liveRow?.updatedAt ?? deps.now?.() ?? Date.now());
+  // A CLI turn's model requests are its progress too, though its record says nothing while one long call runs.
+  turns.noteRequests(sessionEntriesOf(records.entries), skip);
   // Working: a runner holds it and a turn is open. A workflow run takes no turns (its nodes are its work), so a runner
   // holding it is its work going: it reads working, never queued, until it pauses or ends (statusOf reads those first).
   const working = !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
