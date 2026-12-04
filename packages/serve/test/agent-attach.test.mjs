@@ -408,6 +408,8 @@ test("the session's front passes a close on, either way, with its code: app-serv
     app.conns[1].close(4001, "session over");
   });
   assert.deepEqual([code, reason], [4001, "session over"], "app-server's close reaches the TUI as it was sent");
+  // app-server's own close is recorded once the front's reply reaches it: wait for it, so the next drop is the third.
+  await until(() => app.closes.length === 2);
 
   const drops = await frontClient(front.port, sessionToken);
   await until(() => app.conns.length === 3);
