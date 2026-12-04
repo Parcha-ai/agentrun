@@ -14,6 +14,7 @@ import { Plug } from "lucide-react";
 import { type Agent, createBody, editBody, saveError } from "@/lib/agentForm";
 import { allPages, type Client, ClientError } from "@/lib/client";
 import { useMcpServers } from "@/lib/useMcpServers";
+import { releaseHold } from "@/lib/useUnsavedChangesGuard";
 import type { ToolChoice, ToolGate } from "@/lib/toolSettings";
 import type { ComputerKindView, ToolSettings } from "@/lib/v2";
 
@@ -175,6 +176,8 @@ export function AgentEditPage({ v2, caps, choices = [], gates = [], focusTool, i
             // A new agent lands on its own page; a workflow agent (Decision, Workflow) on its Workflow tab.
             // Only while this page is still the one shown: a Create that answers after the person left moves nowhere.
             if (!shown.current) return null;
+            // Created, the form's words are saved: the editor's hold lets go, so this move is not asked about.
+            releaseHold();
             go(agentHash(made.agent_id, made.kind === "workflow" ? "workflow" : undefined));
             return null;
           }
