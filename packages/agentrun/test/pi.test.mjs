@@ -752,17 +752,18 @@ test("agentrun pi: a leave while the session's WebSocket is still opening closes
     for (const socket of held) socket.destroy();
     server.close();
   });
-  // The TCP handles that keep this process alive. An opening WebSocket that nobody closes is one of them: Node's
-  // WebSocket lets its handle go once it is closed (its server never told), and holds the process on it until then.
-  const sockets = () => process.getActiveResourcesInfo().filter((name) => name === "TCPSocketWrap").length;
-  const before = sockets();
-  const { term, result, ended } = tui(t, { url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi` });
+  // The TUI's own socket among the handles that keep this process alive, found by its ports (the server's side of it is
+  // the held socket). An opening WebSocket nobody closes holds the process on it; Node's WebSocket lets it go once it is
+  // closed (its server never told).
+  const port = server.address().port;
+  const tuiSocket = () => process._getActiveHandles().find((handle) => handle.remotePort === port && handle.localPort === held[0]?.remotePort);
+  const { term, result, ended } = tui(t, { url: `ws://127.0.0.1:${port}/v2/runs/run-7/attach/pi` });
   await until(() => held.length === 1, "the TUI's WebSocket, opening");
-  assert.equal(sockets(), before + 2, "the TUI's socket and the server's side of it");
+  assert.ok(tuiSocket(), "the TUI's socket, open while its WebSocket opens");
   // The run ends while it opens: the TUI leaves, and the opening WebSocket is closed, not left to open with nobody on it.
   ended("cancelled");
   assert.deepEqual(await result, { ended: "cancelled" });
-  await until(() => sockets() === before + 1, `the TUI's socket let go (${sockets() - before} open)`, 5_000);
+  await until(() => !tuiSocket(), "the TUI's socket let go", 5_000);
   assert.equal(held.length, 1, "no second WebSocket was opened after the leave");
   assert.doesNotMatch(term.text(), /attached/i, "nothing attached");
 });
