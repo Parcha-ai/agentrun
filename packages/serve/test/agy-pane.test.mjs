@@ -17,7 +17,7 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startAgyAttach, agyAgentFile, agyMcpConfig, agyResumeArgs, AGY_MCP_CONFIG, AGY_PANE_AGENT } = await import("../dist/runner/agy-attach.js");
+const { startAgyAttach, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
@@ -129,6 +129,20 @@ async function fakeGemini(t) {
   t.after(() => new Promise((resolve) => server.close(resolve)));
   return { url: `http://127.0.0.1:${server.address().port}`, requests };
 }
+
+test("-c finds the run's last conversation when the run wakes on a runner whose data is elsewhere: by the run's folder, never another run's", async (t) => {
+  const home = scratch(t, "agy-last");
+  const settings = join(home, AGY_SETTINGS_DIR);
+  mkdirSync(join(settings, "cache"), { recursive: true });
+  mkdirSync(join(settings, "conversations"), { recursive: true });
+  writeFileSync(join(settings, "conversations", "conv-1.db"), "");
+  writeFileSync(join(settings, "cache", "last_conversations.json"), JSON.stringify({ "/old/data/pane-agy/run-1": "conv-1" }));
+  assert.equal(await agyLastConversation(home, "/old/data/pane-agy/run-1"), "conv-1", "the folder as agy saved it");
+  assert.equal(await agyLastConversation(home, "/new/data/pane-agy/run-1"), "conv-1", "the same run's folder under another runner's data");
+  assert.equal(await agyLastConversation(home, "/new/data/pane-agy/run-2"), undefined, "another run's folder finds none");
+  writeFileSync(join(settings, "cache", "last_conversations.json"), JSON.stringify({ "/old/data/pane-agy/run-1": "conv-1", "/new/data/pane-agy/run-1": "conv-2" }));
+  assert.equal(await agyLastConversation(home, "/new/data/pane-agy/run-1"), undefined, "the exact folder first: conv-2 has no file, and the moved one is not taken in its place");
+});
 
 test("the pinned agy runs whole under the terminal host: a person's prompt reaches it, its bash and read run in the sandbox through its own MCP server, its requests (its title and its tool rater's too) go through the run's proxy on the run's model, and a terminal goes on with its conversation", { skip, timeout: 300_000 }, async (t) => {
   const root = scratch(t, "agy-pane-box");

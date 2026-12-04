@@ -23,7 +23,8 @@ export const AGY_OPENROUTER = "openrouter/google/";
  *  serve's gateway (AGENT_MODEL_BASE_URL), and only one of agyModels. `route`: the caller's proxy forwards with the
  *  route's fetch (a pane's), so with no gateway the model may be one of agyModels as OpenRouter serves it
  *  (`openrouter/google/<id>`, the first by default), through the route's translation onto Gemini's API on the server's
- *  OpenRouter key (provider.ts providerFor). agy's own harness (its ACP adapter) has no such proxy: gateway alone. */
+ *  OpenRouter key (provider.ts providerFor). agy's pane and its own harness (its ACP adapter, whose proxy forwards with
+ *  the fetch its launch hands it: its facts' forwardsRoute) both ask for the route. */
 export function agyModel(env: NodeJS.ProcessEnv, ref: string | undefined, ask: { readonly route?: boolean } = {}): ModelChoice {
   const models = agyModels();
   if (!env.AGENT_MODEL_BASE_URL && ask.route === true) {

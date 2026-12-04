@@ -364,6 +364,9 @@ async function* chunksOf(body: ReadableStream<Uint8Array>): AsyncGenerator<Json>
 }
 
 /** The fetch: Gemini's generateContent, streamed or whole, answered through OpenRouter's chat completions. */
+/** The words of an answer OpenRouter ended before it said why it finished. */
+const UNFINISHED = "OpenRouter ended the answer before finishing it (no finish_reason), so it is not taken as whole";
+
 export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
   const send = options.fetch ?? fetch;
   const base = (options.base ?? OPENROUTER_BASE).replace(/\/+$/, "");
@@ -372,6 +375,9 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
     const request = input instanceof Request ? input : undefined;
     const url = new URL(request ? request.url : String(input));
     const signal = init?.signal ?? request?.signal ?? undefined;
+    // The model proxy's stall bound (ProviderHeard): told of every chunk OpenRouter sends, the ones held back from the
+    // client too (a whole answer's, a tool call's arguments, hidden reasoning), so an answer still coming is never cut.
+    const heard = (init as { heard?: () => void } | undefined)?.heard;
     const key = options.key();
     const cut = (text: string) => {
       let out = key ? text.split(key).join("[redacted]") : text;
@@ -422,6 +428,7 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
     if (!streamed) {
       const parts: Json[] = [];
       for await (const chunk of chunks) {
+        heard?.();
         parts.push(...answer.add(chunk, thoughts));
         if (answer.failed) return errorResponse(answer.failed.status, cut(answer.failed.message));
       }
@@ -432,6 +439,8 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
         if (last && typeof last.text === "string" && typeof part.text === "string" && Boolean(last.thought) === Boolean(part.thought)) last.text += part.text;
         else joined.push({ ...part });
       }
+      // An answer OpenRouter ended before its finish is no answer: its text may be cut and a tool call's arguments partial.
+      if (answer.finish === undefined) return errorResponse(502, UNFINISHED);
       return Response.json(chunkOf([...joined, ...answer.end()], version, answer.id, finishOf(answer.finish), answer.usageMetadata()));
     }
 
@@ -443,10 +452,12 @@ export function geminiChatFetch(options: GeminiChatOptions): typeof fetch {
           for (;;) {
             const next = await chunks.next();
             if (next.done) {
-              controller.enqueue(line(chunkOf(answer.end(), version, answer.id, finishOf(answer.finish), answer.usageMetadata())));
+              if (answer.finish === undefined) controller.enqueue(line(geminiError(502, UNFINISHED)));
+              else controller.enqueue(line(chunkOf(answer.end(), version, answer.id, finishOf(answer.finish), answer.usageMetadata())));
               controller.close();
               return;
             }
+            heard?.();
             const parts = answer.add(next.value, thoughts);
             if (answer.failed) {
               controller.enqueue(line(geminiError(answer.failed.status, cut(answer.failed.message))));

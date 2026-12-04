@@ -251,6 +251,32 @@ test("OpenRouter's refusal answers as Gemini's error at its status, the key cut;
   assert.equal(or.requests.length, before, "nothing sent for either");
 });
 
+test("an answer OpenRouter ends before its finish is an error, streamed or whole: cut text or a partial call is never taken as whole", async (t) => {
+  const cut = [delta({ content: "half an ans" }), delta({ tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "mcp_x_bash", arguments: '{"command": "ec' } }] })];
+  const or = await openRouter(t, [{ sse: cut }, { sse: cut }]);
+  const send = geminiChatFetch({ model: "google/gemini-4-neon", key: () => KEY, base: or.base });
+  const streamed = chunksOf(await (await post(send, STREAM, { contents: [{ role: "user", parts: [{ text: "x" }] }] })).text());
+  assert.equal(streamed.at(-1).error?.code, 502, JSON.stringify(streamed.at(-1)));
+  assert.match(streamed.at(-1).error.message, /finish_reason/);
+  assert.ok(!streamed.some((chunk) => chunk.candidates?.[0]?.finishReason), "no chunk says the answer finished");
+  assert.ok(!streamed.some((chunk) => chunk.candidates?.[0]?.content?.parts?.some((part) => part.functionCall)), "no partial call is sent");
+  const whole = await post(send, WHOLE, { contents: [{ role: "user", parts: [{ text: "x" }] }] });
+  assert.equal(whole.status, 502);
+  assert.match((await whole.json()).error.message, /finish_reason/);
+});
+
+test("the model proxy's stall bound hears every chunk OpenRouter sends, the ones held back from the client too", async (t) => {
+  const pieces = [delta({ reasoning: "thinking" }), delta({ tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "mcp_x_bash", arguments: '{"command":' } }] }), delta({ tool_calls: [{ index: 0, function: { arguments: ' "ls"}' } }] }), finish("tool_calls"), usage(10, 3)];
+  const or = await openRouter(t, [{ sse: pieces }, { sse: pieces }]);
+  const send = geminiChatFetch({ model: "google/gemini-4-neon", key: () => KEY, base: or.base });
+  for (const path of [STREAM, WHOLE]) {
+    let heard = 0;
+    const answer = await post(send, path, { contents: [{ role: "user", parts: [{ text: "x" }] }] }, { heard: () => (heard += 1) });
+    await answer.text();
+    assert.ok(heard >= pieces.length, `${path}: heard ${heard} of ${pieces.length} chunks`);
+  }
+});
+
 test("the client's abort ends the request to OpenRouter", async (t) => {
   const or = await openRouter(t, [{ hold: true }]);
   const send = geminiChatFetch({ model: "google/gemini-4-neon", key: () => KEY, base: or.base });

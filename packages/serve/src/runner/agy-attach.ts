@@ -32,7 +32,7 @@
 // written at the start and removed at the stop. The sandbox gets a link at that path to /workspace before each command,
 // so a path under it names the same files there.
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { AGY_CLI } from "../attach-clis.js";
 import { linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
@@ -161,7 +161,12 @@ export async function agyHomeFiles(home: string, cwd: string): Promise<void> {
 export async function agyLastConversation(home: string, cwd: string): Promise<string | undefined> {
   const dir = join(home, AGY_SETTINGS_DIR);
   try {
-    const last = (JSON.parse(await readFile(join(dir, "cache", "last_conversations.json"), "utf8")) as Record<string, unknown>)[cwd];
+    const lasts = JSON.parse(await readFile(join(dir, "cache", "last_conversations.json"), "utf8")) as Record<string, unknown>;
+    // The folder as agy saved it, else the run's folder under another runner's data (a parked run woken on a runner with
+    // its own --data): the same run's folder by its last segment, the run's id (pane-drivers.ts agyCwd). The home is the
+    // run's alone, restored from its journal, so no other run's folder is in it.
+    const moved = Object.keys(lasts).find((saved) => saved !== cwd && basename(saved) === basename(cwd));
+    const last = lasts[cwd] ?? (moved === undefined ? undefined : lasts[moved]);
     if (typeof last !== "string" || !CONVERSATION_ID.test(last)) return undefined;
     await stat(join(dir, "conversations", `${last}.db`));
     return last;
