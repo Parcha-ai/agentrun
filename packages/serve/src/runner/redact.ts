@@ -380,6 +380,40 @@ export function heldRedactor(base: Redact): HeldRedact {
   return cut;
 }
 
+/** The cut of a record's data a native journal on run `runId`'s sessions makes before it names and writes the record
+ *  (SessionWriter.cut): the runner's own cut of the run's journal (runner.ts carriedOut, cutDeep with names) over what
+ *  the run carries, read at each record, so a value carried after the session opened is cut too. The runner cuts the
+ *  commit again as it writes it, and that cut finds nothing in text this one already cut, so a record kept as pieces is
+ *  stored as the text its name was made from. Undefined while the run carries nothing: its records are written as they
+ *  come. */
+export function carriedRecordCut(redact: Pick<HeldRedact, "carried">, runId: string): (data: unknown) => unknown {
+  return (data) => {
+    const carried = redact.carried(runId);
+    return carried ? cutDeep(data, carried, true) : data;
+  };
+}
+
+/** The variable a run's own process is told the names of the run's carried keys in (comma-separated): their values
+ *  come to it with the claim's other keys (run-child-host.ts handedKeys), never on this variable. */
+export const CARRIED_NAMES_ENV = "AGENTRUN_CARRIED_KEYS";
+
+/** The names among `handed` (a run's own process's keys, by name) whose values run `runId` carries in `redact`: what
+ *  its runner tells the process on CARRIED_NAMES_ENV. */
+export function carriedNamesOf(redact: Pick<HeldRedact, "carried">, runId: string, handed: readonly (readonly [string, string])[]): string[] {
+  const values = new Set(redact.carried(runId)?.heldValues?.() ?? []);
+  return handed.flatMap(([name, value]) => (values.has(value) ? [name] : []));
+}
+
+/** In a run's own process: carry into `redact`, for run `runId`, the values `env` holds under the names CARRIED_NAMES_ENV
+ *  lists, so the native journals of the run's sessions cut them before they name a record (carriedRecordCut), as its
+ *  runner cuts them from every commit. The variable is taken off `env`. */
+export function carryNamed(redact: Pick<HeldRedact, "carry">, runId: string, env: NodeJS.ProcessEnv): void {
+  const names = (env[CARRIED_NAMES_ENV] ?? "").split(",").filter(Boolean);
+  delete env[CARRIED_NAMES_ENV];
+  const values = names.flatMap((name) => (env[name] ? [env[name]] : []));
+  if (values.length) redact.carry(runId, values);
+}
+
 /** Every string inside `value` cut by `cut`: what the run's process writes, as the runner's redactor would cut it in a
  *  loop of its own (rule three: no secret the runner holds is written). `names`: each object's and map's names too (a
  *  model may write a value as a JSON name); two names cut to one are both kept, the later ones numbered. A number that

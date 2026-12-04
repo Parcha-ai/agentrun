@@ -41,6 +41,11 @@ export interface NativeJournalOptions {
   onPoison?: (err: unknown) => void;
   /** Characters per blob chunk. Default 2M. */
   blobPieceChars?: number;
+  /**
+   * The cut of each record's data before it is named and written. Default: the drive's (`DriveContext.cut`, its session
+   * writer's). A record over the inline limit is hashed after the cut, so its pieces are the text its name was made from.
+   */
+  cut?: (data: unknown) => unknown;
 }
 
 interface Queued {
@@ -81,6 +86,7 @@ export class NativeJournal {
   private readonly inlineMax: number;
   private readonly onPoison: (err: unknown) => void;
   private readonly pieceChars: number;
+  private readonly cut: ((data: unknown) => unknown) | undefined;
   /** The next batch number. */
   private n: number;
   /** Next position per stream (log plus queue). */
@@ -105,6 +111,7 @@ export class NativeJournal {
     this.inlineMax = options.inlineMaxBytes ?? DEFAULT_INLINE_MAX_BYTES;
     this.onPoison = options.onPoison ?? ((err) => ctx.halt?.(err));
     this.pieceChars = options.blobPieceChars ?? BLOB_PIECE_CHARS;
+    this.cut = options.cut ?? (ctx.cut ? (data) => ctx.cut!(data) : undefined);
     const state = ctx.state();
     this.n = journalBatches(state).length;
     for (const r of journalRecords(state)) {
@@ -224,15 +231,17 @@ export class NativeJournal {
     this.n = n + 1;
   }
 
-  /** A record as the batch stores it: inline, or offloaded to the blob stream (written before the batch). */
+  /** A record as the batch stores it, cut first (`cut`): inline, or offloaded to the blob stream (written before the
+   *  batch) under the hash of its cut text. */
   private async store(q: Queued): Promise<StoredEntry> {
     const id = q.id !== undefined ? { id: q.id } : {};
+    const data = this.cut ? this.cut(q.data) : q.data;
     // The transcript is what UIs read from the fold: it always stays inline.
-    if (q.stream === TRANSCRIPT) return { ...id, data: q.data };
-    const text = JSON.stringify(q.data);
+    if (q.stream === TRANSCRIPT) return { ...id, data };
+    const text = JSON.stringify(data);
     if (text === undefined) throw new TypeError(`agentrun-kernel: journal record on ${q.stream} is not JSON`);
     const bytes = encoder.encode(text).length;
-    if (bytes <= this.inlineMax) return { ...id, data: q.data };
+    if (bytes <= this.inlineMax) return { ...id, data };
     const hash = await sha256Hex(text);
     if (!this.blobs.has(hash)) {
       await writeBlob(this.ctx.world, this.ctx.runId, text, { hash, pieceChars: this.pieceChars });

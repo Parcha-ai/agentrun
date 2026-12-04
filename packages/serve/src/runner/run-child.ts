@@ -12,7 +12,7 @@ import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
-import { heldRedactor, processSecretRedactor } from "./redact.js";
+import { carryNamed, heldRedactor, processSecretRedactor } from "./redact.js";
 import { Channel } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
@@ -140,6 +140,8 @@ channel.expose("loop", async (method, args) => {
         ...(init.releaseMarginMs === undefined ? {} : { releaseMarginMs: init.releaseMarginMs }),
         releaseBy: () => releaseBy,
       };
+      // The run's own tool keys, as its runner carries them: its native journals cut them before they name a record.
+      carryNamed(loopDeps.redact, init.claim.runId, process.env);
       // Its runner counted the harness's key rows before it made this process (staysInRunner): never again here.
       loop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
       made(loop);
