@@ -162,7 +162,7 @@ async function messagesGateway(t) {
 }
 
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
-async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) {
+async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp } = {}) {
   const dir = scratch(t, "pi-pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -178,7 +178,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
 
   const gateway = api === "anthropic-messages" ? await messagesGateway(t) : await responsesGateway(t);
   const route = { provider: { api, origin: gateway.origin, credential: async () => "not-a-secret" }, model: api === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4 + usage.cacheRead * 0.1 + (usage.cacheWrite ?? 0) * 1.25) / 1e6, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1.25 } };
-  const sandbox = sandboxForClaim();
+  const sandbox = sandboxForClaim({ tmp: boxTmp });
   const logged = [];
   const fetched = [];
   const webEnvs = [];
@@ -409,6 +409,65 @@ test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at 
     return now.length >= 4 ? now : undefined;
   }, `the requests booked: ${said()}`);
   assert.deepEqual(kinds, ["runner.request", "runner.turn", "runner.request", "runner.turn"]);
+});
+
+test("a pi pane's cut output: pi writes the whole of it in the claim's folder, which the claim's end removes, and it is kept in the sandbox, whose path the model, a TUI and the session are told, for bash's and a person's !command's", { timeout: 120_000 }, async (t) => {
+  const boxTmp = scratch(t, "box-tmp");
+  const { data, server, logged, requests, plan } = await piPaneRun(t, { boxTmp });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+  const client = await rpcClient(t, handover);
+  // Every pi-<kind>-<hex> output file on the runner, under its data folder or its /tmp.
+  const spills = () => {
+    const found = [];
+    const walk = (dir) => { for (const e of readdirSync(dir, { withFileTypes: true })) e.isDirectory() ? walk(join(dir, e.name)) : /^pi-[a-z]+-[0-9a-f]{16}/.test(e.name) && found.push(join(dir, e.name)); };
+    walk(data);
+    return found;
+  };
+  const kept = (text) => /Full output: (\/tmp\/pi-bash-[0-9a-f]{16}\.log)/.exec(text)?.[1];
+
+  // The model's bash, cut: its whole output is in the sandbox at the path the result names, and read reads it there.
+  plan.push({ name: "bash", arguments: { command: "seq 1 30000" } });
+  const from = client.seen.length;
+  await client.send({ type: "prompt", message: "count" });
+  await until(() => client.seen.slice(from).some((m) => m.type === "agent_end"), `the turn's end: ${said()}`);
+  const end = client.seen.slice(from).find((m) => m.type === "tool_execution_end");
+  assert.equal(end?.isError, false, JSON.stringify(end));
+  const path = kept(JSON.stringify(end.result));
+  assert.ok(path, `the result names the sandbox's file: ${JSON.stringify(end.result).slice(-400)}`);
+  assert.equal(end.result.details.fullOutputPath, path);
+  assert.ok(!JSON.stringify(requests.at(-1)).includes(data), "the model is told no folder of the runner's");
+  assert.equal(readFileSync(join(boxTmp, path.slice("/tmp/".length)), "utf8").split("\n").at(-2), "30000", "the whole output, in the sandbox");
+  assert.equal(existsSync(path), false, "not in the runner's /tmp");
+  assert.deepEqual(spills(), [], "the runner keeps no copy");
+  plan.push({ name: "read", arguments: { path, offset: 29_999 } });
+  const readFrom = client.seen.length;
+  await client.send({ type: "prompt", message: "read it" });
+  await until(() => client.seen.slice(readFrom).some((m) => m.type === "agent_end"), `the read turn's end: ${said()}`);
+  const read = client.seen.slice(readFrom).find((m) => m.type === "tool_execution_end");
+  assert.equal(read?.isError, false, JSON.stringify(read));
+  assert.match(JSON.stringify(read.result), /30000/, "the model's read reaches it");
+
+  // A person's !command, cut: the model's next request names the sandbox's file, kept there.
+  const bash = await client.send({ type: "bash", command: "seq 1 40000" });
+  assert.equal(bash.success, true, JSON.stringify(bash));
+  assert.equal(bash.data.truncated, true);
+  const asked = requests.length;
+  const nextFrom = client.seen.length;
+  await client.send({ type: "prompt", message: "and that" });
+  await until(() => client.seen.slice(nextFrom).some((m) => m.type === "agent_end"), `the next turn's end: ${said()}`);
+  const told = JSON.stringify(requests[asked].input);
+  const named = new Set([...told.matchAll(/Full output: (\/tmp\/pi-bash-[0-9a-f]{16}\.log)/g)].map((m) => m[1]));
+  named.delete(path);
+  assert.equal(named.size, 1, `the !command's file named in the sandbox: ${told.slice(-600)}`);
+  const [person] = named;
+  assert.ok(!told.includes(data), "and no folder of the runner's");
+  assert.equal(readFileSync(join(boxTmp, person.slice("/tmp/".length)), "utf8").split("\n").at(-2), "40000");
+
+  // The claim's end takes pi's output folder with it.
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).runner === null, `the stop ends the pane: ${said()}`);
+  assert.deepEqual(spills(), [], "no output file of pi's left on the runner");
 });
 
 test("the front's commands: deny by default, read against the pinned pi; a new RPC command of pi's fails this until looked at", () => {

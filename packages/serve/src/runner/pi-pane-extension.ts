@@ -9,9 +9,14 @@
 // (user_bash). The tools work in /workspace, the sandbox's folder: pi's own working directory is `/` on the runner, which
 // no tool reaches.
 //
+// A result pi cuts (bash's, an MCP tool's) names a file with its whole text, which pi writes in its TMPDIR on the runner
+// (the claim's own folder, pi-attach.ts). Each is copied into the sandbox (the bridge's /keep), and the model and a TUI
+// are told the sandbox's path, where read and bash reach it.
+//
 // /resume and /tree are pi's interactive commands, which its RPC mode has none of: here as commands of this extension,
 // each a pick (ctx.ui.select, a dialog any RPC client draws) then pi's own switchSession or navigateTree.
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { sep } from "node:path";
 import type { BashOperations, EditOperations, ExtensionAPI, ExtensionCommandContext, ReadOperations, SessionTreeNode, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -52,6 +57,27 @@ export async function bridgeCall<T>(path: string, body: unknown, signal: AbortSi
   if (last?.failed !== undefined) throw Object.assign(new Error(last.failed), last.code ? { code: last.code } : {});
   if (last === undefined || !("done" in last)) throw new Error("the pane's tool bridge ended the call with no answer");
   return last.done as T;
+}
+
+/** The paths of pi's output files (utils/output-files.ts: `<TMPDIR>/pi-<kind>-<16 hex><ext>`) in `text`. */
+export function spillPaths(text: string, dir: string = tmpdir()): string[] {
+  const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return [...new Set(text.match(new RegExp(`${escaped}/pi-[a-z]+-[0-9a-f]{16}(?:\\.[A-Za-z0-9]{1,16})?`, "g")) ?? [])];
+}
+
+/** What the model is told in place of an output file's path when the sandbox could not take the file. */
+export const NOT_KEPT = "(not kept: the sandbox could not take it)";
+
+/** Each output file of pi's named in `value` kept in the sandbox (`keep`, the sandbox's path, or undefined when it could
+ *  not be), and `value` with each such path swapped for the sandbox's (or NOT_KEPT); undefined when it names none. */
+export async function keptIn<T>(value: T, keep: (path: string) => Promise<string | undefined>, dir: string = tmpdir()): Promise<T | undefined> {
+  const text = JSON.stringify(value);
+  if (text === undefined) return undefined;
+  const found = spillPaths(text, dir);
+  if (found.length === 0) return undefined;
+  let swapped = text;
+  for (const from of found) swapped = swapped.split(from).join((await keep(from)) ?? NOT_KEPT);
+  return JSON.parse(swapped) as T;
 }
 
 /** The image pi reads a file as, from its first bytes, as pi's own check tells (utils/mime.ts): JPEG, PNG (not an
@@ -264,6 +290,33 @@ export default function piPane(pi: ExtensionAPI): void {
   ];
   for (const tool of tools) pi.registerTool(tool as never);
   pi.on("user_bash", () => ({ operations: sandboxBash(CWD) }));
+  // pi's output files, each kept once: a tool's result's as it ends, so its session, a TUI and the model name the
+  // sandbox's path.
+  const kept = new Map<string, Promise<string | undefined>>();
+  const keep = (from: string) => {
+    let asked = kept.get(from);
+    if (!asked) {
+      asked = bridgeCall<{ path: string }>("/keep", { path: from }, undefined).then((got) => got.path, () => undefined);
+      kept.set(from, asked);
+    }
+    return asked;
+  };
+  pi.on("tool_result", async (event) => {
+    const result = { content: event.content, details: event.details, ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}) };
+    return (await keptIn(result, keep)) as typeof result | undefined;
+  });
+  // A person's `!command` cut: its file named by its message alone (pi's convertToLlm says the path), kept in the
+  // sandbox or not named; one of an earlier claim, gone with that claim's folder, is not named.
+  pi.on("context", async (event) => {
+    let changed = false;
+    const messages = await Promise.all(event.messages.map(async (message) => {
+      const from = message.role === "bashExecution" ? (message as { fullOutputPath?: unknown }).fullOutputPath : undefined;
+      if (typeof from !== "string") return message;
+      changed = true;
+      return { ...message, fullOutputPath: await keep(from) };
+    }));
+    return changed ? { messages } : undefined;
+  });
   // A switch goes only to a session of this pane's (its /resume's pick, from its own folder): pi's switchSession opens
   // whatever path it is given, so one named another way (another run's session, a file a link points at) is refused.
   pi.on("session_before_switch", (event, ctx) => {

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-const { default: piPane, bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, imageMimeType, ownSessionFile, sandboxOperations } = await import("../dist/runner/pi-pane-extension.js");
+const { default: piPane, bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, imageMimeType, keptIn, NOT_KEPT, ownSessionFile, sandboxOperations, spillPaths } = await import("../dist/runner/pi-pane-extension.js");
 // pi's own check (its utils/mime.js, which its package does not export), read beside its entry.
 const { detectSupportedImageMimeType } = await import(new URL("./utils/mime.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
 
@@ -147,4 +147,21 @@ test("a switch goes only to a session file of the pane's own: a regular .jsonl w
   assert.deepEqual(guard({ type: "session_before_switch", reason: "resume", targetSessionFile: join(sessions, "link-out.jsonl") }, ctx), { cancel: true });
   assert.deepEqual(guard({ type: "session_before_switch", reason: "resume", targetSessionFile: join(outside, "secret.jsonl") }, ctx), { cancel: true });
   assert.deepEqual(guard({ type: "session_before_switch", reason: "resume" }, ctx), { cancel: true });
+});
+
+test("pi's output files named in a result are each kept once and swapped for the sandbox's path, or for NOT_KEPT when the sandbox could not take one; a path elsewhere, or a result naming none, is left as it is", async () => {
+  const dir = "/data/claims/c1/tmp";
+  const bashFile = `${dir}/pi-bash-0123456789abcdef.log`;
+  const mcpFile = `${dir}/pi-mcp-fedcba9876543210.txt`;
+  const elsewhere = "/tmp/pi-bash-0000000000000000.log";
+  assert.deepEqual(spillPaths(`Full output: ${bashFile}] and ${bashFile}, ${mcpFile}; ${elsewhere}`, dir), [bashFile, mcpFile]);
+  const asked = [];
+  const keep = async (from) => (asked.push(from), from === bashFile ? "/tmp/pi-bash-0123456789abcdef.log" : undefined);
+  const result = { content: [{ type: "text", text: `[Full output: ${bashFile}]` }, { type: "text", text: `cut: ${mcpFile}` }], details: { fullOutputPath: bashFile } };
+  assert.deepEqual(await keptIn(result, keep, dir), {
+    content: [{ type: "text", text: "[Full output: /tmp/pi-bash-0123456789abcdef.log]" }, { type: "text", text: `cut: ${NOT_KEPT}` }],
+    details: { fullOutputPath: "/tmp/pi-bash-0123456789abcdef.log" },
+  });
+  assert.deepEqual(asked, [bashFile, mcpFile]);
+  assert.equal(await keptIn({ content: [{ type: "text", text: elsewhere }] }, keep, dir), undefined);
 });

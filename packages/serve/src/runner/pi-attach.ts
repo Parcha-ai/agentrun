@@ -30,11 +30,11 @@
 // private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
@@ -53,6 +53,14 @@ export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
 /** The name pi gives an MCP server's tool (its mcp.md: `mcp__<server>__<tool>`, each character but a letter, digit or
  *  `_` made `_`). */
 export const piMcpToolName = (server: string, tool: string) => `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
+
+/** pi's output files (the whole text of a result it cut: bash's pi-bash-<hex>.log, an MCP tool's pi-mcp-<hex><ext>), as
+ *  pi names them in its TMPDIR (utils/output-files.ts). */
+export const PI_SPILL_NAME = /^pi-[a-z]+-[0-9a-f]{16}(\.[A-Za-z0-9]{1,16})?$/;
+/** Where in the sandbox an output file of pi's is kept, so the model's read and bash reach it by the path it is told. */
+export const BOX_SPILL_DIR = "/tmp";
+/** The largest output file kept in the sandbox; a larger one is not kept, and the model is told so. */
+export const SPILL_MAX_BYTES = 64 * 1024 * 1024;
 
 /** The provider pi's models.json names the run's model under. */
 export const PI_PROVIDER = "agentrun";
@@ -255,6 +263,9 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     const bridgeToken = randomBytes(32).toString("base64url");
     const bridgeTokenFile = join(opts.dir, "bridge-token");
     await writeFile(bridgeTokenFile, bridgeToken, { mode: 0o600 });
+    // pi's TMPDIR: its output files go here, in the claim's folder (gone with it), not the runner's /tmp.
+    const spill = join(opts.dir, "tmp");
+    await mkdir(spill, { recursive: true, mode: 0o700 });
     const pathOf = (body: Record<string, unknown>) => {
       if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
       return body.path;
@@ -269,6 +280,20 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
         await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
       }),
+      // An output file of pi's (its TMPDIR's, by pi's name for one) copied into the sandbox's BOX_SPILL_DIR, then let go
+      // here: the path the model is told (pi-pane-extension.ts) is the sandbox's. Checked before any sandbox is got.
+      "/keep": async (body, _output, signal) => {
+        const from = pathOf(body);
+        if (dirname(from) !== spill || !PI_SPILL_NAME.test(basename(from))) throw new Error("only an output file of this pi's is kept");
+        const info = await lstat(from);
+        if (!info.isFile()) throw new Error("only an output file of this pi's is kept");
+        if (info.size > SPILL_MAX_BYTES) throw new Error(`the output is ${info.size} bytes, over the ${SPILL_MAX_BYTES} kept`);
+        const bytes = await readFile(from);
+        const to = `${BOX_SPILL_DIR}/${basename(from)}`;
+        await inBox((client) => boxWrite(client, to, bytes, signal));
+        await rm(from, { force: true });
+        return { path: to };
+      },
       "/exec": (body, output, signal) => inBox(async (client) => {
         if (typeof body.command !== "string") throw new Error("exec takes a command");
         const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
@@ -347,7 +372,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     const pi: ChildProcess = spawn(process.execPath, args, {
       cwd: "/",
       env: {
-        PATH: opts.path ?? "/usr/bin:/bin", HOME: work, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
+        PATH: opts.path ?? "/usr/bin:/bin", HOME: work, TMPDIR: spill, PI_CODING_AGENT_DIR: opts.agentDir, PI_OFFLINE: "1", PI_TELEMETRY: "0", NO_COLOR: "1",
         [keyEnv]: proxyKey, AGENTRUN_PANE_BRIDGE: `http://127.0.0.1:${bridgePort}`, AGENTRUN_PANE_BRIDGE_TOKEN_FILE: bridgeTokenFile,
         ...(opts.mcp ? { [mcpTokenEnv]: opts.mcp.token } : {}),
       },

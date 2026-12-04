@@ -13,8 +13,9 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const BASE_ENV = { PATH: "/usr/local/bin:/usr/bin:/bin" };
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
-/** `computer`'s process calls answered by real processes on this machine, its /workspace being `root`. */
-export function realProcesses(computer, root) {
+/** `computer`'s process calls answered by real processes on this machine, its /workspace being `root`, and its /tmp
+ *  `tmp` when given (a sandbox's own, apart from this machine's). */
+export function realProcesses(computer, root, { tmp } = {}) {
   const table = new Map();
   let next = 1;
   const host = (path) => join(root, path.slice("/workspace".length));
@@ -28,7 +29,7 @@ export function realProcesses(computer, root) {
   });
 
   // An argument that is a path in /workspace (a pi pane's file tool names its file so) is the same path on the bound folder.
-  const inBox = (arg) => (arg === "/workspace" || arg.startsWith("/workspace/") ? host(arg) : arg);
+  const inBox = (arg) => (arg === "/workspace" || arg.startsWith("/workspace/") ? host(arg) : tmp && (arg === "/tmp" || arg.startsWith("/tmp/")) ? join(tmp, arg.slice("/tmp".length)) : arg);
   computer.overrides["process.start"] = ({ argv, cwd = "/workspace", env = {}, stdin = false }) => new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1).map(inBox), { cwd: host(cwd), env: { ...BASE_ENV, ...env }, detached: true, stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"] });
     child.stdin?.on("error", () => {});
@@ -86,8 +87,9 @@ export function realProcesses(computer, root) {
 
 /** A runner's computerForClaim(launch, store, deps) stand-in that gives the run a sandbox: the fake computer over the
  *  run's own folder (Mode 1, a bind of it, as Docker's mount is), its process calls run for real (realProcesses), its
- *  mount checked with the computer module's readBackOf. `made` gets each computer, `released` counts the releases. */
-export function sandboxForClaim() {
+ *  mount checked with the computer module's readBackOf, its /tmp `tmp` when given. `made` gets each computer,
+ *  `released` counts the releases. */
+export function sandboxForClaim({ tmp } = {}) {
   const made = [];
   let released = 0;
   return {
@@ -96,7 +98,7 @@ export function sandboxForClaim() {
     forClaim: async (_launch, _store, deps) => {
       const spec = await deps.workspace.mountSpec();
       if (spec?.kind !== "bind") throw new Error(`the fake sandbox binds a folder of this machine (Mode 1), not ${JSON.stringify(spec)}`);
-      const computer = realProcesses(fakeComputer(spec.path), spec.path);
+      const computer = realProcesses(fakeComputer(spec.path), spec.path, { tmp });
       made.push(computer);
       return { computer: { kind: "sandbox", computer, check: { readBackOf } }, release: async () => void (released += 1) };
     },
