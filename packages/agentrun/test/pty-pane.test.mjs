@@ -1,0 +1,167 @@
+// The terminal of a pane whose CLI draws its own terminal UI on the runner (lib/pty-pane.mjs), against the runner's real
+// terminal host (serve runner/pty-host.ts) running small shell programs under real pseudo-terminals: what is typed
+// reaches the CLI and its screen is written here, a resize is the CLI's, Ctrl-] leaves with the CLI running and the
+// next attach shows its screen at once, a dropped connection attaches again to the same terminal, one that ended
+// meanwhile attaches the pane's latest, the CLI's end ends this, and the round trip is measured.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { WebSocket } from "ws";
+import { startPtyHost } from "../../serve/dist/runner/pty-host.js";
+import { ESCAPE, RESTORE, runPtyPane, statsLine } from "../lib/pty-pane.mjs";
+
+const ENV = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
+
+async function until(check, what, ms = 5_000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** A terminal of the test's: what is written kept, keys typed with `type`, a size it can change. */
+function terminal(columns = 100, rows = 30) {
+  let input;
+  let resize;
+  const t = {
+    columns,
+    rows,
+    written: "",
+    started: 0,
+    stopped: 0,
+    start: (onInput, onResize) => ((input = onInput), (resize = onResize), (t.started += 1)),
+    stop: () => void (t.stopped += 1),
+    write: (bytes) => void (t.written += Buffer.from(bytes).toString("utf8")),
+    type: (text) => input(Buffer.from(text, "utf8")),
+    resizeTo: (c, r) => ((t.columns = c), (t.rows = r), resize()),
+    sees: (text) => until(() => t.written.includes(text), JSON.stringify(text)),
+  };
+  return t;
+}
+
+async function host(t, script) {
+  const h = await startPtyHost({ program: (ask) => ({ file: "/bin/sh", args: ["-c", typeof script === "function" ? script(ask) : script], cwd: "/", env: ENV }) });
+  t.after(() => h.stop());
+  return h;
+}
+const urlOf = (h) => `ws://127.0.0.1:${h.port}`;
+
+test("keys reach the CLI and its screen is written here; a resize is the CLI's; Ctrl-] leaves and the terminal is restored", async (t) => {
+  const h = await host(t, "while read line; do echo \"got=$line size=$(stty size)\"; done");
+  const term = terminal(100, 30);
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: WebSocket, pingMs: 20 });
+  term.type("hello\r");
+  await term.sees("got=hello size=30 100");
+  term.resizeTo(80, 24);
+  term.type("again\r");
+  await term.sees("got=again size=24 80");
+  await until(() => h.terminals()[0]?.cols === 80, "the host's size");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  term.type(`after${String.fromCharCode(ESCAPE)}not-sent`);
+  const result = await running;
+  assert.equal(result.left, "escape");
+  assert.equal(term.stopped, 1);
+  assert.ok(result.stats.rttMs.length >= 1, "pings were answered");
+  assert.ok(result.stats.attachMs.length === 1 && result.stats.attachMs[0] >= 0);
+  assert.match(statsLine(result.stats), /^rtt p50 \d+ ms p95 \d+ ms \(\d+ pings\); first screen \d+ ms; 1 attach; \d+ bytes in, \d+ out$/);
+  assert.equal(h.terminals().length, 1, "the CLI goes on after this leaves");
+
+  // The next attach is shown the screen at once, and what was typed before the escape reached the CLI; what after did not.
+  const next = terminal(80, 24);
+  const again = runPtyPane({ url: urlOf(h), token: h.token, terminal: next, WebSocketImpl: WebSocket });
+  await next.sees("got=again size=24 80");
+  next.type("\r");
+  await next.sees("got=after size=24 80");
+  assert.ok(!next.written.includes("not-sent"));
+  next.type(String.fromCharCode(ESCAPE));
+  await again;
+  assert.ok(RESTORE.includes("\x1b[?1049l") && RESTORE.includes("\x1b[?2004l"));
+});
+
+test("an attach to a pane that is up is one handshake; to one not up, waitUp is asked between tries", async (t) => {
+  const h = await host(t, "echo START; exec cat");
+  const opened = [];
+  // The first two opens find nothing listening (a parked pane's route answers 404 until it is up).
+  class NotYet extends WebSocket {
+    constructor(url, options) {
+      opened.push(url);
+      super(opened.length <= 2 ? "ws://127.0.0.1:1" : url, options);
+    }
+  }
+  const waited = [];
+  const term = terminal();
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: NotYet, waitUp: async (say) => (waited.push(1), say("waking")) });
+  await term.sees("START");
+  assert.equal(opened.length, 3);
+  assert.equal(waited.length, 2, "asked before each try after the first");
+  assert.ok(term.written.includes("[agentrun: waking]"));
+  term.type(String.fromCharCode(ESCAPE));
+  assert.equal((await running).stats.attaches, 1);
+
+  const direct = [];
+  class Counted extends WebSocket {
+    constructor(url, options) {
+      direct.push(url);
+      super(url, options);
+    }
+  }
+  const up = terminal();
+  const again = runPtyPane({ url: urlOf(h), token: h.token, terminal: up, WebSocketImpl: Counted, waitUp: async () => assert.fail("waitUp is not asked of a pane that is up") });
+  await up.sees("START");
+  up.type(String.fromCharCode(ESCAPE));
+  await again;
+  assert.equal(direct.length, 1);
+});
+
+test("a viewer let go (the socket closed under it) attaches again to its own terminal, not the pane's latest", async (t) => {
+  const h = await host(t, (ask) => `echo "who=${ask.resume ?? "first"}"; exec cat`);
+  const term = terminal();
+  let sockets = [];
+  class Tracked extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      sockets.push(this);
+    }
+  }
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: Tracked, waitUp: async () => undefined });
+  await term.sees("who=first");
+  const mine = h.terminals()[0].id;
+  // Another terminal starts and is the pane's latest.
+  const other = terminal();
+  const second = runPtyPane({ url: urlOf(h), token: h.token, terminal: other, hello: { pty: "new", resume: "conv-2" }, WebSocketImpl: WebSocket });
+  await other.sees("who=conv-2");
+  sockets[0].terminate();
+  await until(() => sockets.length === 2 && sockets[1].readyState === 1, "the attach again");
+  term.type("still-mine\r");
+  await term.sees("still-mine");
+  assert.ok(!term.written.includes("who=conv-2"));
+  const viewersOf = (id) => h.terminals().find((x) => x.id === id)?.viewers;
+  await until(() => viewersOf(mine) === 1, "one viewer on the first terminal");
+  other.type(String.fromCharCode(ESCAPE));
+  term.type(String.fromCharCode(ESCAPE));
+  await Promise.all([running, second]);
+  sockets = [];
+});
+
+test("the CLI's end ends this with its code; a run's end ends it too; a refused token fails through waitUp", async (t) => {
+  const h = await host(t, "read line; exit 5");
+  const term = terminal();
+  const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, WebSocketImpl: WebSocket });
+  await until(() => h.terminals().length === 1, "the terminal");
+  term.type("\r");
+  const result = await running;
+  assert.deepEqual(result.exited, { code: 5 });
+  assert.equal(term.stopped, 1);
+
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  const watching = runPtyPane({ url: urlOf(h), token: h.token, terminal: terminal(), WebSocketImpl: WebSocket, ended });
+  await until(() => h.terminals().length === 1, "a new terminal");
+  end("cancelled");
+  assert.equal((await watching).ended, "cancelled");
+
+  const refused = await runPtyPane({ url: urlOf(h), token: "not-the-token", terminal: terminal(), WebSocketImpl: WebSocket, waitUp: async () => { throw new Error("The server refused this CLI's token for the run's session."); } });
+  assert.match(refused.failed.message, /refused this CLI's token/);
+});
