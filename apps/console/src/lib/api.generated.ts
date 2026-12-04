@@ -1606,6 +1606,7 @@ export interface components {
       started_at: string | null;
       tool_use_id?: string;
       for_tool?: string;
+      execution_path?: string;
       input_tokens_max?: number;
     }[];
   };

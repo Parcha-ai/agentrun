@@ -4528,7 +4528,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "launchhook/1",
     },
   },
-  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts).
+  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts); inflight/2: where a decision in flight is asked.
   TimelinePage: {
     in_flight: {
       type: "array",
@@ -4537,10 +4537,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         type: "object", additionalProperties: false, required: ["kind", "name", "started_at"],
         properties: {
           kind: { enum: ["model", "tool"], description: "A model request, or a tool call." },
-          name: { type: "string", description: "The model, by the id its request names (`inkling-2-mini`), or the tool." },
+          name: { type: "string", description: "The model, by the id its request names (`inkling-2-mini`), the tool, or `decision` for a workflow decision's request (its booking names the decision, not a model)." },
           started_at: { type: ["string", "null"], format: "date-time", description: "When it was sent; null for a model request recorded before requests were stamped." },
           tool_use_id: { type: "string", description: "A tool call's id, as its `tool_use` row carries it." },
           for_tool: { type: "string", description: "A tool's own model request (a web search's, a learned workflow's), which runs inside that tool's call." },
+          execution_path: { type: "string", description: "A workflow decision's: the execution path the run keeps its request at, its node's (`/root/steps/0/items/1/body`, the node of a map's second item), or for a loop's `until` the loop's own. The run's graph's node for that path (each item's or iteration's index dropped) is what it decides. Absent when the run's saved progress does not say, or the path holds a value the run's cut would change.", "x-agentrun-serve": "inflight/2" },
           input_tokens_max: { type: "integer", minimum: 0, description: "A model request's input, at most, as it was admitted." },
         },
       },

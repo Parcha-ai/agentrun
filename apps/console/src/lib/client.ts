@@ -86,12 +86,13 @@ const SIGNING_IN = new Set(["/auth/sign-in", "/setup"]);
  *  every 401 but signing in's own, so the console knows its session ended (a sign-out in another tab, an expiry) at
  *  the first read the server refuses, whichever page made it. */
 export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), base = "/v2", onSignedOut }: { fetch?: typeof fetch; base?: string; onSignedOut?: () => void } = {}) {
-  async function call<T>(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean } = {}): Promise<T> {
+  async function call<T>(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean; blob?: boolean } = {}): Promise<T> {
     return (await callTagged<T>(method, path, opts)).body;
   }
   /** A request and its response's ETag (an agent's current revision, for the next If-Match). `text`: the body as text
-   *  whatever its type (a run's file is its bytes, never parsed). */
-  async function callTagged<T>(method: string, path: string, { body, headers = {}, signal, text = false }: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean } = {}): Promise<{ body: T; etag: string | null; status: number }> {
+   *  whatever its type (a run's file is its bytes, never parsed). `blob`: the body as its bytes, a Blob of its type (an
+   *  image to draw). */
+  async function callTagged<T>(method: string, path: string, { body, headers = {}, signal, text = false, blob = false }: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean; blob?: boolean } = {}): Promise<{ body: T; etag: string | null; status: number }> {
     // Every write is JSON, a bodiless DELETE too: the server takes the cookie on a write only with this type.
     const json = body !== undefined || (method !== "GET" && method !== "HEAD");
     // A read, or a write with an Idempotency-Key, rides out a server restarting (restartWait); any other write is sent once.
@@ -125,7 +126,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       if (Array.isArray(e?.problems)) err.problems = e.problems;
       throw err;
     }
-    const out = !text && (res.headers.get("content-type") ?? "").includes("json") ? ((await res.json()) as T) : ((await res.text()) as T);
+    const out = blob ? ((await res.blob()) as T) : !text && (res.headers.get("content-type") ?? "").includes("json") ? ((await res.json()) as T) : ((await res.text()) as T);
     return { body: out, etag: res.headers.get("etag"), status: res.status };
   }
   const agent = (id: string) => `/agents/${encodeURIComponent(id)}`;
@@ -333,8 +334,11 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       if (of) q.set("agent", of);
       return call<Stats>("GET", `/stats${q.size ? `?${q}` : ""}`);
     },
-    /** A run file's URL on this origin (a rendered page's image), for an <img>: the session cookie goes with it. */
+    /** A run file's URL on this origin, for a download's link or a recording's player: the session cookie goes with it. */
     fileUrl: (id: string, path: string) => `${base}${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`,
+    /** A run file's bytes as a Blob (a page image the workflow views draw), read as every other request is: the same
+     *  credentials, a 401 ending the session, a restart ridden out. */
+    readFileBlob: (id: string, path: string, signal?: AbortSignal) => call<Blob>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`, { blob: true, signal, headers: { accept: "*/*" } }),
     /** The tool keys and where each field is set, never a value (a serve extension; 404 on a server without it). */
     listToolKeys: () => call<ToolKeys>("GET", "/settings/tool-keys"),
     /** Saves the given fields of one key (204); its other fields stay. No Idempotency-Key: the same PUT twice is the same

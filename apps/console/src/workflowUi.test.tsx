@@ -214,14 +214,20 @@ describe("the workflow views and the server", () => {
     const fetch = vi.fn(async () => new Response("{}"));
     vi.stubGlobal("fetch", fetch);
     const open = vi.spyOn(XMLHttpRequest.prototype, "open");
-    const fileUrl = vi.fn((ref: string) => `host-file:${ref}`);
+    const readFile = vi.fn(async (ref: string) => new Blob([ref]));
     const validate = vi.fn(async (_body: { workflow: unknown; tools?: string[] }): Promise<WorkflowCheck> => ({ ok: true, issues: [], warnings: [] }));
     const host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
-    const data = escalated.body as unknown as RunGraph;
-    await act(async () => { root!.render(createElement(RunGraphView, { data, fileUrl, initial: { path: "/root/steps/0" } })); });
+    // The judge's decision with a page it saw: the drawer reads it through the host's function, as a Blob.
+    const recorded = escalated.body as unknown as RunGraph;
+    const data = { ...recorded, decisions: recorded.decisions.map((d) => ({ ...d, images: [{ token: "<page1>", ref: "pages/1.png", url: null }] })) } as unknown as RunGraph;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => "blob:page");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    await act(async () => { root!.render(createElement(RunGraphView, { data, readFile, initial: { path: "/root/steps/1" } })); });
     expect(host.querySelector("[data-node-drawer]")).toBeTruthy();
+    expect(readFile.mock.calls.map(([ref]) => ref)).toEqual(["pages/1.png"]);
+    expect(host.querySelector("[data-node-drawer] img")?.getAttribute("src")).toBe("blob:page");
     const text = JSON.stringify({ v: 2, name: "t", root: { node: "chain", steps: [{ node: "code", label: "a", code: "(s) => s" }] } }, null, 2);
     await act(async () => { root!.render(createElement(WorkflowEditor, { text, onText: () => {}, validate, tools: ["web_fetch"] })); });
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
