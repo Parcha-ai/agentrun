@@ -44,13 +44,15 @@ export function fillsPlaceholders(node: WorkflowNodeJson, field: string): boolea
 export type Completion = { name: string; from: string };
 
 /** The names `field` of the node at `path` may read that begin with `prefix`, once each, in the order the edits give
- *  them, with what sets each: the workflow's input, the engine (an item), or the node that writes it, by its label. */
+ *  them, with what sets each: the workflow's input, the engine (an item, or its place), or the node that writes it, by
+ *  its label. */
 export function completions(doc: WorkflowDocument, path: string, field: string, prefix: string): Completion[] {
   const out = new Map<string, Completion>();
   for (const { name, from } of namesInScope(doc, path, field)) {
     if (!name.startsWith(prefix) || out.has(name)) continue;
     const label = nodeAt(doc, from)?.label;
-    out.set(name, { name, from: from === "input" ? "The workflow's input" : from === "engine" ? "The item this node is on" : typeof label === "string" ? `${label} (${from})` : from });
+    const engine = name === "item_index" ? "The place of the item this node is on, from 0" : "The item this node is on";
+    out.set(name, { name, from: from === "input" ? "The workflow's input" : from === "engine" ? engine : typeof label === "string" ? `${label} (${from})` : from });
   }
   return [...out.values()];
 }
