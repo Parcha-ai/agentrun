@@ -21,6 +21,15 @@ describe("ToolCard", () => {
     expect(html(effect({ output: null }))).toContain("Finished with no output.");
     expect(html(effect({ output: null, status: "working", endedAt: null }))).toContain("Running");
   });
+  it("shows a cut call's words muted as why it stopped, and keeps a failed call's words destructive", () => {
+    const cut = html(effect({ status: "stopped", output: null, error: 'call node "ask": llm failed: the provider refused the request' }));
+    expect(cut).toContain("Stopped: call node");
+    expect(cut).not.toContain("text-destructive-text");
+    const bare = html(effect({ status: "stopped", output: null, error: "stopped" }));
+    expect(bare).toContain("Stopped before it answered.");
+    expect(bare).not.toContain("text-destructive-text");
+    expect(html(effect({ status: "failed", output: null, error: "boom" }))).toContain("text-destructive-text");
+  });
 });
 
 describe("NodeDrawer, a map item", () => {
