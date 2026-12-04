@@ -18,12 +18,15 @@ const CAPS = ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"];
 /** Root for what follows: the command's own user when it is root, else passwordless sudo, which the install checked. */
 export const ROOT = 'p=; [ "$(id -u)" = 0 ] || p="sudo -n"';
 
+/** held()'s words when the daemon's path is not root's alone: missing, another owner's, or writable by another user. */
+export const NOT_HELD = "is not root's alone:";
+
 /** Whether the daemon at d is root's alone: the binary and every directory above it owned by root and writable by no
  *  group or other user (and so no symbolic link, no ACL). Else a user who could rename an entry on the path could put
  *  another binary there, which init and every bridge would run as root. Only root can change an owner or a mode, so a
  *  path that holds once holds until root changes it. Prints why it does not, and fails. `ls -ldn` is in BusyBox and
  *  coreutils alike; a trailing `.` (an SELinux label) is allowed, a `+` (an ACL) is not. */
-const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d is not root\'s alone: $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
+const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d ' + NOT_HELD + ' $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
 
 /** Installs the uploaded daemon root-owned and read-only to its user, makes its home and socket directory (init gives
  *  them to the daemon's user), and prints who installed it and the installed binary's sha256. As root, or through passwordless sudo; else

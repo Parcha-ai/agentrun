@@ -92,6 +92,7 @@ import {
 	INSTALL_LINE,
 	INSTALL_REFUSED,
 	installerOf,
+	NOT_HELD,
 	READY_DONE,
 	START_REFUSED,
 } from "./scripts.js";
@@ -1601,9 +1602,11 @@ export class HostedProvider implements ComputerProvider {
 		if (!ran.ok) return ran;
 		const printed = `${ran.value.stdout} ${ran.value.stderr}`.trim();
 		const read = /^sha256 ([0-9a-f]{64})$/m.exec(ran.value.stdout)?.[1];
-		// Only verify's refusal forgets the image (its exit 7, or a sha256 line of another daemon); a read-back that said
-		// no sha256 otherwise refuses this create alone.
+		// Only verify's refusals forget the image: its exit 7 or a sha256 line of another daemon, and held's words (the
+		// image's daemon path missing or not root's alone). A read-back that said no sha256 otherwise refuses this create
+		// alone.
 		if (ran.value.exitCode === 7 || (read !== undefined && read !== sha256)) return this.#bakedMismatch(baked, sha256, read, `exit ${ran.value.exitCode}: ${printed}`);
+		if (read === undefined && printed.includes(NOT_HELD)) return this.#bakedUnheld(baked, printed);
 		if (read === undefined) return this.#fail("refused", `readying the daemon from the baked image ${baked.image} failed before it was read back (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}; the image is kept`);
 		if (pid1) {
 			if (ran.value.exitCode !== 0) return this.#fail("refused", `readying the daemon from the baked image ${baked.image} failed (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}`);
@@ -1627,15 +1630,27 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
+	 * A baked image whose daemon path held() refused (printed, its words): the daemon missing from the image, or a path
+	 * not root's alone. Every machine made from the image would be refused the same way, so the image is forgotten and
+	 * the create refused in those words.
+	 */
+	async #bakedUnheld(baked: { key: string; image: string }, printed: string): Promise<Result<never>> {
+		await this.#forgetBaked(baked);
+		return this.#fail("refused", `the baked image ${baked.image} holds no daemon root's alone: ${printed.trim().slice(0, 300)}, so it was not started; the image is forgotten, and the next create installs the daemon`);
+	}
+
+	/**
 	 * A bridge that carried ready and ended before hello with no READY_DONE: ready failed, so init was never started.
 	 * Refused in ready's words, read from the bridge's stderr, as a one-shot ready's are: a sha256 line of another daemon
-	 * (verify's exit 7, which always says it) forgets the image; anything else keeps it. No words at all (a log stream
-	 * that ended or broke) prove nothing of ready: the create fails vendor, never refused. Other words with no sha256
-	 * line, a bus that would not close, or another failure refuse this create alone.
+	 * (verify's exit 7, which always says it) or held's words with none (the image's daemon path missing or not root's
+	 * alone) forget the image; anything else keeps it. No words at all (a log stream that ended or broke) prove nothing
+	 * of ready: the create fails vendor, never refused. Other words with no sha256 line, a bus that would not close, or
+	 * another failure refuse this create alone.
 	 */
 	async #readyRefused(said: string, ready: BridgeReady): Promise<Result<never>> {
 		const read = /^sha256 ([0-9a-f]{64})$/m.exec(said)?.[1];
 		if (read !== undefined && read !== ready.sha256) return this.#bakedMismatch(ready.baked, ready.sha256, read, said.trim());
+		if (read === undefined && said.includes(NOT_HELD)) return this.#bakedUnheld(ready.baked, said);
 		if (said.trim() === "") return this.#fail("vendor", `the bridge that carried ready ended before ready said a word (its output stream ended or broke), so nothing is known of the daemon in the baked image ${ready.baked.image}; the image is kept`);
 		if (read === undefined) return this.#fail("refused", `readying the daemon from the baked image ${ready.baked.image} failed before it was read back: ${said.trim().slice(0, 500)}; the image is kept`);
 		const start = this.#startSaid({ exitCode: undefined, stdout: said, stderr: "" });
