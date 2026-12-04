@@ -3233,7 +3233,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [journalOf, rootOf] = [harness, root];
           if (!named || !journalOf || !rootOf || !gate || gate.sealed) return;
           const [kind, data] = answer === "allow"
-            ? [LEARNED_ALLOWED, { call: call.callId }]
+            ? [LEARNED_ALLOWED, { call: call.callId, workflow: named.workflow, digest: named.digest }]
             : [LEARNED_NODES, (learnedCallRan(await entriesOf(gate.journal, rootOf.id, context), call.callId, call.replayed === true) ? failedRecord : refusedRecord)(call.callId, named.workflow, named.digest, "agent")];
           await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind, data: data as unknown as JsonValue }), context).catch(unlessSealed);
         };
