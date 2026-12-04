@@ -26,7 +26,7 @@ import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
-import { serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
+import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
 
@@ -64,6 +64,10 @@ export interface CodexProvider {
   plan?: boolean;
   /** Told the credential a request was sent with when the provider answered 401 to it (ModelProxyOptions.credentialRefused). */
   refused?: (credential: string) => void | Promise<void>;
+  /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
+   *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
+   *  they never reach its process. Send a gateway's only to it. */
+  headers?: Readonly<Record<string, string>>;
 }
 
 /** Codex's own web search, as a session may turn it on: `live` (it searches the web as it runs). */
@@ -154,6 +158,8 @@ export async function resumedRollout(journal: NativeJournal): Promise<string[]> 
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   if (options.webSearch !== undefined && options.webSearch !== "live") throw new TypeError("agentrun-harness-codex: webSearch is \"live\" or absent");
+  const headersWrong = hostHeaderProblems(options.provider?.headers);
+  if (headersWrong.length) throw new Error(`agentrun-harness-codex: provider.headers: ${headersWrong.join("; ")}`);
   // The skills first: a skill Codex would skip or list under another name is the host's to fix, binary or not.
   const skills = options.skills ?? [];
   const skillsWrong = skillProblems(skills);
@@ -296,6 +302,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+              ...(options.provider.headers ? { headers: options.provider.headers } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
               // The proxy waits on a silent model as long as Codex does on one (a model on the host's own machine).
               ...(options.streamIdleMs !== undefined ? { stallMs: options.streamIdleMs } : {}),
@@ -376,6 +383,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+        ...(options.provider.headers ? { headers: options.provider.headers } : {}),
         ...(options.price ? { price: search ? withWebSearches(options.price) : options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),

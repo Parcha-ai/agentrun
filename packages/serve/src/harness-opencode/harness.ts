@@ -69,7 +69,7 @@ export interface OpenCodeHarnessOptions {
   confine?: ConfineChild;
   parentWatch?: ParentWatch;
   /** The provider the proxy forwards to and its credential, read per request. */
-  provider: { origin: string; credential: () => Promise<string> | string };
+  provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>> };
   hooks: ModelProxyHooks;
   price?: ModelProxyOptions["price"];
   maxOutputTokens?: number;
@@ -317,6 +317,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       model: options.model,
       origin: options.provider.origin,
       credential: async () => (await options.provider.credential()) ?? "",
+      ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.price ? { price: options.price } : {}),
       log,
       ...(options.fetch ? { fetch: options.fetch } : {}),
