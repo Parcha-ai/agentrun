@@ -34,8 +34,9 @@ import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { PANE_NOTIFICATIONS, screen } from "./codex-front-methods.js";
 import type { RpcMessage, Upstream, UpstreamClient } from "./codex-upstream.js";
 
-/** A command for the run's computer: its argv, folder, time, the environment it adds, and the bytes kept of each stream. */
-export type FrontCommand = { readonly argv: readonly string[]; readonly cwd: string; readonly timeoutMs: number; readonly env?: Readonly<Record<string, string>>; readonly maxOutput?: number };
+/** A command for the run's computer: its argv, folder, time, the environment it adds, the bytes kept of each stream, and
+ *  the signal that stops it there (a person's interrupt of their own `!command`). */
+export type FrontCommand = { readonly argv: readonly string[]; readonly cwd: string; readonly timeoutMs: number; readonly env?: Readonly<Record<string, string>>; readonly maxOutput?: number; readonly signal?: AbortSignal };
 export type FrontRun = (command: FrontCommand) => Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
 export type CodexFrontOptions = {
@@ -136,6 +137,9 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
   const { log } = opts;
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 256 << 20 });
   const sockets = new Set<WebSocket>();
+  /** A person's `!command`s running, by the turn the front made for each: an interrupt of that turn (from any attached
+   *  TUI) stops the command in the sandbox, since app-server, which never saw the turn, could not. */
+  const shells = new Map<string, AbortController>();
   const http = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
   const digest = (text: string) => createHash("sha256").update(text).digest();
   const expected = digest(`Bearer ${opts.token}`);
@@ -242,6 +246,11 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         log?.(`codex-front: refused the TUI's ${method.slice(0, 80)}: ${screened.refuse.message}`);
         return void toClient({ id, error: screened.refuse });
       }
+      const interrupted = method === "turn/interrupt" ? shells.get(String((screened.params as { turnId?: unknown } | undefined)?.turnId)) : undefined;
+      if (interrupted) {
+        interrupted.abort();
+        return void toClient({ id, result: {} });
+      }
       if (screened.dropped?.length) log?.(`codex-front: the TUI's ${method} went without ${screened.dropped.join(", ").slice(0, 400)}`);
       if (method === "model/list" && opts.model) lists.add(id);
       if (method === "thread/start") starts.add(id);
@@ -266,23 +275,27 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       toClient({ method: "turn/started", params: { threadId, turn: turn("inProgress", null) }, emittedAtMs: Date.now() });
       toClient({ method: "item/started", params: { item: { ...item, status: "inProgress", aggregatedOutput: null, exitCode: null, durationMs: null, startedAtMs: startedAt, completedAtMs: null }, threadId, turnId, startedAtMs: startedAt }, emittedAtMs: Date.now() });
       opts.clock?.work.start();
+      const stop = new AbortController();
+      shells.set(turnId, stop);
       let exitCode: number | null = null;
       let output = "";
       try {
-        const ran = await opts.run({ argv: ["bash", "-lc", command], cwd, timeoutMs });
+        const ran = await opts.run({ argv: ["bash", "-lc", command], cwd, timeoutMs, signal: stop.signal });
         const both = `${ran.stdout}${ran.stderr}`;
         exitCode = ran.exitCode;
         output = ran.timedOut ? `${both}${both.endsWith("\n") || !both ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : both;
       } catch (error) {
-        output = `agentrun: the command did not run in the box: ${(error as Error).message}\n`;
+        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command did not run in the box: ${(error as Error).message}\n`;
       } finally {
+        shells.delete(turnId);
         opts.clock?.work.end(Date.now());
       }
+      const status = stop.signal.aborted ? "interrupted" : "completed";
       const completedAt = Date.now();
       if (output) toClient({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId, delta: output }, emittedAtMs: Date.now() });
       toClient({ method: "item/completed", params: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
-      toClient({ method: "turn/completed", params: { threadId, turn: turn("completed", completedAt) }, emittedAtMs: Date.now() });
+      toClient({ method: "turn/completed", params: { threadId, turn: turn(status, completedAt) }, emittedAtMs: Date.now() });
       if (upstream.open) {
         const text = userShellRecord(command, exitCode, completedAt - startedAt, output);
         upstream.send({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });
@@ -323,6 +336,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
     port: (http.address() as AddressInfo).port,
     close: async () => {
       for (const socket of sockets) socket.terminate();
+      for (const stop of shells.values()) stop.abort();
       wss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));
     },

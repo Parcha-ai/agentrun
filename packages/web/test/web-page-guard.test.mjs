@@ -7,8 +7,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as web from "./fixtures/web-entries.mjs";
-import { createWeb } from "../dist/index.js";
-import { deciderFrom, webFetchText } from "../dist/server.js";
+import { createWeb, webFetchText } from "../dist/index.js";
+import { deciderFrom } from "../dist/server.js";
 import { decideWeb, LONG, policySteps, PUBLIC, scoringProvider, SCORES, TASK } from "./fixtures/decide-runs.mjs";
 
 const priced = (provider) => deciderFrom(provider, { price: { requestUsd: 0.0002 } });

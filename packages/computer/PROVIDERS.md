@@ -968,8 +968,8 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   proxy before it leaves the machine's network, and the probe also checks that init's relay answers and that the
   proxy serves the spec's form. If any step fails after the machine exists, it
   deletes the machine and waits until `get` answers none, twice running.
-- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot(id, name, ctx), find?(name, ctx),
-  forget(image, ctx), images?(prefix, ctx) }`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
+- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot?(id, name, ctx), build?(req, ctx),
+  find?(name, ctx), forget(image, ctx), images?(prefix, ctx) }`, with `snapshot` or `build`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
   that `create` takes as `MachineRequest.image`, and answers a `BakedImage`: its ref and, where your API drops it, when.
   `forget` deletes the image. The name is
   `<prefix>-<the scope, host and image, 8 hex>-<the daemon's sha256, 12>`, the same in every process, so where your
@@ -991,6 +991,24 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   each bake AgentRun lists the bake's own prefix (the name less the daemon's 12 hex) and deletes with `forget`, by that
   id, every image of another daemon build last used more than `bake.sweepAfterMs` ago (`HostedOptions`, 7 days by
   default); never the current build's, never one with no last use, never another name.
+  Where your vendor builds an image itself from a Dockerfile, give `build(req, ctx)` in `snapshot`'s place
+  (`BakeBuild`, Daytona's way): `FROM` the spec's image pinned to its digest, the daemon's bytes and an entrypoint
+  script copied in, each held to its sha256 as the build copies it, root's and mode 755. There is no seed machine. The
+  build's name holds the entrypoint's sha256 with the daemon's, so a changed script is a new image. The entrypoint
+  (`bakedStart`, `src/hosted/scripts.ts`) only idles, and a create of the image starts as one of a snapshot does: one
+  `ready` command holds the daemon to the create's sha256, passed as its argument, then starts init. So a create
+  sends nothing of its own to the machine, and a vendor's pool of machines booted ahead of it can serve it. Where
+  each command costs your host a round trip of its own, set `HostFacts.readyInBridge` (Daytona's session commands):
+  `ready` then runs in the bridge's own command, `ready && stdio`, its words on stderr and none on stdout, and a
+  refusal comes back in them when the bridge ends before `hello`. Your
+  host may keep such a pool on a bake's image in `build` and `find`, and delete it in `forget` before the image
+  (Daytona's warm pool, `src/daytona-bake.ts`): only ever on the image of the name it was given, never another.
+  A pool of n covers n creates back to back; later creates start cold until the pool refills.
+  Where your vendor runs a whole command in one call, give `run(id, argv, ctx)` beside `exec`: the adapter runs every
+  command with no input through it, as root, and your host never retries it, since a command may start init. A
+  vendor that gives one output gives it as `stdout`. A host whose names are unique (`HostFacts.uniqueNames`: a create of a name it holds is refused `exists`)
+  lists nothing before its create, and its convergence reads run beside the start; a `create` that answers its
+  `Machine` saves the read of it.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.
