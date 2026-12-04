@@ -99,6 +99,10 @@ export interface WorkflowRunSpec {
    *  the Harness the bookings are written through. Not on a park or a lost claim: the next claim books a request left
    *  open there as cut. Absent: nothing to wait for. */
   readonly settle?: () => Promise<void>;
+  /** Called once the run's end is committed (ended, failed, stopped or cancelled, escalated), never on a park, a pause, an
+   *  interruption or a lost claim: the spec lets go of what it kept for the run across its claims (its folder under the
+   *  machine's temporary folder). Never throws out. Absent: nothing kept. */
+  readonly ended?: () => Promise<void>;
   /** What the run's GenAI trace names (otel/genai.ts SpecTrace): its default tier's route, each tier's route by the name
    *  its requests carry, and the agent it is a run of. Absent, its spans name none of them. */
   readonly trace?: SpecTrace;
@@ -601,6 +605,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // The stop row, and any pause or resume rows the run ended before applying (a pause after its last step): taken here.
     const take = [...(stopReason?.kind === "command" ? [stopReason.commandId] : []), ...pausing.splice(0).map((row) => row.id)];
     await append(journal, context, KINDS.end, data, { run: runPatch, ...(take.length > 0 ? { take } : {}) });
+    await spec?.ended?.().catch(() => undefined);
     return state === "failed" ? { state: "failed", error: { code: "workflow-failed", message: carry.summary } } : { state };
   }
 

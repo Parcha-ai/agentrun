@@ -35,6 +35,7 @@ import { runFolder, runTempFolder } from "../workspace/paths.js";
 import { held as runnerSeam } from "./held.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { readOwnFolderMark, writeOwnFolderMark } from "./own-folder-mark.js";
+import { removeWorkflowTemp } from "./workflow-temp.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
 import { answersCutInside, CALL_TOOLS, type EffectRun, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
@@ -219,6 +220,8 @@ interface Claimed {
   /** Whether this claim marks the run as working in a folder of its own (own-folder-mark.ts), once its Harness is open and
    *  before its workflow begins: its first claim on this build, or a later one before its workflow began. */
   readonly markOwnFolder: boolean;
+  /** The run's own folder under the machine's temporary folder, when that is its work folder: removed at its end. */
+  readonly tempFolder?: string;
   /** The server's documents folder (--documents), when it has one: read-only, where pdf_pages looks for a document first. */
   readonly documents?: string;
   /** The launch's tool plane (which web tools resolve to Parallel), for scoping the run's decision keys. */
@@ -573,6 +576,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       release: async () => {
         for (const proxy of proxies) await proxy.close().catch(() => undefined);
       },
+      // The run's folder under the machine's temporary folder goes with its end; a parked or paused run keeps it.
+      ...(claimed.tempFolder !== undefined ? { ended: async () => void (await removeWorkflowTemp(tempRootOf(deps), claim.runId)) } : {}),
     };
     return spec;
   }
@@ -1413,8 +1418,9 @@ function toolsOf(workflow: Workflow): string[] {
 
 const providerId = (tier: Tier): string => `workflow-session-${tier}`;
 
-/** A claim's work folder (workFolderOf): the folder, and whether this claim marks the run (Claimed.markOwnFolder). */
-type WorkFolder = { readonly workRoot: string; readonly markOwnFolder: boolean };
+/** A claim's work folder (workFolderOf): the folder, whether this claim marks the run (Claimed.markOwnFolder), and the run's
+ *  own folder under the machine's temporary folder when that is the folder. */
+type WorkFolder = { readonly workRoot: string; readonly markOwnFolder: boolean; readonly tempFolder?: string };
 
 /**
  * The run's work folder, its own as an agentic run's is: on a server that keeps runs' folders on this machine (Mode 1),
@@ -1441,7 +1447,8 @@ async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: stri
   const markOwnFolder = !marked;
   if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) {
     if (documents !== undefined) return { workRoot: documents, markOwnFolder };
-    return { workRoot: await tempWorkFolderOf(deps, runId), markOwnFolder };
+    const tempFolder = await tempWorkFolderOf(deps, runId);
+    return { workRoot: tempFolder, markOwnFolder, tempFolder };
   }
   const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data: deps.data, log: () => {} });
   if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
@@ -1488,8 +1495,8 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
   if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
   // Its folder opened, and its inputs placed, only for a claim that goes on.
-  const { workRoot, markOwnFolder } = await workFolderOf(deps, run.agentId, runId, read, documents);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, markOwnFolder, ...(documents !== undefined ? { documents } : {}), plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
+  const { workRoot, markOwnFolder, tempFolder } = await workFolderOf(deps, run.agentId, runId, read, documents);
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, markOwnFolder, ...(tempFolder !== undefined ? { tempFolder } : {}), ...(documents !== undefined ? { documents } : {}), plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
 }
 
 export { BACKGROUND_CONTEXT };

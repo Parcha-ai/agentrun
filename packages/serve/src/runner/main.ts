@@ -16,6 +16,7 @@
 // An error nothing handles exits 1 at once, said with its stack (lastResort).
 import { randomUUID } from "node:crypto";
 import { mkdirSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { type HostedDial, PROVIDERS } from "@parcha/agentrun-computer";
@@ -64,6 +65,7 @@ import { keyRefusalsWriter } from "../key-refusals.js";
 import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
 import { sweepEndedScratch } from "./scratch-sweep.js";
+import { sweepEndedWorkflowTemp } from "./workflow-temp.js";
 import { runCensus } from "../run-census.js";
 import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
@@ -384,6 +386,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     if (options.janitor && typeof parts !== "function") janitor = startJanitor({ store, computers: parts.computers, env: parts.env, sealKey: seal.key, log: warn, self: { runner: name, incarnation } });
     // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts), said as warnings.
     await sweepEndedScratch(store, options.dataDir, { log: warn });
+    // And the folders under this machine's temporary folder that workflow runs which ended left (workflow-temp.ts).
+    await sweepEndedWorkflowTemp(store, tmpdir(), { log: warn });
     // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
     // load, so each starts on a copy instead of making its own (adapters.ts startCodexStateSeed). A Codex run claimed
     // before it is made starts without it, as without one.
