@@ -52,8 +52,11 @@ export function stepMarks(run: string, log: ((line: string) => void) | undefined
 }
 
 /** A step begun at `startedAt` (stepNow()) and ended now: its end (`at`, epoch ms) and its length, each end read to the
- *  ms on the one clock, so `at` less `ms` is its start to the ms (stepMarks). */
+ *  ms on the one clock, so `at` less `ms` is its start to the ms (stepMarks). A step under a ms (a point: a request
+ *  leaving, a run queued) reads 0 at its start's ms, never 1 because its two ends fell either side of a ms's half. */
 export function stepSpan(startedAt: number): { readonly ms: number; readonly at: number } {
-  const at = Math.round(performance.timeOrigin + stepNow());
-  return { ms: at - Math.round(performance.timeOrigin + startedAt), at };
+  const now = stepNow();
+  const start = Math.round(performance.timeOrigin + startedAt);
+  const at = now - startedAt < 1 ? start : Math.round(performance.timeOrigin + now);
+  return { ms: at - start, at };
 }
