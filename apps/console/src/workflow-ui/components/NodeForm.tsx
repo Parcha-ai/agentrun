@@ -1,7 +1,7 @@
 import { EditError, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import * as React from "react";
 import { cn } from "../lib/cn";
-import { draftOf, editField, type FieldInput, fits, issuePlace, nodeAt, type NodeField, nodeFields, readDraft } from "../lib/nodeFields";
+import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Chip } from "../ui/chip";
 import { Field, Input, Textarea } from "../ui/field";
 import { Picker } from "../ui/picker";
@@ -58,6 +58,8 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className
     if (place !== null) placed.set(place, [...(placed.get(place) ?? []), issue.message]);
   }
   const nodeIssues = placed.get("") ?? [];
+  // A node that writes under its label takes no `as` here: one would move its key and orphan its readers.
+  const underLabel = writesUnderLabel(doc, path);
   const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
 
   /** Write a field's new value with the edit it takes, or show why the edit refused it. */
@@ -110,14 +112,18 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className
           const error = errors[field.name];
           const messages = [...(error ? [error] : []), ...fieldIssues];
           const mentions = renamed?.field === field.name ? renamed : null;
+          const locked = field.name === "as" && underLabel;
           return (
-            <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})}>
+            <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}>
               <Field label={field.name} required={field.required} note={field.description} group={input.kind === "boolean" ? "heading" : undefined}
+                hint={locked ? LABEL_KEY_HINT : undefined}
                 error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                 warning={mentions ? <MentionsNotice doc={doc} renamed={mentions} /> : undefined}>
-                <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
-                  onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
-                  onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />
+                {locked
+                  ? <Input disabled readOnly value="" placeholder={String(node.label)} />
+                  : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
+                    onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
+                    onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
               </Field>
             </div>
           );

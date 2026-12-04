@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { editableFields, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { workflowGraph } from "@dsl/graph";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
 import { Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
@@ -10,7 +10,7 @@ import { Switch as ConsoleSwitch } from "@/components/ui/switch";
 import { NodeForm, type NodeFormIssue } from "@/workflow-ui/components/NodeForm";
 import { Field, Input, Textarea } from "@/workflow-ui/ui/field";
 import { Switch } from "@/workflow-ui/ui/switch";
-import { nodeFields } from "@/workflow-ui/lib/nodeFields";
+import { editField, nodeFields, writesUnderLabel } from "@/workflow-ui/lib/nodeFields";
 import { optionsOf, pick, picker } from "@/test/picker";
 import * as stories from "@/components/WorkflowNodeForm.stories";
 // The edit module's own fixtures, read as text so the console's build never reads them (a `?raw` read in a test is
@@ -212,6 +212,52 @@ describe("NodeForm, its edits", () => {
     await leave(textControl(host, "failedAs"));
     const expected = setField(doc, "/root", "failedAs", "dropped");
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+  });
+  it("keeps shut the `as` of a node that writes under its label, which would move its key and orphan its readers", async () => {
+    // The agent "draft" has no `as`: it writes under its label, and the judge after it reads {draft.summary}.
+    expect(at(keyed, "/root/steps/0").as).toBeUndefined();
+    expect(at(keyed, "/root/steps/1").state).toMatchObject({ text: "{draft.summary}" });
+    const onDoc = vi.fn<Edit>();
+    const host = mount(keyed, "/root/steps/0", { onDoc });
+    const field = fieldOf(host, "as");
+    const control = field.querySelector("input")!;
+    expect(field.hasAttribute("data-locked")).toBe(true);
+    expect(control.disabled).toBe(true);
+    expect(control.placeholder).toBe("draft");
+    expect(field.textContent).toContain("Writes under its label: rename the label to rename its key.");
+    await type(control, "drafted");
+    await leave(control);
+    await enter(control);
+    expect(onDoc).not.toHaveBeenCalled();
+    // Nor does the form's edit write it, asked directly.
+    let refused: unknown;
+    try { editField(keyed, "/root/steps/0", "as", "drafted"); } catch (error) { refused = error; }
+    expect(refused).toBeInstanceOf(EditError);
+    expect((refused as EditError).code).toBe("FIELD_INVALID");
+  });
+  it("renames the `as` of that agent once it has one through renameKey, and its reader follows", async () => {
+    const withAs = structuredClone(keyed) as { root: { steps: Record<string, unknown>[] } } & WorkflowDocument;
+    withAs.root.steps[0]!.as = "draft";
+    const onDoc = vi.fn<Edit>();
+    const host = mount(withAs, "/root/steps/0", { onDoc });
+    expect(fieldOf(host, "as").hasAttribute("data-locked")).toBe(false);
+    await type(textControl(host, "as"), "note");
+    await leave(textControl(host, "as"));
+    const expected = renameKey(withAs, "/root/steps/0", "note");
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    const [next] = onDoc.mock.calls[0]!;
+    expect(at(next, "/root/steps/0")).toMatchObject({ label: "draft", as: "note" });
+    expect(at(next, "/root/steps/1").state).toMatchObject({ text: "{note.summary}" });
+    expect(host.querySelector("[data-mentions]")?.textContent).toContain("tally (/root/steps/2)");
+  });
+  it("tells a node that writes under its label from one with an `as` or with no key of its own", () => {
+    expect(writesUnderLabel(keyed, "/root/steps/0")).toBe(true);
+    expect(writesUnderLabel(allKinds, "/root/steps/1")).toBe(false);
+    expect(writesUnderLabel(allKinds, "/root/steps/0")).toBe(false);
+    expect(writesUnderLabel(allKinds, "/root/steps/13")).toBe(false);
+    const host = mount(allKinds, "/root/steps/1");
+    expect(fieldOf(host, "as").hasAttribute("data-locked")).toBe(false);
+    expect(fieldOf(host, "as").querySelector("input")!.disabled).toBe(false);
   });
   it("adds an `as` a node did not write through setField", async () => {
     const onDoc = vi.fn<Edit>();

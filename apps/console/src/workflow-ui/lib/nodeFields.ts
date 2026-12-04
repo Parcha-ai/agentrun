@@ -9,7 +9,7 @@
 // which sends `as` to `renameKey` to carry its readers; every other field, a key being added or removed among them,
 // through `setField`.
 
-import { editableFields, type EditResult, locate, rename, renameKey, type RenameResult, requiredFields, setField, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { editableFields, EditError, type EditResult, locate, rename, renameKey, type RenameResult, requiredFields, setField, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { AGENT_CONTEXTS, CALL_TRANSPORTS, EFFORT_LEVELS, MODEL_TIERS, THINKING_LEVELS } from "@dsl/vocabulary";
 import { WORKFLOW_SCHEMA } from "./workflowSchema";
 
@@ -164,14 +164,35 @@ function renameKeyField(doc: WorkflowDocument, path: string, field: string, name
   return setField(doc, path, field, name);
 }
 
+/** Why the `as` of a node that writes under its label is not written. */
+export const LABEL_KEY_HINT = "Writes under its label: rename the label to rename its key.";
+
+/** Whether the node at `path` writes its state under its label, having no `as` (an agent, decide or extract does). Asked
+ *  of the edits rather than written here, so a kind they add is followed: renameKey on such a node renames its label, and
+ *  given the label it has, changes nothing; on a node with no key of its own it refuses with FIELD_INVALID. */
+export function writesUnderLabel(doc: WorkflowDocument, path: string): boolean {
+  const node = nodeAt(doc, path);
+  if (!node || node.as !== undefined || typeof node.label !== "string") return false;
+  try {
+    renameKey(doc, path, node.label);
+    return true;
+  } catch (error) {
+    return error instanceof EditError && error.code !== "FIELD_INVALID";
+  }
+}
+
 /** Write `value` at the field of the node at `path` with the edit that field takes: `rename` for the label, a key
  *  field's rename for a new name of a key the node writes, `setField` for the rest (an `as` added or removed among them;
- *  undefined removes the field). Throws the edit's EditError, and writes nothing, when the edit refuses. */
+ *  undefined removes the field). An `as` is never added to a node that writes under its label: that would move its key
+ *  and leave every reader of the old one reading nothing, so the label is renamed instead. Throws the edit's EditError,
+ *  and writes nothing, when the edit refuses. */
 export function editField(doc: WorkflowDocument, path: string, field: string, value: unknown): EditResult | RenameResult {
   if (field === "label") return rename(doc, path, typeof value === "string" ? value : "");
   if (KEY_FIELDS.has(field) && typeof nodeAt(doc, path)?.[field] === "string" && typeof value === "string") return renameKeyField(doc, path, field, value);
+  if (field === "as" && writesUnderLabel(doc, path)) throw new EditError("FIELD_INVALID", path, LABEL_KEY_HINT);
   return setField(doc, path, field, value);
 }
+
 
 /** Where on the node's form an issue the server found belongs: the name of the field its path is in, "" for the node
  *  itself (its own path, or a key that is not one of its fields), or null for an issue that is not this node's: one
