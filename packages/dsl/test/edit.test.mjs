@@ -13,7 +13,7 @@ import { NODE_FIELDS, runWorkflow, validateWorkflow } from '@parcha/agentrun-dsl
 import { workflowGraph } from '@parcha/agentrun-dsl/graph';
 import {
   EDIT_ERROR_CODES, EditError, addBranch, duplicate, editableFields, insert, locate, move, remove, removeBranch, rename,
-  renameBranch, renameKey, requiredFields, setField, unwrap, wrap,
+  renameBranch, renameKey, requiredFields, setBranchCriteria, setField, unwrap, wrap,
 } from '@parcha/agentrun-dsl/edit';
 
 const here = (path) => new URL(path, import.meta.url);
@@ -820,7 +820,8 @@ function operations(doc, node, siblings) {
   if (target.node === 'parallel') ops.push(['addBranch', () => addBranch(doc, node.path, code('probe', '({ probe: 1 })'))], ['removeBranch', () => removeBranch(doc, node.path, 0)]);
   if (target.node === 'route') {
     const first = Object.keys(target.branches)[0];
-    ops.push(['addBranch', () => addBranch(doc, node.path, code('probe', '({ probe: 1 })'), 'probe')], ['removeBranch', () => removeBranch(doc, node.path, first)], ['renameBranch', () => renameBranch(doc, node.path, first, 'renamed')]);
+    ops.push(['addBranch', () => addBranch(doc, node.path, code('probe', '({ probe: 1 })'), 'probe')], ['removeBranch', () => removeBranch(doc, node.path, first)], ['renameBranch', () => renameBranch(doc, node.path, first, 'renamed')],
+      ['setBranchCriteria', () => setBranchCriteria(doc, node.path, first, 'It fits.')]);
   }
   return ops;
 }
@@ -839,7 +840,7 @@ const MAY = {
   insert: { add: 'any', remove: false }, 'move to first': { add: 'chain', remove: false }, 'move into a body': { add: 'chain', remove: false },
   'wrap map': { add: 'any', remove: false }, 'wrap loop': { add: 'any', remove: false }, 'wrap route': { add: 'any', remove: false },
   'wrap chain': { add: 'any', remove: false }, 'wrap parallel': { add: 'any', remove: false }, unwrap: { add: 'chain', remove: true },
-  rename: { add: 'none', remove: false }, renameKey: { add: 'none', remove: false }, 'renameKey failedAs': { add: 'none', remove: false }, addBranch: { add: 'any', remove: false }, removeBranch: { add: 'none', remove: true }, renameBranch: { add: 'none', remove: false },
+  rename: { add: 'none', remove: false }, renameKey: { add: 'none', remove: false }, 'renameKey failedAs': { add: 'none', remove: false }, addBranch: { add: 'any', remove: false }, removeBranch: { add: 'none', remove: true }, renameBranch: { add: 'none', remove: false }, setBranchCriteria: { add: 'none', remove: false },
 };
 
 test('every operation on every node of the corpus keeps the structure, the untouched paths and bytes, and leaves only its own issues, or refuses with an EditError', () => {
@@ -874,7 +875,7 @@ test('every operation on every node of the corpus keeps the structure, the untou
     });
   }
   assert.deepEqual([...kinds].sort(), [...KINDS].sort(), 'the corpus holds every node kind');
-  for (const op of ['remove', 'duplicate', 'setField', 'insert', 'move to first', 'move into a body', 'wrap map', 'wrap loop', 'wrap route', 'wrap chain', 'wrap parallel', 'unwrap', 'rename', 'renameKey', 'renameKey failedAs', 'addBranch', 'removeBranch', 'renameBranch']) {
+  for (const op of ['remove', 'duplicate', 'setField', 'insert', 'move to first', 'move into a body', 'wrap map', 'wrap loop', 'wrap route', 'wrap chain', 'wrap parallel', 'unwrap', 'rename', 'renameKey', 'renameKey failedAs', 'addBranch', 'removeBranch', 'renameBranch', 'setBranchCriteria']) {
     assert.ok((tally.get(`${op}:done`) ?? 0) > 0, `${op} succeeds somewhere: ${JSON.stringify(Object.fromEntries(tally))}`);
   }
 });
