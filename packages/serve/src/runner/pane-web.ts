@@ -1,11 +1,20 @@
-// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane's web_fetch (pane-mcp.ts), the run's own web_fetch on the
-// server: the page read through the run's Web (web-fetch.ts fetchFor: its public-host guard, the providers the env's
-// plane picks, a receipt on the server's log), shown to the model as a headless run's web_fetch shows it (webFetchText).
-// Loaded at a pane's first page, so a pane that reads none loads no web code.
-import { webFetchText } from "@parcha/agentrun-web";
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane's web tools (pane-mcp.ts), the run's own on the server, shown to
+// the model as a headless run's are shown:
+//   - web_search: the run's web_search (web-search.ts searchFor: the search providers the env's plane picks, a receipt on
+//     the server's log), its answer as searchText words it;
+//   - web_fetch: the page read through the run's Web (web-fetch.ts fetchFor: its public-host guard, its providers, a
+//     receipt on the server's log), as webFetchText words it.
+// Loaded at a pane's first search or page, so a pane that reaches no web loads no web code.
+import { searchText, webFetchText } from "@parcha/agentrun-web";
 import { FAUX_ENV } from "../model.js";
 import { fetchFor, WEB_FETCH_TOOL } from "../web-fetch.js";
 import { fetchOptions } from "../web-run.js";
+import { searchFor } from "../web-search.js";
+
+export async function paneSearch(env: NodeJS.ProcessEnv, args: Record<string, unknown>, signal: AbortSignal): Promise<{ ok: boolean; text: string }> {
+  const answer = await searchFor(env, args, signal);
+  return { ok: !("error" in answer), text: searchText(answer) };
+}
 
 export async function paneFetch(env: NodeJS.ProcessEnv, args: { url?: unknown; offset?: unknown; max_chars?: unknown; objective?: unknown }, signal: AbortSignal): Promise<{ ok: boolean; text: string }> {
   const page = await fetchFor(env, args.url, {

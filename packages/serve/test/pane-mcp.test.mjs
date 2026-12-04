@@ -147,27 +147,35 @@ test("a secret in a call's input or answer is redacted in the journal", { timeou
   assert.ok(!written.includes(token), written);
 });
 
-test("web_fetch: the server reads the page for the pane (offered with or without a repository), the answer reaches Codex, and the call is journaled as one safe to run again", { timeout: 120_000 }, async (t) => {
+test("web_search and web_fetch: the server searches and reads for the pane (offered with or without a repository), each answer reaches Codex, and each call is journaled as one safe to run again", { timeout: 120_000 }, async (t) => {
   const journal = [];
   const asked = [];
   const mcp = await startPaneMcp({
-    fetch: async (args, signal) => (asked.push({ args, aborted: signal.aborted }), { ok: true, text: `# Example Domain\n${args.url}` }),
+    web: {
+      web_search: async (args, signal) => (asked.push({ tool: "web_search", args, aborted: signal.aborted }), { ok: true, text: "1. Node.js 24.23.0 https://nodejs.org/" }),
+      web_fetch: async (args, signal) => (asked.push({ tool: "web_fetch", args, aborted: signal.aborted }), { ok: true, text: `# Example Domain\n${args.url}` }),
+    },
     journal: async (kind, data) => void journal.push({ kind, data }),
     redact: (text) => text,
   });
   t.after(() => mcp.close());
   const client = await connect(t, mcp.url, `Bearer ${mcp.token}`);
-  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), ["web_fetch"], "no repository: no push, no pull request");
+  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name).sort(), ["web_fetch", "web_search"], "no repository: no push, no pull request");
+  const found = await client.callTool({ name: "web_search", arguments: { objective: "the latest Node.js 24", queries: ["node 24 release"] } });
+  assert.equal(found.content[0].text, "1. Node.js 24.23.0 https://nodejs.org/");
   const answer = await client.callTool({ name: "web_fetch", arguments: { url: "https://example.com/", objective: "the title" } });
   assert.equal(answer.isError, undefined);
   assert.equal(answer.content[0].text, "# Example Domain\nhttps://example.com/");
-  assert.deepEqual(asked, [{ args: { url: "https://example.com/", objective: "the title" }, aborted: false }]);
-  assert.deepEqual(journal.map((entry) => [entry.kind, entry.data.tool ?? entry.data.status]), [[KINDS.callStart, `${PANE_MCP_NAME}.web_fetch`], [KINDS.callEnd, "done"]]);
-  assert.equal(journal[0].data.replaySafe, true);
+  assert.deepEqual(asked, [
+    { tool: "web_search", args: { objective: "the latest Node.js 24", queries: ["node 24 release"] }, aborted: false },
+    { tool: "web_fetch", args: { url: "https://example.com/", objective: "the title" }, aborted: false },
+  ]);
+  assert.deepEqual(journal.map((entry) => [entry.kind, entry.data.tool ?? entry.data.status]), [[KINDS.callStart, `${PANE_MCP_NAME}.web_search`], [KINDS.callEnd, "done"], [KINDS.callStart, `${PANE_MCP_NAME}.web_fetch`], [KINDS.callEnd, "done"]]);
+  assert.deepEqual(journal.filter((entry) => entry.kind === KINDS.callStart).map((entry) => entry.data.replaySafe), [true, true]);
 
   const { mcp: withRepo } = await paneServer(t);
   const both = await connect(t, withRepo.url, `Bearer ${withRepo.token}`);
-  assert.deepEqual((await both.listTools()).tools.map((tool) => tool.name).sort(), ["open_pull_request", "push_branch"], "no fetch given: no web_fetch");
+  assert.deepEqual((await both.listTools()).tools.map((tool) => tool.name).sort(), ["open_pull_request", "push_branch"], "no web given: no web tools");
 });
 
 test("a pane's web_fetch is the run's own, its public-host guard included: a loopback page is refused on the server, never fetched", async () => {

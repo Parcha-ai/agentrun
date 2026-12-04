@@ -80,7 +80,7 @@ const SESSIONS = "sessions";
 /** For tests: the pane's bounds. */
 export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
 
-export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> }; readonly paneFetch?: NonNullable<PaneMcpOptions["fetch"]> }): LoopFactory {
+export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> }; readonly paneWeb?: NonNullable<PaneMcpOptions["web"]> }): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
     let stopped: StopReason | undefined;
@@ -257,13 +257,16 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
-            // The agentrun MCP server: web_fetch, the server's own read of the web past the sandbox's egress, on the claim's
-            // keys (modelEnv, as a headless run's web_fetch reads its claimed env); and, with a repository, push_branch and
-            // open_pull_request, the server's git and GitHub on the agent's behalf.
+            // The agentrun MCP server: web_search and web_fetch, the server's own reach of the web past the sandbox's egress, on
+            // the claim's keys (modelEnv, as a headless run's web tools read its claimed env); and, with a repository,
+            // push_branch and open_pull_request, the server's git and GitHub on the agent's behalf.
             paneMcp = await startPaneMcp({
               ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              fetch: host.paneFetch ?? (async (args, signal) => (await import("./pane-web.js")).paneFetch(modelEnv, args, signal)),
+              web: host.paneWeb ?? {
+                web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(modelEnv, args, signal),
+                web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(modelEnv, args, signal),
+              },
               journal: (kind, data) => append(kind, data),
               redact,
               hold: (secrets) => deps.redact.hold(secrets),

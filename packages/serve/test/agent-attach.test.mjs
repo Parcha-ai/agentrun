@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
-import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig, sessionPolicy } from "../dist/runner/codex-attach.js";
+import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { WebSocket, WebSocketServer } from "ws";
 import { queued, storeOn } from "./store-helpers.mjs";
@@ -343,17 +343,6 @@ test("the session's config names the model by its own id (a gateway's provider/m
   assert.match(config, /^model = "gpt-6\.1-sol"\nmodel_reasoning_effort = "high"\nmodel_provider = "agentrun"$/m, "Codex shows and sizes the model it knows, at the run's effort");
   assert.match(config, /^base_url = "http:\/\/127\.0\.0\.1:9\/v1"\nenv_key = "K"$/m, "every request through the run's model proxy");
   assert.match(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" }), /^model = "gpt-6-luna"\nmodel_provider = "agentrun"$/m, "no effort: the model's own default, none written");
-});
-
-test("the session searches the web with Codex's own live search: its config turns it on and its policy passes the tool Codex sends for it", async () => {
-  assert.match(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://x", keyEnv: "K" }), /^web_search = "live"$/m);
-  const codex = await import("@parcha/agentrun-harness-codex");
-  const policy = sessionPolicy(codex, { model: "gpt-6-luna" })(["exec_command"]);
-  const body = { model: "gpt-6-luna", input: [], stream: true, tools: [{ type: "function", name: "exec_command", parameters: {} }, { type: "web_search", external_web_access: true }] };
-  const route = { method: "POST", path: "/v1/responses" };
-  assert.deepEqual((await policy.apply(body, route)).tools.map((tool) => tool.type), ["function", "web_search"], "the search reaches the model");
-  const plain = codex.codexPolicy({ model: "gpt-6-luna", tools: ["exec_command"] });
-  assert.deepEqual((await plain.apply(body, route)).tools.map((tool) => tool.type), ["function"], "a policy without live search drops the tool, as the session's did before");
 });
 
 test("the session's config turns Codex's sub-agents off, so a V2 model is never told it can spawn agents the policy never offers", () => {
