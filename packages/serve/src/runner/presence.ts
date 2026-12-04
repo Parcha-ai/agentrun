@@ -206,6 +206,20 @@ const BETA = /^beta\.\d+$/;
  *  which no release or canary carries. A dev build's own runners refuse the mark with it until the release that carries
  *  LEARN_FLOOR, whose package.json says the floor. */
 export function knowsLearn(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(LEARN_FLOOR, version, server);
+}
+
+/** The first release that knows a message's `said` (messagesaid/1): its runner keeps `said` in the run's learning in
+ *  place of `content`. A runner before it reads the message without it and keeps the whole `content`. */
+export const SAID_FLOOR = "0.1.0-beta.64";
+
+/** Whether a runner whose row says `version` knows a message's `said` (SAID_FLOOR), by knowsLearn's rule. */
+export function knowsSaid(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(SAID_FLOOR, version, server);
+}
+
+/** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
+function knowsSince(floor: string, version: string | null, server: string): boolean {
   if (version === null) return false;
   const parsed = VERSION.exec(version);
   if (parsed === null) return false;
@@ -213,7 +227,19 @@ export function knowsLearn(version: string | null, server: string = RUNNER_VERSI
   const pre = parsed[4];
   if (pre !== undefined && CANARY.test(pre)) return version === server;
   if (pre !== undefined && !BETA.test(pre)) return false;
-  return buildAtLeast(version, LEARN_FLOOR);
+  return buildAtLeast(version, floor);
+}
+
+/** features.messages.said and .learn (GET /capabilities) on a server of build `build`: true while every runner seen within
+ *  RUNNER_STALE_MS (Runners.live, refusing or not) knows the field (knowsSaid, knowsLearn). The runner that ends a run
+ *  reads both, never the server: in a deploy that rolls the server before its runners, an earlier runner keeps the
+ *  message's whole `content`, so the server offers neither field until every live runner knows it. A stale row (a runner
+ *  that died without its close) does not count. With no runner there both are true: nothing runs until one comes, and
+ *  learn: false is taken then too (refuseLearnWhileEarlierRunner). The runner beside a server (no --no-runner) says this
+ *  build on its row, and is read by the same rule as any other, as learn: false's refusal reads it. */
+export async function messageFieldsKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<{ said: boolean; learn: boolean }> {
+  const live = await runners.live(RUNNER_STALE_MS);
+  return { said: live.every((row) => knowsSaid(row.version, build)), learn: live.every((row) => knowsLearn(row.version, build)) };
 }
 
 /** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner that does not

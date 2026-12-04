@@ -709,3 +709,22 @@ test("each view reads ahead in its own snapshot: a view after a write sees the w
   assert.ok(JSON.stringify(second).includes("Done now.") && !JSON.stringify(first).includes("Done now."));
   assert.equal(JSON.stringify(second), JSON.stringify(old), "the view after the write is the old path's then");
 });
+
+// An unchanged run read again takes the rows its last read rendered (store-reads/journal.ts rendersKept): the same bytes.
+test("a run read again unchanged: its view and its Timeline's rows are byte-equal, and the rows render nothing again", async (t) => {
+  for (const name of Object.keys(CORPUS)) {
+    const held = name === "long-held" ? [KEY] : [];
+    const store = await corpusRun(t, name);
+    const view = await viewOverStore(store, "run-1", depsOf(held));
+    const rows = await servedTimelineRows(timelineDeps(held), store, "run-1", context);
+    const again = await rendersOf({ open: 0 }, async () => {
+      assert.equal(JSON.stringify(await viewOverStore(store, "run-1", depsOf(held))), JSON.stringify(view), `${name}: the view`);
+    });
+    // A structured answer's Whole (unredacted, never kept) is rendered for each read; the run's rows are not.
+    assert.equal(again.length, name.startsWith("structured") ? 1 : 0, `${name}: the view's renders read again: ${again.length}`);
+    const rowsAgain = await rendersOf({ open: 0 }, async () => {
+      assert.equal(JSON.stringify(await servedTimelineRows(timelineDeps(held), store, "run-1", context)), JSON.stringify(rows), `${name}: the rows`);
+    });
+    assert.deepEqual(rowsAgain, [], `${name}: the rows read again render nothing`);
+  }
+});

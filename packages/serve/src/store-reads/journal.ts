@@ -239,8 +239,19 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
   // as a CLI's calls do. A grade's feedback round's words read as the reviewer's message (withFeedback), marked as no
   // message of the job's (feedbackMarked).
-  timelineRenders.seen?.(runId);
-  const render = async (catalog?: ReadonlyMap<string, string>) => feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(entries))), catalog ? { ...read, catalog } : read), entries);
+  // Rendered once per journal, cut and options (rendersKept): an unchanged run read again (a Timeline's one-second tick,
+  // its view's) takes the rows it rendered last, never renders them again.
+  const render = async (catalog?: ReadonlyMap<string, string>) => {
+    const asked = catalog ? { ...read, catalog } : read;
+    const slot = renderSlotOf(store, options, asked, cwd?.cwd);
+    const at = slot && journalRevisionOf(entries);
+    const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
+    if (kept && kept.at === at) return [...kept.rows];
+    timelineRenders.seen?.(runId);
+    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(entries))), asked), entries);
+    if (slot && at !== undefined) keepRender(store, slot, at, rows);
+    return rows;
+  };
   const first = await render();
   const catalog = await runCatalog(store, runId, first);
   // An MCP tool whose `mcp__<server>__<tool>` is too long is called by its hashed wire name, which reads as no tool's own:
@@ -466,6 +477,8 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
   const dropped = [...(kept?.keys() ?? [])].filter((key) => key.startsWith(`${runId}\0`));
   for (const key of dropped) kept!.delete(key);
   forgetCuts(store.origin, runId);
+  const renders = rendersKept.get(store.origin);
+  for (const key of [...(renders?.keys() ?? [])]) if (key.startsWith(`${runId}\0`)) renders!.delete(key);
   return dropped;
 }
 
@@ -594,10 +607,82 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
     }
     return made;
   };
-  return {
-    redact: (text) => once("redact", text, () => redacted(text, values)),
-    holds: (text) => once("holds", text, () => withheldWhole(text, values)),
+  const cutters = {
+    redact: (text: string) => once("redact", text, () => redacted(text, values)),
+    holds: (text: string) => once("holds", text, () => withheldWhole(text, values)),
   };
+  // Each names the set it cuts by (cutOfRedactor), so a render by these two alone is kept under that set (rendersKept).
+  const named = { set, since };
+  cutOfRedactor.set(cutters.redact, named);
+  cutOfRedactor.set(cutters.holds, named);
+  return cutters;
+}
+
+/** The value set (rowCutsOnce's `set`: the run and its whole cut's digest) and the `since` each of rowCutsOnce's redactors
+ *  was made for, by the function: a render's options name the set they cut by only through these, never a caller's own. */
+const cutOfRedactor = new WeakMap<object, { readonly set: string; readonly since: number }>();
+
+/** What each store's readers last rendered of a run's rows (runTimeline's render, its rows before the passes after it),
+ *  one slot per run, cut and options: the journal revision it was rendered at (journalRevisionOf) and its rows. A read
+ *  of the same journal under the same cut and options takes them; any new entry, a value saved or rotated since or a
+ *  census written (a new set, rowCutsOnce), or other options render again. Kept only for a render whose redactor and
+ *  whole-text check are rowCutsOnce's, of one set, with no other function among its options (a caller's own redactor, a
+ *  `calls` read's, labels, a live redactor: never kept), so the Whole, rendered with no redactor, is never kept. Dropped
+ *  with the run's other texts (forgetServedAnswers), and kept only while no run's text was forgotten since the read that
+ *  made its cut began. Each row kept is frozen: a pass after the render makes new rows, never writes into these. */
+const rendersKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly rows: readonly TimelineEvent[] }>>();
+/** The bound of the render memo (rendersKept): half the cut memo's, read at start. */
+export const renderBudget = { bytes: Math.floor(cutBudget.bytes / 2) };
+/** What one kept row costs beyond its strings: the object and its numbers and flags, as counted. */
+const RENDER_ROW = 128;
+/** 2 bytes per UTF-16 unit of every string `value` holds at any depth, its objects' keys among them: a row's own fields
+ *  and its nested ones (its usage, a call's arguments, a trigger), however long a writer made them. */
+function stringBytesOf(value: unknown): number {
+  if (typeof value === "string") return 2 * value.length;
+  if (value === null || typeof value !== "object") return 0;
+  let sum = 0;
+  if (Array.isArray(value)) for (const item of value) sum += stringBytesOf(item);
+  else for (const [key, item] of Object.entries(value)) sum += 2 * key.length + stringBytesOf(item);
+  return sum;
+}
+const rowsCost = (key: string, kept: { readonly at: string; readonly rows: readonly TimelineEvent[] }): number =>
+  2 * (key.length + kept.at.length) + kept.rows.reduce((sum, row) => sum + RENDER_ROW + stringBytesOf(row), 0);
+
+/** The journal revision `entries` (a run's, in log order) are at: how many, the last id, and a hash of every id in order.
+ *  A journal only grows, so a read with any entry more or other reads another revision. */
+function journalRevisionOf(entries: readonly EntryLike[]): string {
+  let hash = entries.length | 0;
+  for (const entry of entries) hash = (Math.imul(hash, 31) + (Number(entry.id ?? 0) | 0)) | 0;
+  return `${entries.length}:${String(entries.at(-1)?.id ?? "")}:${hash}`;
+}
+
+/** The render memo's slot for a render with `asked` (runTimeline's options, `given` the caller's): its cut's set and
+ *  options, or undefined when it is not kept (rendersKept). */
+function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined): { readonly key: string; readonly since: number } | undefined {
+  const cut = given.redact && cutOfRedactor.get(given.redact);
+  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut) return undefined;
+  for (const [name, value] of Object.entries(asked)) {
+    if (name === "redact" || name === "holds" || (name === "path" && !given.path)) continue;
+    if (typeof value === "function" || name === "calls" || name === "labels") return undefined;
+  }
+  if (servedSince(store) !== cut.since) return undefined;
+  const plain = JSON.stringify(asked, (name, value: unknown) => (value instanceof Map ? [...value] : value));
+  return { key: `${cut.set}\0${cwd ?? ""}\0${plain}`, since: cut.since };
+}
+
+/** For tests: the render memo's slots for `store` now (rendersKept), each key's run first. */
+export function rendersKeptOf(store: Store): { bytes: number; keys: string[] } {
+  const kept = rendersKept.get(store.origin);
+  return { bytes: kept?.bytes ?? 0, keys: [...(kept?.keys() ?? [])] };
+}
+
+/** `rows` kept in `slot` at journal revision `at`, frozen, while no run's text was forgotten since its cut was made. */
+function keepRender(store: Store, slot: { readonly key: string; readonly since: number }, at: string, rows: readonly TimelineEvent[]): void {
+  if (servedSince(store) !== slot.since) return;
+  let kept = rendersKept.get(store.origin);
+  if (!kept) rendersKept.set(store.origin, (kept = new ByteLru(() => renderBudget.bytes, rowsCost)));
+  for (const row of rows) Object.freeze(row);
+  kept.set(slot.key, { at, rows });
 }
 
 /** What the readers of `store` keep of their cuts now: the bytes counted (cutBudget bounds it), the texts and the sets, and
@@ -608,7 +693,8 @@ export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: 
   return { bytes: cuts?.bytes ?? 0, texts: kept.length, sets: cuts?.sets.size ?? 0, kept };
 }
 
-/** For tests: told each time a run's timeline is rendered (runTimeline), with the run's id. */
+/** For tests: told each time a run's timeline is rendered (runTimeline), with the run's id; never for rows its render
+ *  memo gave (rendersKept). */
 export const timelineRenders: { seen?: (runId: string) => void } = {};
 
 /** Refused: a Whole served, logged or turned into text. */

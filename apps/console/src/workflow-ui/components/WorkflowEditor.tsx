@@ -1,5 +1,6 @@
 import { type EditResult, insert, type RenameResult, type WorkflowDocument } from "@dsl/edit";
 import { graphDiff, workflowGraph } from "@dsl/graph";
+import { parsePointerWarning } from "@dsl/pointer-warning";
 import { CircleAlert, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
@@ -105,7 +106,12 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   // The server's answer for this text is the one that counts; the lint shows while it is asked, or when it cannot be.
   const issues = useMemo<Issue[]>(() => (server.mode !== "server" ? lint : [
     ...server.check.issues.map((i) => ({ path: i.path, message: i.message, severity: "error" as const })),
-    ...server.check.warnings.map((w) => (typeof w === "string" ? { path: "", message: w, severity: "warning" as const } : { path: w.path ?? "", message: w.message, severity: "warning" as const })),
+    ...server.check.warnings.map((w) => {
+      if (typeof w !== "string") return { path: w.path ?? "", message: w.message, severity: "warning" as const };
+      // `CODE at <pointer>: <message>` is about the node at its pointer; any other text is about the whole workflow.
+      const at = parsePointerWarning(w);
+      return at?.pointer ? { path: at.pointer, message: at.message, severity: "warning" as const } : { path: "", message: w, severity: "warning" as const };
+    }),
   ]), [server.mode, server.mode === "server" ? server.check : null, lint]); // eslint-disable-line react-hooks/exhaustive-deps
   // The canvas edits the document the text holds, and only while it parses: the last one that parsed is not the text.
   const editable = !readOnly && parsed.ok;
