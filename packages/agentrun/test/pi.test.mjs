@@ -1,0 +1,501 @@
+// `agentrun pi` (EXPERIMENTAL): a pane whose session is pi's (`pi --mode rpc` on the runner), drawn here with pi's own
+// components. The TUI (lib/pi-tui.mjs) runs in this process on a terminal of the test's, against a stand-in of the attach
+// route: a WebSocket behind the session's token, piped to a real pi in RPC mode (the pinned one this package depends
+// on) whose model is a loopback gateway. What the person types reaches pi as its RPC commands, pi's events are drawn,
+// an extension's dialog is answered, a dropped connection is attached again (what was typed meanwhile kept), and
+// leaving leaves the session running for the next TUI, which draws it whole.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
+import { runLocal } from "../lib/cli.mjs";
+import { paneUp } from "../lib/pane.mjs";
+import { piPane } from "../lib/pi.mjs";
+import { applyAssistantEvent, commandFor, runPiTui } from "../lib/pi-tui.mjs";
+import { cli, scratch } from "./support.mjs";
+
+const TOKEN = "pi-test-token-0123456789";
+const PI_CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
+
+async function until(check, what, ms = 30_000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+/** A terminal of the test's: what is written to it kept (its escapes cut), keys typed into it with `type`. */
+function terminal() {
+  let input;
+  let written = "";
+  return {
+    start: (onInput) => void (input = onInput),
+    stop: () => undefined,
+    drainInput: async () => undefined,
+    write: (data) => void (written += data),
+    get columns() { return 110; },
+    get rows() { return 60; },
+    get kittyProtocolActive() { return false; },
+    moveBy: () => undefined,
+    hideCursor: () => undefined,
+    showCursor: () => undefined,
+    clearLine: () => undefined,
+    clearFromCursor: () => undefined,
+    clearScreen: () => undefined,
+    setTitle: () => undefined,
+    setProgress: () => undefined,
+    setProgramStatus: () => undefined,
+    type: (keys) => input(keys),
+    // eslint-disable-next-line no-control-regex
+    text: () => written.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]/g, ""),
+  };
+}
+
+/** A loopback Responses gateway: a bash call for the last user text's `RUN:<command>`; for `SLOW`, nothing until the
+ *  request is aborted; else "Answer N.". Each request's last user text is kept. */
+async function gateway(t) {
+  const asked = [];
+  const gw = createServer(async (req, res) => {
+    // Only a model request is one: a GET of another process's (a probe of new loopback listeners) is not kept.
+    if (req.method !== "POST") return void res.writeHead(404).end();
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    const body = JSON.parse(text || "{}");
+    const input = Array.isArray(body.input) ? body.input : [];
+    const last = input.at(-1);
+    asked.push(JSON.stringify(last ?? ""));
+    const n = asked.length;
+    if (/SLOW/.test(asked.at(-1)) && last?.type !== "function_call_output") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: `r${n}`, object: "response", status: "in_progress", output: [] } })}\n\n`);
+      return;
+    }
+    const run = last?.type !== "function_call_output" ? /RUN:([^"\\]*)/.exec(asked.at(-1)) : null;
+    const events = [{ type: "response.created", response: { id: `r${n}`, object: "response", status: "in_progress", output: [] } }];
+    let item;
+    if (run) {
+      item = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "bash", arguments: JSON.stringify({ command: run[1] }), status: "completed" };
+      events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } });
+      events.push({ type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: item.arguments });
+      events.push({ type: "response.function_call_arguments.done", output_index: 0, item_id: item.id, arguments: item.arguments });
+    } else {
+      const said = `Answer ${n}.`;
+      item = { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: said, annotations: [] }] };
+      events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, content: [], status: "in_progress" } });
+      events.push({ type: "response.content_part.added", output_index: 0, item_id: item.id, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+      for (const word of said.split(/(?<= )/)) events.push({ type: "response.output_text.delta", output_index: 0, item_id: item.id, content_index: 0, delta: word });
+      events.push({ type: "response.output_text.done", output_index: 0, item_id: item.id, content_index: 0, text: said });
+      events.push({ type: "response.content_part.done", output_index: 0, item_id: item.id, content_index: 0, part: { type: "output_text", text: said, annotations: [] } });
+    }
+    events.push({ type: "response.output_item.done", output_index: 0, item });
+    events.push({ type: "response.completed", response: { id: `r${n}`, object: "response", status: "completed", output: [item], usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } } });
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => (gw.closeAllConnections(), new Promise((resolve) => gw.close(resolve))));
+  return { origin: `http://127.0.0.1:${gw.address().port}`, asked };
+}
+
+/** An extension with a command that asks a pick and says the answer. */
+const PICK_EXTENSION = `export default function (pi) {
+  pi.registerCommand("pick", { description: "pick a colour", handler: async (_args, ctx) => {
+    const picked = await ctx.ui.select("Pick one", ["red", "blue"]);
+    ctx.ui.notify("picked " + picked, "info");
+  } });
+}
+`;
+
+/** The attach route's stand-in: GET /v2/runs/run-7/attach/pi, a WebSocket behind TOKEN, each frame a line to a real
+ *  pi's stdin and each line of its stdout a frame to every client. `drop()` closes every client and refuses the next
+ *  attaches for `ms`. The commands clients sent and the attaches it took are kept. */
+async function pane(t, dir) {
+  const { origin } = t.gw;
+  const agent = join(dir, "agent");
+  const work = join(dir, "work");
+  mkdirSync(agent, { recursive: true });
+  mkdirSync(work, { recursive: true });
+  writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { agentrun: { baseUrl: `${origin}/v1`, api: "openai-responses", apiKey: "k", models: [{ id: "fake-model", name: "Fake", reasoning: true, contextWindow: 100_000, maxTokens: 4_000, cost: { input: 1, output: 4, cacheRead: 0, cacheWrite: 0 } }] } } }));
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "agentrun", defaultModel: "fake-model", quietStartup: true, enableInstallTelemetry: false }));
+  const extension = join(dir, "pick.mjs");
+  writeFileSync(extension, PICK_EXTENSION);
+  const pi = spawn(process.execPath, [PI_CLI, "--mode", "rpc", "-ne", "-e", extension, "--no-mcp", "--no-skills", "-np", "--no-themes", "-nc", "--offline", "--no-session"], { cwd: work, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_TELEMETRY: "0" }, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => pi.kill("SIGKILL"));
+  let piErr = "";
+  pi.stderr.on("data", (chunk) => (piErr += chunk));
+  const seen = { commands: [], attaches: 0, refusedUntil: 0, authorizations: [] };
+  const clients = new Set();
+  let out = "";
+  pi.stdout.on("data", (chunk) => {
+    out += chunk;
+    let at;
+    while ((at = out.indexOf("\n")) >= 0) {
+      const line = out.slice(0, at);
+      out = out.slice(at + 1);
+      for (const client of clients) client.send(line);
+    }
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  const server = createServer((_req, res) => res.writeHead(404).end());
+  server.on("upgrade", (req, socket, head) => {
+    seen.authorizations.push(req.headers.authorization);
+    if (req.url !== "/v2/runs/run-7/attach/pi" || req.headers.authorization !== `Bearer ${TOKEN}`) return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    if (Date.now() < seen.refusedUntil) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    wss.handleUpgrade(req, socket, head, (client) => {
+      seen.attaches += 1;
+      clients.add(client);
+      client.on("close", () => clients.delete(client));
+      client.on("message", (data) => {
+        const command = JSON.parse(data.toString());
+        seen.commands.push(command);
+        pi.stdin.write(`${JSON.stringify(command)}\n`);
+      });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const client of clients) client.terminate();
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  return {
+    url: `ws://127.0.0.1:${server.address().port}/v2/runs/run-7/attach/pi`,
+    seen,
+    pi,
+    piErr: () => piErr,
+    drop: (ms) => {
+      seen.refusedUntil = Date.now() + ms;
+      for (const client of clients) client.terminate();
+    },
+  };
+}
+
+/** The TUI on the stand-in, on a terminal of the test's: `{ term, result, ended }` (`ended(status)` ends the run). */
+function tui(t, stand, { waitUp = async () => undefined, open } = {}) {
+  const term = terminal();
+  let end;
+  const ended = new Promise((resolve) => (end = resolve));
+  // Ended at the test's end whatever happened, or it would attach again for ever.
+  t.after(() => end("test-ended"));
+  const result = runPiTui({ url: stand.url, token: TOKEN, runId: "run-7", terminal: term, waitUp, ended, open });
+  return { term, result, ended: end };
+}
+
+const typed = async (term, keys) => {
+  term.type(keys);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+};
+
+test("a line typed is pi's RPC command: a prompt, or while a turn runs a steer or a follow-up; ! a command of the sandbox's; this TUI's own commands", () => {
+  assert.deepEqual(commandFor("fix it"), { rpc: { type: "prompt", message: "fix it" } });
+  assert.deepEqual(commandFor("and this", { streaming: true }), { rpc: { type: "steer", message: "and this" } });
+  assert.deepEqual(commandFor("later", { streaming: true, followUp: true }), { rpc: { type: "follow_up", message: "later" } });
+  assert.deepEqual(commandFor("!ls -la"), { bash: "ls -la", excludeFromContext: false });
+  assert.deepEqual(commandFor("!! env"), { bash: "env", excludeFromContext: true });
+  assert.deepEqual(commandFor("/compact keep the plan"), { rpc: { type: "compact", customInstructions: "keep the plan" }, resync: true });
+  assert.deepEqual(commandFor("/new"), { rpc: { type: "new_session" }, resync: true });
+  assert.deepEqual(commandFor("/resume"), { rpc: { type: "prompt", message: "/resume" }, resync: true });
+  assert.deepEqual(commandFor("/tree"), { rpc: { type: "prompt", message: "/tree" }, resync: true });
+  assert.deepEqual(commandFor("/model gpt-x"), { local: "model", arg: "gpt-x" });
+  assert.deepEqual(commandFor("/thinking"), { local: "thinking", arg: undefined });
+  assert.deepEqual(commandFor("/quit"), { local: "quit" });
+  assert.deepEqual(commandFor("/name the plan"), { rpc: { type: "set_session_name", name: "the plan" } });
+  assert.deepEqual(commandFor("/pick"), { rpc: { type: "prompt", message: "/pick" } }, "an extension's command goes to pi as typed");
+  assert.deepEqual(commandFor("/usr/bin is where"), { rpc: { type: "prompt", message: "/usr/bin is where" } }, "a path is text");
+  assert.equal(commandFor("   "), undefined);
+  assert.equal(commandFor("!"), undefined);
+});
+
+test("pi's streamed message is drawn from its RPC deltas, a part missed (attached mid-message) started at the first event seen", () => {
+  const message = { role: "assistant", content: [] };
+  for (const event of [
+    { type: "thinking_start", contentIndex: 0 },
+    { type: "thinking_delta", contentIndex: 0, delta: "hm" },
+    { type: "thinking_end", contentIndex: 0, content: "hmm" },
+    { type: "text_delta", contentIndex: 1, delta: "Hel" },
+    { type: "text_delta", contentIndex: 1, delta: "lo" },
+    { type: "toolcall_start", contentIndex: 2, id: "c1", toolName: "bash" },
+    { type: "toolcall_delta", contentIndex: 2, delta: '{"command":' },
+    { type: "toolcall_delta", contentIndex: 2, delta: '"ls"}' },
+  ]) applyAssistantEvent(message, event);
+  assert.deepEqual(message.content.slice(0, 2), [{ type: "thinking", thinking: "hmm" }, { type: "text", text: "Hello" }]);
+  assert.deepEqual([message.content[2].name, message.content[2].arguments], ["bash", { command: "ls" }]);
+  applyAssistantEvent(message, { type: "toolcall_end", contentIndex: 2, toolCall: { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } } });
+  assert.deepEqual(message.content[2], { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } });
+  const late = applyAssistantEvent({ role: "assistant", content: [] }, { type: "text_delta", contentIndex: 3, delta: "tail" });
+  assert.deepEqual(late.content.filter(Boolean), [{ type: "text", text: "tail" }]);
+});
+
+test("agentrun pi: the TUI on a pi session over the attach route; a turn, a tool call, a person's command, a dialog, Esc; a dropped connection attached again; leaving leaves the session to the next TUI, drawn whole", { timeout: 120_000 }, async (t) => {
+  t.gw = await gateway(t);
+  const { dir } = scratch("pi-tui");
+  const stand = await pane(t, dir);
+  let waits = 0;
+  const first = tui(t, stand, { waitUp: async () => void (waits += 1) });
+  const { term } = first;
+  const say = () => `${term.text().slice(-3000)}\n--- pi's stderr: ${stand.piErr().slice(-2000)}`;
+  await until(() => stand.seen.commands.some((c) => c.type === "get_messages"), "the attach's resync");
+  assert.deepEqual(stand.seen.authorizations, [`Bearer ${TOKEN}`], "the token as the handshake's bearer");
+  await until(() => term.text().includes("fake-model"), `the footer names the session's model: ${say()}`);
+
+  // A turn: what is typed goes as pi's prompt; the streamed answer is drawn.
+  await typed(term, "hello there");
+  await typed(term, "\r");
+  await until(() => term.text().includes("Answer 1."), `the answer drawn: ${say()}`);
+  assert.ok(stand.seen.commands.some((c) => c.type === "prompt" && c.message === "hello there"));
+
+  // A tool call, drawn with pi's bash renderer, its output in it.
+  await typed(term, "RUN:echo tui-$((6*7))");
+  await typed(term, "\r");
+  await until(() => term.text().includes("tui-42"), `the tool's output drawn: ${say()}`);
+  await until(() => term.text().includes("Answer 3."), `the turn's end: ${say()}`);
+
+  // A person's command (!): pi's RPC bash, its output streamed into pi's bash component.
+  await typed(term, "!echo by-hand-$((3*3))");
+  await typed(term, "\r");
+  await until(() => term.text().includes("by-hand-9"), `the command's output: ${say()}`);
+  assert.ok(stand.seen.commands.some((c) => c.type === "bash" && c.command === "echo by-hand-$((3*3))" && c.excludeFromContext === false));
+
+  // An extension's dialog: drawn, answered, and its answer is pi's.
+  await typed(term, "/pick");
+  await typed(term, "\r");
+  await until(() => term.text().includes("Pick one"), `the dialog drawn: ${say()}`);
+  await typed(term, "\x1b[B");
+  await typed(term, "\r");
+  await until(() => term.text().includes("picked blue"), `the pick's answer reached pi: ${say()}`);
+
+  // Esc stops a turn in flight: "Working." drawn after the prompt, as the earlier turns' is in what was written before.
+  const before = term.text().length;
+  await typed(term, "SLOW please");
+  await typed(term, "\r");
+  await until(() => term.text().slice(before).includes("Working."), `the turn shows as running: ${say()}`);
+  await typed(term, "\x1b");
+  await until(() => stand.seen.commands.some((c) => c.type === "abort"), "Esc sends abort");
+  await until(() => term.text().includes("Operation aborted"), `the turn drawn as aborted: ${say()}`);
+
+  // The connection drops: the TUI waits for the session again and attaches by itself; meanwhile what is typed stays.
+  const attaches = stand.seen.attaches;
+  const resyncs = stand.seen.commands.filter((c) => c.type === "get_messages").length;
+  stand.drop(1_500);
+  await until(() => term.text().includes("reconnecting"), `the footer says the session is away: ${say()}`);
+  await typed(term, "kept for later");
+  await typed(term, "\r");
+  await until(() => term.text().includes("Not attached"), `sending while away is held: ${say()}`);
+  await until(() => stand.seen.attaches > attaches, "attached again", 20_000);
+  await until(() => stand.seen.commands.filter((c) => c.type === "get_messages").length > resyncs, "drawn anew at the attach");
+  assert.ok(waits >= 2, `it waited for the session before each attach (${waits})`);
+  assert.ok(!stand.seen.commands.some((c) => c.message === "kept for later"), "nothing typed while away was sent");
+  await typed(term, "\r");
+  await until(() => stand.seen.commands.some((c) => c.type === "prompt" && c.message === "kept for later"), `the kept text sent once back: ${say()}`);
+
+  // Ctrl+D on an empty editor leaves; the session goes on.
+  await typed(term, "\x04");
+  assert.deepEqual(await first.result, { left: "quit" });
+  assert.equal(stand.pi.exitCode, null, "pi still runs: leaving never ends the session");
+
+  // The next TUI draws the session whole: every earlier turn, the tool's output, the person's command.
+  const second = tui(t, stand);
+  await until(() => ["hello there", "Answer 1.", "tui-42", "by-hand-9", "kept for later"].every((text) => second.term.text().includes(text)), `the session drawn whole: ${second.term.text().slice(-4000)}`);
+  second.ended("cancelled");
+  assert.deepEqual(await second.result, { ended: "cancelled" }, "the run's end ends the TUI");
+
+  // A run that ends while the TUI waits for its session: the wait is called off, so the CLI exits then, not at its bound.
+  let waitingOn;
+  const third = tui(t, stand, { waitUp: (_say, signal) => new Promise((resolve) => ((waitingOn = signal), signal?.addEventListener("abort", resolve))) });
+  await until(() => waitingOn !== undefined || third.term.text().includes("pi on AgentRun"), "the third TUI waits for the session");
+  third.ended("cancelled");
+  assert.deepEqual(await third.result, { ended: "cancelled" });
+  assert.equal(waitingOn?.aborted, true, "the wait for the session is called off at the run's end");
+});
+
+test("the wait for a pane's session that finds the run ended hands the end over when asked (the TUI ends with it), and fails otherwise", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pi-ended");
+  // A run that ended: its read says so, and its attach route has no session.
+  const server = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "cancelled" }));
+    res.writeHead(404).end();
+  });
+  server.on("upgrade", (_req, socket) => socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"));
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/v2`;
+  const said = [];
+  const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
+  const wait = (ended) => ({
+    command: ["wait"], pathParams: [], help: [], options: {}, summary: "", route: "",
+    run: async ({ values, env: given, io: out, cli: c }) => {
+      const target = c.targetOf(values, given);
+      await paneUp({ cli: c, target, io: out, runId: "run-7", path: "/v2/runs/run-7/attach/pi", name: "pi", label: "pi session", patient: true, ...(ended ? { ended } : {}) });
+      return 0;
+    },
+  });
+  let end;
+  assert.equal(await runLocal(wait((status) => (end = status)), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 0, said.join(""));
+  assert.equal(end, "cancelled", "the end handed over");
+  assert.equal(await runLocal(wait(), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 1);
+  assert.match(said.join(""), /Run run-7 ended \(cancelled\) before its pi session came up\./);
+});
+
+test("agentrun pi refuses before any request: both --agent and --run, a bad id, an argument but resume, no terminal", { timeout: 60_000 }, async () => {
+  const { env } = scratch("pi-flags");
+  for (const args of [["--agent", "a", "--run", "b"], ["--run", "bad id"], ["--agent", "pi", "--effort", "xhigh"], ["--run", "run-7"], ["resume", "--last"], ["continue"], ["resume", "again"]]) {
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["pi", ...args, "--base-url", "http://127.0.0.1:9/v2"]);
+    assert.equal(out.code, 2, `${args.join(" ")}: ${out.err}`);
+  }
+  const plain = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["pi", "--run", "run-7", "--base-url", "http://127.0.0.1:9/v2"]);
+  assert.match(plain.err, /run it in a terminal/);
+  const effort = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["pi", "--agent", "pi", "--effort", "xhigh", "--base-url", "http://127.0.0.1:9/v2"]);
+  assert.match(effort.err, /--effort xhigh: low, medium or high/, "a flag is checked before the terminal is");
+});
+
+test("the TUI's first attach opens what the command asked: a new session before the screen is drawn, pi's pick of an earlier one, or the session as it is; an attach again opens nothing", { timeout: 120_000 }, async (t) => {
+  t.gw = await gateway(t);
+  const { dir } = scratch("pi-open");
+  const stand = await pane(t, dir);
+  const kinds = () => stand.seen.commands.map((c) => (c.type === "prompt" ? `prompt ${c.message}` : c.type));
+
+  // A turn first, so the session has something a new one leaves behind.
+  const first = tui(t, stand);
+  await until(() => first.term.text().includes("fake-model"), "the first TUI drawn");
+  assert.ok(!kinds().includes("new_session"), "no open: the session as it is");
+  await typed(first.term, "before the new one");
+  await typed(first.term, "\r");
+  await until(() => first.term.text().includes("Answer 1."), "the first turn's answer");
+  await typed(first.term, "\x04");
+  await first.result;
+
+  // "new": new_session, answered, before the screen's state and messages are read; the old turn is not drawn.
+  const from = stand.seen.commands.length;
+  const fresh = tui(t, stand, { open: "new" });
+  await until(() => stand.seen.commands.slice(from).some((c) => c.type === "get_messages"), "the new TUI's resync");
+  const opened = kinds().slice(from);
+  assert.equal(opened[0], "new_session", `a new session first: ${opened.join(", ")}`);
+  assert.ok(opened.indexOf("get_messages") > 0);
+  await until(() => fresh.term.text().includes("fake-model"), "the new TUI drawn");
+  assert.ok(!fresh.term.text().includes("before the new one"), "the new session holds none of the old one's turns");
+  // Attached again after a drop: the session as it is, no second new one.
+  const attaches = stand.seen.attaches;
+  stand.drop(500);
+  await until(() => stand.seen.attaches > attaches, "attached again", 20_000);
+  await until(() => kinds().slice(from).filter((k) => k === "get_messages").length >= 2, "drawn anew");
+  assert.equal(kinds().slice(from).filter((k) => k === "new_session").length, 1, "one new session, at the first attach alone");
+  await typed(fresh.term, "\x04");
+  await fresh.result;
+
+  // "resume": the session drawn, then pi's /resume asked (the pane's extension answers it with its pick).
+  const at = stand.seen.commands.length;
+  const resumed = tui(t, stand, { open: "resume" });
+  await until(() => kinds().slice(at).includes("prompt /resume"), "the resume asked");
+  const order = kinds().slice(at);
+  assert.ok(order.indexOf("get_messages") < order.indexOf("prompt /resume"), `drawn, then the pick: ${order.join(", ")}`);
+  assert.ok(!order.includes("new_session"));
+  resumed.ended("cancelled");
+  await resumed.result;
+});
+
+/** A server with `agents` (one page), their creation, and a pane's start (answered `existing: true` when `existing`).
+ *  `seen.requests` in order; the bodies of `seen.agents` and `seen.runs`. */
+async function projectServer(t, { agents = [], existing = false } = {}) {
+  const seen = { requests: [], agents: [], runs: [] };
+  const listed = [...agents];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    seen.requests.push(`${req.method} ${req.url}`);
+    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: listed, next_cursor: null });
+    if (req.method === "POST" && req.url === "/v2/agents") {
+      const made = JSON.parse(body);
+      seen.agents.push(made);
+      listed.unshift({ agent_id: made.definition.id, definition: made.definition });
+      return json(201, { agent_id: made.definition.id });
+    }
+    const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(req.url);
+    if (req.method === "POST" && start) {
+      seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
+      return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
+}
+
+/** piPane run as a command of this CLI's (the flags and the token as `agentrun pi` takes them), in the git checkout
+ *  `gitDir` (its GIT_DIR) or none: `{ code, pane, said }`. */
+async function piPaneOf(base, argv, env, gitDir) {
+  const said = [];
+  const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
+  let pane;
+  const command = {
+    command: ["pane"], pathParams: [], help: [], summary: "", route: "", restArgs: true,
+    options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
+    run: async ({ values, args, env: given, io: out, cli: c }) => ((pane = await piPane({ values, args, env: given, io: out, cli: c, target: c.targetOf(values, given) })), 0),
+  };
+  const code = await runLocal(command, ["pane", ...argv, "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN, ...(gitDir ? { GIT_DIR: gitDir } : { GIT_DIR: "/nonexistent-git-dir" }) }, io);
+  return { code, pane, said: said.join("") };
+}
+
+/** A git checkout whose origin is `url`: its .git folder. */
+function checkout(dir, url) {
+  const repo = join(dir, "repo");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "remote", "add", "origin", url], { stdio: "ignore" });
+  return join(repo, ".git");
+}
+
+test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever CLI made it), else one made for pi; a live pane joined; a new session, resume's pick, or with --run the session as left", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("pi-pane-of");
+  delete env.AGENTRUN_PI_AGENT;
+  const git = checkout(dir, "git@github.com:acme/widget.git");
+
+  // The agent agentrun codex made for the repo is pi's too.
+  const bound = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", harness: "codex", repo: "acme/widget" } }] });
+  const one = await piPaneOf(bound.base, [], env, git);
+  assert.equal(one.code, 0, one.said);
+  assert.deepEqual(one.pane, { runId: "run-7", open: "new" });
+  assert.deepEqual(bound.seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs"]);
+  assert.deepEqual(bound.seen.runs, [{ agent: "widget", body: { input: { content: "pi session" }, pane: "pi" } }]);
+  assert.match(one.said, /agentrun pi: agent widget, bound to acme\/widget\n/);
+  assert.match(one.said, /agentrun pi: run run-7\n/);
+
+  // None bound: one made for pi, on the default pi agent's sandbox and model.
+  const bare = await projectServer(t, { agents: [{ agent_id: "pi", definition: { id: "pi", model: "openai/gpt-6.1-sol", computer: { kind: "sandbox", provider: "archil" } } }] });
+  const made = await piPaneOf(bare.base, ["--effort", "high"], env, git);
+  assert.equal(made.code, 0, made.said);
+  assert.deepEqual(bare.seen.agents, [{ definition: { id: "widget", name: "acme/widget", instructions: "You work on the GitHub repository acme/widget, checked out in /workspace.", harness: "pi", computer: { kind: "sandbox", provider: "archil" }, model: "openai/gpt-6.1-sol", repo: "acme/widget" } }]);
+  assert.deepEqual(bare.seen.runs, [{ agent: "widget", body: { input: { content: "pi session" }, pane: "pi", effort: "high" } }]);
+  assert.match(made.said, /agentrun pi: made agent widget for acme\/widget\n/);
+
+  // The agent's pane live: joined, in a new session or resume's pick.
+  const live = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true });
+  const joined = await piPaneOf(live.base, ["resume"], env, git);
+  assert.equal(joined.code, 0, joined.said);
+  assert.deepEqual(joined.pane, { runId: "run-7", open: "resume" });
+  assert.match(joined.said, /agentrun pi: joining run run-7, the agent's live pi\n/);
+
+  // --run: no request; the session as it was left, or resume's pick.
+  const quiet = await projectServer(t);
+  assert.deepEqual((await piPaneOf(quiet.base, ["--run", "run-9"], env, git)).pane, { runId: "run-9", open: undefined });
+  assert.deepEqual((await piPaneOf(quiet.base, ["--run", "run-9", "resume"], env, git)).pane, { runId: "run-9", open: "resume" });
+  assert.deepEqual(quiet.seen.requests, []);
+
+  // Outside a GitHub checkout: AGENTRUN_PI_AGENT, else the agent pi.
+  const plain = await projectServer(t);
+  assert.equal((await piPaneOf(plain.base, [], env)).code, 0);
+  assert.equal((await piPaneOf(plain.base, [], { ...env, AGENTRUN_PI_AGENT: "mine" })).code, 0);
+  assert.deepEqual(plain.seen.runs.map((run) => run.agent), ["pi", "mine"]);
+  assert.deepEqual(plain.seen.requests.filter((r) => r.startsWith("GET")), [], "no agent list read outside a checkout");
+});
