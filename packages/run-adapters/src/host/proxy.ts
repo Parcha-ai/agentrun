@@ -111,6 +111,11 @@ export interface ProviderPolicy {
   /** Whether the provider cut an answer at its output limit (stopReason "length"), read as `filtered` reads its stop, with
    *  the output tokens the answer reports when it says them. Absent: the policy cannot tell, and no answer is read as cut. */
   cut?(text: string, lineStarts: readonly string[]): { outputTokens?: number } | undefined;
+  /** Whether a line of a successful answer, by its start (at most 16 KiB of it), opens the answer's last event (the
+   *  Responses API's `response.completed`): once that event has ended, the client has the answer whole, and a client that
+   *  hangs up then (Codex does, at the completion event, while the provider may still hold the stream open) did not stop
+   *  it. Absent: a hang-up before the stream's own end is a stop. */
+  ends?(lineStart: string): boolean;
   /** Whether a request is the turn's answer request (the client's own turn, which offers the model the session's tools),
    *  and not a side call its client makes beside the turn (a title, a summary): only an answer request's content-filter
    *  stop ends the turn; a side call's is logged and left to the client. Absent: every request is the turn's. */
@@ -1972,13 +1977,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let keepReading = false;
     /** That the client left before the answer reached it whole (the harness stopped the request). */
     let clientLeft = false;
+    /** The answer's last event (policy.ends): begun, and ended (sent to the client whole), after which a hang-up is no stop. */
+    let lastBegun = false;
+    let lastSent = false;
     /** The bytes of the answer the client was sent (and, for one read on after its content-filter stop, read after its
      *  client left: what the provider streamed). */
     let sentBytes = 0;
     /** That the answer ended because its client left part way, not because the provider or this proxy ended it. */
     let stoppedByClient = false;
     res.on("close", () => {
-      if (!answered) clientLeft = true;
+      if (!answered && !lastSent) clientLeft = true;
       if (!keepReading) controller.abort();
     });
     let head = "";
@@ -2254,6 +2262,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
               starts.push(lineStart);
               if (starts.length > LINE_STARTS) starts.shift();
               if (upstream.ok && lineLength > 0) tellStops(lineLength > USAGE_WINDOW ? lastOf(tail + text) : line);
+              // The answer's last event, once the blank line that ends it is read: it goes to the client with this piece.
+              if (upstream.ok && lineLength === 0 && lastBegun) lastSent = true;
+              else if (upstream.ok && !lastBegun && policy.ends?.(lineStart)) lastBegun = true;
               lineStart = "";
               lineLength = 0;
               line = "";
@@ -2305,32 +2316,39 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // client left after reading that.
       stoppedByClient = clientLeft && upstream.ok && controller.signal.aborted && errorReadAborted !== false;
     } catch (error) {
-      // Its client had left before this (a stop): read now, as the proxy's own end below closes the response too.
-      // Before any header too: the request left, and the provider may have begun it, as a stop part way. Only this proxy's
-      // abort ends a stop: an answer read on after its client left (its content-filter stop) that the provider ends with
-      // an error is no stop, nor is one whose error event was read before the abort (errorReadAborted false).
-      stoppedByClient = clientLeft && (began === undefined || began.ok) && controller.signal.aborted && errorReadAborted !== false;
-      if (!began) failedCode = rejectionCode(error);
-      clearTimeout(keepaliveTimer);
-      say(`model proxy (${policy.id}): the request did not complete`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      if (stalled && !clientLeft) {
-        // The provider sent nothing for the stall bound: the client is told in words it does not ask again on, at
-        // refusedStatus before the answer began, or as the stream's last event after (both APIs' error shapes in one), and
-        // a host that ends turns (onFinal) ends this one, its client's next answer request refused until its next turn.
-        const words = stalledWords(stallMs);
-        if (!res.headersSent) refuse(res, refusedStatus, words, req, MODEL_STALLED);
-        else if (eventStream) res.end(`${eventClose(sentEnd)}${stalledEvent(words)}`);
-        else res.destroy();
-        if (answering && options.onFinal) {
-          stopTold = `stopped after ${Math.round(stallMs / 1000)} s with nothing from the model`;
-          try {
-            options.onFinal(words, MODEL_STALLED);
-          } catch (error) {
-            say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      if (lastSent && !clientLeft && !stalled && controller.signal.aborted) {
+        // Its client hung up after the answer's last event (policy.ends) and this proxy let the stream go: answered whole.
+        clearTimeout(keepaliveTimer);
+        answered = { ok: true };
+        res.destroy();
+      } else {
+        // Its client had left before this (a stop): read now, as the proxy's own end below closes the response too.
+        // Before any header too: the request left, and the provider may have begun it, as a stop part way. Only this proxy's
+        // abort ends a stop: an answer read on after its client left (its content-filter stop) that the provider ends with
+        // an error is no stop, nor is one whose error event was read before the abort (errorReadAborted false).
+        stoppedByClient = clientLeft && (began === undefined || began.ok) && controller.signal.aborted && errorReadAborted !== false;
+        if (!began) failedCode = rejectionCode(error);
+        clearTimeout(keepaliveTimer);
+        say(`model proxy (${policy.id}): the request did not complete`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        if (stalled && !clientLeft) {
+          // The provider sent nothing for the stall bound: the client is told in words it does not ask again on, at
+          // refusedStatus before the answer began, or as the stream's last event after (both APIs' error shapes in one), and
+          // a host that ends turns (onFinal) ends this one, its client's next answer request refused until its next turn.
+          const words = stalledWords(stallMs);
+          if (!res.headersSent) refuse(res, refusedStatus, words, req, MODEL_STALLED);
+          else if (eventStream) res.end(`${eventClose(sentEnd)}${stalledEvent(words)}`);
+          else res.destroy();
+          if (answering && options.onFinal) {
+            stopTold = `stopped after ${Math.round(stallMs / 1000)} s with nothing from the model`;
+            try {
+              options.onFinal(words, MODEL_STALLED);
+            } catch (error) {
+              say(`model proxy (${policy.id}): onFinal threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+            }
           }
-        }
-      } else if (!res.headersSent) refuse(res, 502, "the provider did not answer", req);
-      else res.destroy();
+        } else if (!res.headersSent) refuse(res, 502, "the provider did not answer", req);
+        else res.destroy();
+      }
     } finally {
       holdStall();
       clearTimeout(keepaliveTimer);

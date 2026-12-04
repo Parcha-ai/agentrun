@@ -360,6 +360,41 @@ test("a client that hangs up once it has read the usage the provider reported (t
   assert.deepEqual(silent.hooks.after, [{ input: 0, output: 0, cacheRead: 0, usd: null, estimated: true, stoppedAfterBytes: Buffer.byteLength(piece) }], 'no usage seen: an unknown cost, with what streamed');
 });
 
+test("a client that hangs up once the answer's last event reached it (policy.ends) had the answer whole: booked as answered, no stop and no failure logged; a hang-up before that event is still a stop", async (t) => {
+  // The provider sends the answer, its last event (`event: done`) with the usage, and then holds the stream open until the
+  // proxy aborts it, as OpenAI's Responses stream does past response.completed; the client leaves once it has that event.
+  const ending = { ...policy, ends: (start) => /^event: done\s*$/.test(start) };
+  const holding = (text) => async (_url, init) => new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode(text)); init.signal.addEventListener('abort', () => c.error(new Error('aborted')), { once: true }); },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const run = async (text, leaveAt) => {
+    const booked = [];
+    const logged = [];
+    const p = await startModelProxy({ policy: ending, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => { booked.push({ usage, ended }); } }, price: () => null, fetch: holding(text), log: (message) => logged.push(message) }, KEY);
+    t.after(() => p.close());
+    await new Promise((resolve) => {
+      const { hostname, port } = new URL(p.url);
+      let got = '';
+      const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => {
+        res.on('data', (d) => { got += d; if (got.includes(leaveAt)) { req.destroy(); resolve(); } });
+      });
+      req.on('error', () => resolve());
+      req.end(JSON.stringify({ model: 'other', input: 'hi' }));
+    });
+    await until(() => booked.length > 0, 'the booking');
+    return { booked, logged };
+  };
+  const whole = 'data: {"delta":"hi"}\n\nevent: done\ndata: {"done":true,"usage":{"in":11,"out":4}}\n\n';
+  const after = await run(whole, '"usage":{"in":11,"out":4}}\n\n');
+  assert.deepEqual(after.booked.map((b) => [b.usage.input, b.usage.output, b.ended.end]), [[11, 4, 'answered']], 'the answer reached its client whole');
+  assert.equal(after.booked[0].usage.stoppedAfterBytes, undefined, 'no stop counted');
+  assert.deepEqual(after.logged.filter((m) => /did not complete/.test(m)), [], 'no failure logged for an answer its client had whole');
+
+  // The same answer with no last event the policy reads: a hang-up is a stop, as before.
+  const before = await run(whole.replace('event: done\n', ''), '"delta":"hi"');
+  assert.equal(before.booked[0].ended.end, 'stopped', 'with no last event read, a hang-up is a stop');
+});
+
 /** A client that sends `body` to the test route and leaves once `leave()` says so (or at its first byte when no `leave`). */
 const stopAt = (url, body, leave) => new Promise((resolve) => {
   const { hostname, port } = new URL(url);

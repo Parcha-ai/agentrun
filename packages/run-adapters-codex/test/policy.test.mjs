@@ -864,3 +864,9 @@ test("the #1592 walk on codex at a catalog price: $10 a million output tokens un
   const run = await codexWalk({ perMillion: 10, cap: 0.05, chars: 1_170 });
   assert.deepEqual(run.seen, run.want, 'the text and the allowance, $0.02194 of the $0.05 cap, and "Go on." goes');
 });
+
+test("the Codex policy reads a Responses stream's last event by its line's start: completed or incomplete, by its event line or its data's leading type, never a failed one or a delta", () => {
+  const { ends } = codexPolicy({ model: 'session-model', tools: [] });
+  for (const start of ['event: response.completed', 'event: response.incomplete\r', 'event:response.completed', 'data: {"type":"response.completed","sequence_number":9,"response":{', 'data: {"type": "response.incomplete"']) assert.equal(ends(start), true, start);
+  for (const start of ['event: response.failed', 'event: response.output_text.delta', 'data: {"type":"response.output_text.delta","delta":"response.completed"}', 'event: response.completed_extra', 'data: {"sequence_number":9,"type":"response.completed"}', '']) assert.equal(ends(start), false, start);
+});

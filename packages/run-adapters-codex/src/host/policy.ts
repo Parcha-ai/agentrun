@@ -562,6 +562,13 @@ const CONTENT_DELTAS: ReadonlySet<string> = new Set([
 
 /** The bytes of content one Responses stream event carries: a content delta's text, UTF-8, never the framing around it
  *  (its sequence number, item id, indexes, logprobs, obfuscation); 0 for every other event. */
+/** Whether a line of a Responses stream opens its last event: `response.completed` or `response.incomplete` (the answer
+ *  whole, cut at its limit included), by its `event:` line or, with none, its data's leading type. Codex hangs up once it
+ *  has read one. A failed response is left to the error's own reading. */
+export function responsesEnds(lineStart: string): boolean {
+  return /^(?:event: ?response\.(?:completed|incomplete)\s*$|data: ?\{"type": ?"response\.(?:completed|incomplete)")/.test(lineStart);
+}
+
 export function responsesContentBytes(event: string): number {
   const data = event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
   if (!data.startsWith("{")) return 0;
@@ -638,6 +645,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     ...(plan ? { finalError: planLimitOf } : {}),
     filtered,
     cut,
+    ends: responsesEnds,
     watch: options.announce ? () => watchResponse(options.announce!) : undefined,
     unwatched: options.announce ? () => options.announce!.failed() : undefined,
     modelOf: (body) => (typeof body.model === "string" ? body.model : undefined),
