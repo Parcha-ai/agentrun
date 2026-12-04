@@ -556,28 +556,30 @@ const refusePrototypeName = (name: unknown, path: string): void => {
   if (typeof name === "string" && (name === "prototype" || Object.hasOwn(Object.prototype, name))) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
 };
 
-/** A rewrite of state paths: given a path's head (its first dotted segment), the head to write instead. */
-type Rename = (head: string) => string;
-const renamePath = (path: string, rename: Rename, prefixed: boolean): string => {
+/** A rewrite of state paths: given a path's head (its first dotted segment) and the JSON Pointer, from the node, of the
+ *  value the path sits in, the head to write instead. */
+type Rename = (head: string, at: string) => string;
+const renamePath = (path: string, rename: Rename, prefixed: boolean, at: string): string => {
   const prefix = prefixed && path.startsWith("state.") ? "state." : "";
   const [head, ...tail] = path.slice(prefix.length).split(".");
-  const next = rename(head);
+  const next = rename(head, at);
   return next === head ? path : prefix + [next, ...tail].join(".");
 };
 /** A rewrite of `key` to `name` in a path's head, its engine-owned `<key>$...` keys included. */
 const renameHead = (key: string, name: string): Rename => (head) => head === key ? name : head.startsWith(`${key}$`) ? name + head.slice(key.length) : head;
 
-/** A value with each `{placeholder}` in its strings rewritten, the same value when none changes. */
-const renamePlaceholders = (value: unknown, rename: Rename): unknown => {
+/** A value with each `{placeholder}` in its strings rewritten, the same value when none changes. `at` is the value's
+ *  pointer from the node. */
+const renamePlaceholders = (value: unknown, rename: Rename, at: string): unknown => {
   if (typeof value === "string") {
     const whole = WHOLE_PLACEHOLDER.exec(value);
-    if (whole) { const path = renamePath(whole[1], rename, true); return path === whole[1] ? value : `{${path}${whole[2] ?? ""}}`; }
-    const next = value.replace(INNER_PLACEHOLDER, (all, path: string) => { const renamed = renamePath(path, rename, true); return renamed === path ? all : `{${renamed}}`; });
+    if (whole) { const path = renamePath(whole[1], rename, true, at); return path === whole[1] ? value : `{${path}${whole[2] ?? ""}}`; }
+    const next = value.replace(INNER_PLACEHOLDER, (all, path: string) => { const renamed = renamePath(path, rename, true, at); return renamed === path ? all : `{${renamed}}`; });
     return next === value ? value : next;
   }
-  if (Array.isArray(value)) { const next = value.map((inner) => renamePlaceholders(inner, rename)); return next.some((inner, i) => inner !== value[i]) ? next : value; }
+  if (Array.isArray(value)) { const next = value.map((inner, i) => renamePlaceholders(inner, rename, `${at}/${i}`)); return next.some((inner, i) => inner !== value[i]) ? next : value; }
   if (isObject(value)) {
-    const next = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, renamePlaceholders(inner, rename)]));
+    const next = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, renamePlaceholders(inner, rename, `${at}/${escape(key)}`)]));
     return Object.keys(value).some((key) => next[key] !== value[key]) ? next : value;
   }
   return value;
@@ -585,18 +587,18 @@ const renamePlaceholders = (value: unknown, rename: Rename): unknown => {
 /** A predicate with the state paths it reads (`path`, `key`, quote_missing's `pages`, and those of a `not`'s `of`) and
  *  the placeholders of its `ask` (`state`, `images`) rewritten. A quote_missing `field` names a field of each quote's
  *  record, not a state path. */
-const renamePredicate = (value: unknown, rename: Rename): unknown => {
+const renamePredicate = (value: unknown, rename: Rename, at: string): unknown => {
   if (!isObject(value)) return value;
   const next: Json = { ...value };
-  if (typeof value.path === "string") next.path = renamePath(value.path, rename, false);
-  if (typeof value.key === "string") next.key = renamePath(value.key, rename, false);
+  if (typeof value.path === "string") next.path = renamePath(value.path, rename, false, `${at}/path`);
+  if (typeof value.key === "string") next.key = renamePath(value.key, rename, false, `${at}/key`);
   if (Array.isArray(value.pages)) {
-    const pages = value.pages.map((page) => typeof page === "string" ? renamePath(page, rename, false) : page);
+    const pages = value.pages.map((page, i) => typeof page === "string" ? renamePath(page, rename, false, `${at}/pages/${i}`) : page);
     if (pages.some((page, i) => page !== (value.pages as unknown[])[i])) next.pages = pages;
   }
-  if (value.state !== undefined) next.state = renamePlaceholders(value.state, rename);
-  if (value.images !== undefined) next.images = renamePlaceholders(value.images, rename);
-  if (value.of !== undefined) next.of = renamePredicate(value.of, rename);
+  if (value.state !== undefined) next.state = renamePlaceholders(value.state, rename, `${at}/state`);
+  if (value.images !== undefined) next.images = renamePlaceholders(value.images, rename, `${at}/images`);
+  if (value.of !== undefined) next.of = renamePredicate(value.of, rename, `${at}/of`);
   return Object.keys(value).some((key) => next[key] !== value[key]) ? next : value;
 };
 
@@ -607,25 +609,34 @@ const OWN_ITEM: ReadonlySet<string> = new Set(["item", "item_index"]);
  *  enclosing map, loop or child workflow that reads it. */
 type ReadMode = "own" | "resultPath" | "until" | "childOutput" | "verify";
 
-/** The node with each state reference of `mode` rewritten; the same node when none changes. */
+/** The node with each state reference of `mode` rewritten; the same node when none changes. Each reference is visited
+ *  once, with the pointer, from the node, of the value it sits in. */
 function renameReads(node: Json, mode: ReadMode, rename: Rename): Json {
   const next: Json = { ...node };
-  const field = (name: string, fn: (value: unknown) => unknown): void => { if (node[name] !== undefined) next[name] = fn(node[name]); };
-  const path = (value: unknown): unknown => typeof value === "string" ? renamePath(value, rename, false) : value;
+  const field = (name: string, fn: (value: unknown, at: string) => unknown): void => { if (node[name] !== undefined) next[name] = fn(node[name], `/${name}`); };
+  const path = (value: unknown, at: string): unknown => typeof value === "string" ? renamePath(value, rename, false, at) : value;
+  const paths = (value: unknown, at: string): unknown => {
+    if (!Array.isArray(value)) return value;
+    const renamed = value.map((inner, i) => path(inner, `${at}/${i}`));
+    return renamed.some((inner, i) => inner !== value[i]) ? renamed : value;
+  };
   if (mode === "resultPath") field("resultPath", path);
-  else if (mode === "until") field("until", (value) => renamePredicate(value, rename));
-  else if (mode === "verify") field("verify", (value) => isObject(value) ? renamePredicate({ ...value }, rename) : value);
-  else if (mode === "childOutput") field("workflow", (child) => isObject(child) && isObject(child.output) && typeof child.output.path === "string" && path(child.output.path) !== child.output.path
-    ? { ...child, output: { ...child.output, path: path(child.output.path) } } : child);
+  else if (mode === "until") field("until", (value, at) => renamePredicate(value, rename, at));
+  else if (mode === "verify") field("verify", (value, at) => isObject(value) ? renamePredicate({ ...value }, rename, at) : value);
+  else if (mode === "childOutput") field("workflow", (child, at) => {
+    if (!isObject(child) || !isObject(child.output) || typeof child.output.path !== "string") return child;
+    const renamed = path(child.output.path, `${at}/output/path`);
+    return renamed === child.output.path ? child : { ...child, output: { ...child.output, path: renamed } };
+  });
   else {
-    for (const name of ["state", "images", "args", "env", "produces", "summary"]) field(name, (value) => renamePlaceholders(value, rename));
+    for (const name of ["state", "images", "args", "env", "produces", "summary"]) field(name, (value, at) => renamePlaceholders(value, rename, at));
     // A pick's or sift's describe reads the state, and its own candidate as `item` and `item_index`, which are no state's.
-    field("describe", (value) => renamePlaceholders(value, (head) => OWN_ITEM.has(head) ? head : rename(head)));
-    if (node.node === "workflow" || node.node === "call") field("input", (value) => renamePlaceholders(value, rename));
-    field("verify", (value) => isObject(value) ? renamePredicate({ ...value }, rename) : value);
+    field("describe", (value, at) => renamePlaceholders(value, (head, inner) => OWN_ITEM.has(head) ? head : rename(head, inner), at));
+    if (node.node === "workflow" || node.node === "call") field("input", (value, at) => renamePlaceholders(value, rename, at));
+    field("verify", (value, at) => isObject(value) ? renamePredicate({ ...value }, rename, at) : value);
     for (const name of ["itemsPath", "valuePath", "resultPath"]) field(name, path);
-    field("requires", (value) => Array.isArray(value) && value.some((inner) => path(inner) !== inner) ? value.map(path) : value);
-    for (const name of ["until", "when"]) field(name, (value) => renamePredicate(value, rename));
+    field("requires", paths);
+    for (const name of ["until", "when"]) field(name, (value, at) => renamePredicate(value, rename, at));
   }
   return Object.keys(node).some((key) => next[key] !== node[key]) ? next : node;
 }
@@ -728,7 +739,7 @@ function carry(draft: Draft, doc: Json, entries: Entry[], writers: Entry[], rena
     }
   }
   if (output && isObject(doc.output) && typeof doc.output.path === "string") {
-    const path = renamePath(doc.output.path, rename, false);
+    const path = renamePath(doc.output.path, rename, false, "/output/path");
     if (path !== doc.output.path) next = draft.update(next, ["output", "path"], () => path);
   }
   return { doc: next, mentions: found };
