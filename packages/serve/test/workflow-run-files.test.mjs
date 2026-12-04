@@ -1,18 +1,23 @@
 // A workflow run's files: its own folder, the one GET /runs/{id}/files serves. The pages pdf_pages draws land there (never
 // in the server's read-only documents folder), so the page a decision saw opens from the run; a file attached with
 // file_ids is copied into its inputs/ at its claim, as an agentic run's is, and a later claim copies nothing again. A
-// run's own process copies nothing: its runner placed the files before it started.
+// run's own process copies nothing (its runner placed the files before it started), and a run that began before runs
+// had folders of their own keeps the folder it began in.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
-import { flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { flowAgent, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
 const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { runFolder } = await import("../dist/workspace/paths.js");
@@ -171,12 +176,15 @@ test("a file attached to a workflow run with file_ids is read from its inputs/ o
   assert.equal(pagesOf(paths.map((path) => ({ path }))).length, 1, "its page drawn into the run's files");
 });
 
-test("a workflow run claimed again after a pause copies its attached file once, and completes", async (t) => {
+/** A workflow run with a file attached, paused before it starts and resumed: its attached file copied once across both
+ *  claims, its folder marked at the first, and the run completed. `more`: the server's options. The lines its runner
+ *  logged. */
+async function claimedAgain(t, more = {}) {
   const dir = await scratch(t);
   const file = join(dir, "attached.pdf");
   pdf(file, "Attached document");
   fakeDecisions(t, dir);
-  const server = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const server = await serve(t, { fauxJev: FAUX_DECISIONS, ...more });
   assert.equal((await server.api("POST", "/agents", flowAgent("again", pagesFlow, { tools: ["pdf_pages"] }))).status, 201);
   const fileId = await uploaded(server, "attached.pdf", await readFile(file));
   const id = (await server.api("POST", "/agents/again/runs", { input: { documents: ["inputs/attached.pdf"] }, file_ids: [fileId] })).body.run_id;
@@ -195,10 +203,22 @@ test("a workflow run claimed again after a pause copies its attached file once, 
   }
   const inputsOf = async () => (await server.api("GET", `/runs/${id}/files`)).body.files.map((f) => f.path).filter((path) => path.startsWith("inputs/"));
   assert.deepEqual(await inputsOf(), ["inputs/attached.pdf"], "its first claim placed the attached file");
+  // Beside its folder, never among its files: the mark that its next claim, its workflow begun, works there too.
+  assert.ok(existsSync(join(runDir(server.data, id), "workflow-own-folder")), "its first claim marked it a run with a folder of its own");
   const resumed = await server.api("POST", `/runs/${id}/resume`);
   assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
   await completes(server, id);
   assert.deepEqual(await inputsOf(), ["inputs/attached.pdf"], "one copy of the attached file across both claims");
+}
+
+test("a workflow run claimed again after a pause copies its attached file once, and completes", async (t) => {
+  await claimedAgain(t);
+});
+
+test("a workflow run in a process of its own, claimed again after a pause: its runner places the attached file once, and the run completes in its own folder", async (t) => {
+  const lines = [];
+  await claimedAgain(t, { childRuns: { log: (line) => void lines.push(line) } });
+  assert.ok(lines.some((line) => /child\.spawn/.test(line)), `each claim ran in a process of its own: ${lines.slice(0, 20).join("\n")}`);
 });
 
 test("an image in the documents folder passed straight to a decision loads from there, read-only, and the run completes", async (t) => {
@@ -239,6 +259,8 @@ test("a decision's image loads from the run's folder first, then the documents f
   await assert.rejects(imageLoader(work)("inside.png"), /the run's work directory has no file inside\.png$/, "with no documents folder, only the run's folder");
 });
 
+/** A steady lease (these cases are about where a run works, not leases), commands handed over within 30 ms. */
+const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 /** Root reads every file: the cases that shut a folder to the run's user do not run as root. */
 const ROOT = process.getuid?.() === 0 && "root reads every file";
 
@@ -248,6 +270,103 @@ const idleProvider = () => ({
   policy: anthropicPolicy({ model: "faux-idle", tools: [] }), price: () => 0,
   capModel: { id: "faux-idle", api: "anthropic-messages", price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 16_384 },
   fetch: async () => { throw new Error("a flow of a call and a decision asked a model"); },
+});
+
+/** A decision provider ("openrouter") priced as its catalog prices a request: it answers each question yes, and keeps
+ *  in `seen` each image a request carried, by its ref and whether its bytes are a PNG. */
+const decider = (seen) => ({
+  id: "openrouter", needs: [],
+  capabilities: { types: ["noul", "choice", "score"], inputs: ["text", "json", "image"], evidence: "none", probability: "model", grounding: false, replay: "never", maxQuestions: null, maxStateBytes: null, models: null },
+  priceOf: async () => ({ promptUsd: 1.25e-6, completionUsd: 10e-6, requestUsd: 0, imageUsd: 0, maxCompletionTokens: 4_096 }),
+  decide: async (request) => {
+    for (const image of Object.values(request.images ?? {})) seen.push({ ref: image.ref, png: Buffer.from(image.bytes).subarray(1, 4).toString() === "PNG" });
+    const answers = Object.fromEntries(Object.keys(request.questions).map((id) => [id, { type: "noul", noul: 0.9 }]));
+    return { answers, evidence: [], model: request.model ?? null, usage: null, cost_usd: null, cost_basis: "unknown", provider_request_id: null };
+  },
+});
+
+/** One document's first page drawn, then judged with that page's image by a priced provider: a cap too small for the
+ *  decision parks the run between the two. */
+const pageThenJudge = {
+  v: 2, name: "page-then-judge",
+  schemas: {
+    In: { type: "object", required: ["doc"], properties: { doc: { type: "string" } } },
+    Pages: pagesFlow.schemas.Pages,
+    Verdict: pagesFlow.schemas.Verdict,
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Verdict", path: "verdict" },
+  root: { node: "chain", steps: [
+    { node: "call", label: "pages", via: "tool", tool: "pdf_pages", args: { path: "{doc}", maxPages: 1, dpi: 40 }, out: "Pages", as: "pages", deadline_s: 120 },
+    { node: "judge", label: "check", provider: "openrouter", model: "openai/gpt-6.1-sol", state: { text: "{pages.text}", page: "page_1" }, images: { page_1: "{pages.pages.0.image}" }, out: "Verdict", as: "verdict" },
+  ] },
+};
+
+/** run-1's row once `done` holds it; a run that ends first, or a minute passing, fails the case in its row's words. */
+async function rowWhen(server, done, what) {
+  for (const end = Date.now() + 60_000; ; ) {
+    const row = await server.runs.get("run-1");
+    if (done(row)) return row;
+    if (["ended", "failed", "stopped"].includes(row.state) || Date.now() > end) assert.fail(`${what}: ${JSON.stringify({ state: row.state, runner: row.runner, summary: row.summary })}`);
+    await sleep(20);
+  }
+}
+const atRest = (row) => ["ended", "failed", "stopped"].includes(row.state) && row.runner === null;
+
+/**
+ * run-1 of pageThenJudge, begun before runs had folders of their own and resumed on this build. Its document is in
+ * `old`, which stands in for the folder such a run worked in when no documents folder was given (/tmp). Runner A is a
+ * runner of the build before: given no data directory, the run works in `old`, as every workflow run did. It draws the
+ * page there and parks the run at its decision, whose hold the run's cap does not fit. Then `between(data)` runs, the
+ * run is raised, and runner B, given the data directory as this build's runners are, claims it. The run's row at rest,
+ * the images its decision saw, and the run's folder.
+ */
+async function begunBefore(t, between = async () => {}) {
+  const data = await scratch(t);
+  const old = await scratch(t);
+  pdf(join(old, "doc.pdf"), "Begun before");
+  const server = await openSqliteStore({ dataDir: data, role: "server" });
+  const stores = [await openSqliteStore({ dataDir: data, role: "runner" }), await openSqliteStore({ dataDir: data, role: "runner" })];
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    for (const store of [...stores, server]) await store.close().catch(() => {});
+  });
+  const seen = [];
+  const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
+  const specOf = (store, more = {}) => workflowSpecOf({ store, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: old, ...more });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pageThenJudge, tools: ["pdf_pages"] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "doc.pdf" }, title: "t", place: { mode: "runner" }, max_cost_usd: 1e-6 } });
+  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0])), name: "runner-a", ...TIMING }));
+  await rowWhen(server, (row) => row.state === "parked" && row.runner === null, "the run parks at its decision");
+  await runners[0].close();
+  assert.ok(existsSync(join(old, "pages")), "runner A drew the page in the folder the run began in");
+  assert.deepEqual(seen, [], "nothing was decided before the park");
+  await between(data);
+  await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 100 } });
+  runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1], { data })), name: "runner-b", ...TIMING }));
+  const row = await rowWhen(server, atRest, "the raised run comes to rest");
+  return { row, seen, folder: runFolder(data, "agent-1", "run-1") };
+}
+
+/** The resumed run ended, its decision having seen the page runner A drew, by the path pdf_pages answered. */
+function sawTheOldPage({ row, seen }) {
+  assert.equal(row.state, "ended", `the resumed run ends: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+  assert.equal(seen.length, 1, `one image decided on: ${JSON.stringify(seen)}`);
+  assert.match(seen[0].ref, /^pages\/.+\.png$/, "the page by the path pdf_pages answered");
+  assert.ok(seen[0].png, "its bytes are the PNG runner A drew");
+}
+
+test("a workflow run that began before runs had folders of their own keeps the folder it began in: its decision sees the page drawn there, and no run folder is made", async (t) => {
+  const got = await begunBefore(t);
+  sawTheOldPage(got);
+  assert.ok(!existsSync(got.folder), "the run's claim on this build opens no folder of its own");
+});
+
+test("a workflow run that began before runs had folders of their own keeps the folder it began in, even where its runner made it a run folder at an earlier claim", async (t) => {
+  // A runner of the build before made the folder of every run it claimed for a process of its own (run-child-host.ts
+  // heldFor inputs), workflow runs too, though the run worked in /tmp.
+  sawTheOldPage(await begunBefore(t, (data) => mkdir(runFolder(data, "agent-1", "run-1"), { recursive: true })));
 });
 
 test("a workflow claim in a run's own process places nothing: its runner placed the run's files before the process started, and the server's uploads are shut to the run's user", { skip: ROOT }, async (t) => {

@@ -9,6 +9,8 @@
 // (CapModel.price = model.cost), and the proxy books an answered request at pi-ai's calculateCost, tiered (the provider's
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
 import { randomBytes } from "node:crypto";
+import { lstat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -160,7 +162,7 @@ export interface WorkflowSpecDeps {
   /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
    *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
   readonly keyHeardFor?: (runId: string) => KeyHeard;
-  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets">;
+  readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets" | "readJournal">;
   readonly env?: NodeJS.ProcessEnv;
   /** The runner's seal key, for reading a claim's sealed secrets from the store (claim-secrets.ts). Given in production, so
    *  the default decision providers and image loader read the run's own stored keys; a test that injects decisionProvidersOf
@@ -182,6 +184,9 @@ export interface WorkflowSpecDeps {
   /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's work folder, then the documents folder,
    *  when the workflow has a decision node; a test gives its own. */
   readonly loadImage?: LoadImage;
+  /** The folder a workflow run worked in, given no documents folder, before each run had a folder of its own: /tmp. A
+   *  test gives its own. */
+  readonly oldWorkRoot?: string;
 }
 
 /** The run's decision providers, by id, the one a node that names none is answered by, and who each one's requests are
@@ -1277,20 +1282,47 @@ function toolsOf(workflow: Workflow): string[] {
 
 const providerId = (tier: Tier): string => `workflow-session-${tier}`;
 
+/** The mark of a workflow run that works in a folder of its own, laid by its first claim on a build that gives it one,
+ *  before its workflow starts: in its top folder beside its folder, so GET /runs/{id}/files never lists it. */
+const OWN_FOLDER_MARK = "workflow-own-folder";
+
+/** Whether run `runId`'s workflow has begun: its driver document (workflow/store.ts, agentrun.driver) is on its journal. */
+async function begun(store: Pick<Store, "readJournal">, runId: string): Promise<boolean> {
+  const reads = store.readJournal(runId);
+  try {
+    return Boolean(await reads.findDocument({ kind: "agentrun.driver", scope: { kind: "session" }, key: runId } as never, "current", BACKGROUND_CONTEXT));
+  } finally {
+    await reads.close(BACKGROUND_CONTEXT);
+  }
+}
+
 /**
  * The run's work folder, its own as an agentic run's is: on a server that keeps runs' folders on this machine (Mode 1),
  * the run's folder under the data directory (openRunWorkspace), made at the claim, with the launch's uploaded files
  * copied into its inputs/ once (placeRunInputs; a resumed claim finds inputs/ and copies nothing). It is the folder
  * GET /runs/{id}/files serves, so the pages a run draws are its files. A run's own process copies nothing: its runner
- * placed the files before the process started (run-child-host.ts heldFor inputs), and the uploads are not its user's. A
- * server whose runs' folders are on an Archil disk (Mode 2), or a runner given no data directory, keeps the folder a
- * workflow run worked in before it had one of its own: the documents folder, else /tmp.
+ * placed the files before the process started (run-child-host.ts heldFor inputs), and the uploads are not its user's.
+ *
+ * A run that began before workflow runs had folders of their own (its workflow has begun, and its claims never laid the
+ * mark) keeps the folder it began in, where the pages its finished calls answered are: the documents folder, else /tmp.
+ * Its runner may have made it a run folder at an earlier claim (one in a process of its own), so the folder being there
+ * says nothing; this claim opens none. A server whose runs' folders are on an Archil disk (Mode 2), or a runner given no
+ * data directory, keeps that folder for every run.
  */
 async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<string> {
-  if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) return documents ?? "/tmp";
+  const before = documents ?? deps.oldWorkRoot ?? "/tmp";
+  if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) return before;
+  const folder = runFolder(deps.data, agentId, runId);
+  const mark = join(dirname(folder), OWN_FOLDER_MARK);
+  const marked = await lstat(mark).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (!marked && (await begun(deps.store, runId))) return before;
   const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data: deps.data, log: () => {} });
+  if (!marked) await writeFile(mark, "This run's workflow works in work/, its own folder.\n");
   if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
-  return runFolder(deps.data, agentId, runId);
+  return folder;
 }
 
 /** The run's revision, launch and work folder, read at the claim. */
