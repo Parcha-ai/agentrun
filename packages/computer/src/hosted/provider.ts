@@ -2656,7 +2656,9 @@ async function readMachine(host: MachineHost, id: string, ms: number, signal?: A
 /**
  * connection held by leases: each lease is the connection with a close of its own, which counts once, whether by the
  * lease's close or its client's (the only two closes a connection has); the connection is closed when the last lease open
- * is closed, or at once by the holder's close, and onClosed runs then, once.
+ * is closed, or at once by the holder's close, and onClosed runs then, once. A lease closed keeps ComputerClient.close's
+ * promise on its own client while another lease still holds the bridge: its calls in flight answer gone at once (their
+ * signal aborted on the shared client), and its later calls answer gone without reaching the daemon.
  */
 function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 	let leases = 0;
@@ -2673,9 +2675,23 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 		lease() {
 			leases += 1;
 			let mine: Promise<void> | undefined;
-			const release = () => (mine ??= --leases === 0 ? close() : Promise.resolve());
+			// This lease's own end while another lease still holds the bridge: its calls answer gone from it. The last lease's
+			// close is the bridge's own, whose client answers its calls in its own words.
+			const ended = new AbortController();
+			const gone: ComputerError = { code: "gone", message: "the connection was closed" };
+			const goneSaid = new Promise<{ ok: false; error: ComputerError }>((settle) => ended.signal.addEventListener("abort", () => settle({ ok: false, error: gone }), { once: true }));
+			const release = () => {
+				if (mine) return mine;
+				const last = --leases === 0;
+				if (!last) ended.abort();
+				return (mine = last ? close() : Promise.resolve());
+			};
 			const client: ComputerClient = {
-				call: connection.client.call.bind(connection.client),
+				call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
+					if (ended.signal.aborted) return Promise.resolve({ ok: false, error: gone });
+					const signal = options?.signal ? AbortSignal.any([options.signal, ended.signal]) : ended.signal;
+					return Promise.race([connection.client.call(method, params, { ...options, signal }), goneSaid]);
+				},
 				close() {
 					void release().catch(() => undefined);
 				},
