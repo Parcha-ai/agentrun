@@ -58,7 +58,28 @@ export type CodexFrontOptions = {
   readonly log?: (line: string) => void;
 };
 
-export type CodexFront = { readonly port: number; close(): Promise<void> };
+export type CodexFront = { readonly port: number; close(end?: SessionEnd): Promise<void> };
+
+/** What a session's attached clients are told as it stops, in a WebSocket close frame. */
+export type SessionEnd = { readonly code: number; readonly reason: string };
+/** The run ended (a person's stop or cancel): the client has nothing to attach to again. */
+export const RUN_ENDED: SessionEnd = { code: 1000, reason: "the run ended" };
+/** The session stopped while its run goes on (it parked, its runner stopped): a client may attach again. */
+export const SESSION_GONE: SessionEnd = { code: 1001, reason: "the session stopped" };
+/** How long a client told the session's end has to answer its close frame before it is dropped. */
+export const END_GRACE_MS = 1_000;
+
+/** Each client told the session's `end` in a close frame, then dropped once it answers or END_GRACE_MS passes. A frame is
+ *  data to every hop between (the server's attach proxy, a TLS edge), passed on at once, where an edge may hold a bare
+ *  TCP close for seconds: the client sees the end as it happens. */
+export async function endClients(clients: Iterable<WebSocket>, end: SessionEnd = SESSION_GONE): Promise<void> {
+  await Promise.all([...clients].map((client) => new Promise<void>((resolve) => {
+    if (client.readyState === WebSocket.CLOSED) return resolve();
+    const timer = setTimeout(() => (client.terminate(), resolve()), END_GRACE_MS);
+    client.once("close", () => (clearTimeout(timer), resolve()));
+    if (client.readyState === WebSocket.OPEN) client.close(end.code, end.reason);
+  })));
+}
 
 /** The longest a person's command runs, unless its request asks for less: it is cut there, as Codex cuts one. */
 export const SHELL_MS = 30 * 60_000;
@@ -136,6 +157,8 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
   const { log } = opts;
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 256 << 20 });
   const sockets = new Set<WebSocket>();
+  /** The attached TUIs, told the session's end at its close (endClients). */
+  const clients = new Set<WebSocket>();
   const http = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
   const digest = (text: string) => createHash("sha256").update(text).digest();
   const expected = digest(`Bearer ${opts.token}`);
@@ -149,6 +172,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
     }
     wss.handleUpgrade(req, socket, head, (client) => {
       sockets.add(client);
+      clients.add(client);
       pump(client);
     });
   });
@@ -168,6 +192,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         opts.clock?.attach.end(Date.now());
       }
       sockets.delete(client);
+      clients.delete(client);
       upstream.close();
     };
     // The TUI's end leaves app-server's connection to the others; app-server's end closes every TUI's, said why.
@@ -321,7 +346,8 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
   await new Promise<void>((resolve, reject) => (http.once("error", reject), http.listen(0, opts.bind, () => resolve())));
   return {
     port: (http.address() as AddressInfo).port,
-    close: async () => {
+    close: async (end = SESSION_GONE) => {
+      await endClients(clients, end);
       for (const socket of sockets) socket.terminate();
       wss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));

@@ -33,7 +33,7 @@ import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
-import { startCodexFront } from "./codex-front.js";
+import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 
@@ -103,11 +103,12 @@ export type CodexAttachOptions = {
   readonly instructions?: string;
   /** EXPERIMENTAL: the agentrun MCP server (pane-mcp.ts) Codex is given as `[mcp_servers.agentrun]`: its URL, and its
    *  bearer token, handed to app-server in `tokenEnv` (never written to its config). */
-  readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number };
+  readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly token: string; readonly toolTimeoutSec?: number; /** The agent's own MCP servers the pane serves (PaneMcp.servers), each its own `[mcp_servers.<name>]`, behind the same token. */ readonly servers?: readonly { readonly name: string; readonly url: string }[] };
 };
 
 /** A started session: its stop, and its end of its own (app-server exited when nobody stopped it), with why. */
-export type CodexAttach = { stop(): Promise<void>; readonly ended: Promise<string> };
+/** `stop(end)`: what attached clients are told (codex-front.ts SessionEnd; SESSION_GONE when not said). */
+export type CodexAttach = { stop(end?: SessionEnd): Promise<void>; readonly ended: Promise<string> };
 
 /** The most of app-server's own stderr lines a session puts in the run's log. */
 const LOGGED = 200;
@@ -193,17 +194,17 @@ type Held = { readonly client: ComputerClient; readonly codex: string };
  *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again.
  *  A need that comes while the last sandbox is being let go waits for that release before a new one is made: both would
  *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused. */
-export type SharedBox = {
-  get(gone: () => void): Promise<Held>;
+export type SharedBox<H = Held> = {
+  get(gone: () => void): Promise<H>;
   /** Lets the sandbox go. `only`: only while that one is the current one (a loss found on one already let go drops
    *  nothing). */
-  drop(why: string, only?: Held): Promise<void>;
+  drop(why: string, only?: H): Promise<void>;
 };
 
-export function sharedBox(make: () => Promise<Held & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox {
-  let current: Promise<Held & { release(): Promise<void> }> | undefined;
+export function sharedBox<H = Held>(make: () => Promise<H & { release(): Promise<void> }>, idleMs: number, clock: ActivityClock, log?: (line: string) => void): SharedBox<H> {
+  let current: Promise<H & { release(): Promise<void> }> | undefined;
   // The current one once it is made.
-  let settled: Held | undefined;
+  let settled: H | undefined;
   // The last sandbox's release while it runs: the next make waits for it, whatever it answers.
   let releasing: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -220,7 +221,7 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
     clearTimeout(timer);
     timer = undefined;
   });
-  const box: SharedBox = {
+  const box: SharedBox<H> = {
     get(gone) {
       if (!current) {
         const before = releasing;
@@ -248,8 +249,8 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
       if (!was) return;
       const made = await was.catch(() => undefined);
       if (!made) return;
-      log?.(`codex-attach: the sandbox goes (${why})`);
-      const release = made.release().catch((error: unknown) => log?.(`codex-attach: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+      log?.(`the sandbox goes (${why})`);
+      const release = made.release().catch((error: unknown) => log?.(`the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
       releasing = release;
       await release;
       if (releasing === release) releasing = undefined;
@@ -383,7 +384,7 @@ export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remo
 
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. */
-export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number } }): string {
+export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string }[] } }): string {
   return [
     // The model's own id, as Codex knows it (its family, its name on screen): a gateway's `provider/model` route id
     // stays the proxy's, which sets each request's model to it.
@@ -425,8 +426,9 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     'trust_level = "trusted"',
     "",
     // Streamable HTTP, its bearer token read from the environment app-server is started with (bearer_token_env_var).
+    // The agent's own servers the pane serves, each under its name, on the same token.
     ...(opts.mcp
-      ? [`[mcp_servers.${toml(opts.mcp.name)}]`, `url = ${toml(opts.mcp.url)}`, `bearer_token_env_var = ${toml(opts.mcp.tokenEnv)}`, "startup_timeout_sec = 30", `tool_timeout_sec = ${opts.mcp.toolTimeoutSec ?? 600}`, ""]
+      ? [opts.mcp, ...(opts.mcp.servers ?? [])].flatMap((server) => [`[mcp_servers.${toml(server.name)}]`, `url = ${toml(server.url)}`, `bearer_token_env_var = ${toml(opts.mcp!.tokenEnv)}`, "startup_timeout_sec = 30", `tool_timeout_sec = ${opts.mcp!.toolTimeoutSec ?? 600}`, ""])
       : []),
   ].join("\n");
 }
@@ -494,8 +496,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
   };
   let stopped: Promise<void> | undefined;
   let stopping = false;
-  const stopOnce = () => (stopped ??= (async () => {
+  let ending: SessionEnd = SESSION_GONE;
+  const stopOnce = (end?: SessionEnd) => (stopped ??= (async () => {
     stopping = true;
+    if (end) ending = end;
     await stopAll();
     log?.("codex-attach: stopped");
   })());
@@ -519,7 +523,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         await made.release().catch(() => undefined);
         throw error;
       }
-    }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, log);
+    }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, log && ((line) => log(`codex-attach: ${line}`)));
     stops.push(() => box.drop("the session stopped"));
 
     // The bridge: Codex's only environment, on loopback (app-server is this process's child).
@@ -657,7 +661,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       clock,
       ...(log ? { log } : {}),
     });
-    stops.push(() => front.close());
+    stops.push(() => front.close(ending));
 
     const handed = await opts.hand.put({ cli: CODEX_CLI, port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");

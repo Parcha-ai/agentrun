@@ -1,7 +1,7 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the agentrun MCP server a pane's Codex session is given
 // (codex-attach.ts sessionConfig `[mcp_servers.agentrun]`), so the agent publishes its work without ever holding a GitHub
 // token, and reaches the web from the server. Its tools:
-//   - web_search {objective?, queries?, n?}: the run's own web_search (web-search.ts searchFor, the search providers the
+//   - web_search {objective, queries?, query?, n?}: the run's own web_search (web-search.ts searchFor, the search providers the
 //     server's plane picks, on the claim's keys); Codex's own search never runs in a pane (a code-mode model's goes to a
 //     provider endpoint the run's model proxy does not serve), so this is the pane's one search;
 //   - web_fetch {url, offset?, max_chars?, objective?}: one public page read by the server, the run's own web_fetch
@@ -19,6 +19,10 @@
 // journaled on the run as a tool call (KINDS.callStart, then KINDS.callEnd), its input and output redacted.
 // The repository's two tools are offered only where the run names a repository. A push and a pull request run one at a
 // time, in the order Codex sent them; a search or a page is read beside them, never queued behind a push.
+// The agent's own MCP servers (its revision's `mcp:` grants, opened for the claim as a headless run's are: mcp-run.ts
+// mcpWhereHeld) are served here too, each at /mcp/<server> under its own name and tools, behind the same token
+// (PaneMcpOptions.servers): their credentials stay in the claim's gateway on the runner, and each call passes the run's
+// one gate (PaneMcpOptions.gate, the web tools' too) before it goes, journaled as the pane's own are.
 // Stateless Streamable HTTP through the official SDK (one McpServer per request), as computer-mcp.ts serves.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -67,6 +71,25 @@ export const PANE_MCP_TOOLS = {
 const WEB_TOOLS = ["web_search", "web_fetch"] as const;
 type WebTool = (typeof WEB_TOOLS)[number];
 
+/** One tool of an agent's MCP server served on the pane (PaneMcpOptions.servers): its own name on that server, as listed. */
+export interface PaneServerTool {
+  readonly name: string;
+  readonly description: string;
+  readonly input: Record<string, unknown>;
+  /** Safe to run again (a read): runs beside the others, never queued. */
+  readonly replaySafe: boolean;
+  /** Its name in the run's catalog, as the run's gate and quotas know it (PaneMcpOptions.gate). */
+  readonly catalog: string;
+  /** The call, its gate passed, under `callId` (the one the journal records). */
+  call(args: Record<string, unknown>, signal: AbortSignal, callId: string): Promise<{ ok: boolean; text: string }>;
+}
+
+/** An agent's MCP server served on the pane, under its own name. */
+export interface PaneServer {
+  readonly name: string;
+  readonly tools: readonly PaneServerTool[];
+}
+
 export interface PaneMcpOptions {
   /** The run's repository, its workspace and GitHub: what each push reads (agent-repo.ts PushOptions, its branch aside). */
   readonly repo?: Omit<PushOptions, "branch">;
@@ -77,10 +100,13 @@ export interface PaneMcpOptions {
   /** The web, reached by the server: a search (web_search's arguments) and one page read (web_fetch's), each answering
    *  the text the model reads and whether it was done. Absent: neither tool is offered. */
   readonly web?: { readonly [tool in WebTool]: (args: Record<string, unknown>, signal: AbortSignal) => Promise<{ ok: boolean; text: string }> };
-  /** Asked before each web call runs, once its start is journaled: undefined runs it; words refuse it, in those words,
-   *  nothing sent (the run's tool settings read now, a deny saved since among them, and its tool quotas: pane-loop.ts).
-   *  Absent: every call runs. */
-  readonly gate?: (tool: WebTool, input: Record<string, unknown>, callId: string) => Promise<string | undefined>;
+  /** Asked before each web call and each call of an agent's server runs, once its start is journaled, by the name the
+   *  run's gate knows the tool by (web_search, web_fetch, or the server tool's `catalog`): undefined runs it; words
+   *  refuse it, in those words, nothing sent (the run's tool settings read now, a deny saved since among them, and its
+   *  tool quotas: pane-loop.ts). Absent: every call runs. */
+  readonly gate?: (tool: string, input: Record<string, unknown>, callId: string) => Promise<string | undefined>;
+  /** The agent's own MCP servers, each served at /mcp/<name> (never one named PANE_MCP_NAME: that one is skipped). */
+  readonly servers?: readonly PaneServer[];
   /** GitHub's REST API (a test's own); absent, api.github.com. */
   readonly api?: string;
   /** One journal entry on the run, written before the call goes on. */
@@ -94,8 +120,20 @@ export interface PaneMcpOptions {
   readonly now?: () => number;
 }
 
-/** The server, started: its URL (for Codex's config), its bearer token (for Codex's environment), and its close. */
-export type PaneMcp = { readonly url: string; readonly token: string; close(): Promise<void> };
+/** The server, started: its URL (for Codex's config), its bearer token (for Codex's environment), the tools it offers
+ *  (a pi session's policy admits them by name), and its close. */
+export type PaneMcp = { readonly url: string; readonly token: string; readonly tools: readonly (keyof typeof PANE_MCP_TOOLS)[]; readonly servers: readonly PaneMcpServer[]; close(): Promise<void> };
+/** An agent's MCP server as the pane serves it: its name, its URL (the same token), and its tools' names on it. */
+export type PaneMcpServer = { readonly name: string; readonly url: string; readonly tools: readonly string[] };
+
+/** `part` decoded, or as given where it is no URI component (a stray `%`): then it names no server. */
+const decodedOr = (part: string): string => {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+};
 
 /** `value` with every string in it redacted. */
 function redactDeep(value: unknown, redact: (text: string) => string): unknown {
@@ -122,9 +160,13 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
   const call = (tool: keyof typeof PANE_MCP_TOOLS, input: Record<string, unknown>, signal: AbortSignal, run: (callId: string) => Promise<Answer>) => {
     // A read is safe to run again and waits for nothing; a push or a pull request waits for the one before it.
     const read = WEB_TOOLS.includes(tool as WebTool);
-    const next = (read ? Promise.resolve() : queue).then(async () => {
-      const callId = `${PANE_MCP_NAME}-${tool}-${now()}-${++calls}`;
-      await opts.journal(KINDS.callStart, { callId, tool: `${PANE_MCP_NAME}.${tool}`, input: redactDeep(input, opts.redact), replaySafe: read, at: now() });
+    return journaled(PANE_MCP_NAME, tool, input, signal, read, true, run);
+  };
+  /** One call of `server`'s `tool`, journaled; one that is not `read` waits for the queue's last when `queued`. */
+  const journaled = (server: string, tool: string, input: Record<string, unknown>, signal: AbortSignal, read: boolean, queued: boolean, run: (callId: string) => Promise<Answer>) => {
+    const next = (read || !queued ? Promise.resolve() : queue).then(async () => {
+      const callId = `${server}-${tool}-${now()}-${++calls}`;
+      await opts.journal(KINDS.callStart, { callId, tool: `${server}.${tool}`, input: redactDeep(input, opts.redact), replaySafe: read, at: now() });
       let answer: Answer;
       try {
         answer = await run(callId);
@@ -133,16 +175,40 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       }
       const text = opts.redact(answer.text);
       await opts.journal(KINDS.callEnd, { callId, status: answer.ok ? "done" : answer.refused ? "refused" : "failed", output: text, at: now() });
-      opts.log?.(`${PANE_MCP_NAME}.${tool}: ${answer.ok ? "done" : "not done"}: ${text.slice(0, 300)}`);
+      opts.log?.(`${server}.${tool}: ${answer.ok ? "done" : "not done"}: ${text.slice(0, 300)}`);
       return { content: [{ type: "text" as const, text }], ...(answer.ok ? {} : { isError: true as const }) };
     });
-    if (!read) queue = next.catch(() => undefined);
+    if (!read && queued) queue = next.catch(() => undefined);
     return next;
   };
 
   // The MCP SDK, loaded by a pane's start alone: a run's own process, which loads this module with the pane loop, never
   // loads it (run-child-start.test.mjs).
   const { createMcpHandler, fromJsonSchema, McpServer } = await import("@modelcontextprotocol/server");
+
+  // The agent's servers, by name: each its own handler, its tools as the pin lists them.
+  const servers = new Map<string, ReturnType<typeof createMcpHandler>>();
+  for (const one of opts.servers ?? []) {
+    if (one.name === PANE_MCP_NAME || servers.has(one.name) || !one.tools.length) {
+      opts.log?.(`the agent's MCP server ${one.name} is not served on the pane: ${one.name === PANE_MCP_NAME ? "its name is the pane's own server's" : servers.has(one.name) ? "a server of that name is served already" : "it has no tool"}`);
+      continue;
+    }
+    servers.set(one.name, createMcpHandler(() => {
+      const server = new McpServer({ name: one.name, version: "1.0.0" });
+      for (const tool of one.tools) {
+        server.registerTool(tool.name, { description: tool.description, inputSchema: fromJsonSchema(tool.input as never) }, (args: unknown, ctx) => {
+          const given = (args ?? {}) as Record<string, unknown>;
+          return journaled(one.name, tool.name, given, ctx.mcpReq.signal, tool.replaySafe, false, async (callId) => {
+            const refused = await opts.gate?.(tool.catalog, given, callId);
+            if (refused !== undefined) return { ok: false, refused: true, text: refused };
+            return tool.call(given, ctx.mcpReq.signal, callId);
+          }) as never;
+        });
+      }
+      return server;
+    }));
+  }
+
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: PANE_MCP_NAME, version: "1.0.0" });
     const web = opts.web;
@@ -184,8 +250,9 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
 
   const http: Server = createServer((req, res) => {
     void (async () => {
-      const path = (req.url ?? "").split("?")[0];
-      if (path !== "/mcp") return void res.writeHead(404).end();
+      const path = (req.url ?? "").split("?")[0] ?? "";
+      const named = path.startsWith("/mcp/") ? servers.get(decodedOr(path.slice("/mcp/".length))) : undefined;
+      if (path !== "/mcp" && !named) return void res.writeHead(404).end();
       // The bearer token, compared in constant time (each side hashed to one length first).
       const given = req.headers.authorization;
       if (typeof given !== "string" || !timingSafeEqual(digest(given), expected)) {
@@ -197,7 +264,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       const headers = new Headers();
       for (const [key, value] of Object.entries(req.headers)) if (typeof value === "string") headers.set(key, value);
       const port = (http.address() as AddressInfo).port;
-      const response = await handler.fetch(new Request(`http://${LOOPBACK}:${port}/mcp`, { method: req.method ?? "GET", headers, ...(req.method === "GET" || req.method === "HEAD" ? {} : { body: new Uint8Array(body) }) }));
+      const response = await (named ?? handler).fetch(new Request(`http://${LOOPBACK}:${port}${path}`, { method: req.method ?? "GET", headers, ...(req.method === "GET" || req.method === "HEAD" ? {} : { body: new Uint8Array(body) }) }));
       res.writeHead(response.status, Object.fromEntries(response.headers));
       if (response.body) for await (const chunk of response.body) res.write(chunk);
       res.end();
@@ -211,6 +278,8 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
   return {
     url: `http://${LOOPBACK}:${port}/mcp`,
     token,
+    tools: [...(opts.web ? WEB_TOOLS : []), ...(opts.repo ? (["push_branch", "open_pull_request"] as const) : [])],
+    servers: [...servers.keys()].map((name) => ({ name, url: `http://${LOOPBACK}:${port}/mcp/${encodeURIComponent(name)}`, tools: opts.servers!.find((one) => one.name === name)!.tools.map((tool) => tool.name) })),
     close: () => new Promise<void>((resolve) => (http.close(() => resolve()), http.closeAllConnections())),
   };
 }

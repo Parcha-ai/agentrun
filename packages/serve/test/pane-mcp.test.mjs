@@ -226,3 +226,38 @@ test("a push runs inside pushFrom, told where to read the workspace at each push
   assert.deepEqual(execs, ["sh"]);
   assert.deepEqual(asked, [true, false], "asked at each push");
 });
+
+test("the agent's own MCP servers: each served at /mcp/<name> under its name, behind the pane's token, each call journaled and asked of the pane's one gate by its catalog name before it runs, a refusal journaled refused and never run; none named agentrun, none twice, none with no tool; a stray path is 404", { timeout: 120_000 }, async (t) => {
+  const journal = [];
+  const logged = [];
+  const ran = [];
+  const gated = [];
+  const add = { name: "add", description: "Add two numbers.", input: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } } }, replaySafe: true, catalog: "mcp:calc/add", call: async (args, _signal, callId) => (ran.push({ args, callId }), { ok: true, text: String(args.a + args.b) }) };
+  const mcp = await startPaneMcp({
+    gate: async (tool, input, callId) => (gated.push({ tool, callId }), input.a < 0 ? "refused here" : undefined),
+    servers: [{ name: "calc", tools: [add] }, { name: "agentrun", tools: [add] }, { name: "calc", tools: [add] }, { name: "empty", tools: [] }],
+    journal: async (kind, data) => void journal.push({ kind, data }),
+    redact: (text) => text,
+    log: (line) => logged.push(line),
+  });
+  t.after(() => mcp.close());
+  assert.deepEqual(mcp.servers, [{ name: "calc", url: mcp.url.replace(/\/mcp$/, "/mcp/calc"), tools: ["add"] }], "one server, under its name");
+  assert.equal(logged.filter((line) => line.includes("is not served on the pane")).length, 3, logged.join("\n"));
+  const config = parse(sessionConfig({ model: "m", proxyUrl: "http://proxy.test", keyEnv: "K", mcp: { name: PANE_MCP_NAME, url: mcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: mcp.token, servers: mcp.servers } }));
+  assert.deepEqual(Object.keys(config.mcp_servers).sort(), ["agentrun", "calc"]);
+  assert.equal(config.mcp_servers.calc.bearer_token_env_var, PANE_MCP_TOKEN_ENV, "the same token, by name");
+
+  const [calc] = mcp.servers;
+  assert.equal((await fetch(calc.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" })).status, 401, "its token alone");
+  for (const path of ["/mcp/other", "/mcp/%", "/mcp/agentrun%2F", "/mcp/"]) assert.equal((await fetch(mcp.url.replace(/\/mcp$/, path), { method: "POST", headers: { authorization: `Bearer ${mcp.token}` } })).status, 404, path);
+  const client = await connect(t, calc.url, `Bearer ${mcp.token}`);
+  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), ["add"]);
+  assert.equal((await client.callTool({ name: "add", arguments: { a: 2, b: 3 } })).content[0].text, "5");
+  const refused = await client.callTool({ name: "add", arguments: { a: -1, b: 3 } });
+  assert.equal(refused.isError, true);
+  assert.equal(refused.content[0].text, "refused here");
+  assert.deepEqual(journal.map((entry) => [entry.kind, entry.data.tool ?? entry.data.status]), [[KINDS.callStart, "calc.add"], [KINDS.callEnd, "done"], [KINDS.callStart, "calc.add"], [KINDS.callEnd, "refused"]]);
+  const started = journal.filter((entry) => entry.kind === KINDS.callStart).map((entry) => entry.data.callId);
+  assert.deepEqual(gated, started.map((callId) => ({ tool: "mcp:calc/add", callId })), "each call asked of the gate by its catalog name, under the journaled call's id");
+  assert.deepEqual(ran.map((one) => one.callId), started.slice(0, 1), "the refused call never ran");
+});
