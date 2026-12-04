@@ -140,8 +140,101 @@ export const usageLine = (stats) =>
 
 const userText = (message) => (typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""));
 
-/** pi's four tools' definitions, for how their calls are drawn. The edit tool's call is drawn without its preview,
- *  which reads the file on this machine: the file is in the agent's sandbox. */
+/** A tool result's text, its text parts joined. */
+const resultText = (result) => (result?.content ?? []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
+
+/** A web tool's answer as the agentrun MCP server writes it: a line of JSON, then lines for the model (a provider that
+ *  gave no page, where this part is in the page, the line asking for citations). Undefined for any other text (an
+ *  error the MCP call itself answered). */
+function webAnswer(text) {
+  const [head, ...rest] = text.split("\n");
+  try {
+    const json = JSON.parse(head);
+    return json && typeof json === "object" ? { json, notes: rest.filter((line) => line.trim()) } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Lines of `lines` shown: all expanded, else the first `n`, with pi's own "(N more lines, to expand)". */
+function preview(lines, n, expanded, theme, paint = (line) => theme.fg("toolOutput", line)) {
+  const shown = expanded ? lines : lines.slice(0, n);
+  const more = lines.length - shown.length;
+  const tail = more > 0 ? [`${theme.fg("muted", `... (${more} more lines,`)} ${P.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`] : [];
+  return [...shown.map(paint), ...tail];
+}
+
+const PREVIEW_LINES = 3;
+const nonEmpty = (text) => (text ?? "").split("\n").filter((line) => line.trim());
+
+/** The agentrun MCP server's web_fetch, drawn as a person reads it (its answer is JSON for the model, hundreds of links
+ *  among it): the URL; then the page's title, status and length, the start of its text, where this part is in the
+ *  page and the offset that reads on, its links counted; expanded, its whole text and every link. */
+const webFetch = {
+  renderCall(args, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    const at = args?.offset ? theme.fg("muted", ` (from ${args.offset})`) : "";
+    const objective = args?.objective ? theme.fg("muted", ` for "${args.objective}"`) : "";
+    text.setText(`${theme.fg("toolTitle", theme.bold("web_fetch"))} ${theme.fg("accent", args?.url ?? "")}${at}${objective}`);
+    return text;
+  },
+  renderResult(result, options, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    text.setText(webFetchLines(resultText(result), options.expanded, theme).join("\n"));
+    return text;
+  },
+};
+
+/** webFetch's result, as lines. */
+export function webFetchLines(answerText, expanded, theme) {
+  const answer = webAnswer(answerText);
+  if (!answer) return preview(nonEmpty(answerText), PREVIEW_LINES, expanded, theme);
+  const page = answer.json;
+  const notes = answer.notes.map((line) => theme.fg("muted", line));
+  if (!page.ok) return [theme.fg("warning", [page.status ? `HTTP ${page.status}` : undefined, page.refused ?? page.error ?? "no page"].filter(Boolean).join(": ")), ...notes];
+  const facts = [page.status ? `${page.status}` : undefined, typeof page.chars === "number" ? `${page.chars.toLocaleString("en-US")} chars` : undefined, page.via ? `via ${page.via}` : undefined].filter(Boolean);
+  const head = `${theme.fg("toolOutput", page.title || page.url || "")}${facts.length ? theme.fg("muted", ` · ${facts.join(" · ")}`) : ""}`;
+  const body = Array.isArray(page.found)
+    ? preview(page.found.map((chunk) => `[${chunk.offset ?? "?"}] ${nonEmpty(chunk.text ?? chunk.excerpt ?? "")[0] ?? ""}`), PREVIEW_LINES, expanded, theme)
+    : preview(nonEmpty(page.text), PREVIEW_LINES, expanded, theme);
+  const links = Array.isArray(page.links) ? page.links : [];
+  const linkLines = !links.length ? [] : expanded ? [theme.fg("muted", `${links.length} links:`), ...links.map((link) => theme.fg("dim", `  ${typeof link === "string" ? link : (link.url ?? JSON.stringify(link))}`))] : [theme.fg("muted", `${links.length} links`)];
+  return [head, ...body, ...notes, ...linkLines];
+}
+
+/** The agentrun MCP server's web_search: the objective; then the results' titles and URLs; expanded, their snippets. */
+const webSearch = {
+  renderCall(args, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    text.setText(`${theme.fg("toolTitle", theme.bold("web_search"))} ${theme.fg("accent", args?.objective ?? args?.query ?? "")}`);
+    return text;
+  },
+  renderResult(result, options, theme, context) {
+    const text = context.lastComponent ?? new T.Text("", 0, 0);
+    text.setText(webSearchLines(resultText(result), options.expanded, theme).join("\n"));
+    return text;
+  },
+};
+
+/** webSearch's result, as lines. */
+export function webSearchLines(answerText, expanded, theme) {
+  const answer = webAnswer(answerText);
+  if (!answer) return preview(nonEmpty(answerText), PREVIEW_LINES, expanded, theme);
+  const found = answer.json;
+  if ("error" in found) return [theme.fg("warning", String(found.error))];
+  const results = Array.isArray(found.results) ? found.results : [];
+  const head = theme.fg("muted", `${results.length} results${found.provider ? ` · ${found.provider}` : ""}${found.omitted ? ` · ${found.omitted} more cut` : ""}`);
+  const lines = results.flatMap((hit) => [
+    `${theme.fg("toolOutput", hit.title || hit.url)} ${theme.fg("dim", hit.url)}`,
+    ...(expanded && hit.snippet ? [theme.fg("muted", `  ${hit.snippet}`)] : []),
+  ]);
+  return [head, ...preview(lines, 5, expanded, theme, (line) => line)];
+}
+
+/** The tools drawn here as pi's own are: pi's four, and the agentrun MCP server's web tools. The edit tool's call is
+ *  drawn without its preview, which reads the file on this machine: the file is in the agent's sandbox. pi's own
+ *  extension renderers would not do for the web tools: in RPC mode they run in pi, on the runner, and draw nothing
+ *  here. */
 function toolDefinitions() {
   const edit = P.createEditToolDefinition(CWD);
   return new Map([
@@ -149,6 +242,8 @@ function toolDefinitions() {
     ["write", P.createWriteToolDefinition(CWD)],
     ["edit", { ...edit, renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }) }],
     ["bash", P.createBashToolDefinition(CWD)],
+    ["mcp__agentrun__web_fetch", webFetch],
+    ["mcp__agentrun__web_search", webSearch],
   ]);
 }
 
