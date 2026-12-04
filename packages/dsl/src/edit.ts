@@ -859,11 +859,11 @@ export function duplicate(doc: WorkflowDocument, path: string): DuplicateResult 
   const childNames = new Map<string, Set<string>>();
   for (const entry of inCopy) if (entry.scope !== "" && !childNames.has(entry.scope)) childNames.set(entry.scope, namesUsed(copy, inCopy, entry.scope));
   for (const entry of inCopy) {
-    const key = (old: string): string => {
+    const key = (old: string, base = old): string => {
       const scope = renamed.get(entry.scope) ?? new Map<string, string>();
       renamed.set(entry.scope, scope);
       if (!scope.has(old)) {
-        const name = fresh(old, entry.scope === "" ? names : new Set([...names, ...childNames.get(entry.scope)!]));
+        const name = fresh(base, entry.scope === "" ? names : new Set([...names, ...childNames.get(entry.scope)!]));
         names.add(name);
         scope.set(old, name);
       }
@@ -871,7 +871,13 @@ export function duplicate(doc: WorkflowDocument, path: string): DuplicateResult 
     };
     copy = scratch.update(copy, entry.keys, (value) => {
       const node = { ...(value as Json) };
-      if (typeof node.label === "string") node.label = labelIsKey(node) ? key(node.label) : fresh(node.label, labels);
+      if (typeof node.label === "string") {
+        // A label stored with "/" (refuseSlashLabel) is copied with "_" for it, numbered as a copy (`read/write` gives
+        // `read_write_2`), so the copy is one a save takes and the original keeps the name it would be renamed to.
+        const base = node.label.replace(/\//g, "_");
+        if (base !== node.label) { labels.add(base); names.add(base); }
+        node.label = labelIsKey(node) ? key(node.label, base) : fresh(base, labels);
+      }
       if (typeof node.label === "string") { labels.add(node.label); names.add(node.label); }
       if (typeof node.as === "string") node.as = key(node.as);
       if (typeof node.failedAs === "string") node.failedAs = key(node.failedAs);

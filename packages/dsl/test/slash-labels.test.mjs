@@ -86,3 +86,12 @@ test('the editor writes no label holding "/": rename, setField, insert and addBr
   assert.deepEqual(edit.setField(stored, '/root/steps/0', 'label', 'read/write').doc, stored, 'writing the label it holds is no change');
   assert.equal(edit.rename(stored, '/root/steps/0', 'read or write').doc.root.steps[0].label, 'read or write');
 });
+
+test('duplicate names a stored "/" label\'s copy, and each label copied inside it, with "_" for "/": a copy of an old node is one a save takes', () => {
+  // A map's label is a name; its body's, an unaliased code node's, is the key it writes, carried to the copy's reads.
+  const stored = flow({ node: 'map', label: 'read/write', itemsPath: 'values', as: 'outs', body: code('a/b') }, finish);
+  const { doc } = edit.duplicate(stored, '/root/steps/0');
+  const copy = doc.root.steps[1];
+  assert.deepEqual([copy.label, copy.body.label], ['read_write_2', 'a_b_2']);
+  assert.deepEqual(slashed(doc).map(([, path]) => path), ['/root/steps/0', '/root/steps/0/body'], 'only the stored originals hold "/"');
+});
