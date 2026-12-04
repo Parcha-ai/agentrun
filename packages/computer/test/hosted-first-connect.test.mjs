@@ -156,6 +156,86 @@ test("network none: the caller closing create's connection twice counts once; th
 	made(await provider.release(ref, "delete"));
 });
 
+test("network none: the caller closing create's connection by its client leaves the probe its bridge: the tripwire passes, the computer is not deleted, the bridge is killed once both are done; the client's close and the connection's count once", async () => {
+	const probing = deferred();
+	let runs = 0;
+	const { fake, provider } = setup({
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await probing.promise;
+		},
+	});
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	assert.equal((await connection.client.call("ping", {})).ok, true);
+	connection.client.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 0, "the client's close leaves the probe its bridge");
+	await connection.close();
+	connection.client.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 0, "the client's close and the connection's count once: the probe still holds the bridge");
+	probing.resolve();
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined }, "the tripwire passes on its own lease");
+	assert.notEqual(fake.machines.get(ref.id).deleted, true, "the computer is not deleted");
+	assert.equal(fake.calls.filter(([name, id]) => name === "delete" && id === ref.id).length, 0, "no delete sent");
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "killed once, when both are done");
+	made(await provider.release(ref, "delete"));
+	assert.equal(kills(fake, ref.id), 1, "never twice");
+});
+
+test("the first connect's client close is its connection's close: with no probe beside it, it kills the bridge, once, and the connection's close after it adds nothing", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	const connection = made(await provider.connect(ref));
+	connection.client.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "the client's close kills create's bridge");
+	await connection.close();
+	assert.equal(kills(fake, ref.id), 1, "once");
+	made(await provider.release(ref, "delete"));
+});
+
+test("a kept connection never outlives its bridge: when the vendor ends the machine (its bridge's stream ends, or fails), nothing is kept; a later connect reads the machine and answers gone, as before, and the dead bridge's connection is closed", async () => {
+	for (const spec of [OPEN, SPEC]) {
+		for (const stream of ["end", "error"]) {
+			const on = `${spec.network}, ${stream}`;
+			const { fake, provider } = setup();
+			const ref = made(await create(provider, spec));
+			if (spec.network === "none") assert.deepEqual(await ref.tripwire, { ok: true, value: undefined }, on);
+			// The vendor ended it past its deadline: it reads it going (gone, no why) while it deletes it, and its bridges end.
+			fake.vanish(ref.id, stream);
+			fake.machines.get(ref.id).lingering = { reads: 100, state: "gone" };
+			await turn();
+			await turn();
+			const after = await connectCounted(fake, provider, ref);
+			assert.equal(after.gets, 1, `${on}: the full read`);
+			assert.equal(after.connected.ok, false, `${on}: nothing kept for a machine whose bridge ended`);
+			assert.equal(after.connected.error.code, "gone", on);
+			assert.equal(after.bridges, 0, on);
+			assert.equal(kills(fake, ref.id), 1, `${on}: the dead bridge's connection closed, never taken`);
+		}
+	}
+});
+
+test("a kept connection already taken keeps its caller's answers when its bridge ends: the caller's calls say the computer was deleted, and a later connect reads the machine", async () => {
+	for (const stream of ["end", "error"]) {
+		const { fake, provider } = setup();
+		const ref = made(await create(provider, OPEN));
+		const connection = made(await provider.connect(ref));
+		fake.vanish(ref.id, stream);
+		await turn();
+		const call = await connection.client.call("ping", {});
+		assert.equal(call.ok, false, stream);
+		assert.equal(call.error.code, "not_found", stream);
+		assert.match(call.error.message, /was deleted/, stream);
+		const after = await connectCounted(fake, provider, ref);
+		assert.equal(after.gets, 1, stream);
+		assert.equal(after.connected.ok, false, stream);
+		await connection.close();
+	}
+});
+
 test("a release naming the computer's machine id under another name is refused and leaves create's connection to the computer's own connect", async () => {
 	const { fake, provider } = setup();
 	const ref = made(await create(provider, OPEN));
