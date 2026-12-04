@@ -35,6 +35,7 @@ import (
 	"runtime"
 	"strconv"
 	"syscall"
+	"unsafe"
 )
 
 const (
@@ -50,8 +51,8 @@ const (
 	defaultThreads = 64
 	// CPU seconds, a backstop: the caller's own deadline ends a script first (the runner's is 600 s of wall clock).
 	defaultCPU = 900
-	// The kernel's largest pid (PID_MAX_LIMIT).
-	maxPid = 1 << 22
+	// The kernel's largest pid (PID_MAX_LIMIT less one).
+	maxPid = 1<<22 - 1
 )
 
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N]" +
@@ -180,7 +181,9 @@ type report struct {
 }
 
 func cmdProbe(args []string, stdout, stderr io.Writer) int {
-	t := target{victim: os.Getppid()}
+	// Its caller, read once: the default victim and the parent its layers check.
+	caller := os.Getppid()
+	t := target{victim: caller}
 	for len(args) > 0 {
 		if len(args) < 2 {
 			return usage(stderr)
@@ -223,7 +226,7 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	// It runs no script: its caller is its parent as it starts.
-	layers, err := confine(policy{parent: os.Getppid(), reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
+	layers, err := confine(policy{parent: caller, reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
 	said, _ := json.Marshal(layers)
 	if err != nil {
 		return printReport(stdout, report{Arch: native.name, Layers: layers})
@@ -233,17 +236,21 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 	return 1
 }
 
-// cmdProbeRows is the probe past its exec: it runs only under the filter its probe loaded.
 // rowsState is what probe-rows finds of itself before it runs a row.
 type rowsState struct {
 	seccomp, noNewPrivs int
 	uids, gids          [3]int
 	groups              []int
 	capEff              uint64
+	deathSignal         int           // PR_GET_PDEATHSIG
+	setDeathSignal      syscall.Errno // PR_SET_PDEATHSIG to what it is: the jail's filter answers EPERM
+	readRoot            syscall.Errno // open("/") to read: the jail's Landlock answers EACCES
 }
 
-// rowsRefused is why probe-rows won't run its rows: they run only where every layer holds, as probe leaves them (a
-// filter, no_new_privs, no root id and no capability), never with root's reach or a capability's.
+// rowsRefused is why probe-rows won't run its rows: they run only inside the jail, as probe leaves them (a filter,
+// no_new_privs, no root id and no capability, and the marks only the jail leaves: the parent-death signal SIGKILL, which
+// its filter won't let be set again, and a Landlock that won't let / be read), never with root's reach or a capability's,
+// nor under some other filter.
 func rowsRefused(s rowsState) error {
 	if s.seccomp != 2 {
 		return errors.New("no seccomp filter")
@@ -256,6 +263,15 @@ func rowsRefused(s rowsState) error {
 	}
 	if s.capEff != 0 {
 		return fmt.Errorf("effective capabilities %#x", s.capEff)
+	}
+	if s.deathSignal != int(syscall.SIGKILL) {
+		return fmt.Errorf("no parent-death signal SIGKILL (%d)", s.deathSignal)
+	}
+	if s.setDeathSignal != syscall.EPERM {
+		return fmt.Errorf("the jail's filter is not on: setting the parent-death signal answered %s", errText(s.setDeathSignal))
+	}
+	if s.readRoot != syscall.EACCES {
+		return fmt.Errorf("the jail's Landlock is not on: reading / answered %s", errText(s.readRoot))
 	}
 	return nil
 }
@@ -270,10 +286,27 @@ func rowsStateNow() (rowsState, error) {
 	if s.uids, s.gids, s.groups, err = ids(); err != nil {
 		return s, err
 	}
-	s.capEff, err = effectiveCaps()
-	return s, err
+	if s.capEff, err = effectiveCaps(); err != nil {
+		return s, err
+	}
+	var signal int32
+	if err := prctl(2, uintptr(unsafe.Pointer(&signal)), 0, 0, 0); err != nil { // PR_GET_PDEATHSIG
+		return s, fmt.Errorf("PR_GET_PDEATHSIG: %w", err)
+	}
+	s.deathSignal = int(signal)
+	// Set only to what it already is, so it changes nothing where the filter lets it through.
+	if s.deathSignal == int(syscall.SIGKILL) {
+		_, _, s.setDeathSignal = syscall.RawSyscall6(syscall.SYS_PRCTL, 1, uintptr(syscall.SIGKILL), 0, 0, 0, 0) // PR_SET_PDEATHSIG
+	}
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err == nil {
+		syscall.Close(fd)
+	}
+	s.readRoot, _ = err.(syscall.Errno)
+	return s, nil
 }
 
+// cmdProbeRows is the probe past its exec: it runs its rows only inside the jail its probe set up (rowsRefused).
 func cmdProbeRows(args []string, stdout, stderr io.Writer) int {
 	s, err := rowsStateNow()
 	if err == nil {

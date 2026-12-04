@@ -33,9 +33,9 @@ func TestHelper(t *testing.T) {
 	}
 	switch args[0] {
 	case "rows":
-		// Never as root: unjailed, a row that holds nothing back acts with root's reach.
-		if os.Geteuid() == 0 || os.Getuid() == 0 {
-			fmt.Fprintln(os.Stderr, "rows: not as root")
+		// Never as root or with a capability: unjailed, a row that holds nothing back acts with that reach.
+		if caps, err := effectiveCaps(); os.Geteuid() == 0 || os.Getuid() == 0 || err != nil || caps != 0 {
+			fmt.Fprintf(os.Stderr, "rows: not as root or with a capability (%#x, %v)\n", caps, err)
 			os.Exit(3)
 		}
 		victim, _ := strconv.Atoi(args[1])
@@ -279,10 +279,10 @@ func TestHelper(t *testing.T) {
 		}
 		fmt.Fprintf(os.Stderr, "ids: %v\n", err)
 		os.Exit(3)
-	case "rowsasroot":
-		// `-- rowsasroot JAIL VICTIM`, as root: sets no_new_privs and a filter that allows every call (seccomp mode 2, as
-		// a container's), then becomes `JAIL probe-rows` aimed at VICTIM, a throwaway process: what a root caller in a
-		// privileged container could run.
+	case "underfilter":
+		// `-- underfilter JAIL VICTIM`: sets no_new_privs and a filter that allows every call (seccomp mode 2, as a
+		// container's), then becomes `JAIL probe-rows` aimed at VICTIM, a throwaway process: what a caller in a container
+		// could run, as its user or (CI's privileged step) as root.
 		runtime.LockOSThread()
 		err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
 		if err == nil {
@@ -291,7 +291,7 @@ func TestHelper(t *testing.T) {
 		if err == nil {
 			err = syscall.Exec(args[1], []string{args[1], "probe-rows", args[2], "", "", "[]"}, []string{})
 		}
-		fmt.Fprintf(os.Stderr, "rowsasroot: %v\n", err)
+		fmt.Fprintf(os.Stderr, "underfilter: %v\n", err)
 		os.Exit(3)
 	case "threads":
 		// Each goroutine holds an OS thread of its own; the runtime throws when clone fails.
@@ -488,16 +488,22 @@ func notAsRoot(t *testing.T) {
 func TestTheMountRowMountsNothing(t *testing.T) {
 	notAsRoot(t)
 	for _, r := range rowsOf(t, newScene(t), false) {
+		// A filter this test runs under (a container's) may answer EPERM before the kernel looks the target up.
+		if r.Row == "mount" && r.Answer == syscall.EPERM.Error() && seccompMode() == 2 {
+			t.Skip("an outer seccomp filter answers mount first: host-blocked, as hostMayBlock has it")
+		}
 		if r.Row == "mount" && (r.Blocked || r.Answer != syscall.ENOENT.Error()) {
 			t.Errorf("the mount row with no jail: blocked %v, %q; want open, %q", r.Blocked, r.Answer, syscall.ENOENT.Error())
 		}
 	}
 }
 
-// probe-rows runs the rows only where every layer holds: under a filter, with no_new_privs, as no root id, holding no
-// capability. Run any other way (as root in a privileged container, say), it runs nothing.
+// probe-rows runs the rows only inside the jail: under a filter, with no_new_privs, as no root id, holding no capability,
+// and with what only the jail leaves (the parent-death signal SIGKILL, which its filter won't let be set again, and a
+// Landlock that refuses reading /). Run any other way (in a container under its own filter, as root or not), it runs
+// nothing.
 func TestProbeRowsRunsOnlyUnderEveryLayer(t *testing.T) {
-	full := rowsState{seccomp: 2, noNewPrivs: 1, uids: [3]int{1000, 1000, 1000}, gids: [3]int{1000, 1000, 1000}}
+	full := rowsState{seccomp: 2, noNewPrivs: 1, uids: [3]int{1000, 1000, 1000}, gids: [3]int{1000, 1000, 1000}, deathSignal: 9, setDeathSignal: syscall.EPERM, readRoot: syscall.EACCES}
 	for _, c := range []struct {
 		change func(*rowsState)
 		says   string
@@ -509,6 +515,10 @@ func TestProbeRowsRunsOnlyUnderEveryLayer(t *testing.T) {
 		{func(s *rowsState) { s.gids = [3]int{1000, 1001, 1000} }, "gids 1000/1001/1000 (real/effective/saved) differ"},
 		{func(s *rowsState) { s.groups = []int{0} }, "refusing to run in group 0"},
 		{func(s *rowsState) { s.capEff = 1 << 21 }, "effective capabilities 0x200000"},
+		{func(s *rowsState) { s.deathSignal = 0 }, "no parent-death signal SIGKILL (0)"},
+		{func(s *rowsState) { s.setDeathSignal = 0 }, "the jail's filter is not on: setting the parent-death signal answered ok"},
+		{func(s *rowsState) { s.readRoot = 0 }, "the jail's Landlock is not on: reading / answered ok"},
+		{func(s *rowsState) { s.readRoot = syscall.ENOENT }, "the jail's Landlock is not on: reading / answered no such file or directory"},
 	} {
 		s := full
 		c.change(&s)
@@ -517,15 +527,42 @@ func TestProbeRowsRunsOnlyUnderEveryLayer(t *testing.T) {
 			t.Errorf("%+v: %v, want %q", s, err, c.says)
 		}
 	}
-	// Here, with no filter at all: refused in words, nothing on stdout.
-	cmd := exec.Command(jailBinary(t), "probe-rows", "1", "", "", "[]")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != exitUsage || stdout.Len() != 0 || !strings.Contains(stderr.String(), "probe-rows runs only under probe: no seccomp filter") {
-		t.Errorf("probe-rows with no filter: %v, stdout %q, stderr %q", err, stdout.String(), stderr.String())
+	// Run here, and under a filter of a container's kind (no_new_privs and a filter that allows every call): refused in
+	// words, nothing on stdout. Why depends on what this test already runs under (a container's own filter, say), so
+	// only a test with no filter of its own pins the first reason.
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
+	victim := exec.Command("sleep", "60")
+	if err := victim.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { victim.Process.Kill(); victim.Wait() }()
+	pid := strconv.Itoa(victim.Process.Pid)
+	for _, c := range []struct {
+		name string
+		argv []string
+		says string
+	}{
+		{"as it is", []string{jailBinary(t), "probe-rows", pid, "", "", "[]"}, map[bool]string{true: "no seccomp filter", false: ""}[seccompMode() == 0]},
+		{"under a container's filter", []string{self, "-test.run=^TestHelper$", "--", "underfilter", jailBinary(t), pid}, "no parent-death signal SIGKILL (0)"},
+	} {
+		cmd := exec.Command(c.argv[0], c.argv[1:]...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != exitUsage || stdout.Len() != 0 || !strings.Contains(stderr.String(), "probe-rows runs only under probe: "+c.says) {
+			t.Errorf("probe-rows %s: %v, stdout %q, stderr %q; want exit %d, nothing run, %q", c.name, err, stdout.String(), stderr.String(), exitUsage, c.says)
+		}
+	}
+}
+
+// seccompMode is this process's seccomp mode: 0 with no filter, 2 under one.
+func seccompMode() int {
+	mode, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 21, 0, 0) // PR_GET_SECCOMP
+	return int(mode)
 }
 
 // TestEveryRowOpensWithoutTheJail is each row's own check: it finds the reach it names open on a process that is not
@@ -847,6 +884,7 @@ func TestTheJailRefusesMixedOrRootIDs(t *testing.T) {
 		{[3]int{1001, 1000, 1000}, [3]int{1000, 1000, 1000}, nil, "uids 1001/1000/1000 (real/effective/saved) differ"},
 		{[3]int{1000, 1000, 1001}, [3]int{1000, 1000, 1000}, nil, "uids 1000/1000/1001 (real/effective/saved) differ"},
 		{[3]int{1000, 1000, 1000}, [3]int{1000, 1001, 1000}, nil, "gids 1000/1001/1000 (real/effective/saved) differ"},
+		{[3]int{1000, 1000, 1000}, [3]int{1000, 1000, 1001}, nil, "gids 1000/1000/1001 (real/effective/saved) differ"},
 		{[3]int{1000, 1000, 1000}, [3]int{0, 0, 0}, nil, "refusing to run as gid 0"},
 		{[3]int{1000, 1000, 1000}, [3]int{1000, 1000, 1000}, []int{1000, 0}, "refusing to run in group 0"},
 	} {
@@ -878,7 +916,7 @@ func TestExecRefusesWhatItCannotConfine(t *testing.T) {
 		// The caller names itself: a jail that can't tell its caller is still there runs nothing.
 		{[]string{"exec", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, "--parent PID is required; nothing ran"},
 		{[]string{"exec", "--parent", "0", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, `--parent "0" is not a pid; nothing ran`},
-		{[]string{"exec", "--parent", "4194305", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, `--parent "4194305" is not a pid; nothing ran`},
+		{[]string{"exec", "--parent", "4194304", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, `--parent "4194304" is not a pid; nothing ran`},
 		{[]string{"exec", "--parent", "1", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, "parent: its caller, pid 1, is not its parent (pid " + caller + "): gone, or never it; nothing ran"},
 		{[]string{"exec", "/bin/true"}, exitUsage, "usage: "},
 		{[]string{"bogus"}, exitUsage, "usage: "},
@@ -932,7 +970,7 @@ func TestPrivilegedJailRefusesRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { victim.Process.Kill(); victim.Wait() }()
-	rows := exec.Command(self, "-test.run=^TestHelper$", "--", "rowsasroot", jailBinary(t), strconv.Itoa(victim.Process.Pid))
+	rows := exec.Command(self, "-test.run=^TestHelper$", "--", "underfilter", jailBinary(t), strconv.Itoa(victim.Process.Pid))
 	var rowsOut, rowsErr bytes.Buffer
 	rows.Stdout, rows.Stderr = &rowsOut, &rowsErr
 	err = rows.Run()
