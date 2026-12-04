@@ -358,6 +358,10 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
 /** A model's own id, as Codex knows it: a gateway's `provider/model` route id without its provider. */
 const bareModel = (model: string) => model.slice(model.lastIndexOf("/") + 1);
 
+/** Codex 0.172's features that would run, install or reach something where app-server runs (the runner), each off in the
+ *  session's config. A TUI may turn a feature off for a thread, never on (codex-front-methods.ts). */
+export const RUNNER_FEATURES_OFF: readonly string[] = ["hooks", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation", "daemon_auto_start", "skill_mcp_dependency_install", "workspace_dependencies"];
+
 /** The session's config.toml: the run's model and effort, the run's model proxy as its one provider (its key in
  *  `keyEnv`), and the box as its sandbox and trusted folder. */
 export function sessionConfig(opts: { readonly model: string; readonly effort?: string; readonly proxyUrl: string; readonly keyEnv: string; readonly instructions?: string; readonly mcp?: { readonly name: string; readonly url: string; readonly tokenEnv: string; readonly toolTimeoutSec?: number } }): string {
@@ -372,7 +376,14 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     'sandbox_mode = "danger-full-access"',
     'web_search = "disabled"',
     "check_for_update_on_startup = false",
+    // app-server runs on the runner: nothing of it may run a program there. No notify command (the front refuses a
+    // TUI's), and no feature that runs or installs one where it runs: hooks, plugins, apps, a browser or the computer, a
+    // daemon, dependency installs.
+    "notify = []",
     ...(opts.instructions ? [`developer_instructions = ${toml(opts.instructions)}`] : []),
+    "",
+    "[features]",
+    ...RUNNER_FEATURES_OFF.map((feature) => `${feature} = false`),
     "",
     "[analytics]",
     "enabled = false",
@@ -578,12 +589,14 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       }
     });
 
-    // The front: every message passes through, but a person's `!command`, which it runs in the sandbox.
+    // The front: the TUI's methods that app-server is offered (each screened, every other refused), and a person's
+    // `!command`, which it runs in the sandbox.
     const front = await startCodexFront({
       upstream: port,
       bind,
       model: bareModel(opts.model.model),
       cwd: BOX_CWD,
+      home,
       // Each command is work on the clock (the front counts it), so the sandbox stays while it runs.
       run: async ({ argv, cwd, timeoutMs, env, maxOutput }) => {
         const { client } = await box.get(() => undefined);

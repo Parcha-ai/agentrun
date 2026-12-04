@@ -1,5 +1,6 @@
 // EXPERIMENTAL (codex-attach.ts): the front of a pane's Codex session, between the server's attach proxy and
-// `codex app-server`. Every JSON-RPC message passes through it unchanged but two, the TUI's own commands: a person's
+// `codex app-server`. app-server runs on the runner, so the front offers a TUI only the methods a TUI needs, each screened
+// (codex-front-methods.ts), and refuses every other. It answers two itself, the TUI's own commands: a person's
 // `!command` (`thread/shellCommand`) and the commands its views run (`command/exec`: /diff's git, for one).
 //
 // Codex runs both only in its `local` environment, which is this runner's own shell, and the session has none
@@ -28,6 +29,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
+import { PANE_NOTIFICATIONS, screen } from "./codex-front-methods.js";
 
 /** A command for the run's computer: its argv, folder, time, the environment it adds, and the bytes kept of each stream. */
 export type FrontCommand = { readonly argv: readonly string[]; readonly cwd: string; readonly timeoutMs: number; readonly env?: Readonly<Record<string, string>>; readonly maxOutput?: number };
@@ -42,8 +44,10 @@ export type CodexFrontOptions = {
   readonly run: FrontRun;
   /** The session's model, by its id in Codex's list: the one model/list answers with. Absent: the list as it is. */
   readonly model?: string;
-  /** A thread's folder when app-server never said it (the box's). */
+  /** The box's folder: a thread's folder when app-server never said it, and the one folder a TUI may name. */
   readonly cwd: string;
+  /** Codex's home on the runner (CODEX_HOME): a TUI may name Codex's own skills and this session's threads in it. */
+  readonly home?: string;
   /** The session's activity clock (codex-attach.ts): a connected TUI is an attach, a running command is work. */
   readonly clock?: { readonly attach: { start(): void; end(at: number): void }; readonly work: { start(): void; end(at: number): void } };
   readonly log?: (line: string) => void;
@@ -196,20 +200,38 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       if (client.readyState === WebSocket.OPEN) client.send(data, { binary });
     });
 
+    // Deny by default (codex-front-methods.ts): a request goes on only as its method's rule screens it, a notification only
+    // when it is one app-server is sent, and a reply to app-server's own request (an approval, an answer) as it is. Each
+    // goes as the front read it, written again, so app-server reads the params that were screened and nothing else.
+    const toUpstream = (message: unknown) => upstream.readyState === WebSocket.OPEN && upstream.send(JSON.stringify(message));
     client.on("message", (data, binary) => {
       const message = binary ? undefined : parse(data);
-      if (message?.method === "thread/shellCommand" && message.id !== undefined) {
-        void userShell(message.id, (message.params ?? {}) as { threadId?: unknown; command?: unknown; timeoutMs?: unknown });
+      if (!message) return void log?.("codex-front: a TUI frame that is no JSON-RPC message was dropped");
+      const { id, method } = message;
+      if (typeof method !== "string") {
+        if (id !== undefined && id !== null && ("result" in message || "error" in message)) toUpstream(message);
+        else log?.("codex-front: a TUI message with no method that answers nothing was dropped");
         return;
       }
-      if (message?.method === "model/list" && message.id !== undefined && opts.model) lists.add(message.id);
-      if (message?.method === "thread/start" && message.id !== undefined) starts.add(message.id);
-      if (message?.method === "command/exec" && message.id !== undefined) {
-        void viewCommand(message.id, (message.params ?? {}) as ExecParams);
+      if (id === undefined || id === null) {
+        if (PANE_NOTIFICATIONS.includes(method)) toUpstream(message);
+        else log?.(`codex-front: the TUI's ${method.slice(0, 80)} notification is not offered in a pane: dropped`);
         return;
       }
-
-      if (upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary });
+      const screened = screen(method, message.params, { root: opts.cwd, ...(opts.home ? { home: opts.home } : {}) });
+      if (screened === "front") {
+        if (method === "thread/shellCommand") void userShell(id, (message.params ?? {}) as { threadId?: unknown; command?: unknown; timeoutMs?: unknown });
+        else void viewCommand(id, (message.params ?? {}) as ExecParams);
+        return;
+      }
+      if ("refuse" in screened) {
+        log?.(`codex-front: refused the TUI's ${method.slice(0, 80)}: ${screened.refuse.message}`);
+        return void toClient({ id, error: screened.refuse });
+      }
+      if (screened.dropped?.length) log?.(`codex-front: the TUI's ${method} went without ${screened.dropped.join(", ").slice(0, 400)}`);
+      if (method === "model/list" && opts.model) lists.add(id);
+      if (method === "thread/start") starts.add(id);
+      toUpstream({ ...message, params: screened.params });
     });
 
     async function userShell(id: unknown, params: { threadId?: unknown; command?: unknown; timeoutMs?: unknown }): Promise<void> {

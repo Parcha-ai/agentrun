@@ -278,7 +278,7 @@ async function standInAppServer(t, sessionToken) {
   wss.on("connection", (ws) => ws.on("message", (data) => {
     const message = JSON.parse(data.toString());
     got.push(message);
-    if (message.method === "thread/start" && message.params.cwd === "/nowhere") ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: "no such folder" } }));
+    if (message.method === "thread/start" && message.params.cwd === "/workspace/nowhere") ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: "no such folder" } }));
     else if (message.method === "thread/start") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: "th-1", environments: [{ environmentId: "box", cwd: "/workspace/app" }] } } }));
     else if (message.method === "thread/resume") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: message.params.threadId } } }));
     else if (message.method === "thread/inject_items") ws.send(JSON.stringify({ id: message.id, result: {} }));
@@ -434,7 +434,7 @@ test("the session's front gives each thread the TUI starts its rollout at once (
   assert.ok(app.got.indexOf(injects()[0]) < app.got.findIndex((m) => m.method === "turn/start"), "sent before anything the TUI sends about the thread");
 
   // A start app-server refuses, a resume's answer and a thread/started notice name no new thread of the TUI's: no item.
-  client.send({ id: 3, method: "thread/start", params: { cwd: "/nowhere" } });
+  client.send({ id: 3, method: "thread/start", params: { cwd: "/workspace/nowhere" } });
   client.send({ id: 4, method: "thread/resume", params: { threadId: "th-9" } });
   await client.until(() => [3, 4].every((id) => client.got.some((m) => m.id === id)));
   assert.equal(client.got.find((m) => m.id === 3).error.message, "no such folder");
