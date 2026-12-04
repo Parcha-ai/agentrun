@@ -654,7 +654,7 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
   }
 }
 
-/** The most one mirror reads of one thread file: a larger growth is read over the next mirrors, a whole line at a time. */
+/** The most one read of a thread file holds: a larger growth is read in turn, read by read, in the same mirror. */
 const MIRROR_READ_MAX = 16 * 1024 * 1024;
 
 /** Where the last UTF-8 character in `bytes` starts (the index of its last byte that continues none). */
