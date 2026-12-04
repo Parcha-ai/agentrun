@@ -216,12 +216,16 @@ async function standInAppServer(t, sessionToken) {
   /** How each connection ended: its close's code and reason, 1006 for one dropped without a close. */
   const closes = [];
   const conns = [];
+  let threads = 0;
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", verifyClient: ({ req }) => req.headers.authorization === `Bearer ${sessionToken}` });
   wss.on("connection", (ws) => conns.push(ws.on("close", (code, reason) => closes.push([code, reason.toString()]))));
   wss.on("connection", (ws) => ws.on("message", (data) => {
     const message = JSON.parse(data.toString());
     got.push(message);
-    if (message.method === "thread/start") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: "th-1", environments: [{ environmentId: "box", cwd: "/workspace/app" }] } } }));
+    // A thread it started has no rollout until a message is sent in it, so its resume is refused as app-server refuses one.
+    if (message.method === "thread/start") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: `th-${(threads += 1)}`, environments: [{ environmentId: "box", cwd: "/workspace/app" }] } } }));
+    else if (message.method === "thread/resume" && message.params.threadId === "th-full") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: "th-full" } } }));
+    else if (message.method === "thread/resume") ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: /^th-\d+$/.test(message.params.threadId) ? `no rollout found for thread id ${message.params.threadId}` : `thread not found: ${message.params.threadId}` } }));
     else if (message.method === "thread/inject_items") ws.send(JSON.stringify({ id: message.id, result: {} }));
     else if (message.method === "model/list") ws.send(JSON.stringify({ id: message.id, result: { data: [{ id: "gpt-new", model: "gpt-new", isDefault: true, upgrade: null }, { id: "gpt-old", model: "gpt-old", isDefault: false, upgrade: "gpt-new", upgradeInfo: { model: "gpt-new" }, availabilityNux: { message: "try it" } }], nextCursor: "c2" } }));
     else if (message.id !== undefined) ws.send(JSON.stringify({ id: message.id, result: { echoed: message.method } }));
@@ -354,6 +358,37 @@ test("the session's front passes a close on, either way, with its code: app-serv
   drops.ws._socket.destroy();
   await until(() => app.closes.length === 3);
   assert.equal(app.closes[2][0], 1006, "a TUI gone without a close is dropped at app-server too, never closed for it");
+});
+
+test("the session's front answers the TUI's resume of a thread with no message yet, which app-server refuses, with a thread started as that one was", { timeout: 30_000 }, async (t) => {
+  const sessionToken = token();
+  const app = await standInAppServer(t, sessionToken);
+  const logged = [];
+  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", run: async () => assert.fail("no run"), log: (line) => logged.push(line) });
+  t.after(() => front.close());
+  const started = { cwd: "/workspace/app", sandbox: "danger-full-access", config: {}, dynamicTools: [{ type: "namespace", name: "codex_tui", tools: [] }] };
+  const first = await frontClient(front.port, sessionToken);
+  first.send({ id: 1, method: "thread/start", params: started });
+  await first.until(() => first.got.some((m) => m.id === 1));
+  first.ws.close(1000);
+
+  const back = await frontClient(front.port, sessionToken);
+  t.after(() => back.ws.terminate());
+  back.send({ id: 7, method: "thread/resume", params: { threadId: "th-1", excludeTurns: true } });
+  await back.until(() => back.got.some((m) => m.id === 7));
+  assert.deepEqual(back.got.find((m) => m.id === 7).result?.thread?.id, "th-2", `a fresh thread, not the refusal: ${JSON.stringify(back.got)}`);
+  assert.deepEqual(app.got.filter((m) => m.method === "thread/start").map((m) => m.params), [started, started], "started as the TUI started the one it replaces, its tools and folder too");
+  assert.ok(!back.got.some((m) => typeof m.id === "string" && m.id.startsWith("agentrun-front-")), "the front's own start is never shown to the TUI");
+  assert.match(logged.join("\n"), /thread th-1 had no rollout to resume .* goes on in th-2/);
+
+  back.send({ id: 8, method: "thread/resume", params: { threadId: "th-2" } });
+  back.send({ id: 9, method: "thread/resume", params: { threadId: "th-full" } });
+  back.send({ id: 10, method: "thread/resume", params: { threadId: "gone" } });
+  await back.until(() => [8, 9, 10].every((id) => back.got.some((m) => m.id === id)));
+  assert.equal(back.got.find((m) => m.id === 8).result?.thread?.id, "th-3", "a thread the front started is started again as it was");
+  assert.deepEqual(back.got.find((m) => m.id === 9), { id: 9, result: { thread: { id: "th-full" } } }, "a resume app-server answers passes as it is");
+  assert.deepEqual(back.got.find((m) => m.id === 10), { id: 10, error: { code: -32600, message: "thread not found: gone" } }, "any other refusal passes as it is");
+  assert.equal(app.got.filter((m) => m.method === "thread/start").length, 3);
 });
 
 test("the session's front lets app-server judge the token: a wrong one is refused as app-server refuses it, and nothing passes", { timeout: 30_000 }, async (t) => {
