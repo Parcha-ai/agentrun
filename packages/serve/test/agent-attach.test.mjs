@@ -157,6 +157,33 @@ test("the server's proxy sends the session's token in place of the owner's beare
   await echoed;
 });
 
+test("the server's proxy turns Nagle off on both of its sockets, so a person's keystrokes cross at once, never held for an ACK", async (t) => {
+  // The stand-in session answers 101 and stays: only the sockets' options are looked at.
+  const upstream = createTcp((socket) => socket.once("data", () => socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => upstream.close());
+  const dialled = [];
+  const accepted = [];
+  const server = createHttp();
+  server.on("upgrade", (req, socket, head) => {
+    const set = socket.setNoDelay.bind(socket);
+    socket.setNoDelay = (on) => (accepted.push(on), set(on));
+    proxyAgentAttach(req, socket, head, { cli: "codex", port: upstream.address().port, token: token() }, undefined, undefined, (options) => (dialled.push(options), connect(options)));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const client = connect(server.address().port, "127.0.0.1");
+  await once(client, "connect");
+  t.after(() => client.destroy());
+  client.write(["GET /v2/runs/r1/attach/codex HTTP/1.1", "Host: x", "Authorization: Bearer OWNER-KEY", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+  await once(client, "data");
+  assert.equal(dialled.length, 1);
+  assert.equal(dialled[0].noDelay, true, "the session's socket is dialled with Nagle off");
+  assert.deepEqual(accepted, [true], "the person's socket has Nagle off");
+});
+
 test("the server's proxy refuses a bad handshake and a session host it does not know", async (t) => {
   const server = createHttp();
   let handover = { cli: "codex", port: 1, token: token() };
