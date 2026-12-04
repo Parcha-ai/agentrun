@@ -13,7 +13,7 @@ const { routeOf } = await import("../dist/runner/model-route.js");
 const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { claimModelEnv } = await import("../dist/runner/claim-secrets.js");
 const { REQUEST_METADATA_ENV, SPEND_LOGS_METADATA_HEADER } = await import("../dist/request-metadata.js");
-const { codexOf, CODEX_STANDIN_ENV } = await import("../dist/adapters.js");
+const { codexOf, CODEX_STANDIN_ENV, opencodeOf, OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
 const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
 
 const KEY = `not-a-secret-${"gateway"}`;
@@ -76,6 +76,18 @@ test("codex on serve's gateway is handed the metadata header for its proxies; on
   assert.deepEqual(gateway.headers, { [SPEND_LOGS_METADATA_HEADER]: SAID }, "the gateway's run, turn and attempt");
   const openai = await handed({ OPENAI_API_KEY: KEY });
   assert.equal(openai.headers, undefined, "never to OpenAI's own endpoint");
+});
+
+test("opencode on serve's gateway is handed the metadata header for its proxies; on OpenAI's own endpoint, none", async () => {
+  const handed = async (base) => {
+    let given;
+    const load = async () => ({ openCodeAdapter: (options) => ((given = options), {}) });
+    const env = claimModelEnv({ ...base, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: "true" }) }, [], undefined, CLAIM);
+    await opencodeOf(env, { model: { provider: "openai", modelId: "gpt-6.1-sol" }, models: builtinModels() }, load, false);
+    return given.provider;
+  };
+  assert.deepEqual((await handed({ AGENT_MODEL_BASE_URL: `${GW}/v1`, AGENT_MODEL_API_KEY: KEY })).headers, { [SPEND_LOGS_METADATA_HEADER]: SAID });
+  assert.equal((await handed({ OPENAI_API_KEY: KEY })).headers, undefined);
 });
 
 test("a run through serve's gateway: every model request carries its run id, turn 1 and attempt 1 as LiteLLM's spend-logs metadata", { timeout: 120_000 }, async (t) => {
