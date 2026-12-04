@@ -159,8 +159,9 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.modelKeyUsd ? { modelKeyUsd: options.modelKeyUsd } : {}),
     ...(options.offModelKey ? { offModelKey: options.offModelKey } : {}),
   });
-  /** Whether the run's charges are told apart by provider: on a run with allowances, or with providers the host absorbs. */
-  const charges = () => options.absorbs !== undefined || (options.allowances?.()?.length ?? 0) > 0;
+  /** Whether the run's charges are told apart by provider: on a run with allowances, with providers the host absorbs, or
+   *  with providers billed off its model key (offModelKey), whose spend and holds the key's check leaves out by name. */
+  const charges = () => options.absorbs !== undefined || options.offModelKey !== undefined || (options.allowances?.()?.length ?? 0) > 0;
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
   // dollar rule; one within it goes to the rule, and its admission says it counts (`freeRequest`, written on its
@@ -218,7 +219,7 @@ export function runCap(options: RunCapOptions): RunCap {
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs ? { charges } : {}), ...(options.allowances && options.servedBy ? { servedBy: options.servedBy } : {}) });
+  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey ? { charges } : {}), ...(options.allowances && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   return {
