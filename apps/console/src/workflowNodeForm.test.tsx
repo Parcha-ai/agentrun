@@ -701,6 +701,13 @@ describe("NodeForm, the names a node reads", () => {
     const path = mount(setField(allKinds, "/root/steps/5", "itemsPath", "nowhere").doc, "/root/steps/5");
     expect(unsetOf(path, "itemsPath")).toContain("“nowhere”");
   });
+  it("takes an optional read, which the run fills with null while unset, as no unset read", () => {
+    const optional = mount(setField(allKinds, "/root/steps/1", "state", { p: "{plan?}" }).doc, "/root/steps/1");
+    expect(optional.querySelector("[data-unset]")).toBeNull();
+    drop(optional);
+    const required = mount(setField(allKinds, "/root/steps/1", "state", { p: "{plan}" }).doc, "/root/steps/1");
+    expect(unsetOf(required, "state")).toBe("Nothing before this node is known to set “plan”.");
+  });
   it("reads each field with what that field sees: a describe its own item, a map body its map's", () => {
     expect(mount(allKinds, "/root/steps/5").querySelector("[data-unset]")).toBeNull();
     drop(document.querySelector("[data-node-form]")!.parentElement!);

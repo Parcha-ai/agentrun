@@ -9,12 +9,13 @@ const inField = (path: string, field: string, pointer: string): boolean => point
 
 /** For each of `fields` of the node at `path` that reads a name nothing before the node is known to set, those names.
  *  Each field is read with what it sees (namesInScope with the field: a describe its own item, a map's resultPath its
- *  body's keys). A code node writes keys no check can see, so this warns and never refuses. */
+ *  body's keys). An optional read (`"{plan?}"`) is left out: the run fills it with null while unset. A code node writes
+ *  keys no check can see, so this warns and never refuses. */
 export function unsetReads(doc: WorkflowDocument, path: string, fields: readonly string[]): Map<string, string[]> {
   const reads = readsOf(doc, path);
   const out = new Map<string, string[]>();
   for (const field of fields) {
-    const names = reads.filter((read) => inField(path, field, read.pointer)).map((read) => read.name);
+    const names = reads.filter((read) => !read.optional && inField(path, field, read.pointer)).map((read) => read.name);
     if (!names.length) continue;
     const seen = new Set(namesInScope(doc, path, field).map((name) => name.name));
     const unset = [...new Set(names.filter((name) => !seen.has(name)))];
