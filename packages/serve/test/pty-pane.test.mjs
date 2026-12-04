@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ptyIsolation, ptyProgramIn, ptyReach } from "../dist/runner/pty-pane.js";
 
-const program = { file: "/opt/claude/claude", args: ["--model", "m"], cwd: "/w", env: { PATH: "/usr/bin", ANTHROPIC_AUTH_TOKEN: "proxy-key-value" } };
+/** A value no command line may show: the stand-in of the proxy's key. */
+const SECRET_MARK = "kept-by-name-only";
+const program = { file: "/opt/claude/claude", args: ["--model", "m"], cwd: "/w", env: { PATH: "/usr/bin", ANTHROPIC_AUTH_TOKEN: SECRET_MARK } };
 const jailed = { probe: "/opt/claude/claude", path: "/usr/bin", read: ["/opt/claude", "/usr/lib"], write: ["/h", "/w"], connect: [41003] };
 const own = { write: ["/private"], connect: [41000, 41001, 41002] };
 
@@ -41,7 +43,7 @@ test("a terminal's program in the jail: the jail runs it, every name kept by nam
   assert.deepEqual(args.slice(args.indexOf("--")), ["--", "/opt/claude/claude", "--model", "m"]);
   const kept = args.flatMap((arg, i) => (args[i - 1] === "--keep-env" ? [arg] : [])).sort();
   assert.deepEqual(kept, ["ANTHROPIC_AUTH_TOKEN", "COLORTERM", "PATH", "TERM"]);
-  assert.ok(!args.join(" ").includes("proxy-key-value"), "no value on the jail's command line");
+  assert.ok(!args.join(" ").includes(SECRET_MARK), "no value on the jail's command line");
   assert.deepEqual(Object.keys(jailedProgram.env).sort(), kept, "the jail's own environment is the kept names alone");
   for (const port of [41000, 41001, 41002, 41003]) assert.ok(args.includes(String(port)), `connects to ${port}`);
   const bare = ptyProgramIn(program, { tier: "none", why: "gate" }, "/usr/local/bin/agentrun-jail", reach);
