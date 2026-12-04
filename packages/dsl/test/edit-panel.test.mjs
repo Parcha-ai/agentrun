@@ -272,6 +272,27 @@ test('freshName gives a name no label, key, reference, input or code word of any
   refuses(() => edit.freshName(keyed, ''), 'NAME_INVALID');
 });
 
+test('freshName gives a numbered name itself when it is free, and its stem\'s next free number when it is taken', () => {
+  assert.equal(edit.freshName(keyed, 'note_7'), 'note_7');
+  assert.equal(edit.freshName(keyed, 'draft_2'), 'draft_2', 'its stem is taken, the name is not');
+  const numbered = { v: 2, name: 'numbered', root: { node: 'chain', steps: ['note', 'note_7'].map((label) => ({ node: 'agent', label, prompt: 'go' })) } };
+  assert.equal(edit.freshName(numbered, 'note_7'), 'note_2');
+  assert.equal(edit.freshName(numbered, 'note_3'), 'note_3');
+});
+
+test('namesInScope answers for a long chain in time a completion can wait for', () => {
+  // Each step reads the one before it. The names a step sees are every earlier step's key: before, each writer scanned
+  // every later step's subtree across the whole document, so one call took time cubic in the chain's length.
+  const steps = Array.from({ length: 600 }, (_, i) => ({ node: 'agent', label: `s${i}`, as: `k${i}`, prompt: i ? `use {k${i - 1}}` : 'start' }));
+  const long = { v: 2, name: 'long', root: { node: 'chain', steps } };
+  const started = performance.now();
+  const names = edit.namesInScope(long, '/root/steps/599');
+  const took = performance.now() - started;
+  assert.equal(names.length, 599);
+  assert.deepEqual(names.at(-1), { name: 'k598', from: '/root/steps/598' });
+  assert.ok(took < 2000, `600 steps took ${Math.round(took)} ms`);
+});
+
 test('placeholderNode gives a node of a kind that insert accepts, with a fresh name and a placeholder the validator flags in each required field', () => {
   const containers = ['chain', 'parallel', 'map', 'loop', 'route', 'workflow'];
   assert.ok(Object.isFrozen(edit.FIELD_PLACEHOLDERS) && Object.isFrozen(edit.FIELD_PLACEHOLDERS.state));

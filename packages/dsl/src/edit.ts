@@ -678,14 +678,30 @@ function headsRead(node: Json): Set<string> {
   return heads;
 }
 
+/** Each entry's path and place in its list, built once per list: namesInScope asks readersOf about every writer. */
+const indexes = new WeakMap<Entry[], { byPath: Map<string, Entry>; place: Map<Entry, number> }>();
+const indexOf = (entries: Entry[]): { byPath: Map<string, Entry>; place: Map<Entry, number> } => {
+  let index = indexes.get(entries);
+  if (!index) {
+    index = { byPath: new Map(entries.map((entry) => [entry.path, entry])), place: new Map(entries.map((entry, i) => [entry, i])) };
+    indexes.set(entries, index);
+  }
+  return index;
+};
+
 /** The nodes that read what the node at `writer` writes, each with how much of it reads, and whether the document's
  *  `output.path` does. When the key is the writer's own `as` (`viaAs`), the writer reads it too: a route writes its
  *  choice before its branches run, and a verifier sees the submission under the node's `as`. */
 function readersOf(entries: Entry[], writer: Entry, viaAs = false): { readers: { entry: Entry; mode: ReadMode }[]; output: boolean } {
-  const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+  const { byPath, place } = indexOf(entries);
   const readers: { entry: Entry; mode: ReadMode }[] = [];
+  // entriesOf lists a node's subtree right after it, so the subtree ends at the first entry outside it.
   const subtree = (root: Entry): void => {
-    for (const entry of entries) if (entry.scope === root.scope && (entry.path === root.path || entry.path.startsWith(`${root.path}/`))) readers.push({ entry, mode: "own" });
+    for (let i = place.get(root) ?? entries.length; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry.path !== root.path && !entry.path.startsWith(`${root.path}/`)) break;
+      if (entry.scope === root.scope) readers.push({ entry, mode: "own" });
+    }
   };
   if (viaAs && writer.node.node === "route") for (const body of entries) if (body.parentPath === writer.path) subtree(body);
   if (viaAs && writer.node.verify !== undefined) readers.push({ entry: writer, mode: "verify" });
@@ -1252,14 +1268,17 @@ export function openPlaceholderAt(text: string, offset: number): { start: number
   return { start: start - 1, prefix: text.slice(start, offset) };
 }
 
-/** `base`, or `<base>_<n>` for the smallest n from 2, so that no label, key, reference, input key or word of code of any
- *  scope of the document holds it, nor an engine key or a name `Object.prototype` has. `base` is a state key name. */
+/** `base`, or its stem (`base` without a `_<n>` ending) with the smallest `_<n>` from 2, so that no label, key,
+ *  reference, input key or word of code of any scope of the document holds it, nor an engine key or a name
+ *  `Object.prototype` has. `base` is a state key name. */
 export function freshName(doc: WorkflowDocument, base: string): string {
   const before = documentOf(doc);
   if (typeof base !== "string" || !KEY_NAME.test(base)) throw new EditError("NAME_INVALID", "", `a name takes letters, digits and "_" only: ${JSON.stringify(base)}`);
   const entries = entriesOf(before);
   const used = new Set<string>([...Object.getOwnPropertyNames(Object.prototype), "prototype"]);
   for (const scope of new Set(["", ...entries.map((entry) => entry.scope)])) for (const name of namesUsed(before, entries, scope)) used.add(name);
+  // `base` itself when free, numbered or not; `fresh` alone numbers a numbered base from its stem even when it is free.
+  if (!used.has(base) && !RESERVED_KEYS.has(base)) return base;
   return fresh(base, used);
 }
 
