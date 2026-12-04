@@ -57,7 +57,7 @@ function fakeServer(t, listed) {
   return { launcher, calls: () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : []) };
 }
 const fail = (code, message) => Object.assign(new Error(message), { code });
-const ENV = { PATH: process.env.PATH, HOME: "/nowhere", CURSOR_API_KEY: "fake-canary-not-a-key", GH_TOKEN: "fake-canary-not-a-key" };
+const ENV = { PATH: process.env.PATH, HOME: "/nowhere", CURSOR_API_KEY: "fake-test-key", GH_TOKEN: "fake-test-key" };
 
 test("agentrun harness install installs by the names its installed server lists, and keeps no list of its own", async (t) => {
   const { installHarness } = await import("../lib/harness.mjs");
