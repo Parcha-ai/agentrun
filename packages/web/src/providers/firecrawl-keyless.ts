@@ -12,7 +12,7 @@ import { type Bounded, callTool, MAX_BYTES, RATE_LIMITED, textBlocks, type Words
 export const FIRECRAWL_MCP_URL = "https://mcp.firecrawl.dev/v2/mcp";
 export const FIRECRAWL_SEARCH_TOOL = "firecrawl_search";
 export const FIRECRAWL_SCRAPE_TOOL = "firecrawl_scrape";
-/** The most one call to Firecrawl takes: half a search's one deadline (search.ts KEYLESS_SEARCH_MS). */
+/** The most one call to Firecrawl takes: half a search's one deadline (search.ts SEARCH_MS). */
 export const FIRECRAWL_MS = 30_000;
 /** Firecrawl's keyless refusal codes, by what the run's breaker makes of each; of the quotas, those of the host's whole
  *  keyless allowance (KEY_QUOTA_CODES) hold both tools, the one tool's (KEYLESS_TOOL_NOT_AVAILABLE) its tool alone. */

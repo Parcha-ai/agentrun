@@ -271,18 +271,25 @@ export function createWeb(config: WebConfig): Web {
         const at = now();
         if (hold.provider !== provider || hold.tool !== tool || !(hold.until > at)) continue;
         const limit: Limit = hold.until === Number.POSITIVE_INFINITY ? { kind: hold.kind } : { kind: hold.kind, retryAfter: (hold.until - at) / 1_000 };
-        breaker.read({ answer: { error: "held" }, limit });
+        breaker.trip(limit);
       }
     }
     if (!config.onHold) return breaker;
     const onHold = config.onHold;
+    const told = () => {
+      const holding = breaker.holding();
+      if (holding) onHold({ provider, tool, ...holding });
+    };
     return {
       ...breaker,
       read(searched) {
         const answer = breaker.read(searched);
-        const holding = searched.limit ? breaker.holding() : undefined;
-        if (holding) onHold({ provider, tool, ...holding });
+        if (searched.limit) told();
         return answer;
+      },
+      trip(limit, failure) {
+        breaker.trip(limit, failure);
+        told();
       },
     };
   };

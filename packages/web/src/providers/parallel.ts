@@ -150,7 +150,7 @@ export async function parallelSearched(args: Record<string, unknown>, parallel: 
     return answer({ provider: "parallel", objective, queries, results: hits.slice(0, n) });
   } catch (error) {
     if (error instanceof PaidRefused) return searchFailed(failed("refused", "CAP_REFUSED", error.message));
-    return searchFailed(thrownFailure(error, { who: "Parallel", what: "search", signal, timeout: "Parallel's search did not answer within 60 s", failedWith: (said) => `Parallel's search failed: ${said}` }));
+    return searchFailed(thrownFailure(error, { who: "Parallel", what: "search", signal, timeout: `Parallel's search did not answer within ${PARALLEL_TIMEOUT_MS / 1000} s`, ranOut: "Parallel's search did not answer before the search's time ran out", failedWith: (said) => `Parallel's search failed: ${said}` }));
   }
 }
 

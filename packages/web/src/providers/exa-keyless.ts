@@ -112,7 +112,7 @@ async function searchTyped(ask: SearchAsk, { send, signal, pause = sleep, words 
     await pause(retryPause(first.retryAfterS), deadline);
     return await once();
   } catch (error) {
-    return thrownFailure(error, { who: "Exa", what: "search", signal, timeout: "Exa's search did not answer within 60 s", stopped: "the search was stopped", failedWith: (said) => `Exa's search failed: ${said}` });
+    return thrownFailure(error, { who: "Exa", what: "search", signal, timeout: `Exa's search did not answer within ${TIMEOUT_MS / 1000} s`, ranOut: "Exa's search did not answer before the search's time ran out", stopped: "the search was stopped", failedWith: (said) => `Exa's search failed: ${said}` });
   } finally {
     await own?.close().catch(() => undefined);
   }
