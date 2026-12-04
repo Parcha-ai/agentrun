@@ -177,6 +177,18 @@ test("an end whose census runs out of time leaves it going: the retry takes its 
   assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
 });
 
+test("the retry has its own bound, longer than the end's wait: a count still going past twice censusMs is written", { timeout: 30_000 }, async (t) => {
+  const run = await mode2Run(t);
+  // The listing alone takes four times the end's wait: the end gives up at 300 ms, and the retry is still within its own.
+  run.gate.delayMs = 1_200;
+  const events = await endRun(t, run, { censusMs: 300, done: (events) => events.some((event) => (event.type === "census" && event.retry) || event.type === "census-retry-failed") });
+  assert.equal(events.find((event) => event.type === "census-failed").cause, "timeout");
+  assert.equal(events.find((event) => event.type === "census-retry-failed"), undefined, "the retry did not run out of time");
+  const retried = events.find((event) => event.type === "census" && event.retry);
+  assert.ok(retried, JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
+  assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
+});
+
 test("a census made at the end says ms, files, bytes and capped=0 on its line, and no retry", { timeout: 30_000 }, async (t) => {
   const run = await mode2Run(t);
   const events = await endRun(t, run, { censusMs: 5_000, done: (events) => events.some((event) => event.type === "ended" || event.type === "census") });

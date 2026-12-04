@@ -100,24 +100,27 @@ function byteRanges(text: string, spans: readonly Span[]): [number, number][] {
   return out;
 }
 
+/** How many of a run's files one census reads at once: 8. On a run's Archil disk each read is one HTTP request, so a
+ *  census that reads one file at a time is bound by the requests' latency, not their bytes. At most this many reads'
+ *  bytes are held at once, each at most RUN_FILE_CUT_MAX. */
+export const CENSUS_READS_AT_ONCE = 8;
+
 /** The census of the run's files in `workspace` for `values` (the handed secrets, as the cut lists them): each file a
  *  cut read would answer (text by its type, UTF-8 with no NUL, at most RUN_FILE_CUT_MAX bytes; a byte order mark kept as
  *  a character, as the cut read keeps it, so each byte range falls where the text's cut does) counted with where
  *  redactSecrets would cut the values in it (heldSpans), up to CENSUS_FILES_MAX files and CENSUS_BYTES_MAX bytes, each
  *  keyed by its path's MAC and holding its bytes' MAC under `sealKey` (pathMac, fileMac), within the entry limits (bounded). A file a cut read refuses (415, 413)
- *  is left out: it is refused after the end too. */
-export async function censusOf(workspace: Workspace, values: readonly string[], sealKey: Buffer, tally: CensusTally = newTally()): Promise<Census> {
+ *  is left out: it is refused after the end too. Which files are read, and the caps, are settled from the listing in its
+ *  order; they are then read `reads` at once (default CENSUS_READS_AT_ONCE) and counted in the listing's order, so the
+ *  census is the one a read of one file at a time makes. */
+export async function censusOf(workspace: Workspace, values: readonly string[], sealKey: Buffer, tally: CensusTally = newTally(), { reads = CENSUS_READS_AT_ONCE }: { reads?: number } = {}): Promise<Census> {
   const { files, deep } = await listFiles(workspace, CENSUS_FILES_MAX, { owned: (name) => name === RECORDINGS });
   let partial = deep || files.length > CENSUS_FILES_MAX;
   if (partial) tally.capped = true;
+  // The files to read, in the listing's order, by what the listing says of each.
+  const toRead: (typeof files)[number][] = [];
   let read = 0;
-  const counted: [string, CensusFile][] = [];
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   for (const file of files.slice(0, CENSUS_FILES_MAX)) {
-    // A turn of the event loop before each file: a read that answers at once (a cached or in-memory workspace) yields
-    // only to promises, and the count's CPU (its decode, cut and MACs, up to CENSUS_BYTES_MAX) would hold every timer
-    // (the claim's renew, the runner's ticks) until it ends.
-    await new Promise<void>((resolve) => setImmediate(resolve));
     if (!cutsAsText(typeOf(file.path))) continue;
     if (file.size_bytes > RUN_FILE_CUT_MAX) {
       tally.capped = true;
@@ -133,27 +136,42 @@ export async function censusOf(workspace: Workspace, values: readonly string[], 
       break;
     }
     read += file.size_bytes;
-    let bytes: Uint8Array;
-    try {
-      bytes = file.size_bytes === 0 ? new Uint8Array(0) : await workspace.read(file.path, { offset: 0, length: file.size_bytes });
-    } catch {
-      partial = true;
-      continue;
-    }
-    // The tally says what was read, not what was asked for: a stalled or failed read adds nothing.
-    tally.files += 1;
-    tally.bytes += bytes.length;
-    let text: string;
-    try {
-      text = decoder.decode(bytes);
-    } catch {
-      continue;
-    }
-    if (text.includes("\u0000")) continue;
-    const spans = heldSpans(text, values);
-    counted.push([pathMac(sealKey, file.path), { mac: fileMac(sealKey, bytes), cut: spans === "whole" || spans.length > CENSUS_RANGES_MAX ? "whole" : byteRanges(text, spans) }]);
+    toRead.push(file);
   }
-  return bounded(counted, partial);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  /** Each file's entry at its place in toRead, or none (a read that failed, text that isn't). */
+  const entries: ([string, CensusFile] | undefined)[] = new Array(toRead.length);
+  let next = 0;
+  const reader = async (): Promise<void> => {
+    for (let at = next++; at < toRead.length; at = next++) {
+      const file = toRead[at];
+      // A turn of the event loop before each file: a read that answers at once (a cached or in-memory workspace) yields
+      // only to promises, and the count's CPU (its decode, cut and MACs, up to CENSUS_BYTES_MAX) would hold every timer
+      // (the claim's renew, the runner's ticks) until it ends.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      let bytes: Uint8Array;
+      try {
+        bytes = file.size_bytes === 0 ? new Uint8Array(0) : await workspace.read(file.path, { offset: 0, length: file.size_bytes });
+      } catch {
+        partial = true;
+        continue;
+      }
+      // The tally says what was read, not what was asked for: a stalled or failed read adds nothing.
+      tally.files += 1;
+      tally.bytes += bytes.length;
+      let text: string;
+      try {
+        text = decoder.decode(bytes);
+      } catch {
+        continue;
+      }
+      if (text.includes("\u0000")) continue;
+      const spans = heldSpans(text, values);
+      entries[at] = [pathMac(sealKey, file.path), { mac: fileMac(sealKey, bytes), cut: spans === "whole" || spans.length > CENSUS_RANGES_MAX ? "whole" : byteRanges(text, spans) }];
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(reads, toRead.length)) }, reader));
+  return bounded(entries.filter((entry): entry is [string, CensusFile] => entry !== undefined), partial);
 }
 
 /** What a run's census (its launch's census JSON text) says of file `path`, whose bytes are `bytes` and text `text`: the
