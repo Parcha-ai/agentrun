@@ -452,8 +452,9 @@ function cellRunning(input: readonly unknown[]): boolean {
 
 /** Whether an input item is the model's own words: its reasoning, or a message of its role (`assistant`). */
 const isModelItem = (item: unknown): boolean => isPlain(item) && (item.type === "reasoning" || ((item.type === "message" || item.type === undefined) && item.role === "assistant"));
-/** Whether an input item is no turn of the conversation to a chat provider: a developer or system message (a gateway
- *  makes it the system instruction) or the code-mode carrier (a gateway makes it tools). */
+/** Whether an input item may be no turn of the conversation to a chat provider: a developer or system message (a gateway
+ *  may lift it out as the system instruction, or send it as a user turn: read past either way, so the model's turn is
+ *  never left last) or the code-mode carrier (a gateway makes it tools). */
 const isTurnless = (item: unknown): boolean => isPlain(item) && (item.type === "additional_tools" || ((item.type === "message" || item.type === undefined) && (item.role === "developer" || item.role === "system")));
 
 /** `input` less the model's own items at its end (read past turnless items, which stay). Codex keeps each item of an

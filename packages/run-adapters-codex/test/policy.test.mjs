@@ -346,7 +346,7 @@ test("a request sent again after a cut answer reaches the provider ending on the
   for (const f of forwarded) assert.deepEqual(f.body.input, head, 'the cut answer is dropped; everything before it goes as sent');
 });
 
-test('a developer message after a cut answer stays and the cut answer still goes, as a gateway makes that message the system instruction; an input of the model alone is left as it is', () => {
+test('a developer message after a cut answer stays and the cut answer still goes, as a gateway may lift that message out of the conversation; an input of the model alone is left as it is', () => {
   const developer = { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Context.' }] };
   const head = [...RECORDED_REQUEST.input, userTurn];
   assert.deepEqual(withoutCutAnswer([...head, cutReasoning, developer, cutMessage]), [...head, developer]);
