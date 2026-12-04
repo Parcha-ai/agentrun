@@ -1547,12 +1547,14 @@ export class HostedProvider implements ComputerProvider {
 			const held = this.#dialing ? undefined : this.#keep(ref, { ...opened.value, hello: inside.hello ?? opened.value.hello }, spec.mount?.kind === "archil", opened.ended);
 			kept = held !== undefined;
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
-			// rest of create and the caller's first call, never under create's signal; its lease closes once they end.
+			// rest of create and the caller's first call, never under create's signal; its lease closes once they end. On a
+			// lease the caller shares, its answer can wait behind the caller's traffic past its bound: one it never had is
+			// tried once more on a bridge of its own (#probeAlone) before the tripwire reads anything of it.
 			if (network === "none") {
 				const connection = held?.lease() ?? opened.value;
 				wire = this.#probe(connection, ref.name).then(async (read) => {
 					await connection.close().catch(() => undefined);
-					return read;
+					return held !== undefined && !read.ok && read.unanswered ? this.#probeAlone(ref, read) : read;
 				});
 				this.#wires.set(ref.id, wire);
 			}
@@ -1844,14 +1846,31 @@ export class HostedProvider implements ComputerProvider {
 		return ok({ drift, probe: probe.value });
 	}
 
-	/** `computerd probe` through the daemon, so it runs as the computer's own user: to targets, the configured ones by default. */
-	async #probe(connection: ComputerConnection, name: string, signal?: AbortSignal, targets: readonly string[] = this.#probeTargets): Promise<Result<ProbeReport>> {
+	/**
+	 * Network none's tripwire probe once more, on a bridge into ref of its own, after first found no answer on create's
+	 * connection, shared with the caller (a stream backed up behind a big answer looks so); the bridge is closed once it
+	 * ends. Its answer is the tripwire's, whatever it is; neither answering, or a bridge that does not open, says both.
+	 */
+	async #probeAlone(ref: ComputerRef, first: { error: ComputerError }): Promise<Result<ProbeReport>> {
+		const opened = await this.#open(ref);
+		if (!opened.ok) return this.#fail("timeout", `${first.error.message} on create's connection, and a bridge of its own did not open: ${opened.error.message}`);
+		const again = await this.#probe(opened.value, ref.name);
+		await opened.value.close().catch(() => undefined);
+		return !again.ok && again.unanswered ? this.#fail("timeout", `${first.error.message} on create's connection, nor on a bridge of its own`) : again;
+	}
+
+	/**
+	 * `computerd probe` through the daemon, so it runs as the computer's own user: to targets, the configured ones by
+	 * default. unanswered: no answer came within probeMs and the call's slack (the daemon's own answer of a probe out of
+	 * time is timedOut, never this).
+	 */
+	async #probe(connection: ComputerConnection, name: string, signal?: AbortSignal, targets: readonly string[] = this.#probeTargets): Promise<Result<ProbeReport> & { unanswered?: true }> {
 		const { probeMs } = this.#timeouts;
 		const argv = [DAEMON_IN_COMPUTER, "probe", ...targets.flatMap((target) => ["--connect", target])];
 		const ran = await connection.client.call("exec.run", { argv, timeoutMs: probeMs }, { signal: bounded(probeMs + CALL_SLACK_MS, signal) });
 		if (!ran.ok) {
 			if (signal?.aborted) return this.#fail("aborted", `the probe in ${name} was aborted`);
-			if (ran.error.code === "aborted") return this.#fail("timeout", `the probe in ${name} did not answer within ${seconds(probeMs)}`);
+			if (ran.error.code === "aborted") return { ...this.#fail("timeout", `the probe in ${name} did not answer within ${seconds(probeMs)}`), unanswered: true };
 			return this.#fail(ran.error.code, `the probe in ${name} failed: ${ran.error.message}`);
 		}
 		const { exitCode, stdout, stderr, timedOut } = ran.value;
