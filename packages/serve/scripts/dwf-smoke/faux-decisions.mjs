@@ -25,7 +25,8 @@ export default async function fakeDecisions(url, init = {}) {
   const at = new URL(String(url));
   if (!at.host.includes("parallel")) {
     process.env.AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS ??= process.env.AGENTRUN_SMOKE_DECISION_MS ?? "1500";
-    process.env.AGENTRUN_FAUX_SYSTEM_ONE_CALLS ??= process.env.AGENTRUN_SMOKE_DECISION_CALLS;
+    // Only a file named: assigned undefined, process.env would hold the word, and the log would go to a file of that name.
+    if (process.env.AGENTRUN_SMOKE_DECISION_CALLS) process.env.AGENTRUN_FAUX_SYSTEM_ONE_CALLS ??= process.env.AGENTRUN_SMOKE_DECISION_CALLS;
     return fauxSystemOne(url, init);
   }
   const body = JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body));
