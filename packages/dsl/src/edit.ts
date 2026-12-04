@@ -58,6 +58,13 @@
 //   - rename refuses a name another node's label or key holds, or that a reference, an input or a code source in
 //     scope already uses. It also refuses to rename a key another node in scope or the input also writes, since it
 //     can't tell whose readers are whose.
+// - renameKey renames the key a node writes: its `as` when it has one (any kind, a map's and a decision node's
+//   included), else its label when that is the key, where it gives the document rename gives. The references in scope
+//   follow it as they follow rename, `<key>$answers` and `<key>$verify` included, and so do the reads a node makes of
+//   its own `as`: a route's branches (the route writes its choice before they run) and a verifier's state. It takes
+//   a name of letters, digits and "_", refuses names and keys as rename does, and refuses a node that writes no key of
+//   its own (a chain, parallel, loop, escalate, report or artifact, or a code node with no `as`, whose keys are its
+//   code's). A map's `failedAs` is not renamed with its `as`.
 
 import { workflowGraph } from "./graph.js";
 import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
@@ -527,6 +534,9 @@ const renamePath = (path: string, rename: Rename, prefixed: boolean): string => 
   const next = rename(head);
   return next === head ? path : prefix + [next, ...tail].join(".");
 };
+/** A rewrite of `key` to `name` in a path's head, its engine-owned `<key>$...` keys included. */
+const renameHead = (key: string, name: string): Rename => (head) => head === key ? name : head.startsWith(`${key}$`) ? name + head.slice(key.length) : head;
+
 /** A value with each `{placeholder}` in its strings rewritten, the same value when none changes. */
 const renamePlaceholders = (value: unknown, rename: Rename): unknown => {
   if (typeof value === "string") {
@@ -757,7 +767,7 @@ export function duplicate(doc: WorkflowDocument, path: string): EditResult {
   for (const [scope, keys] of renamed) for (const [old, name] of keys) {
     const at = entriesOf(copy);
     const writers = at.filter((entry) => entry.scope === scope && keysWritten(entry.node).includes(name));
-    copy = carry(scratch, copy, at, writers, (head) => head === old ? name : head.startsWith(`${old}$`) ? name + head.slice(old.length) : head, old, "/root", name).doc;
+    copy = carry(scratch, copy, at, writers, renameHead(old, name), old, "/root", name).doc;
   }
   const draft = new Draft();
   const target = slotAt(before, entries, source.parentPath, source.slot);
@@ -909,6 +919,14 @@ export function setField(doc: WorkflowDocument, path: string, field: string, val
   return finish(draft, before, draft.update(before, [...entry.keys, field], () => value === undefined ? DELETE : clone(value)));
 }
 
+/** Refuse a key another node of the scope or the scope's input also writes: a rename cannot tell whose readers are whose. */
+const checkUnshared = (doc: Json, entries: Entry[], entry: Entry, key: string): void => {
+  const others = entries.filter((other) => other !== entry && other.scope === entry.scope && keysWritten(other.node).includes(key));
+  if (others.length || inputKeys(doc, entries, entry.scope).has(key)) {
+    throw new EditError("NAME_SHARED", entry.path, `"${key}" is also written by ${others.length ? others.map((other) => other.path).join(", ") : "the workflow's input"}; a rename cannot tell whose readers are whose`, others.map((other) => other.path));
+  }
+};
+
 /** Rename the label of the node at `path`. When the label is the key the node writes (an agent, decide or extract with
  *  no `as`), every reference in scope follows it, and the code and shell sources in scope that mention the old key are
  *  listed in `mentions`, unchanged. */
@@ -929,10 +947,32 @@ export function rename(doc: WorkflowDocument, path: string, name: string): Renam
   if (!keyed) return { ...finish(draft, before, relabel()), mentions: [] };
   const key = node.label as string;
   if (namesUsed(before, entries, entry.scope).has(name)) throw new EditError("NAME_TAKEN", path, `"${name}" is already a key, a reference, an input or a word of code in this workflow`);
-  const others = entries.filter((other) => other !== entry && other.scope === entry.scope && keysWritten(other.node).includes(key));
-  if (others.length || inputKeys(before, entries, entry.scope).has(key)) {
-    throw new EditError("NAME_SHARED", path, `"${key}" is also written by ${others.length ? others.map((other) => other.path).join(", ") : "the workflow's input"}; rename cannot tell whose readers are whose`, others.map((other) => other.path));
+  checkUnshared(before, entries, entry, key);
+  const carried = carry(draft, relabel(), entries, [entry], renameHead(key, name), key);
+  return { ...finish(draft, before, carried.doc), mentions: carried.mentions };
+}
+
+/** Rename the state key the node at `path` writes: its `as` when it has one, else its label when the label is the key
+ *  (an agent, decide or extract with no `as`, where this is `rename`). Every reference in scope follows it, `<key>$answers`
+ *  and `<key>$verify` included, and the code and shell sources in scope that mention the old key are listed in
+ *  `mentions`, unchanged. */
+export function renameKey(doc: WorkflowDocument, path: string, name: string): RenameResult {
+  const before = documentOf(doc);
+  const entries = entriesOf(before);
+  const entry = find(entries, path);
+  const node = entry.node;
+  if (typeof node.as !== "string") {
+    if (labelIsKey(node) && typeof node.label === "string") return rename(before, path, name);
+    throw new EditError("FIELD_INVALID", path, `a ${String(node.node)} node ${node.as === undefined ? "with no as " : ""}writes no key of its own to rename`);
   }
-  const carried = carry(draft, relabel(), entries, [entry], (head) => head === key ? name : head.startsWith(`${key}$`) ? name + head.slice(key.length) : head, key);
+  if (typeof name !== "string" || !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `a state key takes letters, digits and "_" only: ${JSON.stringify(name)}`);
+  const draft = new Draft();
+  const key = node.as;
+  if (name === key) return { ...finish(draft, before, before), mentions: [] };
+  const holder = entries.find((other) => other.node.label === name);
+  if (holder) throw new EditError("NAME_TAKEN", path, `${holder.path} is labelled "${name}"`, [holder.path]);
+  if (namesUsed(before, entries, entry.scope).has(name)) throw new EditError("NAME_TAKEN", path, `"${name}" is already a key, a reference, an input or a word of code in this workflow`);
+  checkUnshared(before, entries, entry, key);
+  const carried = carry(draft, draft.update(before, [...entry.keys, "as"], () => name), entries, [entry], renameHead(key, name), key, undefined, key);
   return { ...finish(draft, before, carried.doc), mentions: carried.mentions };
 }

@@ -13,7 +13,7 @@ import { NODE_FIELDS, validateWorkflow } from '@parcha/agentrun-dsl';
 import { workflowGraph } from '@parcha/agentrun-dsl/graph';
 import {
   EDIT_ERROR_CODES, EditError, addBranch, duplicate, editableFields, insert, locate, move, remove, removeBranch, rename,
-  renameBranch, requiredFields, setField, unwrap, wrap,
+  renameBranch, renameKey, requiredFields, setField, unwrap, wrap,
 } from '@parcha/agentrun-dsl/edit';
 
 const here = (path) => new URL(path, import.meta.url);
@@ -523,6 +523,71 @@ test('rename refuses a name that is taken, a key another node or the input also 
   assert.equal(json(rename(keyed, '/root/steps/0', 'draft').doc), json(keyed), 'its own name is no change');
 });
 
+test('renameKey renames a map\'s as and every read of it after the map; the label stays', () => {
+  const doc = deepFreeze({ ...keyed, root: { ...keyed.root, steps: [...keyed.root.steps.slice(0, 4), { node: 'judge', label: 'count', state: { rows: '{outs}', first: 'First: {outs.0.summary}' }, out: 'Verdict', as: 'counted' }, keyed.root.steps[4]] } });
+  const renamed = renameKey(doc, '/root/steps/3', 'rows');
+  checkResult(doc, renamed, 'renameKey map');
+  assert.deepEqual([at(renamed.doc, '/root/steps/3').label, at(renamed.doc, '/root/steps/3').as], ['each', 'rows']);
+  assert.deepEqual(at(renamed.doc, '/root/steps/4').state, { rows: '{rows}', first: 'First: {rows.0.summary}' });
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/3', '/root/steps/4']);
+  assert.deepEqual(renamed.mentions, []);
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+});
+
+/** A judge whose verdict is read after it: by a judge, inside a later map's body, and as a child workflow's input. */
+const judged = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+  keyed.root.steps[0],
+  { node: 'judge', label: 'check', state: { text: '{draft.summary}' }, out: 'Verdict', as: 'verdict' },
+  { node: 'judge', label: 'again', state: { valid: '{verdict.valid}', answers: '{verdict$answers}' }, out: 'Verdict', as: 'again', requires: ['verdict.valid'] },
+  { node: 'map', label: 'each', itemsPath: 'items', as: 'outs', body: { node: 'judge', label: 'per', state: { item: '{item}', valid: '{verdict.valid}' }, out: 'Verdict', as: 'per' } },
+  { node: 'workflow', label: 'sub', as: 'sub', out: 'Any', input: { verdict: '{verdict}' }, workflow: {
+    v: 2, name: 'child', schemas: { Any: { type: 'object' }, ChildIn: { type: 'object', required: ['verdict'], properties: { verdict: { type: 'object' } } }, Verdict: keyed.schemas.Verdict },
+    input: { schemaId: 'ChildIn' }, output: { schemaId: 'Any', path: 'inner' },
+    root: { node: 'judge', label: 'inner', state: { seen: '{verdict}' }, out: 'Verdict', as: 'inner' } } },
+  { node: 'code', label: 'tally', code: 's => ({ n: s.verdict.valid ? 1 : 0 })' },
+] } });
+
+test('renameKey renames a judge\'s as, read after it, in a later map\'s body and as a child\'s input, never inside the child', () => {
+  assert.deepEqual(validate(judged).issues ?? [], []);
+  const renamed = renameKey(judged, '/root/steps/1', 'checked');
+  checkResult(judged, renamed, 'renameKey judge');
+  const steps = renamed.doc.root.steps;
+  assert.deepEqual([steps[1].label, steps[1].as], ['check', 'checked']);
+  assert.deepEqual(steps[2].state, { valid: '{checked.valid}', answers: '{checked$answers}' });
+  assert.deepEqual(steps[2].requires, ['checked.valid']);
+  assert.deepEqual(steps[3].body.state, { item: '{item}', valid: '{checked.valid}' });
+  assert.deepEqual(steps[4].input, { verdict: '{checked}' }, 'the child\'s input key is the child\'s own; its value reads the parent');
+  assert.deepEqual(steps[4].workflow.root, judged.root.steps[4].workflow.root, 'the child reads its own verdict');
+  assert.deepEqual(renamed.mentions, ['/root/steps/5']);
+  assert.equal(steps[5], judged.root.steps[5], 'code is never rewritten');
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/1', '/root/steps/2', '/root/steps/3/body', '/root/steps/4']);
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+});
+
+test('renameKey on a label that is the key gives the document rename gives', () => {
+  for (const [doc, path] of [[keyed, '/root/steps/0'], [keyed, '/root/steps/3/body/steps/0']]) {
+    const [byLabel, byKey] = [rename(doc, path, 'note'), renameKey(doc, path, 'note')];
+    assert.equal(json(byKey.doc), json(byLabel.doc), path);
+    assert.deepEqual([byKey.mentions, byKey.changed, [...byKey.moved]], [byLabel.mentions, byLabel.changed, [...byLabel.moved]], path);
+  }
+});
+
+test('renameKey refuses a node that writes no key of its own, a taken name, a shared key and a name that is no key', () => {
+  refuses(() => renameKey(judged, '/root', 'x'), 'FIELD_INVALID', '/root');
+  refuses(() => renameKey(judged, '/root/steps/5', 'x'), 'FIELD_INVALID', '/root/steps/5');
+  refuses(() => renameKey(allKinds, '/root/steps/12', 'x'), 'FIELD_INVALID');
+  refuses(() => renameKey(judged, '/root/steps/1', 'again'), 'NAME_TAKEN', '/root/steps/1');
+  refuses(() => renameKey(judged, '/root/steps/1', 'draft'), 'NAME_TAKEN');
+  refuses(() => renameKey(judged, '/root/steps/1', 'topic'), 'NAME_TAKEN');
+  refuses(() => renameKey(judged, '/root/steps/1', 'n'), 'NAME_TAKEN');
+  refuses(() => renameKey(judged, '/root/steps/1', 'a.b'), 'NAME_INVALID');
+  refuses(() => renameKey(judged, '/root/steps/1', 'a$b'), 'NAME_INVALID');
+  refuses(() => renameKey(judged, '/root/steps/1', ''), 'NAME_INVALID');
+  const twice = { ...judged, root: { ...judged.root, steps: [...judged.root.steps, { node: 'judge', label: 'last', state: { t: '{topic}' }, out: 'Verdict', as: 'verdict' }] } };
+  refuses(() => renameKey(twice, '/root/steps/1', 'checked'), 'NAME_SHARED', '/root/steps/1');
+  assert.equal(json(renameKey(judged, '/root/steps/1', 'verdict').doc), json(judged), 'its own key is no change');
+});
+
 // ---- the corpus sweep --------------------------------------------------------------------------------------------------
 
 /** Every operation the sweep runs at one node, each a thunk. */
@@ -544,6 +609,7 @@ function operations(doc, node, siblings) {
     ['unwrap', () => unwrap(doc, node.path, target.node === 'route' ? Object.keys(target.branches)[0] : undefined)],
   ];
   if (target.node !== 'chain') ops.push(['rename', () => rename(doc, node.path, `renamed_${siblings}`)]);
+  if (typeof target.as === 'string' || (['agent', 'decide', 'extract'].includes(target.node) && target.as === undefined)) ops.push(['renameKey', () => renameKey(doc, node.path, `rekeyed_${siblings}`)]);
   if (target.node === 'parallel') ops.push(['addBranch', () => addBranch(doc, node.path, code('probe', '({ probe: 1 })'))], ['removeBranch', () => removeBranch(doc, node.path, 0)]);
   if (target.node === 'route') {
     const first = Object.keys(target.branches)[0];
@@ -566,7 +632,7 @@ const MAY = {
   insert: { add: 'any', remove: false }, 'move to first': { add: 'chain', remove: false }, 'move into a body': { add: 'chain', remove: false },
   'wrap map': { add: 'any', remove: false }, 'wrap loop': { add: 'any', remove: false }, 'wrap route': { add: 'any', remove: false },
   'wrap chain': { add: 'any', remove: false }, 'wrap parallel': { add: 'any', remove: false }, unwrap: { add: 'chain', remove: true },
-  rename: { add: 'none', remove: false }, addBranch: { add: 'any', remove: false }, removeBranch: { add: 'none', remove: true }, renameBranch: { add: 'none', remove: false },
+  rename: { add: 'none', remove: false }, renameKey: { add: 'none', remove: false }, addBranch: { add: 'any', remove: false }, removeBranch: { add: 'none', remove: true }, renameBranch: { add: 'none', remove: false },
 };
 
 test('every operation on every node of the corpus keeps the structure, the untouched paths and bytes, and leaves only its own issues, or refuses with an EditError', () => {
@@ -587,7 +653,7 @@ test('every operation on every node of the corpus keeps the structure, the untou
           count(`${op}:refused`);
           continue;
         }
-        checkResult(doc, result, what, { outputMayChange: op === 'rename' });
+        checkResult(doc, result, what, { outputMayChange: op === 'rename' || op === 'renameKey' });
         if (!MAY[op].remove) assert.deepEqual(result.removed, [], `${what}: removes nothing`);
         if (MAY[op].add === 'none') assert.deepEqual(result.added, [], `${what}: adds nothing`);
         if (MAY[op].add === 'chain') for (const path of result.added) assert.equal(at(result.doc, path).node, 'chain', `${what}: adds only a chain (${path})`);
@@ -600,7 +666,7 @@ test('every operation on every node of the corpus keeps the structure, the untou
     });
   }
   assert.deepEqual([...kinds].sort(), [...KINDS].sort(), 'the corpus holds every node kind');
-  for (const op of ['remove', 'duplicate', 'setField', 'insert', 'move to first', 'move into a body', 'wrap map', 'wrap loop', 'wrap route', 'wrap chain', 'wrap parallel', 'unwrap', 'rename', 'addBranch', 'removeBranch', 'renameBranch']) {
+  for (const op of ['remove', 'duplicate', 'setField', 'insert', 'move to first', 'move into a body', 'wrap map', 'wrap loop', 'wrap route', 'wrap chain', 'wrap parallel', 'unwrap', 'rename', 'renameKey', 'addBranch', 'removeBranch', 'renameBranch']) {
     assert.ok((tally.get(`${op}:done`) ?? 0) > 0, `${op} succeeds somewhere: ${JSON.stringify(Object.fromEntries(tally))}`);
   }
 });
