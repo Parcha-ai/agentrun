@@ -47,6 +47,8 @@ test('Responses: a request that appends to the earlier one is expected to read i
  *  at, a sender, and the clock. */
 async function proxied(t, { usage = { input: 4, output: 10, cacheRead: 600, cacheWrite: 296 }, cachedAfter = messagesCachedAfter } = {}) {
   const asked = [];
+  /** What the host's note (the wrap-up's) was asked with, for each request that could take it. */
+  const notes = [];
   const clock = { now: Date.parse('2026-12-04T03:00:00Z') };
   const policy = {
     id: 'messages',
@@ -58,12 +60,13 @@ async function proxied(t, { usage = { input: 4, output: 10, cacheRead: 600, cach
     usageOf: () => usage,
     inputAfter: messagesInputAfter,
     ...(cachedAfter ? { cachedAfter } : {}),
+    addNote: (body, note) => ({ ...body, messages: [...body.messages, { role: 'user', content: note }] }),
   };
-  const hooks = { beforeRequest: async (r) => void asked.push(r), afterRequest: async () => {} };
+  const hooks = { beforeRequest: async (r) => void asked.push(r), afterRequest: async () => {}, note: (_model, request) => void notes.push(request) };
   const p = await startModelProxy({ policy, model: 'claude-main', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, now: () => clock.now, fetch: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }) }, KEY);
   t.after(() => p.close());
   const send = async (body) => (await fetch(new URL('/v1/messages', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify(body) })).text();
-  return { asked, send, clock };
+  return { asked, notes, send, clock };
 }
 
 test("the proxy hands the host a session's next request's expected cache, within CACHE_WARM_MS of the earlier answer, and leaves its bound as it was", async (t) => {
@@ -93,4 +96,20 @@ test('a policy with no cachedAfter, or a figure that is no count, hands the host
   await most.send(first);
   await most.send(second);
   assert.equal(most.asked[1].inputTokensCached, most.asked[1].inputTokensMax, 'never more than its bound');
+});
+
+test("the wrap-up's note is asked with the expected cache the request's admission reads, and when that cache goes cold", async (t) => {
+  const { asked, notes, send, clock } = await proxied(t);
+  await send(first);
+  clock.now += 60_000;
+  const sentAt = Date.now();
+  await send(second);
+  assert.equal(notes[1].inputTokensCached, 896, 'the note prices the request as its admission does');
+  assert.equal(notes[1].inputTokensMax, asked[1].inputTokensMax);
+  // Cold CACHE_WARM_MS after the earlier answer (60 s ago on the proxy's clock), in ms since the epoch: what a host
+  // that waits before it admits the request reads against its own clock.
+  const left = asked[1].inputTokensCachedUntil - sentAt;
+  assert.ok(left > CACHE_WARM_MS - 60_000 - 5_000 && left <= CACHE_WARM_MS - 60_000 + 5_000, `cold in ${left} ms`);
+  assert.equal(notes[1].inputTokensCachedUntil, asked[1].inputTokensCachedUntil);
+  assert.equal(asked[0].inputTokensCachedUntil, undefined, 'no cache expected: no expiry');
 });

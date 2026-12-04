@@ -194,6 +194,9 @@ export interface ModelRequest {
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the model proxy's
    *  `cachedAfter`): an expectation, never a bound. Absent: none expected. */
   inputTokensCached?: number;
+  /** When that cache is no longer expected warm, in ms since the epoch (the earlier answer's read and CACHE_WARM_MS): a
+   *  host that admits the request later (a wait for room) prices it uncached from then. Absent: no expiry. */
+  inputTokensCachedUntil?: number;
   /** The most output tokens the request asks for, when its body says (the proxy's policy reads it). */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
@@ -333,7 +336,7 @@ export interface ModelPort {
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by. */
-export type NoteRequest = { inputTokensMax?: number; outputTokensAsked?: number; outputTokensLeast?: number };
+export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */

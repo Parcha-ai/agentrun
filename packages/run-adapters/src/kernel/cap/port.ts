@@ -91,12 +91,14 @@ const unpriced = (id: string): CapModel => ({ id, api: "unknown", price: null, o
 
 /** What prices a model request: its model and route, its input bound, the output it asks and needs at least, its fee,
  *  and whether it is a side call. */
-export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "inputTokensCached" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
+export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route" | "inputTokensMax" | "inputTokensCached" | "inputTokensCachedUntil" | "outputTokensAsked" | "outputTokensLeast" | "feeUsd" | "side">;
 
 /** `request` as the rule prices it: the one place a request's model is chosen for it (a CLI's request names its model as
  *  its provider does, openai/gpt-6.1-sol for gpt-6.1-sol), so its admission, the wrap-up's note and what the run keeps
  *  back to answer (requestFigures) price it alike: its whole input bound uncached, or on a run that prices "expected"
- *  (`capPricing`) the part its provider is expected to read from its cache at the cache-read rate. */
+ *  (`capPricing`) the part its provider is expected to read from its cache at the cache-read rate, until that cache goes
+ *  cold (`inputTokensCachedUntil`): runBooking asks again for a request that waits for room, and one that waited past it
+ *  is priced uncached. */
 export function capRequestOf(id: string, request: PricedRequest, options: Pick<BeforeRequestOptions, "modelOf" | "capPricing">): ModelCapRequest {
   const model = options.modelOf(request.model, request.route) ?? unpriced(request.model);
   return {
@@ -104,7 +106,7 @@ export function capRequestOf(id: string, request: PricedRequest, options: Pick<B
     id,
     model,
     inputTokens: request.inputTokensMax,
-    ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 ? { cachedInputTokens: request.inputTokensCached } : {}),
+    ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 && !(isFigure(request.inputTokensCachedUntil) && Date.now() >= request.inputTokensCachedUntil) ? { cachedInputTokens: request.inputTokensCached } : {}),
     ...(request.outputTokensAsked === undefined ? {} : { outputAsked: request.outputTokensAsked }),
     ...(request.outputTokensLeast === undefined ? {} : { outputTokensLeast: request.outputTokensLeast }),
     ...(isFigure(request.feeUsd) && request.feeUsd > 0 ? { feeUsd: request.feeUsd } : {}),

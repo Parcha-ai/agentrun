@@ -624,6 +624,9 @@ export interface ProxyRequest {
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the policy's `cachedAfter`), never
    *  more than it: an expectation, never a bound. Absent: none expected. */
   inputTokensCached?: number;
+  /** When that cache is no longer expected warm, in ms since the epoch: CACHE_WARM_MS after the earlier answer was read,
+   *  told on the wall clock (Date.now) so a host that admits the request later reads it against its own. */
+  inputTokensCachedUntil?: number;
   /** The most output tokens it asks for (the policy's `outputAsked`), when the body says. */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer (the policy's `outputLeast`). */
@@ -1854,22 +1857,28 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // cap prices it at the cache-read rate where it prices "expected" (kernel/cap price.ts); never a bound, so the input
     // bound above stays as it is. Only the harness's own request on its model: a host's (`host`) is never in `billed`.
     let inputTokensCached: number | undefined;
+    let inputTokensCachedUntil: number | undefined;
     const age = earlier?.at === undefined ? undefined : clock() - earlier.at;
     if (!route.free && host === undefined && inputTokensMax !== undefined && earlier && policy.cachedAfter && age !== undefined && age >= 0 && age < CACHE_WARM_MS) {
       try {
         const cached = policy.cachedAfter(earlier, body);
         if (cached !== undefined && (!Number.isSafeInteger(cached) || cached < 0)) throw new Error(`not a token count: ${String(cached).slice(0, 40)}`);
-        if (cached !== undefined && cached > 0) inputTokensCached = Math.min(cached, inputTokensMax);
+        if (cached !== undefined && cached > 0) {
+          inputTokensCached = Math.min(cached, inputTokensMax);
+          // The host may admit it later (a wait for room under the run's cap): from then it prices the request uncached.
+          inputTokensCachedUntil = Date.now() + (CACHE_WARM_MS - age);
+        }
       } catch (error) {
         say(`model proxy (${policy.id}): the cache expected from the earlier billed request failed; the request is priced uncached`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       }
     }
     // A note the host has for the session's next main-model request (the spend cap's wrap-up): a paid request on the
     // session's model whose policy can place it takes it, once, now that it is measured as its admission reads it
-    // (NoteRequest: the input bound above, a count where there is one, and the output it asks for and needs), so the note
-    // comes due on the figures the cap admits it by, never on its bytes where it was counted. Only the turn's own request
-    // (ProviderPolicy.answers): a side call on the session's model (a title, a summary, when the client has no small model)
-    // takes none, nor does the host's own (`host`): the note is for the harness's model, in its own conversation. One the
+    // (NoteRequest: the input bound above, a count where there is one, the cache it is expected to read, and the output it
+    // asks for and needs), so the note comes due on the figures the cap admits it by, never on its bytes where it was
+    // counted. Only the turn's own request (ProviderPolicy.answers): a side call on the session's model (a title, a summary,
+    // when the client has no small model) takes none, nor does the host's own (`host`): the note is for the harness's
+    // model, in its own conversation. One the
     // policy fails to place, or whose body it cannot measure, is given back, said once; the request goes as the client sent
     // it. The noted request's bound is that figure and the note's own bytes (what the body grows by, with what its policy
     // says the provider adds for it): a token covers at least a byte, so it is never under what the noted request bills.
@@ -1882,7 +1891,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let plainSent: string | undefined;
     let inputTokensMaxWithoutNote: number | undefined;
     if (!route.free && asked === model && host === undefined && answering && policy.addNote && hooks.note) {
-      const note = hooks.note(asked, { ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }) });
+      const note = hooks.note(asked, { ...(inputTokensMax === undefined ? {} : { inputTokensMax }), ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }), ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }) });
       if (note) {
         // Taken: given back (serve) unless this request brings it to its admission, below.
         taken.note = note;
@@ -1924,7 +1933,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // A side call: on another model than the session's, or the host's own (it counts toward no typical request). One on
         // the session's model that is no answer of the turn (a title, a summary, a child's: `answering`, the policy's
         // answers) is `unanswered`: booked as any request, but no answer the host keeps its reserve back for.
-        model: asked, inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached }), ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
+        model: asked, inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
         ...(noted ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),

@@ -2544,9 +2544,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }),
           restUsd: await restOf(),
         };
-        /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its whole input uncached),
-         *  for the wrap-up's note and what the run keeps back to answer. A request the note takes is measured as its client
-         *  sent it (NoteRequest), by the input count its admission reads (a provider's or a local count, else its bytes). */
+        /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its input as the cap
+         *  prices it), for the wrap-up's note and what the run keeps back to answer. A request the note takes is measured as
+         *  its client sent it (NoteRequest), by the input count its admission reads (a provider's or a local count, else its
+         *  bytes) and the cache it is expected to read. */
         const pricedOf = (model: string, asked?: Omit<PricedRequest, "model">) => theCap().asked({ ...asked, model });
         /** A main-model request's figures as the run's cap prices them (kernel cap requestFigures), for what it keeps back. */
         const figuresOf = (model: string, asked?: Omit<PricedRequest, "model">): RequestFigures | undefined => {
