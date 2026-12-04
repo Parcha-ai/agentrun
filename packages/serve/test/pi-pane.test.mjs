@@ -503,7 +503,7 @@ test("an output file is read once the process writing it has closed it: held ope
   assert.equal(await heldOpen(holder.pid, other), false, "a process gone holds nothing");
 });
 
-test("a person's !command whose output pi answers before its file is closed: the file is kept in the sandbox once pi has closed it, whole, never the half written by the answer", { timeout: 60_000 }, async (t) => {
+test("a person's !command whose output pi answers before its file is closed: the file is kept in the sandbox once pi has closed it, whole, never the half written by the answer", { skip: process.platform !== "linux" && "reads pi's descriptors in /proc; elsewhere a keep waits only for the file's size to hold still (whenClosed), which this stand-in's 400 ms pause outlasts", timeout: 60_000 }, async (t) => {
   // A stand-in pi (fixtures/fake-pi-slow-spill.mjs): it answers a `bash` with the output file half written and still
   // open, and writes the rest 400 ms later, as pi 1.5.2's executor can (it returns before the file's stream finishes).
   const boxTmp = scratch(t, "box-tmp");

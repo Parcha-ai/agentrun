@@ -90,8 +90,9 @@ export async function heldOpen(pid: number, path: string): Promise<boolean | und
 /** Resolves once process `pid` (pi) has closed `path`: none of its descriptors resolves to it. pi answers a person's
  *  `!command` before the output file it names is closed (pi 1.5.2's executor ends the file's stream and returns without
  *  waiting for it to finish) and says nothing when it is, so the file is read only after this. Where pi's descriptors
- *  cannot be read, the file's size unchanged across two looks 100 ms apart. Rejects, saying so, when pi still writes it
- *  after `ms`, or at `signal`. */
+ *  cannot be read (no /proc: not a runner's Linux), the file's size unchanged across two looks 100 ms apart, which holds
+ *  against the pause of a stream's flush, not against a writer that stops for longer. Rejects, saying so, when pi still
+ *  writes it after `ms`, or at `signal`. */
 export async function whenClosed(path: string, pid: number | undefined, ms: number = SPILL_CLOSE_MS, signal?: AbortSignal): Promise<void> {
   const until = Date.now() + ms;
   const pause = (wait: number) => new Promise<void>((resolve) => setTimeout(resolve, wait));
