@@ -1,8 +1,8 @@
-import { EditError, type EditResult, type RenameResult, setBranchCriteria, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, type EditResult, type RenameResult, renameBranch, setBranchCriteria, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import { GENERATIVE_NODE_KINDS } from "@dsl/vocabulary";
 import * as React from "react";
 import { cn } from "../lib/cn";
-import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, schemaScope, schemasOf } from "../lib/nodeChoices";
+import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, routeBranches, schemaScope, schemasOf } from "../lib/nodeChoices";
 import { addQuestion } from "../lib/questions";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
@@ -73,13 +73,14 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   // What the node's fields read, asked of the edits once per document: the names in each that nothing before the node
   // is known to set, and the fields the run fills placeholders in, which complete one as it is typed.
   // The graph's reading of its decision, once per document too: a judged route's branches, whether a judge or sift asks
-  // its out schema's properties.
+  // its out schema's properties. And a route's branch names, either form.
   const reads = React.useMemo(() => {
     const fields = node ? nodeFields(node) : [];
     return {
       unset: node ? unsetReads(doc, path, fields.map((field) => field.name)) : new Map<string, string[]>(),
       fills: new Set(node ? fields.filter((field) => field.input.kind === "text" || field.input.kind === "json").map((field) => field.name).filter((field) => fillsPlaceholders(node, field)) : []),
       branches: node ? judgedBranches(doc, path) : undefined,
+      named: node ? routeBranches(doc, path) : undefined,
       asked: node ? asksOutQuestions(doc, path) : false,
     };
   }, [doc, path]);
@@ -95,6 +96,11 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   const nodeIssues = placed.get("") ?? [];
   const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
   const branches = reads.branches;
+  // A route's branches are edited under the field that decides among them: a judged route's question, a route by value's
+  // valuePath, whose text names the branch taken.
+  const byValue = node.node === "route" && node.valuePath !== undefined;
+  const branchesUnder = byValue ? "valuePath" : "instructions";
+  const valuePath = typeof node.valuePath === "string" && node.valuePath.trim() ? node.valuePath : "the valuePath";
   // The schema the node's out names, when its workflow has it: edited under the out field where the node owns it. Where
   // it names none, the field offers to make one (not for a shell call, whose result has a fixed shape).
   const scope = schemaScope(doc, path);
@@ -127,6 +133,21 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
       return false;
     }
     setErrors(without(`branches/${branch}`));
+    onDoc(result.doc, result);
+    return true;
+  };
+
+  /** Rename a branch, `otherwise` and `unsure` following, or say why the edit refused the name; true when it is written. */
+  const writeName = (branch: string, text: string): boolean => {
+    let result: EditResult;
+    try {
+      result = renameBranch(doc, path, branch, text);
+    } catch (error) {
+      if (!(error instanceof EditError)) throw error;
+      setErrors((all) => ({ ...all, [`name/${branch}`]: error.message }));
+      return false;
+    }
+    setErrors(without(`name/${branch}`));
     onDoc(result.doc, result);
     return true;
   };
@@ -233,13 +254,18 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                 : !(node.node === "call" && node.via === "shell") && <div data-new-schema="" className="border-l-2 border-border pl-3">
                   <Button type="button" size="xs" onClick={makeSchema}>{reads.asked ? "Add a question" : "Add a schema"}</Button>
                 </div>)}
-              {field.name === "instructions" && branches && (
-                <section data-branch-criteria="" aria-label="Branch criteria" className="space-y-4 border-l-2 border-border pl-3">
-                  {branches.map((branch) => (
-                    <div key={branch} data-branch={branch}>
-                      <Field label={`criteria · ${branch}`} note="What makes this branch the answer." error={errors[`branches/${branch}`]}>
-                        <DraftText value={criteriaOf(branch)} onCommit={(text) => writeCriteria(branch, text)} />
+              {field.name === branchesUnder && reads.named && (
+                <section data-branches="" {...(branches ? { "data-branch-criteria": "" } : {})} aria-label="Branches" className="space-y-4 border-l-2 border-border pl-3">
+                  {reads.named.map((branch) => (
+                    <div key={branch} data-branch={branch} className="space-y-3">
+                      <Field label={`name · ${branch}`} note={byValue ? `The text at ${valuePath} that takes this branch, matched exactly.` : "One of the answers the question picks among."} error={errors[`name/${branch}`]}>
+                        <DraftText one code value={branch} onCommit={(text) => writeName(branch, text)} />
                       </Field>
+                      {branches && (
+                        <Field label={`criteria · ${branch}`} note="What makes this branch the answer." error={errors[`branches/${branch}`]}>
+                          <DraftText value={criteriaOf(branch)} onCommit={(text) => writeCriteria(branch, text)} />
+                        </Field>
+                      )}
                     </div>
                   ))}
                 </section>

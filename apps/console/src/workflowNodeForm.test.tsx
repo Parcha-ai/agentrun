@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { EditError, editableFields, insert, placeholderNode, rename, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, insert, placeholderNode, rename, renameBranch, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
   const edit = await actual<typeof import("@dsl/edit")>();
@@ -911,6 +911,64 @@ describe("NodeForm, a judged route's branches", () => {
     const host = mount(allKinds, ROUTE, { readOnly: true });
     expect(host.querySelector("[data-branch-criteria] textarea")).toBeNull();
     expect(host.querySelector('[data-branch="quick"]')!.textContent).toContain("It is plain.");
+  });
+});
+
+describe("NodeForm, a route's branch names", () => {
+  const ROUTE = "/root/steps/7";
+  const VALUE = "/root/steps/8";
+  const nameOf = (host: Element, branch: string) => host.querySelector<HTMLInputElement>(`[data-branch="${branch}"] input`)!;
+  const criteriaOf = (host: Element, branch: string) => host.querySelector<HTMLTextAreaElement>(`[data-branch="${branch}"] textarea`)!;
+  const refusal = (edit: () => unknown) => { try { edit(); } catch (error) { return (error as EditError).message; } throw new Error("the edit wrote"); };
+  it("renames a route by value's branch, the text that takes it, through renameBranch, under its valuePath", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, VALUE, { onDoc });
+    const section = host.querySelector("[data-branches]")!;
+    expect(fieldOf(host, "valuePath").nextElementSibling).toBe(section);
+    expect([...section.querySelectorAll("[data-branch]")].map((branch) => branch.getAttribute("data-branch"))).toEqual(["known", "other"]);
+    expect(section.querySelector('[data-branch="known"]')!.textContent).toContain("The text at topic that takes this branch, matched exactly.");
+    expect(nameOf(host, "known").value).toBe("known");
+    await leave(nameOf(host, "known"));
+    expect(onDoc).not.toHaveBeenCalled();
+    await type(nameOf(host, "other"), "billing");
+    await leave(nameOf(host, "other"));
+    const renamed = renameBranch(allKinds, VALUE, "other", "billing");
+    expect(onDoc.mock.calls[0]).toEqual([renamed.doc, renamed]);
+    expect(at(renamed.doc, VALUE).otherwise).toBe("billing");
+    expect(nameOf(host, "billing").value).toBe("billing");
+  });
+  it("refuses a branch name another branch has, inline, keeps what was typed, and writes nothing", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, VALUE, { onDoc });
+    await type(nameOf(host, "known"), "other");
+    await leave(nameOf(host, "known"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-branch="known"] [role="alert"]')!.textContent).toBe(refusal(() => renameBranch(allKinds, VALUE, "known", "other")));
+    expect(nameOf(host, "known").value).toBe("other");
+  });
+  it("picks a route by value's otherwise among its branches through setField, and Not set removes it", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, VALUE, { onDoc });
+    expect((await optionsOf(picker(fieldOf(host, "otherwise"), "Otherwise")!)).map((option) => option.value)).toEqual(["", "known", "other"]);
+    await pick(picker(fieldOf(host, "otherwise"), "Otherwise")!, "known");
+    const picked = setField(allKinds, VALUE, "otherwise", "known");
+    expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
+    await pick(picker(fieldOf(host, "otherwise"), "Otherwise")!, "");
+    const removed = setField(picked.doc, VALUE, "otherwise", undefined);
+    expect(onDoc.mock.calls[1]).toEqual([removed.doc, removed]);
+  });
+  it("renames a judged route's branch with its criteria, and still edits the criteria under each name", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, ROUTE, { onDoc });
+    await type(nameOf(host, "quick"), "fast");
+    await leave(nameOf(host, "quick"));
+    const renamed = renameBranch(allKinds, ROUTE, "quick", "fast");
+    expect(onDoc.mock.calls[0]).toEqual([renamed.doc, renamed]);
+    expect(criteriaOf(host, "fast").value).toBe("It is plain.");
+    await type(criteriaOf(host, "fast"), "It is short.");
+    await leave(criteriaOf(host, "fast"));
+    const written = setBranchCriteria(renamed.doc, ROUTE, "fast", "It is short.");
+    expect(onDoc.mock.calls[1]).toEqual([written.doc, written]);
   });
 });
 
