@@ -8,7 +8,10 @@ import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
 // not changed: an operation answered 501 here carries `x-agentrun-serve-unsupported` with the reason, one this server does
 // not serve at all (NOT_SERVED, also answered 501) is left out of the document, and this server's own routes are added as
 // operations marked `x-agentrun-serve` (true, or the addition that made it, as `stats/1`), listed in `info.x-agentrun-serve`.
+// Every operation also says who it is for (`x-agentrun-audience`, audience.ts), and one only the owner's browser makes
+// says why (`x-agentrun-browser-only`).
 import { readFileSync } from "node:fs";
+import { audienceOf, BROWSER_ONLY } from "./audience.js";
 import { CALL_RESULT_CHARS, CALLS_PAGE_ROWS, TRIGGER_SOURCES } from "./timeline/index.js";
 import { EMAIL_SCOPES, PASSWORD_MAX, SCOPED_TOOLS, SEND_CAP } from "./email/names.js";
 import { PAYLOAD_KEPT_BYTES, type TriggerAdapter } from "./trigger-adapter.js";
@@ -1628,7 +1631,7 @@ const RUN_LIMITS = {
     allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "What each provider's own allowance pays: each provider at most once (422 `duplicate` at its `provider`). Absent: none. Always sent on a read, `[]` for none." },
     rates: {
       type: "object", minProperties: 1, additionalProperties: { type: "number", exclusiveMinimum: 0 },
-      description: "The host's dollars one of each provider's dollars counts at, by provider, named as an allowance names one (422 `not_an_option` at `rates.<provider>` otherwise): for a host that bills its runs at its own prices. With them, `max_cost_usd`, `time_usd`, `other_usd` and each allowance are the host's dollars, and every charge draws them at its provider's rate: a $10 cap with `{ \"anthropic\": 2 }` admits $5 of anthropic's charges. A charge whose provider they leave out, or one that names none, counts at the highest rate given, so the cap is never counted short. A run on its own model key (`model_key`) has its key's budget read in the host's dollars too. The cap's refusals and pauses say the host's dollars; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) still counts its providers' dollars, so on a rated run it comes later and the cap's own refusal parks the run. What the run holds, books and reports (`cost.usd`, usage, `stopped_usd`) stays its providers' dollars. Each rate is a number above 0 (422 `invalid`); `{}` is 422 `invalid`. Fixed at the run's start: a raise keeps them, and one that names them is 422 `not_allowed`. Absent on a read when the start gave none; every charge then counts at its provider's dollars, as before. A server whose `capabilities.budgets.rates` is not true refuses the field (422).",
+      description: "The host's dollars one of each provider's dollars counts at, by provider, named as an allowance names one (422 `not_an_option` at `rates.<provider>` otherwise): for a host that bills its runs at its own prices. With them, `max_cost_usd`, `time_usd`, `other_usd` and each allowance are the host's dollars, and every charge draws them at its provider's rate: a $10 cap with `{ \"anthropic\": 2 }` admits $5 of anthropic's charges. A charge whose provider they leave out, or one that names none, counts at the highest rate given, so the cap is never counted short. A run on its own model key (`model_key`) has its key's budget read in the host's dollars too. The cap's refusals and pauses say the host's dollars, and the wrap-up (the note that tells the model what is left and to finish, and the refusal of its tool calls near the end) counts the same way. What the run holds, books and reports (`cost.usd`, usage, `stopped_usd`) stays its providers' dollars. Each rate is a number above 0 (422 `invalid`); `{}` is 422 `invalid`. Fixed at the run's start: a raise keeps them, and one that names them is 422 `not_allowed`. Absent on a read when the start gave none; every charge then counts at its provider's dollars, as before. A server whose `capabilities.budgets.rates` is not true refuses the field (422).",
       "x-agentrun-serve": "rates/1",
     },
   },
@@ -2971,7 +2974,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workflows/validate": {
     post: {
       operationId: "validateWorkflow", tags: ["agents"], summary: "Check a workflow definition without saving it",
-      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
+      description: "Every issue a save of it as a workflow revision would refuse (the DSL's validation with code not run, what the durable runner refuses before any step), each with its JSON Pointer path. Its warnings: the DSL's, and a `TOOL_NOT_LISTED` warning for each call node whose tool `tools` does not list, which a save takes and its run binds anyway. One about a single node reads `CODE at <pointer>: <message>` (the DSL's `parsePointerWarning` reads it back), a `TOOL_NOT_LISTED` one's pointer that node's `tool`. A save of the workflow with the same tools answers the same warnings, each at its pointer under `definition.workflow`. Writes nothing. `tools` is the revision's tool list; absent, every tool this server binds.",
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["workflow"], properties: { workflow: { type: "object" }, tools: { type: "array", items: { type: "string" } } } } } } },
       responses: { "200": json(VALIDATED, "The workflow's issues and warnings; ok when it has no issue."), ...errors(400, 401, 415, 422, 429, 500) },
     },
@@ -4673,7 +4676,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     ...RUN_PATH,
   },
   InputIssue: {
-    code: { type: "string", description: "A workflow definition's issue: the DSL's validation code (`STATE_PATH_UNPRODUCED`, say), with `field` the path to it under `definition.workflow`.", "x-agentrun-serve": "validate/1" },
+    code: { type: "string", description: "A workflow definition's issue, or a save's warning of one: its validation code (`STATE_PATH_UNPRODUCED`, `TOOL_NOT_LISTED`, say), with `field` the path to it under `definition.workflow`.", "x-agentrun-serve": "validate/1" },
     example: { description: "A value the field accepts, said in `message` too: the operation's documented request body's value there, else the schema's example, const or option, else one made from its type; each is suggested only once the route's own check of the body takes it in place (else the schema, for a value the document gives), so this server never suggests a value it refuses. Absent when there is none. For a field the body does not keep that an object inside it does, the body with the field where it belongs, as `fix` shows it: `{\"definition\": {\"name\": \"Due diligence\"}}`.", "x-agentrun-serve": "explain/1" },
   },
   RunSummary: {
@@ -4950,7 +4953,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On GET /agents/{agent_id} alone: what would refuse a run of the agent's current revision started now with no overrides (POST /agents/{agent_id}/runs' 409 agent_not_runnable), said before anyone starts one; null when nothing would. Always null for an archived agent, a native or SDK agent, and a revision whose MCP tools its first run pins. The read asks no other service: under the agent's own `max_cost_usd`, an OpenRouter decision model's missing price is named only once a save or a start has read OpenRouter's catalog, so null is no promise that a start is accepted. Absent from every other answer.",
       "x-agentrun-serve": "runblockers/1",
     },
-    warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, as a create (POST /agents) or a commit (PUT .../definition) answers it, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
+    warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, and a workflow agent's own warnings as POST /workflows/validate gives them for its tools (each at its pointer under `definition.workflow`, with its `code`), as a create (POST /agents) or a commit (PUT .../definition) answers them, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
     // hostedcaps/1: what a hosted backend's answer carries beside the contract's fields, declared here so a client
@@ -5880,7 +5883,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     }
   }
   doc.info["x-agentrun-serve"] = {
-    description: "Served by @parcha/agentrun-serve: the contract as vendored, unchanged, with this server's marks. Operations and schema properties marked x-agentrun-serve are this server's own, outside the contract (fields lists the properties, each marked with the addition that made it); operations marked x-agentrun-serve-unsupported answer 501 unsupported_here here; the contract's operations in not_served are left out of this document, and answer 501 unsupported_here naming their capability; operations marked x-agentrun-serve-changed take more than the contract gives, each change named (changed lists them); a contract property marked x-agentrun-serve-unsupported is one this server refuses (unsupported_fields, with why); x-agentrun-serve-details gives what a code's details hold here (details lists where); x-agentrun-serve-note says what a contract property means here (notes lists them). servers is this server, relative to this document; the contract's own are in contract_servers. monid_web is the table of monid providers and endpoints that do a built-in web tool's work, each row the tool (web_search or web_fetch) and what it does in words: a run with that tool on is not offered them, and a save granting one beside it gets a built_in_web warning. A monid endpoint's row is the exact \"<provider>/<endpoint>\" row when there is one, else its provider's row, which covers every endpoint of that provider: read the endpoint's row first.",
+    description: "Served by @parcha/agentrun-serve: the contract as vendored, unchanged, with this server's marks. Operations and schema properties marked x-agentrun-serve are this server's own, outside the contract (fields lists the properties, each marked with the addition that made it); operations marked x-agentrun-serve-unsupported answer 501 unsupported_here here; the contract's operations in not_served are left out of this document, and answer 501 unsupported_here naming their capability; operations marked x-agentrun-serve-changed take more than the contract gives, each change named (changed lists them); a contract property marked x-agentrun-serve-unsupported is one this server refuses (unsupported_fields, with why); x-agentrun-serve-details gives what a code's details hold here (details lists where); x-agentrun-serve-note says what a contract property means here (notes lists them). x-agentrun-audience says who an operation is for (customer, owner, machine or operator); x-agentrun-browser-only marks one only the owner's browser makes, with why. servers is this server, relative to this document; the contract's own are in contract_servers. monid_web is the table of monid providers and endpoints that do a built-in web tool's work, each row the tool (web_search or web_fetch) and what it does in words: a run with that tool on is not offered them, and a save granting one beside it gets a built_in_web warning. A monid endpoint's row is the exact \"<provider>/<endpoint>\" row when there is one, else its provider's row, which covers every endpoint of that provider: read the endpoint's row first.",
     extensions,
     changed,
     fields,
@@ -5924,6 +5927,18 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       if (!changed.includes(`${method.toUpperCase()} ${path}`)) changed.push(`${method.toUpperCase()} ${path}`);
     }
     doc.paths[path] = ops;
+  }
+  // Who each operation is for (audience.ts), on every operation there is by now, and the owner's operations only the
+  // console's session makes, each with why: server marks, as x-agentrun-serve-unsupported is, on the contract's
+  // operations too.
+  // Each operation rewritten, never a shared constant's own object changed.
+  for (const [path, item] of Object.entries(doc.paths)) {
+    doc.paths[path] = Object.fromEntries(Object.entries(item).map(([method, op]) => {
+      if (method === "parameters" || method.startsWith("x-") || typeof op?.operationId !== "string") return [method, op];
+      const audience = audienceOf(op.operationId);
+      const browserOnly = BROWSER_ONLY[op.operationId];
+      return [method, { ...op, ...(audience === undefined ? {} : { "x-agentrun-audience": audience }), ...(browserOnly === undefined ? {} : { "x-agentrun-browser-only": browserOnly }) }];
+    }));
   }
   return doc;
 }
