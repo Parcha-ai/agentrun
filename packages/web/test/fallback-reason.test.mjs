@@ -70,7 +70,7 @@ test("a page another provider read after one gave none carries no reason: the li
 test("Parallel's own line is as it was where it is not limited, and a part of the page keeps every reason", async (t) => {
   const fc = await firecrawlServer(t, (name) => (name === "firecrawl_scrape" ? refusal("KEYLESS_LIMIT_REACHED", { retryAfter: 30 }) : answers(name)));
   const w = web.createWeb({ order: { search: [], fetch: ["firecrawl-keyless", "parallel", "direct"] }, endpoints: { "firecrawl-keyless": fc.url }, guard: guardOf(network()), now: () => START });
-  const page = await w.fetch(PUBLIC, { maxChars: 1_000 });
+  const page = await w.fetch(PUBLIC, { part: { maxChars: 1_000 } });
   assert.deepEqual(Object.keys(page.answer).slice(-3), ["via", "firecrawl-keyless", "parallel"], "after via, in the order asked");
   assert.deepEqual(web.webFetchText(page.answer).split("\n").slice(1, 3), [
     "keyless Firecrawl gave no page (rate-limited until 12:01 UTC); this one was fetched directly.",

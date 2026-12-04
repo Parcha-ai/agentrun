@@ -128,7 +128,7 @@ test("a search's receipt keeps the fees of its own call: a sift stopped by the c
     },
   };
   const native = async () => ({ answer: { provider: "native", query: "q", results: [{ url: "https://native.example/1", title: "Native", snippet: "found natively" }] } });
-  const w = web.createWeb({ order: { search: ["native"], fetch: [] }, native, decider, pay: async (fee, send) => web.settledCharge(await send(fee.usd), fee.usd), now: () => START });
+  const w = web.createWeb({ order: { search: ["native"], fetch: [] }, native, judge: { decider }, pay: async (fee, send) => web.settledCharge(await send(fee.usd), fee.usd), now: () => START });
   const { receipt } = await w.search("widgets", { signal: controller.signal });
   assert.deepEqual(receipt.cost, { usd: 0, lines: [] });
   release();
@@ -144,7 +144,7 @@ test("a fetch's receipt names the URL asked without its user name or password, a
   const { answer, receipt } = await w.fetch(credentialed);
   assert.equal(receipt.asked, "http://public.example/");
   assert.equal(answer.url, "http://public.example/");
-  const refused = await w.fetch(credentialed, { offset: -1 });
+  const refused = await w.fetch(credentialed, { part: { offset: -1 } });
   assert.equal(refused.receipt.asked, "http://public.example/", "a part refused before anything is fetched too");
 });
 

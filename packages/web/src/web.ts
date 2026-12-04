@@ -1,10 +1,11 @@
 // One run's web search and fetch (createWeb). The providers asked are data (WebConfig.order); everything from outside
 // comes in through the config. Every answer comes with a Receipt, which is never put in front of the model.
 import type { WebDecider } from "./decide/decider.js";
-import { decideFetch, type FetchAnswer, judgePart } from "./decide/fetch.js";
+import { decideFetch, type FetchAnswer } from "./decide/fetch.js";
 import { guardPage, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
-import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, type StepOptions } from "./decide/record.js";
-import { type DecidePolicy, policyOf, siftSearch } from "./decide/search.js";
+import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, skipped, type StepOptions } from "./decide/record.js";
+import { type Ranking, siftSearch } from "./decide/search.js";
+import type { Trim } from "./decide/trim.js";
 import { type Admit, missesOf, Pages, type Readers, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
 import { type Fee, FeeLedger, type Pay, unmetered } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
@@ -25,7 +26,7 @@ export type Receipt = {
   provider: ProviderId | null;
   tries: Try[];
   classifier: "off" | DecisionRecord;
-  /** The page guard's verdicts on a fetched page, when `pageGuard` is on; "unjudged" otherwise. */
+  /** The page guard's verdicts on a fetched page, when `judge.pageGuard` is on; "unjudged" otherwise. */
   wall: WallVerdict;
   injection: InjectionVerdict;
   out: { bytes: number; chars: number };
@@ -64,16 +65,8 @@ export type WebConfig = {
   holds?: readonly Hold[];
   /** Given each limit a breaker reads that leaves it holding (Hold): the tool's, or its key's. */
   onHold?: (hold: Hold) => void;
-  /** Sifts each search's results and judges each fetched part; none: nothing is sifted, as before the step. A function is
-   *  asked at each call for the decider that call uses, or none (that call is not sifted, as with no decider): a host
-   *  whose decider can run only once something arrives later (a run's own key) keeps one Web, its pages and holds. */
-  decider?: WebDecider | (() => WebDecider | undefined);
-  /** How a search's results reach the model once the decider has scored them ("rerank+label" by default); checked when the
-   *  web is made. */
-  policy?: DecidePolicy;
-  /** The page guard: with a decider, each page a fetch reads is asked once a run whether it is a wall or holds
-   *  instructions addressed to an AI reader. Off unless true; true without a decider throws. */
-  pageGuard?: boolean;
+  /** The decider and what is done with its scores (JudgeConfig). None: nothing is scored, ranked or found. */
+  judge?: JudgeConfig;
   /** The agent calling the web tools, as far as the run knows it: told to a provider that takes it (Parallel's search). */
   client?: WebClient;
   /** Asked with its host and URL before a fetch reads a page the run's pages do not hold (Admit): words refuse the read,
@@ -81,6 +74,14 @@ export type WebConfig = {
    *  what its robots.txt allows) are the caller's. None: every read is admitted. */
   admit?: Admit;
 };
+/** The classifier step. `decider` scores each search's results and, for a fetch that asks to find (FetchAsk), the chunks
+ *  of its page. A function is asked at each call for the decider that call uses, or none (that call is not scored, as
+ *  with no judge): a host whose decider can run only once something arrives later (a run's own key) keeps one Web, its
+ *  pages and holds. A search's scored results are ranked, the most relevant first (`rank`, the default; its `trim` cuts
+ *  each later snippet), or those scored unlikely are left out (`drop`), never both. `find.chunks`: how many chunks a
+ *  find shows (FOUND_CHUNKS by default). `pageGuard`: each page a fetch reads is asked once a run whether it is a wall
+ *  or holds instructions addressed to an AI reader; off unless true. */
+export type JudgeConfig = { decider: WebDecider | (() => WebDecider | undefined); find?: { chunks: number }; pageGuard?: boolean } & Ranking;
 /** `n`: how many results, where the search asked names none. `breakers`: the search breakers this call reads and trips
  *  (default the Web's own). `keyLimits`: where a quota of a provider's whole key goes (search.ts Failure.covers): the
  *  Web's key breakers, shared with web_fetch ("web", the default without `breakers`), or the call's own breakers
@@ -88,13 +89,16 @@ export type WebConfig = {
  *  one is judged on its objective). `bounds`: this call's deadlines, each in place of the Web's (WebConfig.bounds)
  *  where given. `session`: this call's session, told to a provider that takes one in place of WebConfig.client's. */
 export type SearchOptions = { n?: number; signal?: AbortSignal; breakers?: (name: string) => Breaker; keyLimits?: "web" | "call"; task?: string; bounds?: SearchBounds; session?: string };
-/** `lookup` and `fetchImpl`: the resolver and transport this call's guard dials through. `objective`: what the caller
- *  wants from the page (the tool's objective); `lookingFor`, the same under its older name, read where no objective is
- *  given. With a decider, the answer is the chunks of the whole page most likely to hold it (findInPage), `offset` and
- *  `maxChars` aside; when the step fails, the part asked for, saying the objective was not applied; with no decider, the
- *  part asked for, as with none. Blank: none. `session`: this call's session, told to a provider that takes one in place
- *  of WebConfig.client's, as SearchOptions.session (a page the run already read is not read again). */
-export type FetchOptions = Part & GuardOptions & { task?: string; objective?: string; lookingFor?: string; session?: string };
+/** What a fetch asks for. `part`: that part of the page's text (Part; the first PAGE_CHARS characters by default).
+ *  `find`: what the caller wants from the page (the tool's objective); with a decider, the answer is the chunks of the
+ *  whole page most likely to hold it (findInPage). Where they cannot be found (no decider, or its step failed) the answer
+ *  is the part `fallback` names, saying the objective was not applied; found chunks say which of its bounds they left
+ *  aside. A blank `find` is a part ask for `fallback`. Never both. */
+export type FetchAsk = { part?: Part; find?: never; fallback?: never } | { find: string; fallback?: Part; part?: never };
+/** A fetch's ask (FetchAsk), and how it is made. `lookup` and `fetchImpl`: the resolver and transport this call's guard
+ *  dials through. `session`: this call's session, told to a provider that takes one in place of WebConfig.client's, as
+ *  SearchOptions.session (a page the run already read is not read again). */
+export type FetchOptions = FetchAsk & GuardOptions & { session?: string };
 /** A provider a Web's tool asks: its id, how it is reached (`keyed`, on the run's key; `unkeyed`, a keyed provider the
  *  run holds no key for, so never sent; `keyless`, a service's free use; `none`, neither: the model provider's own search
  *  or the guarded direct fetch), and what holds it now (the tool's breaker, else its key's), if anything. */
@@ -170,18 +174,63 @@ function sharedGuard(ask: (signal: AbortSignal) => Promise<PageGuard>): SharedGu
   };
 }
 
+/** Whether `n` is a whole number of `min` or more. */
+const wholeFrom = (n: unknown, min: number): boolean => Number.isInteger(n) && (n as number) >= min;
+/** The fields a WebConfig took before JudgeConfig, each now inside `judge`. */
+const MOVED = ["decider", "policy", "pageGuard"] as const;
+
+/** `config.judge`, checked: a JavaScript caller's judge that the type refuses throws here, as does a field of before
+ *  that moved into it. */
+function judgeOf(config: WebConfig): JudgeConfig | undefined {
+  for (const field of MOVED) if ((config as Record<string, unknown>)[field] !== undefined) throw new TypeError(`${field} moved into judge: createWeb({ judge: { decider, rank?, drop?, find?, pageGuard? } })`);
+  const judge = config.judge;
+  if (judge === undefined) return undefined;
+  if (judge === null || typeof judge !== "object") throw new TypeError(`judge must be an object (it was ${kindOf(judge)})`);
+  if (!judge.decider) throw new TypeError("judge needs a decider: every step asks it");
+  // Read as a JavaScript caller may have written it, past what the type allows.
+  const { drop, rank } = judge as { drop?: unknown; rank?: unknown };
+  if (drop !== undefined && rank !== undefined) throw new TypeError("judge ranks or drops, not both");
+  if (drop !== undefined && drop !== true) throw new TypeError(`judge.drop must be true (it was ${kindOf(drop)})`);
+  if (rank !== undefined && (rank === null || typeof rank !== "object" || Array.isArray(rank))) throw new TypeError(`judge.rank must be an object (it was ${kindOf(rank)})`);
+  const trim: Partial<Trim> | undefined = judge.rank?.trim;
+  if (trim !== undefined && !(wholeFrom(trim.keepWhole, 0) && wholeFrom(trim.chars, 0) && (trim.pick === "start" || trim.pick === "best"))) throw new TypeError("trim needs keepWhole, chars and pick: whole numbers of 0 or more, and \"start\" or \"best\"");
+  const chunks = judge.find?.chunks;
+  if (judge.find !== undefined && !wholeFrom(chunks, 1)) throw new TypeError(`judge.find.chunks must be a whole number of 1 or more (it was ${kindOf(chunks)})`);
+  if (judge.pageGuard !== undefined && typeof judge.pageGuard !== "boolean") throw new TypeError(`pageGuard must be true or false (it was ${kindOf(judge.pageGuard)})`);
+  return judge;
+}
+
+/** The fetch options of before, each now inside a FetchAsk, and what each became. */
+const FLAT: Readonly<Record<string, string>> = {
+  objective: "objective is now { find: objective }",
+  lookingFor: "lookingFor is now { find: objective }",
+  task: "a fetch takes no task: { find: objective } judges the page against what the caller wants",
+  offset: "offset is now { part: { offset, maxChars } }",
+  maxChars: "maxChars is now { part: { offset, maxChars } }",
+};
+
+/** A fetch's ask (FetchAsk) as one shape: the objective to find, if any (a blank one is none), and the part to read, or
+ *  to answer where nothing can be found. A JavaScript caller's ask the type refuses throws. */
+function askOf(options: FetchOptions): { find?: string; part: Part } {
+  const given = options as Record<string, unknown>;
+  for (const [field, words] of Object.entries(FLAT)) if (given[field] !== undefined) throw new TypeError(`web.fetch: ${words}`);
+  if (given.part !== undefined && (given.find !== undefined || given.fallback !== undefined)) throw new TypeError("web.fetch: a fetch asks for a part or finds, not both: { part } or { find, fallback? }");
+  const part = (given.part ?? given.fallback ?? {}) as Part;
+  if (part === null || typeof part !== "object") throw new TypeError(`web.fetch: a part is { offset?, maxChars? } (it was ${kindOf(part)})`);
+  const find = typeof given.find === "string" && given.find.trim() ? given.find : undefined;
+  return { ...(find ? { find } : {}), part: { ...(part.offset === undefined ? {} : { offset: part.offset }), ...(part.maxChars === undefined ? {} : { maxChars: part.maxChars }) } };
+}
+
 export function createWeb(config: WebConfig): Web {
   const problems = settingsProblemsOf(config.settings);
   if (problems.length) throw new Error(`web settings: ${problems.join("; ")}`);
   for (const op of ["search", "fetch"] as const) for (const id of config.order[op]) if (!providerOf(id).ops.includes(op)) throw new Error(`web: ${id} gives no ${op}`);
   const now = config.now ?? Date.now;
-  const policy = policyOf(config.policy);
-  if (config.pageGuard !== undefined && typeof config.pageGuard !== "boolean") throw new TypeError(`pageGuard must be true or false (it was ${kindOf(config.pageGuard)})`);
-  if (config.pageGuard && !config.decider) throw new TypeError("pageGuard needs a decider: the page guard asks the run's decider about each page");
+  const judge = judgeOf(config);
   // The decider as this Web asks it now: each one held for the Web's life once it refuses its key or its account.
   const watchedDeciders = new WeakMap<WebDecider, WebDecider>();
   const deciderNow = (): WebDecider | undefined => {
-    const decider = typeof config.decider === "function" ? config.decider() : config.decider;
+    const decider = typeof judge?.decider === "function" ? judge.decider() : judge?.decider;
     if (!decider) return undefined;
     let held = watchedDeciders.get(decider);
     if (!held) watchedDeciders.set(decider, (held = heldOnRefusal(decider)));
@@ -296,7 +345,7 @@ export function createWeb(config: WebConfig): Web {
         : await searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => runOf(id).search!(ask, deadline, signal, bounds, session ? { session } : undefined, fees) })), breakerOf, signal, searchMs, tries);
       // Sifted before it is fitted, so the fit sees only the kept results; fitSearch keeps every other field.
       const held = deciderNow();
-      const sifted = held ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, fees), policy }) : { answer: found, classifier: "off" as const };
+      const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, fees), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };
       const answer: Search & Sift = fitSearch(sifted.answer);
       const { classifier } = sifted;
       const said = [asked.objective, asked.query].find((one): one is string => typeof one === "string") ?? "";
@@ -307,9 +356,11 @@ export function createWeb(config: WebConfig): Web {
       const receipt: Receipt = { op: "search", asked: ask.objective || said, queries: ask.queries, provider: "error" in answer ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : answer.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...unsifted(() => searchText(fitSearch(found))) };
       return { answer, receipt };
     },
-    // Only the call's part, resolver, transport, signal, task, objective and session are read: the guard, its bound, the order
-    // and the readers stay the Web's.
-    async fetch(url, { offset, maxChars, task, objective, lookingFor, lookup, fetchImpl, signal, session } = {}) {
+    // Only the call's ask, resolver, transport, signal and session are read: the guard, its bound, the order and the
+    // readers stay the Web's.
+    async fetch(url, options = {}) {
+      const { lookup, fetchImpl, signal, session } = options;
+      const { find, part: { offset, maxChars } } = askOf(options);
       const asked = typeof url === "string" ? url : "";
       // What a receipt names: the URL as the page names it, with no user name or password (askedUrl).
       const named = askedUrl(url);
@@ -320,7 +371,7 @@ export function createWeb(config: WebConfig): Web {
       if (problem) {
         const refused: Page = { ok: false, url: named, status: 0, title: "", text: "", links: [], error: problem };
         const held = deciderNow();
-        const classifier = held ? (await judgePart(held, asked, refused, {})).classifier : "off";
+        const classifier = held ? skipped(held, "fetch", "no page") : "off";
         return { answer: refused, receipt: { op: "fetch", asked: named, provider: null, tries, classifier, ...unjudged, out: outOf(webFetchText(refused)), cost: { usd: 0, lines: [] }, ...unsifted(() => webFetchText(refused)) } };
       }
       const cached = typeof url === "string" && pages.has(url);
@@ -343,8 +394,10 @@ export function createWeb(config: WebConfig): Web {
       const part = webPart(whole, { ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }) });
       const provider = part.ok && part.via !== "stopped" && part.via !== "none" ? part.via : null;
       const decider = deciderNow();
-      const guard = config.pageGuard && decider && whole.ok && shared.ok ? (options: StepOptions) => guardOf(decider, asked, whole, shared, options) : undefined;
-      const decided = await decideFetch(decider, asked, whole, part, { task, objective: typeof objective === "string" && objective.trim() ? objective : lookingFor, ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }), signal, ms: config.bounds?.decideMs, pay, fees, guard });
+      const guard = judge?.pageGuard && decider && whole.ok && shared.ok ? (step: StepOptions) => guardOf(decider, asked, whole, shared, step) : undefined;
+      // Found chunks are the whole page's: the sift line names the part's bounds a find left aside.
+      const ignored = find ? [...(offset ? ["offset"] : []), ...(maxChars === undefined ? [] : ["max_chars"])] : [];
+      const decided = await decideFetch(decider, asked, whole, part, { find, ignored, chunks: judge?.find?.chunks, signal, ms: config.bounds?.decideMs, pay, fees, guard });
       // What the objective found names each provider asked ahead that gave no page, as the part does.
       const answer: FetchAnswer = "found" in decided.answer ? { ...decided.answer, ...missesOf(whole) } : decided.answer;
       const { classifier, guard: verdicts } = decided;
