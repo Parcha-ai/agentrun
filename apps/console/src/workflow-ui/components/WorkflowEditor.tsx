@@ -237,11 +237,11 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     // automatic least width) would grow to them and push the page past the view. They are cut short instead.
     <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]">
       <div className="flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r">
-        {/* One row, as high as the graph's header beside it: the check's words give way first, cut short with the whole in
-            their title. */}
+        {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
+            cut short with the whole in their title, and the counts keep their place on a phone's width. */}
         <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
-          <span className="caps shrink-0 text-label font-semibold">workflow.json</span>
-          <span className="shrink-0 font-mono text-label text-muted-foreground">{lines} lines</span>
+          <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
+          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
           <span className="flex-1" />
           {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">Read-only</span> : <>
           {server.mode === "failed" && parsed.ok
