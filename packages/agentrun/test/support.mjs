@@ -2,7 +2,7 @@
 // with nothing of this machine's address, keys or model; the CLI in a child process; a server started as the npx
 // command starts it; and an address where no server answers.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -95,19 +95,26 @@ export async function server(t, { data, env, faux = 'export default (context, fa
   let child;
   const watchers = [];
   const fauxFile = `${data}-faux.mjs`;
+  // The server's log goes to a file, never a pipe: a test that blocks its own event loop (a spawnSync of the CLI) reads
+  // no pipe meanwhile, and a server whose stderr pipe is full blocks in its write, answering nothing until it is read.
+  const logFile = `${data}-stderr.log`;
   const record = join(data, ".server.json");
   try {
     mkdirSync(dirname(data), { recursive: true });
     writeFileSync(fauxFile, faux);
     watchers.push(watch(dirname(data)));
-    child = spawn(process.execPath, [SERVE, "--data", data, "--port", "0", "--faux", fauxFile], { stdio: ["ignore", "ignore", "pipe"], env: { ...env, AGENTRUN_ACCOUNTS: "0" } });
+    const log = openSync(logFile, "w");
+    try {
+      child = spawn(process.execPath, [SERVE, "--data", data, "--port", "0", "--faux", fauxFile], { stdio: ["ignore", "ignore", log], env: { ...env, AGENTRUN_ACCOUNTS: "0" } });
+    } finally {
+      closeSync(log);
+    }
   } finally {
     process.umask(umask);
   }
   const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
   t.after(() => child.exitCode === null && child.kill("SIGKILL"));
-  let err = "";
-  child.stderr.on("data", (chunk) => (err += chunk));
+  const err = () => readFileSync(logFile, "utf8");
   try {
     await new Promise((resolve, reject) => {
       const look = () => {
@@ -120,7 +127,7 @@ export async function server(t, { data, env, faux = 'export default (context, fa
         }
       };
       watchers[0].on("change", look).on("error", reject);
-      child.once("close", (code, signal) => reject(new Error(`the server on ${data} exited (${signal ?? code}) before it wrote its record: ${err}`)));
+      child.once("close", (code, signal) => reject(new Error(`the server on ${data} exited (${signal ?? code}) before it wrote its record: ${err()}`)));
       look();
     });
   } finally {
