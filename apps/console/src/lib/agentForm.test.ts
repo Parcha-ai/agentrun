@@ -375,6 +375,13 @@ describe("toolOffers, a tool object that doesn't say whether it's available", ()
   });
 });
 
+describe("the recorded capabilities", () => {
+  it("name as a workflow's node tools exactly the tools a model node may name, as the server derives the one from the other", () => {
+    const body = caps.body as unknown as { tools: { name: string; nodes?: boolean }[]; workflows: { node_tools: string[] } };
+    expect(body.workflows.node_tools).toEqual(body.tools.filter((tool) => tool.nodes).map((tool) => tool.name));
+  });
+});
+
 describe("call-only tools", () => {
   const offers = toolOffers([
     { name: "read", nodes: true, available: true, harnesses: ["pi", "codex"] },
