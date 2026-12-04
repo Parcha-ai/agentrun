@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
@@ -734,7 +735,7 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
 
   const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
   const [, id, servers] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP (\S+)/);
-  assert.equal(servers, "agentrun,sandbox", "agy's own MCP config names the session's servers, which it connects at its start");
+  assert.equal(servers, ["agentrun", SANDBOX_MCP].sort().join(","), "agy's own MCP config names the session's servers, which it connects at its start");
   const kept = async () => JSON.stringify(await states());
   await until(async () => (await kept()).includes(`conversations/${id}.db`) && (await kept()).includes(`brain/${id}/plan.md`), `its conversation's state kept: ${said()}`);
   assert.ok(!(await kept()).includes(".db-shm"), "a database's shared memory is never kept");
