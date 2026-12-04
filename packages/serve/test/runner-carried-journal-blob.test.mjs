@@ -63,6 +63,9 @@ async function writeThenRead(t, carried, lines, control, { journalCut = true } =
         seen.blobs = journal.records(STREAM).filter((record) => record.blob).length;
         // The next turn's drive, opened again on the session as the store holds it: the rollout it resumes Codex from.
         const next = await openDrive({ writer: await sessions.open(KEY), signal: deps.signal });
+        // Each blob's pieces as the store holds them, joined in order: what a reader would get, whatever their name.
+        const pieces = (await next.world.store.read()).filter((record) => record.kind === "kernel.blob").map((record) => record.data);
+        seen.joined = [...new Set(pieces.map((piece) => piece.hash))].map((hash) => pieces.filter((piece) => piece.hash === hash).sort((a, b) => a.piece - b.piece).map((piece) => piece.text).join(""));
         try {
           seen.read = (await readJournal(next, STREAM)).map((record) => record.data);
         } catch (error) {
@@ -196,4 +199,20 @@ test("a run carrying its own key, its journal handed no cut: the runner cuts a k
   assert.equal(seen.blobs, 1);
   if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: true }, "no piece in the store holds the key, nor either half of it whole");
   assert.match(seen.error ?? "", /pieces no longer join to text with that hash/);
+});
+
+test("a run carrying its own key, its journal handed no cut: a key split 7/7 by a blob's piece boundary, each half shorter than FRAGMENT_MIN, is cut by the runner reading the pieces as one record", async (t) => {
+  // 14 characters, so the boundary leaves 7 on each side: no end of either piece is a piece of the key long enough to cut.
+  const carried = `xk${randomBytes(6).toString("hex")}`;
+  assert.equal(carried.length, 14);
+  const line = straddling(carried, false);
+  const text = JSON.stringify(line);
+  const at = text.indexOf(carried);
+  assert.equal(2 * 1024 * 1024 - at, 7, "the boundary splits the key 7/7");
+  const seen = await writeThenRead(t, carried, [line], "result", { journalCut: false });
+  assert.equal(seen.blobs, 1);
+  assert.equal(seen.joined?.length, 1);
+  assert.ok(!seen.joined[0].includes(carried), "the store's pieces, joined, hold no whole key");
+  assert.ok(!(seen.read ?? []).some((read) => String(read).includes(carried)), "nothing read back holds the key");
+  assert.match(seen.error ?? "", /pieces no longer join to text with that hash/, "the read fails closed");
 });
