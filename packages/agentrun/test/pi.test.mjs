@@ -5,7 +5,7 @@
 // an extension's dialog is answered, a dropped connection is attached again (what was typed meanwhile kept), and
 // leaving leaves the session running for the next TUI, which draws it whole.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
@@ -17,6 +17,7 @@ import { paneUp } from "../lib/pane.mjs";
 import { PI, piPane } from "../lib/pi.mjs";
 import { applyAssistantEvent, commandFor, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
+import { checkout, paneOf, projectServer as projectServerOf } from "./pane-support.mjs";
 
 const TOKEN = "pi-test-token-0123456789";
 const PI_CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
@@ -582,51 +583,8 @@ test("a session switch on a pane, made by any TUI attached (/new here), is drawn
   await Promise.all([a.result, b.result]);
 });
 
-/** A server with `agents` (one page), their creation, and a pane's start (answered `existing: true` when `existing`).
- *  `seen.requests` in order; the bodies of `seen.agents` and `seen.runs`. */
-async function projectServer(t, { agents = [], existing = false, missing = [] } = {}) {
-  const seen = { requests: [], agents: [], runs: [] };
-  const listed = [...agents];
-  const server = createServer(async (req, res) => {
-    let body = "";
-    for await (const chunk of req) body += chunk;
-    if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
-    const json = (status, value) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
-    seen.requests.push(`${req.method} ${req.url}`);
-    if (req.method === "GET" && req.url.startsWith("/v2/agents?")) return json(200, { agents: listed, next_cursor: null });
-    if (req.method === "POST" && req.url === "/v2/agents") {
-      const made = JSON.parse(body);
-      seen.agents.push(made);
-      listed.unshift({ agent_id: made.definition.id, definition: made.definition });
-      return json(201, { agent_id: made.definition.id });
-    }
-    const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(req.url);
-    if (req.method === "POST" && start) {
-      seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
-      if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
-      return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
-    }
-    res.writeHead(404).end();
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
-  return { seen, base: `http://127.0.0.1:${server.address().port}/v2` };
-}
-
-/** piPane run as a command of this CLI's (the flags and the token as `agentrun pi` takes them), in the git checkout
- *  `gitDir` (its GIT_DIR) or none: `{ code, pane, said }`. */
-async function piPaneOf(base, argv, env, gitDir) {
-  const said = [];
-  const io = { stdout: { write: () => true }, stderr: { write: (text) => (said.push(String(text)), true) } };
-  let pane;
-  const command = {
-    command: ["pane"], pathParams: [], help: [], summary: "", route: "", restArgs: true,
-    options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" } },
-    run: async ({ values, args, env: given, io: out, cli: c }) => ((pane = await piPane({ values, args, env: given, io: out, cli: c, target: c.targetOf(values, given) })), 0),
-  };
-  const code = await runLocal(command, ["pane", ...argv, "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN, ...(gitDir ? { GIT_DIR: gitDir } : { GIT_DIR: "/nonexistent-git-dir" }) }, io);
-  return { code, pane, said: said.join("") };
-}
+const projectServer = (t, opts) => projectServerOf(t, TOKEN, opts);
+const piPaneOf = (base, argv, env, gitDir) => paneOf(piPane, TOKEN, base, argv, env, gitDir);
 
 test("agentrun pi imports its TUI (seconds, cold) while the pane starts, not after: the import is under way before the run's start is asked for", { timeout: 30_000 }, async (t) => {
   const { env } = scratch("pi-load");
@@ -640,14 +598,6 @@ test("agentrun pi imports its TUI (seconds, cold) while the pane starts, not aft
   assert.deepEqual(server.seen.requests.slice(0, 1), ["POST /v2/agents/pi/runs"], "and the start was asked for meanwhile");
 });
 
-/** A git checkout whose origin is `url`: its .git folder. */
-function checkout(dir, url) {
-  const repo = join(dir, "repo");
-  mkdirSync(repo, { recursive: true });
-  execFileSync("git", ["init", "-q", repo], { stdio: "ignore" });
-  execFileSync("git", ["-C", repo, "remote", "add", "origin", url], { stdio: "ignore" });
-  return join(repo, ".git");
-}
 
 test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever CLI made it), else one made for pi; a live pane joined; a new session, resume's pick, or with --run the session as left", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("pi-pane-of");

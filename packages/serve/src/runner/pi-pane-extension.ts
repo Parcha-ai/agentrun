@@ -131,12 +131,12 @@ type Probe = { readable: boolean; writable: boolean; head: Buffer };
 /** The operations of one tool call, in the sandbox through the bridge. A path's probe (whether it is there, readable,
  *  writable, and its first bytes) is asked once per call, so a read is two programs in the sandbox: its probe, then
  *  its bytes. `mode` is what access checks: read (pi's read) or read and write (pi's edit). */
-export function sandboxOperations(signal: AbortSignal | undefined, mode: "r" | "rw" = "r"): ReadOperations & WriteOperations & EditOperations {
+export function sandboxOperations(signal: AbortSignal | undefined, mode: "r" | "rw" = "r", env: NodeJS.ProcessEnv = process.env): ReadOperations & WriteOperations & EditOperations {
   const probes = new Map<string, Promise<Probe>>();
   const probe = (path: string) => {
     let asked = probes.get(path);
     if (!asked) {
-      asked = bridgeCall<{ readable: boolean; writable: boolean; head: string }>("/probe", { path }, signal).then((got) => ({ ...got, head: Buffer.from(got.head, "base64") }));
+      asked = bridgeCall<{ readable: boolean; writable: boolean; head: string }>("/probe", { path }, signal, undefined, env).then((got) => ({ ...got, head: Buffer.from(got.head, "base64") }));
       probes.set(path, asked);
     }
     return asked;
@@ -149,21 +149,21 @@ export function sandboxOperations(signal: AbortSignal | undefined, mode: "r" | "
     detectImageMimeType: async (path) => imageMimeType((await probe(path)).head),
     readFile: async (path) => {
       const parts: Buffer[] = [];
-      await bridgeCall("/read", { path }, signal, (data) => parts.push(data));
+      await bridgeCall("/read", { path }, signal, (data) => parts.push(data), env);
       return Buffer.concat(parts);
     },
-    createReadStream: (path, options) => readStream(path, options.signal ?? signal),
+    createReadStream: (path, options) => readStream(path, options.signal ?? signal, env),
     // The file's folders are made by its write (pi's write asks this first): one program, not two.
     mkdir: async () => {},
     writeFile: async (path, content) => {
       probes.delete(path);
-      await bridgeCall("/write", { path, content }, signal);
+      await bridgeCall("/write", { path, content }, signal, undefined, env);
     },
   };
 }
 
 /** A file's bytes as they come from the sandbox; its reader stopping (enough lines) ends the read there. */
-async function* readStream(path: string, signal: AbortSignal | undefined): AsyncGenerator<Uint8Array> {
+async function* readStream(path: string, signal: AbortSignal | undefined, env: NodeJS.ProcessEnv = process.env): AsyncGenerator<Uint8Array> {
   const stop = new AbortController();
   const off = () => stop.abort(signal?.reason);
   signal?.addEventListener("abort", off, { once: true });
@@ -174,7 +174,7 @@ async function* readStream(path: string, signal: AbortSignal | undefined): Async
   const call = bridgeCall("/read", { path }, stop.signal, (data) => {
     queue.push(data);
     wake?.();
-  }).then(
+  }, env).then(
     () => void (finished = true),
     (error: unknown) => void ((failure = error), (finished = true)),
   ).finally(() => wake?.());
@@ -199,7 +199,7 @@ async function* readStream(path: string, signal: AbortSignal | undefined): Async
 /** A shell command in the sandbox, as pi's bash runs one: its output as it comes, its exit code; `aborted` and
  *  `timeout:<s>` thrown as pi's own shell throws them. pi's environment is not sent: the sandbox runs every program with
  *  its own. */
-export const sandboxBash = (cwd?: string): BashOperations => ({
+export const sandboxBash = (cwd?: string, env: NodeJS.ProcessEnv = process.env): BashOperations => ({
   exec: async (command, givenCwd, { onData, signal, timeout }) => {
     const stop = new AbortController();
     const off = () => stop.abort(signal?.reason);
@@ -207,7 +207,7 @@ export const sandboxBash = (cwd?: string): BashOperations => ({
     let timedOut = false;
     const timer = timeout && timeout > 0 ? setTimeout(() => ((timedOut = true), stop.abort(new Error("timeout"))), timeout * 1000) : undefined;
     try {
-      return await bridgeCall<{ exitCode: number | null }>("/exec", { command, cwd: cwd ?? givenCwd }, stop.signal, onData);
+      return await bridgeCall<{ exitCode: number | null }>("/exec", { command, cwd: cwd ?? givenCwd }, stop.signal, onData, env);
     } catch (error) {
       if (signal?.aborted) throw new Error("aborted");
       if (timedOut) throw new Error(`timeout:${timeout}`);
