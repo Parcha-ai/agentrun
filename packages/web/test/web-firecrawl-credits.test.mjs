@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { FIRECRAWL_PDF_PAGES_IN_TIME, FIRECRAWL_SCRAPE_TIMEOUT_MS, firecrawlScrapeBody, firecrawlSearchBody, firecrawlSettingsProblems } from "../dist/providers/firecrawl.js";
 import { KEYED_MAX_BYTES } from "../dist/providers/keyed.js";
 import { network } from "./fixtures/fake-network.mjs";

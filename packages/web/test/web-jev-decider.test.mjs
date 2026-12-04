@@ -6,7 +6,7 @@
 // here is a fake factory over the scoring fake (fixtures/decide-runs.mjs); no socket leaves the machine.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { decideWeb, scoringProvider, SCORES, TASK } from "./fixtures/decide-runs.mjs";
 
 const SENTINEL = "ts-sentinel-web-0c1d2e3f4a5b";
@@ -38,7 +38,7 @@ test("jevWebDecider builds Jev on the key, price and fetch it is handed: JEV_MOD
   assert.equal(got.model, web.JEV_MODEL);
   assert.deepEqual(jev.built, [{ apiKey: "fake-test-key", fetch: fetchGiven }], "jevProvider was given the handed key and fetch, nothing else");
   const w = decideWeb({ decider: got.decider });
-  const { answer } = await w.search("widgets delaware", { n: 4, task: TASK });
+  const { answer } = await w.search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.deepEqual(jev.asked.map(({ request }) => request.model), ["jev-1.14.0"], "the sift went out on jev-1.14.0");
   assert.deepEqual(answer.results.map((r) => r.relevance), [0.9, 0.21, 0.2, 0.05], "the results were reranked by relevance, every one kept");
   assert.match(answer.sift, /^jev ordered 4 results by relevance/);
@@ -58,7 +58,7 @@ async function chargesFor(cost_usd) {
     return web.settledCharge(sent, fee.usd);
   };
   const decider = web.deciderFrom(jev.jevProvider({ apiKey: "k" }), { price: PRICE });
-  await decideWeb({ decider, pay }).search("widgets delaware", { n: 4, task: TASK });
+  await decideWeb({ decider, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   return filed;
 }
 
@@ -84,7 +84,7 @@ async function receiptFor(cost_usd, cost_basis) {
     return web.settledCharge(sent, fee.usd);
   };
   const decider = web.deciderFrom(jev.jevProvider({ apiKey: "k" }), { price: PRICE });
-  const { receipt } = await decideWeb({ decider, pay }).search("widgets delaware", { n: 4, task: TASK });
+  const { receipt } = await decideWeb({ decider, pay }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   return { charged, receipt, lines: receipt.cost.lines.filter((line) => line.by === "jev") };
 }
 

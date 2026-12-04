@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
 import { Dialog } from "../ui/dialog";
-import { type Answer, type Decision, type Effect, type Evidence, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, usd, verdictOf } from "../lib/runGraph";
+import { type Answer, type Decision, type Effect, type Evidence, isHeld, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, usd, verdictOf } from "../lib/runGraph";
 import { cn } from "../lib/cn";
 import { kindWithModel } from "../lib/nodeModel";
 import { nodesWord } from "../lib/wfGraph";
@@ -13,7 +13,11 @@ import { mcpCallTool } from "../lib/mcpTool";
 import type { ReadRunFile } from "../client";
 
 const CONTAINERS = new Set(["chain", "parallel", "route", "map", "loop", "workflow"]);
-const STATE_TONE: Record<string, "success" | "active" | "error" | "warning" | "muted" | "plain"> = { done: "success", working: "active", failed: "error", review: "warning", escalated: "warning", stopped: "muted", "not-run": "muted", pending: "plain" };
+const STATE_TONE: Record<string, "success" | "active" | "error" | "warning" | "muted" | "plain"> = { done: "success", working: "active", held: "warning", failed: "error", review: "warning", escalated: "warning", stopped: "muted", "not-run": "muted", pending: "plain" };
+/** A held run's begun node or item (runGraph isHeld): the server serves it working, with nothing new starting, and the
+ *  drawer says so, as the graph draws it (runMarks). */
+const HELD = "Held: the run is paused or at its cap. A call already in flight still finishes; nothing new starts until it resumes.";
+const shownState = (status: string | undefined, held: boolean) => (held && status === "working" ? "held" : status);
 const stateWord = (s: string) => (s === "review" ? "needs review" : s.replace("-", " "));
 
 export function StateChip({ state }: { state: string | undefined }) {
@@ -46,6 +50,7 @@ export function NodeDrawer({ data, selected, onSelect, onClose, readFile, shared
   const effectsHere = data.effects.filter((e) => e.node === node.path);
   const inMap = !!mapPath && node.kind !== "map";
   const time = span(run?.startedAt, run?.endedAt);
+  const held = isHeld(data.run);
 
   return (
     <aside className="flex min-h-0 flex-col bg-background" aria-label="Node details">
@@ -59,7 +64,7 @@ export function NodeDrawer({ data, selected, onSelect, onClose, readFile, shared
             </p>
             <h2 className="mt-1 break-words font-mono text-lg font-semibold leading-tight">{item ? itemLabel(data, mapPath!, item.index) ?? `Item ${item.index + 1}` : node.label}</h2>
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <StateChip state={item ? item.status : run?.status} />
+              <StateChip state={shownState(item ? item.status : run?.status, held)} />
               {item && (() => { const o = itemOutcome(data, mapPath!, item); return o.outcome ? <span className="font-mono text-label" title={o.pNote}>outcome <b className={TONE_TEXT[o.tone ?? ""]}>{o.outcome}</b>{o.p !== undefined && <span className="text-muted-foreground"> · {p2(o.p)}</span>}</span> : null; })()}
               {meta.decision && <ProviderChip provider={meta.provider} />}
               {meta.decision && (run?.model ?? meta.model) && <span className="font-mono text-label text-muted-foreground">{run?.model ?? meta.model}</span>}
@@ -72,14 +77,14 @@ export function NodeDrawer({ data, selected, onSelect, onClose, readFile, shared
         {item && <button type="button" className="caps mt-3 text-label text-muted-foreground hover:text-foreground" onClick={() => onSelect({ path: mapPath!, item: null })}>All {data.nodes[mapPath!]?.items?.length} items of {data.graph.nodes.find((n) => n.path === mapPath)?.label}</button>}
       </header>
       <div className="min-h-0 flex-1 space-y-5 overflow-auto px-5 py-5">
-        {item ? <ItemDetail data={data} mapPath={mapPath!} index={item.index} status={item.status} readFile={readFile} zoom={setZoom} shared={shared} />
-          : node.kind === "map" ? <ItemTable data={data} mapPath={node.path} onSelect={onSelect} />
+        {item ? <ItemDetail data={data} mapPath={mapPath!} index={item.index} status={shownState(item.status, held)!} readFile={readFile} zoom={setZoom} shared={shared} />
+          : node.kind === "map" ? <ItemTable data={data} mapPath={node.path} onSelect={onSelect} held={held} />
           : inMap && (decisionsHere.length || effectsHere.length) ? <PerItem data={data} path={node.path} mapPath={mapPath!} onSelect={onSelect} />
           : <>
               {node.kind === "parallel" && <Jury data={data} path={node.path} onSelect={onSelect} />}
               {decisionsHere.map((d, k) => <VerdictCard key={d.id ?? k} d={d} readFile={readFile} zoom={setZoom} shared={shared} />)}
               {effectsHere.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={setZoom} shared={shared} />)}
-              {!decisionsHere.length && !effectsHere.length && node.kind !== "parallel" && <NoRecord kind={node.kind} status={run?.status} meta={meta} />}
+              {!decisionsHere.length && !effectsHere.length && node.kind !== "parallel" && <NoRecord kind={node.kind} status={shownState(run?.status, held)} meta={meta} />}
             </>}
         <Definition workflow={data.workflow} path={node.path} kind={node.kind} />
       </div>
@@ -90,7 +95,7 @@ export function NodeDrawer({ data, selected, onSelect, onClose, readFile, shared
 
 function NoRecord({ kind, status, meta }: { kind: string; status?: string; meta: ReturnType<typeof nodeMeta> }) {
   const text = meta.decision
-    ? status === "working" ? "Asking now. The verdict shows here when the answer comes back." : "Not asked yet."
+    ? status === "working" ? "Asking now. The verdict shows here when the answer comes back." : status === "held" ? HELD : "Not asked yet."
     : kind === "code" ? "A code node: a pure transform of the run's state. It calls nothing, so it leaves no record of its own."
     : kind === "route" ? "Routed by a value already in the state: no model was asked."
     : CONTAINERS.has(kind) ? "Its nodes are drawn inside it. Pick one to see what it did." : "Nothing recorded yet.";
@@ -98,13 +103,13 @@ function NoRecord({ kind, status, meta }: { kind: string; status?: string; meta:
 }
 
 /** Every item of a map: its document, state, verdict, cost and time. A row opens the item. */
-function ItemTable({ data, mapPath, onSelect }: { data: RunGraph; mapPath: string; onSelect: (s: Selection) => void }) {
+function ItemTable({ data, mapPath, onSelect, held }: { data: RunGraph; mapPath: string; onSelect: (s: Selection) => void; held: boolean }) {
   const items = data.nodes[mapPath]?.items ?? [];
   const c = itemCounts(items);
   return (
     <section>
       <div className="mb-3 grid grid-cols-5 border">
-        {([["Items", c.total], ["Done", c.done], ["Working", c.working], ["Review", c.review], ["Failed", c.failed]] as const).map(([l, n]) => (
+        {([["Items", c.total], ["Done", c.done], [held ? "Held" : "Working", c.working], ["Review", c.review], ["Failed", c.failed]] as const).map(([l, n]) => (
           <div key={l} className="border-r px-3 py-2 last:border-r-0"><p className="caps text-micro text-muted-foreground">{l}</p><p className="font-mono text-lg font-semibold tabular-nums">{n}</p></div>
         ))}
       </div>
@@ -119,7 +124,7 @@ function ItemTable({ data, mapPath, onSelect }: { data: RunGraph; mapPath: strin
               <tr key={it.index} className="cursor-pointer hover:bg-accent" onClick={() => onSelect({ path: mapPath, item: it.index })}>
                 <td className="border-b py-1.5 pr-2 tabular-nums text-muted-foreground">{it.index + 1}</td>
                 <td className="max-w-[140px] truncate border-b py-1.5 pr-2" title={itemLabel(data, mapPath, it.index)}>{itemLabel(data, mapPath, it.index) ?? "—"}</td>
-                <td className="border-b py-1.5 pr-2"><StateChip state={it.status} /></td>
+                <td className="border-b py-1.5 pr-2"><StateChip state={shownState(it.status, held)} /></td>
                 <td className="max-w-[150px] truncate whitespace-nowrap border-b py-1.5 pr-2" title={[o.pNote, ...ds.map((d) => verdictOf(d))].filter(Boolean).join(", ")}>
                   {o.outcome ? <><span className={cn("font-semibold", TONE_TEXT[o.tone ?? ""])}>{o.outcome}</span>{o.p !== undefined && <span className="ml-2 tabular-nums text-muted-foreground">{p2(o.p)}</span>}</>
                     : ds.map((d) => verdictOf(d)).filter(Boolean).join(", ") || <span className="text-muted-foreground">—</span>}
@@ -220,6 +225,7 @@ function ItemDetail({ data, mapPath, index, status, readFile, zoom, shared = fal
         </div>
       ) : null)}
       {status === "working" && !records.some((r) => r.ds.length) && <p className="border border-dashed px-4 py-3 text-body text-muted-foreground">In flight: the verdict shows here when it comes back.</p>}
+      {status === "held" && !records.some((r) => r.ds.length) && <p className="border border-dashed px-4 py-3 text-body text-muted-foreground">{HELD}</p>}
     </div>
   );
 }
@@ -493,9 +499,12 @@ function RunImage({ file, readFile, alt, className, box }: { file: string; readF
     }, (e: unknown) => {
       if (!ctl.signal.aborted) setImage({ file, error: e instanceof Error ? e.message : String(e) });
     });
+    // What this read drew goes with its URL: a file that comes back (a map's item 1, item 2, then item 1 again) is read
+    // again, never drawn from the URL revoked here.
     return () => {
       ctl.abort();
       if (url) URL.revokeObjectURL(url);
+      setImage(null);
     };
   }, [file, near]);
   const now = image?.file === file ? image : null;

@@ -3,7 +3,8 @@
 // answered a 4xx other than a 408) and answers what it did (web's Charge), its hold standing where the settle failed.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parallelSearchFee, PaidRefused } from "@parcha/agentrun-web";
+import { PaidRefused } from "@parcha/agentrun-web";
+import { parallelSearchFee } from "@parcha/agentrun-web/server";
 import { bookedIn, paidRequest } from "../dist/paid-calls.js";
 
 const FEE = parallelSearchFee(10);

@@ -207,7 +207,7 @@ export const firecrawl = defineProvider(
     const asked = (settings ?? {}) as FirecrawlSettings;
     const client = key === undefined ? null : firecrawlClient(key, send ?? fetch, pay, endpoint ?? FIRECRAWL_API_URL, { ownerPaid: ownerPaid === true });
     return {
-      search: (ask, _deadline, signal, _bounds, _client, fees) => firecrawlSearched(ask, keyedOn(client, fees), asked, signal),
+      search: ({ ask, deadline, fees }) => firecrawlSearched(ask, keyedOn(client, fees), asked, deadline),
       read: (url, { signal, fees }) => firecrawlRead(url as string, keyedOn(client, fees), asked, signal),
       unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Firecrawl key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
     };

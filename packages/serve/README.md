@@ -282,7 +282,13 @@ rule ([Traces](#traces-opentelemetry)). A record is the line itself, its time th
 `event`, and each of its fields an attribute under `agentrun.` (`agentrun.run`, `agentrun.status`); a line with a run
 carries the run's trace id, so a backend shows a run's lines in its trace. A runner's line in words about a run (a lost
 claim, an error while it held the run) carries `agentrun.run` and the run's trace id too. Its severity is INFO, WARN for a runner that
-lost a claim or refuses to claim, and ERROR for a runner's error, whichever stream the line is on. The runner's gauge
+lost a claim or refuses to claim, and ERROR for a runner's error, whichever stream the line is on. A line that reports
+trouble says its level in a `level` field, and its record is at that level when it is higher: `level=error` when an
+operation of the server's own failed (a store or file read or write, a sweep or tick that threw, an undo) or a request
+was answered 500, `level=warn` when one was retried later, degraded or dropped something (a setting refused or
+unreadable, an outside service unavailable or refusing, messages dropped) or a request was answered 502, 503 or 504. A
+run or request that fails for its own reasons (a run's error, a 4xx or 501, a refused credential) says no level and
+stays INFO, as does a race the next read repairs. The runner's gauge
 line (`runner_gauge`, once a minute) is not sent, and `AGENTRUN_LOG=quiet` leaves the request lines out of the records
 as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
 on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
@@ -980,9 +986,12 @@ runner, and restart them to change it.
 A sandbox agent's `bash` runs in a box, a machine apart from this server. Docker is the default box and the only one offered
 with no setup: a Docker container made for each run, which binds the run's `work/` and nothing else. Every other provider
 whose sandbox can hold the run's folder is a box too: `daytona`, `modal`, `e2b`, `agent37`, `morph`, `cloudflare`, `fly`,
-`render`, `boxd`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` and `freestyle`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
+`render`, `boxd`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime`, `freestyle` and `archil`. Such a box runs on a sandbox computer from that provider, offered once `AGENTRUN_BOXES` lists it
 and the keys its computer provider needs are set (the environment, or Settings → Computers): `AGENTRUN_BOXES=docker,e2b`
-with `E2B_API_KEY` set offers both. A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
+with `E2B_API_KEY` set offers both. Archil's box takes no key of its own: listed there, it runs on the Archil key and
+region a server with Archil on (Mode 2) already holds, in an AWS region only (Archil's GCP region has no sandboxes),
+mounts the run's folder from the agent's Archil disk, and is paused while the run waits for a person, then resumed with
+its processes as they were. A box is a provider that serves a sandbox, takes the run's folder (a bind, an Archil
 mount or a synced folder), starts with no image named and keeps to the allow-list or has no network; Orgo (desktops), the
 phone, the hosted browsers and smol cloud (whose disk sits where the folder would) are not. No box holds a key. A Docker
 box on Linux reaches the package registries and GitHub through a proxy, and nothing else; so does a vendor's box, through
@@ -1392,7 +1401,7 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | Kind | What the agent gets | Providers |
 |---|---|---|
 | `none` | The run's folder alone: no computer, and no provider (`{"kind": "none"}`) | |
-| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `cloudflare` (through a relay Worker you deploy) |
+| `sandbox` | A Linux shell, with files and processes | `docker`, `daytona`, `modal`, `e2b`, `boxd`, `smolcloud`, `groundbox`, `vercel`, `sprites`, `instabox`, `northflank`, `maritime` (on a server with a public https address, which its machines dial), `freestyle` (from the box snapshot it builds in the account), `cloudflare` (through a relay Worker you deploy), `archil` (with Archil on, in an AWS region) |
 | `desktop` | The computer's tools (`computer_observe`, `computer_act`, `computer_screenshot`), the computer as `codemode`'s `computer`, and a shell where its provider mounts the run's folder | `docker` (with an image that has an X server), `e2b`, `orgo`, `boxd`, `groundbox`, or [a paired computer](#a-persons-own-computer) by its id |
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
@@ -1472,8 +1481,9 @@ key each restart, the old one left on the workspace), `MORPH_API_KEY`, `ORGO_API
 `BOXD_REGION` optional), `SMOLCLOUD_API_KEY`, `GROUNDBOX_API_KEY`, `CLOUDFLARE_RELAY_URL` and `CLOUDFLARE_RELAY_TOKEN` (the relay Worker's,
 `packages/computer/relays/cloudflare`), `FLY_API_TOKEN` and `FLY_APP`, `RENDER_API_KEY` and `RENDER_WORKSPACE_ID`, `VERCEL_TOKEN` with `VERCEL_TEAM_ID`
 and `VERCEL_PROJECT_ID`, `SPRITES_TOKEN`, `INSTABOX_API_KEY`, `NORTHFLANK_API_TOKEN` with
-`NORTHFLANK_COMPUTER_PROJECT_ID` (and `NORTHFLANK_COMPUTER_TEAM_ID` for an organisation token), `MARITIME_API_KEY`
-and `FREESTYLE_API_KEY`; Docker takes none.
+`NORTHFLANK_COMPUTER_PROJECT_ID` (and `NORTHFLANK_COMPUTER_TEAM_ID` for an organisation token), `MARITIME_API_KEY`,
+`FREESTYLE_API_KEY` and `ARCHIL_API_KEY` (unset, the Archil account key saved with `PUT /v2/workspace/archil`); Docker
+takes none.
 `GET /v2/computers/running` lists every run still going (queued, working, paused or waiting on its person) whose agent
 has a computer, newest first, each as `GET /v2/runs/{run_id}` answers it: its `computer` says the kind and provider,
 `starting`, `ready` or `taken_over` while its owner drives it, and a held run's hold. The runs list carries no
@@ -3953,6 +3963,59 @@ never opens a completed run again for one it already has. A firing to a run that
 5 s), and a trigger holds at most 20 firings due: past them a webhook event and a run now answer `429 rate_limited`
 with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
 
+#### Conversations: one run per sender thread
+
+`conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and
+the thread one run. A client for a chat tool posts each message of a thread to the trigger's hook; the first starts
+the thread's run, and the rest go to that run.
+
+```json
+{ "name": "support", "source": { "kind": "webhook", "conversation": true },
+  "target": { "kind": "start_run", "agent_id": "helper", "input": { "content": "Answer the thread." }, "max_cost_usd": 1 } }
+```
+
+The request is signed as any webhook's is, and its `webhook-id` is still its firing's key, so a sender's retry is its
+one firing. Its body is JSON:
+
+```json
+{ "conversation": "T024:C042:1733300000.000100", "text": "What changed in the deploy?", "user": "U042" }
+```
+
+- `conversation`: the thread's key, 1 to 256 of `A-Z a-z 0-9 : . _ -` (`team:channel:thread`, say). Missing or bad, the
+  request is `422` naming the field, and nothing is recorded.
+- `opens` (optional, default `true`): whether the event may start a run for a thread that has none. A client sends
+  `false` for an event that only continues a thread (a reply in a thread no mention started).
+- `text` (optional): what the run is told. Absent, it is the whole body, as for any webhook.
+- Any other top-level field of a string, number or boolean value, named in lowercase letters, digits, `_` and `-`, is
+  named on the payload's tag (`user="U042"`), at most 20, each cut to 200 characters.
+
+A thread with no run, or whose run failed or was cancelled, or that was forgotten, starts a run at its next event that
+opens: the trigger's input, then the event in its `<trigger-payload ... untrusted>` tag. A later event in the thread
+is a message to that run, as `POST /v2/runs/{id}/messages` sends one: a steer while it works, the answer to its
+question, a follow-up that opens a completed run again. Its text is the event's tag and the line that says what fired
+it, not the trigger's input again. It is the trigger's, never the owner's: its origin is
+`{kind: "trigger", trigger_id, source: "webhook", owner: false}`, and the timeline shows it with `origin: "trigger"`. Its
+firing is `sent`, with the run's id. A run waiting on an approval or its cap takes no event (`skipped`, "The run is
+waiting on a person."), nor one that no longer takes messages (`skipped` in the run's words); neither counts toward the
+trigger's pause. An event with `opens: false` in a thread with no run is `skipped`, reason `no conversation`, answered
+`200`, and starts nothing.
+
+The answer is the firing, with its `conversation` and its `run_id`: at once for an event that reaches a run, `null`
+for one that starts a run until that run has started. A client reads it then from
+`GET /v2/triggers/{trigger_id}/firings/{firing_key}`, the one firing by its key, readable with a token and scoped to the
+workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active, and
+past it a thread's first event waits due, as does an event that would open a completed run again. A thread's later
+events received while its first still waits (due, or handed to the launch hook's host, which has not started its run)
+wait behind it and reach the run it starts. If the first ends with no run (it failed, or its host released it), the
+next waiting event that opens starts the thread's run in its place, and one that does not is `skipped`. The trigger
+keeps a thread 30 days after its last event, and its 1,000 latest threads: past either, the thread's next event that
+opens starts a new run. A trigger moved to another agent forgets its threads.
+
+`GET /v2/triggers/{trigger_id}/conversations/{key}` reads a thread as the trigger does: `{key, state, run_id, last_at}`,
+`state` being `none` (no run to reach), `opening` (its first event has not started its run yet) or `open` (`run_id`
+takes its events). A thread the trigger does not keep reads `none`, so a client keeps no thread state of its own: it
+asks here for the run to stop, say. It is token-readable and scoped to the workspace as the firing read is.
+
 ### Composio triggers
 
 A trigger with `source: {kind: "composio", server, event, config}` starts a run on an event in an app that a saved
@@ -6266,7 +6329,8 @@ A price sheet that quotes by the hour divides by 3,600 (a vCPU at $0.0504 an hou
 is its provider's own figure where the provider's answer gives one (Daytona: vCPUs, memory, disk and GPUs; Agent37:
 vCPUs, memory and disk; E2B, Fly and Render: vCPUs and memory), else what its create asked for. Modal reads no size back
 and bills a sandbox by its use up to the limits its create set, so a Modal computer holds those limits (2 vCPUs and
-4096 MB unless the spec asks other sizes), the most its time can bill. Nothing is built in: a provider that bills nothing (`docker`) is $0,
+4096 MB unless the spec asks other sizes), the most its time can bill. One list price is built in, Archil's ($0.055 a vCPU-hour, $0.020 a GiB-hour), and a setting
+wins over it. A provider that bills nothing (`docker`) is $0,
 a resource set to `0` is $0 (its time booked at $0, its line `estimate` with `usd` 0), and with no setting a resource
 is unpriced.
 

@@ -4,7 +4,7 @@
 // and settledUsd (the cost said, never above the hold; the hold where none was said; $0 for one never billed).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { exaClient } from "../dist/providers/exa.js";
 
 const FEE = { name: "Parallel's search", by: "parallel", usd: 0.002, basis: "Parallel's list price" };

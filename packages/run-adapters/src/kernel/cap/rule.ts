@@ -41,7 +41,10 @@ export function priced(request: ModelCapRequest) {
   const price = request.model.price;
   if (bound === undefined || price === null) return undefined;
   const asked = outputAsked(request);
-  const cost = requestPrice(pricingOf(price), bound, request.feeUsd ?? 0, cachedOf(request, bound));
+  const provider = requestPrice(pricingOf(price), bound, request.feeUsd ?? 0, cachedOf(request, bound));
+  // On a run with rates, in the host's dollars, as the cap and every figure judged beside it are (ModelCapRequest.rate).
+  const rate = request.rate;
+  const cost = rate === undefined ? provider : (output: number) => provider(output) * rate;
   return { asked, cost, least: asked === undefined ? 0 : outputLeast(request, asked) };
 }
 

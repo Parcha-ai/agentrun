@@ -3,7 +3,7 @@
 // that does not, unmetered included, refuses it unsent.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { settledCharge } from "../dist/index.js";
+import { settledCharge } from "../dist/server.js";
 import { keyedClient } from "../dist/providers/keyed.js";
 
 const exa = (pay) => {

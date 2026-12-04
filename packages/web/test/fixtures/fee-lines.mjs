@@ -3,7 +3,8 @@
 // booked, and what the model reads (the answer's text, or the error the call threw). fee-lines.golden.json holds what
 // each case gave when it was written; the tests hold every later build to it byte for byte.
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import { createWeb, deciderFrom, searchText, webFetchText } from "../../dist/index.js";
+import { createWeb } from "../../dist/index.js";
+import { deciderFrom, searchText, webFetchText } from "../../dist/server.js";
 import { exaClient } from "../../dist/providers/exa.js";
 import { capOf } from "./fee-cap.mjs";
 import { decideWeb, LONG, pagesOf, scoringProvider, TASK } from "./decide-runs.mjs";
@@ -80,7 +81,7 @@ async function outcome(cap, call) {
 // No direct fetch after a provider that gave no page: what the direct reader makes of a page may differ from one run to
 // the next on a loaded machine, and it books nothing.
 const PARALLEL_ONLY = { search: ["parallel"], fetch: ["parallel"] };
-const search = (w, options = {}) => () => w.search("widgets delaware", { n: 3, ...options });
+const search = (w, options = {}) => () => w.search({ objective: "widgets delaware" }, { n: 3, ...options });
 const fetch = (w, options = {}) => () => w.fetch(PUBLIC, options);
 
 /** Each case by name: what it runs. */

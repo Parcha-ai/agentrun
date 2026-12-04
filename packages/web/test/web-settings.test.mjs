@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import fakeParallel, { CANARY, resetFauxParallel } from "./fixtures/faux-parallel.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 import { withEnv } from "./support.mjs";
@@ -25,7 +25,7 @@ function parallelWeb(t, settings) {
 
 test("Parallel with no settings: the search and extract the web tools have always sent", async (t) => {
   const { w, sent } = parallelWeb(t);
-  await w.search("widgets delaware", { n: 3 });
+  await w.search({ objective: "widgets delaware" }, { n: 3 });
   await w.fetch(PUBLIC);
   assert.deepEqual(sent, [
     { path: "/v1/search", body: { objective: "widgets delaware", search_queries: ["widgets delaware"], mode: "fast", advanced_settings: { max_results: 3 } } },
@@ -36,7 +36,7 @@ test("Parallel with no settings: the search and extract the web tools have alway
 
 test("Parallel's settings shape its requests and fee: mode, total excerpt characters, domains, a date floor, freshness", async (t) => {
   const { w, sent, fees } = parallelWeb(t, { mode: "advanced", maxCharsTotal: 20_000, includeDomains: [".gov"], excludeDomains: ["spam.gov"], afterDate: "2026-01-01", maxAgeSeconds: 3_600 });
-  await w.search("widgets delaware", { n: 3 });
+  await w.search({ objective: "widgets delaware" }, { n: 3 });
   await w.fetch(PUBLIC);
   assert.deepEqual(sent, [
     { path: "/v1/search", body: { objective: "widgets delaware", search_queries: ["widgets delaware"], mode: "advanced", max_chars_total: 20_000, advanced_settings: { max_results: 3, source_policy: { include_domains: [".gov"], exclude_domains: ["spam.gov"], after_date: "2026-01-01" }, fetch_policy: { max_age_seconds: 3_600 } } } },

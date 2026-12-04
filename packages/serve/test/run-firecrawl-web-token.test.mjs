@@ -13,7 +13,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
-import { FIRECRAWL_CREDIT_USD, FIRECRAWL_SEARCH_CREDITS } from "@parcha/agentrun-web";
+import { FIRECRAWL_CREDIT_USD, FIRECRAWL_SEARCH_CREDITS } from "@parcha/agentrun-web/server";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 
 /** Every variable a case here sets or must find unset: no key of the machine's reaches a run. */

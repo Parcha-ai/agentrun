@@ -199,8 +199,9 @@ async function jsonOf(response: Response): Promise<unknown> {
 
 /** How a provider names a thrown failure: `who` and `what` (its name, the tool), the caller's `signal`, `read` where it
  *  broke while the answer was read, and the provider's own words where it keeps them: `timeout` (with its `timeoutCode`)
- *  for a bound it names, `stopped`, and `failedWith`, the words around what the error said. */
-export type ThrownSay = { who: string; what: string; signal?: AbortSignal | undefined; read?: boolean; timeout?: string; timeoutCode?: string; stopped?: string; failedWith?: (said: string) => string };
+ *  for a bound it names, `ranOut` for `signal`'s own time running out (a search's deadline), `stopped`, and
+ *  `failedWith`, the words around what the error said. */
+export type ThrownSay = { who: string; what: string; signal?: AbortSignal | undefined; read?: boolean; timeout?: string; ranOut?: string; timeoutCode?: string; stopped?: string; failedWith?: (said: string) => string };
 /** The most of what a thrown error said that a failure quotes. */
 const THROWN_SAID_MAX = 300;
 
@@ -209,9 +210,9 @@ const THROWN_SAID_MAX = 300;
  *  the bound running out (TIMEOUT); an AbortError, or the caller's signal stopped, a stop (STOPPED); anything else
  *  CONNECT, what it said with no URL's user name or password, cut at THROWN_SAID_MAX ("answer broke off" where it broke
  *  while the answer was read). A provider without words of its own says "<who>'s <what> ...". */
-export function thrownFailure(error: unknown, { who, what, signal, read = false, timeout, timeoutCode = "TIMEOUT", stopped, failedWith }: ThrownSay): Failed {
+export function thrownFailure(error: unknown, { who, what, signal, read = false, timeout, ranOut, timeoutCode = "TIMEOUT", stopped, failedWith }: ThrownSay): Failed {
   const name = ((signal?.aborted ? signal.reason : error) as Error | null | undefined)?.name;
-  if (name === "TimeoutError") return failed("infra", timeoutCode, timeout ?? `${who}'s ${what} did not answer in time`);
+  if (name === "TimeoutError") return failed("infra", timeoutCode, (signal?.aborted ? ranOut : undefined) ?? timeout ?? `${who}'s ${what} did not answer in time`);
   if (name === "AbortError" || signal?.aborted) return failed("infra", "STOPPED", stopped ?? `${who}'s ${what} was stopped`);
   const said = cutAt(withoutUserinfo(String((error as Error | null | undefined)?.message ?? error)), THROWN_SAID_MAX);
   return failed("infra", "CONNECT", failedWith ? failedWith(said) : read ? `${who}'s ${what} answer broke off` : `${who}'s ${what} failed to connect`);

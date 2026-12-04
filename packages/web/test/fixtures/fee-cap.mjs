@@ -5,7 +5,8 @@
 // request says it cost, never above the hold (settledUsd). A settle `settleFails` names is not written: the hold stands.
 // `booked` files each request the cap held: its name, payer, hold and what it settled at ("failed" where the settle
 // failed). This file speaks the Pay contract of the code under test; the tests that use it pin only what a call wrote.
-import { PaidRefused, settledCharge, settledUsd, unpricedRefusal } from "../../dist/index.js";
+import { PaidRefused } from "../../dist/index.js";
+import { settledCharge, settledUsd, unpricedRefusal } from "../../dist/server.js";
 
 export function capOf({ heldOf, refuses, absorbs, settleFails } = {}) {
   const booked = [];

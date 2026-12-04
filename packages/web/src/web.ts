@@ -108,9 +108,9 @@ export type Destination = { id: ProviderId; access: "keyed" | "unkeyed" | "keyle
 export type Hold = { provider: ProviderId; tool: "search" | "fetch" | "key"; kind: Limit["kind"]; until: number };
 /** Each tool's providers, in the order it asks them. */
 export type Destinations = { search: Destination[]; fetch: Destination[] };
-/** What a search asks: `{objective, queries?, n?}`, or a query alone (a string, or the deprecated `{query}`), which is
- *  searched as the objective and the one query (searchArgs). */
-export type SearchInput = string | { objective?: string; queries?: readonly string[]; query?: string; n?: number };
+/** What a search asks: its `objective` (what the caller wants found out, in a sentence; a blank one asks nothing), a few
+ *  short keyword `queries` for it (none: the objective is searched as it is), and `n` results (searchArgs bounds each). */
+export type SearchInput = { objective: string; queries?: readonly string[]; n?: number };
 /** `search`'s answer carries `sift` only when a decider is given: what it did, for the model to read. `destinations`:
  *  where each tool goes now (Destinations), for a run's start line; never a key. */
 export type Web = {
@@ -200,6 +200,20 @@ function judgeOf(config: WebConfig): JudgeConfig | undefined {
   return judge;
 }
 
+/** A search's ask (SearchInput) as given. A JavaScript caller's old shape, which the type refuses, throws, naming the
+ *  call it is now: a string, a query alone or beside an objective, an ask with no objective. A blank objective is a
+ *  value, not a shape: the search answers that it needs one. */
+function searchInputOf(input: unknown): SearchInput {
+  if (typeof input === "string") throw new TypeError("web.search: a string is now the objective: web.search(text) is web.search({ objective: text })");
+  if (input === null || typeof input !== "object" || Array.isArray(input)) throw new TypeError(`web.search: a search is { objective, queries?, n? } (it was ${kindOf(input)})`);
+  const given = input as Record<string, unknown>;
+  if (given.query !== undefined) {
+    throw new TypeError(given.objective === undefined ? "web.search: query is now the objective: web.search({ query }) is web.search({ objective: query })" : "web.search: a query beside an objective is now one of its queries: { objective, query } is { objective, queries: [query] }");
+  }
+  if (typeof given.objective !== "string") throw new TypeError(`web.search: the objective is required: { objective, queries?, n? } (it was ${given.objective === undefined ? "undefined" : kindOf(given.objective)})`);
+  return input as SearchInput;
+}
+
 /** The fetch options of before, each now inside a FetchAsk, and what each became. */
 const FLAT: Readonly<Record<string, string>> = {
   objective: "objective is now { find: objective }",
@@ -268,18 +282,25 @@ export function createWeb(config: WebConfig): Web {
         const at = now();
         if (hold.provider !== provider || hold.tool !== tool || !(hold.until > at)) continue;
         const limit: Limit = hold.until === Number.POSITIVE_INFINITY ? { kind: hold.kind } : { kind: hold.kind, retryAfter: (hold.until - at) / 1_000 };
-        breaker.read({ answer: { error: "held" }, limit });
+        breaker.trip(limit);
       }
     }
     if (!config.onHold) return breaker;
     const onHold = config.onHold;
+    const told = () => {
+      const holding = breaker.holding();
+      if (holding) onHold({ provider, tool, ...holding });
+    };
     return {
       ...breaker,
       read(searched) {
         const answer = breaker.read(searched);
-        const holding = searched.limit ? breaker.holding() : undefined;
-        if (holding) onHold({ provider, tool, ...holding });
+        if (searched.limit) told();
         return answer;
+      },
+      trip(limit, failure) {
+        breaker.trip(limit, failure);
+        told();
       },
     };
   };
@@ -335,25 +356,25 @@ export function createWeb(config: WebConfig): Web {
       const breakerOf = (name: string) => toolBreaker("search", name as ProviderId, ownOf(name), keyLimits === "web" ? keyBreakers(name) : ownOf(`${name} key`));
       const fees = new FeeLedger();
       const tries: Try[] = [];
-      const asked: Record<string, unknown> = typeof input === "string" ? { query: input } : { ...input };
-      const ask = searchArgs({ ...asked, n: asked.n ?? n });
+      // An old shape throws (searchInputOf); only the objective, the queries and n are read.
+      const asked = searchInputOf(input);
+      const ask = searchArgs({ objective: asked.objective, queries: asked.queries, n: asked.n ?? n });
       const order = config.order.search;
       const searchMs = bounds?.searchMs ?? config.bounds?.searchMs;
       // No provider is asked an empty objective.
       const found: Search = !ask.objective ? { error: "web_search needs an objective" }
         : !order.length ? { error: "web_search has no provider to ask" }
-        : await searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => runOf(id).search!(ask, deadline, signal, bounds, session ? { session } : undefined, fees) })), breakerOf, signal, searchMs, tries);
+        : await searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => runOf(id).search!({ ask, deadline, ...(signal ? { signal } : {}), ...(bounds ? { bounds } : {}), ...(session ? { client: { session } } : {}), fees }) })), breakerOf, signal, searchMs, tries);
       // Sifted before it is fitted, so the fit sees only the kept results; fitSearch keeps every other field.
       const held = deciderNow();
       const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, fees), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };
       const answer: Search & Sift = fitSearch(sifted.answer);
       const { classifier } = sifted;
-      const said = [asked.objective, asked.query].find((one): one is string => typeof one === "string") ?? "";
       // As they stand: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
       const spent = fees.lines();
       // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
       // answers an error (searchInTurn), and its receipt still names the provider asked.
-      const receipt: Receipt = { op: "search", asked: ask.objective || said, queries: ask.queries, provider: "error" in answer ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : answer.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...unsifted(() => searchText(fitSearch(found))) };
+      const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in answer ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : answer.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...unsifted(() => searchText(fitSearch(found))) };
       return { answer, receipt };
     },
     // Only the call's ask, resolver, transport, signal and session are read: the guard, its bound, the order and the

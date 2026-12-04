@@ -32,13 +32,13 @@ export async function openServerSecretsOverStore(
   // The outbound webhook's secret, and each it held before, kept in the store (webhooks.ts). Its secret not opening under
   // this seal key is said in the webhook's own words, naming the data directory.
   const webhookSettings = sealedSettingsOverStore(store, WEBHOOK_CHANNEL, WEBHOOK_SECRET_SPEC, key, (fields) =>
-    fields.condition === "trigger_setting_unopened" ? say({ condition: "unreadable", name: SEAL_KEY_ENV, data, effect: "this server's webhook secret cannot be read under this seal key, so it is not cut" }) : say(fields),
+    fields.condition === "trigger_setting_unopened" ? say({ condition: "unreadable", name: SEAL_KEY_ENV, data, effect: "this server's webhook secret cannot be read under this seal key, so it is not cut", level: "warn" }) : say(fields),
   );
   await webhookSettings.load();
   secrets.add("webhook", () => webhookSettings.values());
   // Slack's incoming-webhook URL, and each it held before (slack.ts): the URL is the credential, cut as a secret is.
   const slackSettings = sealedSettingsOverStore(store, SLACK_CHANNEL, SLACK_URL_SPEC, key, (fields) =>
-    fields.condition === "trigger_setting_unopened" ? say({ condition: "unreadable", name: SEAL_KEY_ENV, data, effect: "this server's Slack URL cannot be read under this seal key, so it is not cut" }) : say(fields),
+    fields.condition === "trigger_setting_unopened" ? say({ condition: "unreadable", name: SEAL_KEY_ENV, data, effect: "this server's Slack URL cannot be read under this seal key, so it is not cut", level: "warn" }) : say(fields),
   );
   await slackSettings.load();
   secrets.add("slack", () => slackSettings.values().flatMap(slackUrlForms));

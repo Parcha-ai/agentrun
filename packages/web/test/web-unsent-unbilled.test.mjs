@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { keyedClient } from "../dist/providers/keyed.js";
 import { searchBreaker, searchInTurn } from "../dist/search.js";
 import { network } from "./fixtures/fake-network.mjs";
@@ -56,7 +56,7 @@ const PROVIDERS = [
   ["firecrawl", { search: "Firecrawl's search", fetch: "Firecrawl's scrape" }],
   ["parallel", { search: "Parallel's search", fetch: "Parallel's extract" }],
 ];
-const call = (w, op, options = {}) => (op === "search" ? w.search("widgets", options) : w.fetch(PUBLIC, options));
+const call = (w, op, options = {}) => (op === "search" ? w.search({ objective: "widgets" }, options) : w.fetch(PUBLIC, options));
 
 for (const [provider, names] of PROVIDERS) {
   for (const op of ["search", "fetch"]) {
@@ -183,6 +183,6 @@ test("an unsent request whose settle failed: its receipt line keeps the hold, as
     return { kind: "held", usd: fee.usd };
   };
   const w = web.createWeb({ order: { search: ["exa"], fetch: ["exa"] }, keys: { exa: KEY }, send: { exa: async () => { throw DNS(); } }, guard, pay, now: () => START });
-  const { receipt } = await w.search("widgets");
+  const { receipt } = await w.search({ objective: "widgets" });
   assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0.007, "Exa's list price for a auto search of 10 results; its settle failed, so the hold stands, not $0 (not sent: ENOTFOUND)"]]);
 });
