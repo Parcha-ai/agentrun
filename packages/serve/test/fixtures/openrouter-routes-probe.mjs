@@ -42,7 +42,7 @@ const of = async (make) => {
   }
 };
 
-const env = { OPENROUTER_API_KEY: "sk-or-probe-key" };
+const env = { OPENROUTER_API_KEY: "fake-test-key" };
 const gpt = { provider: "openrouter", modelId: "openai/gpt-6.2-sol" };
 const sonnet = { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" };
 const gemini = { provider: "openrouter", modelId: "google/gemini-4-neon" };

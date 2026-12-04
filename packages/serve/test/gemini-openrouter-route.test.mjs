@@ -67,7 +67,9 @@ const delta = (d, extra = {}) => ({ id: "gen-1", choices: [{ index: 0, delta: d,
 const finish = (reason) => ({ id: "gen-1", choices: [{ index: 0, delta: {}, finish_reason: reason }] });
 const usage = (prompt, completion, reasoning = 0, cached = 0) => ({ id: "gen-1", choices: [], usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion, completion_tokens_details: { reasoning_tokens: reasoning }, prompt_tokens_details: { cached_tokens: cached } } });
 const chunksOf = (text) => text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => JSON.parse(l.slice(5)));
-const post = (send, path, body, init = {}) => send(`${ROUTE_ORIGIN}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": "model-route" }, body: JSON.stringify(body), ...init });
+/** The word the route holds in a key's place (provider.credential): the proxy has no key of OpenRouter's. */
+const ROUTE_WORD = "model-route";
+const post = (send, path, body, init = {}) => send(`${ROUTE_ORIGIN}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": ROUTE_WORD }, body: JSON.stringify(body), ...init });
 
 test("a streamed turn: the request as chat completions, the answer as Gemini's chunks, its usage where the proxy reads it", async (t) => {
   const or = await openRouter(t, [{ sse: [delta({ role: "assistant", reasoning: "Thinking it over. " }), delta({ content: "Hello" }), delta({ content: ", world" }), finish("stop"), usage(120, 40, 15, 20)] }]);
@@ -273,7 +275,7 @@ test("providerFor: with no gateway, a Gemini model OpenRouter serves goes on the
   const provider = providerFor("gemini-generate", env, model, "agy", { forwardsRoute: true });
   assert.deepEqual({ origin: provider.origin, auth: provider.auth, modelId: provider.modelId, priceModel: provider.priceModel }, { origin: ROUTE_ORIGIN, auth: "x-api-key", modelId: "gemini-4-neon", priceModel: model });
   assert.equal(typeof provider.fetch, "function");
-  assert.equal(await provider.credential(), "model-route", "the proxy holds no key of OpenRouter's");
+  assert.equal(await provider.credential(), ROUTE_WORD, "the proxy holds no key of OpenRouter's");
 
   assert.equal(providerFor("gemini-generate", env, model, "agy").modelId, "gemini-4-neon", "agy's ACP harness forwards it too (its facts' forwardsRoute)");
   assert.throws(() => providerFor("gemini-generate", env, model, "codex"), (e) => e instanceof HarnessUnavailable && /doesn't forward/.test(e.message), "a harness whose entry doesn't run it, asked without forwardsRoute");
