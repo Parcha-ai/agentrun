@@ -318,7 +318,10 @@ export interface HeldRedact extends Redact {
   /** Hold `values`, and cut them from run `runId`'s journal as it is written too (runner.ts): the run's own tool keys
    *  (run-keys.ts), erased at its turn's end, so no read after it could cut them. */
   carry(runId: string, values: readonly string[]): void;
-  /** The cut of what run `runId` carried (`carry`), or undefined while it carried none. */
+  /** The cut of what run `runId` carried (`carry`), or undefined while it carried none. It cuts in place (requestCut):
+   *  each carried value, in each form found in place, put as "[redacted]", and the rest of the text as it came. What it
+   *  cuts is the run's journal as written, which holds a harness's own state too (a CLI's mirrored rollout, a record kept
+   *  as pieces named by its text's sha256): text that holds no carried value must reach the store as it came. */
   carried(runId: string): Redact | undefined;
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
@@ -363,7 +366,11 @@ export function heldRedactor(base: Redact): HeldRedact {
   cut.carried = (runId) => {
     const run = carried.get(runId);
     if (!run) return undefined;
-    return (run.cut ??= secretRedactor([...run.values]));
+    if (!run.cut) {
+      const values = secretRedactor([...run.values]);
+      run.cut = withHeldValues(requestCut(values), () => values.heldValues?.() ?? []);
+    }
+    return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.

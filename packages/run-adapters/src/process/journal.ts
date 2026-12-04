@@ -2,7 +2,7 @@
 // From github.com/vercel-labs/durable-harness, packages/harness-process/src/journal.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { randomUUID } from 'node:crypto';
-import { BLOB_PIECE_CHARS, blobStreamName, type DriveContext, Fatal, readBlobs, Restart, sha256Hex, writeBlob } from '../kernel/index.js';
+import { BLOB_PIECE_CHARS, BLOB_RECORD, blobStreamName, type DriveContext, Fatal, readBlobs, Restart, sha256Hex, writeBlob } from '../kernel/index.js';
 import {
   JOURNAL,
   type JournalBatch,
@@ -246,8 +246,10 @@ export class NativeJournal {
  * Read a session's journal with offloaded records resolved: the blob stream
  * is read once and every blob is checked against its hash. A blob the log
  * names but the stream does not hold is `Fatal` (the batch commits only
- * after its blobs are written, so the session cannot continue); a read that
- * fails is thrown as it is (the delivery is retried).
+ * after its blobs are written, so the session cannot continue), in words
+ * that say whether no piece of it is there or its pieces were changed after
+ * they were written (they no longer hash to its name); a read that fails is
+ * thrown as it is (the delivery is retried).
  */
 export async function readJournal<T = unknown>(
   ctx: Pick<DriveContext, 'world' | 'runId' | 'state'>,
@@ -256,10 +258,20 @@ export async function readJournal<T = unknown>(
   const records = journalRecords<T>(ctx.state(), stream);
   if (!records.some((r) => r.blob)) return records;
   const blobs = await readBlobs(ctx.world, ctx.runId);
-  return records.map((r) => {
-    if (!r.blob) return r;
-    const text = blobs.get(r.blob);
-    if (text === undefined) throw new Fatal(`agentrun-kernel: journal blob ${r.blob} (${r.stream} #${r.seq}) is missing from ${blobStreamName(ctx.runId)}`);
-    return { ...r, data: JSON.parse(text) as T };
-  });
+  const out: JournalRecord<T>[] = [];
+  for (const r of records) {
+    const text = r.blob ? blobs.get(r.blob) : undefined;
+    if (r.blob && text === undefined) {
+      // Pieces under its name that join to other text were changed after this journal wrote them: said apart from none.
+      const changed = await blobPiecesUnder(ctx.world, r.blob);
+      throw new Fatal(`agentrun-kernel: journal blob ${r.blob} (${r.stream} #${r.seq}) ${changed ? `is in ${blobStreamName(ctx.runId)}, but its pieces no longer join to text with that hash: they were changed after the journal wrote them` : `is missing from ${blobStreamName(ctx.runId)}`}`);
+    }
+    out.push(text === undefined ? r : { ...r, data: JSON.parse(text) as T });
+  }
+  return out;
+}
+
+/** Whether the session's records hold any piece named `hash`. */
+async function blobPiecesUnder(world: DriveContext['world'], hash: string): Promise<boolean> {
+  return (await world.store.read()).some((record) => record.kind === BLOB_RECORD && (record.data as { hash?: unknown } | null)?.hash === hash);
 }

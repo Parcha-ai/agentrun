@@ -93,6 +93,33 @@ test('the copied journal keeps native records across drives, a large one as a bl
   assert.equal(new NativeJournal(next).length('rollout:t'), 2);
 });
 
+test('a journal blob whose pieces were changed after the write, or never written, fails the read in words that tell the two apart', async () => {
+  /** The store, its writes of blob pieces passed through `change` (each piece's record, or undefined to write none). */
+  const changing = (change) => {
+    const store = memorySessionStore();
+    return {
+      ...store,
+      async open(key) {
+        const writer = await store.open(key);
+        return { ...writer, append: (records) => writer.append(records.map((r) => (r.kind === 'kernel.blob' ? change(r) : r)).filter(Boolean)) };
+      },
+    };
+  };
+  const big = 'y'.repeat(40_000);
+  const readAfter = async (store) => {
+    const journal = new NativeJournal(await open(store));
+    journal.append('rollout:t', { line: big });
+    await journal.flush();
+    return readJournal(await open(store), 'rollout:t');
+  };
+  const name = /journal blob [0-9a-f]{64} \(rollout:t #0\)/;
+  // A writer below the journal cut a piece's text after it was named (as a runner's cut of a run's own keys may).
+  const cut = changing((r) => ({ ...r, data: { ...r.data, text: '[redacted]' } }));
+  await assert.rejects(readAfter(cut), (error) => error instanceof Fatal && name.test(error.message) && /is in run-1 \(kernel\.blob records\), but its pieces no longer join to text with that hash: they were changed after the journal wrote them/.test(error.message));
+  const dropped = changing(() => undefined);
+  await assert.rejects(readAfter(dropped), (error) => error instanceof Fatal && name.test(error.message) && /is missing from run-1 \(kernel\.blob records\)$/.test(error.message));
+});
+
 test('the copied tool bridge runs a never call once, and after a crash the recovery note says it may have taken effect', async () => {
   const store = memorySessionStore();
   let pays = 0;
