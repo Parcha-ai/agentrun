@@ -1,6 +1,6 @@
 // A Web's pages: what it read, kept so a page is read once a run. Two calls for one page at once share one read; a later
 // fragment of a page reads the run's page; a read that fails is not kept; past PAGES_HELD ended reads the least recently
-// used goes first, and a read under way is never pushed out; each call is handed its own page object (a shallow copy); and each
+// used goes first, and a read under way is never pushed out; each call is handed its own page, its links array included; and each
 // Web keeps its own pages, so two Webs in one process never share a read. Pinned through createWeb, on a fake network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -105,7 +105,9 @@ test("a read under way is never pushed out and does not count: eight pages ended
   assert.deepEqual(dialled.filter((url) => url === `${HOST}slow`), [`${HOST}slow`]);
 });
 
-test("each call is handed its own page object, a shallow copy: its url and text are its own, its links array is the read's, shared by every call", async () => {
+test("each call is handed its own page: changing one answer, its links array included, changes no later answer for the page, nor its next part", async () => {
+  // Until PR 4 the copy was shallow: every call's links array was the cached read's, so a caller that pushed to one
+  // changed what every later call for the page got. The answer holds no other array or object; each is now its own.
   const { w } = pagesWeb();
   const first = await w.fetch(`${HOST}copy#a`);
   assert.deepEqual(first.answer.links, [`${HOST}copy`], "the URL the text writes");
@@ -113,18 +115,44 @@ test("each call is handed its own page object, a shallow copy: its url and text 
   first.answer.url = "https://changed.example/";
   first.answer.links.push("https://pushed.example/");
   const second = await w.fetch(`${HOST}copy#a`);
+  second.answer.links.length = 0;
   const renamed = await w.fetch(`${HOST}copy#b`);
   renamed.answer.text = "changed too";
+  renamed.answer.links[0] = "https://replaced.example/";
   const third = await w.fetch(`${HOST}copy#b`);
   assert.notEqual(second.answer, first.answer);
-  for (const [answer, url] of [[second.answer, `${HOST}copy#a`], [third.answer, `${HOST}copy#b`]]) {
-    assert.deepEqual([answer.url, answer.text], [url, `page ${HOST}copy`], url);
+  for (const [answer, url] of [[second.answer, `${HOST}copy#a`], [renamed.answer, `${HOST}copy#b`], [third.answer, `${HOST}copy#b`]]) {
+    assert.equal(answer.url, url);
   }
-  // Today's behaviour, pinned so a change to it is seen: the links array is not copied.
-  assert.equal(second.answer.links, first.answer.links);
-  assert.deepEqual(third.answer.links, [`${HOST}copy`, "https://pushed.example/"]);
+  assert.deepEqual([third.answer.text, third.answer.links], [`page ${HOST}copy`, [`${HOST}copy`]], "the page as it was read");
+  const objects = (answer) => Object.entries(answer).filter(([, value]) => typeof value === "object" && value !== null).map(([key]) => key);
+  assert.deepEqual(objects(third.answer), ["links"], "the one array or object a page's answer holds");
   const part = await w.fetch(`${HOST}copy#a`, { offset: 5 });
   assert.equal(part.answer.text, `${HOST}copy`);
+});
+
+test("calls sharing one read at once are each handed their own page, a failed one too: changing one answer changes no other", async () => {
+  for (const status of [200, 503]) {
+    const open = gate();
+    const { w } = pagesWeb({ answers: { "/both": [{ wait: open.wait, status }] } });
+    const both = Promise.all([w.fetch(`${HOST}both`), w.fetch(`${HOST}both`)]);
+    open.open();
+    const [one, two] = (await both).map(({ answer }) => answer);
+    assert.equal(two.ok, status === 200, String(status));
+    assert.notEqual(one, two, `${status}: two answers, not one object`);
+    one.links.push("https://pushed.example/");
+    one.text = "changed";
+    assert.deepEqual([two.text.includes("changed"), two.links.includes("https://pushed.example/")], [false, false], String(status));
+  }
+});
+
+test("webFetch given a Pages hands each call its own links: one pushed to is not in the next call's answer", async () => {
+  const held = new web.Pages();
+  const { dialled, fetch } = directFetch();
+  const first = await fetch(`${HOST}links`, { pages: held });
+  first.links.push("https://pushed.example/");
+  const second = await fetch(`${HOST}links`, { pages: held });
+  assert.deepEqual([dialled.length, second.links], [1, [`${HOST}links`]]);
 });
 
 test("two Webs in one process keep their own pages: a page one read is read again by the other, never a cache hit, and neither evicts the other's", async () => {
