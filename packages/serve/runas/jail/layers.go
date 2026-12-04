@@ -421,11 +421,19 @@ func setLimits(p policy) (string, error) {
 		resource int
 		value    uint64
 	}
+	// None of the caller's room to lock memory (a host's RLIMIT_MEMLOCK can be far above RLIMIT_AS, and the filter lets
+	// mlock through, so an inherited one lets a script pin its address space in RAM), to take a real-time policy or a
+	// higher priority (the filter lets sched_setscheduler and setpriority through on the program itself), or to queue
+	// POSIX messages (mq_open is refused too).
 	limits := []lim{
 		{"AS", syscall.RLIMIT_AS, p.memory},
 		{"CORE", syscall.RLIMIT_CORE, 0},
 		{"FSIZE", syscall.RLIMIT_FSIZE, 0},
 		{"NOFILE", syscall.RLIMIT_NOFILE, p.files},
+		{"MEMLOCK", rlimitMemlock, 0},
+		{"RTPRIO", rlimitRtprio, 0},
+		{"NICE", rlimitNice, 0},
+		{"MSGQUEUE", rlimitMsgqueue, 0},
 	}
 	// Always a CPU limit: the end of a program that dropped its parent-death signal (dieWithCaller) and loops.
 	if p.cpu == 0 {
@@ -481,8 +489,14 @@ func noNewPrivs() (string, error) {
 	return "set", nil
 }
 
-// RLIMIT_NPROC, the same on amd64 and arm64 (asm-generic/resource.h); package syscall does not name it.
-const rlimitNproc = 6
+// The limits package syscall does not name, the same on amd64 and arm64 (asm-generic/resource.h).
+const (
+	rlimitNproc    = 6
+	rlimitMemlock  = 8
+	rlimitMsgqueue = 12
+	rlimitNice     = 13
+	rlimitRtprio   = 14
+)
 
 // Landlock's rights, as linux/landlock.h numbers them.
 const (
