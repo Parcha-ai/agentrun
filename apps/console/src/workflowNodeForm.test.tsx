@@ -102,7 +102,7 @@ describe("NodeForm, generated from the schema", () => {
     }
     expect([...kinds].sort()).toEqual([...WORKFLOW_NODE_KINDS].sort());
     expect(byValue, "a route by value as well as a judged route").toBe(true);
-  }, 20_000); // It draws the form of every node of two workflows, each a page of pickers, one after another.
+  });
   it("gives each field the input its schema type calls for", () => {
     const agent = nodeFields(at(allKinds, "/root/steps/1"));
     const input = (name: string) => agent.find((field) => field.name === name)?.input;
