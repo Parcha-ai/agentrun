@@ -212,6 +212,15 @@ test('outputNames lists what the output\'s path may read: the input keys and the
   const all = names(edit.outputNames(allKinds));
   for (const name of ['notes <- /root/steps/1', 'triaged <- /root/steps/7', 'outs <- /root/steps/10', 'failed <- /root/steps/10']) assert.ok(all.includes(name), `${name} in ${json(all)}`);
   assert.ok(!all.some((name) => / <- \/root\/steps\/10\/body/.test(name)), `nothing a map's body or a child workflow writes: ${json(all)}`);
+  // A terminal writes a fixed key: a report or a prose artifact its report_markdown, a file artifact its artifact.
+  assert.ok(all.includes('report_markdown <- /root/steps/13'), `a report's report_markdown: ${json(all)}`);
+  assert.deepEqual(names(edit.outputNames(doc('artifact.workflow.json'))), ['topic <- input', 'seed <- /root/steps/0', 'report_markdown <- /root/steps/1']);
+  const filed = deepFreeze({ ...keyed, output: { schemaId: 'Any', path: 'artifact' }, root: { node: 'chain', steps: [
+    { node: 'call', label: 'render', via: 'shell', command: 'render.sh', as: 'render', deadline_s: 5, produces: ['out/deck.pdf'] },
+    { node: 'artifact', label: 'deck', type: 'pdf', path: 'out/deck.pdf' },
+  ] } });
+  assert.equal(validate(filed).ok, true, json(validate(filed).errors));
+  assert.deepEqual(names(edit.outputNames(filed)), ['topic <- input', 'items <- input', 'render <- /root/steps/0', 'artifact <- /root/steps/1']);
 });
 
 test('readsOf marks a whole-string placeholder with "?" optional, as the engine fills it, and no other read', () => {

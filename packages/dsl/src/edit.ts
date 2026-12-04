@@ -99,7 +99,7 @@
 // - placeholderNode makes the smallest node of a kind that holds no nodes: wrap makes containers of nodes that exist.
 
 import { workflowGraph } from "./graph.js";
-import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, isPrototypeName, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
+import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, isPrototypeName, NODE_FIELDS, PROSE_ARTIFACT_TYPES, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
 
 type Json = Record<string, unknown>;
 /** A workflow document as JSON: an object whose `root` is a node. */
@@ -1270,7 +1270,8 @@ export function namesInScope(doc: WorkflowDocument, path: string, field?: string
 
 /** The names the document's `output.path` may read, each with what gives it, as namesInScope gives a node's: its input
  *  keys, and the keys (with their `<key>$answers` and `<key>$verify`) of each node whose write is in the state when the
- *  run ends, which no key written in a map's body or a child workflow is. */
+ *  run ends, which no key written in a map's body or a child workflow is. A terminal's fixed key is one: a report's, or
+ *  a prose artifact's (which runs as a report), `report_markdown`, and a file artifact's `artifact`. */
 export function outputNames(doc: WorkflowDocument): NameInScope[] {
   const before = documentOf(doc);
   const entries = entriesOf(before);
@@ -1278,7 +1279,11 @@ export function outputNames(doc: WorkflowDocument): NameInScope[] {
   const seen = new Set<string>();
   const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
   for (const key of inputKeys(before, entries, "")) add(key, "input");
-  for (const writer of entries) if (keysWritten(writer.node).length && readersOf(entries, writer).output) for (const key of keysWritten(writer.node)) for (const name of [key, ...sidecarsOf(writer.node, key)]) add(name, writer.path);
+  const terminalKeys = (node: Json): string[] => node.node === "report" || (node.node === "artifact" && (PROSE_ARTIFACT_TYPES as readonly unknown[]).includes(node.type)) ? ["report_markdown"] : node.node === "artifact" ? ["artifact"] : [];
+  for (const writer of entries) {
+    const names = [...keysWritten(writer.node).flatMap((key) => [key, ...sidecarsOf(writer.node, key)]), ...terminalKeys(writer.node)];
+    if (names.length && readersOf(entries, writer).output) for (const name of names) add(name, writer.path);
+  }
   return out;
 }
 
