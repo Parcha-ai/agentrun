@@ -696,6 +696,17 @@ describe("the canvas: the workflow's output", () => {
     await typeInto(typed()!, "  ");
     await leave(typed()!);
     expect([texts.length, typed()?.value, out().querySelector("[role=alert]")?.textContent]).toEqual([1, "  ", "Type a path, or pick the whole state."]);
+    // Put back by Escape, or by typing the saved path again: the refusal goes with the draft.
+    await keyOn(typed()!, { key: "Escape" });
+    expect([typed()?.value, out().querySelector("[role=alert]")]).toEqual(["verdicts.1", null]);
+    for (const back of ["verdicts.1", " verdicts.1 "]) {
+      await typeInto(typed()!, "");
+      await leave(typed()!);
+      expect(out().querySelector("[role=alert]")?.textContent).toBe("Type a path, or pick the whole state.");
+      await typeInto(typed()!, back);
+      await leave(typed()!);
+      expect([texts.length, out().querySelector("[role=alert]")]).toEqual([1, null]);
+    }
     await typeInto(typed()!, "documents");
     await keyOn(typed()!, { key: "Enter" });
     expect([JSON.parse(text()).output.path, valueOf(picker(out(), "output path")!), typed(), note()]).toEqual(["documents", "documents", null, undefined]);

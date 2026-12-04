@@ -60,6 +60,8 @@ export function WorkflowOutputForm({ doc, onDoc }: { doc: WorkflowDocument; onDo
     const next = text.trim();
     if (!next) { setError("Type a path, or pick the whole state."); return false; }
     if (next !== path && !write(() => set(doc, { path: next }))) return false;
+    // The saved path again writes nothing, and takes the refusal of an empty one away as a write would.
+    setError(undefined);
     setTyping(false);
     return true;
   };
@@ -73,7 +75,7 @@ export function WorkflowOutputForm({ doc, onDoc }: { doc: WorkflowDocument; onDo
       <p className="caps text-small font-semibold">workflow output</p>
       <p className="text-small text-muted-foreground">What a run answers when it ends: the value at its path, checked against its schema.</p>
       <Field label="Path"><Picker label="output path" value={other ? OTHER : path} options={paths} onChange={(next) => { setTyping(next === OTHER); if (next !== OTHER && next !== path) write(() => set(doc, { path: next })); }} /></Field>
-      {other && <DraftText one code label="output path, typed" value={path} onCommit={typed} />}
+      {other && <DraftText one code label="output path, typed" value={path} onCommit={typed} onRevert={() => setError(undefined)} />}
       {note && <p data-path-note className="text-small text-muted-foreground">{note}</p>}
       <Field label="Schema">
         <Picker label="output schema" value={id} placeholder="none"
