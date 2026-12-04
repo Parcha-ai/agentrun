@@ -257,7 +257,7 @@ function storeClient(connectMs: number): typeof pg.Client {
  *  storeClient's connect is. Past it the call is refused in pg-pool's words (POOL_WAIT_TIMEOUT), and a client that comes
  *  free for it later goes back to the pool at once. A call that finds an idle client or room for a new one waits for no
  *  other: a new client's connect keeps its own bound (storeClient), never cut short as a busy pool's wait. */
-class StorePool extends pg.Pool {
+export class StorePool extends pg.Pool {
   readonly #waitMs: number;
 
   constructor(config: pg.PoolConfig, waitMs: number) {

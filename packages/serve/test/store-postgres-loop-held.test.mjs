@@ -8,7 +8,7 @@ import { createServer } from "node:net";
 import { test } from "node:test";
 import { dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
-const { GETTING_CEILING, PgConnection, STORE_CONNECT_TIMEOUT_MS } = await import("../dist/store/postgres/connection.js");
+const { GETTING_CEILING, PgConnection, STORE_CONNECT_TIMEOUT_MS, StorePool } = await import("../dist/store/postgres/connection.js");
 
 const ONLY = postgresOnly("the Postgres connection's bounds on getting a connection");
 
@@ -114,4 +114,21 @@ test("a database that never answers is refused within the wall-clock ceiling of 
 test("the ceiling on getting a connection is three times its bound: a 4 s connect is refused by 12 s of wall time however the process is held", () => {
   assert.equal(GETTING_CEILING, 3);
   assert.equal(STORE_CONNECT_TIMEOUT_MS * GETTING_CEILING, 12_000);
+});
+
+test("a call refused at its wait for a busy pool leaves the pool's queue then: the client let go later goes back to the pool, to no one", ONLY, async (t) => {
+  const pool = new StorePool({ connectionString: PG_URL, max: 1 }, 200);
+  pool.on("error", () => undefined);
+  const held = await pool.connect();
+  let released = false;
+  t.after(async () => {
+    if (!released) held.release();
+    await pool.end();
+  });
+  const refused = await pool.connect().then((client) => client.release(), (error) => error);
+  assert.match(String(refused?.message), /timeout exceeded when trying to connect/);
+  assert.equal(pool.waitingCount, 0, "no waiter left in the queue");
+  held.release();
+  released = true;
+  assert.equal(pool.idleCount, 1, "the client is idle in the pool, handed to no waiter");
 });
