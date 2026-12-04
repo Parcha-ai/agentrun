@@ -117,6 +117,27 @@ describe("the canvas: its controls on the drawing", () => {
   });
 });
 
+describe("the canvas: the node an insert or a copy adds is the one selected", () => {
+  // Beside a node alone in its slot, the DSL makes a chain of the two; the chain is new too, and the form is not its.
+  it("selects the node inserted beside a lone root, not the chain made around the two", async () => {
+    const doc = flow(code("a"));
+    const { texts } = await mount(json(doc));
+    await press(named("Insert after a"));
+    await press(buttonWith("agent"));
+    expect(texts).toEqual([json(insert(doc, "", "root", 1, minimalNode("agent", doc)).doc)]);
+    expect(selectedPath()).toBe("/root/steps/1");
+    expect(box.querySelector("[data-node-form='/root/steps/1']")).toBeTruthy();
+  });
+  it("selects the copy of a node alone in a route's branch, not the chain made around the two", async () => {
+    const doc = flow({ node: "route", label: "r", valuePath: "x", branches: { yes: { body: code("a") }, no: { body: code("b") } } });
+    const { texts } = await mount(json(doc));
+    await menu("a", "Duplicate");
+    expect(texts).toEqual([json(duplicate(doc, "/root/branches/yes/body").doc)]);
+    expect(selectedPath()).toBe("/root/branches/yes/body/steps/1");
+    expect(box.querySelector("[data-node-form='/root/branches/yes/body/steps/1']")).toBeTruthy();
+  });
+});
+
 describe("the canvas: inserting from the palette", () => {
   it("writes exactly insert's document, a node of the picked kind with its required fields, and selects it", async () => {
     const doc = chain("a", "b");

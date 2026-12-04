@@ -71,9 +71,14 @@ export function tryEdit(doc: WorkflowDocument, run: (doc: WorkflowDocument) => E
 }
 
 /** Where the selection goes after an edit: to the node the edit added (an insert, a copy, a branch) when it `adds`,
- *  else to where the selected node moved, else, when it is gone, to where its first child went (an unwrap). */
+ *  else to where the selected node moved, else, when it is gone, to where its first child went (an unwrap). Beside a
+ *  node alone in its slot (a root, a body, a route's branch), the DSL also adds the chain it makes of the two, and moves
+ *  the old node into it: that chain is not the node added. */
 export function selectionAfter(result: EditResult, selected: string | null, adds = false): string | null {
-  if (adds) return result.added[0] ?? selected;
+  if (adds) {
+    const made = (path: string) => [...result.moved].some(([from, to]) => to.startsWith(`${path}/`) && !from.startsWith(`${path}/`));
+    return result.added.find((path) => !made(path)) ?? result.added[0] ?? selected;
+  }
   if (!selected) return null;
   if (result.moved.has(selected)) return result.moved.get(selected)!;
   if (!result.removed.includes(selected)) return selected;
