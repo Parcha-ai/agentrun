@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
-import type { WorkflowDocument } from "@dsl/edit";
+import { insert, placeholderNode, type WorkflowDocument } from "@dsl/edit";
 import { batchWorkflow, kybWorkflow } from "@/demo/dwf/workflows";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 
@@ -48,4 +48,10 @@ export const WithIssues: Story = {
     { path: "/root/steps/2/state/certificate_text", code: "PLACEHOLDER_UNRESOLVED", message: "{cert.txt} names nothing in the state." },
   ]} />,
 };
+// A judge as the canvas's palette inserts one: its out names no schema yet, so the form offers to start its questions.
+const withNewJudge = (): WorkflowDocument => {
+  const doc = kybWorkflow as unknown as WorkflowDocument;
+  return insert(doc, "/root", "steps", 1, placeholderNode(doc, "judge")).doc;
+};
+export const JudgeFromPalette: Story = { render: () => <Panel workflow={withNewJudge()} path="/root/steps/1" /> };
 export const ReadOnly: Story = { render: () => <Panel workflow={kybWorkflow} path="/root/steps/0" readOnly /> };

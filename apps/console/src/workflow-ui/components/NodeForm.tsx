@@ -1,9 +1,11 @@
 import { EditError, type EditResult, type RenameResult, setBranchCriteria, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import * as React from "react";
 import { cn } from "../lib/cn";
-import { type AnswerRule, answerRule, asksOutQuestions, type FieldChoices, fieldChoices, judgedBranches, type NodeFormCapabilities, schemaScope, schemasOf } from "../lib/nodeChoices";
+import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, schemaScope, schemasOf } from "../lib/nodeChoices";
+import { addQuestion } from "../lib/questions";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
+import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
 import { Checkbox, Field, Input, Textarea } from "../ui/field";
 import { Picker } from "../ui/picker";
@@ -88,12 +90,26 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   const nodeIssues = placed.get("") ?? [];
   const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
   const branches = reads.branches;
-  // The schema the node's out names, when its workflow has it: edited under the out field where the node owns it.
+  // The schema the node's out names, when its workflow has it: edited under the out field where the node owns it. Where
+  // it names none, the field offers to make one (not for a shell call, whose result has a fixed shape).
   const scope = schemaScope(doc, path);
   const outSchema = typeof node.out === "string" && Object.hasOwn(schemasOf(doc, scope), node.out) ? node.out : undefined;
   const criteriaOf = (branch: string): string => {
     const all = node.branches as Record<string, { criteria?: unknown }> | undefined;
     return typeof all?.[branch]?.criteria === "string" ? all[branch].criteria as string : "";
+  };
+  /** Give the node a schema where its out names none: a judge or sift its first question, any other an empty schema. */
+  const makeSchema = () => {
+    let result: EditResult;
+    try {
+      result = giveOutSchema(doc, path, reads.asked ? addQuestion({ ...EMPTY_SCHEMA }) : { ...EMPTY_SCHEMA });
+    } catch (error) {
+      if (!(error instanceof EditError)) throw error;
+      setErrors((all) => ({ ...all, out: error.message }));
+      return;
+    }
+    setErrors(without("out"));
+    onDoc(result.doc, result);
   };
   /** Write a branch's criteria, or say why the edit refused them; true when nothing is left to write. */
   const writeCriteria = (branch: string, text: string): boolean => {
@@ -201,9 +217,11 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                           onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
                 </Field>
               </div>
-              {field.name === "out" && outSchema !== undefined && (
-                <SchemaEditor key={outSchema} doc={doc} path={path} id={outSchema} scope={scope} asked={reads.asked} onDoc={onDoc} />
-              )}
+              {field.name === "out" && (outSchema !== undefined
+                ? <SchemaEditor key={outSchema} doc={doc} path={path} id={outSchema} scope={scope} asked={reads.asked} onDoc={onDoc} />
+                : !(node.node === "call" && node.via === "shell") && <div data-new-schema="" className="border-l-2 border-border pl-3">
+                  <Button type="button" size="xs" onClick={makeSchema}>{reads.asked ? "Add a question" : "Add a schema"}</Button>
+                </div>)}
               {field.name === "instructions" && branches && (
                 <section data-branch-criteria="" aria-label="Branch criteria" className="space-y-4 border-l-2 border-border pl-3">
                   {branches.map((branch) => (

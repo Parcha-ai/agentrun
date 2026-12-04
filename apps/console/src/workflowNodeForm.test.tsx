@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { EditError, editableFields, insert, rename, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, insert, placeholderNode, rename, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
   const edit = await actual<typeof import("@dsl/edit")>();
@@ -898,6 +898,68 @@ describe("NodeForm, the schema a node owns", () => {
   });
 });
 
+describe("NodeForm, a schema for an out that names none", () => {
+  const SCHEMA = { type: "object", additionalProperties: false, required: [], properties: {} };
+  const QUESTION = { ...SCHEMA, required: ["question"], properties: { question: { type: "boolean" } } };
+  const NEW = "/root/steps/1";
+  /** all-kinds with a node of `kind` from the palette, as the canvas inserts one, second in its chain. */
+  const placed = (kind: string) => insert(allKinds, "/root", "steps", 1, placeholderNode(allKinds, kind)).doc;
+  const buttonOf = (host: Element, text: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === text) ?? null;
+  const click = async (target: HTMLElement) => { await act(async () => { target.click(); }); };
+  const questionsShown = (host: Element, id: string) => [...host.querySelectorAll(`[data-schema="${id}"] [data-question]`)].map((q) => q.getAttribute("data-question"));
+  it("gives a judge from the palette its first question: the schema and its out in one edit, so one undo step", async () => {
+    const doc = placed("judge");
+    expect(at(doc, NEW).out).toBe("");
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, NEW, { onDoc });
+    await click(buttonOf(host, "Add a question")!);
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    const [next, result] = onDoc.mock.calls[0]!;
+    expect(next).toEqual(setField(setSchema(doc, "Judge", QUESTION).doc, NEW, "out", "Judge").doc);
+    expect(result.doc).toBe(next);
+    expect(result.changed).toContain(NEW);
+    expect(questionsShown(host, "Judge")).toEqual(["question"]);
+  });
+  it("names the new schema from the node's key, apart from the schemas its workflow has", async () => {
+    const doc = setField(allKinds, "/root/steps/4", "out", "").doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root/steps/4", { onDoc });
+    await click(buttonOf(host, "Add a question")!);
+    expect(onDoc.mock.calls[0]![0]).toEqual(setField(setSchema(doc, "Verdict_2", QUESTION).doc, "/root/steps/4", "out", "Verdict_2").doc);
+  });
+  it("makes the schema an out names that its workflow lacks, under that id", async () => {
+    const doc = setField(allKinds, "/root/steps/6", "out", "Kept").doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root/steps/6", { onDoc });
+    await click(buttonOf(host, "Add a question")!);
+    const expected = setSchema(doc, "Kept", QUESTION);
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
+    expect(questionsShown(host, "Kept")).toEqual(["question"]);
+  });
+  it("gives a node that asks no questions an empty schema, then edits it as JSON", async () => {
+    const doc = placed("agent");
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, NEW, { onDoc });
+    expect(buttonOf(host, "Add a question")).toBeNull();
+    await click(buttonOf(host, "Add a schema")!);
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    expect(onDoc.mock.calls[0]![0]).toEqual(setField(setSchema(doc, "Agent", SCHEMA).doc, NEW, "out", "Agent").doc);
+    expect(JSON.parse(host.querySelector<HTMLTextAreaElement>('[data-schema="Agent"] [aria-label="Schema Agent"]')!.value)).toEqual(SCHEMA);
+  });
+  it("offers no new schema read only, where the out names one, or for a shell call, whose result has a fixed shape", () => {
+    const shut = mount(placed("judge"), NEW, { readOnly: true });
+    expect(buttonOf(shut, "Add a question")).toBeNull();
+    drop(shut);
+    const named = mount(allKinds, "/root/steps/1");
+    expect(buttonOf(named, "Add a schema")).toBeNull();
+    expect(named.querySelector("[data-new-schema]")).toBeNull();
+    drop(named);
+    const shell = mount(setField(placed("call"), NEW, "via", "shell").doc, NEW);
+    expect(fieldOf(shell, "out")).toBeTruthy();
+    expect(shell.querySelector("[data-new-schema]")).toBeNull();
+  });
+});
+
 describe("NodeForm, read only", () => {
   it("shows the node's values with no control to change them", () => {
     const host = mount(allKinds, "/root/steps/1", { readOnly: true });
@@ -984,5 +1046,6 @@ describe("the node form's stories", () => {
     for (const [name, html] of drawn) expect(html, name).toContain("data-field=");
     expect(Object.fromEntries(drawn).WithIssues).toContain("{cert.txt} names nothing in the state.");
     expect(Object.fromEntries(drawn).WithIssues).toContain("data-node-issues");
+    expect(Object.fromEntries(drawn).JudgeFromPalette).toContain("Add a question");
   });
 });
