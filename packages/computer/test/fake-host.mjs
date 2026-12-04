@@ -239,7 +239,7 @@ export function fakeHost({
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
+	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -781,7 +781,11 @@ export function fakeHost({
 				while ((at = buffered.indexOf("\n")) >= 0) {
 					const request = JSON.parse(buffered.slice(0, at));
 					buffered = buffered.slice(at + 1);
-					if (typeof request.id !== "number") continue;
+					// A notification (no id: a cancel of a call the client gave up on) is kept apart, never answered.
+					if (typeof request.id !== "number") {
+						fake.notices.push({ machine: m.id, method: request.method, params: request.params });
+						continue;
+					}
 					fake.requests.push({ machine: m.id, method: request.method, params: request.params });
 					fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
 					// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds

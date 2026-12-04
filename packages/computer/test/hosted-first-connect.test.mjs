@@ -205,6 +205,8 @@ test("network none: a caller's lease, closed by its client or its connection whi
 		else await connection.close();
 		const inFlight = await pending;
 		assert.ok(Date.now() - closedAt < 500, `${by}: the call in flight answers at the close, not at a timeout`);
+		await turn();
+		assert.deepEqual(fake.notices.filter(({ machine, method }) => machine === ref.id && method === "$/cancelRequest").length, 1, `${by}: the daemon is told to cancel the call in flight`);
 		assert.equal(inFlight.ok, false, `${by}: the call in flight fails`);
 		assert.equal(inFlight.error.code, "gone", `${by}: as gone`);
 		const pings = fake.requests.filter(({ method }) => method === "ping").length;
