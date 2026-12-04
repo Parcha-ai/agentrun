@@ -5118,7 +5118,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   // decisions/2: the providers took on parallel (and, here, openrouter). A client that validates against decisions/1 refuses it, so the
   // widening is a mark of its own. decisions/3: a provider takes `route` (parallel's, on Parallel's API or OpenRouter), which a
-  // client that validates against decisions/2 refuses.
+  // client that validates against decisions/2 refuses. decisions/4: a provider takes `models`, which a client that
+  // validates against decisions/3 refuses.
   "Capabilities/places": {
     // place/5: default_place took null (no default: name a box), which a client that validates against place/4 refuses,
     // and default_reason is there exactly when it is null.
@@ -5139,9 +5140,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       type: "object", additionalProperties: false, required: ["providers"],
       description: "The decision providers a workflow's typed questions (judge, pick, sift, route, ask) run on, and whether this server runs each: when not, why (`reason`); when it runs in a way an operator should know of, a `note`. `runJudge` is among `adapters` once one runs.",
       properties: {
-        providers: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "available"], properties: { id: { enum: ["jev", "parallel", "openrouter"] }, available: { type: "boolean" }, reason: { type: "string" }, note: { type: "string" }, route: { enum: ["parallel", "openrouter"], description: "parallel's route here: Parallel's own API (PARALLEL_API_KEY), else Parallel's model on OpenRouter (parallel/decisions-fast, on the OpenRouter key)." } } } },
+        providers: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "available"], properties: { id: { enum: ["jev", "parallel", "openrouter"] }, available: { type: "boolean" }, reason: { type: "string" }, note: { type: "string" }, route: { enum: ["parallel", "openrouter"], description: "parallel's route here: Parallel's own API (PARALLEL_API_KEY), else Parallel's model on OpenRouter (parallel/decisions-fast, on the OpenRouter key)." }, models: { type: "array", items: { type: "string" }, description: "Models a decision node may name (its `model`) on this provider here, present only where it runs and some are known. parallel: one a mode (`parallel-fast`), on either route, and the only models it takes. jev: TypeSafe's names (`jev-latest`, the version AgentRun pins, `jev-preview`) on TypeSafe's route and the gateway's; absent on OpenRouter's route, which names Jev otherwise. openrouter: the Decisions models OpenRouter's public catalog lists, as this server last read it (at its start, and again after a read that failed; an answer never waits on it), absent until a read succeeds. jev's and openrouter's are suggestions, not a closed list: a node may name any model the provider takes." } } } },
       },
-      "x-agentrun-serve": "decisions/3",
+      "x-agentrun-serve": "decisions/4",
     },
   },
   "Capabilities/models": {
