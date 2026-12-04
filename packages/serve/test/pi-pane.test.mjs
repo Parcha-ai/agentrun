@@ -23,7 +23,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, ROLLOUT } = await import("../dist/runner/pane-loop.js");
-const { clientCommand, clientLine, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION } = await import("../dist/runner/pi-attach.js");
+const { clientCommand, clientLine, DIALOG_CLOSED, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION } = await import("../dist/runner/pi-attach.js");
 const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { CODEX_TUI_FLAG, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
@@ -368,6 +368,9 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.deepEqual(repeated, pick);
   late.ws.send(JSON.stringify({ type: "extension_ui_response", id: pick.id, value: line }));
   assert.equal((await resumed).success, true);
+  // The TUI that did not answer is told the pick is closed, so it stops showing it; the one that answered is not.
+  await until(() => again.seen.find((m) => m.type === DIALOG_CLOSED && m.id === pick.id), "the answered pick, closed for the other client");
+  assert.equal(late.seen.filter((m) => m.type === DIALOG_CLOSED).length, 0, "the answering client is told nothing it did");
   assert.equal((await again.send({ type: "get_state" })).data.sessionId, first, "back on the first session");
   // The mark follows the switch; picking the marked session stays on it.
   const listed = again.send({ type: "prompt", message: "/resume" });
@@ -513,6 +516,17 @@ test("a pi pane's cut output: pi writes the whole of it in the claim's folder, w
   const [person] = named;
   assert.ok(!told.includes(data), "and no folder of the runner's");
   assert.equal(readFileSync(join(boxTmp, person.slice("/tmp/".length)), "utf8").split("\n").at(-2), "40000");
+
+  // pi's stdout is one UTF-8 stream: a prompt of 210 KB of a three-byte character, past a pipe chunk's 64 KB, so a chunk
+  // ends inside one, reaches a client whole in pi's echo of it.
+  const wide = "€".repeat(70_000);
+  const wideFrom = client.seen.length;
+  await client.send({ type: "prompt", message: wide });
+  await until(() => client.seen.slice(wideFrom).some((m) => m.type === "agent_end"), `the wide turn's end: ${said()}`);
+  const echoed = client.seen.slice(wideFrom).find((m) => m.type === "message_start" && m.message?.role === "user");
+  const text = (echoed?.message?.content ?? []).map((part) => (typeof part === "string" ? part : part.text ?? "")).join("") || echoed?.message?.content;
+  assert.equal(typeof text === "string" && text.length, wide.length, "the echo's length");
+  assert.ok(text === wide, `every character whole: ${[...new Set(text)].map((c) => c.codePointAt(0).toString(16)).join(",")}`);
 
   // The claim's end takes pi's output folder with it.
   await sendCommand(server, RUN, { kind: "stop" });
