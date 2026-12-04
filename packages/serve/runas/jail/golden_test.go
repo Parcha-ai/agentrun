@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/*.golden from the filters as built")
+var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/script-filter-*.txt from the filters as built")
 
 // render is a filter as text, one instruction a line: code, jump if true, jump if false, constant.
 func render(ins []insn) string {
@@ -24,7 +24,7 @@ func render(ins []insn) string {
 
 // The script filter (exec and probe) is pinned instruction by instruction, on both architectures: a change to the jail
 // that is not meant to change what a script may call leaves it byte-identical. A change that is meant to rewrites the
-// golden files (go test -run TestTheScriptFilterIsPinned -update-golden) and shows up whole in review.
+// pinned files (go test -run TestTheScriptFilterIsPinned -update-golden) and shows up whole in review.
 func TestTheScriptFilterIsPinned(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
@@ -33,7 +33,7 @@ func TestTheScriptFilterIsPinned(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := render(ins)
-			path := filepath.Join("testdata", "script-filter-"+a.name+".golden")
+			path := filepath.Join("testdata", "script-filter-"+a.name+".txt")
 			if *updateGolden {
 				if err := os.MkdirAll("testdata", 0o755); err != nil {
 					t.Fatal(err)
@@ -57,7 +57,7 @@ func TestTheScriptFilterIsPinned(t *testing.T) {
 						w = wantLines[i]
 					}
 					if g != w {
-						t.Fatalf("the script filter changed at instruction %d: %q, golden %q (%d instructions, golden %d)", i, g, w, len(gotLines)-1, len(wantLines)-1)
+						t.Fatalf("the script filter changed at instruction %d: %q, pinned %q (%d instructions, pinned %d)", i, g, w, len(gotLines)-1, len(wantLines)-1)
 					}
 				}
 			}
