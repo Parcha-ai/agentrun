@@ -363,3 +363,50 @@ test("a conversation's event that answers its run's question is delivered throug
   assert.match(JSON.stringify(rows[answer]), /eu/);
   assert.equal((await api("GET", `/runs/${runId}`)).body.pending ?? null, null, "nothing waits on a person");
 });
+
+test("with max_active_runs, a message the host took for an ended run holds the trigger's room until it is delivered: another conversation's event that would open its ended run waits, and goes once the first run's turn has ended", { timeout: 240_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const secret = mintSecret();
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind === undefined) {
+      const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+      return answerJson(res, run.status < 300 ? 202 : 500, {});
+    }
+    return answerJson(res, 202, {});
+  });
+  const served = await serve(t, { launchHook: { url: hook.url, secret } });
+  api = served.api;
+  await made(api, "threads");
+  const created = await api("POST", "/triggers", { ...conversational("threads"), max_active_runs: 1 });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: signing } = created.body;
+  const say = async (thread, text) => {
+    const answer = await post(served.baseUrl, id, { conversation: thread, text }, signing);
+    assert.equal(answer.status, 202, JSON.stringify(answer.body));
+    return answer.body.key;
+  };
+  const A = "T01:C02:1733300000.000100";
+  const B = "T01:C02:1733300000.000200";
+  const runs = {};
+  for (const thread of [A, B]) {
+    const start = await firingOnce(api, id, await say(thread, "What changed?"), (f) => f.status === "started", `${thread} opened`);
+    await follow(api, start.run_id, ["completed"]);
+    runs[thread] = start.run_id;
+  }
+
+  // The host takes A's next event for its completed run and has not delivered it: that run holds the one room.
+  const first = await say(A, "And the rollback?");
+  const taken = await firingOnce(api, id, first, (f) => f.status === "sent", "the host took A's event");
+  assert.equal(taken.run_id, runs[A]);
+  const second = await say(B, "And prod?");
+  const waits = await firingOnce(api, id, second, (f) => f.status === "due" && /max_active_runs 1/.test(f.reason ?? ""), "B's event waits for the room");
+  assert.equal(hook.got.some((got) => got.sent.firing_id === second), false, `B's event is not handed while A's message holds the room: ${JSON.stringify(waits)}`);
+
+  // Delivered, A's run works its turn and ends; then B's event is handed and taken.
+  const delivered = await api("POST", `/runs/${runs[A]}/messages`, { content: handOf(hook, first).sent.input.content, trigger_firing: { trigger_id: id, firing_id: first } });
+  assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
+  await follow(api, runs[A], ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
+  const handed = await firingOnce(api, id, second, (f) => f.status === "sent", "B's event handed once the room is free");
+  assert.equal(handed.run_id, runs[B]);
+});

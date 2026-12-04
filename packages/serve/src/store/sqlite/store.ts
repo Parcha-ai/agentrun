@@ -174,6 +174,12 @@ const FINAL = FINAL_STATES.map((state) => `'${state}'`).join(", ");
  *  retry_at, not passed at the `?` it binds (the triggers' clock). It holds its trigger's room as a run in progress
  *  (roomTaken, waiting's free, held) and stays in the history (prune). */
 const holdsRoom = (f: string): string => `(${f}.status = 'sent' AND ${f}.run_id IS NULL AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
+/** Firing `f` is a message its launch hook's host took for a run that has ended and has not delivered yet, at the `?` it
+ *  binds (sent to the run, its startBy not passed): its delivery opens that run again, so the run holds its trigger's
+ *  room as one in progress until then (roomTaken, waiting's free), counted once however many such firings name it. The
+ *  delivery clears the startBy, and the run, working again, counts by roomRun. */
+const reopensRun = (f: string): string =>
+  `(${f}.status = 'sent' AND ${f}.run_id IS NOT NULL AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ? AND ${f}.run_id IN (SELECT id FROM runs WHERE state IN (${FINAL})))`;
 /** Firing `f` is one its launch hook's host took and may still act on, at the `?` it binds: a start (holdsRoom) or a
  *  message it has not delivered yet (sent to its run, with a startBy). Either stays in the history, attrs and all (prune). */
 const awaitsHost = (f: string): string => `(${f}.status = 'sent' AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
@@ -1520,10 +1526,11 @@ class SqliteStore implements Store {
                AND ((substr(f.waits_on, 1, 4) = 'fir_' AND NOT EXISTS (SELECT 1 FROM trigger_firings h WHERE h.trigger_id = f.trigger_id AND h.key = f.waits_on
                        AND (h.status = 'started' OR (h.status = 'sent' AND h.run_id IS NULL))))
                  OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
-                   + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")}) < t.max_active_runs)) AS free
+                   + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")})
+                   + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs)) AS free
            FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id
            WHERE f.status = 'due' AND f.waits_on IS NOT NULL ORDER BY f.at, f.${d.firingOrder}`,
-          clockNow,
+          clockNow, clockNow,
         // A comparison reads 1 on SQLite and true on Postgres.
         )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true })),
       ahead: async (triggerId, key) =>
@@ -1534,11 +1541,13 @@ class SqliteStore implements Store {
         ))?.key,
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
       roomTaken: async (triggerId, clockNow) => {
-        // Each run in progress (roomRun), with the trigger's firings that name it; then each held firing, by its key.
+        // Each run in progress (roomRun), with the trigger's firings that name it; then each held firing, by its key; then
+        // each ended run a message its host took will open again (reopensRun), with those firings.
         const rows = await db.all<{ id: string; key: string | null }>(
           `SELECT r.id AS id, s.key AS key FROM runs r LEFT JOIN trigger_firings s ON s.trigger_id = ? AND s.run_id = r.id WHERE ${roomRun("r", "?")}
-           UNION ALL SELECT f.key AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")}`,
-          triggerId, triggerId, triggerId, triggerId, clockNow,
+           UNION ALL SELECT f.key AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")}
+           UNION ALL SELECT f.run_id AS id, f.key AS key FROM trigger_firings f WHERE f.trigger_id = ? AND ${reopensRun("f")}`,
+          triggerId, triggerId, triggerId, triggerId, clockNow, triggerId, clockNow,
         );
         const taken = new Map<string, string[]>();
         for (const { id, key } of rows) {

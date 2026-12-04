@@ -341,7 +341,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (run.maxCostUsd === undefined) throw new ApiError("not_continuable", NO_CAP);
       const conversation = options?.conversation;
       if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
-      const owes = await targetRefusal(target);
+      // A host's delivery (`handed`) brings its own keys: they are checked in its seal (server.ts messageSeal), against
+      // what it hands and what the run holds, in the message's own write. Only a delivery made here, which brings none,
+      // is refused for the keys the run owes.
+      const owes = options?.handed ? undefined : await targetRefusal(target);
       if (owes) throw owes;
       if (conversation !== undefined) return conversationMessage(run, input, key, from, bound, conversation, options?.handed);
       try {

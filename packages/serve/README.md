@@ -5039,6 +5039,9 @@ A conversation's events reach the host in order: its next event is handed only o
 Another conversation's events are not held by it. The hook is called for one firing of a trigger at a time, starts and
 messages alike, so a host that holds its answer holds that trigger's next hand.
 
+Under `max_active_runs`, a message the host took for a run that has ended holds the trigger's room until it is
+delivered or its `start_by` passes, as a start it took does: its delivery opens that run again.
+
 The start prints the hook's origin, never its path or the secret. The hook is `https`: a firing's input can carry a
 person's data, and the signature proves who sent it, not that no one else read it, so plain `http` is taken only for
 127.0.0.0/8, `::1` or `localhost`. One of the two set without the other, a URL that is not https (or http to this

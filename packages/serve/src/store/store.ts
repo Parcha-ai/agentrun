@@ -1205,8 +1205,9 @@ export interface Triggers {
   soonest(): Promise<number | null>;
   /** What holds the trigger's room at `now` (the triggers' clock), in no order, each once (RoomTaker): every run in
    *  progress (not final) that one of its firings started or was sent to (a conversation's follow-up that opened it
-   *  again), or that one of its conversations reaches, and every firing its launch hook's host took with no run yet, up to its startBy. max_active_runs counts
-   *  them. */
+   *  again), or that one of its conversations reaches; every firing its launch hook's host took with no run yet, up to
+   *  its startBy; and every ended run that a message its host took will open again (sent to it, not delivered yet, up
+   *  to its startBy). max_active_runs counts them. */
   roomTaken(triggerId: string, now: number): Promise<RoomTaker[]>;
   /** The newest of the trigger's firings that hold its room at `now` (taken by its launch hook's host with no run yet, its
    *  startBy not passed): its key, or undefined. */

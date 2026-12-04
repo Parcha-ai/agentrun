@@ -32,6 +32,8 @@
 // the next waits behind it (waits_on, BEHIND_EARLIER), store state that a restart keeps. Another conversation's events
 // are not held by it. The hook is called for one firing of a trigger at a time (its drives run in line), so a host that
 // holds its answer holds that trigger's next hand, start or message.
+// Room: under max_active_runs, a message the host took for a run that has ended holds the trigger's room until it is
+// delivered or its start_by passes (the store's reopensRun), as a start it took does: the delivery opens that run again.
 import { fetch as undiciFetch } from "undici";
 import { answerOf, keyBytes, MIN_KEY_BYTES, SECRET_PREFIX, signedRequest } from "./standard-webhooks.js";
 import type { Json } from "./validate.js";
