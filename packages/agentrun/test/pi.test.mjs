@@ -15,13 +15,24 @@ import { WebSocketServer } from "ws";
 import { runLocal } from "../lib/cli.mjs";
 import { paneUp } from "../lib/pane.mjs";
 import { PI, piPane } from "../lib/pi.mjs";
-import { applyAssistantEvent, commandFor, PiScreen, runPiTui, usageLine } from "../lib/pi-tui.mjs";
+import { applyAssistantEvent, commandFor, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const TOKEN = "pi-test-token-0123456789";
 const PI_CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
-/** AgentRun's own extension of a pane's pi (serve's runner/pi-pane-extension.ts), beside the TUI's modules. */
-const PANE_EXTENSION = join(dirname(fileURLToPath(import.meta.resolve("@parcha/agentrun-serve/pi-tui"))), "runner", "pi-pane-extension.js");
+/** AgentRun's own extension of a pane's pi (serve's runner/pi-pane-extension.ts), in the server's dist. */
+const PANE_EXTENSION = join(dirname(fileURLToPath(import.meta.resolve("@parcha/agentrun-serve"))), "runner", "pi-pane-extension.js");
+
+test("the TUI's pi modules are its own dependencies, at the version the server's runners run, and its session-switch key is the pane extension's", async () => {
+  const { readFileSync } = await import("node:fs");
+  const own = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies;
+  const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8")).dependencies;
+  const pi = JSON.parse(readFileSync(new URL("../package.json", import.meta.resolve("@earendil-works/pi-coding-agent")), "utf8"));
+  assert.equal(own["@earendil-works/pi-coding-agent"], serve["@earendil-works/pi-coding-agent"], "the pi the server runs");
+  assert.equal(own["@earendil-works/pi-tui"], pi.dependencies["@earendil-works/pi-tui"], "the pi-tui that pi draws with");
+  const { pathToFileURL } = await import("node:url");
+  assert.equal(SESSION_STATUS, (await import(pathToFileURL(PANE_EXTENSION).href)).SESSION_STATUS);
+});
 
 async function until(check, what, ms = 30_000) {
   const end = Date.now() + ms;

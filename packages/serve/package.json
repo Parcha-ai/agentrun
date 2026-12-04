@@ -34,10 +34,6 @@
       "types": "./dist/manifest.d.ts",
       "default": "./dist/manifest.js"
     },
-    "./pi-tui": {
-      "types": "./dist/pi-tui.d.ts",
-      "default": "./dist/pi-tui.js"
-    },
     "./template-source": {
       "types": "./dist/template-source.d.ts",
       "default": "./dist/template-source.js"
@@ -71,7 +67,6 @@
     "@earendil-works/pi-agent-core": "1.5.2",
     "@earendil-works/pi-codemode": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/server": "2.4.0",
     "@opentelemetry/api": "1.10.0",

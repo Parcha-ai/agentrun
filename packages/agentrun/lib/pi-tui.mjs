@@ -9,8 +9,16 @@
 // after it are drawn on top. A turn streaming at the attach shows from its next change on. The editor is this
 // machine's: while the session is away (reconnecting), what is typed stays in it. The first attach opens what the
 // command asked for (`open`): a new session, pi's pick of an earlier one, or the session as it was left.
-// pi's components and terminal UI, from the server package (this package's one dependency), at the pinned pi's version.
-import { P, SESSION_STATUS, T, ToolCallArgumentsStream } from "@parcha/agentrun-serve/pi-tui";
+// pi's components (`P`) and its terminal UI (`T`), this package's own dependencies at the version of the pi the server
+// runs on its runners (release-preflight.mjs launcherPins: one copy of each in an install).
+import * as P from "@earendil-works/pi-coding-agent";
+import * as T from "@earendil-works/pi-tui";
+/** Parses a tool call's arguments as they stream, so a call being written is drawn with what it has so far. */
+import { ToolCallArgumentsStream } from "@earendil-works/pi-ai";
+
+/** The status key AgentRun's pane extension of pi says a session switch on (the server's runner/pi-pane-extension.ts
+ *  SESSION_STATUS; pi.test.mjs holds the two equal): the TUI draws the session anew at it. */
+export const SESSION_STATUS = "agentrun.session";
 
 /** The folder the session's tools work in (the sandbox's, pi-pane-extension.ts). */
 export const CWD = "/workspace";
