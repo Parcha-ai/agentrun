@@ -19,6 +19,8 @@ import { drawnNodeCount, type GraphMarks, nodesWord } from "../lib/wfGraph";
 import { type Issue, type Json, lineCol, lintWorkflow, nodeAtOffset, parseWithSpans, spanOf } from "../lib/workflowDoc";
 
 const LINE_PX = 20;
+/** Whether JSON that parsed is a workflow object at all: the workflow panel reads its fields. */
+const isWorkflowObject = (value: unknown): value is WorkflowDocument => typeof value === "object" && value !== null && !Array.isArray(value);
 const CHECK_MS = 400;
 
 type Check = { text: string; check: WorkflowCheck } | { text: string; failed: string } | "unsupported" | null;
@@ -342,7 +344,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             : selectedPath && !io ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
               : <div className="space-y-5">
                 {!selectedPath && <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
-                <WorkflowInputForm doc={parsed.value as WorkflowDocument} onDoc={workflowEdit} />
+                {isWorkflowObject(parsed.value) && <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />}
               </div>}
         </aside>}
         </div>

@@ -35,8 +35,9 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
         : view.kind === "fixed" ? <p className="text-small text-muted-foreground">{view.reason}</p>
           : <>
             <p className="text-small text-muted-foreground">What a run starts with: a node reads a field as {"{name}"}. A run's attached files are in its inputs/, so a list of text holds their paths. Renaming a field leaves the nodes that read it as they are.</p>
-            {view.fields.map((field) => (
-              <div key={field.name} data-input-field={field.name} className="grid grid-cols-[minmax(0,1fr)_minmax(0,10rem)_auto] items-center gap-2">
+            {/* A row is its place, not its name: a rename keeps the row, and the keyboard on its name. */}
+            {view.fields.map((field, place) => (
+              <div key={place} data-input-field={field.name} className="grid grid-cols-[minmax(0,1fr)_minmax(0,10rem)_auto] items-center gap-2">
                 <DraftText one code label={`input field ${field.name}`} value={field.name} onCommit={(to) => change({ op: "rename", name: field.name, to: to.trim() })} />
                 <Picker label={`${field.name} type`} value={field.type}
                   options={field.type === "other" ? [...TYPES, { value: "other", label: "other (in the JSON)", disabled: true }] : TYPES}

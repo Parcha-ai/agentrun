@@ -525,6 +525,23 @@ describe("the canvas: the workflow's input", () => {
     await leave(nameOf("rows"));
     expect(JSON.parse(text()).schemas.Input.properties).toEqual({ lines: shaped });
   });
+  it("keeps the keyboard on a field's name through its rename, and the default fitting", async () => {
+    const { text } = await mount(json(withInput({ type: "object", required: ["task"], additionalProperties: false, properties: { task: { type: "string" } }, default: { task: "hello" } })));
+    nameOf("task").focus();
+    await typeInto(nameOf("task"), "documents");
+    await keyOn(nameOf("task"), { key: "Enter" });
+    expect(document.activeElement).toBe(nameOf("documents"));
+    expect(JSON.parse(text()).schemas.Input.default).toEqual({ documents: "hello" });
+    expect(JSON.parse(exampleInput(JSON.parse(text()))!.text)).toEqual({ documents: "hello" });
+  });
+  it("leaves to the JSON a schema with rules beyond its fields, and draws nothing for JSON that is not a workflow", async () => {
+    await mount(json(withInput({ type: "object", properties: { task: { type: "string" } }, allOf: [{ required: ["task"] }] })));
+    expect(panel()!.textContent).toContain("rules beyond its fields (allOf)");
+    expect(panel()!.querySelector("input")).toBeNull();
+    act(() => root?.unmount());
+    await mount("null");
+    expect(panel()).toBeNull();
+  });
   it("says why it does not edit an input something else names, or none", async () => {
     const shared = starter();
     shared.output = { schemaId: "Input" };

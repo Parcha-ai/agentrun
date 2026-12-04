@@ -1,8 +1,9 @@
 // The fields of a workflow's input, as the editor's workflow panel edits them: the properties of the schema its
 // `input.schemaId` names. Each change is the DSL's setSchema on that schema, which writes it in its place, so the JSON is
-// the one typing the change writes. A change keeps the schema's examples fitting it, since the run dialog pre-fills a run
-// from the first one: a renamed field's value follows it, a removed one's goes, and a field added, made required or of
-// another type holds its type's empty value.
+// the one typing the change writes. A change keeps the schema's examples and its default fitting it, since the run
+// dialog pre-fills a run from the first example, else the default: a renamed field's value follows it, a removed one's
+// goes, and a field added, made required or of another type holds its type's empty value. A schema with a rule beyond
+// its fields' (an `allOf`, a `dependentRequired`) is left to the JSON: a rename here would not carry it.
 
 import { EditError, type EditResult, schemaUsers, setSchema, type WorkflowDocument } from "@dsl/edit";
 import { isPrototypeName } from "@dsl/vocabulary";
@@ -28,6 +29,8 @@ export type InputChange =
 
 type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null && !Array.isArray(value);
+/** The keywords of an input schema the panel keeps right through each change; any other may name a field. */
+const KEPT = new Set(["type", "title", "description", "properties", "required", "additionalProperties", "examples", "default", "minProperties", "maxProperties", "definitions", "$defs", "$schema", "$id", "$comment"]);
 const typeOf = (property: unknown): InputField["type"] => {
   if (!isObject(property)) return "other";
   const items = isObject(property.items) ? property.items : undefined;
@@ -38,7 +41,7 @@ const typeOf = (property: unknown): InputField["type"] => {
 /** The input schema of `doc` and its id, when the panel edits it: an object schema with properties that only the
  *  input names (an edit to one something else names would change theirs too). */
 function inputOf(doc: WorkflowDocument): { id: string; schema: Obj } | Exclude<InputView, { kind: "fields" }> {
-  const input = (doc as Obj).input;
+  const input = isObject(doc) ? doc.input : undefined;
   if (!isObject(input) || typeof input.schemaId !== "string") return { kind: "none" };
   const id = input.schemaId;
   const schemas = (doc as Obj).schemas;
@@ -47,6 +50,8 @@ function inputOf(doc: WorkflowDocument): { id: string; schema: Obj } | Exclude<I
   const others = schemaUsers(doc, id).filter((user) => user !== "/input/schemaId");
   if (others.length) return { kind: "fixed", id, reason: `Also named by ${others.join(", ")}: it is not edited here, where an edit would change theirs too.` };
   if (schema.type !== "object" || !isObject(schema.properties ?? {})) return { kind: "fixed", id, reason: `Schema ${id} is not an object of fields: edit it in the JSON.` };
+  const rules = Object.keys(schema).filter((key) => !KEPT.has(key));
+  if (rules.length) return { kind: "fixed", id, reason: `Schema ${id} has rules beyond its fields (${rules.join(", ")}): edit it in the JSON, where a rename can follow them.` };
   return { id, schema };
 }
 
@@ -81,15 +86,17 @@ export function editInput(doc: WorkflowDocument, change: InputChange): EditResul
   };
   if (change.op !== "add" && !Object.hasOwn(properties, change.name)) throw new EditError("FIELD_INVALID", at, `The input has no field ${change.name}.`);
   const next: Obj = { ...schema };
-  /** Each example (an object) with `name`'s value given by `put`, or left out (undefined); a value not there yet is
-   *  added last. */
+  /** Each example, and the default, that is an object with `name`'s value given by `put`, or left out (undefined); a
+   *  value not there yet is added last. */
   const examples = (name: string, put: (value: unknown, had: boolean) => [string, unknown] | undefined) => {
-    if (Array.isArray(schema.examples)) next.examples = schema.examples.map((example) => {
+    const fit = (example: unknown) => {
       if (!isObject(example)) return example;
       if (Object.hasOwn(example, name)) return replaced(example, name, (value) => put(value, true));
       const added = put(undefined, false);
       return added ? { ...example, [added[0]]: added[1] } : example;
-    });
+    };
+    if (Array.isArray(schema.examples)) next.examples = schema.examples.map(fit);
+    if (isObject(schema.default)) next.default = fit(schema.default);
   };
   const empty = (type: InputType) => structuredClone(INPUT_TYPES.find((t) => t.value === type)!.empty);
   switch (change.op) {
