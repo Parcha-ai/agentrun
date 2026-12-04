@@ -60,6 +60,16 @@ test("a key its host grows with a raise refuses for room with the run's figures,
   assert.ok(park.pending.suggested_cap_usd > 3);
 });
 
+test("a key already past its budget (a cache miss priced expected) asks a raise that covers what it is over by too", async () => {
+  // $3 cap, its key $1, $1.50 spent on model requests: the key is $0.50 over. The least cap that sends the request gives
+  // the key that $0.50 and the request's least, never the least alone.
+  const room = await beforeRequestOf({ capUsd: () => 3, modelOf: () => NEON, modelKeyUsd: () => 1, keyGrows: () => true })({ ...asked, spentUsd: 1.5 });
+  assert.equal(room.forGood, false, JSON.stringify(room));
+  assert.match(room.refuse, /has \$0 left/, "the words say none left, never a negative figure");
+  const short = 0.5 + room.figures.needsUsd;
+  assert.ok(room.figures.leastCapUsd >= 3 + short - 0.01, `least cap ${room.figures.leastCapUsd} covers $0.50 over and ${room.figures.needsUsd}`);
+});
+
 test("on the run's cap, a key its host grows parks the run at once with nothing in flight, never waits", async () => {
   const store = memorySessionStore();
   const run = runCap({ sessions: store, capUsd: () => 3, modelOf: (id) => (id === NEON.id ? NEON : undefined), modelKeyUsd: () => 0.05, keyGrows: () => true, waitStallMs: 60_000 });
