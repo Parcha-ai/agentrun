@@ -18,13 +18,16 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
   const [adding, setAdding] = React.useState(false);
   const view = inputView(doc);
   // Each row is keyed by its field's name, unique in the schema, so a draft stays with its field through any other change.
-  // A rename makes another row: the keyboard follows it there once the document has the new name.
+  // A rename makes another row. Once the document has the new name, the keyboard goes to the same control there if it
+  // was in the old row: on the name after Enter, or where Tab took it. A focus that left the row stays where it went.
   const section = React.useRef<HTMLElement>(null);
-  const focusOn = React.useRef<string>();
+  const leaving = React.useRef<EventTarget | null>(null);
+  const follow = React.useRef<{ name: string; at: number }>();
+  const controls = (name: string) => [...[...section.current?.querySelectorAll("[data-input-field]") ?? []].find((row) => row.getAttribute("data-input-field") === name)?.querySelectorAll<HTMLElement>("input, button") ?? []];
   React.useEffect(() => {
-    const name = focusOn.current;
-    focusOn.current = undefined;
-    if (name) section.current?.querySelector<HTMLInputElement>(`input[aria-label="input field ${name}"]`)?.focus();
+    const to = follow.current;
+    follow.current = undefined;
+    if (to) controls(to.name)[to.at]?.focus();
   }, [doc]);
   const change = (what: InputChange): boolean => {
     let result: EditResult | undefined;
@@ -34,7 +37,12 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
       return false;
     }
     setError(undefined);
-    if (result && what.op === "rename") focusOn.current = what.to;
+    if (result && what.op === "rename") {
+      const row = controls(what.name);
+      const on = row.indexOf(document.activeElement as HTMLElement);
+      const at = on >= 0 ? on : row.indexOf(leaving.current as HTMLElement);
+      if (at >= 0) follow.current = { name: what.to, at };
+    }
     if (result) onDoc(result.doc, result);
     return true;
   };
@@ -46,7 +54,7 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
           : <>
             <p className="text-small text-muted-foreground">What a run starts with: a node reads a field as {"{name}"}. A run's attached files are in its inputs/, so a list of text holds their paths. Renaming a field leaves the nodes that read it as they are.</p>
             {view.fields.map((field) => (
-              <div key={field.name} data-input-field={field.name} className="grid grid-cols-[minmax(0,1fr)_minmax(0,10rem)_auto] items-center gap-2">
+              <div key={field.name} data-input-field={field.name} onBlurCapture={(event) => { leaving.current = event.relatedTarget; }} className="grid grid-cols-[minmax(0,1fr)_minmax(0,10rem)_auto] items-center gap-2">
                 <DraftText one code label={`input field ${field.name}`} value={field.name} onCommit={(to) => change({ op: "rename", name: field.name, to: to.trim() })} />
                 <Picker label={`${field.name} type`} value={field.type}
                   options={field.type === "other" ? [...TYPES, { value: "other", label: "other (in the JSON)", disabled: true }] : TYPES}

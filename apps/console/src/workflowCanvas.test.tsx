@@ -560,6 +560,26 @@ describe("the canvas: the workflow's input", () => {
     expect(said.mock.calls.flat().join(" ")).not.toMatch(/same key/);
     said.mockRestore();
   });
+  it("moves the keyboard with a renamed field only while it is in that field's row", async () => {
+    const { text } = await mount(json(withInput({ type: "object", properties: { a: { type: "string" }, b: { type: "string" } } })));
+    const fields = () => Object.keys(JSON.parse(text()).schemas.Input.properties);
+    // Tab from the name to its type: the keyboard is on the renamed field's type.
+    await act(async () => nameOf("a").focus());
+    await typeInto(nameOf("a"), "c");
+    await act(async () => picker(panel()!, "a type")!.focus());
+    expect(fields()).toEqual(["c", "b"]);
+    expect(document.activeElement).toBe(picker(panel()!, "c type"));
+    // Leaving for another row's name, or for outside the panel: the keyboard stays where it went.
+    await act(async () => nameOf("c").focus());
+    await typeInto(nameOf("c"), "d");
+    await act(async () => nameOf("b").focus());
+    expect(fields()).toEqual(["d", "b"]);
+    expect(document.activeElement).toBe(nameOf("b"));
+    await typeInto(nameOf("b"), "e");
+    await act(async () => canvas().focus());
+    expect(fields()).toEqual(["d", "e"]);
+    expect(document.activeElement).toBe(canvas());
+  });
   it("leaves to the JSON a schema with rules beyond its fields, and draws nothing for JSON that is not a workflow", async () => {
     await mount(json(withInput({ type: "object", properties: { task: { type: "string" } }, allOf: [{ required: ["task"] }] })));
     expect(panel()!.textContent).toContain("rules beyond its fields (allOf)");
