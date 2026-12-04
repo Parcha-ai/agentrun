@@ -2,7 +2,7 @@
 // "@parcha/agentrun-web/server", a caller's names from the package itself, and a search asks { objective, queries?, n? }.
 // Each @ts-expect-error line must fail to typecheck; one that passes fails the check.
 import type { Breaker, Receipt, SearchInput, Web } from "@parcha/agentrun-web";
-import { createWeb, searchBreaker } from "@parcha/agentrun-web";
+import { createWeb, searchBreaker, searchText, webFetchText } from "@parcha/agentrun-web";
 import type { FetchTry, SearchAsk, WebProvider } from "@parcha/agentrun-web/server";
 import { fitSearch, parallelSearchFee, searchArgs } from "@parcha/agentrun-web/server";
 import { linksOf } from "@parcha/agentrun-web/text-urls";
@@ -15,6 +15,9 @@ export const breaker: Breaker = searchBreaker();
 export const asked: SearchInput = { objective: "widgets", queries: ["widgets delaware"], n: 3 };
 export const objectiveOnly: SearchInput = { objective: "widgets" };
 export const found: Promise<{ receipt: Receipt }> = web.search({ objective: "widgets", queries: ["widgets delaware"] }, { n: 3 });
+// What a model reads for each tool's answer, from the package itself.
+export const searched: Promise<string> = web.search({ objective: "widgets" }).then(({ answer }) => searchText(answer));
+export const fetched: Promise<string> = web.fetch("https://example.org/").then(({ answer }) => webFetchText(answer));
 export const pieces = [fitSearch, parallelSearchFee, searchArgs, linksOf, fromRoot] as const;
 export type Pieces = [FetchTry, SearchAsk, WebProvider];
 
