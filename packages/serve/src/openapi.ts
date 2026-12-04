@@ -8,7 +8,10 @@ import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
 // not changed: an operation answered 501 here carries `x-agentrun-serve-unsupported` with the reason, one this server does
 // not serve at all (NOT_SERVED, also answered 501) is left out of the document, and this server's own routes are added as
 // operations marked `x-agentrun-serve` (true, or the addition that made it, as `stats/1`), listed in `info.x-agentrun-serve`.
+// Every operation also says who it is for (`x-agentrun-audience`, audience.ts), and one only the owner's browser makes
+// says why (`x-agentrun-browser-only`).
 import { readFileSync } from "node:fs";
+import { audienceOf, BROWSER_ONLY } from "./audience.js";
 import { CALL_RESULT_CHARS, CALLS_PAGE_ROWS, TRIGGER_SOURCES } from "./timeline/index.js";
 import { EMAIL_SCOPES, PASSWORD_MAX, SCOPED_TOOLS, SEND_CAP } from "./email/names.js";
 import { PAYLOAD_KEPT_BYTES, type TriggerAdapter } from "./trigger-adapter.js";
@@ -5866,7 +5869,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     }
   }
   doc.info["x-agentrun-serve"] = {
-    description: "Served by @parcha/agentrun-serve: the contract as vendored, unchanged, with this server's marks. Operations and schema properties marked x-agentrun-serve are this server's own, outside the contract (fields lists the properties, each marked with the addition that made it); operations marked x-agentrun-serve-unsupported answer 501 unsupported_here here; the contract's operations in not_served are left out of this document, and answer 501 unsupported_here naming their capability; operations marked x-agentrun-serve-changed take more than the contract gives, each change named (changed lists them); a contract property marked x-agentrun-serve-unsupported is one this server refuses (unsupported_fields, with why); x-agentrun-serve-details gives what a code's details hold here (details lists where); x-agentrun-serve-note says what a contract property means here (notes lists them). servers is this server, relative to this document; the contract's own are in contract_servers. monid_web is the table of monid providers and endpoints that do a built-in web tool's work, each row the tool (web_search or web_fetch) and what it does in words: a run with that tool on is not offered them, and a save granting one beside it gets a built_in_web warning. A monid endpoint's row is the exact \"<provider>/<endpoint>\" row when there is one, else its provider's row, which covers every endpoint of that provider: read the endpoint's row first.",
+    description: "Served by @parcha/agentrun-serve: the contract as vendored, unchanged, with this server's marks. Operations and schema properties marked x-agentrun-serve are this server's own, outside the contract (fields lists the properties, each marked with the addition that made it); operations marked x-agentrun-serve-unsupported answer 501 unsupported_here here; the contract's operations in not_served are left out of this document, and answer 501 unsupported_here naming their capability; operations marked x-agentrun-serve-changed take more than the contract gives, each change named (changed lists them); a contract property marked x-agentrun-serve-unsupported is one this server refuses (unsupported_fields, with why); x-agentrun-serve-details gives what a code's details hold here (details lists where); x-agentrun-serve-note says what a contract property means here (notes lists them). x-agentrun-audience says who an operation is for (customer, owner, machine or operator); x-agentrun-browser-only marks one only the owner's browser makes, with why. servers is this server, relative to this document; the contract's own are in contract_servers. monid_web is the table of monid providers and endpoints that do a built-in web tool's work, each row the tool (web_search or web_fetch) and what it does in words: a run with that tool on is not offered them, and a save granting one beside it gets a built_in_web warning. A monid endpoint's row is the exact \"<provider>/<endpoint>\" row when there is one, else its provider's row, which covers every endpoint of that provider: read the endpoint's row first.",
     extensions,
     changed,
     fields,
@@ -5910,6 +5913,18 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       if (!changed.includes(`${method.toUpperCase()} ${path}`)) changed.push(`${method.toUpperCase()} ${path}`);
     }
     doc.paths[path] = ops;
+  }
+  // Who each operation is for (audience.ts), on every operation there is by now, and the owner's operations only the
+  // console's session makes, each with why: server marks, as x-agentrun-serve-unsupported is, on the contract's
+  // operations too.
+  // Each operation rewritten, never a shared constant's own object changed.
+  for (const [path, item] of Object.entries(doc.paths)) {
+    doc.paths[path] = Object.fromEntries(Object.entries(item).map(([method, op]) => {
+      if (method === "parameters" || method.startsWith("x-") || typeof op?.operationId !== "string") return [method, op];
+      const audience = audienceOf(op.operationId);
+      const browserOnly = BROWSER_ONLY[op.operationId];
+      return [method, { ...op, ...(audience === undefined ? {} : { "x-agentrun-audience": audience }), ...(browserOnly === undefined ? {} : { "x-agentrun-browser-only": browserOnly }) }];
+    }));
   }
   return doc;
 }
