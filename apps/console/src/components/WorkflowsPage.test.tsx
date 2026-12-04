@@ -240,6 +240,33 @@ describe("Workflows, a new one", () => {
     expect(JSON.parse(page.field<HTMLTextAreaElement>("#workflow-json")!.value)).toEqual(WF);
   });
 
+  it("from a learned workflow that cannot be read: once JSON is typed in its place, offers no Try again that would replace it", async () => {
+    const { v2 } = server((c) => (c.method === "GET" && c.path.includes("/learning/files/") ? refusal(500, "internal", "the store is down") : undefined));
+    const page = await mount({ v2, go: vi.fn(), workflow: null, learned: { agent: "kyb-check", file: "workflows/kyb/workflow.json" } });
+    expect(page.button(/^Try again$/)).toBeDefined();
+    const text = page.field<HTMLTextAreaElement>("#workflow-json")!;
+    await page.type(text, JSON.stringify(WF, null, 2));
+    expect(page.host.textContent).toContain("The learned workflow could not be read");
+    expect(page.button(/^Try again$/)).toBeUndefined();
+    expect(JSON.parse(text.value)).toEqual(WF);
+  });
+
+  it("from a learned workflow with a key the server redacted and a clean value: lists the key, and holds Create until it is renamed", async () => {
+    const learned = { ...WF, name: "vendor", root: { node: "chain", steps: [{ ...WF.root.steps[0], state: { company: "{company}", "[redacted]": "{company}" } }] } };
+    const { v2 } = server((c) => {
+      if (c.method === "GET" && c.path.includes("/learning/files/")) return new Response(JSON.stringify(learned, null, 2), { headers: { "content-type": "application/json", etag: '"wf-v1"' } });
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: null, learned: { agent: "kyb-check", file: "workflows/vendor/workflow.json" } });
+    const redacted = () => [...page.host.querySelectorAll('[aria-label="Redacted values"] li')].map((li) => li.textContent);
+    expect(redacted()).toEqual(["/root/steps/0/state/[redacted] this value was redacted in the learned copy; set it before saving"]);
+    expect(page.button(/^Create workflow$/)!.disabled).toBe(true);
+    const text = page.field<HTMLTextAreaElement>("#workflow-json")!;
+    await page.type(text, text.value.replace('"[redacted]": "{company}"', '"name": "{company}"'));
+    expect(redacted()).toEqual([]);
+    expect(page.button(/^Create workflow$/)!.disabled).toBe(false);
+  });
+
   it("refuses pasted text that is not JSON, inline, and sends nothing", async () => {
     const { v2, writes } = server(() => undefined);
     const go = vi.fn();

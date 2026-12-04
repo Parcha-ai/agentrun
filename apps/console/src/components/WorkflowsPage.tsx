@@ -179,7 +179,8 @@ function NewWorkflow({ v2, go, learned }: { v2: Client; go: (hash: string) => vo
           <Segmented label="Start from" name="workflow-from" value={from} onChange={(v) => { setFrom(v); setProblem(null); setIssues([]); }}
             options={[{ value: "blank", label: "Blank" }, { value: "paste", label: "Paste JSON" }]} />
         </Field>
-        {learned && readError && <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setReads((n) => n + 1)}>Try again</Button>}>The learned workflow could not be read: <span className="font-mono">{readError}</span></Banner>}
+        {/* A read again replaces the JSON box, so it is offered only while the box is empty: never over JSON typed in its place. */}
+        {learned && readError && <Banner tone="error" role="alert" actions={pasted.trim() ? undefined : <Button size="xs" onClick={() => setReads((n) => n + 1)}>Try again</Button>}>The learned workflow could not be read: <span className="font-mono">{readError}</span></Banner>}
         {learned && reading && <ListSkeleton label="Reading the learned workflow" rows={4} />}
         {learned && from === "paste" && !reading && !readError && <p className="text-body text-muted-foreground">A copy of a workflow the agent {learned.agent} learned. The copy is yours: what the agent learns later does not change it.</p>}
         {redacted.length > 0 && (
