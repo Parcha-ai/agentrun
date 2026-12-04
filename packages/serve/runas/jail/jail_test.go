@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // TestHelper is this test binary run as a child: `-test.run=^TestHelper$ -- rows VICTIM SECRET SCRATCH` prints the
@@ -90,13 +91,54 @@ func TestHelper(t *testing.T) {
 		fmt.Fprintf(os.Stderr, "outer: %v\n", err)
 		os.Exit(3)
 	case "sleep":
-		// A program that never ends on its own; says ready once it runs.
+		// A program that never ends on its own (and, in init, tried to clear its parent-death signal); says ready.
 		fmt.Println("ready")
 		time.Sleep(time.Minute)
+	case "sleep-exec":
+		// Execs `sleep` from a thread other than its first: the kernel starts each thread with no parent-death signal,
+		// and the exec makes that thread the process's only one.
+		self, _ := os.Executable()
+		go func() {
+			runtime.LockOSThread()
+			err := syscall.Exec(self, []string{self, "-test.run=^TestHelper$", "--", "sleep"}, []string{})
+			fmt.Fprintf(os.Stderr, "sleep-exec: %v\n", err)
+			fmt.Println("ready")
+		}()
+		time.Sleep(time.Minute)
+	case "noexec":
+		// Every way back to a second exec, or to a cleared parent-death signal, from inside the jail, by errno as JSON.
+		// F is the descriptor the jail execs through: RLIMIT_NOFILE's limit, closed by that exec.
+		self, _ := os.Executable()
+		var lim syscall.Rlimit
+		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim)
+		f := uintptr(lim.Max)
+		path, _ := syscall.BytePtrFromString(self)
+		empty, _ := syscall.BytePtrFromString("")
+		argv, _ := syscall.SlicePtrFromStrings([]string{self, "-test.run=^TestHelper$", "--", "exec-ran"})
+		envv := []*byte{nil}
+		errs := map[string]string{}
+		note := func(name string, e syscall.Errno) { errs[name] = e.Error() }
+		_, _, e := syscall.RawSyscall(syscall.SYS_EXECVE, uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&argv[0])), uintptr(unsafe.Pointer(&envv[0])))
+		note("execve", e)
+		atFdcwd := -100
+		_, _, e = syscall.RawSyscall6(sysno("execveat"), uintptr(atFdcwd), uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&argv[0])), uintptr(unsafe.Pointer(&envv[0])), 0, 0)
+		note("execveat(AT_FDCWD)", e)
+		_, _, e = syscall.RawSyscall6(sysno("execveat"), f, uintptr(unsafe.Pointer(empty)), uintptr(unsafe.Pointer(&argv[0])), uintptr(unsafe.Pointer(&envv[0])), 0x1000, 0) // AT_EMPTY_PATH
+		note("execveat(F)", e)
+		_, _, e = syscall.RawSyscall(syscall.SYS_DUP3, 0, f, 0)
+		note("dup3(0, F)", e)
+		_, _, e = syscall.RawSyscall(syscall.SYS_FCNTL, 0, syscall.F_DUPFD, f)
+		note("fcntl(F_DUPFD, F)", e)
+		_, _, e = syscall.RawSyscall6(syscall.SYS_PRCTL, 1, 0, 0, 0, 0, 0)
+		note("prctl(PR_SET_PDEATHSIG, 0)", e)
+		out, _ := json.Marshal(errs)
+		fmt.Printf("%s\n", out)
+	case "exec-ran":
+		fmt.Println("EXEC RAN")
 	case "orphan":
-		// `-- orphan JAIL SELF`: starts the jail running `sleep`, says the jailed pid once it runs, and exits without
-		// ending it: a caller that dies with its script still running.
-		cmd := exec.Command(args[1], "exec", "--read", args[2], "--", args[2], "-test.run=^TestHelper$", "--", "sleep")
+		// `-- orphan JAIL SELF MODE`: starts the jail running MODE (sleep or sleep-exec), says the jailed pid once it
+		// runs, and exits without ending it: a caller that dies with its script still running.
+		cmd := exec.Command(args[1], "exec", "--read", args[2], "--", args[2], "-test.run=^TestHelper$", "--", args[3])
 		out, err := cmd.StdoutPipe()
 		if err == nil {
 			err = cmd.Start()
@@ -125,6 +167,16 @@ func TestHelper(t *testing.T) {
 		fmt.Println("all 512 started")
 	}
 	os.Exit(0)
+}
+
+// The `sleep` helper, a program that escaped its engine, clears its parent-death signal where the jail set it: on its
+// first thread, which init runs on.
+var clearedDeathSignal error
+
+func init() {
+	if n := len(os.Args); n >= 2 && os.Args[n-2] == "--" && os.Args[n-1] == "sleep" {
+		clearedDeathSignal = prctl(1, 0, 0, 0, 0) // PR_SET_PDEATHSIG, none
+	}
 }
 
 var built struct {
@@ -319,7 +371,7 @@ func TestProbeReportsEveryLayerAndEveryRowBlocked(t *testing.T) {
 			t.Errorf("layer %s: %s", l.Layer, l.Detail)
 		}
 	}
-	if got := strings.Join(names, " "); got != "user parent capabilities threads session descriptors limits no_new_privs landlock seccomp" {
+	if got := strings.Join(names, " "); got != "user parent capabilities threads session descriptors exec limits no_new_privs landlock seccomp" {
 		t.Errorf("layers: %s", got)
 	}
 	for _, row := range r.Rows {
@@ -494,23 +546,57 @@ func TestTheProgramDiesWithItsCaller(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(self, "-test.run=^TestHelper$", "--", "orphan", jailBinary(t), self).Output()
-	pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil || perr != nil {
-		t.Fatalf("orphan: %v, %q", err, out)
+	// sleep clears the signal on its first thread (prctl); sleep-exec execs from another thread, which has none.
+	for _, mode := range []string{"sleep", "sleep-exec"} {
+		out, err := exec.Command(self, "-test.run=^TestHelper$", "--", "orphan", jailBinary(t), self, mode).Output()
+		pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || perr != nil {
+			t.Fatalf("%s orphan: %v, %q", mode, err, out)
+		}
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			// Gone, or dead and not yet reaped by whoever it was handed to.
+			stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+			if err != nil {
+				break
+			}
+			if at := bytes.LastIndexByte(stat, ')'); at >= 0 && at+2 < len(stat) && stat[at+2] == 'Z' {
+				break
+			}
+			if time.Now().After(deadline) {
+				syscall.Kill(pid, syscall.SIGKILL)
+				t.Errorf("%s: jailed pid %d still ran 5 s after its caller exited: %s", mode, pid, stat)
+				break
+			}
+		}
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		// Gone, or dead and not yet reaped by whoever it was handed to.
-		stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-		if err != nil {
-			return
-		}
-		if at := bytes.LastIndexByte(stat, ')'); at >= 0 && at+2 < len(stat) && stat[at+2] == 'Z' {
-			return
-		}
-		if time.Now().After(deadline) {
-			syscall.Kill(pid, syscall.SIGKILL)
-			t.Fatalf("jailed pid %d still ran 5 s after its caller exited: %s", pid, stat)
+}
+
+// The program runs once: the jail's own exec is the only one the filter lets through, by a descriptor no program can
+// take again, so it can't exec anything (another --read program, itself) and can't drop the parent-death signal.
+func TestTheProgramCannotExecAgain(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(jailBinary(t), "exec", "--read", self, "--", self, "-test.run=^TestHelper$", "--", "noexec")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	var errs map[string]string
+	if jerr := json.Unmarshal(bytes.TrimSpace(out), &errs); err != nil || jerr != nil {
+		t.Fatalf("noexec: %v, %q, %s", err, out, stderr.String())
+	}
+	want := map[string]string{
+		"execve":                     syscall.EPERM.Error(),
+		"execveat(AT_FDCWD)":         syscall.EPERM.Error(),
+		"execveat(F)":                syscall.EBADF.Error(),
+		"dup3(0, F)":                 syscall.EBADF.Error(),
+		"fcntl(F_DUPFD, F)":          syscall.EINVAL.Error(),
+		"prctl(PR_SET_PDEATHSIG, 0)": syscall.EPERM.Error(),
+	}
+	for name, answer := range want {
+		if errs[name] != answer {
+			t.Errorf("%s in the jail: %q, want %q", name, errs[name], answer)
 		}
 	}
 }

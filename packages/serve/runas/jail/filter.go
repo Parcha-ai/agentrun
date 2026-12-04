@@ -37,6 +37,7 @@ var amd64 = &arch{name: "amd64", audit: 0xc000003e, x32: true, max: 462, nums: m
 	"sched_setaffinity": 203, "sched_setscheduler": 144, "sched_setparam": 142, "sched_setattr": 314,
 	"sched_getparam": 143,
 	"migrate_pages":  256, "move_pages": 279, "get_robust_list": 274, "modify_ldt": 154, "personality": 135, "syslog": 103,
+	"prctl": 157, "execveat": 322,
 	"fcntl": 72, "ioctl": 16, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452, "chown": 92, "fchown": 93,
 	"lchown": 94, "fchownat": 260, "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280, "setxattr": 188,
 	"lsetxattr": 189, "fsetxattr": 190, "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199, "truncate": 76,
@@ -62,6 +63,7 @@ var arm64 = &arch{name: "arm64", audit: 0xc00000b7, max: 462, nums: map[string]u
 	"sched_setaffinity": 122, "sched_setscheduler": 119, "sched_setparam": 118, "sched_setattr": 274,
 	"sched_getparam": 121,
 	"migrate_pages":  238, "move_pages": 239, "get_robust_list": 100, "personality": 92, "syslog": 116,
+	"prctl": 167, "execveat": 281,
 	"fcntl": 25, "ioctl": 29, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452, "fchown": 55, "fchownat": 54, "utimensat": 88,
 	"setxattr": 5, "lsetxattr": 6, "fsetxattr": 7, "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
 	"truncate": 45, "inotify_init1": 26, "inotify_add_watch": 27, "fanotify_init": 262, "fanotify_mark": 263,
@@ -83,6 +85,8 @@ var denied = []string{
 	"mount", "umount2", "pivot_root", "unshare", "setns", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
 	"fspick", "mount_setattr", "open_by_handle_at",
 	"fork", "vfork",
+	// The jail's own exec is execveat on the descriptor it holds (see program): a program execs nothing.
+	"execve",
 	"shmget", "shmat", "shmctl", "semget", "semop", "semtimedop", "semctl", "msgget", "msgsnd", "msgrcv", "msgctl",
 	"mq_open", "mq_unlink",
 	// What Landlock does not mediate on a path it otherwise keeps out of reach: a file's mode, owner, times and
@@ -108,6 +112,10 @@ var (
 	fcntlRefused = []uint32{8, 15, 10}      // F_SETOWN, F_SETOWN_EX, F_SETSIG
 	ioctlRefused = []uint32{0x8901, 0x8902} // FIOSETOWN, SIOCSPGRP
 )
+
+// prctl's PR_SET_PDEATHSIG is refused: the jail sets the parent-death signal (layers.go), and a program that cleared it
+// would outlive its caller. Every other option runs.
+const prSetPdeathsig = 1
 
 // personality takes only the query (0xffffffff) and PER_LINUX (0): no flag for the next exec (ADDR_NO_RANDOMIZE,
 // READ_IMPLIES_EXEC, MMAP_PAGE_ZERO) and no other persona. The kernel reads its argument as an unsigned int, the low
@@ -197,8 +205,10 @@ func (a *asm) resolve() ([]insn, error) {
 	return a.ins, nil
 }
 
-// program is the filter for `self`, the pid the jailed program keeps across its exec, on architecture `a`.
-func program(a *arch, self uint32) ([]insn, error) {
+// program is the filter for `self`, the pid the jailed program keeps across its exec, on architecture `a`. execveat
+// runs only on `held`, the descriptor the jail execs the program through: closed by that exec, and at RLIMIT_NOFILE's
+// limit, so no descriptor takes its number again.
+func program(a *arch, self, held uint32) ([]insn, error) {
 	var p asm
 	p.emit(bpfLdAbs, offArch, "", "")
 	p.emit(bpfJeq, a.audit, "arch ok", "")
@@ -229,6 +239,8 @@ func program(a *arch, self uint32) ([]insn, error) {
 	guard("fcntl")
 	guard("ioctl")
 	guard("personality")
+	guard("prctl")
+	guard("execveat")
 	p.emit(bpfRet, retAllow, "", "")
 
 	for _, name := range selfOrCaller {
@@ -270,6 +282,12 @@ func program(a *arch, self uint32) ([]insn, error) {
 		p.emit(bpfJeq, persona, "allow", "")
 	}
 	p.emit(bpfRet, retEPERM, "", "")
+	p.label("check execveat")
+	p.emit(bpfLdAbs, offArg0, "", "")
+	p.emit(bpfJeq, held, "allow", "eperm")
+	p.label("check prctl")
+	p.emit(bpfLdAbs, offArg0, "", "")
+	p.emit(bpfJeq, prSetPdeathsig, "eperm", "allow")
 	p.label("check clone")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJset, cloneThread, "allow", "eperm")

@@ -7,10 +7,12 @@
 //
 // On one locked thread it refuses uid 0, has the kernel kill it when its caller goes, drops every capability, caps the
 // uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, at least 1), starts a session of its own, marks every
-// descriptor above 2 close-on-exec, sets its limits, sets no_new_privs, confines the file system with Landlock (read
-// and execute beneath the --read paths, nothing else), loads a seccomp filter (filter.go), and then execs PROGRAM with
-// an empty environment. It refuses, in words and with exit 126, when any layer fails: nothing runs half-confined. What
-// stays reachable: a path's metadata (stat: names, sizes and times, never contents), and the program's own stdio.
+// descriptor above 2 close-on-exec, holds PROGRAM's folder at a descriptor at the --files limit for its one exec, sets
+// its limits, sets no_new_privs, confines the file system with Landlock (read and execute beneath the --read paths,
+// nothing else), loads a seccomp filter (filter.go), and then execs PROGRAM, an ELF binary, with an empty environment,
+// through that descriptor: the only exec the filter lets through, so the program never execs again. It refuses, in
+// words and with exit 126, when any layer fails: nothing runs half-confined. What stays reachable: a path's metadata
+// (stat: names, sizes and times, never contents), and the program's own stdio.
 //
 //	agentrun-jail probe [--victim PID] [--secret PATH] [--scratch DIR]
 //
@@ -30,6 +32,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -135,17 +138,17 @@ func cmdExec(args []string, stderr io.Writer) int {
 	if len(args) == 0 {
 		return usage(stderr)
 	}
-	program := args[0]
-	if !filepath.IsAbs(program) {
-		say(stderr, "program %q must be an absolute path; nothing ran", program)
+	p.program = args[0]
+	if !filepath.IsAbs(p.program) || strings.HasSuffix(p.program, "/") {
+		say(stderr, "program %q must be an absolute path to a file; nothing ran", p.program)
 		return exitRefused
 	}
-	if _, err := confine(p); err != nil {
+	if _, err := confine(&p); err != nil {
 		say(stderr, "%v; nothing ran", err)
 		return exitRefused
 	}
-	err := syscall.Exec(program, args, []string{})
-	say(stderr, "exec %s: %v", program, err)
+	err := execHeld(p, args)
+	say(stderr, "exec %s: %v", p.program, err)
 	return exitRefused
 }
 
@@ -200,12 +203,13 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "probe: %v", err)
 		return 1
 	}
-	layers, err := confine(policy{reads: []string{self}, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
+	p := policy{program: self, reads: []string{self}, memory: defaultMemory, files: defaultFiles, threads: defaultThreads}
+	layers, err := confine(&p)
 	said, _ := json.Marshal(layers)
 	if err != nil {
 		return printReport(stdout, report{Arch: native.name, Layers: layers})
 	}
-	err = syscall.Exec(self, []string{self, "probe-rows", strconv.Itoa(t.victim), t.secret, t.scratch, string(said)}, []string{})
+	err = execHeld(p, []string{self, "probe-rows", strconv.Itoa(t.victim), t.secret, t.scratch, string(said)})
 	say(stderr, "probe: exec %s: %v", self, err)
 	return 1
 }
