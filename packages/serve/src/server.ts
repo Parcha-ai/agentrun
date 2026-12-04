@@ -1,5 +1,7 @@
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
+import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { CODEX_TUI_FLAG, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -116,7 +118,7 @@ import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, messageFieldsKnown, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
@@ -319,7 +321,7 @@ const MAX_WAIT_MS = 25_000;
 const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -2833,7 +2835,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
     runnersRefused: refusedNow,
     runBodyIssues,
-    boundRepos: async (agentId) => bindingOf(await store.triggers.list(agentId), agentId),
+    boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     pinnedOf,
     inputIssuesOf,
     explainRun,
@@ -5234,6 +5236,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
       const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
+      // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
+      // and `existing`. Nothing was started, so nothing of this request's input is in it.
+      if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
     });
@@ -5362,7 +5367,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  trigger's firing's, which names itself as the run's `trigger`. Under `origin`, a key that already started a run
    *  gets that run (the agent store's run_origins). */
   /** `from`: who the run's first message is from when the person did not write it (a trigger's firing). */
-  async function startRunOf(entry: AgentEntry, body: Json, options: StartOptions = {}): Promise<RunRow> {
+  async function startRunOf(entry: AgentEntry, body: Json, options: StartOptions = {}): Promise<StartedRun> {
     // Every check the old start made, in the same order and words, now lives in the run write half (runs-over-store.startRun,
     // over StartDeps): the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this
     // host resolves, whether the revision can run here — then an INSERT of a queued run and its launch in one transaction,
@@ -5370,7 +5375,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const at = stepNow();
     const row = await startRun(store, startDepsFor(body), entry, body, options);
     // Its first step marks (step-marks.ts): the start's checks and INSERT, and the moment it is queued for a runner.
-    if (row.state === "queued") {
+    if (row.state === "queued" && !row.existing) {
       const mark = stepMarks(row.id, log);
       mark("run.create", at);
       mark("run.queued", stepNow());
@@ -5405,7 +5410,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
     const issues = unknownFields(body, RUN_FIELDS);
-    issues.push(...holdIssues(body));
+    issues.push(...holdIssues(body), ...paneIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.archil_disk !== undefined) {
@@ -8145,6 +8150,30 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
+    // EXPERIMENTAL (agent-attach.ts): the owner's own Codex TUI attaching to a pane's live Codex session (a launch's
+    // pane), on the server's token: the run's runner handed the session over in the store, its token sealed. The socket
+    // ends with the session's claim.
+    const agentAttach = /^\/v2\/runs\/([^/]+)\/attach\/(codex)$/.exec(raw);
+    if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
+      if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
+      if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
+      // Not served in a workspace (workspace-scope.ts): a request that names one, or whose token must, is refused before
+      // anything reads the run, so a tenant's token never reaches another tenant's pane.
+      if (req.headers[WORKSPACE_HEADER] !== undefined || (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? ""))) return deny("403 Forbidden");
+      const runId = agentAttach[1]!;
+      let piping = false;
+      void (async () => {
+        // A parked pane is woken, and its session waited for, while the socket stays open.
+        const gone = new AbortController();
+        socket.once("close", () => gone.abort());
+        const handover = await paneAttach(store, sealKey, runId, "codex", { signal: gone.signal });
+        if (!handover) return deny("404 Not Found");
+        if (socket.destroyed || closing) return void socket.destroy();
+        viewers.watch(socket, async () => !(await runOver(store, runId)));
+        proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), () => { piping = true; });
+      })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
+      return;
+    }
     // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
     // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes
     // its viewer credential (below); a browser's live view stays the console's.

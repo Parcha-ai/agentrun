@@ -22,15 +22,20 @@ const ENDED = ["completed", "failed", "cancelled", "input_required"];
  *  $0.0096 of work: the run's own seven model steps cost about $0.0068, its six extracts $0.006. Counted alone, the steps
  *  stay under the wrap-up's line to the end; counted with the extracts, they pass it at the fifth page. */
 const CAP_USD = 0.113;
+/** The providers a rate may name that the faux model's charges can name. Parallel's, which a rate cannot name, count at
+ *  the highest rate given: the same one. */
+const RATED = ["anthropic", "openai"];
 
 /** Runs agent `id` (web_fetch on Parallel) over PAGES under CAP_USD on a server that absorbs `absorbed` (unset: none):
- *  the run's view, its timeline and the URLs Parallel was asked to read. */
-async function readPages(t, id, absorbed) {
+ *  the run's view, its timeline and the URLs Parallel was asked to read. With `rate`, the run starts with that rate for
+ *  every provider (`limits.rates`) and a cap of CAP_USD at it, in the host's dollars. */
+async function readPages(t, id, absorbed, rate) {
   const calls = join(await scratch(t), "parallel.jsonl");
   withEnv(t, { PARALLEL_API_KEY: CANARY, AGENTRUN_TEST_FAUX_PARALLEL_CALLS: calls, ...(absorbed === undefined ? {} : { AGENTRUN_ABSORBED_PROVIDERS: absorbed }) }, ["AGENTRUN_ABSORBED_PROVIDERS", "AGENTRUN_TEST_FAUX_PARALLEL_EXTRACT", "AGENTRUN_TEST_FAUX_PARALLEL_SEARCH", "FIRECRAWL_API_KEY"]);
   const { api } = await serve(t, { faux: OUTPUT_PRICED, fauxParallel: FAUX_PARALLEL, fauxWeb: FAUX_WEB });
   assert.equal((await api("POST", "/agents", agent(id, { tools: ["web_fetch"], tool_settings: { web_fetch: { provider: "parallel" } } }))).status, 201);
-  const started = await api("POST", `/agents/${id}/runs`, { input: { content: `Fetch these pages: ${JSON.stringify(PAGES)}` }, max_cost_usd: CAP_USD });
+  const budget = rate === undefined ? { max_cost_usd: CAP_USD } : { limits: { time_usd: 0, other_usd: CAP_USD * rate, rates: Object.fromEntries(RATED.map((provider) => [provider, rate])) } };
+  const started = await api("POST", `/agents/${id}/runs`, { input: { content: `Fetch these pages: ${JSON.stringify(PAGES)}` }, ...budget });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const { last } = await follow(api, started.body.run_id, ENDED, { deadlineMs: 150_000 });
   const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
@@ -59,5 +64,25 @@ test("the same run on a server that absorbs nothing (the default): the same Para
   assert.ok(run.read.length < PAGES.length, `the wrap-up stopped the reads: ${JSON.stringify(run.read)}`);
   assert.ok(gated(run.rows).length > 0, `a read refused by the wrap-up: ${JSON.stringify(run.rows.filter((row) => row.kind === "tool_result").map((row) => row.summary))}`);
   assert.equal(run.view.budget_refused_calls, gated(run.rows).length, "the view counts the refused reads");
+  assert.equal(run.view.stopped_for, "budget", "wound down for its cap");
+});
+
+test("a run with rates on a server that absorbs parallel: Parallel's charges stay out of its wrap-up at their rate, so it reads every page as the same run without rates does: no finish-now note, no call refused", { timeout: 180_000 }, async (t) => {
+  // At a rate of 8 the cap is 8 times CAP_USD, and the run's own steps and holds count 8 times their dollars. Parallel's
+  // six extracts count 8 times theirs in the cap's reading too ($0.048), and the gate leaves all of it out. (This run's
+  // note is told at its first request, its budget with nothing priced yet, so the note's own figures are not read here.)
+  const run = await readPages(t, "absorbed-rated-pages", "jev,typesafe,parallel,exa,firecrawl", 8);
+  assert.equal(run.status, "completed", JSON.stringify(run.view.error ?? run.view.pending ?? run.view));
+  assert.deepEqual(run.read, PAGES, "every page read through Parallel");
+  assert.deepEqual(gated(run.rows).map((row) => row.summary), [], "no call refused by the wrap-up");
+  assert.deepEqual(finishNotes(run.rows).map((row) => row.summary), [], "no finish-now note");
+  assert.equal(run.view.stopped_for, null, "not wound down for the cap");
+});
+
+test("the same run with rates on a server that absorbs nothing: Parallel's spend at its rate winds it down as it does without rates, a page read refused by the wrap-up before the last page", { timeout: 180_000 }, async (t) => {
+  const run = await readPages(t, "held-rated-pages", undefined, 8);
+  assert.equal(run.status, "completed", JSON.stringify(run.view.error ?? run.view.pending ?? run.view));
+  assert.ok(run.read.length < PAGES.length, `the wrap-up stopped the reads: ${JSON.stringify(run.read)}`);
+  assert.ok(gated(run.rows).length > 0, `a read refused by the wrap-up: ${JSON.stringify(run.rows.filter((row) => row.kind === "tool_result").map((row) => row.summary))}`);
   assert.equal(run.view.stopped_for, "budget", "wound down for its cap");
 });

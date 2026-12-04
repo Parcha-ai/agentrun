@@ -7,6 +7,7 @@ import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
 import { WorkflowInputForm } from "./WorkflowInputForm";
+import { WorkflowOutputForm } from "./WorkflowOutputForm";
 import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/field";
@@ -126,7 +127,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const history = useHistory(text, onText, text === typed.current);
   const canvas = useRef<HTMLDivElement>(null);
   const [picked, setPicked] = useState<string | null>(null);
-  // The workflow's own panel, asked for from the header while a node is selected: picking a node gives its form back.
+  // The workflow's input and output, asked for from the header while a node is selected: picking a node gives its form back.
   const [io, setIo] = useState(false);
   const pick = (path: string | null) => { setIo(false); setPicked(path); };
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -225,6 +226,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const rewired = diff ? diff.edges.added.length + diff.edges.removed.length : 0;
   const changes = diff ? diff.added.length + diff.changed.length + diff.rewritten.length + diff.removed.length + diff.moved.length + rewired : 0;
   const errors = rows.filter((r) => r.severity === "error").length;
+  const warnings = rows.length - errors;
   // The graph's change against the base, in words. A narrow header cuts it short; its title keeps the whole.
   const against = baseLabel ?? "the current revision";
   const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
@@ -236,18 +238,25 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     // automatic least width) would grow to them and push the page past the view. They are cut short instead.
     <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]">
       <div className="flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r">
-        {/* One row, as high as the graph's header beside it: the check's words give way first, cut short with the whole in
-            their title. */}
+        {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
+            cut short with the whole in their title, and the counts keep their place on a phone's width. */}
         <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
-          <span className="caps shrink-0 text-label font-semibold">workflow.json</span>
-          <span className="shrink-0 font-mono text-label text-muted-foreground">{lines} lines</span>
+          <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
+          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
           <span className="flex-1" />
           {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">Read-only</span> : <>
           {server.mode === "failed" && parsed.ok
             ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">server check failed, showing local checks</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">Retry</Button></span>
             : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
-          {errors ? <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
-            : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+          {/* Problems and warnings counted apart, as the problems list and the canvas's marks tell them apart. */}
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            {errors ? <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
+              : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+            {warnings > 0 && <>
+              <span aria-hidden className="text-label text-muted-foreground">{" · "}</span>
+              <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
+            </>}
+          </span>
           </>}
         </div>
         <div className="relative flex h-[560px] min-h-0 xl:h-[calc(100vh-390px)] xl:min-h-[440px]">
@@ -300,7 +309,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
           {!readOnly && <span className="flex shrink-0 gap-1">
-            {nodeForm && <Button type="button" variant={io ? "outline" : "ghost"} size="xs" aria-pressed={io} disabled={!editable} onClick={() => setIo((on) => !on)}>Input</Button>}
+            {nodeForm && <Button type="button" variant={io ? "outline" : "ghost"} size="xs" aria-pressed={io} disabled={!editable} onClick={() => setIo((on) => !on)}>Input and output</Button>}
             <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
             <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
           </span>}
@@ -344,7 +353,10 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             : selectedPath && !io ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
               : <div className="space-y-5">
                 {!selectedPath && <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
-                {isWorkflowObject(parsed.value) && <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />}
+                {isWorkflowObject(parsed.value) && <>
+                  <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />
+                  <WorkflowOutputForm doc={parsed.value} onDoc={workflowEdit} />
+                </>}
               </div>}
         </aside>}
         </div>

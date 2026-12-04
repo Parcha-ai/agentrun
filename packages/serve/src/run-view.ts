@@ -417,6 +417,10 @@ export interface RunView {
   pausedWords?: string;
   /** The cap park the run stands at (activePauseOf), when the store-backed view knows it: the moment's `pause`. */
   pause?: string;
+  /** A pane (runner/pane-loop.ts), whose messages are its session's own and never its rows: where its session stands, by
+   *  the run's row and claim. "live": a runner holds it; "parked": nothing used it, an attach wakes it; "waiting": for a
+   *  runner's claim. */
+  pane?: "live" | "parked" | "waiting";
   meta: RunViewMeta;
 }
 
@@ -609,6 +613,9 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
+  // A pane's status is its session's: live, it works and waits on its person in their TUI; parked, it waits for them to
+  // attach; before a runner's claim, queued.
+  if (run.pane) return run.pane === "live" ? { status: "working", state: "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
   // A paused workflow run finishes what it has in flight and starts nothing new until it is resumed (pause.ts). A held run
   // read without its directory (a view built for a count) has no mark to read.
   // One paused at its cap waits for a raise (budget.ts): input_required and waiting, with or without its process.

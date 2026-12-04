@@ -3,7 +3,9 @@ import { type CSSProperties, type KeyboardEvent, useEffect, useMemo, useRef } fr
 import { Button } from "../ui/button";
 import { tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
+import { asksOutQuestions, EMPTY_SCHEMA, giveOutSchema } from "../lib/nodeChoices";
 import { paletteOf } from "../lib/palette";
+import { addQuestion } from "../lib/questions";
 
 export type Run = (doc: WorkflowDocument) => EditResult;
 
@@ -19,10 +21,22 @@ export function panelKeys(e: KeyboardEvent<HTMLElement>, close: () => void) {
 
 export const panelClass = "pointer-events-auto z-popover w-56 border border-border-strong bg-background p-1 shadow-float";
 
+/** `placed`, the edit that put a node from the palette, with the node's first question where its kind asks its questions
+ *  in its out (a judge, a sift): the schema the form's "Add a question" gives it, in the same result, so the host takes
+ *  one document and one undo step takes both away. A server refuses such a node with no schema, and the form would ask
+ *  for one first. Any other kind is as the DSL made it. */
+export function withFirstQuestion(placed: EditResult): EditResult {
+  const at = placed.added.find((path) => asksOutQuestions(placed.doc, path));
+  if (at === undefined) return placed;
+  const given = giveOutSchema(placed.doc, at, addQuestion({ ...EMPTY_SCHEMA }));
+  // The node is new: the schema written for it changes no node the document had before the insert.
+  return { ...placed, doc: given.doc, changed: [...new Set([...placed.changed, ...given.changed.filter((path) => !placed.added.includes(path))])] };
+}
+
 /** The node kinds to put at one place, in the vocabulary's groups: the ones the host's server runs (`kinds`), or all of
  *  them. Each is the smallest node of its kind (@dsl/edit's `placeholderNode`, made in the edit, so a document it
- *  refuses is a refusal), and `place` is the edit that puts it there. A kind the DSL refuses there is held back, its
- *  refusal its title. */
+ *  refuses is a refusal), with its first question when it asks them in its out (withFirstQuestion), and `place` is the
+ *  edit that puts it there. A kind the DSL refuses there is held back, its refusal its title. */
 export function NodePalette({ doc, kinds, place, onPick, onClose, className, style }: {
   doc: WorkflowDocument;
   kinds?: readonly string[];
@@ -36,7 +50,7 @@ export function NodePalette({ doc, kinds, place, onPick, onClose, className, sty
   const groups = useMemo(() => paletteOf(kinds).map((g) => ({
     ...g,
     kinds: g.kinds.map((kind) => {
-      const run: Run = (d) => place(placeholderNode(d, kind))(d);
+      const run: Run = (d) => withFirstQuestion(place(placeholderNode(d, kind))(d));
       const tried = tryEdit(doc, run);
       return { kind, run, refused: "refused" in tried ? tried.refused.message : null };
     }),
