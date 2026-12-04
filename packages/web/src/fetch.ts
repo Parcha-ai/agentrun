@@ -24,9 +24,6 @@ export type WebPage = Page & Via;
 export type WebRead = Read & Via;
 /** A page web_fetch could not read, and how it tried. */
 export type WebUnread = Unread & Via;
-/** The pages a run reads, by the URL asked for as a page's key (pageKey), each from its read's start (so calls at once
- *  share it), the last used last: at most PAGES_HELD of them. */
-export type Pages = Map<string, Promise<WebRead | WebUnread>>;
 /** The key `url` holds a run's page under (Pages): its href as parsed (a host's case and default port as one), with no
  *  fragment, which never reaches an HTTP server; a string that does not parse as it is. */
 export function pageKey(url: string): string {
@@ -34,6 +31,64 @@ export function pageKey(url: string): string {
   if (!parsed) return url;
   parsed.hash = "";
   return parsed.href;
+}
+
+/** A page a run's pages hold: being read, from the read's start (so calls at once share it), or read. Each keeps the URL
+ *  its read was started for, whose fragment a call asking for another is answered under (asAskedBy). */
+type Entry = { reading: Promise<WebRead | WebUnread>; startedFor: string } | { read: WebRead; startedFor: string };
+
+/** The pages a run reads (each Web its own), by the URL asked for as a page's key (pageKey), the least recently used
+ *  first. Only ended reads count toward PAGES_HELD, and only they are dropped, the least recently used first: a read
+ *  under way stays until it ends (a caller may be about to share it, and dropping it would read and bill the page
+ *  again), and it never makes room by pushing out a page that has ended. So it holds at most PAGES_HELD ended reads plus
+ *  the ones still under way, and trims again as each ends. A read that fails leaves it, so a later call reads again. */
+export class Pages {
+  readonly #entries = new Map<string, Entry>();
+  /** How many pages it holds, read or being read. */
+  get size(): number {
+    return this.#entries.size;
+  }
+  /** Whether it holds the page at `url` (pageKey), read or being read. */
+  has(url: string): boolean {
+    return this.#entries.has(pageKey(url));
+  }
+  /** The keys of the pages it holds, the least recently used first. */
+  keys(): IterableIterator<string> {
+    return this.#entries.keys();
+  }
+  /** @internal The page held under `key`, now the most recently used; undefined where none is (webRead's). */
+  use(key: string): Entry | undefined {
+    const entry = this.#entries.get(key);
+    if (entry) this.#last(key, entry);
+    return entry;
+  }
+  /** @internal `reading`, a read started for `url`, held under `key` from now as the most recently used, until it ends:
+   *  read, it stays where it is in the order; failed, it leaves (webRead's). */
+  start(key: string, url: string, reading: Promise<WebRead | WebUnread>): void {
+    const entry: Entry = { reading, startedFor: url };
+    // Ahead of any caller's await, so no call sees a failed read kept.
+    const ended = (read?: WebRead | WebUnread) => {
+      if (this.#entries.get(key) !== entry) return;
+      if (read?.ok) this.#entries.set(key, { read, startedFor: url });
+      else this.#entries.delete(key);
+      this.#trim();
+    };
+    void reading.then(ended, () => ended());
+    this.#last(key, entry);
+  }
+  #last(key: string, entry: Entry): void {
+    this.#entries.delete(key);
+    this.#entries.set(key, entry);
+    this.#trim();
+  }
+  #trim(): void {
+    let ended = 0;
+    for (const entry of this.#entries.values()) if ("read" in entry) ended++;
+    for (const [key, entry] of this.#entries) {
+      if (ended <= PAGES_HELD) return;
+      if ("read" in entry) (this.#entries.delete(key), ended--);
+    }
+  }
 }
 /** The readers a read asks, by provider: each held or not, each read one page (provider.ts Reader). */
 export type Readers = Partial<Record<FetchProvider, Reader>>;
@@ -217,21 +272,6 @@ async function readOnce(url: unknown, { readers, order, guard, checkMs, options,
   return { ok: false, url: askedUrl(url), status: 0, title: "", text: "", links: [], error: "no provider in the order read the page, and it holds no direct fetch", via: "none", ...said };
 }
 
-/** The reads that have ended: only these leave `pages` past its bound (trim). */
-const settled = new WeakSet<Promise<WebRead | WebUnread>>();
-/** `pages` down to PAGES_HELD reads that have ENDED, dropping the least recently used of those first. Only ended reads
- *  count toward the bound, and only they are dropped: a read under way stays until it ends (a caller may be about to
- *  share it, and dropping it would read and bill the page again), and it never makes room by pushing out a page that has
- *  ended. So the run holds at most PAGES_HELD ended reads plus the ones still under way, and trims again as each ends. */
-function trim(pages: Pages): void {
-  let ended = 0;
-  for (const read of pages.values()) if (settled.has(read)) ended++;
-  for (const [held, read] of pages) {
-    if (ended <= PAGES_HELD) return;
-    if (settled.has(read)) (pages.delete(held), ended--);
-  }
-}
-
 /** `reading`, or, as soon as `signal` stops this call, a failed page saying so (as a stopped read reads): the read
  *  itself goes on for the run's other callers of the URL, within its own time limits. */
 function untilStopped(url: unknown, reading: Promise<WebRead | WebUnread>, signal?: AbortSignal): Promise<WebRead | WebUnread> {
@@ -253,41 +293,28 @@ function untilStopped(url: unknown, reading: Promise<WebRead | WebUnread>, signa
 export type WebFetchOptions = ReadOptions & Part & { readers?: Readers; pages?: Pages; order?: readonly FetchProvider[]; guard?: Guard; checkMs?: number; log?: WebLog; tries?: Try[]; admit?: Admit; admitMs?: number };
 
 /** The page at `url` as read once a run: from `pages`, the run's, where it holds the URL's page (pageKey: read, or being
- *  read), with no request of its own; else read once (readOnce), kept there from the read's start. A read that fails
- *  leaves `pages`, so a later call reads again. The read is the run's, not a caller's: no caller's signal reaches it (it keeps Parallel's
- *  and the fetch's own time limits), so one caller's stop never fails another's; each caller stops waiting at its own
- *  signal (untilStopped). */
-export async function webRead(url: unknown, { readers = {}, pages, order = FETCH_ORDER, guard, checkMs = TIMEOUT_MS, signal, log, tries = [], admit, admitMs = ADMIT_MS, ...options }: Omit<WebFetchOptions, keyof Part> = {}): Promise<WebRead | WebUnread> {
+ *  read), with no request of its own; else read once (readOnce), kept there from the read's start (Pages). The read is
+ *  the run's, not a caller's: no caller's signal reaches it (it keeps Parallel's and the fetch's own time limits), so one
+ *  caller's stop never fails another's; each caller stops waiting at its own signal (untilStopped). `read` is the page as
+ *  this call asked for it; `shared`, the run's read behind it, the same page under every fragment (asAskedBy). */
+export async function webRead(url: unknown, { readers = {}, pages, order = FETCH_ORDER, guard, checkMs = TIMEOUT_MS, signal, log, tries = [], admit, admitMs = ADMIT_MS, ...options }: Omit<WebFetchOptions, keyof Part> = {}): Promise<{ read: WebRead | WebUnread; shared: WebRead | WebUnread }> {
+  if (pages !== undefined && !(pages instanceof Pages)) throw new TypeError("webFetch: pages must be a Pages (new Pages())");
   const named = typeof url === "string" ? pageKey(url) : undefined;
-  let reading = named === undefined ? undefined : pages?.get(named);
-  if (!reading) {
+  const held = named === undefined ? undefined : pages?.use(named);
+  let reading: Promise<WebRead | WebUnread>;
+  let from: string | undefined;
+  if (held) {
+    reading = "read" in held ? Promise.resolve(held.read) : held.reading;
+    from = held.startedFor;
+  } else {
     const ending = order.filter((id) => !readers[id] && providerOf(id).fetch?.ends).map((id) => [id, endingReader(id, guard)] as const);
-    const started = readOnce(url, { readers: { ...readers, ...Object.fromEntries(ending) }, order, guard, checkMs, options, log, tries, ...(admit ? { admit } : {}), admitMs });
-    if (typeof url === "string") startedFor.set(started, url);
-    if (pages && named !== undefined) {
-      // Ahead of any caller's await, so no call sees a failed read kept.
-      const drop = () => void (pages.get(named) === started && pages.delete(named));
-      void started.then((read) => { settled.add(started); if (!read.ok) drop(); trim(pages); }, () => { settled.add(started); drop(); });
-    }
-    reading = started;
+    reading = readOnce(url, { readers: { ...readers, ...Object.fromEntries(ending) }, order, guard, checkMs, options, log, tries, ...(admit ? { admit } : {}), admitMs });
+    if (pages && named !== undefined) pages.start(named, url as string, reading);
   }
-  if (pages && named !== undefined) {
-    // The last used last: the oldest goes past PAGES_HELD.
-    pages.delete(named);
-    pages.set(named, reading);
-    trim(pages);
-  }
-  const from = startedFor.get(reading);
-  const read = await untilStopped(url, reading, signal);
-  return typeof url === "string" && from !== undefined && from !== url ? asAskedBy(read, from, url) : read;
+  const shared = await untilStopped(url, reading, signal);
+  return { read: typeof url === "string" && from !== undefined && from !== url ? asAskedBy(shared, from, url) : shared, shared };
 }
 
-/** The URL each read of a run's pages was started for. */
-const startedFor = new WeakMap<Promise<WebRead | WebUnread>, string>();
-/** The run's read each renamed copy (asAskedBy) stands for. */
-const copied = new WeakMap<WebRead | WebUnread, WebRead | WebUnread>();
-/** The run's own read behind `read`: one a call shared under another fragment names it as its own, the same page. */
-export const sharedRead = <R extends WebRead | WebUnread>(read: R): R => (copied.get(read) as R | undefined) ?? read;
 /** `read`, started for `from` and shared by `url` (the same page's key, pageKey), as a read of `url` would name it: the
  *  fragment `from` asked for, where the page names it, becomes the one `url` asks for. A page that names another
  *  fragment (a redirect's, or none) is as it is. */
@@ -297,9 +324,7 @@ function asAskedBy(read: WebRead | WebUnread, from: string, url: string): WebRea
   const asked = URL.parse(url);
   if (!named || !was || !asked || named.hash !== was.hash || named.hash === asked.hash || pageKey(read.url) !== pageKey(url)) return read;
   named.hash = asked.hash;
-  const copy = { ...read, url: clip(named.href, URL_MAX) };
-  copied.set(copy, read);
-  return copy;
+  return { ...read, url: clip(named.href, URL_MAX) };
 }
 
 /** A provider that ends the order, made for one read through `guard`: never held. */
@@ -325,7 +350,7 @@ export function missesOf(page: object): Partial<Record<AheadProvider, string>> {
 
 /** The part (`offset`, `maxChars`) of the page at `url` as a WebPage: webPart of webRead. */
 export async function webFetch(url: unknown, { offset, maxChars, ...options }: WebFetchOptions = {}): Promise<WebPage> {
-  return webPart(await webRead(url, options), { offset, maxChars });
+  return webPart((await webRead(url, options)).read, { offset, maxChars });
 }
 
 /** What the part no part follows says of a page whose HTML readPage cut before it was read (html_chars). */
