@@ -39,9 +39,9 @@ const forModel = searchText(answer); // what the model reads: the results, and a
 - `queries`: up to 5 short keyword queries. With none, the objective is searched as written.
 - `n`: how many results, 1 to 25 (10 by default; keyless Exa gives at most 8).
 
-The providers are asked in order. One that fails, finds nothing or is held by its breaker passes the search to the
-next. When none answers, the search answers `{ error }`; it does not throw. Only a call of the wrong shape throws, such
-as `web.search("text")`: a `TypeError` that names the right call.
+The providers are asked in order; one that fails, finds nothing or is held by its breaker passes the search on. When
+none answers, the search answers `{ error }`. Only a call of the wrong shape throws: `web.search("text")` is a
+`TypeError` that names the right call.
 
 ## A first fetch
 
@@ -62,8 +62,8 @@ if (answer.truncated) await web.fetch("https://example.org/", { part: { offset: 
 
 A fetch reads a page once and answers it in parts: 20,000 characters by default, 50,000 at most, from the page's first
 1,000,000. A `web` keeps up to 8 pages it has read, so the next part of one comes from that copy. When no page could be
-read, `answer.ok` is false and `answer.refused` (the guard's refusal) or `answer.error` says why. A fetch does not throw
-for a page it could not read either.
+read, `answer.ok` is false and a fetch does not throw. `answer.refused` says why when the URL was refused before it was
+read (by the guard or by `admit`); `answer.error` says why for any other failure.
 
 ## What a receipt tells you
 
@@ -108,11 +108,9 @@ makes it. The receipt is for you and your logs, and never holds a key. The first
 | `native` | yes | no | none: your model provider's own search, passed as `native` |
 | `direct` | no | yes | none: the page fetched through your guard |
 
-The keyless providers are rate-limited, and each has a daily limit. When one is reached, that provider's breaker holds
-it and the next provider is asked.
-
-The package reads no environment variables. Pass each key in `keys`; the names above are the variables AgentRun's
-server reads them from. A keyed provider with no key answers that the run holds none, and sends nothing.
+The keyless ones are rate-limited and have daily limits. The package reads no environment variables: pass each key in
+`keys`. The names above are the variables AgentRun's server reads them from. A keyed provider with no key answers that
+the run holds none, and sends nothing.
 
 ```js
 import { createWeb } from "@parcha/agentrun-web";
@@ -174,8 +172,7 @@ now. To carry holds from one `web` to the next, keep each `hold` that `onHold(ho
 
 ## Ranking and finding with Jev
 
-A judge scores what the providers return. Jev, through `@parcha/agentrun-jev` and a TypeSafe key, is the one AgentRun
-ships.
+A judge scores what the providers return. AgentRun ships Jev, from `@parcha/agentrun-jev` with a TypeSafe key.
 
 ```js
 import { createWeb, jevWebDecider } from "@parcha/agentrun-web";
@@ -212,7 +209,7 @@ answer's `sift` line says why, and a `find` answers its `fallback` part. `jevWeb
 
 | Import | Holds |
 |---|---|
-| `@parcha/agentrun-web` | `createWeb` and every type it takes and gives, `jevWebDecider`, `JEV_MODEL`, `breakers`, `searchBreaker`, `PaidRefused`, `WALLS`, the model's text for each answer (`searchText`, `webFetchText`), and the tools' descriptions and JSON Schemas for a model: `WEB_SEARCH_DESCRIPTION`, `WEB_SEARCH_PARAMETERS`, `WEB_FETCH_DESCRIPTION`, `WEB_FETCH_PARAMETERS`. |
+| `@parcha/agentrun-web` | `createWeb` and every type it takes and gives, `searchText`, `webFetchText`, `jevWebDecider`, `JEV_MODEL`, `breakers`, `searchBreaker`, `PaidRefused`, `WALLS`, and the tools' descriptions and JSON Schemas (`WEB_SEARCH_*`, `WEB_FETCH_*`). |
 | `@parcha/agentrun-web/server` | What AgentRun's server builds on: prices, bounds, provider clients and the parts `createWeb` is made of. A caller of `createWeb` needs none of it. |
 | `@parcha/agentrun-web/text-urls` | The link finder (`linksOf`) for text that holds URLs, which AgentRun's console uses. |
 
