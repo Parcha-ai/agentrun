@@ -1,0 +1,85 @@
+// A call that bounces: the run's process calls the runner inside a tool call, and the runner, serving it, calls back an
+// object the process handed it (a computer client given to a Workspace), whose own call goes to the runner again. That
+// last call is still the tool call's: it carries the tool call's ledger (so the runner's lost-sandbox rule reads it as
+// inside a tool call, and starts a new sandbox) and the process's callback runs in the tool call's own async context (so
+// its computer calls are recorded on the tool call's row). Two channels in one process over a socket pair that delivers
+// each chunk from one fixed scope outside every store, so no context crosses but what the channel carries.
+import assert from "node:assert/strict";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import { Duplex } from "node:stream";
+import { test } from "node:test";
+
+const { Channel } = await import("../dist/runner/run-channel.js");
+const { bookedIn, carriedLedger, inToolCall, withinCarried } = await import("../dist/paid-calls.js");
+
+/** A socket pair whose chunks arrive from `scope`, made here at the module's top, outside any store. */
+const scope = new AsyncResource("socket-pair");
+function pair() {
+  const ends = [];
+  const make = (other) =>
+    new Duplex({
+      read() {},
+      write(chunk, _encoding, done) {
+        scope.runInAsyncScope(() => setImmediate(() => ends[other].push(chunk)));
+        done();
+      },
+      final(done) {
+        scope.runInAsyncScope(() => setImmediate(() => ends[other].push(null)));
+        done();
+      },
+    });
+  ends.push(make(1), make(0));
+  return ends;
+}
+
+/** The runner's and the run's process's channels, as runner and run-child make them. */
+function channels() {
+  const [runnerEnd, childEnd] = pair();
+  const runner = new Channel(runnerEnd, { within: (carried, run) => withinCarried(carried, run) });
+  const child = new Channel(childEnd, { context: carriedLedger, reenters: true });
+  return { runner, child, close: () => (runner.close(), child.close()) };
+}
+
+test("a callback the runner makes while it serves a tool call's call runs in that tool call's context, and its call to the runner carries the tool call's ledger", async () => {
+  const { runner, child, close } = channels();
+  // The runner's computer: what it reads of the call it serves.
+  runner.expose("computer", () => ({ inToolCall: inToolCall(), call: carriedLedger()?.call }));
+  // The runner's Workspace: it calls back the client the process handed it.
+  runner.expose("workspace", async (_method, [client]) => client.call("process.start"));
+  const recording = new AsyncLocalStorage();
+  const client = {
+    async call(method) {
+      const read = await child.call("computer", method, []);
+      return { ...read, recording: recording.getStore() };
+    },
+  };
+  const answer = await bookedIn({ call: "toolu_7" }, () => recording.run("toolu_7's row", () => child.call("workspace", "attach", [client])));
+  assert.deepEqual(answer, { inToolCall: true, call: "toolu_7", recording: "toolu_7's row" });
+  close();
+});
+
+test("outside a tool call nothing is carried on the bounce, and a callback the runner makes once the call it served answered runs in no tool call's context", async () => {
+  const { runner, child, close } = channels();
+  runner.expose("computer", () => ({ inToolCall: inToolCall() }));
+  let later;
+  runner.expose("workspace", async (_method, [client]) => {
+    later = client;
+    return client.call("files.stat");
+  });
+  const recording = new AsyncLocalStorage();
+  const client = { call: async () => ({ ...(await child.call("computer", "probe", [])), recording: recording.getStore() }) };
+  assert.deepEqual(await child.call("workspace", "attach", [client]), { inToolCall: false, recording: undefined }, "no tool call: none");
+  await bookedIn({ call: "toolu_8" }, () => recording.run("toolu_8's row", () => child.call("workspace", "attach", [client])));
+  assert.deepEqual(await later.call("files.stat"), { inToolCall: false, recording: undefined }, "the call it served answered: no tool call's context");
+  close();
+});
+
+test("the runner never re-enters a context the run's process names: a call naming one of the runner's calls runs as any other", async () => {
+  const { runner, child, close } = channels();
+  const runnerSide = new AsyncLocalStorage();
+  // The process, serving the runner's call, calls back the function the runner handed it: that call names the runner's.
+  child.expose("echo", async (_method, [back]) => back());
+  const seen = await runnerSide.run("runner's own", () => runner.call("echo", "", [() => runnerSide.getStore() ?? "none"]));
+  assert.equal(seen, "none", "the runner's call's context stays the runner's");
+  close();
+});

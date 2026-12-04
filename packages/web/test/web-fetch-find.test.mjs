@@ -1,14 +1,14 @@
-// web_fetch's objective (FetchOptions.objective; looking_for, FetchOptions.lookingFor, its alias): the agent says what
-// it is looking for, the decider scores the
-// chunks of the whole page (read once a run, from the run's pages after), and the answer holds the FOUND_CHUNKS chunks
-// most likely to hold it, in page order, each at its offset in the page with its relevance. The decider is asked its usual judge request,
-// with the agent's need as the task. Without an objective nothing changes; with no classifier the part's sift line says
-// the objective was not applied. Beside an offset or max_chars the objective still finds in the whole page, and says so.
+// web_fetch's objective ({ find: objective }): the agent says what it is looking for, the decider scores the chunks of
+// the whole page (read once a run, from the run's pages after), and the answer holds the FOUND_CHUNKS chunks most likely
+// to hold it, in page order, each at its offset in the page with its relevance. The decider is asked its usual judge
+// request, with the objective as the task. Without one nothing is judged; with no classifier the part (the fallback)
+// says the objective was not applied. Beside a fallback's offset or maxChars the objective still finds in the whole
+// page, and says which it ignored.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
-import { deciderFrom, judgeRequest, passagesOf, PAGE_CHARS, QUERY_MAX, webFetchText } from "../dist/index.js";
-import { decideWeb, pagesOf, PUBLIC, scoringProvider, TASK } from "./fixtures/decide-runs.mjs";
+import * as web from "./fixtures/web-entries.mjs";
+import { deciderFrom, judgeRequest, passagesOf, PAGE_CHARS, QUERY_MAX, webFetchText } from "../dist/server.js";
+import { decideWeb, pagesOf, PUBLIC, scoringProvider } from "./fixtures/decide-runs.mjs";
 
 const NEED = "the year Widgets, Inc. was registered";
 /** `n` paragraphs, each its own chunk: a two-digit number, then letters to 990 characters, and a blank line. */
@@ -34,21 +34,21 @@ function lookingWeb(content, table, extra = {}) {
 
 const chunksOf = (text) => passagesOf(text, web.FIND_CHUNKS_MAX);
 
-test("with looking_for the decider scores the chunks of the whole page, whatever part was asked, with the agent's need as the task", async () => {
+test("with an objective the decider scores the chunks of the whole page, whatever fallback was given, with the objective as the task", async () => {
   const { asked, web: w } = lookingWeb(THIRTY, scores(30));
-  await w.fetch(PUBLIC, { lookingFor: NEED, maxChars: 500, offset: 0, task: TASK });
+  await w.fetch(PUBLIC, { find: NEED, fallback: { maxChars: 500, offset: 0 } });
   const chunks = chunksOf(THIRTY).map(([s, e]) => THIRTY.slice(s, e));
   assert.equal(chunks.length, 30);
-  assert.deepEqual(asked.map(({ request }) => request), [judgeRequest(PUBLIC, NEED, chunks)], "the usual judge request: the need is looking_for, not the task");
+  assert.deepEqual(asked.map(({ request }) => request), [judgeRequest(PUBLIC, NEED, chunks)], "the usual judge request, the objective its task");
   const long = lookingWeb(THIRTY, scores(30));
-  await long.web.fetch(PUBLIC, { lookingFor: `  ${"y".repeat(QUERY_MAX + 50)}  ` });
+  await long.web.fetch(PUBLIC, { find: `  ${"y".repeat(QUERY_MAX + 50)}  ` });
   assert.equal(long.asked[0].request.state.task, "y".repeat(QUERY_MAX - 1) + "…", "trimmed, and cut at QUERY_MAX");
 });
 
 test("the answer holds the FOUND_CHUNKS likeliest chunks in page order, each at its offset, a refused one last; the record scores every chunk", async () => {
   assert.equal(web.FOUND_CHUNKS, 8);
   const { web: w } = lookingWeb(TWELVE, scores(12));
-  const { answer, receipt } = await w.fetch(PUBLIC, { lookingFor: NEED });
+  const { answer, receipt } = await w.fetch(PUBLIC, { find: NEED });
   const spans = chunksOf(TWELVE);
   // p5, p11, p2, p9, then four of the 0.1s in page order (p1, p3, p4, p6); p7, refused, comes after every scored one.
   const shown = [1, 2, 3, 4, 5, 6, 9, 11];
@@ -63,18 +63,18 @@ test("the answer holds the FOUND_CHUNKS likeliest chunks in page order, each at 
 
 test("a found chunk past the first part names the offset that reads on from it", async () => {
   const { web: w } = lookingWeb(THIRTY, { ...scores(30), p25: 0.99 });
-  const { answer } = await w.fetch(PUBLIC, { lookingFor: NEED });
+  const { answer } = await w.fetch(PUBLIC, { find: NEED });
   const far = answer.found.find((chunk) => chunk.text.startsWith("25 "));
   assert.ok(far.offset > PAGE_CHARS, String(far.offset));
-  const onward = await w.fetch(PUBLIC, { offset: far.offset });
+  const onward = await w.fetch(PUBLIC, { part: { offset: far.offset } });
   assert.ok(onward.answer.text.startsWith(far.text), "the part at that offset begins with the chunk");
   assert.equal(answer.original_chars, THIRTY.length);
 });
 
-test("the page is read once a run: a second looking_for, and a plain part after it, come from the run's pages", async () => {
+test("the page is read once a run: a second objective, and a plain part after it, come from the run's pages", async () => {
   const { asked, counted, web: w } = lookingWeb(TWELVE, scores(12));
-  await w.fetch(PUBLIC, { lookingFor: NEED });
-  await w.fetch(PUBLIC, { lookingFor: "the registered agent" });
+  await w.fetch(PUBLIC, { find: NEED });
+  await w.fetch(PUBLIC, { find: "the registered agent" });
   await w.fetch(PUBLIC);
   assert.equal(counted.extracts, 1);
   assert.deepEqual(asked.map(({ request }) => request.state.task), [NEED, "the registered agent"]);
@@ -83,7 +83,7 @@ test("the page is read once a run: a second looking_for, and a plain part after 
 test("a page of fewer chunks than FOUND_CHUNKS is shown whole in its chunks, each labelled to two places, a refused one not", async () => {
   const three = pageOf(3);
   const { web: w } = lookingWeb(three, { p1: { type: "refusal" }, p2: 0.876, p3: 0.5 });
-  const { answer } = await w.fetch(PUBLIC, { lookingFor: NEED });
+  const { answer } = await w.fetch(PUBLIC, { find: NEED });
   assert.deepEqual(answer.found.map((chunk) => chunk.text).join(""), three);
   assert.deepEqual(answer.found.map((chunk) => chunk.relevance), [undefined, 0.88, 0.5]);
   assert.deepEqual(answer.found.map((chunk) => Object.keys(chunk)), [["offset", "text"], ["offset", "relevance", "text"], ["offset", "relevance", "text"]]);
@@ -92,39 +92,39 @@ test("a page of fewer chunks than FOUND_CHUNKS is shown whole in its chunks, eac
 
 test("an annotated fetch as the model reads it: the page's JSON, its found chunks and the line that says how to read on", async () => {
   const { web: w } = lookingWeb(TWELVE, scores(12));
-  const { answer } = await w.fetch(PUBLIC, { lookingFor: NEED });
+  const { answer } = await w.fetch(PUBLIC, { find: NEED });
   assert.equal(webFetchText(answer), JSON.stringify(answer));
   assert.deepEqual(Object.keys(answer), ["ok", "url", "status", "title", "original_chars", "found", "via", "sift"]);
 });
 
-test("looking_for blank, or not a string, is no looking_for: the part as before", async () => {
-  for (const lookingFor of ["   ", 42]) {
-    const plain = await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { task: TASK });
+test("an objective blank, or not a string, is none: the fallback part, nothing judged", async () => {
+  for (const find of ["   ", 42]) {
+    const plain = await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { part: { maxChars: 500 } });
     const { asked, web: w } = lookingWeb(TWELVE, scores(12));
-    const given = await w.fetch(PUBLIC, { task: TASK, lookingFor });
+    const given = await w.fetch(PUBLIC, { find, fallback: { maxChars: 500 } });
     assert.equal(JSON.stringify(given.answer), JSON.stringify(plain.answer));
-    assert.equal(asked[0].request.state.task, TASK);
+    assert.deepEqual([asked.length, given.receipt.classifier.skipped], [0, "no task"]);
   }
 });
 
-test("looking_for with no classifier gives the part asked for, its sift line saying the objective was not applied; with one that fails, the part in page order and why", async () => {
-  const none = await lookingWeb(THIRTY, {}, { decider: undefined }).web.fetch(PUBLIC, { lookingFor: NEED, offset: 100, maxChars: 500 });
-  const part = await lookingWeb(THIRTY, {}, { decider: undefined }).web.fetch(PUBLIC, { offset: 100, maxChars: 500 });
+test("an objective with no classifier gives the fallback part, its sift line saying the objective was not applied; with one that fails, the part in page order and why", async () => {
+  const none = await lookingWeb(THIRTY, {}, { decider: undefined }).web.fetch(PUBLIC, { find: NEED, fallback: { offset: 100, maxChars: 500 } });
+  const part = await lookingWeb(THIRTY, {}, { decider: undefined }).web.fetch(PUBLIC, { part: { offset: 100, maxChars: 500 } });
   assert.deepEqual(none.answer, { ...part.answer, sift: "objective not applied (no classifier in this run); this part is in page order" });
   assert.equal("sift" in part.answer, false, "no objective, no line");
   assert.equal(none.receipt.classifier, "off");
-  const failed = await lookingWeb(THIRTY, {}, { decider: priced(broken) }).web.fetch(PUBLIC, { lookingFor: NEED, offset: 100, maxChars: 500 });
+  const failed = await lookingWeb(THIRTY, {}, { decider: priced(broken) }).web.fetch(PUBLIC, { find: NEED, fallback: { offset: 100, maxChars: 500 } });
   assert.deepEqual(failed.answer, { ...part.answer, sift: "objective not applied (provider_error); this part is in page order" });
   assert.deepEqual([failed.receipt.classifier.ran, failed.receipt.classifier.error.code, failed.receipt.classifier.items], [false, "provider_error", { in: 30, kept: 30 }]);
 });
 
-test("an objective beside an offset or max_chars still finds in the whole page, and its sift line says which it ignored", async () => {
-  const whole = (await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { lookingFor: NEED })).answer;
+test("an objective beside a fallback's offset or maxChars still finds in the whole page, and its sift line says which it ignored", async () => {
+  const whole = (await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { find: NEED })).answer;
   for (const [part, ignored] of [[{ offset: 5_000 }, "offset"], [{ maxChars: 500 }, "max_chars"], [{ offset: 5_000, maxChars: 500 }, "offset and max_chars"]]) {
-    const { answer } = await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { lookingFor: NEED, ...part });
+    const { answer } = await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { find: NEED, fallback: part });
     assert.deepEqual(answer, { ...whole, sift: `${SHOWN}; ${ignored} ignored: found chunks come from the whole page, each with its offset` }, JSON.stringify(part));
   }
-  const start = await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { lookingFor: NEED, offset: 0 });
+  const start = await lookingWeb(TWELVE, scores(12)).web.fetch(PUBLIC, { find: NEED, fallback: { offset: 0 } });
   assert.equal(start.answer.sift, SHOWN, "offset 0 is where the whole page starts: nothing ignored");
 });
 
@@ -133,9 +133,9 @@ test("web_fetch's description says what an objective answers: found chunks, each
   assert.match(web.WEB_FETCH_DESCRIPTION, /objective[^.]*\bfound\b/, "the found chunks are said to be the objective's answer");
 });
 
-test("looking_for on a page that was not read answers the failure, the step skipped", async () => {
+test("an objective on a page that was not read answers the failure, the step skipped", async () => {
   const { asked, web: w } = lookingWeb(TWELVE, scores(12));
-  const { answer, receipt } = await w.fetch("http://evil.example/", { lookingFor: NEED });
+  const { answer, receipt } = await w.fetch("http://evil.example/", { find: NEED });
   assert.equal(answer.ok, false);
   assert.equal(answer.found, undefined);
   assert.deepEqual([receipt.classifier.ran, receipt.classifier.skipped, asked.length], [false, "no page", 0]);
@@ -164,12 +164,12 @@ const oneCall = (table) => ({
   }),
 });
 
-test("a page of more chunks than a part's passages is judged in requests of at most PASSAGES_MAX, so a provider that refuses a larger request still applies looking_for", async () => {
+test("a page of more chunks than a part's passages is judged in requests of at most PASSAGES_MAX, so a provider that refuses a larger request still finds", async () => {
   assert.equal(web.PASSAGES_MAX, 50);
   assert.equal(chunksOf(PAGE_120).length, 120);
   const { asked, provider } = capped(ACROSS);
-  const { answer, receipt } = await decideWeb({ decider: priced(provider), send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { lookingFor: NEED });
-  assert.equal(answer.sift, SHOWN_120, "looking_for applied, not the part");
+  const { answer, receipt } = await decideWeb({ decider: priced(provider), send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { find: NEED });
+  assert.equal(answer.sift, SHOWN_120, "the objective applied, not the part");
   assert.deepEqual(asked.map(({ request }) => Object.keys(request.questions)[0]), ["p1", "p51", "p101"], "ids counted across the page");
   assert.deepEqual(asked.map(({ request }) => Object.keys(request.questions).length), [50, 50, 20]);
   const record = receipt.classifier;
@@ -179,8 +179,8 @@ test("a page of more chunks than a part's passages is judged in requests of at m
 
 test("a 120-chunk page makes 3 judge requests, and shows the same chunks as one call scoring the page alike", async () => {
   const { asked, provider } = scoringProvider(ACROSS);
-  const split = await decideWeb({ decider: priced(provider), send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { lookingFor: NEED });
-  const whole = await decideWeb({ decider: oneCall(ACROSS), send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { lookingFor: NEED });
+  const split = await decideWeb({ decider: priced(provider), send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { find: NEED });
+  const whole = await decideWeb({ decider: oneCall(ACROSS), send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { find: NEED });
   assert.equal(asked.length, 3);
   assert.deepEqual(split.answer, whole.answer);
   const spans = chunksOf(PAGE_120);
@@ -193,8 +193,8 @@ test("a page's judge request that fails, among several, falls back as one: the p
   const decide = provider.decide;
   provider.decide = async (request, ctx) => ("p51" in request.questions ? (asked.push({ request, ctx }), Promise.reject(Object.assign(new Error("upstream 500"), { code: "provider_error" }))) : decide(request, ctx));
   const w = decideWeb({ decider: priced(provider), send: { parallel: pagesOf(PAGE_120) } });
-  const { answer, receipt } = await w.fetch(PUBLIC, { lookingFor: NEED, maxChars: 500 });
-  const part = await decideWeb({ decider: undefined, send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { maxChars: 500 });
+  const { answer, receipt } = await w.fetch(PUBLIC, { find: NEED, fallback: { maxChars: 500 } });
+  const part = await decideWeb({ decider: undefined, send: { parallel: pagesOf(PAGE_120) } }).fetch(PUBLIC, { part: { maxChars: 500 } });
   assert.deepEqual(answer, { ...part.answer, sift: "objective not applied (provider_error); this part is in page order" });
   const record = receipt.classifier;
   assert.deepEqual([record.ran, record.error.code, record.items, record.scored], [false, "provider_error", { in: 120, kept: 120 }, []]);

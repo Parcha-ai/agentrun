@@ -577,7 +577,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     note(id, null);
     // Not in the revoke's transaction: a route left by a crash between the two names a revoked computer, whose token
     // the upgrade refuses anyway, and the tick removes it.
-    await settings?.remove(routeKeyOf(id)).catch((error: unknown) => log("computer_route_unremoved", { computer: id, error: error instanceof Error ? error.message : String(error) }));
+    await settings?.remove(routeKeyOf(id)).catch((error: unknown) => log("computer_route_unremoved", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" }));
     log("computer_removed", { computer: id });
   }
 
@@ -731,8 +731,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     // minted machine's create), so those stay in the log line alone.
     const refuse = async (why: string, stale = false, told = why): Promise<void> => {
       const said = `${target.subject}: ${told}`;
-      log(`${event}_relay_refused`, { ...named, why: `${target.subject}: ${why}` });
-      await target.keep(said, stale).catch((error: unknown) => log(`${event}_relay_refusal_unkept`, { ...named, error: error instanceof Error ? error.message : String(error) }));
+      log(`${event}_relay_refused`, { ...named, why: `${target.subject}: ${why}`, level: "warn" });
+      await target.keep(said, stale).catch((error: unknown) => log(`${event}_relay_refusal_unkept`, { ...named, error: error instanceof Error ? error.message : String(error), level: "error" }));
       deny("503 Service Unavailable", said);
     };
     if (options.relay === undefined) return refuse(`runner ${runner} ${target.whose}, and this server relays no dial to a runner`);
@@ -771,7 +771,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           one.once("close", () => sockets.delete(one));
         }
         // The side that did not read: 0 the box's socket, 1 the runner's listener.
-        joinSockets(ws, upstream, options.timing, { onOverflow: (side, queued) => log(`${event}_relay_overflow`, { ...named, unread: side === 0 ? "box" : "runner", queued_bytes: String(queued) }) });
+        joinSockets(ws, upstream, options.timing, { onOverflow: (side, queued) => log(`${event}_relay_overflow`, { ...named, unread: side === 0 ? "box" : "runner", queued_bytes: String(queued), level: "warn" }) });
         target.joined?.(ws);
         log(`${event}_relayed`, named);
       });
@@ -869,7 +869,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
         }).catch((error: unknown) => {
-          log(`${event}_refused`, { [field]: computer.id, why: error instanceof Error ? error.message : String(error) });
+          log(`${event}_refused`, { [field]: computer.id, why: error instanceof Error ? error.message : String(error), level: "error" });
           attach.close(ATTACH_CLOSE.going, "the server could not take this socket");
         });
       });

@@ -6,7 +6,7 @@
 // $0, a throw settles at the fee).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decisionPay, deciderFrom } from "../dist/index.js";
+import { decisionPay, deciderFrom } from "../dist/server.js";
 
 const PRICE = { requestUsd: 0.0002 };
 const TASK = "Where is Widgets, Inc. registered?";

@@ -12,7 +12,10 @@
 //  - a line with a run (`run=`) is in the run's trace: its trace id is the run's (traceIdOf), as every span of the run
 //    has, and its span id one made of the run's id that names no span (a record carries a trace id only beside a valid
 //    span id; Sentry and other backends find a run's logs by its trace id);
-//  - its level is its caller's (LogLevel), never its stream's: a runner writes its log to stderr.
+//  - its level is its caller's (LogLevel), never its stream's: a runner writes its log to stderr. A line in print.ts's
+//    format that says a higher level in its own `level` field (warn or error: print.ts logLine) is at that one, so a
+//    caller that writes every line at one level (the server's log, outLine's info) still ships its trouble as such; a
+//    line's level never lowers its caller's.
 // A second endpoint (logs-on.ts SECOND_LOGS_ENDPOINT, secondLogsExporterConfig) takes every record as well, with no header:
 // an operator's own collector beside the backend above, which keeps its records, its headers and the traces. The OTLP
 // exporter sends the process's OTEL_EXPORTER_OTLP_HEADERS and OTEL_EXPORTER_OTLP_LOGS_HEADERS to every endpoint whatever
@@ -34,6 +37,10 @@ export type LogLevel = "info" | "warn" | "error";
 
 /** Each level's severity, as the OpenTelemetry log data model numbers and names it. */
 const SEVERITY: Readonly<Record<LogLevel, readonly [number, string]>> = Object.freeze({ info: [9, "INFO"], warn: [13, "WARN"], error: [17, "ERROR"] });
+
+/** The level a line is at: its caller's, or the line's own `level` field when that names a higher one. */
+const levelOf = (caller: LogLevel, said: string | undefined): LogLevel =>
+  said !== undefined && Object.hasOwn(SEVERITY, said) && SEVERITY[said as LogLevel][0] > SEVERITY[caller][0] ? (said as LogLevel) : caller;
 
 const LOG_WORDS: ExportWords = { what: "log", items: "records" };
 
@@ -72,15 +79,19 @@ const LOG_LINE = /(?:^|\s)at=(\S+) event=(\S+)/;
 /** Each field after them: a key, and its value bare or quoted (print.ts value: a quoted one holds no quote). */
 const FIELD = /\s([^\s="]+)=("[^"]*"|[^\s"]*)/g;
 
-/** `line` as a log record at `level`, written at `writtenAt` (see the module's comment). `ofRun`: the run its caller says
+/** `line` as a log record at `level`, or at the line's own `level` field when that is higher, written at `writtenAt` (see
+ *  the module's comment). `ofRun`: the run its caller says
  *  it is of, for a line in words (a runner's lost claim or error): its record is then in that run's trace, with
  *  `agentrun.run`. A line's own `run` field is its run whatever its caller says. */
 export function logRecordOf(line: string, level: LogLevel, writtenAt: number = Date.now(), ofRun?: string): LineRecord {
-  const [severityNumber, severityText] = SEVERITY[level];
   const found = LOG_LINE.exec(line);
-  if (!found) return { body: line, timestamp: writtenAt, severityNumber, severityText, attributes: ofRun ? { "agentrun.run": ofRun } : {}, ...(ofRun ? { run: ofRun } : {}) };
+  if (!found) {
+    const [severityNumber, severityText] = SEVERITY[level];
+    return { body: line, timestamp: writtenAt, severityNumber, severityText, attributes: ofRun ? { "agentrun.run": ofRun } : {}, ...(ofRun ? { run: ofRun } : {}) };
+  }
   const attributes: Record<string, string> = {};
   for (const [, key, value] of line.slice(found.index + found[0].length).matchAll(FIELD)) attributes[`agentrun.${key}`] = value!.startsWith('"') ? value!.slice(1, -1) : value!;
+  const [severityNumber, severityText] = SEVERITY[levelOf(level, attributes["agentrun.level"])];
   const at = Date.parse(found[1]!);
   if (ofRun && !attributes["agentrun.run"]) attributes["agentrun.run"] = ofRun;
   const run = attributes["agentrun.run"];

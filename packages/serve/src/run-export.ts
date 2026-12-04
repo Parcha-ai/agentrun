@@ -207,6 +207,25 @@ function dumpedValues(dumped: readonly string[]): string[] {
   return [...values];
 }
 
+/** The two Timeline sentences that name a runner (runner/adapter-loop.ts claimedByEntry, timeline.ts's RUN_RESUMED row).
+ *  A runner's name is its machine's hostname, its process id and a nonce (runner/runner.ts runnerName), and a laptop's
+ *  hostname often names its owner, which no scrub rule reads as personal: a share says a runner ran the run, and its build,
+ *  never which runner. The owner's own Timeline keeps the name. */
+const RUNNER_NAMED: readonly (readonly [RegExp, string])[] = [
+  [/^Run by runner [^]* \(agentrun ([^()]*)\)$/, "Run by a runner (agentrun $1)"],
+  [/^Resumed after its runner \([^]*\) was lost$/, "Resumed after its runner was lost"],
+];
+
+function rowsShared(rows: readonly unknown[]): unknown[] {
+  return rows.map((row) => {
+    if (row === null || typeof row !== "object" || Array.isArray(row)) return row;
+    const { kind, summary } = row as Record<string, unknown>;
+    if (kind !== "phase" || typeof summary !== "string") return row;
+    const named = RUNNER_NAMED.find(([pattern]) => pattern.test(summary));
+    return named === undefined ? row : { ...row, summary: summary.replace(named[0], named[1]) };
+  });
+}
+
 /** The bundle of one ended run: its body (canonical JSON, byte-identical for the same run) and its sha256. Throws
  *  ExportFailed when any scrub fails or the read-back finds a value, ApiError 400 for a restore id it can't honour, and
  *  ApiError 413 for a document over its cap. */
@@ -247,7 +266,7 @@ export async function exportBundle(input: ExportInput): Promise<{ body: string; 
     const parts: Record<string, unknown> = {
       agent: { name: input.agent.name, kind },
       run: runOf(input.view),
-      rows: input.rows,
+      rows: rowsShared(input.rows),
       graph: graphOf(input.graph),
       files: carried.map((file) => ({ path: file.path, content: file.content })),
       omitted,
