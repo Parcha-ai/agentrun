@@ -322,6 +322,8 @@ const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
 const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
+/** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
+export const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -3071,6 +3073,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const named = req.headers[CALLER_HEADER];
     return tokenCaller(id, typeof named === "string" ? named : undefined);
   };
+  /** Whether the launch hook's host sent this request: a server token (AGENTRUN_TOKENS) opened it, and it names no person
+   *  (no AgentRun-Caller). A key made in the console, the owner's or the console's session, or a server token sent for a
+   *  person is not the host. MessageCreate's `trigger_firing` is taken only from it (HOST_FIRING_ONLY). */
+  const byHost = (req: IncomingMessage): boolean =>
+    tokenUsed.has(req) && !keyUsed.has(req) && !byOwnerSession(req) && !byConsoleSession(req) && req.headers[CALLER_HEADER] === undefined;
   // The share host's routes (share-host.ts), with its own store under DIR/shares: a token's id owns each share, and the
   // values it holds (its keys, its tokens) refuse an upload that carries one.
   const shareRoute = options.shareHost ? shareHost({
@@ -6670,6 +6677,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
         // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
         const hostFiring = body.trigger_firing !== undefined;
+        // Only the host's own request carries it (byHost): the message is written as the trigger's, into a run the caller
+        // need not own, so a key a person made, their session, or a token sent for a person never does.
+        if (hostFiring && !byHost(req)) throw new ApiError("forbidden", HOST_FIRING_ONLY, { fields: [{ field: "trigger_firing", reason: "forbidden", message: HOST_FIRING_ONLY }] });
         if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
         const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.

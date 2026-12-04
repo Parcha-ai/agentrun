@@ -22,6 +22,16 @@
 // retry policy, as a start's; any other is final, and the firing is skipped with the host's `code` (its JSON body's,
 // else hook_failed and the status) as its reason. Nothing is ever delivered here instead: a host that does not know
 // kind "message" answers 4xx (unknown_kind), and the event is skipped.
+// Who delivers: trigger_firing on a message is taken only from a request a server token (AGENTRUN_TOKENS) opened naming
+// no person (no AgentRun-Caller): the host's. A key made in the console, a console or owner session, or a server token
+// with AgentRun-Caller is 403 forbidden at trigger_firing (server.ts byHost). RunCreate's trigger_firing keeps its rule:
+// a host's start may name the person it starts the run for. A firing handed as kind "message" starts no run: RunCreate
+// given it is 422 not_due (triggers.ts startRoom).
+// Order: a conversation's events are handed in order. Its next event is handed only once the one before it was
+// answered, 2xx or final: while an earlier one is due (being handed, or on its retry after a 429, a 5xx or no answer),
+// the next waits behind it (waits_on, BEHIND_EARLIER), store state that a restart keeps. Another conversation's events
+// are not held by it. The hook is called for one firing of a trigger at a time (its drives run in line), so a host that
+// holds its answer holds that trigger's next hand, start or message.
 import { fetch as undiciFetch } from "undici";
 import { answerOf, keyBytes, MIN_KEY_BYTES, SECRET_PREFIX, signedRequest } from "./standard-webhooks.js";
 import type { Json } from "./validate.js";

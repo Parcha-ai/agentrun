@@ -5027,6 +5027,18 @@ no answer is a failed try, as for a start. Any other answer is final: the firing
 of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
 `kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
 
+Only the host delivers one: `trigger_firing` on a message is taken from a request a server token (`AGENTRUN_TOKENS`)
+opened that names no person (no `AgentRun-Caller`). A key made in the console, a console or owner session, or a server
+token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_firing`, and nothing is written. (A host's
+RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
+starts no run: RunCreate given it is 422 `not_due`.
+
+A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
+2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
+`due` with a reason that says so, and goes once the earlier one is `sent` or `skipped`; a restart keeps that order.
+Another conversation's events are not held by it. The hook is called for one firing of a trigger at a time, starts and
+messages alike, so a host that holds its answer holds that trigger's next hand.
+
 The start prints the hook's origin, never its path or the secret. The hook is `https`: a firing's input can carry a
 person's data, and the signature proves who sent it, not that no one else read it, so plain `http` is taken only for
 127.0.0.0/8, `::1` or `localhost`. One of the two set without the other, a URL that is not https (or http to this

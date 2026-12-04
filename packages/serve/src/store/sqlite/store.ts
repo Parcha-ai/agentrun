@@ -177,6 +177,13 @@ const holdsRoom = (f: string): string => `(${f}.status = 'sent' AND ${f}.run_id 
 /** Firing `f` is one its launch hook's host took and may still act on, at the `?` it binds: a start (holdsRoom) or a
  *  message it has not delivered yet (sent to its run, with a startBy). Either stays in the history, attrs and all (prune). */
 const awaitsHost = (f: string): string => `(${f}.status = 'sent' AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
+/** Firing `e` is due, an event of firing `f`'s conversation (its attrs' `conversation`, which a due firing keeps), recorded
+ *  before `f` on its trigger: an earlier event not answered yet, which `f` is handed after (triggers.ts drive). Binds
+ *  nothing. */
+const earlierInConversation = (e: string, f: string, d: Dialect): string =>
+  `(${e}.trigger_id = ${f}.trigger_id AND ${e}.status = 'due' AND ${e}.key <> ${f}.key
+    AND ${d.jsonText(`${e}.attrs`, ["conversation"])} = ${d.jsonText(`${f}.attrs`, ["conversation"])}
+    AND (${e}.at < ${f}.at OR (${e}.at = ${f}.at AND ${e}.${d.firingOrder} < ${f}.${d.firingOrder})))`;
 /** A trigger's firing whose message to the run the `?` binds is not written yet: due, or one the launch hook's host took
  *  for that run (sent to it with a startBy: triggers.ts handMessage), which the host's delivery writes once. The write
  *  clears retry_at, so a second delivery finds it written. */
@@ -1503,16 +1510,28 @@ class SqliteStore implements Store {
         if (sent !== undefined && "sent" in sent) wakeCommands(this.where, { runId, what: "written" });
         return sent;
       },
+      // A firing waiting behind an earlier event of its conversation (waits_on names a firing that holds no room: neither
+      // started nor taken by the host with no run) is free once no earlier event of its conversation is due; any other
+      // waiter once its trigger has room, and never while an earlier event of its conversation is due.
       waiting: async (clockNow) =>
         (await db.all<FiringRecord & { free: number | boolean }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
-             (t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
-               + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")}) < t.max_active_runs) AS free
+             (NOT EXISTS (SELECT 1 FROM trigger_firings e WHERE ${earlierInConversation("e", "f", d)})
+               AND ((substr(f.waits_on, 1, 4) = 'fir_' AND NOT EXISTS (SELECT 1 FROM trigger_firings h WHERE h.trigger_id = f.trigger_id AND h.key = f.waits_on
+                       AND (h.status = 'started' OR (h.status = 'sent' AND h.run_id IS NULL))))
+                 OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
+                   + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")}) < t.max_active_runs)) AS free
            FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id
            WHERE f.status = 'due' AND f.waits_on IS NOT NULL ORDER BY f.at, f.${d.firingOrder}`,
           clockNow,
         // A comparison reads 1 on SQLite and true on Postgres.
         )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true })),
+      ahead: async (triggerId, key) =>
+        (await db.get<{ key: string }>(
+          `SELECT e.key FROM trigger_firings f JOIN trigger_firings e ON ${earlierInConversation("e", "f", d)}
+           WHERE f.trigger_id = ? AND f.key = ? ORDER BY e.at DESC, e.${d.firingOrder} DESC LIMIT 1`,
+          triggerId, key,
+        ))?.key,
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
       roomTaken: async (triggerId, clockNow) => {
         // Each run in progress (roomRun), with the trigger's firings that name it; then each held firing, by its key.

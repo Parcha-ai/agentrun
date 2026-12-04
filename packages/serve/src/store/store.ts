@@ -1191,10 +1191,16 @@ export interface Triggers {
    *  (ConversationMoved, MessageFiring). `launchSealed`: a host's delivery's launch secrets, written with the command row
    *  as command() writes a message's. */
   message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
-  /** Every due firing waiting for its trigger's room (waits_on), oldest first, each with whether the room is there at
-   *  `now` (the triggers' clock): fewer of what holds its trigger's room (roomTaken) than its max_active_runs, or no
-   *  max_active_runs (cleared while the firing waited: the engine's own check decides). One read for all of them. */
+  /** Every due firing that waits (waits_on), oldest first, each with whether it may be driven again at `now` (the
+   *  triggers' clock), `free`: never while an earlier event of its conversation is due (ahead); one waiting behind such an
+   *  event (waits_on names a firing that holds no room) once none is; any other, waiting for its trigger's room, once
+   *  fewer of what holds that room (roomTaken) than its max_active_runs, or no max_active_runs (cleared while the firing
+   *  waited: the engine's own check decides). One read for all of them. */
   waiting(now: number): Promise<(FiringRow & { readonly free: boolean })[]>;
+  /** The newest due firing of the trigger recorded before firing `key` that is an event of the same conversation (its
+   *  attrs' `conversation`): an earlier event not answered yet, which `key`'s is handed after (triggers.ts drive). One
+   *  read; undefined when there is none, or `key` names no conversation. */
+  ahead(triggerId: string, key: string): Promise<string | undefined>;
   /** The soonest next time of an enabled trigger, or null. */
   soonest(): Promise<number | null>;
   /** What holds the trigger's room at `now` (the triggers' clock), in no order, each once (RoomTaker): every run in

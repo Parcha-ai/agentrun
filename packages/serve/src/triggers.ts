@@ -131,6 +131,9 @@ export const NO_CONVERSATION = "no conversation";
 export const BEHIND_OPENER = "An earlier event of this conversation has not started its run yet.";
 /** How long a conversation's event waits behind its opener before it reads the conversation again: no try counted. */
 export const BEHIND_OPENER_MS = 1_000;
+/** Why a conversation's event waits on a server with the launch hook: an earlier event of its conversation is still due,
+ *  not yet answered by the host (2xx or final), and each is handed only after the one before it (drive). */
+export const BEHIND_EARLIER = "An earlier event of this conversation has not been answered by the launch hook's host yet.";
 /** The ends of a conversation's run after which the conversation's next event starts a new run. A completed run is
  *  followed up instead (a message opens it again), as a person's message would. */
 const CONVERSATION_ENDED = new Set(["failed", "cancelled"]);
@@ -1274,6 +1277,14 @@ export class Triggers {
       const read = talk ? await this.conversationOf(triggerId, talk.key) : undefined;
       if (this.closed) return;
       const reach = talk && read?.state === "open" ? { runId: read.row!.runId!, key: talk.key, ended: ENDED.has(read.runStatus!) } : undefined;
+      // With the launch hook, a conversation's events are handed in order: one waits (waits_on) while an earlier event of
+      // its conversation is due, not yet answered by the host (being handed, or on its retry), and the poll drives it once
+      // none is (the store's waiting, free). Store state alone, so a restart keeps the order too.
+      if (reach && this.deps.launchHook) {
+        const ahead = await this.store.triggers.ahead(triggerId, key);
+        if (this.closed) return;
+        if (ahead !== undefined) return void (await this.wait(triggerId, key, ahead, BEHIND_EARLIER));
+      }
       if (talk && read && read.row?.opener !== key && !reach) {
         if (read.state === "opening") return void (await this.behind(triggerId, key));
         if (!talk.opens) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: NO_CONVERSATION, from: "due" }));
@@ -1428,10 +1439,11 @@ export class Triggers {
     this.deps.say({ condition: "trigger_handed", trigger: trigger.id, firing: firing.key, run: runId });
   }
 
-  /** The firing kept due, waiting for its trigger's room (no try counted, no retry time): a tick drives it once the store
-   *  says a run of its trigger ended. */
-  private async wait(triggerId: string, key: string, runId: string, reason: string): Promise<void> {
-    await this.store.triggers.settle(triggerId, key, { waitsOn: runId, retryAt: null, reason, from: "due" });
+  /** The firing kept due, waiting on `on` (no try counted, no retry time): for its trigger's room, a tick drives it once
+   *  the store says a run of its trigger ended; behind an earlier event of its conversation (BEHIND_EARLIER), once that
+   *  event is answered (the store's waiting, free). */
+  private async wait(triggerId: string, key: string, on: string, reason: string): Promise<void> {
+    await this.store.triggers.settle(triggerId, key, { waitsOn: on, retryAt: null, reason, from: "due" });
     this.waiting = true;
   }
 
@@ -1722,6 +1734,13 @@ export class Triggers {
     };
   }
 
+  /** Whether `firing` of `trigger` is an event of a conversation whose row does not name it as its opener: a message to
+   *  the conversation's run, never a start. */
+  private async messageEvent(trigger: Trigger, firing: FiringRow): Promise<boolean> {
+    const talk = this.adapter(trigger.source).conversation?.(trigger.source) ? talkOf(firing.attrs) : undefined;
+    return talk !== undefined && (await this.store.triggers.conversation(trigger.id, talk.key))?.opener !== firing.key;
+  }
+
   /** Whether the host may start firing `key` of `trigger` now, read again within its trigger's room checks (checked), and
    *  what holds its room until `release`. Refused, in words, unless the firing is due (being handed over, or waiting on
    *  its retry) with room by drive's own check (busy: max_active_runs, the overlap, firings mid-hand), then held mid-hand
@@ -1749,6 +1768,10 @@ export class Triggers {
     if (released(firing)) throw releasedRefusal(firing);
     const now = this.clock.now();
     const minutes = LAUNCH_HOOK_LATE_START_MS / 60_000;
+    // A conversation's event that is not its opener is a message to the conversation's run, handed as kind "message"
+    // (handMessage) and delivered with MessageCreate: it starts no run while due (being handed, on its retry, waiting).
+    // Once sent it names its run, and is refused below as any settled firing.
+    if (firing.status === "due" && (await this.messageEvent(trigger, firing))) return ranOr(`Firing ${key} is an event of a conversation it does not open: a message to the conversation's run, handed to the host as kind "message" and delivered with POST /runs/{run_id}/messages and trigger_firing. It starts no run.`);
     if (tookWithNoRun(firing)) {
       if (now > firing.startBy!) return ranOr(`Firing ${key}'s host answered without starting its run, and the ${minutes} minutes after its host answered in which it may still start it have passed (start_by ${iso(firing.startBy!)}).`);
       if (firing.startBy! >= now + START_WINDOW_MS) return { firing, ...this.startHold(trigger.id, key) };
