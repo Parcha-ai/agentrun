@@ -7,7 +7,7 @@
 // for the listing, list and attach, the network (fixed at create), the deadline and extend, delete-then-wait-gone, the
 // sweep of a create whose answer never came, and the words of every refusal.
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { type BigIntStats, closeSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -99,21 +99,41 @@ import {
 import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
 /**
- * The daemon binary read once per file as it is now (its device, inode, size and mtime), with its sha256: every create
- * and bake of the process reads it, and a binary rebuilt in place is another file to stat, so it is read again.
+ * The daemon binary read once per file as it is now, with its sha256: every create and bake of the process reads it.
+ * The file is known by its device, inode, size, mtime and ctime: a writer may put the size and mtime back (npm's fixed
+ * mtime, rsync -t, cp -p, a reused inode), but no writer sets the ctime, and every write moves it.
  */
-const DAEMONS = new Map<string, { stat: string; daemon: Buffer; sha256: string }>();
+const DAEMONS = new Map<string, { key: string; daemon: Buffer; sha256: string }>();
 
-/** The daemon at path, from DAEMONS where its stat is unchanged; throws where there is no file to read. */
+/**
+ * How old a file's ctime is before a read of it is kept: a write in the same tick of the filesystem's clock as the
+ * read leaves every number the same, so a file written that recently is read again by the next create.
+ */
+const DAEMON_SETTLED_NS = 3_000_000_000n;
+
+const daemonKey = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) => `${dev} ${ino} ${size} ${mtimeNs} ${ctimeNs}`;
+
+/**
+ * The daemon at path, from DAEMONS where the file is the one read; else read through one descriptor, statted before and
+ * after its bytes, and kept only where both stats agree and its ctime is DAEMON_SETTLED_NS old. Throws where there is
+ * no file to read.
+ */
 function daemonAt(path: string): { daemon: Buffer; sha256: string } {
-	const { dev, ino, size, mtimeMs } = statSync(path);
-	const stat = `${dev} ${ino} ${size} ${mtimeMs}`;
 	const known = DAEMONS.get(path);
-	if (known?.stat === stat) return known;
-	const daemon = readFileSync(path);
-	const read = { stat, daemon, sha256: createHash("sha256").update(daemon).digest("hex") };
-	DAEMONS.set(path, read);
-	return read;
+	if (known !== undefined && known.key === daemonKey(statSync(path, { bigint: true }))) return known;
+	const fd = openSync(path, "r");
+	try {
+		const before = fstatSync(fd, { bigint: true });
+		const daemon = readFileSync(fd);
+		const after = fstatSync(fd, { bigint: true });
+		const key = daemonKey(after);
+		const read = { key, daemon, sha256: createHash("sha256").update(daemon).digest("hex") };
+		if (key === daemonKey(before) && BigInt(Date.now()) * 1_000_000n - after.ctimeNs >= DAEMON_SETTLED_NS) DAEMONS.set(path, read);
+		else DAEMONS.delete(path);
+		return read;
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /**

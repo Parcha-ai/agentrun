@@ -3,7 +3,8 @@
 // a create never uploads, nor holds the sha256 of, a daemon the file no longer is. Against the one fake host
 // (test/fake-host.mjs): no vendor.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -46,4 +47,36 @@ test("a daemon rewritten in place, the same size and its mtime put back, is read
 	assert.equal(await uploaded(provider, fake), "computerd, build A\n");
 	rewrite(path, "computerd, build B\n");
 	assert.equal(await uploaded(provider, fake), "computerd, build B\n", "the rewritten daemon, never the one read before");
+});
+
+test("creates of an unchanged, settled daemon read it once: the first opens the file, the rest are given what it read", async () => {
+	const path = join(dir, "computerd-settled");
+	writeFileSync(path, "computerd, settled\n");
+	await pause(3_100);
+	const opens = [];
+	const openSync = fs.openSync;
+	fs.openSync = (...args) => {
+		if (args[0] === path) opens.push(args[0]);
+		return openSync(...args);
+	};
+	syncBuiltinESMExports();
+	try {
+		const fake = fakeHost();
+		const provider = new HostedProvider(fake.host, { daemonPath: path, timeouts: TIMEOUTS });
+		for (let i = 0; i < 3; i++) assert.equal(await uploaded(provider, fake), "computerd, settled\n");
+	} finally {
+		fs.openSync = openSync;
+		syncBuiltinESMExports();
+	}
+	assert.equal(opens.length, 1, "the file was opened once for three creates");
+});
+
+test("a daemon rewritten in place before each create, the same size and its mtime put back each time, is never served stale", async () => {
+	const path = join(dir, "computerd-churned");
+	const fake = fakeHost();
+	const provider = new HostedProvider(fake.host, { daemonPath: path, timeouts: TIMEOUTS });
+	for (let i = 0; i < 5; i++) {
+		rewrite(path, `computerd, build ${i}\n`);
+		assert.equal(await uploaded(provider, fake), `computerd, build ${i}\n`, `build ${i}`);
+	}
 });
