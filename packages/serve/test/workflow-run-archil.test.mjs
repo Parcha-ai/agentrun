@@ -43,6 +43,19 @@ const STAND_IN = "fake-test-key-archil-flow-0001";
 const KEY = runKey("agent-1", "run-1");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Whether a claim's reader of the account key (`keys`, below) was let go: it throws once its claim let its keys go. */
+const letGo = (key) => { try { key(); return false; } catch { return true; } };
+
+/** Waits up to 10 s, 50 ms apart, for every claim to have let its keys go. A run's end is written before its claim lets
+ *  them go (workflow-loop.ts writes the end, whose commit clears the row's runner, then the claim's `finally` calls the
+ *  spec's `release`), so a case that saw the row at rest can look before the release ran. */
+async function letGoWithin(keys, words) {
+  for (const end = Date.now() + 10_000; !keys.every(letGo); ) {
+    assert.ok(Date.now() < end, `${words}, within 10 s`);
+    await sleep(50);
+  }
+}
+
 /** A two-page PDF drawn with Ghostscript, its bytes. */
 async function pdf(dir, title) {
   const file = join(dir, `${title.replace(/\W+/g, "-")}.pdf`);
@@ -183,14 +196,14 @@ test("on Archil, a workflow run reads its input from its folder on the run's dis
   const view = await serverRunWorkspace(got.server, "run-1", { data: got.data, sealKey: undefined, env: { ARCHIL_API_KEY: STAND_IN }, makeDisk: () => got.disk });
   const listed = (await listFiles(view, 100)).files.map((file) => file.path).sort();
   assert.deepEqual(listed, ["inputs/doc.pdf", pages[0].slice(KEY.length + 1)], "GET /runs/{id}/files lists its input and its page");
-  assert.ok(got.keys.length >= 1 && got.keys.every((key) => { try { key(); return false; } catch { return true; } }), "the parked claim let the run's Archil keys go");
+  assert.ok(got.keys.length >= 1 && got.keys.every(letGo), "the parked claim let the run's Archil keys go");
   await sendCommand(got.server, "run-1", { kind: "raise", body: { capUsd: 100 } });
   const before = got.keys.length;
   got.start(1);
   const row = await got.rowWhen(atRest, "the raised run comes to rest");
   sawItsPage(row, got.seen);
   assert.ok(got.keys.length > before, "the resume's claim took the Archil step again");
-  assert.ok(got.keys.every((key) => { try { key(); return false; } catch { return true; } }), "every claim let the run's Archil keys go");
+  await letGoWithin(got.keys, "every claim let the run's Archil keys go");
   assert.deepEqual(got.minted(), [], "no mount credential was minted: a workflow run has no computer");
 });
 
