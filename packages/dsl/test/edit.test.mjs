@@ -1,0 +1,573 @@
+// `@parcha/agentrun-dsl/edit`: pure operations on a workflow document, each from one document to the next. The invariants
+// a visual editor stands on are checked on every node of a corpus (the authoring examples, the graph fixtures, and edit
+// fixtures that between them hold all 17 node kinds): the input is never mutated, a node the operation did not touch
+// keeps its graph path (or is reported moved) and its bytes, and the result breaks no rule of the document's structure
+// and leaves only the validator issues that operation may (a reference left unproduced, a placeholder to fill in), or
+// the operation refuses with one typed EditError.
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { NODE_FIELDS, validateWorkflow } from '@parcha/agentrun-dsl';
+import { workflowGraph } from '@parcha/agentrun-dsl/graph';
+import {
+  EDIT_ERROR_CODES, EditError, addBranch, duplicate, editableFields, insert, locate, move, remove, removeBranch, rename,
+  renameBranch, requiredFields, setField, unwrap, wrap,
+} from '@parcha/agentrun-dsl/edit';
+
+const here = (path) => new URL(path, import.meta.url);
+const read = (url) => JSON.parse(readFileSync(url, 'utf8'));
+const KINDS = Object.keys(NODE_FIELDS);
+/** The validator's codes for a document whose structure is broken, as opposed to one whose fields or references are. */
+const STRUCTURAL = new Set(['STRUCTURE_INVALID', 'SHAPE_INVALID', 'NODE_KIND_UNKNOWN', 'NODE_KEY_UNKNOWN', 'DOCUMENT_INVALID']);
+
+const corpus = [
+  ...readdirSync(here('../skills/author/examples/')).filter((f) => f.endsWith('.json') && !f.endsWith('.input.json')).map((f) => `../skills/author/examples/${f}`),
+  ...readdirSync(here('./fixtures/graph/')).filter((f) => f.endsWith('.workflow.json')).map((f) => `./fixtures/graph/${f}`),
+  './fixtures/issue-triage.workflow.json',
+  ...readdirSync(here('./fixtures/edit/')).filter((f) => f.endsWith('.workflow.json')).map((f) => `./fixtures/edit/${f}`),
+].map((file) => [file.replace(/^.*\//, ''), deepFreeze(read(here(file)))]);
+const allKinds = corpus.find(([name]) => name === 'all-kinds.workflow.json')[1];
+
+function deepFreeze(value) {
+  if (value && typeof value === 'object') { Object.freeze(value); for (const inner of Object.values(value)) deepFreeze(inner); }
+  return value;
+}
+const at = (doc, path) => path === '' ? doc : path.split('/').slice(1).map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~')).reduce((value, key) => value?.[key], doc);
+const json = (value) => JSON.stringify(value);
+/** Where a node sits, as the module locates it, and whether its slot holds one node. */
+const slotOf = (doc, path) => {
+  const { parentPath, slot, index } = locate(doc, path);
+  return { parent: parentPath, slot, index, single: slot !== 'steps' && slot !== 'branches' };
+};
+const code = (label, body = '({})') => ({ node: 'code', label, code: `s => (${body})` });
+
+/** The invariants every result keeps. Each node of the input is removed (and listed in `removed`) or survives at its
+ *  mapped path (`moved`, else its own) with its kind, and with its change check unless it is listed `changed`; each node
+ *  of the result survived or is listed `added`; a surviving node with nothing added, removed, changed or reordered below
+ *  it is byte-identical; the document's other fields are untouched. */
+function checkResult(before, result, what, { outputMayChange = false } = {}) {
+  const { doc: after, moved, added, removed, changed } = result;
+  assert.ok(moved instanceof Map, `${what}: moved is a Map`);
+  const g0 = workflowGraph(before), g1 = workflowGraph(after);
+  const next = new Map(g1.nodes.map((node) => [node.path, node]));
+  const gone = new Set(removed), fresh = new Set(added), rewritten = new Set(changed);
+  const mapped = (path) => moved.get(path) ?? path;
+  const kept = new Set();
+  for (const node of g0.nodes) {
+    if (gone.has(node.path)) { assert.ok(!moved.has(node.path), `${what}: ${node.path} is removed, not moved`); continue; }
+    const now = next.get(mapped(node.path));
+    assert.ok(now, `${what}: ${node.path} survives at ${mapped(node.path)}`);
+    assert.equal(now.kind, node.kind, `${what}: ${node.path} keeps its kind`);
+    kept.add(now.path);
+    if (rewritten.has(now.path)) assert.notEqual(now.changeCheck, node.changeCheck, `${what}: ${now.path} is listed changed and did change`);
+    else assert.equal(now.changeCheck, node.changeCheck, `${what}: ${node.path} -> ${now.path} keeps its own fields`);
+  }
+  for (const path of removed) assert.ok(g0.nodes.some((node) => node.path === path), `${what}: removed ${path} was a node`);
+  for (const node of g1.nodes) assert.ok(kept.has(node.path) !== fresh.has(node.path), `${what}: ${node.path} is kept or added, never both or neither`);
+  assert.equal(new Set(kept).size, g0.nodes.length - removed.length, `${what}: one survivor per kept node`);
+  const under = (path, list) => list.some((other) => other === path || other.startsWith(`${path}/`));
+  for (const node of g0.nodes) {
+    if (gone.has(node.path)) continue;
+    const now = mapped(node.path);
+    if (under(node.path, removed) || under(now, added) || under(now, changed)) continue;
+    const inside = g0.nodes.filter((other) => other.path.startsWith(`${node.path}/`));
+    if (!inside.every((other) => mapped(other.path) === now + other.path.slice(node.path.length))) continue;
+    assert.equal(json(at(after, now)), json(at(before, node.path)), `${what}: ${node.path} -> ${now} is byte-identical`);
+  }
+  const rest = (doc) => json({ ...doc, root: undefined, output: outputMayChange ? undefined : doc.output });
+  assert.equal(rest(after), rest(before), `${what}: the document's other fields are untouched`);
+}
+/** The validator, told the input's keys when the input schema names them, so it also checks that each reference is
+ *  produced upstream. */
+const validate = (doc) => {
+  const schema = doc.schemas?.[doc.input?.schemaId];
+  return validateWorkflow(doc, schema?.properties ? { inputKeys: Object.keys(schema.properties) } : undefined);
+};
+const structural = (doc) => (validate(doc).issues ?? []).filter((issue) => STRUCTURAL.has(issue.code));
+const refuses = (run, code, path) => assert.throws(run, (error) => {
+  assert.ok(error instanceof EditError, `an EditError, not ${error}`);
+  assert.equal(error.code, code, error.message);
+  if (path !== undefined) assert.equal(error.path, path);
+  return true;
+});
+
+// ---- the module ------------------------------------------------------------------------------------------------------
+
+test('the module bundles for a browser: it imports only the node-free graph and vocabulary modules', async () => {
+  const at = here('../dist/edit.js');
+  const text = readFileSync(at, 'utf8');
+  for (const line of text.match(/^\s*import\b.*$|^\s*export\b.*\bfrom\s*["'].*$/gm) ?? []) assert.match(line, /from "\.\/(graph|vocabulary)\.js";$/, line);
+  assert.doesNotMatch(text, /\bimport\s*\(|\brequire\s*\(/);
+  const result = await build({ entryPoints: [fileURLToPath(at)], bundle: true, platform: 'browser', format: 'esm', write: false, logLevel: 'silent', metafile: true });
+  assert.deepEqual(Object.keys(result.metafile.inputs).map((input) => input.replace(/^.*\//, '')).sort(), ['edit.js', 'graph.js', 'vocabulary.js']);
+  assert.doesNotMatch(result.outputFiles[0].text, /["']node:|\bBuffer\b|\beval\s*\(|new\s+Function\b/);
+});
+
+test('the error codes are one list, and an EditError carries its code and the path it is about', () => {
+  assert.ok(Array.isArray(EDIT_ERROR_CODES) && EDIT_ERROR_CODES.length > 0);
+  assert.equal(new Set(EDIT_ERROR_CODES).size, EDIT_ERROR_CODES.length);
+  const error = new EditError('PATH_NOT_FOUND', '/root/steps/9', 'no node');
+  assert.ok(error instanceof Error);
+  assert.deepEqual([error.name, error.code, error.path, error.message], ['EditError', 'PATH_NOT_FOUND', '/root/steps/9', 'no node']);
+  refuses(() => remove(allKinds, '/root/steps/99'), 'PATH_NOT_FOUND', '/root/steps/99');
+  refuses(() => remove(null, '/root'), 'DOCUMENT_INVALID');
+});
+
+test('the fields of each node kind are the schema\'s: what setField takes, what it never removes, and the child slots it leaves to the tree operations', () => {
+  const schema = read(here('../schema/workflow.schema.json'));
+  const slots = { chain: ['steps'], parallel: ['branches'], map: ['body'], loop: ['body'], route: ['branches'], workflow: ['workflow'] };
+  const variants = (schema.$defs ?? schema.definitions).WorkflowNode.anyOf;
+  assert.equal(new Set(variants.map((variant) => variant.properties.node.const)).size, 17);
+  for (const variant of variants) {
+    const kind = variant.properties.node.const;
+    const sample = { node: kind, ...(kind === 'route' && 'valuePath' in variant.properties ? { valuePath: 'x' } : {}) };
+    const own = Object.keys(variant.properties).filter((key) => key !== 'node' && !(slots[kind] ?? []).includes(key)).sort();
+    assert.deepEqual([...editableFields(sample)].sort(), own, `${kind}: setField's fields`);
+    assert.deepEqual([...requiredFields(sample)].sort(), [...variant.required].sort(), `${kind}: required fields`);
+  }
+});
+
+test('locate names where a node sits: its parent, the slot it is in and its index there', () => {
+  const doc = { v: 2, name: 'where', schemas: {}, output: { schemaId: 'Any', path: 'x' }, root: { node: 'chain', steps: [
+    { node: 'parallel', label: 'fan', branches: [{ node: 'map', label: 'each', itemsPath: 'items', as: 'outs', body: code('inner') }, code('side')] },
+    { node: 'route', label: 'pick', valuePath: 'v', branches: { 0: { body: code('zero') }, 'a/b': { body: code('slash') } } },
+    { node: 'workflow', label: 'sub', as: 'sub', out: 'Any', input: {}, workflow: { v: 2, name: 'c', schemas: {}, output: { schemaId: 'Any', path: 'x' }, root: code('deep') } },
+  ] } };
+  const want = {
+    '/root': ['', 'root', 0],
+    '/root/steps/0': ['/root', 'steps', 0],
+    '/root/steps/0/branches/0': ['/root/steps/0', 'branches', 0],
+    '/root/steps/0/branches/0/body': ['/root/steps/0/branches/0', 'body', 0],
+    '/root/steps/0/branches/1': ['/root/steps/0', 'branches', 1],
+    '/root/steps/1': ['/root', 'steps', 1],
+    '/root/steps/1/branches/0/body': ['/root/steps/1', 'branches/0/body', 0],
+    '/root/steps/1/branches/a~1b/body': ['/root/steps/1', 'branches/a~1b/body', 0],
+    '/root/steps/2': ['/root', 'steps', 2],
+    '/root/steps/2/workflow/root': ['/root/steps/2', 'workflow/root', 0],
+  };
+  assert.deepEqual(workflowGraph(doc).nodes.map((node) => node.path), Object.keys(want));
+  for (const [path, [parentPath, slot, index]] of Object.entries(want)) assert.deepEqual(locate(doc, path), { parentPath, slot, index }, path);
+  assert.equal(locate(allKinds, '/root/steps/99'), undefined);
+  assert.equal(locate(allKinds, '/root/steps/0/label'), undefined);
+});
+
+// ---- insert, remove, move ----------------------------------------------------------------------------------------------
+
+test('insert into a chain: the later steps are reported moved and keep their bytes, the input is untouched', () => {
+  const before = json(allKinds);
+  const result = insert(allKinds, '/root', 'steps', 1, code('added', '({ added: 1 })'));
+  assert.equal(json(allKinds), before);
+  checkResult(allKinds, result, 'insert');
+  assert.deepEqual(result.added, ['/root/steps/1']);
+  assert.deepEqual(result.removed, []);
+  assert.equal(result.moved.get('/root/steps/1'), '/root/steps/2');
+  assert.equal(result.moved.get('/root/steps/10/body/workflow/root/steps/0'), '/root/steps/11/body/workflow/root/steps/0');
+  assert.equal(result.moved.has('/root/steps/0'), false, 'the step before stays where it was');
+  assert.equal(result.doc.root.steps[0], allKinds.root.steps[0], 'an untouched subtree is shared, not copied');
+  assert.deepEqual(validate(result.doc).ok, true);
+});
+
+test('insert into a slot that holds one node makes a chain of the two; an empty slot takes the node itself', () => {
+  const into = insert(allKinds, '/root/steps/10', 'body', 1, code('after_sub', '({ x: 1 })'));
+  checkResult(allKinds, into, 'insert body');
+  assert.equal(at(into.doc, '/root/steps/10/body').node, 'chain');
+  assert.equal(into.moved.get('/root/steps/10/body'), '/root/steps/10/body/steps/0');
+  assert.equal(into.moved.get('/root/steps/10/body/workflow/root'), '/root/steps/10/body/steps/0/workflow/root');
+  assert.deepEqual(into.added.sort(), ['/root/steps/10/body', '/root/steps/10/body/steps/1']);
+  assert.equal(validate(into.doc).ok, true);
+  const bare = { ...allKinds, root: undefined };
+  const placed = insert(bare, '', 'root', 0, code('only', '({ report_markdown: "x" })'));
+  assert.deepEqual(placed.doc.root, code('only', '({ report_markdown: "x" })'));
+  assert.deepEqual(placed.added, ['/root']);
+  refuses(() => insert(allKinds, '/root/steps/10', 'body', 2, code('x')), 'INDEX_OUT_OF_RANGE');
+});
+
+test('insert refuses a placement the schema forbids, an unknown kind, a missing parent, a wrong slot and an index out of range', () => {
+  refuses(() => insert(allKinds, '/root/steps/9', 'branches', 0, { node: 'report', label: 'again', instructions: 'x' }), 'STRUCTURE_INVALID', '/root/steps/9');
+  refuses(() => insert(allKinds, '/root/steps/10', 'body', 0, { node: 'artifact', label: 'file', type: 'markdown' }), 'STRUCTURE_INVALID');
+  refuses(() => insert(allKinds, '/root', 'steps', 3, { node: 'report', label: 'early', instructions: 'x' }), 'STRUCTURE_INVALID', '/root');
+  refuses(() => insert(allKinds, '/root', 'steps', 0, { node: 'nope', label: 'x' }), 'NODE_INVALID');
+  refuses(() => insert(allKinds, '/root', 'steps', 0, 'code'), 'NODE_INVALID');
+  refuses(() => insert(allKinds, '/root', 'steps', 0, { node: 'code', label: 'x' }), 'NODE_INVALID', '/root/steps/0');
+  refuses(() => insert(allKinds, '/root', 'steps', 0, { node: 'code', label: 'x', code: 's => ({})', bogus: 1 }), 'NODE_INVALID', '/root/steps/0');
+  refuses(() => insert(allKinds, '/root', 'steps', 0, { node: 'chain', steps: [] }), 'STRUCTURE_INVALID', '/root/steps/0');
+  refuses(() => insert(allKinds, '/root/steps/42', 'steps', 0, code('x')), 'PATH_NOT_FOUND', '/root/steps/42');
+  refuses(() => insert(allKinds, '/root', 'body', 0, code('x')), 'SLOT_INVALID');
+  refuses(() => insert(allKinds, '/root/steps/7', 'branches/nope/body', 0, code('x')), 'SLOT_INVALID');
+  refuses(() => insert(allKinds, '/root/steps/0', 'steps', 0, code('x')), 'SLOT_INVALID');
+  refuses(() => insert(allKinds, '/root', 'steps', 15, code('x')), 'INDEX_OUT_OF_RANGE');
+  refuses(() => insert(allKinds, '/root', 'steps', -1, code('x')), 'INDEX_OUT_OF_RANGE');
+  refuses(() => insert(allKinds, '/root', 'steps', 1.5, code('x')), 'INDEX_OUT_OF_RANGE');
+});
+
+test('remove refuses to leave a chain without steps, a parallel or a route with one branch, or a body empty; removal never collapses a chain', () => {
+  const lone = { ...allKinds, root: { node: 'chain', steps: [code('only', '({ report_markdown: "x" })')] } };
+  refuses(() => remove(lone, '/root/steps/0'), 'STRUCTURE_INVALID', '/root');
+  refuses(() => remove(allKinds, '/root/steps/9/branches/0'), 'STRUCTURE_INVALID', '/root/steps/9');
+  refuses(() => remove(allKinds, '/root/steps/10/body'), 'STRUCTURE_INVALID', '/root/steps/10');
+  refuses(() => remove(allKinds, '/root/steps/11/body'), 'STRUCTURE_INVALID', '/root/steps/11');
+  refuses(() => remove(allKinds, '/root/steps/10/body/workflow/root'), 'STRUCTURE_INVALID', '/root/steps/10/body');
+  refuses(() => remove(allKinds, '/root/steps/7/branches/deep/body'), 'STRUCTURE_INVALID', '/root/steps/7');
+  const two = insert(allKinds, '/root/steps/11', 'body', 1, code('tock', '({ flag: true })')).doc;
+  const one = remove(two, '/root/steps/11/body/steps/1');
+  assert.equal(at(one.doc, '/root/steps/11/body').node, 'chain');
+  assert.equal(at(one.doc, '/root/steps/11/body').steps.length, 1);
+  const gone = remove(allKinds, '/root/steps/12');
+  checkResult(allKinds, gone, 'remove');
+  assert.deepEqual(gone.removed, ['/root/steps/12']);
+  assert.equal(gone.moved.get('/root/steps/13'), '/root/steps/12');
+});
+
+test('insert then remove gives back the same bytes, in every array slot of the corpus', () => {
+  for (const [name, doc] of corpus) {
+    for (const node of workflowGraph(doc).nodes) {
+      const { parent, slot, index, single } = slotOf(doc, node.path);
+      if (single) continue;
+      for (const at of [index, index + 1]) {
+        let added;
+        try { added = insert(doc, parent, slot, at, code('probe', '({ probe: 1 })')); } catch (error) {
+          // Only a step after the root's terminal is refused here: the terminal stays last.
+          assert.ok(error instanceof EditError && error.code === 'STRUCTURE_INVALID' && error.path === '/root', `${name}: ${parent}/${slot}/${at}: ${error}`);
+          continue;
+        }
+        assert.equal(json(remove(added.doc, added.added[0]).doc), json(doc), `${name}: ${parent}/${slot}/${at}`);
+      }
+    }
+  }
+});
+
+test('move within a chain counts the index in the document as given: the drop point between two steps', () => {
+  const down = move(allKinds, '/root/steps/1', '/root', 'steps', 4);
+  checkResult(allKinds, down, 'move down');
+  assert.deepEqual(down.doc.root.steps.slice(0, 5).map((step) => step.label), ['seed', 'plan', 'facts', 'research', 'check']);
+  assert.deepEqual([...down.moved], [['/root/steps/1', '/root/steps/3'], ['/root/steps/2', '/root/steps/1'], ['/root/steps/3', '/root/steps/2']]);
+  const up = move(allKinds, '/root/steps/4', '/root', 'steps', 1);
+  assert.deepEqual(up.doc.root.steps.slice(0, 5).map((step) => step.label), ['seed', 'check', 'research', 'plan', 'facts']);
+  const still = move(allKinds, '/root/steps/4', '/root', 'steps', 5);
+  assert.equal(json(still.doc), json(allKinds));
+  assert.equal(still.moved.size, 0);
+});
+
+test('move across containers keeps the moved subtree\'s bytes and reports every path under it', () => {
+  const across = move(allKinds, '/root/steps/9', '/root/steps/11', 'body', 1);
+  checkResult(allKinds, across, 'move into loop');
+  assert.equal(across.moved.get('/root/steps/9'), '/root/steps/10/body/steps/1');
+  assert.equal(across.moved.get('/root/steps/9/branches/1'), '/root/steps/10/body/steps/1/branches/1');
+  assert.equal(json(at(across.doc, '/root/steps/10/body/steps/1')), json(allKinds.root.steps[9]));
+  refuses(() => move(allKinds, '/root/steps/10', '/root/steps/10', 'body', 0), 'MOVE_INTO_SELF', '/root/steps/10');
+  refuses(() => move(allKinds, '/root/steps/9', '/root/steps/9/branches/0', 'body', 0), 'MOVE_INTO_SELF');
+  refuses(() => move(allKinds, '/root/steps/13', '/root/steps/9', 'branches', 0), 'STRUCTURE_INVALID');
+  refuses(() => move(allKinds, '/root/steps/10/body', '/root', 'steps', 0), 'STRUCTURE_INVALID', '/root/steps/10');
+});
+
+// ---- duplicate, wrap, unwrap -----------------------------------------------------------------------------------------
+
+/** A document whose agents write under their labels (no `as`): the references a rename carries and a duplicate follows. */
+const keyed = corpus.find(([name]) => name === 'keyed.workflow.json')[1];
+
+test('the keyed fixture validates, so the operations below start from a valid document', () => {
+  assert.deepEqual(validate(keyed).issues ?? [], []);
+});
+
+test('duplicate places a copy after the node with fresh labels and keys, its own references following its own keys', () => {
+  const copy = duplicate(keyed, '/root/steps/3');
+  checkResult(keyed, copy, 'duplicate');
+  assert.deepEqual(copy.added.sort(), ['/root/steps/4', '/root/steps/4/body', '/root/steps/4/body/steps/0', '/root/steps/4/body/steps/1']);
+  const map = at(copy.doc, '/root/steps/4');
+  assert.deepEqual([map.label, map.as, map.resultPath], ['each_2', 'outs_2', 'line_2']);
+  assert.deepEqual(map.body.steps.map((step) => step.label), ['line_2', 'grade_2']);
+  assert.deepEqual(map.body.steps[0].state, { item: '{item}', about: '{draft.summary}' }, 'a key written outside the copy is read as it was');
+  assert.deepEqual(map.body.steps[1].state, { text: '{line_2.summary}' });
+  assert.equal(map.body.steps[1].as, 'graded_2');
+  assert.deepEqual(validate(copy.doc).issues ?? [], []);
+  const leaf = duplicate(keyed, '/root/steps/2');
+  assert.deepEqual(at(leaf.doc, '/root/steps/3'), { node: 'code', label: 'tally_2', code: 's => ({ n: s.draft.summary.length })' });
+  const single = duplicate(allKinds, '/root/steps/11/body');
+  assert.deepEqual(at(single.doc, '/root/steps/11/body').steps.map((step) => step.label), ['tick', 'tick_2']);
+  refuses(() => duplicate(allKinds, '/root/steps/13'), 'STRUCTURE_INVALID', '/root');
+});
+
+test('wrap puts consecutive steps in a new container whose placeholders the validator flags on that container', () => {
+  for (const kind of ['map', 'loop', 'route', 'chain']) {
+    const wrapped = wrap(allKinds, ['/root/steps/2', '/root/steps/3'], kind);
+    checkResult(allKinds, wrapped, `wrap ${kind}`);
+    const container = at(wrapped.doc, '/root/steps/2');
+    assert.equal(container.node, kind);
+    assert.deepEqual(structural(wrapped.doc), [], `wrap ${kind}: no structural issue`);
+    assert.deepEqual(wrapped.added.filter((path) => !path.startsWith('/root/steps/2/')), ['/root/steps/2']);
+    if (kind !== 'chain') assert.ok((validate(wrapped.doc).issues ?? []).some((issue) => issue.path === '/root/steps/2'), `wrap ${kind}: a placeholder is flagged on the container`);
+  }
+  const looped = at(wrap(allKinds, ['/root/steps/2'], 'loop').doc, '/root/steps/2');
+  assert.deepEqual(looped, { node: 'loop', label: 'loop', body: allKinds.root.steps[2], until: { predicate: '' }, maxIters: 1 });
+  const mapped = at(wrap(allKinds, ['/root/steps/2'], 'map').doc, '/root/steps/2');
+  assert.deepEqual(mapped, { node: 'map', label: 'map', itemsPath: '', as: 'results', body: allKinds.root.steps[2] });
+  const routed = at(wrap(allKinds, ['/root/steps/2'], 'route').doc, '/root/steps/2');
+  assert.deepEqual(routed, { node: 'route', label: 'route', valuePath: '', branches: { match: { body: allKinds.root.steps[2] }, skip: { body: { node: 'code', label: 'skip', code: 's => ({})' } } }, otherwise: 'skip' });
+  const fanned = wrap(allKinds, ['/root/steps/3', '/root/steps/2'], 'parallel');
+  assert.deepEqual(at(fanned.doc, '/root/steps/2').branches.map((step) => step.label), ['plan', 'facts']);
+  assert.equal(fanned.moved.get('/root/steps/3'), '/root/steps/2/branches/1');
+  refuses(() => wrap(allKinds, ['/root/steps/2'], 'parallel'), 'WRAP_INVALID');
+  refuses(() => wrap(allKinds, ['/root/steps/2', '/root/steps/4'], 'chain'), 'WRAP_INVALID');
+  refuses(() => wrap(allKinds, ['/root/steps/2', '/root/steps/9/branches/0'], 'chain'), 'WRAP_INVALID');
+  refuses(() => wrap(allKinds, [], 'map'), 'WRAP_INVALID');
+  refuses(() => wrap(allKinds, ['/root/steps/2'], 'report'), 'WRAP_INVALID');
+  refuses(() => wrap(allKinds, ['/root/steps/13'], 'map'), 'STRUCTURE_INVALID');
+});
+
+test('unwrap puts a container\'s children where it was, and refuses unless the result is well-formed', () => {
+  const loop = unwrap(allKinds, '/root/steps/11');
+  checkResult(allKinds, loop, 'unwrap loop');
+  assert.equal(at(loop.doc, '/root/steps/11').label, 'tick');
+  assert.deepEqual(loop.removed, ['/root/steps/11']);
+  const fan = unwrap(allKinds, '/root/steps/9');
+  assert.deepEqual(fan.doc.root.steps.slice(9, 11).map((step) => step.label), ['lookup', 'side']);
+  assert.equal(fan.moved.get('/root/steps/12'), '/root/steps/13');
+  const routed = unwrap(allKinds, '/root/steps/8', 'known');
+  assert.equal(at(routed.doc, '/root/steps/8').label, 'known_path');
+  assert.deepEqual(routed.removed.sort(), ['/root/steps/8', '/root/steps/8/branches/other/body']);
+  assert.deepEqual(validate(routed.doc).issues ?? [], []);
+  const chained = wrap(allKinds, ['/root/steps/11/body'], 'chain');
+  assert.equal(json(unwrap(chained.doc, '/root/steps/11/body').doc), json(allKinds), 'a chain of one step gives its step back');
+  const two = insert(allKinds, '/root/steps/11', 'body', 1, code('tock', '({ flag: true })')).doc;
+  refuses(() => unwrap(two, '/root/steps/11/body'), 'UNWRAP_INVALID', '/root/steps/11/body');
+  refuses(() => unwrap(allKinds, '/root/steps/8'), 'UNWRAP_INVALID', '/root/steps/8');
+  refuses(() => unwrap(allKinds, '/root/steps/8', 'nope'), 'BRANCH_NOT_FOUND', '/root/steps/8');
+  refuses(() => unwrap(allKinds, '/root/steps/0'), 'UNWRAP_INVALID', '/root/steps/0');
+  refuses(() => unwrap(allKinds, '/root/steps/10/body'), 'UNWRAP_INVALID');
+  refuses(() => unwrap(allKinds, '/root'), 'UNWRAP_INVALID', '/root');
+});
+
+// ---- branches ----------------------------------------------------------------------------------------------------------
+
+test('addBranch and removeBranch on a parallel and on a route; a branch otherwise or unsure names is kept', () => {
+  const fan = addBranch(allKinds, '/root/steps/9', code('third', '({ third: 1 })'));
+  checkResult(allKinds, fan, 'add parallel branch');
+  assert.deepEqual(fan.added, ['/root/steps/9/branches/2']);
+  assert.equal(json(removeBranch(fan.doc, '/root/steps/9', 2).doc), json(allKinds));
+  refuses(() => removeBranch(allKinds, '/root/steps/9', 0), 'STRUCTURE_INVALID', '/root/steps/9');
+  refuses(() => removeBranch(allKinds, '/root/steps/9', 5), 'BRANCH_NOT_FOUND');
+  const routed = addBranch(allKinds, '/root/steps/7', code('later_path', '({ way: "later" })'), 'later');
+  checkResult(allKinds, routed, 'add route branch');
+  assert.deepEqual(Object.keys(at(routed.doc, '/root/steps/7').branches), ['deep', 'quick', 'later']);
+  assert.deepEqual(validate(routed.doc).issues ?? [], []);
+  assert.equal(json(removeBranch(routed.doc, '/root/steps/7', 'later').doc), json(allKinds));
+  refuses(() => addBranch(allKinds, '/root/steps/7', code('x'), 'deep'), 'BRANCH_TAKEN');
+  refuses(() => addBranch(allKinds, '/root/steps/7', code('x')), 'NAME_INVALID');
+  refuses(() => addBranch(allKinds, '/root/steps/7', code('x'), ' '), 'NAME_INVALID');
+  refuses(() => addBranch(allKinds, '/root/steps/0', code('x'), 'a'), 'SLOT_INVALID');
+  refuses(() => removeBranch(allKinds, '/root/steps/7', 'deep'), 'STRUCTURE_INVALID');
+  refuses(() => removeBranch(addBranch(allKinds, '/root/steps/8', code('x'), 'more').doc, '/root/steps/8', 'other'), 'BRANCH_IN_USE');
+  const unsure = setField(addBranch(allKinds, '/root/steps/7', code('x'), 'more').doc, '/root/steps/7', 'unsure', { branch: 'deep', gte: 0.5 }).doc;
+  refuses(() => removeBranch(unsure, '/root/steps/7', 'deep'), 'BRANCH_IN_USE');
+  refuses(() => removeBranch(allKinds, '/root/steps/7', 'nope'), 'BRANCH_NOT_FOUND');
+});
+
+test('renameBranch keeps the branch order and its body\'s bytes, and carries otherwise and unsure', () => {
+  const renamed = renameBranch(allKinds, '/root/steps/8', 'other', 'fallback');
+  checkResult(allKinds, renamed, 'rename branch');
+  const route = at(renamed.doc, '/root/steps/8');
+  assert.deepEqual(Object.keys(route.branches), ['known', 'fallback']);
+  assert.equal(route.otherwise, 'fallback');
+  assert.equal(renamed.moved.get('/root/steps/8/branches/other/body'), '/root/steps/8/branches/fallback/body');
+  assert.deepEqual(renamed.changed, ['/root/steps/8']);
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+  const unsure = setField(allKinds, '/root/steps/7', 'unsure', { branch: 'deep', gte: 0.5 }).doc;
+  assert.deepEqual(at(renameBranch(unsure, '/root/steps/7', 'deep', 'a/b~c').doc, '/root/steps/7').unsure, { branch: 'a/b~c', gte: 0.5 });
+  assert.equal(renameBranch(unsure, '/root/steps/7', 'deep', 'a/b~c').moved.get('/root/steps/7/branches/deep/body'), '/root/steps/7/branches/a~1b~0c/body');
+  refuses(() => renameBranch(allKinds, '/root/steps/8', 'other', 'known'), 'BRANCH_TAKEN');
+  refuses(() => renameBranch(allKinds, '/root/steps/8', 'nope', 'x'), 'BRANCH_NOT_FOUND');
+  refuses(() => renameBranch(allKinds, '/root/steps/8', 'other', ''), 'NAME_INVALID');
+  refuses(() => renameBranch(allKinds, '/root/steps/9', 'a', 'b'), 'SLOT_INVALID');
+});
+
+// ---- setField, rename ----------------------------------------------------------------------------------------------------
+
+test('setField writes exactly that field, and refuses the kind, a child slot, a field the kind does not have and a required field\'s removal', () => {
+  const set = setField(allKinds, '/root/steps/1', 'instructions', 'Research {topic} again.');
+  checkResult(allKinds, set, 'setField');
+  assert.deepEqual(set.changed, ['/root/steps/1']);
+  assert.deepEqual(Object.keys(set.doc.root.steps[1]), Object.keys(allKinds.root.steps[1]), 'the field keeps its place');
+  assert.deepEqual({ ...set.doc.root.steps[1], instructions: undefined }, { ...allKinds.root.steps[1], instructions: undefined });
+  const added = setField(allKinds, '/root/steps/1', 'effort', 'low');
+  assert.equal(at(added.doc, '/root/steps/1').effort, 'low');
+  const dropped = setField(allKinds, '/root/steps/10', 'maxConcurrency', undefined);
+  assert.equal('maxConcurrency' in at(dropped.doc, '/root/steps/10'), false);
+  const value = { a: [1] };
+  const meta = setField(allKinds, '/root', 'metadata', value);
+  value.a.push(2);
+  assert.deepEqual(meta.doc.root.metadata, { a: [1] }, 'the value is copied in');
+  refuses(() => setField(allKinds, '/root/steps/1', 'node', 'decide'), 'FIELD_INVALID', '/root/steps/1');
+  refuses(() => setField(allKinds, '/root', 'steps', []), 'FIELD_INVALID');
+  refuses(() => setField(allKinds, '/root/steps/10', 'body', code('x')), 'FIELD_INVALID');
+  refuses(() => setField(allKinds, '/root/steps/10/body', 'workflow', {}), 'FIELD_INVALID');
+  refuses(() => setField(allKinds, '/root/steps/7', 'branches', {}), 'FIELD_INVALID');
+  refuses(() => setField(allKinds, '/root/steps/0', 'bogus', 1), 'FIELD_INVALID');
+  refuses(() => setField(allKinds, '/root/steps/7', 'valuePath', 'topic'), 'FIELD_INVALID');
+  refuses(() => setField(allKinds, '/root/steps/8', 'instructions', 'x'), 'FIELD_INVALID');
+  refuses(() => setField(allKinds, '/root/steps/1', 'instructions', undefined), 'FIELD_INVALID');
+  const relabelled = setField(keyed, '/root/steps/0', 'label', 'note');
+  assert.deepEqual(relabelled.changed, ['/root/steps/0'], 'a label set as a field carries no reference; rename does');
+  assert.ok(validate(relabelled.doc).issues.some((issue) => issue.code === 'STATE_PATH_UNPRODUCED' && issue.path === '/root/steps/1'));
+});
+
+test('rename carries a key its label writes to every reference in scope, and reports the code that mentions it', () => {
+  const renamed = rename(keyed, '/root/steps/0', 'note');
+  checkResult(keyed, renamed, 'rename', { outputMayChange: true });
+  const steps = renamed.doc.root.steps;
+  assert.equal(steps[0].label, 'note');
+  assert.deepEqual(steps[0].state, { topic: '{topic}' });
+  assert.equal(steps[0].instructions, keyed.root.steps[0].instructions, 'instructions are literal');
+  assert.deepEqual(steps[1].state, { text: '{note.summary}', whole: '{note}', quoted: 'About {state.note.summary}.' });
+  assert.deepEqual(steps[1].requires, ['note.summary']);
+  assert.equal(steps[2], keyed.root.steps[2], 'code is never rewritten');
+  assert.deepEqual(steps[3].body.steps[0].state, { item: '{item}', about: '{note.summary}' });
+  assert.deepEqual(steps[4].when, { predicate: 'empty', path: 'note.summary' });
+  assert.equal(steps[4].summary, 'Nothing in {note.summary}.');
+  assert.equal(renamed.doc.output.path, 'note');
+  assert.deepEqual(renamed.mentions, ['/root/steps/2']);
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/0', '/root/steps/1', '/root/steps/3/body/steps/0', '/root/steps/4']);
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+});
+
+test('rename inside a map body stops at the map, which reads it as resultPath; a node with as changes only its label', () => {
+  const inner = rename(keyed, '/root/steps/3/body/steps/0', 'row');
+  assert.equal(at(inner.doc, '/root/steps/3').resultPath, 'row');
+  assert.deepEqual(at(inner.doc, '/root/steps/3/body/steps/1').state, { text: '{row.summary}' });
+  assert.deepEqual(inner.changed.sort(), ['/root/steps/3', '/root/steps/3/body/steps/0', '/root/steps/3/body/steps/1']);
+  assert.deepEqual(validate(inner.doc).issues ?? [], []);
+  const aliased = rename(keyed, '/root/steps/1', 'checked');
+  assert.deepEqual(aliased.changed, ['/root/steps/1']);
+  assert.equal(at(aliased.doc, '/root/steps/1').as, 'verdict');
+  assert.deepEqual(aliased.mentions, []);
+});
+
+test('rename leaves a sibling branch alone: a parallel branch or a route branch does not see what its sibling writes', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    { node: 'parallel', label: 'fan', branches: [
+      { node: 'chain', steps: [keyed.root.steps[0], { ...keyed.root.steps[1], requires: undefined }] },
+      { node: 'judge', label: 'other', state: { text: '{draft}' }, out: 'Verdict', as: 'other' },
+    ] },
+    { node: 'judge', label: 'after', state: { text: '{draft}' }, out: 'Verdict', as: 'after' },
+  ] } });
+  const renamed = rename(doc, '/root/steps/0/branches/0/steps/0', 'note');
+  assert.deepEqual(at(renamed.doc, '/root/steps/0/branches/0/steps/1').state.whole, '{note}');
+  assert.equal(at(renamed.doc, '/root/steps/0/branches/1'), doc.root.steps[0].branches[1]);
+  assert.deepEqual(at(renamed.doc, '/root/steps/1').state, { text: '{note}' });
+});
+
+test('rename inside a loop carries the reads of every pass: the body before the write, the writer itself and until', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    { node: 'loop', label: 'again', maxIters: 3, until: { predicate: 'empty', path: 'draft.summary' }, body: { node: 'chain', steps: [
+      { node: 'judge', label: 'look', state: { last: '{draft?}' }, out: 'Verdict', as: 'looked' },
+      { node: 'agent', label: 'draft', instructions: 'Improve it.', state: { last: '{draft?}' }, out: 'Notes' },
+    ] } },
+  ] } });
+  const renamed = rename(doc, '/root/steps/0/body/steps/1', 'note');
+  assert.deepEqual(at(renamed.doc, '/root/steps/0/body/steps/0').state, { last: '{note?}' });
+  assert.deepEqual(at(renamed.doc, '/root/steps/0/body/steps/1').state, { last: '{note?}' });
+  assert.deepEqual(at(renamed.doc, '/root/steps/0').until, { predicate: 'empty', path: 'note.summary' });
+  assert.equal(renamed.doc.output.path, 'note');
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/0', '/root/steps/0/body/steps/0', '/root/steps/0/body/steps/1']);
+});
+
+test('rename refuses a name that is taken, a key another node or the input also writes, and a name that is no key', () => {
+  refuses(() => rename(keyed, '/root/steps/0', 'check'), 'NAME_TAKEN', '/root/steps/0');
+  refuses(() => rename(keyed, '/root/steps/0', 'verdict'), 'NAME_TAKEN');
+  refuses(() => rename(keyed, '/root/steps/0', 'topic'), 'NAME_TAKEN');
+  refuses(() => rename(keyed, '/root/steps/0', 'n'), 'NAME_TAKEN', '/root/steps/0');
+  refuses(() => rename(keyed, '/root/steps/0', 'item'), 'NAME_TAKEN');
+  refuses(() => rename(keyed, '/root/steps/0', 'a.b'), 'NAME_INVALID');
+  refuses(() => rename(keyed, '/root/steps/0', 'a$b'), 'NAME_INVALID');
+  refuses(() => rename(keyed, '/root/steps/0', ''), 'NAME_INVALID');
+  refuses(() => rename(keyed, '/root/steps/1', 'has$dollar'), 'NAME_INVALID');
+  refuses(() => rename(keyed, '/root', 'x'), 'FIELD_INVALID', '/root');
+  const twice = { ...keyed, root: { ...keyed.root, steps: [...keyed.root.steps, { node: 'agent', label: 'draft', instructions: 'Again.', out: 'Notes' }] } };
+  refuses(() => rename(twice, '/root/steps/0', 'note'), 'NAME_SHARED', '/root/steps/0');
+  const input = { ...keyed, root: { ...keyed.root, steps: [{ node: 'agent', label: 'topic', instructions: 'x', out: 'Notes' }, ...keyed.root.steps.slice(1)] } };
+  refuses(() => rename(input, '/root/steps/0', 'note'), 'NAME_SHARED');
+  assert.equal(json(rename(keyed, '/root/steps/0', 'draft').doc), json(keyed), 'its own name is no change');
+});
+
+// ---- the corpus sweep --------------------------------------------------------------------------------------------------
+
+/** Every operation the sweep runs at one node, each a thunk. */
+function operations(doc, node, siblings) {
+  const { parent, slot, index, single } = slotOf(doc, node.path);
+  const target = at(doc, node.path);
+  const ops = [
+    ['remove', () => remove(doc, node.path)],
+    ['duplicate', () => duplicate(doc, node.path)],
+    ['setField', () => setField(doc, node.path, 'metadata', { edited: true })],
+    ['insert', () => insert(doc, parent, slot, single ? 1 : index, code('probe', '({ probe: 1 })'))],
+    ['move to first', () => doc.root.node === 'chain' ? move(doc, node.path, '/root', 'steps', 0) : move(doc, node.path, '', 'root', 0)],
+    ['move into a body', () => {
+      const body = workflowGraph(doc).nodes.find((other) => /\/body$/.test(other.path) && !other.path.startsWith(node.path));
+      return body && move(doc, node.path, slotOf(doc, body.path).parent, slotOf(doc, body.path).slot, 1);
+    }],
+    ...['map', 'loop', 'route', 'chain'].map((kind) => [`wrap ${kind}`, () => wrap(doc, [node.path], kind)]),
+    ['wrap parallel', () => wrap(doc, single ? [node.path] : [node.path, `${parent}/${slot}/${index + 1}`], 'parallel')],
+    ['unwrap', () => unwrap(doc, node.path, target.node === 'route' ? Object.keys(target.branches)[0] : undefined)],
+  ];
+  if (target.node !== 'chain') ops.push(['rename', () => rename(doc, node.path, `renamed_${siblings}`)]);
+  if (target.node === 'parallel') ops.push(['addBranch', () => addBranch(doc, node.path, code('probe', '({ probe: 1 })'))], ['removeBranch', () => removeBranch(doc, node.path, 0)]);
+  if (target.node === 'route') {
+    const first = Object.keys(target.branches)[0];
+    ops.push(['addBranch', () => addBranch(doc, node.path, code('probe', '({ probe: 1 })'), 'probe')], ['removeBranch', () => removeBranch(doc, node.path, first)], ['renameBranch', () => renameBranch(doc, node.path, first, 'renamed')]);
+  }
+  return ops;
+}
+/** The only validator issues an operation may leave on a valid document; every other operation leaves none. A node
+ *  taken out, moved or put beside its reader can leave a reference unproduced; wrap's placeholders are flagged on the
+ *  container it makes. */
+const MAY_FLAG = {
+  remove: ['STATE_PATH_UNPRODUCED'], 'move to first': ['STATE_PATH_UNPRODUCED'], 'move into a body': ['STATE_PATH_UNPRODUCED'],
+  'wrap parallel': ['STATE_PATH_UNPRODUCED'], unwrap: ['STATE_PATH_UNPRODUCED'], removeBranch: ['STATE_PATH_UNPRODUCED'],
+  'wrap map': ['NODE_FIELD_INVALID'], 'wrap route': ['NODE_FIELD_INVALID'], 'wrap loop': ['PREDICATE_INVALID'],
+};
+/** What each operation may add and take out: a node it only edits or moves is kept, never removed and added again. A
+ *  move or an unwrap into a slot that holds one node may add the chain that holds them. */
+const MAY = {
+  remove: { add: 'none', remove: true }, duplicate: { add: 'any', remove: false }, setField: { add: 'none', remove: false },
+  insert: { add: 'any', remove: false }, 'move to first': { add: 'chain', remove: false }, 'move into a body': { add: 'chain', remove: false },
+  'wrap map': { add: 'any', remove: false }, 'wrap loop': { add: 'any', remove: false }, 'wrap route': { add: 'any', remove: false },
+  'wrap chain': { add: 'any', remove: false }, 'wrap parallel': { add: 'any', remove: false }, unwrap: { add: 'chain', remove: true },
+  rename: { add: 'none', remove: false }, addBranch: { add: 'any', remove: false }, removeBranch: { add: 'none', remove: true }, renameBranch: { add: 'none', remove: false },
+};
+
+test('every operation on every node of the corpus keeps the structure, the untouched paths and bytes, and leaves only its own issues, or refuses with an EditError', () => {
+  const kinds = new Set();
+  const tally = new Map();
+  const count = (key) => tally.set(key, (tally.get(key) ?? 0) + 1);
+  for (const [name, doc] of corpus) {
+    assert.deepEqual(validate(doc).issues ?? [], [], `${name} is valid to start with`);
+    workflowGraph(doc).nodes.forEach((node, n) => {
+      kinds.add(node.kind);
+      for (const [op, run] of operations(doc, node, n)) {
+        const what = `${name}: ${op} ${node.path}`;
+        let result;
+        try { result = run(); if (result === undefined) continue; } catch (error) {
+          assert.ok(error instanceof EditError, `${what} threw ${error?.stack ?? error}`);
+          assert.ok(EDIT_ERROR_CODES.includes(error.code), `${what}: ${error.code} is a listed code`);
+          assert.equal(typeof error.path, 'string');
+          count(`${op}:refused`);
+          continue;
+        }
+        checkResult(doc, result, what, { outputMayChange: op === 'rename' });
+        if (!MAY[op].remove) assert.deepEqual(result.removed, [], `${what}: removes nothing`);
+        if (MAY[op].add === 'none') assert.deepEqual(result.added, [], `${what}: adds nothing`);
+        if (MAY[op].add === 'chain') for (const path of result.added) assert.equal(at(result.doc, path).node, 'chain', `${what}: adds only a chain (${path})`);
+        for (const issue of validate(result.doc).issues ?? []) {
+          assert.ok((MAY_FLAG[op] ?? []).includes(issue.code), `${what}: leaves ${issue.code} at ${issue.path}: ${issue.message}`);
+          if (op.startsWith('wrap ') && issue.code !== 'STATE_PATH_UNPRODUCED') assert.equal(issue.path, result.added[0], `${what}: the placeholder is flagged on the new container`);
+        }
+        count(`${op}:done`);
+      }
+    });
+  }
+  assert.deepEqual([...kinds].sort(), [...KINDS].sort(), 'the corpus holds every node kind');
+  for (const op of ['remove', 'duplicate', 'setField', 'insert', 'move to first', 'move into a body', 'wrap map', 'wrap loop', 'wrap route', 'wrap chain', 'wrap parallel', 'unwrap', 'rename', 'addBranch', 'removeBranch', 'renameBranch']) {
+    assert.ok((tally.get(`${op}:done`) ?? 0) > 0, `${op} succeeds somewhere: ${JSON.stringify(Object.fromEntries(tally))}`);
+  }
+});
