@@ -5,7 +5,7 @@
 // says the client closed it.
 // Its own file: the Sentry client is made once per process (sentry.ts clientOf), at the first fault, for the DSN then set.
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, ServerResponse } from "node:http";
 import { connect } from "node:net";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -59,6 +59,19 @@ function stderrOf(t) {
   return said;
 }
 
+/** Every answer the server's responses begin while the test runs (ServerResponse.writeHead): its request's method and
+ *  path and its status. A hung-up request must begin none: an answer written to its closed socket is the old 500. */
+function answersOf(t) {
+  const began = [];
+  const writeHead = ServerResponse.prototype.writeHead;
+  ServerResponse.prototype.writeHead = function (status, ...rest) {
+    began.push({ method: this.req?.method, path: (this.req?.url ?? "").split("?")[0], status });
+    return writeHead.call(this, status, ...rest);
+  };
+  t.after(() => void (ServerResponse.prototype.writeHead = writeHead));
+  return began;
+}
+
 /** A request to the server at `port` that declares a `declared`-byte body, sends `sent` of it, waits for `ready`, then
  *  hangs up: the socket closed with nothing more sent, as a client whose network went or whose process ended. Resolves
  *  with whatever the server wrote back, which should be nothing. */
@@ -85,6 +98,7 @@ test("a client that hangs up mid-body is no fault: no stack, no Sentry issue, no
   const sentry = await fakeSentry(t);
   withEnv(t, { SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "development", OTEL_SERVICE_NAME: "agentrun-server" }, OTEL_NAMES);
   const said = stderrOf(t);
+  const began = answersOf(t);
   const lines = [];
   const server = await serve(t, { runner: false, log: (line) => lines.push(line) });
   const auth = { authorization: `Bearer ${server.token}` };
@@ -133,6 +147,14 @@ test("a client that hangs up mid-body is no fault: no stack, no Sentry issue, no
   });
   assert.equal(json, "");
   await until(() => closedLines("/v2/agents").length === 1 || undefined, "the request line of the hung-up JSON request");
+
+  // The server began no answer to any of them, after its body reader met the hang-up or before.
+  const cut = new Set(["POST /v2/files", `PUT /v2/files/${id}`, "POST /v2/agents"]);
+  assert.deepEqual(
+    began.filter((each) => cut.has(`${each.method} ${each.path}`)).map((each) => `${each.method} ${each.path} ${each.status}`),
+    ["POST /v2/files 201"],
+    "only the reservation's answer: none begun to a client that went",
+  );
 
   const listed = await server.api("GET", "/files");
   assert.deepEqual(listed.body.files.map((file) => file.path), ["y.bin"], "only the reserved file is listed");
