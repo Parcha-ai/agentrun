@@ -8,7 +8,7 @@
 //     --entrypoint /usr/bin/tini <image> -- node /opt/agentrun/packages/serve/docker/script-jail-check.mjs
 //
 // It prints one JSON line per language and exits 1 on any problem, each named on stderr.
-import { readFileSync, readdirSync } from "node:fs";
+import { accessSync, constants, readFileSync, readdirSync, realpathSync } from "node:fs";
 
 const { metaTools } = await import("../dist/runner/meta-tools.js");
 const { keepWarmChild } = await import("../dist/runner/script-jail.js");
@@ -31,8 +31,18 @@ const hosts = () =>
     })
     .map(Number);
 
-/** What the kernel says of `pid`: no_new_privs, seccomp mode, environment names (null where the child is not dumpable,
- *  as it is when its Node can't be read: its environment is then no one's to read, this process's included), whether it
+/** Whether this user can read the Node the child runs. Where it can't, the child is not dumpable, and its environment
+ *  is no one's to read, this process's included. */
+const nodeReadable = (() => {
+  try {
+    accessSync(realpathSync(process.execPath), constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+/** What the kernel says of `pid`: no_new_privs, seccomp mode, environment names (null where it can't be read), whether it
  *  leads its session. */
 function confinement(pid) {
   const status = readFileSync(`/proc/${pid}/status`, "utf8");
@@ -64,7 +74,7 @@ async function run(language, script) {
     memo: async (_key, value) => value,
   };
   const answer = await codemode.call({ script, language }, { signal: new AbortController().signal, nested });
-  return { language, answer: { text: answer.text.slice(0, 400), isError: answer.isError === true, structured: answer.structured }, calls, seen };
+  return { language, nodeReadable, answer: { text: answer.text.slice(0, 400), isError: answer.isError === true, structured: answer.structured }, calls, seen };
 }
 
 const jailedRight = (r) =>
@@ -74,7 +84,7 @@ const jailedRight = (r) =>
   r.seen[0].noNewPrivs === "1" &&
   r.seen[0].seccomp === "2" &&
   r.seen[0].sessionLeader === true &&
-  (r.seen[0].env === null || r.seen[0].env.length === 0);
+  (r.seen[0].env === null ? !nodeReadable : r.seen[0].env.length === 0);
 
 if (process.env.AGENTRUN_SCRIPT_JAIL !== "required") problems.push(`AGENTRUN_SCRIPT_JAIL is ${JSON.stringify(process.env.AGENTRUN_SCRIPT_JAIL)}, not required`);
 
