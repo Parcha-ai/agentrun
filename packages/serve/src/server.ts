@@ -4312,7 +4312,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
     // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Asked
     // with no tools list: its run binds every tool its call nodes name whether `tools` lists it or not (tools.ts
-    // grantedTools), so a call node's unlisted tool is validate's hint, never a reason to refuse a runnable workflow.
+    // grantedTools), so a call node's unlisted tool is validate's warning (TOOL_NOT_LISTED), never a reason to refuse a
+    // runnable workflow.
     if (revision.kind === "workflow") {
       const { workflowIssues } = await import("./workflow-run.js");
       const { issues } = await workflowIssues(body.workflow);
