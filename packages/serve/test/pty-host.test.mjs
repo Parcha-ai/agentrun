@@ -1,0 +1,190 @@
+// EXPERIMENTAL (runner/pty-host.ts): the terminal host of a pane whose CLI draws its own terminal UI on the runner.
+// Real pseudo-terminals running small shell programs: the bearer on the upgrade, the hello and its ready, the screen at
+// an attach, keystrokes and their echo, the size (the latest active viewer's), a terminal's end, terminals by id, a
+// viewer that falls behind, and the stop.
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { test } from "node:test";
+import { WebSocket } from "ws";
+import { PTY_WIRE, startPtyHost } from "../dist/runner/pty-host.js";
+
+const ENV = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
+const sh = (script) => ({ file: "/bin/sh", args: ["-c", script], cwd: "/", env: ENV });
+
+async function host(t, script, extra = {}) {
+  const asks = [];
+  const h = await startPtyHost({ program: (ask) => (asks.push(ask), sh(typeof script === "function" ? script(ask) : script)), ...extra });
+  t.after(() => h.stop());
+  return { h, asks };
+}
+
+/** A viewer: its frames as they come (control parsed, terminal bytes as one growing string), and waits on either. */
+async function viewer(h, hello = {}, token = h.token) {
+  const ws = new WebSocket(`ws://127.0.0.1:${h.port}`, { headers: { authorization: `Bearer ${token}` } });
+  const v = { ws, controls: [], screen: "", frames: 0, closed: undefined, waiters: [] };
+  const settle = () => (v.waiters = v.waiters.filter((w) => !w()));
+  ws.on("message", (data, binary) => {
+    if (binary) (v.screen += data.toString("utf8")), (v.frames += 1);
+    else v.controls.push(JSON.parse(data.toString("utf8")));
+    settle();
+  });
+  ws.on("close", (code, reason) => ((v.closed = { code, reason: reason.toString() }), settle()));
+  v.until = (check, what, ms = 5_000) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}; screen ${JSON.stringify(v.screen.slice(-300))}, controls ${JSON.stringify(v.controls)}`)), ms);
+      const w = () => {
+        const value = check(v);
+        if (!value) return false;
+        clearTimeout(timer);
+        resolve(value);
+        return true;
+      };
+      if (!w()) v.waiters.push(w);
+    });
+  v.control = (t) => v.until((s) => s.controls.find((c) => c.t === t), `a ${t} frame`);
+  v.sees = (text) => v.until((s) => s.screen.includes(text), JSON.stringify(text));
+  v.type = (text) => ws.send(Buffer.from(text, "utf8"), { binary: true });
+  v.say = (message) => ws.send(JSON.stringify(message));
+  await once(ws, "open");
+  v.say({ t: "hello", v: PTY_WIRE, cols: 100, rows: 30, ...hello });
+  return v;
+}
+
+test("an upgrade without the host's bearer is refused; with it, hello is answered ready and the screen, then keystrokes echo", async (t) => {
+  const { h } = await host(t, "echo HELLO-FROM-THE-CLI; exec cat");
+  const refused = new WebSocket(`ws://127.0.0.1:${h.port}`, { headers: { authorization: "Bearer not-the-token" } });
+  const [error] = await once(refused, "error");
+  assert.match(error.message, /401/);
+  assert.equal(h.terminals().length, 0, "a refused upgrade starts nothing");
+
+  const v = await viewer(h);
+  const ready = await v.control("ready");
+  assert.deepEqual({ ...ready, pty: typeof ready.pty }, { t: "ready", v: PTY_WIRE, pty: "string", cols: 100, rows: 30, viewers: 1 });
+  await v.sees("HELLO-FROM-THE-CLI");
+  assert.ok(v.screen.startsWith("\x1bc"), "the first frame resets the viewer's terminal before drawing the screen");
+  v.type("typed-by-a-person\r");
+  await v.sees("typed-by-a-person");
+  const stats = h.stats();
+  assert.equal(stats.terminals, 1);
+  assert.ok(stats.bytesIn >= "typed-by-a-person\r".length);
+  assert.ok(stats.echoMs.length >= 1 && stats.echoMs.every((ms) => ms >= 0 && ms <= 1_000), `echo samples ${stats.echoMs}`);
+  assert.equal(stats.attachMs.length, 1);
+});
+
+test("a second viewer is sent the screen as it is in its first frame, then both are sent the same live bytes", async (t) => {
+  const { h } = await host(t, "printf 'line one\\nline two\\n'; exec cat");
+  const a = await viewer(h);
+  await a.sees("line two");
+  a.type("before-b\r");
+  await a.sees("before-b");
+  const b = await viewer(h);
+  const ready = await b.control("ready");
+  assert.equal(ready.viewers, 2);
+  assert.equal(ready.pty, (await a.control("ready")).pty, "\"last\" is the terminal already running");
+  await b.sees("before-b");
+  assert.equal(b.frames, 1, "the screen came in one frame");
+  assert.match(b.screen, /line one[\s\S]*line two[\s\S]*before-b/);
+  b.type("from-b\r");
+  await a.sees("from-b");
+  await b.sees("from-b");
+  assert.equal(h.terminals().length, 1);
+});
+
+test("the terminal takes the size of its latest active viewer, and the CLI is told", async (t) => {
+  const { h } = await host(t, "while read line; do echo \"size=$(stty size)\"; done");
+  const a = await viewer(h, { cols: 100, rows: 30 });
+  await a.control("ready");
+  a.type("\r");
+  await a.sees("size=30 100");
+  a.say({ t: "resize", cols: 90, rows: 25 });
+  a.type("\r");
+  await a.sees("size=25 90");
+  const b = await viewer(h, { cols: 70, rows: 20 });
+  await b.control("ready");
+  b.type("\r");
+  await b.sees("size=20 70");
+  a.type("\r");
+  await a.until((s) => s.screen.split("size=25 90").length > 2, "a's size again, once a typed");
+  assert.deepEqual(h.terminals().map(({ cols, rows }) => ({ cols, rows })), [{ cols: 90, rows: 25 }]);
+  a.say({ t: "resize", cols: 1, rows: 99_999 });
+  a.say({ t: "ping", n: 7 });
+  assert.deepEqual(await a.control("pong"), { t: "pong", n: 7 });
+  assert.deepEqual(h.terminals().map(({ cols, rows }) => ({ cols, rows })), [{ cols: 90, rows: 25 }], "a size no terminal can be is ignored");
+});
+
+test("a CLI's end is told to its viewers, who are let go; the next attach starts a new terminal", async (t) => {
+  const { h } = await host(t, "read line; exit 3");
+  const a = await viewer(h);
+  const first = (await a.control("ready")).pty;
+  a.type("\r");
+  assert.deepEqual(await a.control("exit"), { t: "exit", code: 3 });
+  await a.until((s) => s.closed, "the close");
+  assert.equal(a.closed.code, 1000);
+  assert.equal(h.terminals().length, 0);
+  const b = await viewer(h);
+  assert.notEqual((await b.control("ready")).pty, first);
+  assert.equal(h.stats().exited, 1);
+});
+
+test("terminals by id: new starts another with the asked resume, an id attaches to that one, an unknown id is refused", async (t) => {
+  const { h, asks } = await host(t, (ask) => `echo "resume=${ask.resume ?? "none"}"; exec cat`);
+  const a = await viewer(h);
+  const one = (await a.control("ready")).pty;
+  await a.sees("resume=none");
+  const b = await viewer(h, { pty: "new", resume: "conv-42" });
+  const two = (await b.control("ready")).pty;
+  await b.sees("resume=conv-42");
+  assert.notEqual(one, two);
+  assert.deepEqual(asks, [{}, { resume: "conv-42" }]);
+  const c = await viewer(h, { pty: one });
+  assert.equal((await c.control("ready")).pty, one);
+  await c.sees("resume=none");
+  assert.ok(!c.screen.includes("conv-42"));
+  const d = await viewer(h, { pty: "t999" });
+  assert.match((await d.control("error")).message, /no terminal t999/);
+  await d.until((s) => s.closed, "the close");
+  assert.equal(d.closed.code, 4404);
+  const e = await viewer(h, { pty: "new", resume: "$(rm -rf /)" });
+  await e.control("ready");
+  assert.deepEqual(asks.at(-1), {}, "a resume that is not an id is not passed on");
+  assert.deepEqual(h.terminals().map((x) => x.resume ?? null).sort(), ["conv-42", null, null].sort());
+});
+
+test("viewers asking for the last terminal at once, with none running, share the one their asks start", async (t) => {
+  const { h, asks } = await host(t, "exec cat");
+  const vs = await Promise.all([viewer(h), viewer(h), viewer(h)]);
+  const ptys = await Promise.all(vs.map(async (v) => (await v.control("ready")).pty));
+  assert.equal(new Set(ptys).size, 1);
+  assert.equal(asks.length, 1);
+});
+
+test("a viewer whose socket falls behind by more than the bound is let go, and the terminal runs on", async (t) => {
+  const { h } = await host(t, "read line; while :; do echo 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz; done", { viewerBufferMax: 64 * 1024 });
+  const slow = await viewer(h);
+  await slow.control("ready");
+  slow.ws._socket.pause();
+  slow.type("\r");
+  const deadline = Date.now() + 10_000;
+  while (h.stats().dropped === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(h.stats().dropped, 1);
+  assert.equal(h.terminals().length, 1, "the terminal runs on");
+  const next = await viewer(h);
+  await next.control("ready");
+  await next.sees("0123456789abcdef");
+});
+
+test("the stop ends a CLI that ignores TERM, and what it started, with KILL; lets every viewer go; and listens no more", async (t) => {
+  const { h } = await host(t, "trap '' TERM; sleep 300 & echo \"CHILD=$!.\"; while :; do sleep 1; done");
+  const v = await viewer(h);
+  const child = Number((await v.until((s) => /CHILD=(\d+)\./.exec(s.screen), "the child's pid"))[1]);
+  const pid = h.terminals()[0].pid;
+  const started = Date.now();
+  await h.stop();
+  assert.ok(Date.now() - started < 6_000);
+  assert.equal(h.terminals().length, 0);
+  for (const gone of [pid, child]) assert.throws(() => process.kill(gone, 0), { code: "ESRCH" }, `pid ${gone} still runs`);
+  await v.until((s) => s.closed, "the close");
+  const late = new WebSocket(`ws://127.0.0.1:${h.port}`, { headers: { authorization: `Bearer ${h.token}` } });
+  const [error] = await once(late, "error");
+  assert.match(error.message, /ECONNREFUSED/);
+});
