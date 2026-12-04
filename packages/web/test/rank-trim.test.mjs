@@ -4,7 +4,7 @@
 // keepWhole 3 keeps three. A find's chunk count (JudgeConfig.find.chunks) is FOUND_CHUNKS (8) unless given.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { passagesOfSnippet } from "../dist/decide/trim.js";
 import { decideSteps, decideWeb, pagesOf, PUBLIC, scoringProvider, TASK } from "./fixtures/decide-runs.mjs";
 

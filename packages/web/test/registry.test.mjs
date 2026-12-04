@@ -2,7 +2,7 @@
 // need, and an order createWeb refuses where it names an id no provider has or a provider for a tool it does not serve.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 
 const parts = { pay: web.unmetered, now: () => 0 };
 const IDS = ["parallel", "exa", "firecrawl", "firecrawl-keyless", "exa-keyless", "native", "direct"];

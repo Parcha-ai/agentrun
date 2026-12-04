@@ -2,7 +2,7 @@
 // call's deadline: keyed, keyless and native alike.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import fakeExa from "./fixtures/faux-exa.mjs";
 
 const KEY = "search-call-key-canary-7d21";

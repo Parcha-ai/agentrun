@@ -1,6 +1,6 @@
 // Typechecked with the serve package (tsconfig.test.json), never run: a provider's search takes one SearchCall.
 // Each @ts-expect-error line must fail to typecheck; one that passes fails the check.
-import type { ProviderRun, SearchCall } from "@parcha/agentrun-web";
+import type { ProviderRun, SearchCall } from "@parcha/agentrun-web/server";
 
 declare const run: Required<ProviderRun>;
 const ask = { objective: "widgets", queries: ["widgets"], n: 3 };

@@ -3,7 +3,7 @@
 // The call's one deadline is SEARCH_MS, and a provider whose search the deadline ends says so, never its own bound.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import * as search from "../dist/search.js";
 
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);

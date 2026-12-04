@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { cutAt, withoutUserinfo } from "../dist/page.js";
 import { decideWeb, PUBLIC, TASK } from "./fixtures/decide-runs.mjs";
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";

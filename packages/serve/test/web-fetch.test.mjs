@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PARALLEL_EXTRACT_USD, Pages } from "@parcha/agentrun-web";
+import { PARALLEL_EXTRACT_USD, Pages } from "@parcha/agentrun-web/server";
 import { fetchFor } from "../dist/web-fetch.js";
 import { parallelExtract, webFetch } from "./fixtures/serve-web.mjs";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -17,8 +17,8 @@ import { TOOLS } from "../dist/tools.js";
 import { follow, paidBookings, scratch, serve, toolLedger, withEnv } from "./support.mjs";
 import { TOOL_VALUE } from "../dist/result.js";
 
-const pages = { ...(await import("@parcha/agentrun-web")), ...(await import("../dist/web-run.js")) };
-const web = { ...(await import("@parcha/agentrun-web")), ...(await import("../dist/web-fetch.js")) };
+const pages = { ...(await import("@parcha/agentrun-web")), ...(await import("@parcha/agentrun-web/server")), ...(await import("../dist/web-run.js")) };
+const web = { ...(await import("@parcha/agentrun-web")), ...(await import("@parcha/agentrun-web/server")), ...(await import("../dist/web-fetch.js")) };
 
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
 const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname;

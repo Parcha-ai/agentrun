@@ -12,7 +12,8 @@
 // Its price and search fee are the session proxy's to book: the pi runner's policy (runner/adapters/pi.ts) holds its input at its
 // context plus HOSTED_SEARCH_ALLOWANCE_TOKENS and its fee at the searches the body allows.
 import type { AssistantMessage, Context, Models } from "@earendil-works/pi-ai";
-import { ANSWER_MAX, clip, type Hit, type Limit, type Search, type Searched, snippetOf, TITLE_CAP } from "@parcha/agentrun-web";
+import type { Hit, Limit, Search, Searched } from "@parcha/agentrun-web";
+import { ANSWER_MAX, clip, snippetOf, TITLE_CAP } from "@parcha/agentrun-web/server";
 
 export const HOSTED_MAX_USES = 5;
 /** One search's results billed as input: about 25,000 tokens, a working estimate. */

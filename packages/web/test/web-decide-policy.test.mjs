@@ -5,8 +5,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
-import { createWeb, deciderFrom, searchText, siftSearch, webFetchText } from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
+import { createWeb } from "../dist/index.js";
+import { deciderFrom, searchText, siftSearch, webFetchText } from "../dist/server.js";
 import { A, B, decideSteps, decideWeb, LONG, pagesOf, PUBLIC, scoringProvider, SCORES, TASK } from "./fixtures/decide-runs.mjs";
 
 const golden = JSON.parse(readFileSync(new URL("./fixtures/decide-runs.golden.json", import.meta.url), "utf8"));
@@ -35,20 +36,20 @@ test("drop answers and writes for the model byte for byte as the step did before
 });
 
 test("every result's score is recorded in order by its URL, kept or dropped; a refused one with none", async () => {
-  const { receipt } = await decideWeb(DROP).search("widgets delaware", { n: 4, task: TASK });
+  const { receipt } = await decideWeb(DROP).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.deepEqual(receipt.classifier.scored, URLS.map((id, i) => ({ id, score: SCORES[`r${i + 1}`] })));
   assert.deepEqual(receipt.classifier.dropped.map((d) => d.id), [URLS[1], URLS[2]]);
-  const refused = await decideWeb(DROP, { r1: { type: "refusal" }, r2: 0.01 }).search("widgets delaware", { n: 2 });
+  const refused = await decideWeb(DROP, { r1: { type: "refusal" }, r2: 0.01 }).search({ objective: "widgets delaware" }, { n: 2 });
   assert.deepEqual(refused.receipt.classifier.scored, [{ id: URLS[0], score: null }, { id: URLS[1], score: 0.01 }]);
   assert.deepEqual(refused.answer.results.map((hit) => hit.url), [URLS[0]], "a refused result is kept unjudged");
 });
 
 test("a record of a step that scored nothing has no scores: skipped, or failed", async () => {
   const web = decideWeb();
-  for (const { receipt } of [await web.search("   ", { task: TASK }), await web.fetch(PUBLIC), await web.fetch("http://evil.example/")]) {
+  for (const { receipt } of [await web.search({ objective: "   " }, { task: TASK }), await web.fetch(PUBLIC), await web.fetch("http://evil.example/")]) {
     assert.deepEqual([receipt.classifier.ran, receipt.classifier.scored], [false, []]);
   }
-  const failed = await decideWeb({ decider: priced(broken) }).search("widgets delaware", { n: 4, task: TASK });
+  const failed = await decideWeb({ decider: priced(broken) }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.deepEqual([failed.receipt.classifier.ran, failed.receipt.classifier.scored], [false, []]);
 });
 
@@ -59,8 +60,8 @@ const ORDERED = "fake ordered 4 results by relevance, how likely each holds what
 const unlabelled = (hit) => { const { relevance, ...plain } = hit; return plain; };
 
 test("ranking keeps every result, most relevant first, each labelled with its score to two places; the record keeps the asked order", async () => {
-  const plain = await decideWeb({ decider: undefined }).search("widgets delaware", { n: 4 });
-  const { answer, receipt } = await decideWeb(RANKED, { ...SCORES, r1: 0.876 }).search("widgets delaware", { n: 4 });
+  const plain = await decideWeb({ decider: undefined }).search({ objective: "widgets delaware" }, { n: 4 });
+  const { answer, receipt } = await decideWeb(RANKED, { ...SCORES, r1: 0.876 }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.deepEqual(answer.results.map(unlabelled), [0, 3, 2, 1].map((i) => plain.answer.results[i]));
   assert.deepEqual(answer.results.map((hit) => hit.relevance), [0.88, 0.21, 0.2, 0.05]);
   assert.equal(answer.sift, ORDERED);
@@ -69,7 +70,7 @@ test("ranking keeps every result, most relevant first, each labelled with its sc
 });
 
 test("a labelled result as the model reads it: its relevance last in its JSON, in the search's text", async () => {
-  const { answer } = await decideWeb(RANKED).search("widgets delaware", { n: 4 });
+  const { answer } = await decideWeb(RANKED).search({ objective: "widgets delaware" }, { n: 4 });
   const [first] = answer.results;
   assert.equal(Object.keys(first).at(-1), "relevance");
   assert.ok(JSON.stringify(first).endsWith(`,"relevance":0.9}`));
@@ -77,24 +78,24 @@ test("a labelled result as the model reads it: its relevance last in its JSON, i
 });
 
 test("ties keep the provider's order, and a refused result goes last with no label", async () => {
-  const { answer } = await decideWeb(RANKED, { r1: { type: "refusal" }, r2: 0.4, r3: 0.6, r4: 0.4 }).search("widgets delaware", { n: 4 });
+  const { answer } = await decideWeb(RANKED, { r1: { type: "refusal" }, r2: 0.4, r3: 0.6, r4: 0.4 }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.deepEqual(answer.results.map((hit) => [hit.url, hit.relevance]), [[URLS[2], 0.6], [URLS[1], 0.4], [URLS[3], 0.4], [URLS[0], undefined]]);
   assert.equal(Object.hasOwn(answer.results[3], "relevance"), false);
 });
 
 test("when no result scores LOW_RELEVANCE or more, the line says nothing here looks relevant to the query", async () => {
   assert.equal(web.LOW_RELEVANCE, 0.3);
-  const low = await decideWeb(RANKED, { r1: 0.29, r2: 0.1, r3: { type: "refusal" }, r4: 0.05 }).search("widgets delaware", { n: 4 });
+  const low = await decideWeb(RANKED, { r1: 0.29, r2: 0.1, r3: { type: "refusal" }, r4: 0.05 }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.equal(low.answer.sift, `${ORDERED}; nothing here looks relevant to "widgets delaware"; consider rephrasing`);
-  const at = await decideWeb(RANKED, { r1: 0.3, r2: 0.1, r3: 0.1, r4: 0.05 }).search("widgets delaware", { n: 4 });
+  const at = await decideWeb(RANKED, { r1: 0.3, r2: 0.1, r3: 0.1, r4: 0.05 }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.equal(at.answer.sift, ORDERED, "one at LOW_RELEVANCE is enough");
-  const dropped = await decideWeb(DROP, { r1: 0.29, r2: 0.25, r3: 0.25, r4: 0.25 }).search("widgets delaware", { n: 4 });
+  const dropped = await decideWeb(DROP, { r1: 0.29, r2: 0.25, r3: 0.25, r4: 0.25 }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.equal(dropped.answer.sift, "fake kept 4 of 4 results", "drop never says it");
 });
 
 test("ranking that fails leaves the results as the provider gave them, unlabelled, and says so", async () => {
-  const plain = await decideWeb({ decider: undefined }).search("widgets delaware", { n: 4 });
-  const { answer } = await decideWeb({ ...RANKED, decider: priced(broken) }).search("widgets delaware", { n: 4 });
+  const plain = await decideWeb({ decider: undefined }).search({ objective: "widgets delaware" }, { n: 4 });
+  const { answer } = await decideWeb({ ...RANKED, decider: priced(broken) }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.deepEqual(answer, { ...plain.answer, sift: "not run (provider_error); these results are unsifted" });
 });
 
@@ -102,15 +103,15 @@ test("the decider is asked the same request ranking or dropping", async () => {
   const requests = [];
   for (const extra of [DROP, RANKED]) {
     const { asked, provider } = scoringProvider();
-    await decideWeb({ decider: priced(provider), ...extra }).search("widgets delaware", { n: 4, task: TASK });
+    await decideWeb({ decider: priced(provider), ...extra }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
     requests.push(asked.map(({ request }) => request));
   }
   assert.deepEqual(requests[1], requests[0]);
 });
 
 test("with neither rank nor drop given, a web and siftSearch rank and label: nothing is dropped", async () => {
-  const ranked = await decideWeb({ rank: {} }).search("widgets delaware", { n: 4 });
-  const unset = await decideWeb().search("widgets delaware", { n: 4 });
+  const ranked = await decideWeb({ rank: {} }).search({ objective: "widgets delaware" }, { n: 4 });
+  const unset = await decideWeb().search({ objective: "widgets delaware" }, { n: 4 });
   assert.equal(JSON.stringify(unset.answer), JSON.stringify(ranked.answer));
   assert.equal(unset.answer.sift, ORDERED);
   assert.deepEqual([unset.receipt.classifier.items, unset.receipt.classifier.dropped], [{ in: 4, kept: 4 }, []]);
@@ -130,7 +131,7 @@ test("a search too wide to fit is ranked before it is fitted: the fit leaves out
   };
   // The last result scores highest, the first lowest.
   const scores = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`r${i + 1}`, (i + 1) / 25]));
-  const { answer } = await decideWeb({ ...RANKED, send: { parallel: wide } }, scores).search("widgets", { n: 25 });
+  const { answer } = await decideWeb({ ...RANKED, send: { parallel: wide } }, scores).search({ objective: "widgets" }, { n: 25 });
   assert.ok(answer.omitted > 0);
   assert.equal(answer.results[0].url, "https://wide.example/25");
   assert.ok(!answer.results.some((hit) => hit.url === "https://wide.example/1"), "the least relevant is the one left out");
@@ -141,9 +142,9 @@ test("a search too wide to fit is ranked before it is fitted: the fit leaves out
 const PLAIN = { decider: undefined };
 
 test("a search's receipt keeps the text a web with no classifier gives the model, ranking or dropping", async () => {
-  const plain = await decideWeb(PLAIN).search("widgets delaware", { n: 4, task: TASK });
+  const plain = await decideWeb(PLAIN).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   for (const extra of [DROP, RANKED]) {
-    const { answer, receipt } = await decideWeb(extra).search("widgets delaware", { n: 4, task: TASK });
+    const { answer, receipt } = await decideWeb(extra).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
     assert.equal(receipt.unsifted, searchText(plain.answer), JSON.stringify(extra));
     assert.notEqual(receipt.unsifted, searchText(answer), "the model read something else");
   }
@@ -157,8 +158,8 @@ test("a search too wide to fit keeps the text of the fit with no step, not of wh
     return new Response(JSON.stringify({ search_id: "s", results, warnings: null, usage: [], session_id: "s" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const scores = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`r${i + 1}`, i % 2 ? 0.9 : 0.01]));
-  const plain = await decideWeb({ ...PLAIN, send: { parallel: wide } }).search("widgets", { n: 25 });
-  const { receipt } = await decideWeb({ send: { parallel: wide } }, scores).search("widgets", { n: 25 });
+  const plain = await decideWeb({ ...PLAIN, send: { parallel: wide } }).search({ objective: "widgets" }, { n: 25 });
+  const { receipt } = await decideWeb({ send: { parallel: wide } }, scores).search({ objective: "widgets" }, { n: 25 });
   assert.ok(plain.answer.omitted > 0);
   assert.equal(receipt.unsifted, searchText(plain.answer));
 });
@@ -184,8 +185,8 @@ test("every step of the fixed sequence, run, skipped or refused, keeps the text 
 test("the classifier's need is only what the call passed: a search's query, or its task when it gives one; a fetch's find", async () => {
   const { asked, provider } = scoringProvider();
   const w = decideWeb({ decider: priced(provider), bounds: { decideMs: 30_000 } });
-  await w.search("widgets delaware", { n: 4 });
-  await w.search("widgets delaware", { n: 4, task: TASK });
+  await w.search({ objective: "widgets delaware" }, { n: 4 });
+  await w.search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   await w.fetch(PUBLIC);
   await w.fetch(PUBLIC, { find: "the registry entry" });
   await w.fetch(PUBLIC, { find: "the registry entry", fallback: { offset: 100 } });

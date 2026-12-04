@@ -109,9 +109,9 @@ export type Destination = { id: ProviderId; access: "keyed" | "unkeyed" | "keyle
 export type Hold = { provider: ProviderId; tool: "search" | "fetch" | "key"; kind: Limit["kind"]; until: number };
 /** Each tool's providers, in the order it asks them. */
 export type Destinations = { search: Destination[]; fetch: Destination[] };
-/** What a search asks: `{objective, queries?, n?}`, or a query alone (a string, or the deprecated `{query}`), which is
- *  searched as the objective and the one query (searchArgs). */
-export type SearchInput = string | { objective?: string; queries?: readonly string[]; query?: string; n?: number };
+/** What a search asks: its `objective` (what the caller wants found out, in a sentence; a blank one asks nothing), a few
+ *  short keyword `queries` for it (none: the objective is searched as it is), and `n` results (searchArgs bounds each). */
+export type SearchInput = { objective: string; queries?: readonly string[]; n?: number };
 /** `search`'s answer carries `sift` only when a decider is given: what it did, for the model to read. `destinations`:
  *  where each tool goes now (Destinations), for a run's start line; never a key. */
 export type Web = {
@@ -371,8 +371,9 @@ export function createWeb(config: WebConfig): Web {
       const breakerOf = (name: string) => toolBreaker("search", name as ProviderId, ownOf(name), keyLimits === "web" ? keyBreakers(name) : ownOf(`${name} key`));
       const lines: Fee[] = [];
       const tries: Try[] = [];
-      const asked: Record<string, unknown> = typeof input === "string" ? { query: input } : { ...input };
-      const ask = searchArgs({ ...asked, n: asked.n ?? n });
+      // Only the objective, the queries and n are read: a string or a query alone is no objective.
+      const asked: Partial<SearchInput> = typeof input === "object" && input !== null ? input : {};
+      const ask = searchArgs({ objective: asked.objective, queries: asked.queries, n: asked.n ?? n });
       const order = config.order.search;
       const searchMs = bounds?.searchMs ?? config.bounds?.searchMs;
       // No provider is asked an empty objective.
@@ -384,7 +385,7 @@ export function createWeb(config: WebConfig): Web {
       const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(config.pay ?? unmetered, lines), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };
       const answer: Search & Sift = fitSearch(sifted.answer);
       const { classifier } = sifted;
-      const said = [asked.objective, asked.query].find((one): one is string => typeof one === "string") ?? "";
+      const said = typeof asked.objective === "string" ? asked.objective : "";
       // A copy: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
       const spent = [...lines];
       // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
