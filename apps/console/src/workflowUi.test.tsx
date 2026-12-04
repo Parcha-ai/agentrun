@@ -20,7 +20,7 @@ import manifest from "../package.json";
 // them: they import nothing of this console's, only the DSL's sources and a few npm packages, and they ask nothing of a
 // server themselves; every request goes through a function the host passes them.
 
-const sources = import.meta.glob("./workflow-ui/**/*.{ts,tsx,mts,cts,js,jsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+const sources = import.meta.glob("./workflow-ui/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}", { query: "?raw", import: "default", eager: true, exhaustive: true }) as Record<string, string>;
 const files = Object.entries(sources).map(([path, text]) => ({ path: path.slice("./workflow-ui/".length), text }));
 
 /** A source as the TypeScript compiler reads it, so a comment, a string or a view's text is never taken for code. */
@@ -28,17 +28,19 @@ const parse = ({ path, text }: { path: string; text: string }) =>
   ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, /\.[jt]sx$/.test(path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
 const walk = (node: ts.Node, visit: (node: ts.Node) => void): void => { visit(node); ts.forEachChild(node, (child) => walk(child, visit)); };
 
-/** Every module a file names: `import … from`, `export … from`, a side-effect `import "…"`, and `import("…")`. An
- *  `import()` of anything but a literal names no module this test can check, so it counts as one from outside. */
+/** Every module a file names: `import … from`, `export … from`, a side-effect `import "…"`, `import("…")` (a value's
+ *  or a type's, `import("…").T`), `import x = require("…")` and `require("…")`. An `import()` or `require()` of anything
+ *  but a literal names no module this test can check, so it counts as one from outside. */
 const importsOf = (found: { path: string; text: string }[]) =>
   found.flatMap((source) => {
     const specs: string[] = [];
     walk(parse(source), (node) => {
       if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) specs.push(node.moduleSpecifier.text);
-      else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
         const [spec] = node.arguments;
         specs.push(spec && ts.isStringLiteralLike(spec) ? spec.text : "import() of a computed name");
-      }
+      } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) specs.push(node.argument.literal.text);
+      else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) specs.push(node.moduleReference.expression.text);
     });
     return specs.map((spec) => ({ path: source.path, spec }));
   });
@@ -87,7 +89,7 @@ describe("the workflow views' folder", () => {
     expect(files.length).toBeGreaterThan(0);
     expect(outsideOf(imports)).toEqual([]);
   });
-  it("finds every form of import from outside it, a side-effect import among them", () => {
+  it("finds every form of import from outside it: a side-effect import, a type's import(), a require", () => {
     // Each line joined from parts, so that a scan of this test file's own imports (the image build's, in
     // packages/serve/test/docker-context.test.mjs) never reads them as imports of its own.
     const line = (...parts: string[]) => parts.join("");
@@ -98,10 +100,13 @@ describe("the workflow views' folder", () => {
       line("const c = import(", '"@/lib/c"', ");"),
       line("import ", '"./inside.css"', ";"),
       line("const d = import(", "url", ");"),
+      line("export type U = import(", '"@/lib/v2"', ").RunUsage;"),
+      line("import x = require(", '"@/lib/x"', ");"),
+      line("const y = require(", '"@/lib/y"', ");"),
       line("const e = ", '"import { x } from \'@/lib/e\'"', ";"),
     ].join("\n");
     const planted = [{ path: "ui/chip.tsx", text }];
-    expect(outsideOf(importsOf(planted))).toEqual(["ui/chip.tsx: @/lib/setup", "ui/chip.tsx: @/lib/a", "ui/chip.tsx: ../../lib/b", "ui/chip.tsx: @/lib/c", "ui/chip.tsx: import() of a computed name"]);
+    expect(outsideOf(importsOf(planted))).toEqual(["ui/chip.tsx: @/lib/setup", "ui/chip.tsx: @/lib/a", "ui/chip.tsx: ../../lib/b", "ui/chip.tsx: @/lib/c", "ui/chip.tsx: import() of a computed name", "ui/chip.tsx: @/lib/v2", "ui/chip.tsx: @/lib/x", "ui/chip.tsx: @/lib/y"]);
   });
   it("lets through what it may import: the DSL's sources, its npm packages and its own files", () => {
     const line = (...parts: string[]) => parts.join("");
