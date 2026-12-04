@@ -3141,7 +3141,7 @@ export const COMMANDS = [
           "high"
         ],
         "required": false,
-        "description": "How hard a run's model thinks: its thinking level, and nothing more. It adds nothing to the agent's prompt; how the agent works is its instructions' to say. A run started with none thinks at its agent revision's own thinking level, else the host's default."
+        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note."
       },
       {
         "name": "max_cost_usd",
@@ -3870,7 +3870,7 @@ export const COMMANDS = [
           "high"
         ],
         "required": false,
-        "description": "How hard a run's model thinks: its thinking level, and nothing more. It adds nothing to the agent's prompt; how the agent works is its instructions' to say. A run started with none thinks at its agent revision's own thinking level, else the host's default."
+        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note."
       },
       {
         "name": "max_cost_usd",
