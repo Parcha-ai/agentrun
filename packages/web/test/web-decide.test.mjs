@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { PaidRefused } from "../dist/index.js";
-import { deciderFrom, judgeRequest, passagesOf, QUESTIONS_PER_REQUEST, REQUESTS_AT_ONCE, searchText, settledCharge, siftRequest, siftSearch, STATE_BUDGET_BYTES, TEXT_CAP, THRESHOLD, webFetchText } from "../dist/server.js";
+import { PaidRefused, searchText, webFetchText } from "../dist/index.js";
+import { deciderFrom, judgeRequest, passagesOf, QUESTIONS_PER_REQUEST, REQUESTS_AT_ONCE, settledCharge, siftRequest, siftSearch, STATE_BUDGET_BYTES, TEXT_CAP, THRESHOLD } from "../dist/server.js";
 import fakeParallel from "./fixtures/faux-parallel.mjs";
 import { fakeWeb, PUBLIC } from "./fixtures/web-runs.mjs";
 

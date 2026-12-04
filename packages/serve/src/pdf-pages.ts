@@ -172,14 +172,30 @@ export async function readCapped(file: string, limit: number): Promise<Uint8Arra
   }
 }
 
+/** `bytes` written into the run's folder at `rel` where nothing is there yet (writeNew; write on a Workspace without it).
+ *  A path the run's folder already holds something at (a folder, a file the run wrote since it was read) is left as it
+ *  is: the decision still has its image, and only the copy is not made. A disk that fails (UNAVAILABLE, TIMEOUT) fails
+ *  the load, as a read from it does. */
+async function keptAt(work: Workspace, rel: string, bytes: Uint8Array): Promise<void> {
+  try {
+    if (work.writeNew) await work.writeNew(rel, bytes);
+    else await work.write(rel, bytes);
+  } catch (error) {
+    if (!isWorkspaceError(error) || error.code === "UNAVAILABLE" || error.code === "TIMEOUT") throw error;
+  }
+}
+
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const MAX_IMAGE_BYTES = 16 << 20;
 
 /** A decision node's image by its ref, a relative path found as pdf_pages finds a document, in the other order: the run's
  *  work directory first (a page pdf_pages drew, a file under inputs/), read through the run's Workspace (the run's process
  *  still hands its folder's path), then the server's documents directory (`documents`, --documents), read-only, links
- *  resolved and never outside it (confined). Neither root is left by a `..` or a link. */
-export const imageLoader = (given: Workspace | string, documents?: string) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
+ *  resolved and never outside it (confined). Neither root is left by a `..` or a link.
+ *  `keep`: an image read from the documents directory is also kept in the run's work directory at its ref, so the run's
+ *  files hold every image a decision saw: a run's graph links each by its ref as one of the run's files (graph-view.ts),
+ *  which GET /runs/{id}/files serves from the run's folder alone. It never replaces what the run's folder holds there. */
+export const imageLoader = (given: Workspace | string, documents?: string, options: { keep?: boolean } = {}) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
   const work = workspaceAt(given);
   const mime = IMAGE_TYPES[extname(String(ref)).toLowerCase()];
   if (!mime) throw new Error(`the image ${ref} is not a PNG, JPEG, WebP or GIF file`);
@@ -198,6 +214,7 @@ export const imageLoader = (given: Workspace | string, documents?: string) => as
   if (found !== undefined) {
     const read = await readCapped(found, MAX_IMAGE_BYTES + 1);
     if (read.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    if (options.keep && rel !== undefined) await keptAt(work, rel, read);
     return { bytes: read, mime };
   }
   if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory${documents ? " or the documents directory" : ""}`);

@@ -152,8 +152,15 @@ counterexample, never deleted.
 - The ship skill (`.agents/skills/ship/SKILL.md`) orchestrates that gate, native stacks and
   explicitly authorized delegated maintainer approval. Stack workers prepare only; the
   coordinator owns approval and queue submission.
-- This repository is public. Keep machine paths, internal hostnames, credentials and customer data
-  out of code, tests, commits and issues. `pnpm run export:source` rejects many of these.
+- This repository is public. Everything pushed is published: code, tests, fixtures, `changes/`
+  fragments, commit messages, branch names, issues, pull request titles and bodies, and review replies.
+  Keep out of all of them: machine paths, internal hostnames and credentials; anything from a hosted
+  deployment, such as run, agent, workspace, account or key IDs, agent, customer or person names,
+  prompts, tool answers, run files, versions in service, costs and usage; and links to internal
+  tools (chat, trackers, error monitoring, consoles). Describe a production failure as a
+  reproduction a reader can run from this repository, with made-up names. `pnpm run
+  export:source` rejects many of these in files; nothing checks commit messages or pull request
+  text, so reread them before every push and before opening a pull request.
 - Never publish from a local machine. Releases go through the reviewed workflow in
   [docs/releasing.md](docs/releasing.md).
 - Report vulnerabilities as described in [SECURITY.md](SECURITY.md), never in a public issue.

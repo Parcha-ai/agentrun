@@ -62,6 +62,13 @@ test("highlights with snippetChars set: Exa is asked for that many characters of
   assert.deepEqual(exa.got[0].body.contents, { highlights: { maxCharacters: 800 } });
 });
 
+test("text with snippetChars unset: Exa is asked for 3,000 characters of each result's text, in the search's price", async (t) => {
+  const { exa, w, fees } = await exaWeb(t, () => exaResults(EXA_HITS), { settings: { snippet: "text" } });
+  await w.search({ objective: "widgets" });
+  assert.deepEqual(exa.got[0].body, { query: "widgets", type: "auto", numResults: 10, contents: { text: { maxCharacters: 3_000 } } });
+  assert.deepEqual(fees.map((fee) => fee.usd), [0.007], "$0.007 an auto search, its text in that price");
+});
+
 test("a setting given as undefined keeps its default, for a search and a fetch: it is the same as unset", async (t) => {
   // MUTATION: settings spread over the defaults: an undefined pageLinks drops the page's links, an undefined type sends no
   // type, an undefined snippetChars or pageVerbosity sends none.

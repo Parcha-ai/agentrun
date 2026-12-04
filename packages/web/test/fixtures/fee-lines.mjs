@@ -3,8 +3,8 @@
 // booked, and what the model reads (the answer's text, or the error the call threw). fee-lines.golden.json holds what
 // each case gave when it was written; the tests hold every later build to it byte for byte.
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import { createWeb } from "../../dist/index.js";
-import { deciderFrom, searchText, webFetchText } from "../../dist/server.js";
+import { createWeb, searchText, webFetchText } from "../../dist/index.js";
+import { deciderFrom } from "../../dist/server.js";
 import { exaClient } from "../../dist/providers/exa.js";
 import { capOf } from "./fee-cap.mjs";
 import { decideWeb, LONG, pagesOf, scoringProvider, TASK } from "./decide-runs.mjs";
