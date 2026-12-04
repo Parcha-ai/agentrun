@@ -83,3 +83,12 @@ test("a message Slack sent again is not followed again: a duplicate, or the firi
   const duplicate = linkReading([{ ok: "duplicate" }]);
   assert.equal(await duplicate.link.send(message), undefined);
 });
+
+test("the run a taken message reached is read through a busy server; any other failure is thrown", async () => {
+  const busy = () => new Response(JSON.stringify({ error: { code: "busy", message: "Busy." } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "3600" } });
+  const { link, urls } = linkReading([busy, busy, { id: "run_1", created_at: "2026-12-04T00:00:00.000Z" }]);
+  assert.equal(await link.runCreatedAt("run_1"), Date.parse("2026-12-04T00:00:00.000Z"));
+  assert.equal(urls.at(-1), "https://agentrun.example/v2/runs/run_1");
+  const gone = linkReading([() => new Response(JSON.stringify({ error: { code: "not_found", message: "No such run." } }), { status: 404, headers: { "content-type": "application/json" } })]);
+  await assert.rejects(gone.link.runCreatedAt("run_1"), /404/);
+});

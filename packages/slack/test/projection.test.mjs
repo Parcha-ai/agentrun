@@ -37,6 +37,19 @@ test("tool calls are tasks: in progress at the call, complete or error at its re
   const q = new Projection();
   q.apply(page("working", [row("c2", 1, "tool_use", { tool_name: "read", tool_use_id: "call-2" })]));
   assert.deepEqual(q.apply(page("working", [row("c2", 1, "tool_use", { tool_name: "read", tool_use_id: "call-2", tool_status: "success" })])), [{ kind: "task", id: "call-2", title: "read", status: "complete" }]);
+  // A result with no status: the run closed the call without an outcome (it ended or was stopped mid-call). Not complete.
+  const r = new Projection();
+  r.apply(page("working", [row("c3", 1, "tool_use", { tool_name: "shell", tool_use_id: "call-3" })]));
+  assert.deepEqual(r.apply(page("working", [row("r3", 2, "tool_result", { tool_name: "shell", tool_use_id: "call-3", tool_status: null })])), [{ kind: "task", id: "call-3", title: "shell", status: "error" }]);
+});
+
+test("a row cut after it streamed whole (a long answer turned into a capped text block as the turn goes on) holds back nothing after it", () => {
+  const p = new Projection();
+  const whole = `Plan: ${"x".repeat(2_100)}`;
+  assert.deepEqual(p.apply(page("working", [text("a1", 1, whole, "final_answer")], { reset: true })), [{ kind: "text", text: whole }]);
+  // The turn goes on: the row is now a text block cut at 2,000 characters, and progress follows it.
+  assert.deepEqual(p.apply(page("working", [text("a1", 1, whole.slice(0, 2_000)), text("t2", 2, "Now checking")])), [{ kind: "text", text: "\n\nNow checking" }]);
+  assert.deepEqual(p.apply(page("working", [text("t2", 2, "Now checking the logs.")])), [{ kind: "text", text: " the logs." }]);
 });
 
 test("a wait closes the stretch; the reply's stretch streams anew; a follow-up after the end ends again", () => {

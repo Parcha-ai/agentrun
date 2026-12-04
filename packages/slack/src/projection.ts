@@ -64,6 +64,8 @@ export class Projection {
   #shownSeq = -1;
   /** The text this stretch has streamed (unescaped). */
   #streamed = "";
+  /** Each text row of this stretch, by id, as it was streamed. */
+  readonly #sent = new Map<string, string>();
   /** The tool calls shown, by id, with what was said of each. */
   readonly #tasks = new Map<string, "in_progress" | "complete" | "error">();
 
@@ -93,15 +95,28 @@ export class Projection {
       }
       const done = row.kind === "tool_result" || (row.kind === "tool_use" && row.tool_status !== null);
       if (done && this.#tasks.get(id) !== "complete" && this.#tasks.get(id) !== "error") {
-        const status = row.tool_status === "failed" ? "error" : "complete";
+        // A result with no status is a call the run closed without an outcome (it ended, or was stopped, mid-call): not
+        // done, so not complete. Slack's task list has no "interrupted", and error is the nearest.
+        const status = row.tool_status === "failed" || (row.kind === "tool_result" && row.tool_status === null) ? "error" : "complete";
         this.#tasks.set(id, status);
         actions.push({ kind: "task", id, title, status });
       }
     }
-    const text = rows.filter((row) => TEXT.has(row.kind) && row.text).map((row) => row.text!.trim()).filter(Boolean).join("\n\n");
-    if (text.length > this.#streamed.length && text.startsWith(this.#streamed)) {
-      actions.push({ kind: "text", text: text.slice(this.#streamed.length) });
+    // Each text row as streamed: one cut after it streamed whole (a long answer row turned into a capped text block when
+    // the turn goes on) counts as what was streamed, so the rows after it still stream.
+    const parts = rows
+      .filter((row) => TEXT.has(row.kind) && row.text)
+      .map((row) => {
+        const now = row.text!.trim();
+        const sent = this.#sent.get(row.id);
+        return { id: row.id, text: sent !== undefined && sent.startsWith(now) ? sent : now };
+      })
+      .filter((part) => part.text);
+    const text = parts.map((part) => part.text).join("\n\n");
+    if (text.startsWith(this.#streamed)) {
+      if (text.length > this.#streamed.length) actions.push({ kind: "text", text: text.slice(this.#streamed.length) });
       this.#streamed = text;
+      for (const part of parts) this.#sent.set(part.id, part.text);
     }
     if (rows.length === 0 || page.has_more) return actions;
     if (page.status === "input_required") {
@@ -120,6 +135,7 @@ export class Projection {
     this.#shownSeq = Math.max(this.#shownSeq, ...rows.map((row) => row.seq));
     for (const row of rows) this.#shown.add(row.id);
     this.#streamed = "";
+    this.#sent.clear();
   }
 }
 

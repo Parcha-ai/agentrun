@@ -135,4 +135,17 @@ export class AgentRunLink {
     }
     return current.run_id ? { runId: current.run_id, firing: current } : { firing: current };
   }
+
+  /** When run `runId` was made, read through an unreachable, late, busy or failing server on runOf's backoff (a message
+   *  AgentRun took has a run to show, so an outage is waited out until `signal` aborts); any other failure is thrown. */
+  async runCreatedAt(runId: string, signal?: AbortSignal): Promise<number> {
+    for (let tries = 0; ; tries++) {
+      try {
+        return Date.parse((await this.client.runs.get(runId, signal ? { signal } : undefined)).created_at);
+      } catch (error) {
+        if (signal?.aborted || !passing(error)) throw error;
+      }
+      await pause(Math.min(200 * 2 ** tries, 5_000), signal);
+    }
+  }
 }

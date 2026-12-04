@@ -151,8 +151,15 @@ export async function startBridge(config: Config, options: BridgeOptions = {}): 
     // what the message brings.
     let picked = false;
     if (!followers.knows(reached.runId)) {
-      const view = await link.client.runs.get(reached.runId);
-      picked = Date.parse(view.created_at) < since;
+      try {
+        picked = (await link.runCreatedAt(reached.runId, closing.signal)) < since;
+      } catch (error) {
+        if (closing.signal.aborted) return;
+        // The run took the message but cannot be read: said once, with the run's link, rather than left unanswered.
+        log(`${sent.conversation}: reading run ${reached.runId} failed: ${(error as Error).message}`);
+        await thread.post(`I lost track of that message (${slackSafe(oneLine((error as Error).message, 300))}). <${link.consoleUrl(reached.runId)}|Open it in the console>.`);
+        return;
+      }
     }
     followers.follow(reached.runId, thread, { since, picked });
   };
