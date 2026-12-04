@@ -120,6 +120,10 @@ test('an array with no items and a position with no type are offered to Codex in
     'a type list with no array': P({ type: ['string', 'null'] }),
   };
   for (const [name, schema] of Object.entries(carried)) assert.equal(codexOffered(schema), schema, `${name}: offered as it is, the host's own object`);
+  // A schema object with its own toJSON (a function no clone copies) is offered as it serializes, not refused at open.
+  const hooked = { type: 'object', properties: { list: { type: 'array' } }, toJSON() { return { type: this.type, properties: this.properties }; } };
+  assert.deepEqual(codexOffered(hooked), { type: 'object', properties: { list: { type: 'array', items: {} } } }, 'a schema with a toJSON of its own is offered in its JSON form');
+  assert.deepEqual(hooked.properties.list, { type: 'array' }, 'and the host object is left as it was');
   // The host's own object back means a caller that changes the answer changes the tool: stripDescribed copies it first.
   for (const [name, schema] of Object.entries(carried)) {
     const before = structuredClone(schema);

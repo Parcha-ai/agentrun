@@ -190,7 +190,8 @@ const TYPED_BY: readonly string[] = Object.freeze(["anyOf", "oneOf", "allOf", "$
  *  needs either. */
 export function codexOffered<T>(schema: T): T {
   if (!positions(schema).some(({ node }) => untyped(node) || itemless(node))) return schema;
-  const copy = structuredClone(schema);
+  // Its JSON form, which is what Codex is sent: a schema object may carry what no clone copies (its own toJSON).
+  const copy = JSON.parse(JSON.stringify(schema)) as T;
   for (const { node } of positions(copy)) {
     if (untyped(node)) node.type = [...ANY_TYPE];
     if (itemless(node)) node.items = {};
