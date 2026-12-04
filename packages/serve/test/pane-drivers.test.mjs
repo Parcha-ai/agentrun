@@ -11,7 +11,9 @@ test("each CLI a pane runs has a driver, and words for its refusals; a CLI no dr
     const driver = paneDriverOf(cli);
     assert.equal(driver.cli, cli);
     assert.equal(PANE_DRIVERS[cli], driver);
-    assert.ok(driver.home && driver.sessions && !driver.home.includes("/"));
+    assert.ok(driver.home && !driver.home.includes("/"));
+    // What it keeps across claims: files it only appends to (its threads), or files it rewrites, snapshotted (agy's).
+    assert.ok(Boolean(driver.sessions) !== Boolean(driver.state), `${cli} keeps its conversations one way`);
     assert.equal(typeof driver.model, "function");
     assert.equal(typeof driver.start, "function");
     assert.ok(PANE_CLI_WORDS[cli].command.startsWith("agentrun "));

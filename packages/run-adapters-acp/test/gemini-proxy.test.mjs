@@ -487,3 +487,22 @@ test("only a gateway's spent-budget refusal ends the run: another error answer g
   assert.equal(google.finalError, undefined);
   assert.equal(google.gatewayFields, undefined);
 });
+
+test("a pane's agy: tools kept from each of its MCP servers (the sandbox's and agentrun's), and its tool rater's models sent on the session's model", () => {
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    tools: [{ functionDeclarations: ['mcp_sandbox_read', 'mcp_agentrun_web_fetch', 'mcp_other_x', 'manage_task', 'read_resource', 'mcp_sandbox_bash'].map((name) => ({ name, parameters: { type: 'object' } })) }],
+  };
+  const out = applyGemini(body, { model: MODEL, tools: [], servers: { sandbox: ['read', 'bash'], agentrun: ['web_fetch'] } });
+  assert.deepEqual(out.tools[0].functionDeclarations.map((d) => d.name), ['mcp_sandbox_read', 'mcp_agentrun_web_fetch', 'mcp_sandbox_bash']);
+  // `tools` under `server` still counts beside `servers`.
+  const both = applyGemini(body, { model: MODEL, tools: ['web_fetch'], servers: { sandbox: ['read'] } });
+  assert.deepEqual(both.tools[0].functionDeclarations.map((d) => d.name), ['mcp_sandbox_read', 'mcp_agentrun_web_fetch']);
+
+  const rater = 'gemini-3.8-flash';
+  const routes = geminiRoutes(MODEL, [AGY_SIDE_MODEL, rater]).map((r) => `${r.path} -> ${r.upstreamPath ?? ''}`);
+  assert.ok(routes.includes(`/v1beta/models/${rater}:streamGenerateContent -> /v1beta/models/${MODEL}:streamGenerateContent`));
+  assert.ok(routes.includes(`/v1beta/models/${AGY_SIDE_MODEL}:generateContent -> /v1beta/models/${MODEL}:generateContent`));
+  assert.equal(geminiPolicy({ model: MODEL, tools: [], sideModels: [AGY_SIDE_MODEL, rater] }).routes.length, 6);
+  assert.equal(geminiPolicy({ model: MODEL, tools: [] }).routes.length, 4, 'the ACP session keeps its one side model');
+});

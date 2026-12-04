@@ -35,8 +35,8 @@ export type PtyPaneCommon = {
   readonly makeBox: () => Promise<CodexBox>;
   /** A private folder of this claim's: the bridge's token, the CLI's MCP config and the like. Removed at the stop. */
   readonly dir: string;
-  /** The run's model route. */
-  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch">;
+  /** The run's model route: what its proxy forwards to (its provider's wire is the CLI's policy's to know). */
+  readonly route: Pick<ModelRoute, "model" | "price" | "fetch"> & { readonly provider: Omit<ModelRoute["provider"], "api"> };
   readonly hooks: ModelProxyHooks;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };

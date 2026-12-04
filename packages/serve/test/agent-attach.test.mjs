@@ -109,11 +109,12 @@ test("a hand-over that is not a session's is refused before it is written", asyn
   await assert.rejects(putAgentAttach(store, KEY, claim, { cli: "codex", port: 1, token: token(), host: "a b" }), /host/);
 });
 
-test("the attach route names a run and a CLI a run attaches: Codex's, pi's and a Claude Code pane's, nothing else", () => {
+test("the attach route names a run and a CLI a run attaches: Codex's, pi's, a Claude Code pane's and an agy pane's, nothing else", () => {
   assert.deepEqual(attachRoute("/v2/runs/r1/attach/codex"), ["/v2/runs/r1/attach/codex", "r1", "codex"]);
   assert.deepEqual(attachRoute("/v2/runs/r1/attach/pi")?.slice(1), ["r1", "pi"]);
   assert.deepEqual(attachRoute("/v2/runs/r1/attach/claude-agent")?.slice(1), ["r1", "claude-agent"]);
-  for (const path of ["/v2/runs/r1/attach/claude", "/v2/runs/r1/attach/", "/v2/runs/r1/attach/pi/x", "/v2/runs/a/b/attach/pi", "/runs/r1/attach/pi"]) assert.equal(attachRoute(path), undefined, path);
+  assert.deepEqual(attachRoute("/v2/runs/r1/attach/agy")?.slice(1), ["r1", "agy"]);
+  for (const path of ["/v2/runs/r1/attach/claude", "/v2/runs/r1/attach/antigravity", "/v2/runs/r1/attach/", "/v2/runs/r1/attach/pi/x", "/v2/runs/a/b/attach/pi", "/runs/r1/attach/pi"]) assert.equal(attachRoute(path), undefined, path);
 });
 
 test("the server's proxy sends the session's token in place of the owner's bearer, drops Origin, and pipes both ways", async (t) => {

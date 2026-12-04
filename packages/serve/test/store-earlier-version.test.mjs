@@ -275,6 +275,33 @@ for (const missing of [["mcp_pin"], ["monid_pin"], ["mcp_pin", "monid_pin"], []]
   });
 }
 
+test("a store whose agent_attaches takes a Codex, a pi and a Claude Code pane's hand-over opens taking an agy pane's too, each row kept", async (t) => {
+  const dir = dataDir(t);
+  const first = await openSqliteStore({ dataDir: dir, role: "server" });
+  await first.agents.create({ id: "agent-pane", name: "agent-pane" }, { id: "rev-pane", kind: "agentic", body: { instructions: "Answer." } });
+  await first.runs.create({ id: "run-pane", agentId: "agent-pane", revisionId: "rev-pane" });
+  await first.close();
+  const file = join(dir, "store.sqlite");
+  const raw = new DatabaseSync(file);
+  try {
+    raw.exec("DROP TABLE agent_attaches");
+    raw.exec("CREATE TABLE agent_attaches (run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE, cli TEXT NOT NULL CHECK (cli IN ('codex', 'pi', 'claude-agent')), host TEXT, port INTEGER NOT NULL, sealed BLOB NOT NULL, at INTEGER NOT NULL, runner TEXT NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY (run_id, cli)) STRICT");
+    raw.prepare("INSERT INTO agent_attaches (run_id, cli, host, port, sealed, at, runner, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run("run-pane", "claude-agent", null, 4300, new Uint8Array([6, 7]), 9, "runner-a", 1);
+    assert.throws(() => raw.prepare("INSERT INTO agent_attaches (run_id, cli, port, sealed, at, runner, epoch) VALUES ('run-pane', 'agy', 1, x'00', 1, 'r', 1)").run(), /CHECK constraint failed/, "the earlier table refuses an agy hand-over");
+  } finally {
+    raw.close();
+  }
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  await store.close();
+  const check = new DatabaseSync(file);
+  try {
+    assert.deepEqual(check.prepare("SELECT run_id, cli, port, sealed FROM agent_attaches").all().map((row) => ({ ...row, sealed: [...row.sealed] })), [{ run_id: "run-pane", cli: "claude-agent", port: 4300, sealed: [6, 7] }], "the live Claude Code hand-over kept");
+    check.prepare("INSERT INTO agent_attaches (run_id, cli, port, sealed, at, runner, epoch) VALUES ('run-pane', 'agy', 1, x'00', 1, 'r', 1)").run();
+  } finally {
+    check.close();
+  }
+});
+
 test("a store whose agent_attaches takes a Codex and a pi pane's hand-over opens taking a Claude Code pane's too, each row kept", async (t) => {
   const dir = dataDir(t);
   const first = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -329,6 +356,7 @@ test("a store an earlier build of this version made, whose agent_attaches takes 
     assert.deepEqual(check.prepare("SELECT run_id, cli, host, port, sealed, at, runner, epoch FROM agent_attaches").all().map((row) => ({ ...row, sealed: [...row.sealed] })), [{ run_id: "run-pane", cli: "codex", host: null, port: 4100, sealed: [1, 2, 3], at: 7, runner: "runner-a", epoch: 1 }], "the live hand-over kept");
     check.prepare("INSERT INTO agent_attaches (run_id, cli, port, sealed, at, runner, epoch) VALUES ('run-pane', 'pi', 1, x'00', 1, 'r', 1)").run();
     check.prepare("INSERT INTO agent_attaches (run_id, cli, port, sealed, at, runner, epoch) VALUES ('run-pane', 'claude-agent', 1, x'00', 1, 'r', 1)").run();
+    check.prepare("INSERT INTO agent_attaches (run_id, cli, port, sealed, at, runner, epoch) VALUES ('run-pane', 'agy', 1, x'00', 1, 'r', 1)").run();
     assert.throws(() => check.prepare("INSERT INTO agent_attaches (run_id, cli, port, sealed, at, runner, epoch) VALUES ('run-pane', 'claude', 1, x'00', 1, 'r', 1)").run(), /CHECK constraint failed/, "a CLI no pane runs is still refused");
     assert.equal(check.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'agent_attaches_clis'").get().n, 0, "no table left beside it");
   } finally {
@@ -339,7 +367,7 @@ test("a store an earlier build of this version made, whose agent_attaches takes 
   await again.close();
   const last = new DatabaseSync(file, { readOnly: true });
   try {
-    assert.deepEqual(last.prepare("SELECT cli FROM agent_attaches ORDER BY cli").all().map((row) => row.cli), ["claude-agent", "codex", "pi"]);
+    assert.deepEqual(last.prepare("SELECT cli FROM agent_attaches ORDER BY cli").all().map((row) => row.cli), ["agy", "claude-agent", "codex", "pi"]);
   } finally {
     last.close();
   }

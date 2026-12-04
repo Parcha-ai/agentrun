@@ -2106,7 +2106,7 @@ export interface LiveViewers {
 }
 
 /** The agent CLIs whose own TUI may attach to a pane's live session (EXPERIMENTAL, agent-attach.ts). */
-export type AttachCli = "codex" | "pi" | "claude-agent";
+export type AttachCli = "codex" | "pi" | "claude-agent" | "agy";
 
 /** A pane's live agent session as the store keeps it: one row per (run, CLI), its token sealed
  *  (sealedAt.agentAttach), `host` where it answers on a runner on another host than the server (none: the server's own

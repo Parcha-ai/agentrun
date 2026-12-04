@@ -310,10 +310,10 @@ test("the learning rows' migration (0032) is breaking for runners: a schema migr
 
 // The ledger's re-record mark (0034) and the imported packages' workspace keys (0036) are breaking for runners; the
 // workspace columns (0033), the hooked firing column (0035), the agent sessions' hand-over table (0037), the agents' live
-// panes (0038) and the hand-over's check widened to a pi pane (0039) and a Claude Code pane (0040) are additive: the floor
-// this build's Postgres store holds is 0036, so a runner of any earlier build is refused, and drains before this build's
-// server starts, while a runner of the builds before 0037, 0038, 0039 and 0040 keeps running.
-test("the reopened-run ledger mark (0034) and the upload keys (0036) are breaking, the workspace columns (0033), the hooked firing column (0035), the attach hand-overs (0037), the live panes (0038), the pi hand-overs (0039) and the Claude Code hand-overs (0040) additive: this build's floor is 36", () => {
+// panes (0038) and the hand-over's check widened to a pi pane (0039), a Claude Code pane (0040) and an agy pane (0041) are
+// additive: the floor this build's Postgres store holds is 0036, so a runner of any earlier build is refused, and drains
+// before this build's server starts, while a runner of the builds before 0037, 0038, 0039, 0040 and 0041 keeps running.
+test("the reopened-run ledger mark (0034) and the upload keys (0036) are breaking, the workspace columns (0033), the hooked firing column (0035), the attach hand-overs (0037), the live panes (0038), the pi hand-overs (0039), the Claude Code hand-overs (0040) and the agy hand-overs (0041) additive: this build's floor is 36", () => {
   const all = migrationsIn();
   const byName = (name) => all.find((m) => m.name === name);
   assert.deepEqual([byName("workspace")?.version, byName("workspace")?.breaking], [33, false], "0033_workspace.sql, additive");
@@ -324,9 +324,10 @@ test("the reopened-run ledger mark (0034) and the upload keys (0036) are breakin
   assert.deepEqual([byName("agent_panes")?.version, byName("agent_panes")?.breaking], [38, false], "0038_agent_panes.sql, additive");
   assert.deepEqual([byName("agent_attaches_pi")?.version, byName("agent_attaches_pi")?.breaking], [39, false], "0039_agent_attaches_pi.sql, additive");
   assert.deepEqual([byName("agent_attaches_claude")?.version, byName("agent_attaches_claude")?.breaking], [40, false], "0040_agent_attaches_claude.sql, additive");
-  assert.deepEqual(all.slice(-6).map((m) => m.version), [35, 36, 37, 38, 39, 40], "0035, 0036, 0037, 0038, 0039, then 0040, in order");
+  assert.deepEqual([byName("agent_attaches_agy")?.version, byName("agent_attaches_agy")?.breaking], [41, false], "0041_agent_attaches_agy.sql, additive");
+  assert.deepEqual(all.slice(-7).map((m) => m.version), [35, 36, 37, 38, 39, 40, 41], "0035, 0036, 0037, 0038, 0039, 0040, then 0041, in order");
   const latest = Math.max(...all.map((m) => m.version));
-  assert.equal(latest, 40);
+  assert.equal(latest, 41);
   const state = { version: latest, runnerFloor: floorAt(latest) };
   assert.equal(state.runnerFloor, 36);
   assert.equal(runnerOn(state, 33), "refused", "a runner that knows the workspace columns only");
@@ -336,7 +337,8 @@ test("the reopened-run ledger mark (0034) and the upload keys (0036) are breakin
   assert.equal(runnerOn(state, 37), "opens", "a runner of the build before the live panes opens it");
   assert.equal(runnerOn(state, 38), "opens", "a runner of the build before the pi hand-overs opens it");
   assert.equal(runnerOn(state, 39), "opens", "a runner of the build before the Claude Code hand-overs opens it");
-  assert.equal(runnerOn(state, 40), "opens", "this build's runner opens it");
+  assert.equal(runnerOn(state, 40), "opens", "a runner of the build before the agy hand-overs opens it");
+  assert.equal(runnerOn(state, 41), "opens", "this build's runner opens it");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {
