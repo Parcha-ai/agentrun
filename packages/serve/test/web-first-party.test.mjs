@@ -110,6 +110,16 @@ for (const [name, given] of [["pi", PI], ["Codex", CODEX], ["Claude Agents", CLA
     assert.doesNotMatch(system, /web_search is|Use web_search/, "a denied tool is not the one to use");
   });
 
+  test(`${name}: with web on, an explicitly granted Google ranking endpoint (dataforseo serp/google-organic) is offered beside web_search`, { timeout: 120_000 }, async (t) => {
+    // Rank data by location is not what web_search returns, so the endpoint is not one web_search does the work of.
+    const pin = { "monid:exa/search": PIN["monid:exa/search"], "monid:dataforseo/serp/google-organic": PIN["monid:dataforseo/serp/google-organic"] };
+    const { spec } = await specFor(t, { ...given, body: { ...given.body, tools: ["read", "web_search", "web_fetch", "monid:exa/search", "monid:dataforseo/serp/google-organic"] }, monidPin: pin });
+    t.after(() => spec.release?.());
+    assert.deepEqual((spec.mcp?.tools.map((tool) => tool.name) ?? []).toSorted(), ["monid__dataforseo__serp__google-organic"], "the ranking endpoint stays; Exa's search does web_search's work");
+    assert.ok(toolNames(spec).includes("web_search"), `offers web_search beside it: ${JSON.stringify(toolNames(spec))}`);
+    assert.match(systemText(spec), /web_search and web_fetch are this platform's own web tools/);
+  });
+
   test(`${name}: with no web tool, every monid endpoint is offered and no web section is written`, { timeout: 120_000 }, async (t) => {
     const { spec } = await specFor(t, { ...given, body: { ...given.body, tools: ["read", "monid:exa/*", "monid:apollo/people"] }, monidPin: PIN });
     t.after(() => spec.release?.());

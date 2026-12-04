@@ -82,7 +82,7 @@ test("builtInWebWords: a monid endpoint MONID_WEB covers, granted beside the bui
   assert.equal(builtInWebWords("monid:dataforseo/*", ["web_search", "web_fetch"]), "monid:dataforseo/* grants dataforseo/onpage/content-parsing and dataforseo/serp/google-organic, which search the web or read its pages; web_search and web_fetch are built in, so the agent doesn't need them.");
   assert.equal(builtInWebWords("monid:exa/search", ["web_fetch", "monid:exa/search"]), undefined, "beside web_fetch alone a search is kept, so the save says nothing");
   assert.equal(builtInWebWords("monid:exa/answer", ["read", "monid:exa/answer"]), undefined, "neither built-in web tool granted");
-  for (const data of ["monid:apollo/people/match", "monid:apollo/news_articles/search", "monid:apollo/*", "monid:browseruse/agent/run", "monid:dataforseo/onpage/instant-pages"]) assert.equal(builtInWebWords(data, ["web_search", "web_fetch"]), undefined, data);
+  for (const data of ["monid:apollo/people/match", "monid:apollo/news_articles/search", "monid:apollo/*", "monid:browseruse/agent/run", "monid:dataforseo/onpage/instant-pages", "monid:dataforseo/serp/google-organic"]) assert.equal(builtInWebWords(data, ["web_search", "web_fetch"]), undefined, data);
 });
 
 test("tool-names.ts imports nothing, so the console bundles the grammar without the server", () => {
