@@ -3931,6 +3931,8 @@ export interface operations {
           cache_write: number;
         };
         unmetered_requests?: number;
+        stopped_requests?: number;
+        stopped_usd?: number;
         not_metered_calls?: number;
         resource?: "vcpu" | "memory" | "gpu" | "disk";
         gpu_type?: string | null;

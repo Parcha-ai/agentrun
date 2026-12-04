@@ -279,8 +279,12 @@ export interface ModelUsage {
   /** A request a crash cut off: it left, and no answer came back to this run. Its tokens are unknown (0 here) and its
    *  price is null; the provider may have billed it. */
   cut?: boolean;
-  /** A cut request its host held a figure for: booked at that hold (runner.ts CUT_AT_HOLD), the most it can have cost. */
+  /** A cut request its host held a figure for: booked at that hold (runner.ts CUT_AT_HOLD), the most it can have cost.
+   *  Also a request our side stopped part way and booked at its hold (runner.ts STOPPED_RULE, `atMost`). */
   atMostUsd?: number;
+  /** A request our side stopped part way, told with its end: the figure it was booked at by what streamed (runner.ts
+   *  STOPPED_RULE), its cost, an estimate below its hold. */
+  stoppedBookedUsd?: number;
   /** A paid step's hold given back unused (a workflow call node's, its effect never sent the paid request it held for):
    *  nothing was sent and nothing charged, at usd 0. Its record says so, so no reader takes it for a $0 charge or an
    *  unpriced one. */

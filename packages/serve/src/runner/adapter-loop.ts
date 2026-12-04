@@ -2746,8 +2746,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // it at $0, never cut.
               // One cut with no answer and booked at its hold (bookCut's CUT_AT_HOLD) is that figure, the most it can have
               // cost: its mark says so, and the usage row counts it there, never as a cost no one knows.
+              // So is one our side stopped part way: at its hold, so marked; booked at what streamed, that figure (`usd`), its
+              // cost, known.
               const atMost = typeof event.usage.atMostUsd === "number" && Number.isFinite(event.usage.atMostUsd) ? { atMostUsd: event.usage.atMostUsd } : {};
-              const data = unsent ? { unsent: true } : event.usage.free ? { free: true } : atMost;
+              const stopped = typeof event.usage.stoppedBookedUsd === "number" && Number.isFinite(event.usage.stoppedBookedUsd) ? { usd: event.usage.stoppedBookedUsd } : {};
+              const data = unsent ? { unsent: true } : event.usage.free ? { free: true } : { ...stopped, ...atMost };
               // Not written when the journal sealed under it (the run's end landed first): a settled run reads its unanswered
               // mark cut all the same.
               await on.commit((tx) => tx.appendEntry(conversation.id, { kind: REQUEST_ENDED, data: data as unknown as JsonValue }), context).catch(() => undefined);
