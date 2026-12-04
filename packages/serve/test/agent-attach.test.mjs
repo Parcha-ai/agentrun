@@ -225,6 +225,9 @@ async function standInAppServer(t, sessionToken) {
     // A thread it started has no rollout until a message is sent in it, so its resume is refused as app-server refuses one.
     if (message.method === "thread/start") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: `th-${(threads += 1)}`, environments: [{ environmentId: "box", cwd: "/workspace/app" }] } } }));
     else if (message.method === "thread/resume" && message.params.threadId === "th-full") ws.send(JSON.stringify({ id: message.id, result: { thread: { id: "th-full" } } }));
+    else if (message.method === "thread/turns/list" && message.params.threadId === "th-full") ws.send(JSON.stringify({ id: message.id, result: { data: [{ id: "turn-1" }], nextCursor: null, backwardsCursor: "b1" } }));
+    else if (message.method === "thread/turns/list" && /^th-\d+$/.test(message.params.threadId)) ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: `thread ${message.params.threadId} is not materialized yet; thread/turns/list is unavailable before first user message` } }));
+    else if (message.method === "thread/turns/list") ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: `thread not found: ${message.params.threadId}` } }));
     else if (message.method === "thread/resume") ws.send(JSON.stringify({ id: message.id, error: { code: -32600, message: /^th-\d+$/.test(message.params.threadId) ? `no rollout found for thread id ${message.params.threadId}` : `thread not found: ${message.params.threadId}` } }));
     else if (message.method === "thread/inject_items") ws.send(JSON.stringify({ id: message.id, result: {} }));
     else if (message.method === "model/list") ws.send(JSON.stringify({ id: message.id, result: { data: [{ id: "gpt-new", model: "gpt-new", isDefault: true, upgrade: null }, { id: "gpt-old", model: "gpt-old", isDefault: false, upgrade: "gpt-new", upgradeInfo: { model: "gpt-new" }, availabilityNux: { message: "try it" } }], nextCursor: "c2" } }));
@@ -360,7 +363,7 @@ test("the session's front passes a close on, either way, with its code: app-serv
   assert.equal(app.closes[2][0], 1006, "a TUI gone without a close is dropped at app-server too, never closed for it");
 });
 
-test("the session's front answers the TUI's resume of a thread with no message yet, which app-server refuses, with a thread started as that one was", { timeout: 30_000 }, async (t) => {
+test("the session's front answers the TUI's resume of a thread with no message yet, which app-server refuses, with a thread started as that one was, and its turns with none", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
   const app = await standInAppServer(t, sessionToken);
   const logged = [];
@@ -389,6 +392,15 @@ test("the session's front answers the TUI's resume of a thread with no message y
   assert.deepEqual(back.got.find((m) => m.id === 9), { id: 9, result: { thread: { id: "th-full" } } }, "a resume app-server answers passes as it is");
   assert.deepEqual(back.got.find((m) => m.id === 10), { id: 10, error: { code: -32600, message: "thread not found: gone" } }, "any other refusal passes as it is");
   assert.equal(app.got.filter((m) => m.method === "thread/start").length, 3);
+
+  // Its turns, which the TUI lists right after: none, as for a thread with no message; any other answer as it is.
+  back.send({ id: 11, method: "thread/turns/list", params: { threadId: "th-2", limit: 5 } });
+  back.send({ id: 12, method: "thread/turns/list", params: { threadId: "th-full", limit: 5 } });
+  back.send({ id: 13, method: "thread/turns/list", params: { threadId: "gone", limit: 5 } });
+  await back.until(() => [11, 12, 13].every((id) => back.got.some((m) => m.id === id)));
+  assert.deepEqual(back.got.find((m) => m.id === 11), { id: 11, result: { data: [], nextCursor: null, backwardsCursor: null } });
+  assert.deepEqual(back.got.find((m) => m.id === 12), { id: 12, result: { data: [{ id: "turn-1" }], nextCursor: null, backwardsCursor: "b1" } });
+  assert.deepEqual(back.got.find((m) => m.id === 13), { id: 13, error: { code: -32600, message: "thread not found: gone" } });
 });
 
 test("the session's front lets app-server judge the token: a wrong one is refused as app-server refuses it, and nothing passes", { timeout: 30_000 }, async (t) => {
