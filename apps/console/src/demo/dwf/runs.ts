@@ -2,7 +2,7 @@
 // serve's route existed: a 20-document batch at any moment of its run, a KYB check with Parallel's citations, and a jury
 // of four decision models that disagree. Synthetic: the companies, documents, sources, costs and latencies are invented.
 import { workflowGraph } from "@dsl/graph";
-import type { Answer, Decision, Effect, NodeRun, Question, RunGraph, RunItem } from "@/lib/runGraph";
+import type { Answer, Decision, Effect, NodeRun, Question, RunGraph, RunItem } from "@/workflow-ui/lib/runGraph";
 import { certificate, COMPANIES, type Company } from "./pages";
 import { batchWorkflow, DOC_CHECKS, juryWorkflow, kybWorkflow } from "./workflows";
 

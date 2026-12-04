@@ -111,7 +111,7 @@ import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-che
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { type MonidFake, monidWhereHeld, withMonid } from "./monid-run.js";
+import { besideBuiltInWeb, builtInWebOn, type MonidFake, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
@@ -1170,7 +1170,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   gate.learn(workflows);
   // The run's monid endpoints (monid-run.ts), one host tool each from its revision's pin, on the claim's keys and beside
   // its MCP tools in the loop's one catalog seam; their answers pass the run's one redactor as the other non-hand tools'.
-  const monid = monidWhereHeld(revisionRow.monidPin ?? undefined, toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
+  // Less the endpoints the run's own web_search and web_fetch do the work of, where they are on (besideBuiltInWeb).
+  const webOn = builtInWebOn(granted, launch.plane, (tool) => gate.permissions.policy(tool));
+  const monid = monidWhereHeld(besideBuiltInWeb(revisionRow.monidPin ?? undefined, webOn), toolEnv, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, cut)) });
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch.plane, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
@@ -1195,7 +1197,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The folder is named by its absolute name in a computer (/workspace), whose shell's home is the computer's own: a local
   // folder's shell has the folder as its home, and its path, one per run, would split the prompt's cache across runs.
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
-  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, outputSchema: body.outputSchema, learned: seeded, guidance });
+  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, web: webOn, outputSchema: body.outputSchema, learned: seeded, guidance });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the

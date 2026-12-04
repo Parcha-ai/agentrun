@@ -754,6 +754,29 @@ test('while a pause waits for an effect in flight, new work waits at the seam an
   }
 });
 
+test('a pause waits for work a host holds for a running step, and is taken once it is released; a hold after the pause is taken is refused', async () => {
+  const workflow = doc([tool('lookup'), tool('second')]);
+  const store = memoryStore(); const driver = await open(store, workflow); const called = [];
+  const runEffect = driver.wrapEffect(async ({ node }) => { called.push(node.label); return { answered: node.label }; });
+  // A model node's request in flight, outside the driver's records: the pause asked now waits for it.
+  const release = driver.hold();
+  driver.stop({ action: 'pause', source: 'operator' });
+  const next = runEffect(params(workflow, step(0)));
+  const order = [];
+  next.then(() => order.push('lookup answered'), (error) => order.push(`lookup ${error.code}`));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  order.push(`stopped: ${driver.signal.aborted}`);
+  release();
+  release();
+  await next.catch(() => {});
+  order.push(`stopped: ${driver.signal.aborted}`);
+  assert.deepEqual(order, ['stopped: false', 'lookup FROZEN_PAUSED', 'stopped: true']);
+  assert.throws(() => driver.hold(), fault('FROZEN_PAUSED', 'Frozen run paused'));
+  await driver.close();
+  const journal = await operator(store, workflow);
+  assert.deepEqual([journal.state.status, journal.effects, called], ['paused', [], []]);
+});
+
 test('an escalation is one commit that names its own revision; every later open returns the same row and the same continuation', async () => {
   const workflow = doc([{ node: 'extract', label: 'read', instructions: 'Read it.', out: 'Any', as: 'record' }]);
   const row = { kind: 'gate', stage: 'review', summary: 'A person has to look.', state: { seen: 1 }, workflow_sha_used: 'sha-w', pin_sha256: 'sha-w', step_label: 'read', step_exec_id: null, cost_usd: 0.5, turns: 3, effect_calls: 1, evidence_dir: 'evidence' };

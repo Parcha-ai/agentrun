@@ -522,7 +522,7 @@ const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringi
 /**
  * What the daemon reports of itself, read back through it: hello, its credentials (no capability in any set,
  * no_new_privs, no groups, a seccomp filter), its network (its own loopback alone, from its /proc/self/net/dev), its
- * working directory and binary. Each read is bounded by timeoutMs and the caller's signal. `gate`: the network of a
+ * working directory and binary, the four sent together. Each read is bounded by timeoutMs and the caller's signal. `gate`: the network of a
  * computer just started, whatever it is, whose probe is the network gate too (isolation.ts readNetworkGate: no route
  * out, no resolver it can reach), its report the value's `probe`, so the first call never goes out before it passed.
  */
@@ -530,7 +530,15 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
-	const status = await connection.client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() });
+	// Every read is from inside, none tries an outside address: all four are sent together, and their answers are held to
+	// what was declared in this order, the first that failed answering for them all, as when they ran one by one.
+	const { client } = connection;
+	const [status, net, cwd, exe] = await Promise.all([
+		client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
+		gate !== undefined ? readNetworkGate(client, gate, timeoutMs, bounded()) : readOwnNetwork(client, timeoutMs, bounded()).then((read) => (read.ok ? ok({ drift: read.value, report: undefined }) : read)),
+		client.call("files.stat", { path: "/proc/self/cwd" }, { signal: bounded() }),
+		client.call("files.stat", { path: "/proc/self/exe" }, { signal: bounded() }),
+	]);
 	if (!status.ok) return fail(status.error.code === "aborted" && !signal?.aborted ? "timeout" : status.error.code, `reading the daemon's /proc/self/status: ${status.error.message}`);
 	const fields = new Map<string, string>();
 	for (const line of Buffer.from(status.value.data, "base64").toString("utf8").split("\n")) {
@@ -552,23 +560,15 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 		if (value === undefined || !/^0+$/.test(value)) found.push(`daemon ${set}: declared no capabilities, read back ${show(value)}`);
 	}
 	if (fields.get("Seccomp") !== "2") found.push(`daemon seccomp: declared 2 (the filter that refuses vsock and io_uring), read back ${show(fields.get("Seccomp"))}`);
-	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe).
-	let probe: ProbeReport | undefined;
-	if (gate !== undefined) {
-		const net = await readNetworkGate(connection.client, gate, timeoutMs, bounded());
-		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
-		found.push(...net.value.drift);
-		probe = net.value.report;
-	} else {
-		const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
-		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
-		found.push(...net.value);
-	}
-	for (const [path, want, what] of [
-		["/proc/self/cwd", WORK, "working directory"],
-		["/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
+	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe);
+	// with a gate, also no way out (readNetworkGate), its report the value's probe.
+	if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
+	found.push(...net.value.drift);
+	const probe = net.value.report;
+	for (const [stat, path, want, what] of [
+		[cwd, "/proc/self/cwd", WORK, "working directory"],
+		[exe, "/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
 	] as const) {
-		const stat = await connection.client.call("files.stat", { path }, { signal: bounded() });
 		if (!stat.ok) return fail(stat.error.code === "aborted" && !signal?.aborted ? "timeout" : stat.error.code, `reading the daemon's ${path}: ${stat.error.message}`);
 		if (stat.value.target !== want) found.push(`daemon ${what}: declared ${want}, read back ${show(stat.value.target)}`);
 	}
