@@ -25,6 +25,18 @@ test("a CLI that reads /proc runs in the jail only under tier A; under tier B al
   assert.deepEqual(ptyIsolation(host, proc), host, "the host's own none stands");
 });
 
+test("a CLI the jail can't hold at any tier (it listens on loopback) runs without it wherever the jail holds, saying why; the host's own none stands", () => {
+  const listens = { unjailed: "agy's language server listens on loopback, and the pane jail takes no listening socket" };
+  for (const tier of ["A", "B", "A+B"]) {
+    const none = ptyIsolation({ tier }, listens);
+    assert.equal(none.tier, "none");
+    assert.equal(none.why, `agy's language server listens on loopback, and the pane jail takes no listening socket; the jail here would give tier ${tier}`);
+  }
+  const host = { tier: "none", why: "gate: no Landlock" };
+  assert.deepEqual(ptyIsolation(host, listens), host);
+  assert.deepEqual(ptyIsolation({ tier: "A" }, { ...listens, proc: "reads /proc" }).tier, "none", "unjailed wins over proc");
+});
+
 test("its reach: its reads, /proc only under tier A, its writes and the private folder, the session's ports and its own", () => {
   const withProc = { ...jailed, proc: "reads /proc" };
   assert.deepEqual(ptyReach(withProc, { tier: "A" }, own), { read: ["/opt/claude", "/usr/lib", "/proc"], write: ["/h", "/w", "/private"], connect: [41000, 41001, 41002, 41003] });
