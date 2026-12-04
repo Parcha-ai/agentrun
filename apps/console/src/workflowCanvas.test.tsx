@@ -218,6 +218,17 @@ describe("the canvas: inserting from the palette", () => {
     await press(buttonWith("code"));
     expect(texts).toEqual([json(insert(doc, "", "root", 0, placeholderNode(doc, "code")).doc)]);
   });
+  it("holds back every kind, saying why, when the text is JSON but not a workflow object", async () => {
+    const { texts } = await mount("[]");
+    await press(buttonWith("Add the first node"));
+    const kinds = [...box.querySelectorAll<HTMLButtonElement>("[aria-label='Node kinds'] button")];
+    expect(kinds.length).toBeGreaterThan(0);
+    for (const kind of kinds) {
+      expect(kind.disabled, kind.textContent ?? "").toBe(true);
+      expect(kind.title).toMatch(/not a workflow object/);
+    }
+    expect(texts).toEqual([]);
+  });
 });
 
 describe("the canvas: the node menu", () => {
