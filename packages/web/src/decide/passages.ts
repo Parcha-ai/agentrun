@@ -11,8 +11,7 @@ function paragraphEnds(text: string): number[] {
   return ends;
 }
 
-/** The pieces of [start, end), none over `size`: cut after the last whitespace within `size`, else at `size` itself,
- *  one short where that would split a surrogate pair. */
+/** [start, end) cut into pieces of at most `size`, on whitespace where it can, never splitting a surrogate pair. */
 function cut(text: string, start: number, end: number, size: number): number[] {
   const ends: number[] = [];
   for (let at = start; end - at > size; ) {
@@ -43,9 +42,7 @@ function packed(text: string, size: number): [number, number][] {
   return spans;
 }
 
-/** `text` as contiguous [start, end) spans that tile it: whole paragraphs packed to about PASSAGE_CHARS (more for a
- *  long text, so there are at most `most`, PASSAGES_MAX by default), a longer paragraph cut on whitespace, never a
- *  surrogate pair split. */
+/** `text` as spans that tile it: whole paragraphs packed to about PASSAGE_CHARS, at most `most` spans. */
 export function passagesOf(text: string, most: number = PASSAGES_MAX): [number, number][] {
   let size = Math.max(PASSAGE_CHARS, Math.ceil(text.length / most));
   let spans = packed(text, size);

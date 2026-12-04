@@ -185,7 +185,7 @@ export type DefinitionInput = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
   };
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -340,7 +340,7 @@ export type SecretMeta = {
 
 export type InputIssue = {
   field: string;
-  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
+  reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "built_in_web" | "not_granted" | "fallback_metadata";
   expected?: string;
   message: string;
   fix?: string;
@@ -614,6 +614,7 @@ export type Cost = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   unknown?: "booking_unread";
   tokens?: {
@@ -836,6 +837,7 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  cap_pricing?: "expected";
   raises?: "never";
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
@@ -858,7 +860,7 @@ export type Run = {
     mode: "runner";
   } | {
     mode: "sandbox";
-    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+    box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
   };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser";
@@ -1009,7 +1011,10 @@ export type RunCreateInline = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1089,6 +1094,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  revision?: string;
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1096,7 +1102,10 @@ export type RunCreate = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1167,6 +1176,7 @@ export type TimelinePage = {
     started_at: string | null;
     tool_use_id?: string;
     for_tool?: string;
+    execution_path?: string;
     input_tokens_max?: number;
   }>;
 };
@@ -1274,8 +1284,19 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  hosted?: boolean;
+  deployments?: boolean;
+  sign_in?: {
+    device: {
+      metadata: string;
+      scope: string;
+    };
+  };
   budgets: {
     limits: boolean;
+    ceiling?: boolean;
+    rates?: boolean;
+    cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
     allowances: boolean;
@@ -1303,7 +1324,7 @@ export type Capabilities = {
   places: {
     modes: Array<"runner" | "sandbox">;
     boxes: Array<{
-      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
       available: boolean;
       state: "ready" | "unavailable";
       reason?: string;
@@ -1315,7 +1336,7 @@ export type Capabilities = {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
     } | null;
     default_reason?: string;
     allow: Array<string>;
@@ -3824,6 +3845,35 @@ export type GetSuggestionResponse = {
   };
 };
 
+/** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
+export type GetTriggerConversationResponse = {
+  key: string;
+  state: "none" | "opening" | "open";
+  run_id: string | null;
+  last_at: string | null;
+};
+
+/** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
+export type GetTriggerFiringResponse = {
+  key: string;
+  by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+  nominal_at: string;
+  status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
+  at: string;
+  run_id: string | null;
+  reason: string | null;
+  error: {
+    code: string;
+    message: string;
+  } | null;
+  conversation?: string;
+  count?: number;
+  attempts?: number;
+  retry_at?: string;
+  start_by?: string;
+  catch_up?: true;
+};
+
 /** Whether run folders are on Archil disks (Mode 2), the settings, and whether its keys are saved (GET /workspace/archil). */
 export type GetWorkspaceArchilResponse = {
   on: boolean;
@@ -4251,6 +4301,7 @@ export type ReceiveHookComposioResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -4274,6 +4325,7 @@ export type ReceiveHookComposioResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -5524,6 +5576,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;
@@ -5544,6 +5597,7 @@ export type RaiseRunCapResponse = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   resumed: boolean;
   message_id?: string;
@@ -5674,6 +5728,8 @@ export type GetRunUsageResponse = {
       cache_write: number;
     };
     unmetered_requests?: number;
+    stopped_requests?: number;
+    stopped_usd?: number;
     not_metered_calls?: number;
     resource?: "vcpu" | "memory" | "gpu" | "disk";
     gpu_type?: string | null;
@@ -6699,7 +6755,7 @@ export type PutToolSettingsResponse = {
   [key: string]: unknown;
 };
 
-/** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+/** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
 export type CreateTriggerBody = {
   name?: string;
   enabled?: boolean;
@@ -6731,6 +6787,7 @@ export type CreateTriggerBody = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -6823,6 +6880,7 @@ export type CreateTriggerBody = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -6871,6 +6929,7 @@ export type CreateTriggerResponse = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -6963,6 +7022,7 @@ export type CreateTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7012,6 +7072,7 @@ export type CreateTriggerResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -7055,6 +7116,7 @@ export type FireTriggerResponse = {
     code: string;
     message: string;
   } | null;
+  conversation?: string;
   count?: number;
   attempts?: number;
   retry_at?: string;
@@ -7076,6 +7138,7 @@ export type ListTriggerFiringsResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -7117,6 +7180,7 @@ export type GetTriggerResponse = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -7209,6 +7273,7 @@ export type GetTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7258,6 +7323,7 @@ export type GetTriggerResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -7274,7 +7340,7 @@ export type GetTriggerResponse = {
   note?: string;
 };
 
-/** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+/** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
 export type ListTriggersResponse = {
   triggers: Array<{
     id: string;
@@ -7308,6 +7374,7 @@ export type ListTriggersResponse = {
           prefix: string;
         }>;
       }>;
+      conversation?: boolean;
     } | {
       kind: "github";
       accept: Array<{
@@ -7400,6 +7467,7 @@ export type ListTriggersResponse = {
           provider: string;
           usd: number;
         }>;
+        rates?: Record<string, number>;
       };
       effort?: Effort;
       max_cost_usd?: number;
@@ -7449,6 +7517,7 @@ export type ListTriggersResponse = {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -7482,6 +7551,7 @@ export type ReleaseTriggerFiringResponse = {
     code: string;
     message: string;
   } | null;
+  conversation?: string;
   count?: number;
   attempts?: number;
   retry_at?: string;
@@ -7527,6 +7597,7 @@ export type UpdateTriggerBody = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -7619,6 +7690,7 @@ export type UpdateTriggerBody = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7664,6 +7736,7 @@ export type UpdateTriggerResponse = {
         prefix: string;
       }>;
     }>;
+    conversation?: boolean;
   } | {
     kind: "github";
     accept: Array<{
@@ -7756,6 +7829,7 @@ export type UpdateTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7805,6 +7879,7 @@ export type UpdateTriggerResponse = {
       code: string;
       message: string;
     } | null;
+    conversation?: string;
     count?: number;
     attempts?: number;
     retry_at?: string;
@@ -8130,6 +8205,8 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getTriggerFiring: {"method":"GET","path":"/triggers/{trigger_id}/firings/{firing_id}","pathParams":["trigger_id","firing_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceArchil: {"method":"GET","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   gitHubCallback: {"method":"GET","path":"/integrations/github/callback","pathParams":[],"multiSegment":[],"query":["code","state"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   gitHubInstalled: {"method":"GET","path":"/integrations/github/installed","pathParams":[],"multiSegment":[],"query":["installation_id","setup_action","state"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
@@ -8465,6 +8542,10 @@ export function resources(call: Call) {
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
+      /** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
+      getTriggerConversation: (triggerId: string, key: string, options?: RequestOptions): Promise<GetTriggerConversationResponse> => call("getTriggerConversation", [triggerId, key], undefined, undefined, options),
+      /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
+      getTriggerFiring: (triggerId: string, firingId: string, options?: RequestOptions): Promise<GetTriggerFiringResponse> => call("getTriggerFiring", [triggerId, firingId], undefined, undefined, options),
       /** Whether run folders are on Archil disks (Mode 2), the settings, and whether its keys are saved (GET /workspace/archil). */
       getWorkspaceArchil: (options?: RequestOptions): Promise<GetWorkspaceArchilResponse> => call("getWorkspaceArchil", [], undefined, undefined, options),
       /** List a saved Composio server's toolkit's events, for a composio trigger (GET /settings/mcp-servers/{name}/composio/events). */
@@ -8695,7 +8776,7 @@ export function resources(call: Call) {
       save: (body: PutToolSettingsBody, options?: RequestOptions): Promise<PutToolSettingsResponse> => call("putToolSettings", [], body, undefined, options),
     },
     triggers: {
-      /** Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers). */
+      /** Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers). */
       create: (body: CreateTriggerBody, params?: CreateTriggerParams, options?: RequestOptions): Promise<CreateTriggerResponse> => call("createTrigger", [], body, params, options),
       /** Delete a trigger and its firings; the runs it started stay (DELETE /triggers/{trigger_id}). */
       delete: (triggerId: string, options?: RequestOptions): Promise<DeleteTriggerResponse | undefined> => call("deleteTrigger", [triggerId], undefined, undefined, options),
@@ -8705,7 +8786,7 @@ export function resources(call: Call) {
       firings: (triggerId: string, options?: RequestOptions): Promise<ListTriggerFiringsResponse> => call("listTriggerFirings", [triggerId], undefined, undefined, options),
       /** One trigger (GET /triggers/{trigger_id}). */
       get: (triggerId: string, options?: RequestOptions): Promise<GetTriggerResponse> => call("getTrigger", [triggerId], undefined, undefined, options),
-      /** The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers). */
+      /** The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers). */
       list: (options?: RequestOptions): Promise<ListTriggersResponse> => call("listTriggers", [], undefined, undefined, options),
       /** The launch hook's host releases a firing it took and will start no run for (POST /triggers/{trigger_id}/firings/{firing_id}/release). */
       releaseFiring: (triggerId: string, firingId: string, body: ReleaseTriggerFiringBody, options?: RequestOptions): Promise<ReleaseTriggerFiringResponse> => call("releaseTriggerFiring", [triggerId, firingId], body, undefined, options),

@@ -136,12 +136,18 @@ test("a start_run target for an agent with no current revision is invalid", asyn
   assert.match(issues[0].message, /has no current revision/);
 });
 
-test("a start_run target with no cap and no agent default is refused (every trigger run is capped)", async () => {
+test("a start_run target with no cap and no agent default is allowed: its runs start with no cap, as a run started directly does", async () => {
   const store = await freshStore();
   const t = triggerTargets(store, deps());
-  const issues = await t.targetIssues({ kind: "start_run", agent_id: "a1", input: { content: "hi" } });
-  assert.equal(issues[0].field, "target.max_cost_usd");
-  assert.match(issues[0].message, /Every run a trigger starts is capped/);
+  assert.deepEqual(await t.targetIssues({ kind: "start_run", agent_id: "a1", input: { content: "hi" } }), []);
+});
+
+test("start with no cap on the target and no agent default starts a run with no cap", async () => {
+  const store = await freshStore();
+  const t = triggerTargets(store, deps());
+  const { run_id } = await t.start({ kind: "start_run", agent_id: "a1", input: { content: "Go." } }, { content: "Go." }, { id: "t1", firing_key: "f-uncapped" }, from, undefined, false);
+  assert.equal((await store.runs.get(run_id)).state, "queued");
+  assert.equal(readLaunchBody((await store.runs.launch(run_id)).body).maxCostUsd, undefined);
 });
 
 test("a start_run target with the agent's default cap is allowed", async () => {

@@ -346,16 +346,27 @@ test("the runner floor (0037) is breaking for runners and changes no table: this
   const all = migrationsIn();
   const floor = all.find((m) => m.version === 37);
   assert.deepEqual([floor?.name, floor?.breaking], ["runner_floor", true], "0037_runner_floor.sql, -- runners: breaking");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [36, 37], "0036 then 0037, in order");
+  assert.deepEqual(all.slice(35, 37).map((m) => m.version), [36, 37], "0036 then 0037, in order");
   const statements = floor.sql.replace(/--.*$/gm, "").split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
   assert.deepEqual(statements, ["UPDATE store_meta SET schema_version = 37 WHERE singleton = 1"], "no statement but the version store_meta keeps, as every migration sets it");
-  const latest = Math.max(...all.map((m) => m.version));
-  assert.equal(latest, 37);
-  const state = { version: latest, runnerFloor: floorAt(latest) };
+  const state = { version: 37, runnerFloor: floorAt(37) };
   assert.equal(state.runnerFloor, 37);
   assert.equal(runnerOn(state, 36), "refused", "a runner of a build before the floor (every release through this one's predecessor)");
   assert.throws(() => refuseBelowFloor("agentrun", state, 36), (error) => error instanceof RunnerBelowFloor && error.floor === 37 && error.known === 36);
   assert.equal(runnerOn(state, 37), "opens", "this build's runner opens it");
+});
+
+test("the conversation opener column (0038) is additive: the floor at 38 stays 37, and this build's runner, and one that knows 37, open it", () => {
+  const all = migrationsIn();
+  const opener = all.find((m) => m.version === 38);
+  assert.deepEqual([opener?.name, opener?.breaking], ["trigger_conversation_opener", false], "0038_trigger_conversation_opener.sql, additive");
+  const latest = Math.max(...all.map((m) => m.version));
+  assert.equal(latest, 38);
+  const state = { version: latest, runnerFloor: floorAt(latest) };
+  assert.equal(state.runnerFloor, 37);
+  assert.equal(runnerOn(state, 36), "refused", "a runner of a build before the floor");
+  assert.equal(runnerOn(state, 37), "opens", "a runner that knows 37 opens it: it reads no conversation");
+  assert.equal(runnerOn(state, 38), "opens", "this build's runner opens it");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

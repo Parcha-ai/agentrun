@@ -58,6 +58,7 @@ const ALLOWED: { rule: string; file: string; has: string; why: string }[] = [
   { rule: "focus-removed", file: "workflow-ui/ui/field.tsx", has: "bareFieldClass", why: "The console's bare text class, for the workflow views' own field: a bare control sits in a box its caller draws." },
   { rule: "focus-removed", file: "components/ui/menu.tsx", has: "shadow-float outline-none", why: "An open menu holds the focus itself and shows it on the active item (data-[focus]:bg-accent)." },
   { rule: "focus-removed", file: "components/ui/picker.tsx", has: "shadow-float outline-none", why: "An open list holds the focus itself and shows it on the active option (data-[focus]:bg-accent)." },
+  { rule: "focus-removed", file: "workflow-ui/ui/picker.tsx", has: "shadow-float outline-none", why: "The workflow views' copy of the console's picker: its open list shows the focus on the active option, as the console's does." },
   { rule: "shadow", file: "lib/learningBill.ts", has: 'row.source === "shadow"', why: "An audit ledger row's source, the API's word for an audit's shadow run, not a class." },
   { rule: "shadow", file: "demo/world.ts", has: 'source: "shadow"', why: "An audit ledger row's source in demo mode's sample reads, the API's word for an audit's shadow run, not a class." },
   { rule: "shadow", file: "lib/learningTab.fixture.ts", has: 'source: "shadow"', why: "An audit ledger row's source in the tab's invented reads, the API's word for an audit's shadow run, not a class." },

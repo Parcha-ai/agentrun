@@ -23,6 +23,7 @@ import type { ProviderNote } from "./mount-archil.js";
 import { orThrow } from "./hosted/process.js";
 import type { Rest } from "./hosted/rest.js";
 import { s3Put } from "./hosted/s3-put.js";
+import { ROOT } from "./hosted/scripts.js";
 import { dateOf } from "./hosted/values.js";
 import { tarOf } from "./tar.js";
 
@@ -72,14 +73,18 @@ interface PushAccess {
 	organizationId: string;
 }
 
-/** The five lines of a build's Dockerfile: FROM the pinned base, the two files, their sha256 held, root's alone. */
+/**
+ * The five lines of a build's Dockerfile: FROM the pinned base, the two files, their sha256 held, root's alone. The RUN
+ * runs as the base's USER, which the image keeps: one that is not root makes them root's through passwordless sudo, as
+ * a create's install does (ROOT).
+ */
 export function bakeDockerfile(from: string, sha256: string, scriptSha256: string, entrypoint: string): string {
 	const daemon = `${DIR}/computerd`;
 	return [
 		`FROM ${from}`,
 		`COPY computerd ${daemon}`,
 		`COPY baked-start ${entrypoint}`,
-		`RUN printf '%s  %s\\n' ${sha256} ${daemon} ${scriptSha256} ${entrypoint} | sha256sum -c - && chown 0:0 ${DIR} ${daemon} ${entrypoint} && chmod 0755 ${DIR} ${daemon} ${entrypoint}`,
+		`RUN ${ROOT}; printf '%s  %s\\n' ${sha256} ${daemon} ${scriptSha256} ${entrypoint} | sha256sum -c - && $p chown 0:0 ${DIR} ${daemon} ${entrypoint} && $p chmod 0755 ${DIR} ${daemon} ${entrypoint}`,
 		`ENTRYPOINT ["sh", "${entrypoint}"]`,
 		"",
 	].join("\n");

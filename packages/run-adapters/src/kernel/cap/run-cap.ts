@@ -5,7 +5,7 @@
 // figures are the run's (main's holdPaid reads the whole run), and a claim taken again after a lost one rebuilds the
 // spend of both from the journal: a decision held and never answered counts at its hold, as any request.
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
-import { runBooking, type RunSessions } from "../../run-booking.js";
+import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
 import { type BeforeRequest, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
@@ -67,6 +67,18 @@ export interface RunCapOptions {
   /** Whether a provider's charges are billed off the run's model key (BeforeRequestOptions.offModelKey): left out of the
    *  key's spend and holds. Undefined: every charge counts against it. */
   offModelKey?(provider: string): boolean;
+  /** Whether a raise by its host grows the run's model key too (BeforeRequestOptions.keyGrows): a request the key cannot
+   *  hold then parks the run for room. Undefined: refused for good. */
+  keyGrows?(): boolean;
+  /** How the run's model requests are priced (BeforeRequestOptions.capPricing): "expected", the input expected read
+   *  from the cache at the cache-read rate. Absent: the worst case. */
+  readonly capPricing?: "expected";
+  /** On a run with rates (serve's `limits.rates`), the host's dollars one of a provider's dollars counts at, by the
+   *  provider a charge names (undefined: one naming none; BeforeRequestOptions.rateOf): the cap, its allowances and its
+   *  model key are the host's dollars. Its booking reads the run's records at their providers' rates (ratedSessions), and
+   *  each step is booked with its provider, so its rate is known. What is held and booked stays the providers' dollars.
+   *  Undefined: every figure is the provider's, as ever. */
+  rateOf?: RateOf;
   /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
    *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
   absorbs?(provider: string): boolean;
@@ -147,7 +159,7 @@ export function runCap(options: RunCapOptions): RunCap {
   // model it is admitted at (`deciding`) or, with no cap, by none. The run's reader may answer the run's model for any
   // id (a CLI session's one model), which would mark an uncapped decision the plan's or a free model's: $0 to the run
   // whatever its provider charged, or a known $0 for one whose charge was lost.
-  const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)) };
+  const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)), ...(options.capPricing ? { capPricing: options.capPricing } : {}), ...(options.rateOf ? { rateOf: options.rateOf } : {}) };
   const rule = beforeRequestOf({
     capUsd: options.capUsd,
     ...pricing,
@@ -158,10 +170,11 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.absorbs ? { absorbs: options.absorbs } : {}),
     ...(options.modelKeyUsd ? { modelKeyUsd: options.modelKeyUsd } : {}),
     ...(options.offModelKey ? { offModelKey: options.offModelKey } : {}),
+    ...(options.keyGrows ? { keyGrows: options.keyGrows } : {}),
   });
   /** Whether the run's charges are told apart by provider: on a run with allowances, with providers the host absorbs, or
    *  with providers billed off its model key (offModelKey), whose spend and holds the key's check leaves out by name. */
-  const charges = () => options.absorbs !== undefined || options.offModelKey !== undefined || (options.allowances?.()?.length ?? 0) > 0;
+  const charges = () => options.rateOf !== undefined || options.absorbs !== undefined || options.offModelKey !== undefined || (options.allowances?.()?.length ?? 0) > 0;
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
   // dollar rule; one within it goes to the rule, and its admission says it counts (`freeRequest`, written on its
@@ -172,7 +185,8 @@ export function runCap(options: RunCapOptions): RunCap {
   // freeModel refuses a plan model (its listing's price is no price), so `free` is false for every plan request, and the
   // plan mark is returned before the free one is looked at. One the rule refused stays refused.
   // With only absorbed providers told apart (no allowances), a model request names its provider only when absorbed.
-  const chargerOf = (by: string | undefined) => (by === undefined || (options.allowances?.()?.length ?? 0) > 0 || options.absorbs?.(by) ? by : undefined);
+  // On a run with rates, every request names its provider: its rate is read by it.
+  const chargerOf = (by: string | undefined) => (by === undefined || options.rateOf !== undefined || (options.allowances?.()?.length ?? 0) > 0 || options.absorbs?.(by) ? by : undefined);
   const limit = options.freeRequests;
   const own = options.maxRequests;
   const judge: BeforeRequest = async (request) => {
@@ -214,12 +228,14 @@ export function runCap(options: RunCapOptions): RunCap {
     if (figures.allowance) return { ...alone, figures };
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
-  const before = runBooking(options.sessions, options.judged ? async (request) => {
+  // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
+  const sessions = options.rateOf ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  const before = runBooking(sessions, options.judged ? async (request) => {
     const answer = await judge(request);
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey ? { charges } : {}), ...(options.allowances && options.servedBy ? { servedBy: options.servedBy } : {}) });
+  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   return {

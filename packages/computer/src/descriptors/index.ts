@@ -1,6 +1,7 @@
 // Every built-in provider's descriptor, in the order Settings shows them. Importing this loads descriptors (data) alone:
 // each provider module loads only when its descriptor's load() is called.
 import { AGENT37 } from "./agent37.js";
+import { ARCHIL } from "./archil.js";
 import { BOXD } from "./boxd.js";
 import { BROWSERBASE } from "./browserbase.js";
 import { CLOUDFLARE } from "./cloudflare.js";
@@ -24,9 +25,9 @@ import { SMOLCLOUD } from "./smolcloud.js";
 import { SPRITES } from "./sprites.js";
 import { VERCEL } from "./vercel.js";
 
-export const DESCRIPTORS = [DOCKER, DAYTONA, MODAL, E2B, AGENT37, MORPH, CLOUDFLARE, FLY, RENDER, ORGO, PHONE_HARNESS, BROWSERBASE, KERNEL, LOCAL, BOXD, SMOLCLOUD, GROUNDBOX, VERCEL, SPRITES, INSTABOX, NORTHFLANK, MARITIME, FREESTYLE] as const;
+export const DESCRIPTORS = [DOCKER, DAYTONA, MODAL, E2B, AGENT37, MORPH, CLOUDFLARE, FLY, RENDER, ORGO, PHONE_HARNESS, BROWSERBASE, KERNEL, LOCAL, BOXD, SMOLCLOUD, GROUNDBOX, VERCEL, SPRITES, INSTABOX, NORTHFLANK, MARITIME, FREESTYLE, ARCHIL] as const;
 
-export { AGENT37, BOXD, BROWSERBASE, CLOUDFLARE, DAYTONA, DOCKER, E2B, FLY, FREESTYLE, GROUNDBOX, INSTABOX, KERNEL, LOCAL, MARITIME, MODAL, MORPH, NORTHFLANK, ORGO, PHONE_HARNESS, RENDER, SMOLCLOUD, SPRITES, VERCEL };
+export { AGENT37, ARCHIL, BOXD, BROWSERBASE, CLOUDFLARE, DAYTONA, DOCKER, E2B, FLY, FREESTYLE, GROUNDBOX, INSTABOX, KERNEL, LOCAL, MARITIME, MODAL, MORPH, NORTHFLANK, ORGO, PHONE_HARNESS, RENDER, SMOLCLOUD, SPRITES, VERCEL };
 export { AGENT37_BASE_TEMPLATE } from "./agent37.js";
 export { BOXD_DEFAULT_IMAGE } from "./boxd.js";
 export { GROUNDBOX_OWN_IMAGE } from "./groundbox.js";

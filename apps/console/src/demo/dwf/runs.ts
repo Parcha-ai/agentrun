@@ -3,7 +3,8 @@
 // of four decision models that disagree. Synthetic: the companies, documents, sources, costs and latencies are invented.
 import { workflowGraph } from "@dsl/graph";
 import type { Answer, Decision, Effect, NodeRun, Question, RunGraph, RunItem } from "@/workflow-ui/lib/runGraph";
-import { certificate, COMPANIES, type Company } from "./pages";
+import type { ReadRunFile } from "@/workflow-ui/client";
+import { certificate, COMPANIES, type Company, dataUrlBytes } from "./pages";
 import { batchWorkflow, DOC_CHECKS, juryWorkflow, kybWorkflow } from "./workflows";
 
 const iso = (t0: string, ms: number) => new Date(Date.parse(t0) + ms).toISOString();
@@ -18,7 +19,13 @@ const pageText = (c: Company) => `STATE OF ${c.state.toUpperCase()}\nOFFICE OF T
 /** Every page image the fixtures name, by its run-relative ref: what GET /v2/runs/{id}/files/{ref} would return. */
 export const fixturePages: Record<string, string> = {};
 for (const [i, c] of COMPANIES.entries()) fixturePages[pageRef(c)] = certificate(c, { altered: i === 5, noSeal: i === 12, faint: i === 15 });
-export const fixtureFileUrl = (ref: string) => fixturePages[ref] ?? "";
+/** A run file's bytes as a host reads them for the workflow views: the fixtures' page by its ref. */
+export const fixtureFile: ReadRunFile = async (ref) => {
+  const page = fixturePages[ref];
+  if (!page) throw new Error(`There is no file ${ref} in this run.`);
+  const { type, bytes } = dataUrlBytes(page);
+  return new Blob([bytes], { type });
+};
 
 // ---- batch-20: map(pdf_pages -> Jev image judge -> grade) -> report -------------------------------------------------
 

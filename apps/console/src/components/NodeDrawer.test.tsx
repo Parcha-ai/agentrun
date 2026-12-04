@@ -2,10 +2,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { workflowGraph } from "@dsl/graph";
 import { NodeDrawer, ToolCard } from "@/workflow-ui/components/NodeDrawer";
-import type { Decision, Effect, RunGraph } from "@/workflow-ui/lib/runGraph";
+import type { Decision, Effect, RunGraph, Selection } from "@/workflow-ui/lib/runGraph";
 
 const effect = (over: Partial<Effect>): Effect => ({ node: "/root", executionPath: "/root", item: null, tool: "check", status: "done", input: {}, output: null, startedAt: "2026-11-01T00:00:00Z", endedAt: "2026-11-01T00:00:01Z", ...over });
-const html = (e: Effect) => renderToStaticMarkup(<ToolCard e={e} fileUrl={(r) => r} zoom={() => {}} />);
+/** These views draw no run file: a read is a failure of the test. */
+const unread = async (ref: string): Promise<Blob> => { throw new Error(`read ${ref}`); };
+const html = (e: Effect) => renderToStaticMarkup(<ToolCard e={e} readFile={unread} zoom={() => {}} />);
 
 describe("ToolCard", () => {
   it("shows a finished call's false, 0 or empty answer as its output, never as running", () => {
@@ -35,9 +37,52 @@ describe("NodeDrawer, a map item", () => {
       workflow, graph, decisions: [d], effects: [], totals: { cost_usd: 0.0001, decisions: 1, effects: 0, elapsed_ms: 2000 },
       nodes: { "/root": { status: "done", items: [{ index: 0, status: "done", executionPath: "/root/items/0" }] } },
     };
-    const h = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path: "/root", item: 0 }} onSelect={() => {}} onClose={() => {}} fileUrl={(r) => r} />);
+    const h = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path: "/root", item: 0 }} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
     expect(h).toContain("Which branch fits?");
     expect(h).toContain("Took &quot;no&quot;");
+  });
+});
+
+// A run held with work begun (paused, or parked at its cap: input_required, which the server serves with `paused`
+// false) still serves its begun nodes and items as working, with nothing in flight. The drawer draws them held, as the
+// graph does (runGraph isHeld, runMarks).
+describe("NodeDrawer, a held run's begun work", () => {
+  const workflow = { v: 2, name: "t", root: { node: "map", label: "each", itemsPath: "docs", as: "rows", body: { node: "route", label: "triage", provider: "jev", state: {}, instructions: "Which?",
+    branches: { ok: { criteria: "fine", body: { node: "code", label: "a", code: "(s) => s" } }, no: { criteria: "not", body: { node: "code", label: "b", code: "(s) => s" } } } } } };
+  const graph = workflowGraph(workflow);
+  /** The map and its first item begun, its route asked and not answered yet. */
+  const runOf = (status: string, paused: boolean): RunGraph => ({
+    run: { id: "r", agent: "a", revision: "1", status, paused, startedAt: "2026-11-01T00:00:00Z", endedAt: null },
+    workflow, graph, decisions: [], effects: [], totals: { cost_usd: 0, decisions: 0, effects: 0, elapsed_ms: 1000 },
+    nodes: { "/root": { status: "working", items: [{ index: 0, status: "working", executionPath: "/root/items/0" }] }, "/root/body": { status: "working" } },
+  });
+  const drawn = (g: RunGraph, selected: NonNullable<Selection>) => renderToStaticMarkup(<NodeDrawer data={g} selected={selected} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
+  const HELD = "Held: the run is paused or at its cap. A call already in flight still finishes; nothing new starts until it resumes.";
+  for (const [why, g] of [["parked at its cap", runOf("input_required", false)], ["paused", runOf("working", true)]] as const) {
+    it(`draws a run ${why}: its begun item, its map and its asked node held, never working, in flight or asking`, () => {
+      const item = drawn(g, { path: "/root", item: 0 });
+      expect(item).toContain(">held<");
+      expect(item).not.toContain(">working<");
+      expect(item).not.toContain("In flight");
+      expect(item).toContain(HELD);
+      const map = drawn(g, { path: "/root", item: null });
+      expect(map).toContain(">held<");
+      expect(map).toContain(">Held<");
+      expect(map).not.toMatch(/>working<|>Working</);
+      const asked = drawn(g, { path: "/root/body", item: null });
+      expect(asked).toContain(">held<");
+      expect(asked).not.toContain("Asking now");
+      expect(asked).toContain(HELD);
+    });
+  }
+  it("draws a running run's begun item working and in flight, its asked node asking", () => {
+    const g = runOf("working", false);
+    const item = drawn(g, { path: "/root", item: 0 });
+    expect(item).toContain(">working<");
+    expect(item).toContain("In flight");
+    expect(drawn(g, { path: "/root", item: null })).toContain(">Working<");
+    expect(drawn(g, { path: "/root/body", item: null })).toContain("Asking now");
+    for (const h of [item, drawn(g, { path: "/root/body", item: null })]) expect(h).not.toContain(HELD);
   });
 });
 
@@ -56,7 +101,7 @@ describe("NodeDrawer, a model node's model", () => {
     };
     const header = (path: string) => {
       const host = document.createElement("div");
-      host.innerHTML = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path, item: null }} onSelect={() => {}} onClose={() => {}} fileUrl={(r) => r} />);
+      host.innerHTML = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path, item: null }} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
       return host.querySelector("header p")?.textContent;
     };
     expect(header("/root/steps/0")).toBe("extract · fast · gpt-6-luna");
@@ -76,7 +121,7 @@ describe("NodeDrawer, an MCP call node", () => {
   });
   const drawer = (tool: string) => {
     const host = document.createElement("div");
-    host.innerHTML = renderToStaticMarkup(<NodeDrawer data={run(tool)} selected={{ path: "/root", item: null }} onSelect={() => {}} onClose={() => {}} fileUrl={(r) => r} />);
+    host.innerHTML = renderToStaticMarkup(<NodeDrawer data={run(tool)} selected={{ path: "/root", item: null }} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
     return host;
   };
   it("its header and its tool call read <tool> on <server>, each with an MCP mark, never the raw mcp: key", () => {
