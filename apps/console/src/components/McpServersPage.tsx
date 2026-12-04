@@ -415,6 +415,14 @@ function PrivateHosts({ v2 }: { v2: Client }) {
 /** A saved MCP server's name: at most this many characters (the server's MCP_SERVER_NAME). */
 const MAX_SERVER_NAME = 32;
 
+/** A Composio toolkit's slug as a server name a save takes (MCP_SERVER_NAME: a lowercase letter, then letters, digits and
+ *  dashes, 32 at most): a slug may hold `_`, start with a digit or run longer. Each run of other characters is one dash,
+ *  and what comes before its first letter is dropped; a slug with no letter is `composio`. */
+export function serverNameOf(slug: string): string {
+  const name = slug.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+/, "").slice(0, MAX_SERVER_NAME).replace(/-+$/, "");
+  return name || "composio";
+}
+
 /** `name` if no server of `servers` has it, else the first `<name>-<n>` none has (n from 2), `name` cut (and any dash it
  *  then ends on dropped) so the whole stays within MAX_SERVER_NAME. */
 export function freeName(name: string, servers: readonly Pick<McpServer, "name">[]): string {
@@ -426,6 +434,11 @@ export function freeName(name: string, servers: readonly Pick<McpServer, "name">
     if (!taken.has(free)) return free;
   }
 }
+
+/** Whether another of `connected` is under `c`'s toolkit, user and auth config: Composio's MCP address names the user
+ *  alone, so a server saved on either could call as the other. */
+const sharedAccount = (connected: readonly ComposioConnection[], c: ComposioConnection): boolean =>
+  connected.some((o) => o.account_id !== c.account_id && o.toolkit === c.toolkit && o.user_id === c.user_id && o.auth_config_id === c.auth_config_id);
 
 /** Settings → MCP servers → Add from Composio: Composio is an MCP server like any other. The key comes first: Continue
  *  reads what the key's project has connected already and the toolkits Composio offers. An account picked from the
@@ -487,27 +500,33 @@ function ComposioForm({ v2, add, taken, onClose, onSaved }: { v2: Client; add?: 
   // toolkit's, the first free one.
   const choose = (kit: string, as: ComposioConnection | null) => {
     setToolkit(kit); setAccount(as); setListed(null); setPicked([]); setQuery("");
-    if (!named.current && kit) setName(freeName(kit, taken ?? []));
+    if (!named.current && kit) setName(freeName(serverNameOf(kit), taken ?? []));
     if (!kit) return;
     void asking((signal) => v2.composioTools(key(), kit, signal), takeTools);
   };
   // The toolkit typed as its slug: its actions load on Load actions.
-  const loadTyped = () => { setListed(null); setPicked([]); setQuery(""); setAccount(null); if (!named.current && toolkit.trim()) setName(freeName(toolkit.trim().toLowerCase(), taken ?? [])); return asking((signal) => v2.composioTools(key(), toolkit.trim().toLowerCase(), signal), takeTools); };
+  const loadTyped = () => { setListed(null); setPicked([]); setQuery(""); setAccount(null); if (!named.current && toolkit.trim()) setName(freeName(serverNameOf(toolkit.trim()), taken ?? [])); return asking((signal) => v2.composioTools(key(), toolkit.trim().toLowerCase(), signal), takeTools); };
   // What Continue read is the key's: each edit of the key drops it, the account and the toolkit picked from it (a
   // template's, or one typed, stays).
   const keyChanged = () => { stale(); setListed(null); setProject(null); setAccount(null); setToolkit((now) => (typed || (add?.toolkit && now === add.toolkit) ? now : "")); };
   // Continue: the project's connected accounts and the toolkits, in one read. A template's toolkit loads its actions with
   // them, on its account when one is connected. A list that fails for another reason than the key leaves the slug to be
   // typed; a key Composio refuses says so, under the key.
+  // A template's actions that fail to load leave what Continue read in place (another app can still be picked) and say
+  // why under the key.
   const start = () => asking(async (signal) => {
     const read = await v2.composioToolkits(key(), signal).catch((e: unknown) => { if (!signal.aborted && !(e instanceof ClientError && e.fields?.some((f) => f.field === "api_key"))) setTyped(true); throw e; });
     const connected = read.connected ?? [];
     const kit = add?.toolkit;
-    const as = kit ? connected.find((c) => c.toolkit === kit) ?? null : null;
-    return { read: { toolkits: read.toolkits, connected }, as, tools: kit ? await v2.composioTools(key(), kit, signal) : null };
-  }, ({ read, as, tools }) => {
+    const as = kit ? connected.find((c) => c.toolkit === kit && !sharedAccount(connected, c)) ?? null : null;
+    let tools: ComposioTools | null = null;
+    let failed: unknown;
+    if (kit) try { tools = await v2.composioTools(key(), kit, signal); } catch (e) { if (signal.aborted) throw e; failed = e; }
+    return { read: { toolkits: read.toolkits, connected }, as, tools, failed };
+  }, ({ read, as, tools, failed }) => {
     setProject(read); setTyped(false);
     if (tools) { setAccount(as); takeTools(tools); }
+    if (failed !== undefined) setProblem(mcpProblem(failed));
   });
   const kitName = (slug: string) => project?.toolkits.find((k) => k.slug === slug)?.name ?? slug;
   const kitOptions: SearchPickerOption[] = (project?.toolkits ?? []).map((k) => ({ value: k.slug, label: `${k.name} · ${k.slug}` }));
@@ -551,13 +570,19 @@ function ComposioForm({ v2, add, taken, onClose, onSaved }: { v2: Client; add?: 
         <fieldset data-composio-connected="">
           <legend className="caps mb-2 text-small font-semibold">Connected in Composio</legend>
           {connected.length
-            ? <ul className="divide-y border">{connected.map((c) => (
-              <li key={c.account_id} className="px-3 py-2"><label className="flex items-start gap-2 text-body">
-                <input type="radio" name="composio-account" value={c.account_id} checked={account?.account_id === c.account_id} onChange={() => choose(c.toolkit, c)} className="mt-1 accent-primary" />
-                <span><span className="font-mono">{kitName(c.toolkit)}</span><span className="ml-2 font-mono text-small text-muted-foreground">{label(c)}</span>
-                  <span className="block text-small text-muted-foreground">Composio user {c.user_id}</span></span>
-              </label></li>
-            ))}</ul>
+            ? <ul className="divide-y border">{connected.map((c) => {
+              // Composio's address names the user, not the account: of two accounts under one user and auth config, a
+              // server could call as either, so neither is offered.
+              const shared = sharedAccount(connected, c);
+              return (
+                <li key={c.account_id} className="px-3 py-2"><label className={`flex items-start gap-2 text-body ${shared ? "text-muted-foreground" : ""}`}>
+                  <input type="radio" name="composio-account" value={c.account_id} checked={account?.account_id === c.account_id} disabled={shared} onChange={() => choose(c.toolkit, c)} className="mt-1 accent-primary" />
+                  <span><span className="font-mono">{kitName(c.toolkit)}</span><span className="ml-2 font-mono text-small text-muted-foreground">{label(c)}</span>
+                    <span className="block text-small text-muted-foreground">Composio user {c.user_id}</span>
+                    {shared && <span className="block text-small text-muted-foreground" data-composio-shared="">Another {kitName(c.toolkit)} account is connected under this user, and a server can't choose between them: connect each under its own user in Composio.</span>}</span>
+                </label></li>
+              );
+            })}</ul>
             : <p className="font-mono text-body text-muted-foreground">This Composio project has no app connected yet: pick one below, and connect your account on Composio's page once it is saved.</p>}
         </fieldset>
       )}
