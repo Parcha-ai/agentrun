@@ -1,11 +1,27 @@
 // The smoke's faux decision providers, one fetch for Jev, OpenRouter's System One and Parallel. Jev and OpenRouter go to
 // the engine's faux System One (@parcha/agentrun-decisions/testing/faux-system-one: stable hashed answers, multipart
 // images, a priced usage); Parallel answers here with a citation. Every call waits about AGENTRUN_SMOKE_DECISION_MS so a
-// pause can land mid-run, and files one line in AGENTRUN_SMOKE_DECISION_CALLS.
-import { appendFileSync } from "node:fs";
+// pause can land mid-run, and files one line in AGENTRUN_SMOKE_DECISION_CALLS. AGENTRUN_SMOKE_DECISION_HOLD holds chosen
+// calls in flight until a test lets them go (held, below).
+import { appendFileSync, existsSync } from "node:fs";
 import fauxSystemOne from "@parcha/agentrun-decisions/testing/faux-system-one";
 
+/** AGENTRUN_SMOKE_DECISION_HOLD names a file: while it exists, a call whose request mentions FAUX_HOLD waits, so a test
+ *  holds chosen decisions in flight and lets them go by deleting the file. A held call the run aborts stops waiting. */
+async function held(init) {
+  const hold = process.env.AGENTRUN_SMOKE_DECISION_HOLD;
+  if (!hold) return;
+  const raw = init.body;
+  const text = typeof raw === "string" ? raw : raw instanceof ArrayBuffer || ArrayBuffer.isView(raw) ? new TextDecoder().decode(raw) : raw instanceof FormData ? [...raw.values()].filter((v) => typeof v === "string").join("\n") : "";
+  if (!text.includes("FAUX_HOLD")) return;
+  while (existsSync(hold)) {
+    if (init.signal?.aborted) throw init.signal.reason ?? new DOMException("The call was aborted.", "AbortError");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 export default async function fakeDecisions(url, init = {}) {
+  await held(init);
   const at = new URL(String(url));
   if (!at.host.includes("parallel")) {
     process.env.AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS ??= process.env.AGENTRUN_SMOKE_DECISION_MS ?? "1500";
