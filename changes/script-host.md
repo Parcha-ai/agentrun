@@ -1,0 +1,9 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+`AGENTRUN_SCRIPT_JAIL=required` runs each codemode script, JavaScript or Python, in a child of the run's process that `agentrun-jail` starts confined (`AGENTRUN_SCRIPT_JAIL_PATH` names the binary; the image's `/usr/local/bin/agentrun-jail` by default). Off by default: unset or `off`, scripts run in the run's process as before; any other value runs no script and says why.
+- The child is the script host (`dist/runner/script-host.js`): Node with pi-codemode's QuickJS VM, through pi-codemode's remote seam, or Monty's WebAssembly build, and nothing else of the server. The jail lets it read Node, its libraries, the host's files and the engine's packages, found the way Node resolves them. It gets no environment, no network, no other process, a CPU limit 60 s past the script's deadline, and the jail's `--parent` set to the run's process.
+- The loop, the model's calls, the gate, the journal, the deadline and the kill stay in the run's process. The child says each tool call, print and image on a pipe of JSON lines, and the run's process answers each call as it answers an in-process script's: the same keys, records, refusals and reruns.
+- The child is untrusted. Each line is capped before it's read (24 MiB) and all it sends is capped (128 MiB). A line that isn't one a host sends stops it with the script failed in words: a JavaScript call that isn't the next id, two calls in one exchange, a Python call of a tool the script wasn't offered, an id that goes back, or a malformed image. A stop or the deadline kills its process group, once and only while it's unreaped.
+- After a script, one idle child of its language and jail waits for the next. A child that can't start, or ends before it's ready, makes the call answer that the runner can't jail scripts, with nothing run. A Python script where `@pydantic/monty` isn't installed answers the opt-in words, as in the process.

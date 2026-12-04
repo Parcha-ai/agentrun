@@ -2636,6 +2636,14 @@ them. None of them goes around the run's tool settings:
   `npm i @pydantic/monty@1.6.0` beside the server adds it; with npx, `npx -p @parcha/agentrun -p
   @pydantic/monty@1.6.0 agentrun`. It has builds for glibc Linux and macOS, x64 or arm64, and Windows x64, none for
   musl. An install without it runs JavaScript scripts, and a Python one answers that line, with nothing run.
+- `AGENTRUN_SCRIPT_JAIL=required` (Linux) runs every script, in either language, in a child of the run's process that
+  `agentrun-jail` starts confined (the image's `/usr/local/bin/agentrun-jail`; `AGENTRUN_SCRIPT_JAIL_PATH` names another).
+  The child has no environment, no network and no reach into another process. It reads only Node, the script host and
+  its engine, and it runs under no_new_privs and a seccomp filter. Only the engine moves: the loop, the model's calls,
+  the gate, the journal, the deadline and the kill stay in the run's process, which answers each tool call the script
+  makes. One idle child of the last script's language waits for the next. A runner whose jail can't start (no binary,
+  or a kernel without Landlock) answers that it can't jail scripts and runs none. Unset or `off` (the default) runs
+  scripts in the run's process, as before.
 
 A paid call made through `tools_call` or a script is held at its price before it is sent and settled once, as a direct
 call is, so the cap holds it. A run with a desktop or a phone has this same `codemode`, its computer's tools among

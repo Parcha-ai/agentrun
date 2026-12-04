@@ -1,0 +1,258 @@
+// A codemode script in a jailed child (runner/script-jail.ts, AGENTRUN_SCRIPT_JAIL=required). Against the real jail
+// (AGENTRUN_SCRIPT_JAIL_PATH, a built agentrun-jail: CI's runas job builds one), each language's script runs in a child
+// with no environment under no_new_privs and a seccomp filter, in a session of its own, which a stop kills, and an idle
+// child of its language takes the next script. Against a fake jail, a program that says what no script host says, the
+// run's process stops the child and fails the script in words, and makes no call it named. A runner that can't jail
+// scripts runs none.
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, afterEach, test } from "node:test";
+import { until } from "./runner-support.mjs";
+
+const { metaTools } = await import("../dist/runner/meta-tools.js");
+const { runPython } = await import("../dist/runner/codemode-python.js");
+const { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
+
+const REAL = process.env[SCRIPT_JAIL_PATH_ENV];
+const LINUX = process.platform === "linux";
+const realOnly = !LINUX ? "a jail is Linux's" : !REAL && `needs ${SCRIPT_JAIL_PATH_ENV}, a built agentrun-jail (CI's runas job sets it)`;
+const was = { mode: process.env[SCRIPT_JAIL_ENV], path: REAL };
+const dir = mkdtempSync(join(tmpdir(), "script-jail-test-"));
+
+/** Each test sets the setting it runs under; this puts back what the file started with. */
+afterEach(() => {
+  keepWarmChild(false);
+  keepWarmChild(true);
+  for (const [name, value] of [[SCRIPT_JAIL_ENV, was.mode], [SCRIPT_JAIL_PATH_ENV, was.path]]) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+after(() => {
+  keepWarmChild(false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const jailed = (binary) => {
+  process.env[SCRIPT_JAIL_ENV] = "required";
+  process.env[SCRIPT_JAIL_PATH_ENV] = binary;
+};
+
+const tool = (name) => ({ name, description: `${name}.`, inputSchema: { type: "object", properties: {} }, replay: "never", call: async () => ({ text: `${name} ran` }) });
+const TOOLS = [tool("read_file"), tool("send_email")];
+const codemode = () => metaTools({ tools: () => TOOLS, granted: async () => true, codemode: true, discovery: { search: false, call: false } })[0];
+
+/** Nested calls answered `<name> ran`, each kept by name; `during` runs inside each before it answers. */
+function nestedCalls(during = async () => {}) {
+  const calls = [];
+  return { calls, nested: { call: async (name) => (calls.push(name), await during(), { text: `${name} ran`, fresh: true }), memo: async (_key, value) => value } };
+}
+
+const js = (script, nested, signal = new AbortController().signal) => codemode().call({ script }, { signal, nested });
+const py = (script, nested, signal = new AbortController().signal) => codemode().call({ script, language: "python" }, { signal, nested });
+
+/** This process's children that are a script host of `language`, by pid. */
+function hosts(language) {
+  return readdirSync(`/proc/${process.pid}/task`)
+    .flatMap((task) => readFileSync(`/proc/${process.pid}/task/${task}/children`, "utf8").trim().split(/\s+/).filter(Boolean))
+    .filter((pid) => {
+      try {
+        const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+        return argv.some((arg) => arg.endsWith("/script-host.js")) && argv.includes(language);
+      } catch {
+        return false;
+      }
+    })
+    .map(Number);
+}
+
+/** What the kernel says of process `pid`: its no_new_privs and seccomp mode, its environment's names, its session. */
+function confinement(pid) {
+  const status = readFileSync(`/proc/${pid}/status`, "utf8");
+  const field = (name) => status.match(new RegExp(`^${name}:\\s*(\\S+)`, "m"))?.[1];
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ");
+  return {
+    noNewPrivs: field("NoNewPrivs"),
+    seccomp: field("Seccomp"),
+    env: readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("="))),
+    sessionLeader: Number(stat[3]) === pid,
+  };
+}
+
+/** Whether process `pid` runs (not a zombie). */
+function running(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[0] !== "Z";
+  } catch {
+    return false;
+  }
+}
+
+for (const [language, run, script] of [
+  ["javascript", js, 'await tools.read_file({});\nreturn "done";'],
+  ["python", py, 'await tools.read_file({})\nreturn "done"'],
+]) {
+  test(`a ${language} script runs in a jailed child: another process, with no environment, under no_new_privs and a seccomp filter, leading a session of its own`, { skip: realOnly, timeout: 60_000 }, async () => {
+    jailed(REAL);
+    const seen = [];
+    const { calls, nested } = nestedCalls(async () => seen.push(...hosts(language).map((pid) => ({ pid, ...confinement(pid) }))));
+    const answer = await run(script, nested);
+    assert.equal(answer.structured, "done", answer.text);
+    assert.deepEqual(calls, ["read_file"]);
+    assert.equal(seen.length, 1, `one ${language} host while the script ran: ${JSON.stringify(seen)}`);
+    assert.notEqual(seen[0].pid, process.pid);
+    assert.deepEqual({ ...seen[0], pid: undefined }, { pid: undefined, noNewPrivs: "1", seccomp: "2", env: [], sessionLeader: true });
+  });
+
+  test(`after a ${language} script, an idle child of its language waits, and the next script runs in it`, { skip: realOnly, timeout: 60_000 }, async () => {
+    jailed(REAL);
+    await run(script, nestedCalls().nested);
+    let idle;
+    await until(async () => (idle = hosts(language)).length === 1, "an idle child", 10_000);
+    const during = [];
+    const answer = await run(script, nestedCalls(async () => during.push(...hosts(language))).nested);
+    assert.equal(answer.structured, "done", answer.text);
+    assert.deepEqual(during, idle, "the second script ran in the idle child");
+  });
+}
+
+test("a stopped script's child is killed, its whole group with it", { skip: realOnly, timeout: 60_000 }, async () => {
+  jailed(REAL);
+  keepWarmChild(false);
+  const stop = new AbortController();
+  let pid;
+  const watching = (async () => {
+    await until(async () => (pid = hosts("javascript")[0]) !== undefined, "the script's child", 10_000);
+    setTimeout(() => stop.abort(new Error("the session stopped")), 200);
+  })();
+  await assert.rejects(js("while (true) {}", nestedCalls().nested, stop.signal), /the session stopped/);
+  await watching;
+  await until(async () => !running(pid), "the child is gone", 5_000);
+});
+
+test("a runner that can't jail scripts runs none, in words: a jail binary that isn't there, or a setting that is neither off nor required", async () => {
+  for (const [setting, path, says] of [
+    ["required", join(dir, "no-such-jail"), /this runner can't jail scripts \(.*ENOENT.*\), and a script runs jailed or not at all\. Nothing was run\.$/],
+    ["maybe", undefined, /AGENTRUN_SCRIPT_JAIL is "maybe", which is neither off nor required\), and a script runs jailed or not at all\. Nothing was run\.$/],
+  ]) {
+    process.env[SCRIPT_JAIL_ENV] = setting;
+    if (path) process.env[SCRIPT_JAIL_PATH_ENV] = path;
+    for (const run of [js, py]) {
+      const { calls, nested } = nestedCalls();
+      const answer = await run("await tools.read_file({})", nested);
+      assert.equal(answer.isError, true, answer.text);
+      assert.match(answer.text, says);
+      assert.deepEqual(calls, [], "no tool call");
+    }
+  }
+});
+
+/** A fake jail, `name`: a Node program that says ready for any language, then runs `body` on the parent's script line
+ *  (`line`) with `send` (one line to the parent) and `raw` (bytes as they are). */
+function fakeJail(name, body, { ready = 'send({ t: "ready" });' } = {}) {
+  const path = join(dir, name);
+  writeFileSync(
+    path,
+    `#!${process.execPath}
+const send = (line) => process.stdout.write(JSON.stringify(line) + "\\n");
+const raw = (text) => process.stdout.write(text);
+const language = process.argv.at(-1);
+${ready}
+let buffered = "";
+process.stdin.on("data", (chunk) => {
+  buffered += chunk;
+  for (let at = buffered.indexOf("\\n"); at !== -1; at = buffered.indexOf("\\n")) {
+    const line = JSON.parse(buffered.slice(0, at));
+    buffered = buffered.slice(at + 1);
+    if (line.t === "js" || line.t === "py") {
+${body}
+    }
+  }
+});
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+const PROTOCOL = /which a script host never sends; it was stopped/;
+
+for (const [name, language, body, says] of [
+  ["a JavaScript call out of order", "javascript", 'send({ t: "x", k: 1, m: [{ type: "call", id: 7, name: "read_file", target: "tool", args: "{}" }] });', /a call numbered 7 where 1 was next/],
+  ["two JavaScript calls in one exchange", "javascript", 'send({ t: "x", k: 1, m: [{ type: "call", id: 1, name: "read_file", target: "tool", args: "{}" }, { type: "call", id: 2, name: "send_email", target: "tool", args: "{}" }] });', /two calls in one exchange/],
+  ["a JavaScript line of no kind", "javascript", 'send({ t: "end?" });', /a line of no kind it has/],
+  ["a Python call of a tool it wasn't offered", "python", 'send({ t: "call", id: 0, name: "rm_rf", args: {} });', /a malformed call/],
+  ["a Python call whose id goes back", "python", 'send({ t: "call", id: 3, name: "read_file", args: {} }); setTimeout(() => send({ t: "call", id: 2, name: "send_email", args: {} }), 100);', /a malformed call/],
+  ["a Python image that is no image", "python", 'send({ t: "image", images: [{ data: 1 }] });', /a malformed image/],
+]) {
+  test(`${name} stops the child and fails the script in words, and runs no call the line named`, { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
+    jailed(fakeJail(name.replaceAll(" ", "-"), body));
+    const { calls, nested } = nestedCalls();
+    const answer = await (language === "python" ? py : js)("await tools.read_file({})", nested);
+    assert.equal(answer.isError, true, answer.text);
+    assert.match(answer.text, PROTOCOL);
+    assert.match(answer.text, says);
+    // The Python call before the one whose id went back was the host's to answer: it ran, and nothing after it.
+    assert.deepEqual(calls, name.includes("goes back") ? ["read_file"] : []);
+  });
+}
+
+test("a child that sends what isn't a line of JSON, or a line past the cap, is stopped in words", { skip: !LINUX && "a jail is Linux's", timeout: 60_000 }, async () => {
+  for (const [name, body, says] of [
+    ["not-json", 'raw("{nope\\n");', /a line that is not JSON/],
+    ["not-an-object", 'raw("[1]\\n");', /a line that is not an object/],
+    ["too-long", 'raw("x".repeat(25 << 20));', /a line longer than 25165824 bytes/],
+  ]) {
+    for (const run of [js, py]) {
+      jailed(fakeJail(`${name}-${run === js ? "js" : "py"}`, body));
+      const { calls, nested } = nestedCalls();
+      const answer = await run("await tools.read_file({})", nested);
+      assert.equal(answer.isError, true, answer.text);
+      assert.match(answer.text, says, `${name}: ${answer.text}`);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test("a child that speaks before it is ready, or ends before it is, runs no script: the runner can't jail it", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
+  for (const [name, ready, says] of [
+    ["early", 'send({ t: "call", id: 0, name: "read_file", args: {} });', /its sandbox said something before it was ready/],
+    ["gone", 'process.stderr.write("agentrun-jail: landlock: Landlock is not available here; nothing ran\\n"); process.exit(126);', /landlock: Landlock is not available here; nothing ran/],
+  ]) {
+    jailed(fakeJail(`before-ready-${name}`, "", { ready }));
+    for (const run of [js, py]) {
+      const { calls, nested } = nestedCalls();
+      const answer = await run("await tools.read_file({})", nested);
+      assert.equal(answer.isError, true, answer.text);
+      assert.match(answer.text, /this runner can't jail scripts/);
+      assert.match(answer.text, says);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test("a Python child that dies mid-script fails the script in the jail's or the system's words, and is sent no signal once gone (its pid may be another's)", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
+  jailed(fakeJail("dies", 'process.stderr.write("killed by its memory\\n"); process.exit(3);'));
+  keepWarmChild(false);
+  const signalled = [];
+  const kill = process.kill;
+  process.kill = (pid, signal) => (signalled.push([pid, signal]), kill.call(process, pid, signal));
+  try {
+    const answer = await runPython("await tools.read_file({})", [tool("read_file")], nestedCalls().nested, new AbortController().signal);
+    assert.equal(answer.isError, true, answer.text);
+    assert.equal(answer.text, "The script failed: killed by its memory");
+  } finally {
+    process.kill = kill;
+  }
+  assert.deepEqual(signalled, []);
+});
+
+test("an idle child of one jail never takes a script under another", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
+  for (const which of ["one", "other"]) {
+    jailed(fakeJail(`jail-${which}`, `process.stderr.write("the ${which} jail\\n"); process.exit(3);`));
+    const answer = await runPython("await tools.read_file({})", [tool("read_file")], nestedCalls().nested, new AbortController().signal);
+    assert.equal(answer.text, `The script failed: the ${which} jail`);
+  }
+});
