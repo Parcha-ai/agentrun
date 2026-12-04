@@ -80,6 +80,7 @@ test("builtInWebWords: a monid endpoint MONID_WEB covers, granted beside the bui
   assert.equal(builtInWebWords("monid:exa/*", ["web_search"]), "monid:exa/* grants exa's endpoints other than exa/contents, which search the web or read its pages; web_search is built in, so the agent doesn't need them.");
   assert.equal(builtInWebWords("monid:exa/*", ["web_fetch"]), "monid:exa/* grants exa/contents, which reads web pages; web_fetch is built in, so the agent doesn't need it.", "beside web_fetch alone, only the page read is named");
   assert.equal(builtInWebWords("monid:dataforseo/*", ["web_search", "web_fetch"]), "monid:dataforseo/* grants dataforseo/onpage/content-parsing, which reads web pages; web_fetch is built in, so the agent doesn't need it.", "dataforseo's Google ranking is not named");
+  assert.equal(builtInWebWords("monid:dataforseo/*", ["web_search"]), undefined, "beside web_search alone dataforseo's wildcard covers nothing: its page read is web_fetch's, its Google ranking no row's");
   assert.equal(builtInWebWords("monid:exa/search", ["web_fetch", "monid:exa/search"]), undefined, "beside web_fetch alone a search is kept, so the save says nothing");
   // Parallel's and keenable's page readers are web_fetch's work, as exa/contents is: kept beside web_search alone.
   assert.equal(builtInWebWords("monid:parallel/extract", ["web_fetch"]), "monid:parallel/extract reads web pages; web_fetch is built in, so the agent doesn't need it.");
