@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -112,6 +112,38 @@ test("threads: what was mirrored is restored as it was; a partial last line wait
   const again = [];
   await mirrorThreads(b, restored, async (path, text) => void again.push(text));
   assert.deepEqual(again, []);
+});
+
+test("threads: the mirror reads, as the runner, only regular files beneath Codex's own sessions/: a link the CLI makes there (sessions/ itself moved aside for one, a file, a folder, a hard link) mirrors nothing it names", async (t) => {
+  // The CLI writes its home (pane-jail.ts) and the runner mirrors what it finds there: whatever the CLI links in would
+  // go to the journal and come back where the CLI reads it at the next claim.
+  const outside = scratch(t, "pane-threads-runner");
+  writeFileSync(join(outside, "rollout-secret.jsonl"), '{"runner":"secret"}\n');
+  mkdirSync(join(outside, "keys"));
+  writeFileSync(join(outside, "keys", "k.jsonl"), '{"runner":"key"}\n');
+  const home = scratch(t, "pane-threads-links");
+  const sessions = join(home, "sessions");
+  mkdirSync(join(sessions, "2026"), { recursive: true });
+  writeFileSync(join(sessions, "2026", "own.jsonl"), '{"own":1}\n');
+  const mirrored = async () => {
+    const out = [];
+    await mirrorThreads(home, new Map(), async (path, text) => void out.push({ path, text }));
+    return out;
+  };
+  assert.deepEqual(await mirrored(), [{ path: "2026/own.jsonl", text: '{"own":1}\n' }], "its own thread, mirrored");
+  symlinkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "file-link.jsonl"));
+  symlinkSync(join(outside, "keys"), join(sessions, "dir-link"));
+  linkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "hard.jsonl"));
+  assert.deepEqual((await mirrored()).map((m) => m.path), ["2026/own.jsonl"], "a linked file, a linked folder and a hard link: none read");
+  // A folder on the way that is a link (what a folder swapped mid-walk is): the handle's path is not the one looked up.
+  const via = join(scratch(t, "pane-threads-via"), "home-link");
+  symlinkSync(home, via);
+  const through = [];
+  await mirrorThreads(via, new Map(), async (path) => void through.push(path));
+  assert.deepEqual(through, [], "a file reached through a link on the way: none read");
+  renameSync(sessions, join(home, "moved"));
+  symlinkSync(outside, sessions);
+  assert.deepEqual(await mirrored(), [], "sessions/ itself a link: nothing read");
 });
 
 test("the shared sandbox: made once for every need, let go only once nothing has worked on the clock for its idle time, each user told; a failed make is made again at the next need", async () => {

@@ -38,5 +38,11 @@ for (const arg of rest) if (/^[A-Z_][A-Z0-9_]*=/.test(arg)) refuse(`an environme
 const env = Object.fromEntries(given.keepEnv.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 writeFileSync(join(process.cwd(), "jail-args.json"), JSON.stringify({ ...given, program, args, envNames: Object.keys(process.env) }));
 const child = spawn(program, args, { env, stdio: "inherit" });
-for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"]) process.on(signal, () => child.kill("SIGKILL"));
-child.on("exit", (code, signal) => process.exit(code ?? (signal ? 128 : 1)));
+// The real jail's end: a signal to it kills the pane outright (pane.go reapPane). FAKE_PANE_JAIL_END, in the jail's own
+// environment (a test's wrapper sets it; never kept for the CLI), names a file that says how the pane ended.
+let jailSignal = null;
+for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"]) process.on(signal, () => ((jailSignal ??= signal), child.kill("SIGKILL")));
+child.on("exit", (code, signal) => {
+  if (process.env.FAKE_PANE_JAIL_END) writeFileSync(process.env.FAKE_PANE_JAIL_END, JSON.stringify({ code, signal, jailSignal }));
+  process.exit(code ?? (signal ? 128 : 1));
+});

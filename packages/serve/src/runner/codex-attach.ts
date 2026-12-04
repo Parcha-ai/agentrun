@@ -479,6 +479,10 @@ export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy,
 /** Starts the pane's Codex session: the bridge, the run's model proxy, app-server behind its token over `home`, the front,
  *  then the hand-over. No sandbox is made until the session needs one. A failure at any step leaves nothing running and
  *  throws. */
+/** How long a stopped app-server has, after the end of its input, before its jail is sent SIGTERM; then SIGKILL. */
+const STOP_DRAIN_MS = 5_000;
+const STOP_KILL_MS = 3_000;
+
 export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
   const { log } = opts;
   const codex = await import("@parcha/agentrun-harness-codex");
@@ -582,12 +586,17 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     }, jail);
     const spawned = new Promise<never>((_resolve, reject) => app.once("error", (error: NodeJS.ErrnoException) => reject(jailMissing(error, jail) ?? error)));
     spawned.catch(() => undefined);
+    // Its stop, as Codex ends itself: the end of its input, on which app-server drains and exits (its status the jail's).
+    // A signal to the jail kills the whole pane at once (pane.go reapPane), so it comes only if that end doesn't: SIGTERM
+    // after STOP_DRAIN_MS, SIGKILL STOP_KILL_MS after that.
     stops.push(async () => {
       if (app.exitCode !== null || app.signalCode !== null) return;
       const gone = new Promise<void>((resolve) => app.once("exit", () => resolve()));
-      app.kill("SIGTERM");
-      const late = setTimeout(() => app.kill("SIGKILL"), 3_000);
+      app.stdin?.end();
+      const term = setTimeout(() => app.kill("SIGTERM"), STOP_DRAIN_MS);
+      const late = setTimeout(() => app.kill("SIGKILL"), STOP_DRAIN_MS + STOP_KILL_MS);
       await gone;
+      clearTimeout(term);
       clearTimeout(late);
     });
     // Its stderr is its log, never read as protocol: the last of it says why, when it ends before it answers.

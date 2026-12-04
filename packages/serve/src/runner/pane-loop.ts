@@ -15,7 +15,8 @@
 // The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
 // (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
@@ -209,6 +210,8 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             await rm(home, { recursive: true, force: true });
             const codexHome = join(home, "codex-home");
             const sizes = await restoreThreads(codexHome, previous);
+            // Its real path, taken now, before the CLI starts: the mirror reads beneath it alone (mirrorThreads).
+            const codexHomeReal = await realpath(codexHome);
             // The runner's Codex, fetched now, while the workspace is mounted and the repository cloned (it needs neither), into
             // the server's data directory, which outlives the machine's home (a hosted server's is new at each deploy).
             const runnerBinary = host.paneCodex?.binary !== undefined
@@ -456,7 +459,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // after it: `sizes` moves only past what was written, so the next one writes what it did not.
             let mirroring = Promise.resolve();
             mirror = () => {
-              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(codexHome, sizes, (path, text) => append(ROLLOUT, { path, text })));
+              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(codexHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text })));
               mirroring = attempt;
               return attempt;
             };
@@ -570,21 +573,47 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
 }
 
 /** Each thread file under `home`'s sessions/ read past what was mirrored (`sizes`, by path), up to its last whole line,
- *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again. */
+ *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again.
+ *
+ *  The runner reads here what the pane's CLI writes: everything beneath `home` is the CLI's to change, links and renames
+ *  included, while this reads. So `home` is the real path the runner made, taken before the CLI started (its parent is
+ *  not the CLI's to write, so it stays put); sessions/ must be a folder there, not a link; and each file is read from a
+ *  handle opened without following a link, that is a regular file with one name, at the very path it was looked up at
+ *  (no folder on the way swapped for a link). Anything else is skipped: nothing it names reaches the journal. */
 export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>): Promise<void> {
   const root = join(home, SESSIONS);
+  if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
   for (const at of await filesUnder(root)) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path)) continue;
     const from = sizes.get(path) ?? 0;
-    const size = (await stat(at)).size;
-    if (size <= from) continue;
-    const grown = (await readFile(at)).subarray(from, size);
+    const grown = await ownGrowth(at, from);
+    if (!grown) continue;
     const whole = grown.lastIndexOf(0x0a);
     if (whole < 0) continue;
     const text = grown.subarray(0, whole + 1).toString("utf8");
     await put(path, text);
     sizes.set(path, from + whole + 1);
+  }
+}
+
+/** The most one mirror reads of one thread file: a larger growth is read over the next mirrors, a whole line at a time. */
+const MIRROR_READ_MAX = 16 * 1024 * 1024;
+
+/** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
+ *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. */
+async function ownGrowth(at: string, from: number): Promise<Buffer | undefined> {
+  const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
+  if (!file) return undefined;
+  try {
+    const held = await file.stat();
+    if (!held.isFile() || held.nlink !== 1 || held.size <= from) return undefined;
+    if ((await readlink(`/proc/self/fd/${file.fd}`).catch(() => undefined)) !== at) return undefined;
+    const grown = Buffer.alloc(Math.min(held.size - from, MIRROR_READ_MAX));
+    const { bytesRead } = await file.read(grown, 0, grown.length, from);
+    return grown.subarray(0, bytesRead);
+  } finally {
+    await file.close();
   }
 }
 

@@ -38,7 +38,8 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   // The stand-in jail started by this process's node: the jail is started with the session's PATH, where a runner's
   // node need not be.
   const standIn = join(root, "jail");
-  writeFileSync(standIn, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"\n`, { mode: 0o755 });
+  const jailEnd = join(root, "jail-end.json");
+  writeFileSync(standIn, `#!/bin/sh\nFAKE_PANE_JAIL_END=${JSON.stringify(jailEnd)} exec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"\n`, { mode: 0o755 });
   const jail = process.env.AGENTRUN_PANE_JAIL || standIn;
 
   // The runner's own: a marker file, an AGENTS.md and a skill that name it, an image, and the marker in its environment.
@@ -306,8 +307,8 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {
     if (process.env.AGENTRUN_PANE_JAIL) return; // the real jail writes no record; codex-pane-jail.test.mjs reads its CLI's environment
     const given = JSON.parse(readFileSync(join(root, "dir", "jail-args.json"), "utf8"));
-    // PWD is the stand-in's wrapper's own (/bin/sh sets it), not the driver's.
-    assert.deepEqual(given.envNames.filter((name) => name !== "PWD").sort(), [...given.keepEnv].sort(), "the jail's own environment is the kept names alone");
+    // PWD and FAKE_PANE_JAIL_END are the stand-in's wrapper's own, not the driver's.
+    assert.deepEqual(given.envNames.filter((name) => name !== "PWD" && name !== "FAKE_PANE_JAIL_END").sort(), [...given.keepEnv].sort(), "the jail's own environment is the kept names alone");
     assert.ok(!given.envNames.includes("AGENTRUN_LEAK_TEST_MARK"));
     assert.deepEqual(given.read, [binary.split("/vendor/")[0]].map((p) => realpathSync(p)), "it reads Codex's install alone");
     assert.deepEqual(given.write, [join(root, "home"), join(root, "dir")]);
@@ -406,5 +407,10 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     const last = read.result.thread.turns?.at(-1);
     assert.equal(last?.status, "completed", `the turn ran to its end: ${JSON.stringify(last).slice(0, 400)}`);
     assert.ok(JSON.stringify(last).includes('"ok"'), "its answer is in the thread");
+  });
+  await t.test("the session's stop ends app-server as Codex ends itself, at the end of its input: it exits 0, and the jail is sent no signal", { skip: jail !== standIn && "the stand-in jail records how its pane ended; the real one does not" }, async () => {
+    await session.stop();
+    const ended = JSON.parse(readFileSync(jailEnd, "utf8"));
+    assert.deepEqual(ended, { code: 0, signal: null, jailSignal: null }, "app-server drained and exited on its own, not killed with the jail");
   });
 });
