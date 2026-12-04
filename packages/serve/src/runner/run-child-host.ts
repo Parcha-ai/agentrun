@@ -1584,14 +1584,17 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** Kills the run's process and every process it started: under process isolation its group, and every process and
    *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
    *  the tools that CLI starts are in that CLI's group, and an orphan is the run's process's child, its subreaper), all
-   *  read before any is killed, so a tool whose parent dies first is still in a group the kill names. That is the end
-   *  for memory (endFor), with the run's process alive. At a run's own end what is under its process is killed first,
-   *  while it is alive (killBelow), and this once it has exited, for what its last moments left. Under uid isolation every process of its own slot's uid
-   *  while it holds the slot (never a slot it gave back, which another run may hold). */
+   *  read before any is killed, so a tool whose parent dies first is still in a group the kill names. With the run's
+   *  process alive (an end for memory, endFor; a stop it did not take in its grace) what is under it is killed first and
+   *  it left alone (killBelow): a walk takes a second or so, and a tool that made a session of its own after the walk's
+   *  listing is the run's process's to hold only while it lives, init's once it is killed with the rest. At a run's own
+   *  end killBelow has run already, and this is once it has exited, for what its last moments left. Under uid isolation
+   *  every process of its own slot's uid while it holds the slot (never a slot it gave back, which another run may hold). */
   const kill = async (): Promise<void> => {
     if (isolation.kind === "uid") return hold?.kill();
     const root = child?.pid;
     if (root === undefined) return;
+    await killBelow();
     const tree = treeUnder(root, await walk());
     const groups = new Set([root, ...tree.map((row) => row.pgid)].filter((group) => group > 1 && group !== process.pid));
     for (const group of groups) {

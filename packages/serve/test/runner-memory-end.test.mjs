@@ -920,6 +920,31 @@ test("at a run's own end a tool that keeps starting processes in sessions of the
   assert.equal(left, "none", `sleepers left after the run's end: ${marked(mark).length}`);
 });
 
+test("an end for memory on a tool that keeps starting processes in sessions of their own leaves none behind: the run's process holds what a walk missed until a walk finds nothing, then dies", { timeout: 90_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  if (subreaperPrefix() === undefined) return t.skip("no perl to make the run's process a subreaper");
+  // As at a run's own end, but the run's process R is alive and its loop going when the runner ends it for memory.
+  const mark = `setsid-memory-${process.pid}-${Date.now()}`;
+  const S = `for i in $(seq 1 800); do setsid perl -e 'sleep 600' ${mark} & sleep 0.005; done`;
+  const before = `require("node:child_process").spawn("bash", ["-c", ${JSON.stringify(S)}], { stdio: "ignore", detached: true }).unref()`;
+  t.after(() => killMarked(mark));
+  const { treeRows } = await import("../dist/runner/memory-pressure.js");
+  const walk = async () => {
+    const rows = await treeRows();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return rows;
+  };
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, 120_000, { state: "interrupted" })], { walk });
+  const root = await until(() => loop.processes()?.root);
+  assert.ok(root, "R is up");
+  assert.ok(await until(() => marked(mark).length > 0), "S is starting sleepers");
+  await loop.endFor("the runner's memory");
+  await started.catch(() => undefined);
+  assert.match(stateOf(root), /^(gone|Z )/, "R is ended");
+  const left = await until(() => (marked(mark).length === 0 ? "none" : undefined));
+  assert.equal(left, "none", `sleepers left after the end for memory: ${marked(mark).length}`);
+});
+
 test("at a run's own end, a tree that never empties gets 4 rounds of kills while the run's process is alive, then a line on the runner's log", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
   const { treeRows } = await import("../dist/runner/memory-pressure.js");
   const lines = [];
