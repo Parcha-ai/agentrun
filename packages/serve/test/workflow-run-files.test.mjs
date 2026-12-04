@@ -332,6 +332,36 @@ test("a decision's image loads from the run's folder first, then the documents f
   await assert.rejects(load("big.png"), /the image big\.png is over 16 MiB/, "an image in the documents folder is read no further than the cap");
 });
 
+test("keep, on a run's folder that misses the image: something already at its ref is never replaced, and a disk that fails fails the load", async (t) => {
+  const { imageLoader } = await import("../dist/pdf-pages.js");
+  const { WorkspaceError } = await import("../dist/workspace/index.js");
+  const dir = await scratch(t);
+  png(join(dir, "inside.png"), "Inside");
+  const bytes = await readFile(join(dir, "inside.png"));
+  /** A run's folder whose read misses every ref and whose writeNew answers `created()`: it records each write. */
+  const folder = (created) => {
+    const calls = { writeNew: [], write: [] };
+    const work = {
+      read: async (path) => { throw new WorkspaceError("NOT_FOUND", `no ${path}`, { path }); },
+      writeNew: async (path, data) => { calls.writeNew.push([path, Buffer.from(data)]); return created(); },
+      write: async (path) => { calls.write.push(path); },
+    };
+    return { work, calls };
+  };
+  // writeNew answers false: something is already at the ref. It stays: write is never called, and the decision still
+  // gets the documents folder's bytes.
+  const taken = folder(() => false);
+  assert.deepEqual(Buffer.from((await imageLoader(taken.work, dir, { keep: true })("inside.png")).bytes), bytes, "the decision gets the documents' bytes");
+  assert.deepEqual(taken.calls.writeNew, [["inside.png", bytes]], "one create, at the image's ref, of its bytes");
+  assert.deepEqual(taken.calls.write, [], "never a write over what is there");
+  // A disk that fails (UNAVAILABLE, TIMEOUT) fails the load, as a read from it does.
+  for (const code of ["UNAVAILABLE", "TIMEOUT"]) {
+    const failing = folder(() => { throw new WorkspaceError(code, `the disk answered ${code}`); });
+    await assert.rejects(imageLoader(failing.work, dir, { keep: true })("inside.png"), (error) => error instanceof WorkspaceError && error.code === code, `${code} fails the load`);
+    assert.deepEqual([failing.calls.writeNew.length, failing.calls.write], [1, []], `${code}: one create tried, no write after it`);
+  }
+});
+
 /** A steady lease (these cases are about where a run works, not leases), commands handed over within 30 ms. */
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 /** Root reads every file: the cases that shut a folder to the run's user do not run as root. */
