@@ -46,6 +46,21 @@ const twoNodes = () => ({
   ] },
 });
 
+/** Two model nodes side by side in a `parallel`: `left` submits at once, `right` tries a tool, then submits. */
+const twoBranches = () => ({
+  v: 2, name: "branches",
+  schemas: {
+    In: { type: "object", required: ["question"], properties: { question: { type: "string" } } },
+    N: { type: "object", required: ["n"], properties: { n: { type: "number" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "N", path: "right" },
+  root: { node: "parallel", label: "both", branches: [
+    { node: "extract", label: "left", instructions: "LEFT-NODE: answer one.", out: "N", as: "left" },
+    { node: "extract", label: "right", instructions: "RIGHT-NODE: answer two.", out: "N", as: "right" },
+  ] },
+});
+
 const sse = (events) => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 const toolUse = (model, name, input) => sse([
   { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
@@ -56,24 +71,42 @@ const toolUse = (model, name, input) => sse([
   { type: "message_stop" },
 ]);
 
-/** The scripted origin: each request is counted under its step ("first.1", "first.2", "second.1"); `hold(step)` makes
- *  the next request of that step wait until `release(step)`, and `arrived(step)` resolves once one has. */
-function scriptedOrigin() {
-  const counts = { "first.1": 0, "first.2": 0, "second.1": 0 };
+/** twoNodes' requests: the first node's tool call and its submit, then the second node's submit. */
+const TWO_NODES = {
+  steps: ["first.1", "first.2", "second.1"],
+  stepOf: (text) => (text.includes("SECOND-NODE") ? "second.1" : text.includes("tool_result") ? "first.2" : "first.1"),
+  answer: (step, model) => (step === "first.1" ? toolUse(model, "look_around", {}) : toolUse(model, "submit", { n: step === "first.2" ? 1 : 2 })),
+};
+
+/** twoBranches' requests: the left node's submit, the right node's tool call and its submit. */
+const BRANCHES = {
+  steps: ["left.1", "right.1", "right.2"],
+  stepOf: (text) => (text.includes("LEFT-NODE") ? "left.1" : text.includes("tool_result") ? "right.2" : "right.1"),
+  answer: (step, model) => (step === "right.1" ? toolUse(model, "look_around", {}) : toolUse(model, "submit", { n: step === "left.1" ? 1 : 2 })),
+};
+
+/** The scripted origin: each request is counted under its step (TWO_NODES: "first.1", "first.2", "second.1"); `hold(step)`
+ *  makes the next request of that step wait until `release(step)` (or until its sender gives up on it), and
+ *  `arrived(step)` resolves once one has. */
+function scriptedOrigin(script = TWO_NODES) {
+  const counts = Object.fromEntries(script.steps.map((step) => [step, 0]));
   const held = new Map();
   const arrivals = new Map();
-  const stepOf = (text) => (text.includes("SECOND-NODE") ? "second.1" : text.includes("tool_result") ? "first.2" : "first.1");
   const fetch = async (_url, init = {}) => {
     const text = String(init.body ?? "{}");
     const body = JSON.parse(text);
-    const step = stepOf(text);
+    const step = script.stepOf(text);
     counts[step] += 1;
     arrivals.get(step)?.resolve();
-    // Held until release(step) resolves the gate (and lets it go); a request sent after that is not held.
+    // Held until release(step) resolves the gate (and lets it go); a request sent after that is not held. A request its
+    // sender aborts while held ends as an aborted fetch does.
     const gate = held.get(step);
-    if (gate) await gate.promise;
-    if (step === "first.1") return toolUse(body.model, "look_around", {});
-    return toolUse(body.model, "submit", { n: step === "first.2" ? 1 : 2 });
+    if (gate) {
+      const signal = init.signal;
+      await Promise.race([gate.promise, new Promise((resolve) => signal?.addEventListener("abort", resolve, { once: true }))]);
+      if (signal?.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
+    }
+    return script.answer(step, body.model);
   };
   const defer = () => {
     let resolve;
@@ -89,9 +122,17 @@ function scriptedOrigin() {
   };
 }
 
-/** run-1, a workflow run of twoNodes under a cap of $100 (room for every hold), on a runner whose model nodes go to
- *  `origin`. */
-async function worldWith(t, origin) {
+/** The one provider every tier of the runner's runs goes to: `origin`, priced at PRICED. */
+const providerTo = (origin) => () => ({
+  modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"p"}`,
+  policy: anthropicPolicy({ model: "faux-priced", tools: [] }),
+  price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6,
+  capModel: PRICED, fetch: origin.fetch,
+});
+
+/** run-1, a workflow run of `workflow` (twoNodes) under a cap of $100 (room for every hold), on a runner whose model nodes
+ *  go to `origin`. */
+async function worldWith(t, origin, workflow = twoNodes()) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -103,14 +144,9 @@ async function worldWith(t, origin) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: twoNodes() } });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
-  const providerOf = () => ({
-    modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"p"}`,
-    policy: anthropicPolicy({ model: "faux-priced", tools: [] }),
-    price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6,
-    capModel: PRICED, fetch: origin.fetch,
-  });
+  const providerOf = providerTo(origin);
   runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf })), name: "runner-a", ...TIMING });
   return { server, store };
 }
@@ -203,11 +239,7 @@ test("a pause sent before the run starts: it parks with no request sent, and a r
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
   await send(server, "pause");
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  const providerOf = () => ({
-    modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"p"}`,
-    policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6, capModel: PRICED, fetch: origin.fetch,
-  });
-  const runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf })), name: "runner-a", ...TIMING });
+  const runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: providerTo(origin) })), name: "runner-a", ...TIMING });
   t.after(async () => {
     await runner.close();
     await store.close().catch(() => {});
@@ -244,4 +276,105 @@ test("paused stays paused: a raise that wakes it is taken, and the run parks aga
   const ended = await rowWhen(server, endedRow, "the resumed run ends");
   assert.equal(ended.state, "ended");
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
+});
+
+/** Waits for each of `steps` to reach the origin; a run that ends first fails it. */
+async function arrivedAll(server, arrivals, what) {
+  let done = false;
+  const all = Promise.all(arrivals).then(() => void (done = true));
+  await Promise.race([all, rowWhen(server, () => done, what)]);
+  await all;
+}
+
+test("a pause while two model nodes run side by side: the request in flight finishes and is booked once, the other node's next request waits unsent until the resume, and each request is sent once", async (t) => {
+  const origin = scriptedOrigin(BRANCHES);
+  origin.hold("left.1");
+  origin.hold("right.1");
+  const arrivals = [origin.arrived("left.1"), origin.arrived("right.1")];
+  const { server } = await worldWith(t, origin, twoBranches());
+  await arrivedAll(server, arrivals, "both nodes' first requests reach the origin");
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  // The right node's answer lets it go on to its next request, where the pause lands; the left node's request is still
+  // in flight, so the run is not paused yet.
+  origin.release("right.1");
+  await sleep(DELIVERED_MS);
+  const draining = await server.runs.get("run-1");
+  assert.equal(draining.state, "running", `the left node's request is still in flight: ${JSON.stringify({ state: draining.state, summary: draining.summary })}`);
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 0 }, "the right node's next request waits unsent");
+  origin.release("left.1");
+  await rowWhen(server, pausedRow, "the run parks, paused, once the left node's request has finished");
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 0 }, "nothing more was sent while paused");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 1 }, "each request once: the one in flight at the pause was not sent again");
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a resume sent while the pause waits for a request in flight: the run parks once that request has finished, the resume wakes it, and it ends with each request sent once", async (t) => {
+  const origin = scriptedOrigin(BRANCHES);
+  origin.hold("left.1");
+  origin.hold("right.1");
+  const arrivals = [origin.arrived("left.1"), origin.arrived("right.1")];
+  const { server } = await worldWith(t, origin, twoBranches());
+  await arrivedAll(server, arrivals, "both nodes' first requests reach the origin");
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  origin.release("right.1");
+  await sleep(DELIVERED_MS);
+  // The pause has landed at the right node's next request and waits for the left node's; the resume comes meanwhile.
+  await send(server, "resume");
+  await sleep(DELIVERED_MS);
+  origin.release("left.1");
+  const row = await rowWhen(server, endedRow, "the run ends: the resume is not lost to the pause it came after");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(origin.counts, { "left.1": 1, "right.1": 1, "right.2": 1 });
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a run parked by a pause entry while its workflow's journal says it is running (as a pause parked it before the engine took pauses) resumes and ends, nothing done before sent again", async (t) => {
+  // Built without the engine's pause: the run's claim is cut mid-run (its runner closes while the second node's request
+  // is in flight), and the pause comes while no runner holds it, so the next claim takes it before the workflow runs:
+  // a pause entry, the row parked in a pause's words, and the workflow's task pending with its journal never paused.
+  const origin = scriptedOrigin();
+  origin.hold("second.1");
+  const arrived = origin.arrived("second.1");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-old-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const runners = [];
+  const stores = [];
+  t.after(async () => {
+    origin.releaseAll();
+    for (const runner of runners) await runner.close().catch(() => {});
+    for (const store of stores) await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: twoNodes() } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+  const start = async (name) => {
+    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+    stores.push(store);
+    const runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: providerTo(origin) })), name, ...TIMING });
+    runners.push(runner);
+    return runner;
+  };
+  const first = await start("runner-a");
+  await arrived;
+  await first.close();
+  // The cut request's hold is let go, so the one sent again answers.
+  origin.release("second.1");
+  await send(server, "pause");
+  await start("runner-b");
+  await rowWhen(server, pausedRow, "the next claim parks the run, paused, before the workflow runs");
+  await sleep(DELIVERED_MS);
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 }, "parked with nothing sent");
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  // The second node's request cut with the claim is sent again (it was never answered); the first node's are not.
+  assert.deepEqual([origin.counts["first.1"], origin.counts["first.2"]], [1, 1], `the first node was not run again: ${JSON.stringify(origin.counts)}`);
+  assert.ok(origin.counts["second.1"] >= 2, `the cut request was sent again: ${JSON.stringify(origin.counts)}`);
 });

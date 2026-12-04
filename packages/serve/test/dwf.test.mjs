@@ -110,12 +110,10 @@ const docsFlow = () => ({
 /** The smoke's faux decision providers: each call waits AGENTRUN_SMOKE_DECISION_MS and is filed in AGENTRUN_SMOKE_DECISION_CALLS. */
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
 
-// SKIP (#3550): waits on a pause mid-map that holds on the runner. Run alone it passes some of the time; it has also failed at
-// "the judges in flight finish within a minute" (after the pause, the graph's decisions never matched the requests the
-// faux decisions filed: a request sent with no receipt, or a receipt never read), and in CI, after the resume, its items
-// ended escalated, needs_review and not_run. The pause is applied at the run's next decision (workflow-loop.ts, the
-// PAUSED_WORDS throw in workflow-spec.ts decisionJudging): what it does to the judges in flight is what this waits on.
-test.skip("a run's graph reads while it goes and while it is paused mid-map at maxConcurrency 4, live and never waiting on a busy store", async (t) => {
+// A pause mid-map at maxConcurrency 4 lands at an item's next step while the other items' calls and decisions are in
+// flight: those finish and keep their receipts, nothing new starts while paused, and the resume completes the map. The
+// graph answers live throughout.
+test("a run's graph reads while it goes and while it is paused mid-map at maxConcurrency 4, live and never waiting on a busy store", async (t) => {
   const dir = await scratch(t);
   const docs = join(dir, "docs");
   await mkdir(docs);
@@ -173,8 +171,8 @@ test.skip("a run's graph reads while it goes and while it is paused mid-map at m
   }
   assert.deepEqual(graph.nodes["/root/steps/0"].items.map((i) => i.label), names.map((n) => `${n}.pdf`));
   assert.equal((await api("POST", `/runs/${id}/pause`)).body.paused, true);
-  // The pause is a command the runner records at once and applies at the run's next decision or model request
-  // (workflow-loop.ts), so the graph says paused once that has come: within a decision's 300 ms, bounded here by 30 s.
+  // The pause is a command the runner records at once and hands to the engine at the run's next step (workflow-loop.ts),
+  // so the graph says paused once the work in flight has ended: within a decision's 300 ms, bounded here by 30 s.
   for (const end = Date.now() + 30_000; ; ) {
     graph = await read();
     if (graph.run.status === "paused") break;
@@ -206,6 +204,25 @@ test.skip("a run's graph reads while it goes and while it is paused mid-map at m
   assert.ok(graph.decisions.every((d) => typeof d.id === "string" && d.id.length > 0 && d.images.length === 1 && d.state !== null), JSON.stringify(graph.decisions[0]));
 });
 
+/** A map of one decision per item, `maxConcurrency` at once, each judging its item's text. */
+const heldFlow = (maxConcurrency) => ({
+  v: 2, name: "held",
+  schemas: {
+    In: { type: "object", required: ["items"], properties: { items: { type: "array", items: { type: "string" } } } },
+    Verdict: { type: "object", additionalProperties: false, required: ["valid"], properties: { valid: { type: "boolean", description: "Does `text` name a document?" } } },
+    Out: { type: "object", required: ["count"], properties: { count: { type: "integer" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Out", path: "result" },
+  root: {
+    node: "chain",
+    steps: [
+      { node: "map", label: "each", itemsPath: "items", as: "verdicts", resultPath: "verdict", maxConcurrency, body: { node: "judge", label: "check", state: { text: "{item}" }, out: "Verdict", as: "verdict" } },
+      { node: "code", label: "result", code: "(s) => ({ result: { count: s.verdicts.length } })" },
+    ],
+  },
+});
+
 // A pause that lands at one map item's next step while the map's other decisions are still in flight. The faux decisions
 // hold every call whose state says FAUX_HOLD while the hold file exists, so the four items' decisions are asked and held
 // before the pause is taken; letting them go, the faux answers each after its own latency, drawn from its text: item 0
@@ -219,23 +236,7 @@ test("a pause that lands while a map's other decisions are in flight keeps their
   await writeFile(hold, "");
   withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold, AGENTRUN_SMOKE_DECISION_CALLS: calls, AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "3000" }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS"]);
   const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
-  const flow = {
-    v: 2, name: "held",
-    schemas: {
-      In: { type: "object", required: ["items"], properties: { items: { type: "array", items: { type: "string" } } } },
-      Verdict: { type: "object", additionalProperties: false, required: ["valid"], properties: { valid: { type: "boolean", description: "Does `text` name a document?" } } },
-      Out: { type: "object", required: ["count"], properties: { count: { type: "integer" } } },
-    },
-    input: { schemaId: "In" },
-    output: { schemaId: "Out", path: "result" },
-    root: {
-      node: "chain",
-      steps: [
-        { node: "map", label: "each", itemsPath: "items", as: "verdicts", resultPath: "verdict", maxConcurrency: 4, body: { node: "judge", label: "check", state: { text: "{item}" }, out: "Verdict", as: "verdict" } },
-        { node: "code", label: "result", code: "(s) => ({ result: { count: s.verdicts.length } })" },
-      ],
-    },
-  };
+  const flow = heldFlow(4);
   // Items 0 to 3 are held; their texts set the faux's latency once let go (item 0 the shortest). Item 4 is never held.
   const items = ["FAUX_HOLD FAUX_YES doc 135", "FAUX_HOLD FAUX_YES doc 363", "FAUX_HOLD FAUX_YES doc 130", "FAUX_HOLD FAUX_YES doc 127", "FAUX_YES doc last"];
   assert.equal((await api("POST", "/agents", flowAgent("held", flow))).status, 201);
@@ -272,6 +273,50 @@ test("a pause that lands while a map's other decisions are in flight keeps their
   assert.equal(run.status, "completed", JSON.stringify({ status: run.status, summary: run.summary ?? null, error: run.error ?? null, items: graph.nodes["/root/steps/0"].items.map((item) => item.status), decisions: graph.decisions.map((d) => [d.item, d.status, d.error]) }));
   assert.deepEqual(graph.nodes["/root/steps/0"].items.map((item) => item.status), items.map(() => "done"));
   assert.deepEqual(graph.decisions.map((d) => d.status), items.map(() => "answered"), "every decision ends answered, none cancelled");
+  assert.equal(await asked(), items.length, "each decision is asked once");
+});
+
+// The same map one item at a time: a pause while item 0's decision is in flight lets it finish, item 1's decision is
+// never asked while paused, and the resume asks the rest once each.
+test("a pause while a map that runs one item at a time has a decision in flight: that decision finishes, the next item's is not asked until the resume, and each is asked once", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  const calls = join(dir, "calls.jsonl");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold, AGENTRUN_SMOKE_DECISION_CALLS: calls }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_FAUX_SYSTEM_ONE_CALLS", "AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  const items = ["FAUX_HOLD FAUX_YES doc first", "FAUX_YES doc second", "FAUX_YES doc third"];
+  assert.equal((await api("POST", "/agents", flowAgent("held", heldFlow(1)))).status, 201);
+  const id = (await api("POST", "/agents/held/runs", { input: { items } })).body.run_id;
+  const graphOf = async () => {
+    const answer = await api("GET", `/runs/${id}/graph`);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+  const asked = async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  for (const end = Date.now() + 60_000; ; ) {
+    const page = (await api("GET", `/runs/${id}/timeline`)).body;
+    if (page.in_flight?.length === 1) break;
+    assert.ok(Date.now() < end, `item 0's decision is in flight within a minute: ${JSON.stringify(page.in_flight)}`);
+    await sleep(100);
+  }
+  assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  await rm(hold);
+  let graph;
+  for (const end = Date.now() + 120_000; ; ) {
+    graph = await graphOf();
+    if (["paused", "completed", "failed", "stopped", "escalated"].includes(graph.run.status)) break;
+    assert.ok(Date.now() < end, `the run is paused within two minutes: ${graph.run.status}`);
+    await sleep(100);
+  }
+  assert.equal(graph.run.status, "paused");
+  assert.equal(await asked(), 1, "item 0's decision was asked, and item 1's was not");
+  assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
+  await follow(api, id, ["completed", "failed", "stopped", "escalated"], { deadlineMs: 120_000 });
+  const run = (await api("GET", `/runs/${id}`)).body;
+  graph = await graphOf();
+  assert.equal(run.status, "completed", JSON.stringify({ status: run.status, summary: run.summary ?? null, items: graph.nodes["/root/steps/0"].items.map((item) => item.status), decisions: graph.decisions.map((d) => [d.item, d.status, d.error]) }));
+  assert.deepEqual(graph.decisions.map((d) => d.status), items.map(() => "answered"));
   assert.equal(await asked(), items.length, "each decision is asked once");
 });
 

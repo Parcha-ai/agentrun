@@ -55,7 +55,7 @@ import { CLOSE_MS } from "./loop.js";
 import { type CapRefusal, PAUSED_WORDS, type WorkflowCapRule, type WorkflowHostHooks, type WorkflowRunSpec, type WorkflowSpecRun } from "./workflow-loop.js";
 import { holdClaimed, mustHold, requestCut } from "./redact.js";
 import { holdStored } from "./store-secrets.js";
-import { type DecisionDriver, type NodeToolBinding, type PollDriver, type WorkflowCap, workflowHost, type WorkflowHostDeps } from "./workflow-host.js";
+import { type DecisionDriver, type NodeToolBinding, type PauseDriver, type PollDriver, type WorkflowCap, workflowHost, type WorkflowHostDeps } from "./workflow-host.js";
 import type { Journal, Store } from "../store/store.js";
 import type { WorkflowBody } from "../store/agent-body.js";
 import { SUBMIT_TOOL } from "../workflow/host-tools.js";
@@ -327,6 +327,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     };
     // The call nodes' effects in flight: a model request inside one is not where a pause lands (pauseAtEffects).
     const flight: EffectsInFlight = { count: 0 };
+    // A person's pause where the run's steps start: each call node's effect, decision and model request (runPause).
+    const pause = runPause(hooks);
     // The workflow's steps under way, by label: a model request the cap holds names its node when one step alone is open.
     const steps = openSteps();
     // A park for the cap names the one step under way, as a model request's does (parkOnRefusal): a decision, a paid call
@@ -484,13 +486,13 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // Once the engine has admitted it, each call's most cost is held on the run's one ledger (holdAtEffects): a hold
           // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable; on a
           // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
-          cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { paused: () => hooks.paused(), pause: () => hooks.pause(), park: parkAt }) : identityWorkflowCap()), {
+          cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), {
             paid: () => paidTools,
             holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel),
             park: parkAt,
             flush: () => deps.store.flush(),
             ...(claimed.raises ? { raises: claimed.raises } : {}),
-          }), hooks, flight),
+          }), hooks, flight, pause),
         };
         return workflowHost(hostDeps) as { extensions: readonly Extension[]; host: never };
       },
@@ -513,7 +515,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           key: SESSION,
           label: SESSION,
           // The model booking is the run's rule itself (no second booking); a refusal parks the run through the loop's hook.
-          beforeRequest: parkOnRefusal(run.before, hooks, flight, steps),
+          beforeRequest: parkOnRefusal(run.before, hooks, flight, steps, pause),
           // Every request its model nodes' proxies forward, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(redact),
           // A model node's request billed past the bound its hold was priced on: the cap's warn line (print.ts warnHoldShort).
@@ -552,16 +554,17 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
 /** The run's rule with a park on a refusal: `before` (runCap's one rule for the model session) is asked, and on a refusal
  *  the run parks through the loop's hook (parkOf decides room vs for good from the refusal), the same as the pi adapter's
  *  parkAtCap. It still returns the refusal, so the proxy refuses the request and the node's turn ends. */
-export function parkOnRefusal(before: BeforeRequest, hooks: Pick<WorkflowHostHooks, "park" | "paused" | "pause">, flight: EffectsInFlight = { count: 0 }, steps?: OpenSteps): BeforeRequest {
+export function parkOnRefusal(before: BeforeRequest, hooks: Pick<WorkflowHostHooks, "park" | "paused" | "pause">, flight: EffectsInFlight = { count: 0 }, steps?: OpenSteps, pause: RunPause = runPause(hooks)): BeforeRequest {
   const park = hooks.park;
   return async (request) => {
-    // A person's pause in force parks the run here, before the request is sent, as a refusal does: the request is
-    // refused unsent, and the resume's claim goes on from the journal (main's pause gate before each model call). Not
-    // inside a call node's effect in flight (an `llm` call's request): the engine has admitted that effect, and one
-    // parked unfinished is left unknown, which it will not resume (FROZEN_EFFECT_UNKNOWN); it finishes, and the pause
-    // lands at the next effect's start or model node's request.
-    if (hooks.paused() && flight.count === 0) {
-      hooks.pause();
+    // A person's pause lands here, before a model node's request is sent (main's pause gate before each model call): the
+    // request waits while the work in flight elsewhere ends (the engine's pause), then unanswered until the claim has
+    // closed its Harness, and is refused unsent; the resume's claim goes on from the journal. Not inside a call node's
+    // effect in flight (an `llm` call's request): the engine has admitted that effect and waits for it, so its request is
+    // sent and the effect finishes. Every model request goes through the run's one port, which names no node, so while
+    // any call node's effect is in flight a model node's request is sent too, and the pause lands at its next one.
+    if (pause.due() && flight.count === 0) {
+      await pause.atRequest().catch(() => undefined);
       return { refuse: PAUSED_WORDS, forGood: false } as Refusal;
     }
     const verdict = await before(request);
@@ -604,21 +607,19 @@ export interface EffectsInFlight { count: number }
 
 /** `cap` with a person's pause before each call node's effect starts: applied outside the cap's own effect wrapper, which
  *  is outside the engine's recovery wrapper (the one that admits the effect, dsl recovery/driver.ts wrapEffect), so a
- *  paused call node is never admitted. A pause in force parks the run there (hooks.pause, which aborts the node's
- *  signal) and the effect waits on that signal, never called; the resume's claim runs it once. An effect that starts is
- *  counted in `flight` until it ends, so a model request it makes is not where a pause lands. */
-export function pauseAtEffects(cap: WorkflowCap, hooks: Pick<WorkflowHostHooks, "paused" | "pause">, flight: EffectsInFlight): WorkflowCap {
+ *  paused call node is never admitted. A pause due there is handed to the engine, and the effect waits at the engine's
+ *  seam until the pause is taken, never called; the resume's claim runs it once. An effect that starts is counted in
+ *  `flight` until it ends, so a model request it makes is not where a pause lands. The cap also gives the host the
+ *  pause's driver (opened) and counts each model node in flight while it runs (running). */
+export function pauseAtEffects(cap: WorkflowCap, hooks: Pick<WorkflowHostHooks, "paused" | "pause">, flight: EffectsInFlight, pause: RunPause = runPause(hooks)): WorkflowCap {
   return {
     ...cap,
+    opened: (driver) => { cap.opened?.(driver); pause.opened(driver); },
+    running: <F>(fn: F): F => pause.running(cap.running ? cap.running(fn) : fn),
     effect: <F>(fn: F, driver?: PollDriver): F => {
       const inner = cap.effect(fn, driver) as unknown as (params: { signal?: AbortSignal }) => Promise<unknown>;
       return (async (params: { signal?: AbortSignal }) => {
-        if (hooks.paused()) {
-          hooks.pause();
-          const signal = params?.signal;
-          if (signal && !signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
-          throw signal?.reason ?? new Error(PAUSED_WORDS);
-        }
+        if (pause.due()) await pause.atStep();
         flight.count += 1;
         try {
           return await inner(params);
@@ -627,6 +628,98 @@ export function pauseAtEffects(cap: WorkflowCap, hooks: Pick<WorkflowHostHooks, 
         }
       }) as unknown as F;
     },
+  };
+}
+
+/** A person's pause where a workflow run's steps start, one per claim, over the DSL driver of the task invocation the host
+ *  runs (opened). A step that starts while a pause is due (one in force, or one this claim has already handed the
+ *  engine) hands it to the engine (hooks.pause, the task's stop) and waits at the driver's seam: the engine starts no new
+ *  work, waits for its effects and decisions in flight, and for the model nodes this counts, then takes the pause, and the
+ *  step ends in it (FROZEN_PAUSED), never sent. A model node is in flight from its start until it waits here at its next
+ *  request (atRequest) or ends: its request in flight, and any tool it runs before the next one, finish first. With no
+ *  driver (a gate used on its own), a due step hands the pause on and is refused in the pause's words at once. */
+export interface RunPause {
+  /** The driver of the task invocation the host now runs, before any step of it. */
+  opened(driver: PauseDriver): void;
+  /** Whether a step that starts now waits for the pause. */
+  due(): boolean;
+  /** A call node's effect or a decision that starts while a pause is due: never returns. */
+  atStep(): Promise<never>;
+  /** A model node's request while a pause is due: as atStep, with the node no longer counted in flight while it waits, and
+   *  once the pause is taken, held unanswered until the claim has closed its Harness. */
+  atRequest(): Promise<never>;
+  /** A model node's runner (inside the driver's step, past its seam), counted in flight while it runs. */
+  running<F>(fn: F): F;
+}
+export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): RunPause {
+  let asked = false;
+  /** The invocation's driver, its model nodes running and those waiting here at a request, and the one hold on the driver
+   *  kept while any runs and is not waiting. */
+  let now: { driver: PauseDriver; running: number; waiting: number; release?: () => void } | undefined;
+  /** Takes the hold when a node runs that is not waiting, lets it go when none does. A hold asked after the engine took
+   *  the pause throws the pause (FROZEN_PAUSED). */
+  const held = (at: NonNullable<typeof now>): void => {
+    const wanted = at.running - at.waiting > 0;
+    if (wanted && !at.release) at.release = at.driver.hold();
+    else if (!wanted && at.release) {
+      const release = at.release;
+      at.release = undefined;
+      release();
+    }
+  };
+  /** Hands the pause on and waits at the driver's seam. `untilClosed`: once the engine has taken the pause, the step waits
+   *  on until the claim has closed its Harness before it ends (a model request, whose conversation is then cut with the
+   *  Harness, as a lost claim's is, never told of a refusal it would keep as the model's failure). */
+  const waitAtSeam = async (untilClosed: boolean): Promise<never> => {
+    asked = true;
+    const closed = hooks.pause();
+    // The stop reaches the driver synchronously, so its seam waits for the work in flight, then throws the pause.
+    if (now) {
+      try {
+        await now.driver.seam();
+      } catch (error) {
+        if (untilClosed) await closed;
+        throw error;
+      }
+    }
+    // No driver took it (a gate on its own, or no task live to hand it to): the step is refused in the pause's words.
+    throw new Error(PAUSED_WORDS);
+  };
+  const atStep = (): Promise<never> => waitAtSeam(false);
+  return {
+    opened: (driver) => { now = { driver, running: 0, waiting: 0 }; },
+    due: () => asked || hooks.paused(),
+    atStep,
+    atRequest: async () => {
+      const at = now;
+      if (!at) return atStep();
+      at.waiting += 1;
+      try {
+        held(at);
+        return await waitAtSeam(true);
+      } finally {
+        at.waiting -= 1;
+        // Taken again for a node that goes on; after the pause, nothing is held.
+        try { held(at); } catch { /* the engine took the pause */ }
+      }
+    },
+    running: <F>(fn: F): F => (async (...args: unknown[]) => {
+      const at = now;
+      if (!at) return (fn as (...a: unknown[]) => Promise<unknown>)(...args);
+      at.running += 1;
+      try {
+        held(at);
+      } catch (error) {
+        at.running -= 1;
+        throw error;
+      }
+      try {
+        return await (fn as (...a: unknown[]) => Promise<unknown>)(...args);
+      } finally {
+        at.running -= 1;
+        try { held(at); } catch { /* the engine took the pause */ }
+      }
+    }) as unknown as F,
   };
 }
 
@@ -678,7 +771,7 @@ function deferredHooks() {
     park: (refusal: CapRefusal) => loop?.park(refusal),
     // A person's pause, asked where the cap is (the loop's hooks): none before the loop hands its hooks over.
     paused: (): boolean => loop?.paused() ?? false,
-    pause: (): void => loop?.pause(),
+    pause: (): Promise<void> => loop?.pause() ?? Promise.resolve(),
     setPark: (hooks: WorkflowHostHooks) => { loop = hooks; },
     /** The claim's trace, once the loop hands its hooks over (none when tracing is off). */
     trace: (): RunTrace | undefined => loop?.trace,
@@ -1003,16 +1096,17 @@ async function endPatchOf(booking: Awaited<ReturnType<typeof modelPortFor>> | un
  *  decision node is priced before the DSL driver admits its request (`judge`) and held, sent and settled through the run's
  *  decisions once it is admitted (`admitted`), priced as main holds it. The reference is deferred because the cap is not
  *  built until the Harness opens. */
-function decisionWorkflowCap(getCap: () => RunDecisions | undefined, providers: DecisionProviders, hooks: Pick<WorkflowHostHooks, "park" | "paused" | "pause">): WorkflowCap {
-  const judging = decisionJudging({ getCap, providers, park: hooks.park, hooks });
+function decisionWorkflowCap(getCap: () => RunDecisions | undefined, providers: DecisionProviders, hooks: Pick<WorkflowHostHooks, "park">, pause?: RunPause): WorkflowCap {
+  const judging = decisionJudging({ getCap, providers, park: hooks.park, ...(pause ? { pause } : {}) });
   return { node: (fn) => fn, effect: (fn) => fn, judge: judging.before, admitted: judging.admitted };
 }
 
 /** A decision under the run's cap, in two halves around the DSL driver's admission of its request (dsl withRecovery: the
  *  request is committed, `decision.request`, before the judge is asked; one asked and never answered is never asked again):
  *   - `before`, outside the admission: a request the driver answers from what it decided before (a route's, or one an
- *     earlier process admitted that did not fail) holds nothing (askedBefore); a person's pause parks the run; the
- *     request is priced as main prices it (holdOf), its catalog read again on a moment's outage.
+ *     earlier process admitted that did not fail) holds nothing (askedBefore); a person's pause ends it at the engine's
+ *     seam, unpriced and unsent (runPause); the request is priced as main prices it (holdOf), its catalog read again on
+ *     a moment's outage.
  *   - `admitted`, the judge the driver asks once it has admitted the request: the hold is taken through the kernel cap (its
  *     record made durable before the send), the provider is asked, and the hold is settled at what the answer charged (its
  *     hold when it reports none). So a hold is never kept for a request the driver did not admit: a process that dies
@@ -1020,7 +1114,7 @@ function decisionWorkflowCap(getCap: () => RunDecisions | undefined, providers: 
  *     price ends the admitted request failed, unsent, in the driver's commit (asked again by the next claim), and then parks
  *     the run, or fails it, through the loop's hook, as a model node's refusal does. A price the catalog still could not
  *     read fails the decision node as an unsent connection error, never the cap's stop. */
-function decisionJudging(deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; hooks?: Pick<WorkflowHostHooks, "paused" | "pause"> }) {
+function decisionJudging(deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; pause?: Pick<RunPause, "due" | "atStep"> }) {
   /** Each request `before` priced, by the params object the driver hands on to `admitted`; and the cap's refusal of one. */
   const priced = new WeakMap<object, DecisionCapRequest>();
   const refused = new WeakMap<object, CapRefused>();
@@ -1029,11 +1123,9 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
       const judge = inner as (params: JudgeParams) => Promise<JudgeResult>;
       return (async (params: JudgeParams) => {
         if (driver && askedBefore(driver, params)) return judge(params);
-        // A person's pause in force parks the run before a new decision is held or sent, as a refusal for room does.
-        if (deps.hooks?.paused()) {
-          deps.hooks.pause();
-          throw new Error(PAUSED_WORDS);
-        }
+        // A person's pause lands before a new decision is priced, held or sent: it waits at the engine's seam while the
+        // work in flight ends, and ends in the pause.
+        if (deps.pause?.due()) await deps.pause.atStep();
         const id = params.provider ?? deps.providers.default;
         const provider = Object.hasOwn(deps.providers.providers, id) ? deps.providers.providers[id] : undefined;
         // A provider the host lacks is refused by the judge itself (configuration), before anything is held.
@@ -1099,7 +1191,7 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
  *  the hook, one for no price fails it, and a price the catalog could not read fails the decision node unsent.
  *  learned-workflow.ts wraps a learned workflow's decisions in it (LS-07), over the agent run's ledger.decisions: a
  *  learned_workflow call is never run again. */
-export function decisionJudge<F>(inner: F, deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; hooks?: Pick<WorkflowHostHooks, "paused" | "pause"> }): F {
+export function decisionJudge<F>(inner: F, deps: { getCap: () => RunDecisions | undefined; providers: DecisionProviders; park: (refusal: CapRefusal) => void; pause?: Pick<RunPause, "due" | "atStep"> }): F {
   const judging = decisionJudging(deps);
   return judging.before(judging.admitted(inner));
 }

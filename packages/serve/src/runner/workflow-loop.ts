@@ -115,12 +115,15 @@ export interface WorkflowHostHooks {
    *  step's wait. */
   park(refusal: CapRefusal): void;
   /** Whether a person's pause is in force (POST /runs/{id}/pause: a `pause` command taken with no `resume` after it). The
-   *  host asks where the cap is asked, before each model request and each decision; a pause in force parks there
-   *  (pause()) and the request is never sent, as a cap refusal's is. */
+   *  host asks where the cap is asked, before each model request, decision and call node's effect; a pause in force is
+   *  handed to the workflow there (pause()) and that step is never sent. */
   paused(): boolean;
-  /** Parks the run for its pause where it stands, as park does for a refusal: the loop writes the pause entry and lets the
-   *  claim go, and the resume's claim goes on from the journal. The caller must let the node's signal end the step's wait. */
-  pause(): void;
+  /** Hands the pause to the workflow's engine (its task's stop, "pause"), once a claim: the engine starts no new work, waits
+   *  for the work in flight (its effects, its decisions, and what the host holds for it: a model node's request) to end
+   *  and commit, then takes the pause. The loop then closes the Harness, writes the pause entry and lets the claim go, and
+   *  the resume's claim goes on from the journal. The caller waits at the engine's seam (it ends in the pause), never on
+   *  its own. Resolves once the claim's Harness is closed, whatever closed it. */
+  pause(): Promise<void>;
   /** A code node that stopped short of an outcome in its engine (`code_node_failed`: past its time or its memory, too
    *  large a state or result), in its words. Once the workflow fails, the run ends with the first one's code, in its
    *  words (codeNodeEnd). */
@@ -179,7 +182,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   const pausing: { kind: "pause" | "resume"; id: number }[] = [];
   /** The run was paused when this claim read its journal: its newest pause entry has no resume entry after it. */
   let journalPaused = false;
-  /** A pause in force parked the run (hooks.pause): it parks in a pause entry, not the cap's budget. */
+  /** A pause in force was handed to the workflow (hooks.pause): the run parks in a pause entry, not the cap's budget. */
   let heldPause = false;
   const pauseInForce = (): boolean => (pausing.length > 0 ? pausing[pausing.length - 1]!.kind === "pause" : journalPaused);
   /** This claim, once run() has it: a raise command reads the run's raise state from its journal. */
@@ -188,10 +191,18 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   let specReady: () => void = () => {};
   const ready = new Promise<void>((resolve) => (specReady = resolve));
 
+  /** The Harness's close, one for every caller: a pause's close and the claim's end both wait on it. */
+  let closing: Promise<void> | undefined;
+  /** Resolves once the claim's Harness is closed (hooks.pause). */
+  let closedNow: () => void = () => {};
+  const closed = new Promise<void>((resolve) => (closedNow = resolve));
   const closeHarness = async (): Promise<void> => {
-    if (!harness || harnessClosed) return;
-    harnessClosed = true;
-    await harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
+    if (!harness) return;
+    if (!harnessClosed) {
+      harnessClosed = true;
+      closing = harness.close(BACKGROUND_CONTEXT).catch(() => undefined).finally(closedNow);
+    }
+    await closing;
   };
 
   /** A person's cancel: the workflow's task is aborted, and the run ends stopped with the stop row taken in its end
@@ -206,6 +217,31 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   };
+
+  /** A person's pause, handed to the workflow's task once (its stop, "pause"): the engine refuses new work at once and takes
+   *  the pause when nothing it counts in flight is left. Once it has ("paused"), the Harness closes, which ends the task's
+   *  invocation with the task still pending, and the loop parks the run (parkPaused). A run that ended first ("ended") is
+   *  written as it ended. The stop's first call reaches the engine synchronously, so a step that asked waits at the
+   *  engine's seam for the pause it asked for. */
+  let pauseAsked = false;
+  const requestPause = (): Promise<void> => {
+    heldPause = true;
+    if (pauseAsked) return closed;
+    pauseAsked = true;
+    void (async () => {
+      for (let tries = 0; tries < 200 && !harnessClosed; tries += 1) {
+        if (workflows && harness && runId) {
+          const stopped = await workflows.stop(harness, runId, "pause", BACKGROUND_CONTEXT, "a person").catch(() => "not-live" as const);
+          if (stopped === "paused") { pauseTaken?.(); return; }
+          if (stopped === "ended") return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    })();
+    return closed;
+  };
+  /** Told once the engine has taken the pause: the claim closes its Harness and parks (run). */
+  let pauseTaken: (() => void) | undefined;
 
   /** The run's root conversation entries, oldest first (the budget and raise entries this reads). */
   const rootEntries = async (journal: Journal, context: Context): Promise<EntryRecord[]> => {
@@ -297,10 +333,13 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     return false;
   };
 
-  /** A pause in force held a step (hooks.pause): the run parks in a pause entry taking the rows that asked for it, in the
-   *  pause's words, and the claim is let go. A resume's claim goes on from the journal: the held step was never sent. */
+  /** The engine took a pause this claim handed it (hooks.pause): the run parks in a pause entry taking the rows that asked
+   *  for it, in the pause's words, and the claim is let go. A resume's claim goes on from the journal: the work in flight
+   *  finished and committed, and the steps that waited were never sent. A row after the newest pause (a resume that came
+   *  while the engine waited for its work in flight) is left untaken: it wakes the parked run, and its claim applies it. */
   async function parkPaused(claim: Claim): Promise<LoopEnd> {
-    const take = pausing.splice(0).map((row) => row.id);
+    const through = pausing.map((row) => row.kind).lastIndexOf("pause");
+    const take = pausing.splice(0, through + 1).map((row) => row.id);
     await append(deps.journal(claim), BACKGROUND_CONTEXT, KINDS.pause, { takes: take }, { run: { state: "parked", summary: PAUSED_WORDS }, take });
     return { state: "parked" };
   }
@@ -373,7 +412,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const hooks: WorkflowHostHooks = {
       park: (refusal) => { heldRefusal ??= refusal; parkController.abort(); },
       paused: pauseInForce,
-      pause: () => { heldPause = true; parkController.abort(); },
+      pause: requestPause,
       codeNodeFailed: (code, words) => { codeFailed ??= { code, words }; },
       ...(trace ? { trace } : {}),
     };
@@ -391,16 +430,29 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // A cancel the runner handed over before the Harness opened: take it now the workflow is about to run.
     if (stopReason?.kind === "command") void requestCancel();
 
+    // The engine took this claim's pause: the task stays pending, so its wait never answers; the claim closes its Harness
+    // and parks paused. A person's stop that came meanwhile ends the run instead, through the task's outcome.
+    const pausedHere = new Promise<"paused">((resolve) => { pauseTaken = () => { if (stopReason === undefined) resolve("paused"); }; });
     let outcome;
     try {
-      outcome = await startWorkflowRevision({
+      const running = startWorkflowRevision({
         harness, workflows, context,
         run: { runId: claim.runId, agentId: spec.agentId, revision },
         input: spec.input, tools: spec.tools,
       });
+      // Its wait ends once the Harness closes; a paused claim is no longer waiting on it.
+      running.catch(() => undefined);
+      const ran = await Promise.race([running, pausedHere]);
+      if (ran === "paused") {
+        await closeHarness();
+        return await parkPaused(claim);
+      }
+      outcome = ran;
     } catch (error) {
       await closeHarness();
-      // A pause held the step: it parks paused (a refusal the same step met waits for the resume's claim to meet again).
+      // A pause handed to the workflow whose run stopped short of it (the claim lost meanwhile, the Session failed): it
+      // parks paused all the same, and the resume's claim goes on from the journal (a refusal the same step met waits
+      // for the resume's claim to meet again).
       if (heldPause) return await parkPaused(claim);
       if (heldRefusal) return await parkAtCap(claim, heldRefusal);
       // The Session failed at a storage error, or the claim's context aborted (a lost claim, a shutdown): nothing more is
