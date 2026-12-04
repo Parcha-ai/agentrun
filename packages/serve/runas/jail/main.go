@@ -37,7 +37,11 @@ const (
 	exitRefused = 126
 	exitUsage   = 2
 
-	defaultMemory  = 4 << 30 // V8 and a QuickJS or Monty WebAssembly engine run under it; 1 GiB does not start Node
+	// Address space, a backstop: the engines' own limits bound what a script takes. Node with the script host's engines
+	// (pi-codemode's QuickJS, Monty, each WebAssembly in a worker thread, under --disable-wasm-trap-handler) reserved
+	// at most 6.0 GiB (JavaScript) and 6.6 GiB (Python), the same under 8 and 16 GiB. Under 4 GiB both still ran only
+	// because V8 shrank its reservations to fit, a path a Node upgrade may change; 1 GiB does not start Node.
+	defaultMemory  = 8 << 30
 	defaultFiles   = 64
 	defaultThreads = 64
 )
