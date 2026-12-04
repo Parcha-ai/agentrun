@@ -18,8 +18,9 @@ const REFUSED = "the decision provider refused the key (401)";
 const MAP = "/root", PAGES = "/root/body/steps/0", CHECK = "/root/body/steps/1";
 
 /** A map over `docs`, at most `concurrency` items at once: pages, then check on what pages read. With `collect`, the map
- *  collects its items' failures and a call, after, follows it. */
-const pagesThenCheck = (concurrency, collect = false) => ({
+ *  collects its items' failures and a call, after, follows it. With `sort`, a route by the kind pages read takes check's
+ *  place: its branch filing runs the call file, and letter the call post. */
+const pagesThenCheck = (concurrency, collect = false, sort = false) => ({
   v: 2, name: "pages-then-check",
   schemas: {
     In: { type: "object", required: ["docs"], properties: { docs: { type: "array", items: { type: "string" } } } },
@@ -28,13 +29,17 @@ const pagesThenCheck = (concurrency, collect = false) => ({
   },
   input: { schemaId: "In" },
   output: { schemaId: "Any", path: "results" },
-  root: collect ? { node: "chain", steps: [eachDoc(concurrency, collect), { node: "call", label: "after", via: "tool", tool: "after_tool", args: {}, out: "Any", as: "after", deadline_s: 60 }] } : eachDoc(concurrency),
+  root: collect ? { node: "chain", steps: [eachDoc(concurrency, collect), { node: "call", label: "after", via: "tool", tool: "after_tool", args: {}, out: "Any", as: "after", deadline_s: 60 }] } : eachDoc(concurrency, false, sort),
 });
-const eachDoc = (concurrency, collect = false) => ({
+const SORT = { node: "route", label: "sort", valuePath: "pages.kind", branches: {
+  filing: { body: { node: "call", label: "file", via: "tool", tool: "file_tool", args: {}, out: "Any", as: "filed", deadline_s: 60 } },
+  letter: { body: { node: "call", label: "post", via: "tool", tool: "post_tool", args: {}, out: "Any", as: "posted", deadline_s: 60 } },
+} };
+const eachDoc = (concurrency, collect = false, sort = false) => ({
   node: "map", label: "each", itemsPath: "docs", as: "results", maxConcurrency: concurrency, ...(collect ? { onItemFailure: "collect", failedAs: "failures" } : {}),
   body: { node: "chain", steps: [
     { node: "call", label: "pages", via: "tool", tool: "pages_tool", args: { doc: "{item}" }, out: "Any", as: "pages", deadline_s: 60 },
-    { node: "judge", label: "check", state: { text: "{pages}" }, out: "Check", as: "check" },
+    sort ? SORT : { node: "judge", label: "check", state: { text: "{pages}" }, out: "Check", as: "check" },
   ] },
 });
 
@@ -43,20 +48,25 @@ const eachDoc = (concurrency, collect = false) => ({
  * and for any other doc waits until the run cuts it. check is refused with a 401 once every item it waits for has
  * started pages, so the cut siblings are in flight when it fails; with `checkWaits`, check waits until the run cuts it,
  * and `fails` fails only once check is in flight. With `collect`, check is refused as an item failure (a 400) and after
- * fails. Returns the outcome, the run's view and its carry.
+ * fails. With `sort`, pages reads `b` as a filing, so its item's file call runs and waits until the run cuts it, and any
+ * other doc as a kind the route has no branch for, once file is in flight. Returns the outcome, the view and the carry.
  */
-async function failedRun(t, { docs, concurrency, fails, checkWaits = false, collect = false }) {
+async function failedRun(t, { docs, concurrency, fails, checkWaits = false, collect = false, sort = false }) {
   const { store } = await storeOn(t);
-  const workflow = pagesThenCheck(concurrency, collect);
+  const workflow = pagesThenCheck(concurrency, collect, sort);
   await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
-  let started = 0, checking = false;
+  let started = 0, checking = false, filing = false;
   const cut = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
   const workflows = createWorkflowExtension({
     run: () => ({ adapters: {
       runEffect: async ({ node, input, signal }) => {
         if (node.label === "after") throw new Error("after_tool failed: nothing to file");
+        if (node.label === "file") return (filing = true, cut(signal));
+        if (sort && input.doc === "b") return { kind: "filing" };
+        while (sort && !filing) await new Promise((resolve) => setTimeout(resolve, 5));
+        if (sort) return { kind: "receipt" };
         started += 1;
         if (input.doc === fails) {
           while (checkWaits && !checking) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -120,4 +130,15 @@ test("a map that collected an item's failed check, then a call after it that fai
   assert.equal(carry.state, "failed");
   assert.match(carry.summary, /^each, pages; failed at after: after_tool failed: nothing to file/, carry.summary);
   assert.equal(view.status["/root/steps/1"], "failed", JSON.stringify(view.status));
+});
+
+test("an item's route failed while another item's branch call was in flight: the cut call is never named", async (t) => {
+  const { view, carry } = await failedRun(t, { docs: ["a", "b"], concurrency: 2, sort: true });
+  const SORTED = "/root/body/steps/1", FILE = "/root/body/steps/1/branches/filing/body";
+  assert.equal(carry.state, "failed");
+  // Two nodes were left unfinished in two items, the route in one and the call in the other. Read without the items,
+  // the route holds the call, which was named alone. The journal marks neither: neither is named, the map is, and the
+  // failure's own words name the route.
+  assert.match(carry.summary, /^failed at each: route node "sort": pages\.kind names no branch/, carry.summary);
+  assert.deepEqual([view.status[FILE], view.status[SORTED], view.status[MAP]], ["stopped", "stopped", "failed"], JSON.stringify(view.status));
 });

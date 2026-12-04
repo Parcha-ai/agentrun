@@ -196,9 +196,10 @@ type PinMarks = {
 /**
  * Where a failed run failed, as graph paths: the model nodes out of attempts and the decisions that failed, as its
  * journal marks them, at a node never committed. A failure a map collected ended its item only, never the run: no mark
- * inside that item counts. The journal marks no call's failure, nor an output check's: with no mark, the one node left
- * begun and not committed is where it failed. With several (a branch failed and its siblings were cut), none of them is
- * named: a sibling cut by the failure is never read as it.
+ * inside that item counts. The journal marks no call's failure, nor an output check's: with no mark, the node at the
+ * deepest executions left begun and not committed (each map item's apart) is where it failed, when they are all one node.
+ * When they are several (a branch failed and its siblings were cut), none of them is named: a sibling cut by the failure
+ * is never read as it.
  */
 function failedNodes(pin: PinMarks, nodeOf: (executionPath: string) => string | undefined): string[] {
   const done = new Set(pin.done ?? []);
@@ -210,9 +211,11 @@ function failedNodes(pin: PinMarks, nodeOf: (executionPath: string) => string | 
   ].map(([at]) => at);
   const marked = new Set(marks.filter(open).flatMap((at) => nodeOf(at) ?? []));
   if (marked.size) return [...marked];
-  const begun = new Set(Object.keys(pin.inputs ?? {}).filter(open).flatMap((at) => nodeOf(at) ?? []));
-  const deepest = [...begun].filter((path) => ![...begun].some((other) => other.startsWith(`${path}/`)));
-  return deepest.length === 1 ? deepest : [];
+  // The deepest by execution path, each item's apart: one item's route is never taken for the parent of the branch another
+  // item runs.
+  const begun = Object.keys(pin.inputs ?? {}).filter(open);
+  const deepest = new Set(begun.filter((at) => !begun.some((other) => other.startsWith(`${at}/`))).flatMap((at) => nodeOf(at) ?? []));
+  return deepest.size === 1 ? [...deepest] : [];
 }
 
 /** A workflow run as its store shows it: the workflow's graph and each node's state; once the run ended, how it ended,
