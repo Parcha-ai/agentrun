@@ -147,3 +147,35 @@ test("the start check of a harness that shares its output prices its first reque
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 1, leastUsd: 1.1 }, JSON.stringify(short));
   assert.equal(await shareShortOf(env, "agy", AGY, 1.2, "", () => 2), undefined, "$1.20 pays for it at 2");
 });
+
+test("an SDK run's learning ask through OpenRouter keeps its route's charger, so a run's rates count it at OpenRouter's rate", async () => {
+  const { askRouteOf } = await import("../dist/runner/sdk-ask.js");
+  const { capModelOf } = await import("../dist/runner/adapter-run-spec.js");
+  // Anthropic's Messages reached only through OpenRouter (no Anthropic key, no base): the ask goes to OpenRouter.
+  const env = { OPENROUTER_API_KEY: "not-a-secret" };
+  const priced = [];
+  const routeOf = (model) => {
+    priced.push(model);
+    return { model, provider: { api: "anthropic-messages", origin: "https://openrouter.invalid", credential: () => "not-a-secret" }, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, chargedBy: "openrouter" };
+  };
+  const route = await askRouteOf("anthropic/claude-sonnet-4-5", env, routeOf);
+  assert.equal(route.chargedBy, "openrouter", JSON.stringify({ priced, route: { ...route, provider: undefined } }));
+  assert.equal(capModelOf(route).chargedBy, "openrouter");
+});
+
+test("what a rated run reports spent is its providers' dollars: the same run with and without rates reports the same cost.usd", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED });
+  assert.equal((await api("POST", "/agents", agent("reported"))).status, 201);
+  const costOf = async (limits) => {
+    const created = await api("POST", "/agents/reported/runs", { input: { content: "Answer soon." }, limits });
+    assert.equal(created.status, 202, JSON.stringify(created.body));
+    await follow(api, created.body.run_id, SETTLED);
+    const read = (await api("GET", `/runs/${created.body.run_id}`)).body;
+    assert.equal(read.status, "completed", JSON.stringify(read));
+    return read.cost.usd;
+  };
+  const plain = await costOf({ time_usd: 0, other_usd: 5 });
+  const rated = await costOf({ time_usd: 0, other_usd: 5, rates: { anthropic: 1, daytona: 2 } });
+  assert.ok(plain > 0, `the faux model's answer costs something: ${plain}`);
+  assert.equal(rated, plain, "the rate counts against the cap only");
+});

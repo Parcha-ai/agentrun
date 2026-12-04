@@ -49,6 +49,8 @@ export interface AskRoute {
   readonly outputCeiling?: number | null;
   /** A model on the host's own machine (the route's `local`): its proxy waits LOCAL_MODEL_STALL_MS on a silent model. */
   readonly local?: boolean;
+  /** The provider that charges for the model (ModelRoute.chargedBy): the rate a run with rates counts the ask at. */
+  readonly chargedBy?: string;
 }
 
 /** The run's cap the ask is held to: its figure now (a raise's, else its launch's; undefined: none, and only the run's
@@ -184,7 +186,8 @@ export async function askRouteOf(model: string | undefined, env: NodeJS.ProcessE
   if (vendor === "anthropic" && openRouterOnly("anthropic-messages", env)) {
     const sent = providerFor("anthropic-messages", env, { provider: "anthropic", modelId: id }, "the SDK run's learning");
     const priced = await routeOf(`${sent.priceModel.provider}/${sent.priceModel.modelId}`);
-    const capped = { ...(priced.cost ? { cost: priced.cost } : {}), ...(priced.unpriced ? { unpriced: true } : {}), ...(priced.outputCeiling !== undefined ? { outputCeiling: priced.outputCeiling } : {}) };
+    // Priced, capped and charged as the OpenRouter route it is sent on: a run's rates count it at that charger's.
+    const capped = { ...(priced.cost ? { cost: priced.cost } : {}), ...(priced.unpriced ? { unpriced: true } : {}), ...(priced.outputCeiling !== undefined ? { outputCeiling: priced.outputCeiling } : {}), ...(priced.chargedBy === undefined ? {} : { chargedBy: priced.chargedBy }) };
     return { model: sent.modelId, provider: { api: "anthropic-messages", origin: sent.origin, credential: sent.credential, auth: sent.auth }, ...(priced.like ? { like: priced.like } : {}), ...(priced.price ? { price: priced.price } : {}), ...capped };
   }
   if (vendor === "openai" && openRouterOnly("openai-responses", env)) return routeOf(`openrouter/openai/${id}`);
