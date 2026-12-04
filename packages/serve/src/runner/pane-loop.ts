@@ -15,7 +15,7 @@
 // The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
 // (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -607,15 +607,27 @@ const charStart = (bytes: Buffer): number => {
   return at;
 };
 
+/** Whether this host names an open handle's path (/proc/self/fd, Linux); macOS doesn't. */
+const PROC_FD = existsSync("/proc/self/fd");
+
 /** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
- *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. */
-async function ownGrowth(at: string, from: number): Promise<Buffer | undefined> {
+ *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. Where the
+ *  host names a handle's path (`procFd`), that path must be `at`; elsewhere (macOS), `at` must be its own real path (no
+ *  link above it) and the file there the handle's own, by device and inode: with no other name, a file a link led the
+ *  open to elsewhere is never the one at `at`. */
+export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Promise<Buffer | undefined> {
   const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
   if (!file) return undefined;
   try {
     const held = await file.stat();
     if (!held.isFile() || held.nlink !== 1 || held.size <= from) return undefined;
-    if ((await readlink(`/proc/self/fd/${file.fd}`).catch(() => undefined)) !== at) return undefined;
+    if (procFd) {
+      if ((await readlink(`/proc/self/fd/${file.fd}`).catch(() => undefined)) !== at) return undefined;
+    } else {
+      if ((await realpath(at).catch(() => undefined)) !== at) return undefined;
+      const there = await lstat(at).catch(() => undefined);
+      if (!there || there.dev !== held.dev || there.ino !== held.ino) return undefined;
+    }
     const grown = Buffer.alloc(Math.min(held.size - from, MIRROR_READ_MAX));
     const { bytesRead } = await file.read(grown, 0, grown.length, from);
     return grown.subarray(0, bytesRead);

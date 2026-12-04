@@ -20,7 +20,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { createPaneLoop, mirrorThreads, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
@@ -144,6 +144,22 @@ test("threads: the mirror reads, as the runner, only regular files beneath Codex
   renameSync(sessions, join(home, "moved"));
   symlinkSync(outside, sessions);
   assert.deepEqual(await mirrored(), [], "sessions/ itself a link: nothing read");
+});
+
+test("threads: on a host with no /proc/self/fd (macOS) a thread file is still read, and still only the one at its own path", async (t) => {
+  const outside = scratch(t, "pane-own-runner");
+  writeFileSync(join(outside, "secret.jsonl"), '{"runner":"secret"}\n');
+  const home = scratch(t, "pane-own-home");
+  writeFileSync(join(home, "own.jsonl"), '{"own":1}\n');
+  const noProc = (at) => ownGrowth(at, 0, false);
+  assert.equal((await noProc(join(home, "own.jsonl")))?.toString("utf8"), '{"own":1}\n', "its own thread, read without /proc");
+  symlinkSync(join(outside, "secret.jsonl"), join(home, "file-link.jsonl"));
+  assert.equal(await noProc(join(home, "file-link.jsonl")), undefined, "a link: not read");
+  linkSync(join(outside, "secret.jsonl"), join(home, "hard.jsonl"));
+  assert.equal(await noProc(join(home, "hard.jsonl")), undefined, "a hard link: not read");
+  const via = join(scratch(t, "pane-own-via"), "home-link");
+  symlinkSync(home, via);
+  assert.equal(await noProc(join(via, "own.jsonl")), undefined, "a file reached through a link on the way: not read");
 });
 
 test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
