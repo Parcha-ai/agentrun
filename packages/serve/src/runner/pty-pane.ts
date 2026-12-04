@@ -35,8 +35,9 @@ import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
 import { PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 
-/** The session's own MCP server of the sandbox's files, as the CLI's MCP config names it. */
-export const SANDBOX_MCP = "sandbox";
+/** The session's own MCP server of the sandbox's files, as the CLI's MCP config names it: with an underscore, which no
+ *  saved MCP server's name may have (tool-names.ts MCP_SERVER_NAME), so an agent's own server never takes its place. */
+export const SANDBOX_MCP = "agentrun_files";
 
 /** The terminal's own names a CLI's environment gets beside its setup's, as the terminal host gives them. */
 const TERMINAL_ENV = { TERM: "xterm-256color", COLORTERM: "truecolor" } as const;
