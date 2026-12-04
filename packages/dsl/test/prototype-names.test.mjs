@@ -183,3 +183,27 @@ test('a map\'s resultPath and an escalate\'s path read own keys: toString or con
   assert.equal(result.status, 'complete');
   assert.deepEqual(events.filter((event) => event.type === 'escalate.evaluated').map((event) => [event.detail.fired, event.detail.path_resolved]), [[false, false]]);
 });
+
+test('a document with cost advice, a derived input key\'s finding and a reserved name warns of all three, in that order', () => {
+  const workflow = { v: 2, name: 'both', schemas: { Any: { type: 'object' }, In: { type: 'object', properties: { items: { type: 'array' } } } },
+    input: { schemaId: 'In' }, output: { schemaId: 'Any' },
+    root: chain(
+      // First: a map or a code node with no `as` leaves the state after it unknown to the reachability checks.
+      { node: 'agent', label: 'ask', instructions: 'Do it.', out: 'Any', as: 'asked', requires: ['nowhere'] },
+      { node: 'map', label: 'each', itemsPath: 'items', as: 'outs', body: { node: 'code', label: 'one', code: 's => ({})' } },
+      { node: 'code', label: 'toString', code: 's => 1' },
+    ) };
+  const order = [/^map "each": each item's result is its whole state/, /^STATE_PATH_UNPRODUCED at \/root\/steps\/0: /, /^root\.steps\[2\] \(toString\): label "toString" is a reserved name, one an object's prototype has; rename it on your next save$/];
+  for (let i = 0; i < 2; i += 1) {
+    const warned = validateWorkflow(workflow, { reservedNames: 'warn' });
+    assert.equal(warned.ok, true, (warned.errors ?? []).join('; '));
+    assert.equal(warned.warnings.length, order.length, JSON.stringify(warned.warnings));
+    warned.warnings.forEach((warning, at) => assert.match(warning, order[at]));
+    assert.deepEqual(warned.reserved, [{ path: '/root/steps/2', field: 'label', name: 'toString' }]);
+  }
+  // A save's check: the reserved name is its issue, and the advice and the derived finding stay warnings, in order.
+  const refused = validateWorkflow(workflow);
+  assert.deepEqual(refused.issues.map(({ code, path }) => [code, path]), [['NODE_FIELD_INVALID', '/root/steps/2']]);
+  assert.equal(refused.warnings.length, 2, JSON.stringify(refused.warnings));
+  refused.warnings.forEach((warning, at) => assert.match(warning, order[at]));
+});

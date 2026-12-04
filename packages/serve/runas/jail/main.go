@@ -19,7 +19,7 @@
 //
 // applies the same layers to itself, execs itself as exec execs a program, tries each reach a script must not have
 // (rows.go) against the victim (by default its parent: the server that asks), and prints what held as JSON; it exits
-// 0 only if every layer held and every reach was blocked.
+// 0 only if every layer held, every reach was blocked, and its report was written (to a pipe or a terminal).
 //
 // Unlike agentrun-runas beside it, this binary has no file capabilities and every uid may run it: a run's process
 // starts it, whatever uid that run has. Build with CGO_ENABLED=0.
@@ -229,7 +229,7 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 	layers, err := confine(policy{parent: caller, reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
 	said, _ := json.Marshal(layers)
 	if err != nil {
-		return printReport(stdout, report{Arch: native.name, Layers: layers})
+		return printReport(stdout, stderr, report{Arch: native.name, Layers: layers})
 	}
 	err = syscall.Exec(self, []string{self, "probe-rows", strconv.Itoa(t.victim), t.secret, t.scratch, string(said)}, []string{})
 	say(stderr, "probe: exec %s: %v", self, err)
@@ -327,12 +327,17 @@ func cmdProbeRows(args []string, stdout, stderr io.Writer) int {
 	for _, l := range layers {
 		ok = ok && l.OK
 	}
-	return printReport(stdout, report{Arch: native.name, OK: ok, Layers: layers, Rows: rows})
+	return printReport(stdout, stderr, report{Arch: native.name, OK: ok, Layers: layers, Rows: rows})
 }
 
-func printReport(stdout io.Writer, r report) int {
+func printReport(stdout, stderr io.Writer, r report) int {
 	out, _ := json.Marshal(r)
-	fmt.Fprintf(stdout, "%s\n", out)
+	// A report not written is a failed probe: its status is what a caller that reads none of it goes by. Past the
+	// jail's layers, stdout takes it only as a pipe or a terminal (a regular file can't grow under RLIMIT_FSIZE 0).
+	if _, err := fmt.Fprintf(stdout, "%s\n", out); err != nil {
+		say(stderr, "probe: its report was not written (%v): give it a pipe", err)
+		return 1
+	}
 	if !r.OK {
 		return 1
 	}

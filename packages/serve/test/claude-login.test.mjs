@@ -509,12 +509,12 @@ test("one owner: refused in one line where more than one person can start runs, 
  *  `.claude.json` (`CLAUDE_CONFIG_DIR`, else the home). `auth login` writes both and leaves `ended` beside itself; `auth
  *  status` says signed in where the credentials are, with the account's email where the account is. `mode`: `sign`
  *  (signs in at once), `wait` (waits for a browser that never answers, its pid in `pids()`), `refuse` (exits 1), or
- *  `hold-stop` (waits as `wait` does, and once sent its stop, leaves `stopping` beside itself and exits only after
- *  `release()`). `mode(m)` sets the mode for the calls after it. Each call is noted with the variables it got; a CLI
+ *  `hold-stop` (waits as `wait` does, leaves `holding` beside itself once its stop is trapped, and once sent its stop,
+ *  leaves `stopping` beside itself and exits only after `release()`). `mode(m)` sets the mode for the calls after it. Each call is noted with the variables it got; a CLI
  *  still waiting is ended after the test. */
 async function signInCli(t, mode) {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "claude-sign-in-cli-"));
-  const [cli, record, pidFile, ended, modeFile, stopping, released] = ["claude", "calls.jsonl", "pids", "ended", "mode", "stopping", "released"].map((name) => join(dir, name));
+  const [cli, record, pidFile, ended, modeFile, holding, stopping, released] = ["claude", "calls.jsonl", "pids", "ended", "mode", "holding", "stopping", "released"].map((name) => join(dir, name));
   writeFileSync(
     cli,
     `#!/bin/sh
@@ -528,6 +528,7 @@ if [ "$1 $2" = "auth login" ]; then
     echo $$ >> '${pidFile}'
     trap 'kill $waiting 2>/dev/null; : > "${stopping}"; while [ ! -f "${released}" ]; do sleep 0.05; done; exit 0' TERM
     sleep 300 & waiting=$!; echo $waiting >> '${pidFile}'
+    : > '${holding}'
     wait $waiting
     exit 0
   fi
@@ -558,7 +559,7 @@ fi
   });
   const calls = () => (existsSync(record) ? readFileSync(record, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
   t.after(() => writeFileSync(released, ""));
-  return { cli, calls, pids, ended, stopping, mode: (next) => writeFileSync(modeFile, next), release: () => writeFileSync(released, "") };
+  return { cli, calls, pids, ended, holding, stopping, mode: (next) => writeFileSync(modeFile, next), release: () => writeFileSync(released, "") };
 }
 
 /** Whether process `pid` is still there. */
@@ -2601,6 +2602,9 @@ test("a run asked while a turn-off's turn is still going looks at the login's fo
   const signIn = await api("POST", "/settings/claude-login/login");
   assert.equal(signIn.status, 200, JSON.stringify(signIn.body));
   assert.equal(signIn.body.sign_in?.state, "waiting", JSON.stringify(signIn.body));
+  // The sign-in answers "waiting" once its CLI is started, which may be before the CLI has trapped its stop: a stop sent
+  // then ends it at once, and it never leaves `stopping`. The turn-off goes once the CLI holds its stop.
+  await until(() => existsSync(fake.holding), "the sign-in's CLI trapped its stop");
   const turningOff = api("DELETE", "/settings/claude-login");
   await until(() => existsSync(fake.stopping), "the turn-off's stop reached the sign-in's CLI");
   const running = start();
