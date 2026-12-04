@@ -9,6 +9,8 @@
 // run's saved progress asks it at, and a reader names it by that path's node in the run's graph.
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import type { EntryLike, TimelineEvent } from "./timeline/index.js";
+import { redactedOutput } from "./key-refusal.js";
+import type { RunCut } from "./run-cut.js";
 
 /** One request in flight. `name`: the model, by the id its request names (`inkling-2-mini`), the tool, or `decision` for
  *  a workflow decision's request. `started_at`: when it was sent (null for a model request a booking recorded before
@@ -54,6 +56,12 @@ export function decisionPlaces(pin: { decisions?: Record<string, Record<string, 
     for (const [id, request] of Object.entries(requests ?? {})) if (request?.status === "requested") places.set(id, at);
   }
   return places;
+}
+
+/** The `places` (decisionPlaces) a page may give, under the run's cut: an execution path is the run's own words (a route's
+ *  branch is named by the workflow's author), so one a cut value would change is left out, and a run withheld places none. */
+export function placesShown(places: ReadonlyMap<string, string>, cut: RunCut): Map<string, string> | undefined {
+  return cut === "unreadable" ? undefined : new Map([...places].filter(([, at]) => redactedOutput(at, cut.values) === at));
 }
 
 /** The model requests a run's sessions sent and have not had answered (unanswered). A workflow decision's (`decision:<id>`)

@@ -96,7 +96,7 @@
 // - placeholderNode makes the smallest node of a kind that holds no nodes: wrap makes containers of nodes that exist.
 
 import { workflowGraph } from "./graph.js";
-import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
+import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, isPrototypeName, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
 
 type Json = Record<string, unknown>;
 /** A workflow document as JSON: an object whose `root` is a node. */
@@ -581,9 +581,9 @@ const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node =
 /** Whether `text` names `word` as a whole word, or one of its engine-owned `<word>$...` keys. */
 const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_])`).test(text);
 /** Refuse a name `Object.prototype` has (`constructor`, `toString`, `__proto__` and the rest), or `prototype`, as a
- *  label, an `as`, a `failedAs` or a route branch: a read of one that nothing wrote would find the prototype's value. */
+ *  label, an `as`, a `failedAs` or a route branch (vocabulary.ts isPrototypeName, the validator's rule too). */
 const refusePrototypeName = (name: unknown, path: string): void => {
-  if (typeof name === "string" && (name === "prototype" || Object.hasOwn(Object.prototype, name))) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
+  if (typeof name === "string" && isPrototypeName(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
 };
 
 /** A rewrite of state paths: given a path's head (its first dotted segment), the JSON Pointer, from the node, of the
@@ -761,7 +761,7 @@ const namesUsed = (doc: Json, entries: Entry[], scope: string, self?: Entry): Se
 /** A name no name in `used` has, added to it: `base` itself when free, else its stem with the smallest `_<n>` from 2. */
 const fresh = (base: string, used: Set<string>): string => {
   const stem = base.replace(/_\d+$/, "") || "node";
-  if (!used.has(stem) && stem === base && !RESERVED_KEYS.has(stem)) { used.add(stem); return stem; }
+  if (!used.has(stem) && stem === base && !RESERVED_KEYS.has(stem) && !isPrototypeName(stem)) { used.add(stem); return stem; }
   for (let n = 2; ; n += 1) {
     const name = `${stem}_${n}`;
     if (!used.has(name)) { used.add(name); return name; }
@@ -1283,12 +1283,13 @@ export function freshName(doc: WorkflowDocument, base: string): string {
   const before = documentOf(doc);
   if (typeof base !== "string" || !KEY_NAME.test(base)) throw new EditError("NAME_INVALID", "", `a name takes letters, digits and "_" only: ${JSON.stringify(base)}`);
   const entries = entriesOf(before);
-  const used = new Set<string>([...Object.getOwnPropertyNames(Object.prototype), "prototype"]);
+  const used = new Set<string>();
   // Each workflow node's path is a scope, its child's first node not yet inserted included: that node is named here.
   const scopes = ["", ...entries.filter((entry) => entry.node.node === "workflow").map((entry) => entry.path)];
   for (const scope of scopes) for (const name of namesUsed(before, entries, scope)) used.add(name);
-  // `base` itself when free, numbered or not; `fresh` alone numbers a numbered base from its stem even when it is free.
-  if (!used.has(base) && !RESERVED_KEYS.has(base)) return base;
+  // `base` itself when free, numbered or not, and no reserved name (vocabulary.ts isPrototypeName, the validator's rule);
+  // `fresh` alone numbers a numbered base from its stem even when it is free.
+  if (!used.has(base) && !RESERVED_KEYS.has(base) && !isPrototypeName(base)) return base;
   return fresh(base, used);
 }
 
