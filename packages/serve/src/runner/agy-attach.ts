@@ -35,10 +35,9 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { AGY_CLI } from "../attach-clis.js";
-import { linkScript, PANE_SH } from "./claude-attach.js";
+import { linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
 import { BOX_CWD } from "./codex-attach.js";
 import { installOf, portOf } from "./pane-jail.js";
-import { RUNNER_CWD_ENV } from "./pane-sh.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
 import type { PtyPane, PtyPaneCommon, PtyPaneJailed } from "./pty-pane.js";
 
