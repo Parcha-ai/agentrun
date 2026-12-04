@@ -47,7 +47,8 @@
 //     session leader, taken by TIOCSCTTY when no session holds it), and the CLI runs in the jail's foreground group: so
 //     /dev/tty opens, and resizes and the person's ^C reach the CLI, under either tier. The jail takes ^C, ^\ and ^Z
 //     and does nothing. A terminal it can't take (another session's: that session reads what the person types) refuses
-//     the pane.
+//     the pane. That is its one terminal: a pty master anywhere, or any other terminal among its stdio and kept
+//     descriptors (the server's own, inherited), refuses it too, by the kernel's answer (TIOCGPTN, TIOCGSID).
 //
 // It refuses, in words and with exit 126, when any layer or gate fails: no pane runs half-confined.
 package main
@@ -630,7 +631,7 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 		}},
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
-		{"session", paneSession},
+		{"session", func() (string, error) { return paneSession(p.keepFds) }},
 		{"subreaper", func() (string, error) {
 			if err := prctl(36, 1, 0, 0, 0); err != nil { // PR_SET_CHILD_SUBREAPER
 				return "", err
@@ -1038,21 +1039,75 @@ const (
 // it can't take (another session holds it, or stdin is open write-only) refuses the pane: that session reads what the
 // person types and sets the terminal's modes (its echo), and the pane would race it for each key with no resize and
 // no ^C. A shell that forks the jail, not execs it, leaves it there.
-func paneSession() (string, error) {
+//
+// That is the pane's one terminal (onlyItsTerminal): a pty master anywhere, or any other terminal among its stdio and
+// kept descriptors, refuses the pane.
+func paneSession(keep []int) (string, error) {
 	said, err := newSession()
 	if err != nil {
 		return "", err
 	}
+	if isTerminal(0) {
+		// Before TIOCSCTTY, which on a master takes that master's other end as the session's terminal.
+		if err := notAMaster(0); err != nil {
+			return "", err
+		}
+		var sid int32
+		if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocgsid, uintptr(unsafe.Pointer(&sid))); e == 0 && int(sid) == os.Getpid() {
+			said += "; stdin its terminal"
+		} else if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocsctty, 0); e != 0 {
+			return "", fmt.Errorf("stdin is a terminal it can't take as its session's (%s): another session holds it, or it is open write-only; exec the jail as its terminal's session leader (forkpty, then exec; a shell that forks it leaves it in the shell's session)", errText(e))
+		} else {
+			said += "; stdin's terminal taken as its own"
+		}
+	}
+	if err := onlyItsTerminal(keep); err != nil {
+		return "", err
+	}
+	return said, nil
+}
+
+// onlyItsTerminal refuses, among stdio and the kept descriptors, every terminal that isn't the session's own, by the
+// kernel's answer: TIOCGSID names this session only on its controlling terminal (through /dev/tty too, and in any
+// devpts). A pty master is refused outright: writing to it types into whatever runs on its other end (TIOCSTI by
+// another name). With no terminal on stdin the session has none, so any terminal at all refuses. A descriptor on
+// another terminal (the server's own, inherited from a person's shell) reads what they type and sets its echo.
+func onlyItsTerminal(keep []int) error {
+	for _, fd := range append([]int{0, 1, 2}, keep...) {
+		if !isTerminal(fd) {
+			continue
+		}
+		if err := notAMaster(fd); err != nil {
+			return err
+		}
+		var sid int32
+		if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, uintptr(fd), tiocgsid, uintptr(unsafe.Pointer(&sid))); e != 0 || int(sid) != os.Getpid() {
+			return fmt.Errorf("fd %d is a terminal, not its session's: a pane's one terminal is its session's, on stdin; give it pipes or /dev/null, never the server's own stdio", fd)
+		}
+	}
+	return nil
+}
+
+// isTerminal answers whether fd is a terminal: TCGETS answers on one.
+func isTerminal(fd int) bool {
 	var termios [64]byte
-	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tcgets, uintptr(unsafe.Pointer(&termios[0]))); e != 0 {
-		return said, nil
+	_, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, uintptr(fd), tcgets, uintptr(unsafe.Pointer(&termios[0])))
+	return e == 0
+}
+
+// notAMaster refuses a terminal's master end: a Unix 98 one (TIOCGPTN answers on a master alone) or a legacy BSD one
+// (device major 2; a kernel with none configured has none to open).
+func notAMaster(fd int) error {
+	var n uint32
+	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&n))); e == 0 {
+		return fmt.Errorf("fd %d is a terminal's pty master: writing to it types into what runs on its other end", fd)
 	}
-	var sid int32
-	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocgsid, uintptr(unsafe.Pointer(&sid))); e == 0 && int(sid) == os.Getpid() {
-		return said + "; stdin its terminal", nil
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("fd %d is a terminal it can't stat: %w", fd, err)
 	}
-	if _, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, 0, tiocsctty, 0); e != 0 {
-		return "", fmt.Errorf("stdin is a terminal it can't take as its session's (%s): another session holds it, or it is open write-only; exec the jail as its terminal's session leader (forkpty, then exec; a shell that forks it leaves it in the shell's session)", errText(e))
+	if dev := uint64(st.Rdev); (dev>>8)&0xfff|(dev>>32)&^0xfff == 2 {
+		return fmt.Errorf("fd %d is a terminal's legacy pty master: writing to it types into what runs on its other end", fd)
 	}
-	return said + "; stdin's terminal taken as its own", nil
+	return nil
 }

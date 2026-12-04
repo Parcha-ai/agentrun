@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -196,16 +198,21 @@ func checkHeld(t *testing.T, out string, err error) {
 	}
 }
 
-// paneTtyHelper is TestHelper's `panetty JAIL`: on this one thread, the jail's session step and the pane's layers but
+// paneTtyHelper is TestHelper's `panetty JAIL [FD...]`: on this one thread, the jail's session step and the pane's layers but
 // its gate, the terminal's signals taken as the jail takes them, then the jail's pane-child running JAIL pane-tty.
 func paneTtyHelper(args []string) int {
 	runtime.LockOSThread()
 	jail := args[0]
+	var keep []int
+	for _, a := range args[1:] {
+		fd, _ := strconv.Atoi(a)
+		keep = append(keep, fd)
+	}
 	sigs := make(chan os.Signal, 16)
 	signal.Notify(sigs, paneIgnore...)
-	_, err := paneSession()
+	_, err := paneSession(keep)
 	if err == nil {
-		_, err = keepDescriptors(nil)
+		_, err = keepDescriptors(keep)
 	}
 	var abi int
 	if err == nil {
@@ -226,7 +233,7 @@ func paneTtyHelper(args []string) int {
 	}
 	pid, err := syscall.ForkExec(jail, []string{jail, "pane-child", "--", jail, "pane-tty"}, &syscall.ProcAttr{
 		Env:   []string{},
-		Files: []uintptr{0, 1, 2},
+		Files: childFiles(keep),
 		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
 	})
 	if err != nil {
@@ -285,4 +292,253 @@ func TestPrivilegedATerminalMadeOutsideIsThePanesUnderItsOwnUid(t *testing.T) {
 			checkTerminal(t, out, err)
 		})
 	}
+}
+
+// newTerminal makes a pseudo-terminal held until the test ends: its master, its other end (opened as no process's
+// controlling terminal), and what came out of it so far.
+func newTerminal(t *testing.T) (*os.File, func() string) {
+	t.Helper()
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Skipf("no terminal to make: %v", err)
+	}
+	path, err := ptyPeerPath(int(ptmx.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slave, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var out bytes.Buffer
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := ptmx.Read(buf)
+			mu.Lock()
+			out.Write(buf[:n])
+			mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { slave.Close(); ptmx.Close() })
+	return slave, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return out.String()
+	}
+}
+
+// strayTerminals are the ways a pane could be handed a terminal that isn't its session's: the server's own terminal
+// on fd 2 (a driver that inherits the server's stdio, the server started in a person's terminal), a second terminal
+// on fd 1 beside the session's, and a kept descriptor that is another terminal. Each answers its command's stdio and
+// kept files, whether it starts the command as the session leader of its stdin's terminal, the kept fds' flags, the
+// fd the refusal must name, and where the refusal is written.
+func strayTerminals(t *testing.T) map[string]func() (files []*os.File, leader bool, keep []string, fd string, said func() string) {
+	t.Helper()
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { null.Close() })
+	return map[string]func() ([]*os.File, bool, []string, string, func() string){
+		"the server's terminal on fd 2": func() ([]*os.File, bool, []string, string, func() string) {
+			server, said := newTerminal(t)
+			return []*os.File{null, null, server}, false, nil, "fd 2", said
+		},
+		"a second terminal on fd 1": func() ([]*os.File, bool, []string, string, func() string) {
+			own, said := newTerminal(t)
+			other, _ := newTerminal(t)
+			return []*os.File{own, other, own}, true, nil, "fd 1", said
+		},
+		"another terminal on a kept fd": func() ([]*os.File, bool, []string, string, func() string) {
+			own, said := newTerminal(t)
+			other, _ := newTerminal(t)
+			return []*os.File{own, own, own, other}, true, []string{"3"}, "fd 3", said
+		},
+		// TIOCSCTTY on a master takes its other end as the session's terminal, and the CLI would type into whatever
+		// runs there by writing to stdin.
+		"a pty master on fd 0": func() ([]*os.File, bool, []string, string, func() string) {
+			out, said := pipeOut(t)
+			return []*os.File{ptyMaster(t), out, out}, false, nil, "fd 0", said
+		},
+		// Every master has the one device number, so a check by st_rdev would pass this beside a master on stdin.
+		"a pty master on fd 1": func() ([]*os.File, bool, []string, string, func() string) {
+			own, said := newTerminal(t)
+			return []*os.File{own, ptyMaster(t), own}, true, nil, "fd 1", said
+		},
+	}
+}
+
+// startStray runs cmd on the files a stray-terminal case gives, and answers how it ended.
+func startStray(t *testing.T, cmd *exec.Cmd, files []*os.File, leader bool) error {
+	t.Helper()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
+	cmd.ExtraFiles = files[3:]
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	if leader {
+		cmd.SysProcAttr.Setsid, cmd.SysProcAttr.Setctty, cmd.SysProcAttr.Ctty = true, true, 0
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(60 * time.Second):
+		cmd.Process.Kill()
+		<-done
+		t.Fatal("ran past 60 s")
+		return nil
+	}
+}
+
+// checkStray fails unless the pane was refused with 126, nothing run, in words naming the stray terminal's fd.
+func checkStray(t *testing.T, err error, fd string, said func() string) {
+	t.Helper()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused {
+		t.Errorf("%v; want %d, nothing run\n%s", err, exitRefused, said())
+	}
+	// The refusal reaches the terminal it was written on a moment after the exit.
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(said(), fd+" is a terminal") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if out := said(); !strings.Contains(out, fd+" is a terminal") || !strings.Contains(out, "nothing ran") || strings.Contains(out, ttyReady) {
+		t.Errorf("want a refusal naming %s, nothing run: %q", fd, out)
+	}
+}
+
+// Under the pane's layers here: a pane gets a terminal only as its session's own, on stdin. Any other terminal among
+// its stdio and kept descriptors refuses it, the server's own terminal on fd 2 first: a descriptor on the person's
+// terminal reads what they type and sets its echo.
+func TestAPaneRefusesATerminalNotItsSessionsUnderItsLayers(t *testing.T) {
+	if abi := abiHere(t); abi < 4 {
+		t.Skipf("Landlock ABI %d: a pane needs 4", abi)
+	}
+	notAsRoot(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	jail := jailBinary(t)
+	for name, stray := range strayTerminals(t) {
+		t.Run(name, func(t *testing.T) {
+			files, leader, keep, fd, said := stray()
+			cmd := exec.Command(self, append([]string{"-test.run=^TestHelper$", "--", "panetty", jail}, keep...)...)
+			cmd.Env = []string{}
+			checkStray(t, startStray(t, cmd, files, leader), fd, said)
+		})
+	}
+}
+
+// Tier B, the real `pane`: the same terminals refuse it.
+func TestAPaneRefusesATerminalNotItsSessionsUnderTierB(t *testing.T) {
+	tierB(t, "TestAPaneRefusesATerminalNotItsSessionsUnderItsLayers")
+	notAsRoot(t)
+	jail := jailBinary(t)
+	for name, stray := range strayTerminals(t) {
+		t.Run(name, func(t *testing.T) {
+			files, leader, keep, fd, said := stray()
+			args := []string{"pane", "--parent", caller, "--read", "/proc"}
+			for _, k := range keep {
+				args = append(args, "--keep-fd", k)
+			}
+			cmd := exec.Command(jail, append(args, "--", jail, "pane-tty")...)
+			cmd.Env = []string{}
+			checkStray(t, startStray(t, cmd, files, leader), fd, said)
+		})
+	}
+}
+
+// ptyMaster makes a pseudo-terminal held until the test ends, its other end open, and answers its master.
+func ptyMaster(t *testing.T) *os.File {
+	t.Helper()
+	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Skipf("no terminal to make: %v", err)
+	}
+	path, err := ptyPeerPath(int(ptmx.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slave, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { slave.Close(); ptmx.Close() })
+	return ptmx
+}
+
+// pipeOut is a pipe's write end held until the test ends, and what came out of its read end so far.
+func pipeOut(t *testing.T) (*os.File, func() string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var out bytes.Buffer
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			mu.Lock()
+			out.Write(buf[:n])
+			mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { w.Close(); r.Close() })
+	return w, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return out.String()
+	}
+}
+
+// viaDevTty is a shell that opens its terminal through /dev/tty as fd 3, then execs the rest: the same terminal as
+// the session's, on a descriptor whose device number is /dev/tty's (5:0), not the terminal's own.
+func viaDevTty(argv ...string) *exec.Cmd {
+	return exec.Command("/bin/sh", append([]string{"-c", `exec 3<>/dev/tty; exec "$@"`, "sh"}, argv...)...)
+}
+
+// A descriptor on the session's own terminal, opened through /dev/tty and kept, is the session's: the pane runs.
+func TestAPaneKeepsItsTerminalOpenedThroughDevTtyUnderItsLayers(t *testing.T) {
+	if abi := abiHere(t); abi < 4 {
+		t.Skipf("Landlock ABI %d: a pane needs 4", abi)
+	}
+	notAsRoot(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := viaDevTty(self, "-test.run=^TestHelper$", "--", "panetty", jailBinary(t), "3")
+	cmd.Env = []string{}
+	out, err := onTerminal(t, cmd, ttyLeader)
+	checkTerminal(t, out, err)
+}
+
+// Tier B, the real `pane`: the same.
+func TestAPaneKeepsItsTerminalOpenedThroughDevTtyUnderTierB(t *testing.T) {
+	tierB(t, "TestAPaneKeepsItsTerminalOpenedThroughDevTtyUnderItsLayers")
+	notAsRoot(t)
+	jail := jailBinary(t)
+	cmd := viaDevTty(jail, "pane", "--parent", caller, "--read", "/proc", "--keep-fd", "3", "--", jail, "pane-tty")
+	cmd.Env = []string{}
+	out, err := onTerminal(t, cmd, ttyLeader)
+	if !strings.Contains(out, "pane: tier B") {
+		t.Errorf("the gate's line: %q", out)
+	}
+	checkTerminal(t, out, err)
 }
