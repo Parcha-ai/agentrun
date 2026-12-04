@@ -108,7 +108,9 @@ async function firstRequest(model) {
 
 test("the adapter's answer is what the pinned Codex offers the model, on each catalog id and on ids Codex matches loosely", { skip, timeout: 180_000 }, async () => {
   const ids = [...Object.keys(CODE_MODE_CATALOG), 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.1-sol-mini', 'openai/gpt-6.1-sol', 'a/b/gpt-6-luna', 'a/gpt-6-luna/x', 'gpt-5.5-sol', 'GPT-6-LUNA', 'classic-test'];
-  const seen = await Promise.all(ids.map(async (model) => [model, await firstRequest(model)]));
+  // Five sessions at a time, so a loaded machine does not run twenty Codex processes at once.
+  const seen = [];
+  for (let at = 0; at < ids.length; at += 5) seen.push(...(await Promise.all(ids.slice(at, at + 5).map(async (model) => [model, await firstRequest(model)]))));
   for (const [model, { request, own }] of seen) {
     const offered = codeModeOffer(request);
     const codeMode = offered.items > 0 && (offered.namespace ?? []).includes('exec');
