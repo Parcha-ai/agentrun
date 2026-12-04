@@ -25,10 +25,12 @@
 //   second-to-last branch, a route's second-to-last branch or a body.
 // - move counts `index` in the document as given: the drop point a canvas shows between two steps.
 // - duplicate puts the copy right after the node, in a chain if the node sits alone in its slot. Every node of the
-//   copy gets a fresh label. Every key the copy writes (`as`, `failedAs`, or the label of an agent, decide or extract
-//   with no `as`) gets a fresh name, off every name its scope uses (a copied child workflow's own input keys
+//   copy gets a fresh label. Every key the copy writes (`as`, `failedAs`, or the label of an agent, decide, extract or
+//   code node with no `as`) gets a fresh name, off every name its scope uses (a copied child workflow's own input keys
 //   included), and the copy's own references to those keys follow them, a copied route's branches and a copied
-//   verifier's state included (both read the node's own `as`). Code is copied as it is.
+//   verifier's state included (both read the node's own `as`). Code is copied as it is, so a copied code node writes
+//   the same record keys as its source: duplicating a code branch of a parallel gives two branches that write one key,
+//   which the run refuses.
 // - wrap takes one node, or consecutive steps or branches of one container, and fills the new container's fields
 //   with placeholders the validator flags:
 //   - map: `itemsPath: ""` and a fresh `as`;
@@ -47,8 +49,9 @@
 // - setField writes exactly the field it names, as given. It refuses the kind, a child slot (use the tree
 //   operations), a field the node's kind or route form does not have, and the removal of a required field. Setting a
 //   label this way carries nothing; rename does.
-// - rename changes a node's label. When that label is the key the node writes (an agent, decide or extract with no
-//   `as`), every reference in scope follows it: the `{placeholders}` in state maps, call args, input, env and
+// - rename changes a node's label. When that label is the key the node writes (an agent, decide, extract or code node
+//   with no `as`; a code node writes there when its code returns something other than a record), every reference in
+//   scope follows it: the `{placeholders}` in state maps, call args, input, env and
 //   produces, a child workflow's input, `escalate.summary`, and pick and sift `describe` (all but its own `item`),
 //   plus the state paths in itemsPath, valuePath, resultPath, requires and predicates (`path`, `key`, quote_missing's
 //   `pages`, under `not` too), and the workflow's `output.path`.
@@ -57,18 +60,21 @@
 //     the nearest enclosing map (whose `resultPath` reads the item's state) or child workflow (whose `output.path`
 //     reads it). A sibling branch of a parallel or a route does not see the write.
 //   - Instructions are literal and never rewritten. Code is never rewritten either: the code and shell sources in
-//     scope that mention the old key are listed in `mentions`, for the caller to show. The validator does not see a
-//     read inside code, so that list is the only warning.
+//     scope that mention the old key (or one of its `<key>$...` keys) are listed in `mentions`, for the caller to
+//     show. So is a renamed code node's own code when it names the old key: a record it returns with that key still
+//     writes the old name. The validator does not see a read inside code, so that list is the only warning.
 //   - rename refuses a name another node's label or key holds, or that a reference, an input or a code source in
 //     scope already uses. It also refuses to rename a key another node in scope or the input also writes, since it
-//     can't tell whose readers are whose.
+//     can't tell whose readers are whose. No label, key or route branch takes `__proto__`, `constructor` or
+//     `prototype`, which an object's prototype answers to.
 // - renameKey renames the key a node writes: its `as` when it has one (any kind, a map's and a decision node's
-//   included), else its label when that is the key, where it gives the document rename gives. The references in scope
-//   follow it as they follow rename, `<key>$answers` and `<key>$verify` included, and so do the reads a node makes of
-//   its own `as`: a route's branches (the route writes its choice before they run) and a verifier's state. It takes
-//   a name of letters, digits and "_", refuses names and keys as rename does, and refuses a node that writes no key of
-//   its own (a chain, parallel, loop, escalate, report or artifact, or a code node with no `as`, whose keys are its
-//   code's). A map's `failedAs` is not renamed with its `as`.
+//   included), else its label when that is the key, where it gives the document rename gives; with
+//   `{ field: "failedAs" }`, a map's `failedAs`. The references in scope follow it as they follow rename,
+//   `<key>$answers` and `<key>$verify` included, and so do the reads a node makes of its own `as`: a route's branches
+//   (the route writes its choice before they run) and a verifier's state. It takes a name of letters, digits and "_",
+//   refuses names and keys as rename does (all but the node's own label, which its key may take), and refuses a node
+//   that writes no such key: a chain, parallel, loop, escalate, report or artifact, or a node with no `failedAs` when
+//   that is the field.
 
 import { workflowGraph } from "./graph.js";
 import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
@@ -112,9 +118,9 @@ export const EDIT_ERROR_CODES = [
   "INDEX_OUT_OF_RANGE",
   /** The node is not a node of a known kind with its required fields and only its own fields. */
   "NODE_INVALID",
-  /** setField or rename named a field the node may not have written that way. */
+  /** setField, rename or renameKey named a field the node may not have written that way, or that it lacks. */
   "FIELD_INVALID",
-  /** The name is empty, holds a "$", or is no state key where the name is one. */
+  /** The name is empty, holds a "$", is no state key where the name is one, or is one an object's prototype answers to. */
   "NAME_INVALID",
   /** Another node's label or key already holds the name, or a reference, input or code source uses it. */
   "NAME_TAKEN",
@@ -518,9 +524,10 @@ const putInstead = (draft: Draft, doc: Json, entry: Entry, nodes: Json[], count 
 const KEY_NAME = /^[A-Za-z0-9_]+$/;
 const WHOLE_PLACEHOLDER = /^\{([a-zA-Z0-9_.$]+)(\?)?\}$/;
 const INNER_PLACEHOLDER = /\{([a-zA-Z0-9_.$]+)\}/g;
-/** Whether a node writes state under its label: an agent, decide or extract with no `as`. */
-const labelIsKey = (node: Json): boolean => (node.node === "agent" || node.node === "decide" || node.node === "extract") && node.as === undefined;
-/** The state keys a node writes, as its fields name them (a code node's returned keys are its code's). */
+/** Whether a node writes state under its label: an agent, decide, extract or code node with no `as`. A code node writes
+ *  there when its code returns something other than a record; a record's own keys are its code's. */
+const labelIsKey = (node: Json): boolean => (node.node === "agent" || node.node === "decide" || node.node === "extract" || node.node === "code") && node.as === undefined;
+/** The state keys a node writes, as its fields name them (the keys of a record a code node returns are its code's). */
 const keysWritten = (node: Json): string[] => [
   ...(typeof node.as === "string" ? [node.as] : []),
   ...(labelIsKey(node) && typeof node.label === "string" ? [node.label] : []),
@@ -528,7 +535,11 @@ const keysWritten = (node: Json): string[] => [
 ];
 /** The literal sources of a code node or a call: never interpolated, never rewritten. */
 const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node === "call" ? ["code", "command"] : []).flatMap((field) => typeof node[field] === "string" ? [node[field] as string] : []);
-const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_$])`).test(text);
+/** Whether `text` names `word` as a whole word, or one of its engine-owned `<word>$...` keys. */
+const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_])`).test(text);
+/** Names an object's prototype answers to, which no label, key or branch takes: a read of one that nothing wrote would
+ *  find the prototype's value. */
+const PROTOTYPE_NAMES: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
 /** A rewrite of state paths: given a path's head (its first dotted segment), the head to write instead. */
 type Rename = (head: string) => string;
@@ -657,16 +668,16 @@ const inputKeys = (doc: Json, entries: Entry[], scope: string): Set<string> => {
   if (owner && isObject(owner.input)) for (const key of Object.keys(owner.input)) keys.add(key);
   return keys;
 };
-/** Every name a key of the scope could clash with: labels, keys written, input keys, the heads of references, the words
- *  of code and shell sources, and the engine's own keys. */
-const namesUsed = (doc: Json, entries: Entry[], scope: string): Set<string> => {
+/** Every name a key of the scope could clash with: labels (all but `self`'s), keys written, input keys, the heads of
+ *  references, the words of code and shell sources (and the key a `<key>$...` word names), and the engine's own keys. */
+const namesUsed = (doc: Json, entries: Entry[], scope: string, self?: Entry): Set<string> => {
   const used = new Set([...RESERVED_KEYS, ...inputKeys(doc, entries, scope)]);
   for (const entry of entries) {
-    if (typeof entry.node.label === "string") used.add(entry.node.label);
+    if (typeof entry.node.label === "string" && entry !== self) used.add(entry.node.label);
     if (entry.scope !== scope) continue;
     for (const key of keysWritten(entry.node)) used.add(key);
     for (const head of headsRead(entry.node)) used.add(head);
-    for (const source of sourcesOf(entry.node)) for (const word of source.match(/[A-Za-z0-9_$]+/g) ?? []) used.add(word);
+    for (const source of sourcesOf(entry.node)) for (const word of source.match(/[A-Za-z0-9_$]+/g) ?? []) used.add(word).add(word.split("$")[0]);
   }
   const output = workflowOf(doc, entries, scope).output;
   if (isObject(output) && typeof output.path === "string") used.add(output.path.split(".")[0]);
@@ -889,6 +900,7 @@ export function addBranch(doc: WorkflowDocument, path: string, node: WorkflowNod
   }
   if (entry.node.node !== "route") throw new EditError("SLOT_INVALID", path, `a ${String(entry.node.node)} node has no branches`);
   if (typeof name !== "string" || !name.trim()) throw new EditError("NAME_INVALID", path, "a route branch needs a name");
+  if (PROTOTYPE_NAMES.has(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype answers to`);
   if (isObject(entry.node.branches) && Object.hasOwn(entry.node.branches, name)) throw new EditError("BRANCH_TAKEN", path, `${path} already has a branch "${name}"`);
   return finish(draft, before, draft.update(before, [...entry.keys, "branches"], (value) => Object.fromEntries([...Object.entries(isObject(value) ? value : {}), [name, { body: added }]])));
 }
@@ -917,6 +929,7 @@ export function renameBranch(doc: WorkflowDocument, path: string, from: string, 
   if (node.node !== "route") throw new EditError("SLOT_INVALID", path, `a ${String(node.node)} node has no named branches`);
   if (!isObject(node.branches) || typeof from !== "string" || !Object.hasOwn(node.branches, from)) throw new EditError("BRANCH_NOT_FOUND", path, `${path} has no branch "${String(from)}"`);
   if (typeof to !== "string" || !to.trim()) throw new EditError("NAME_INVALID", path, "a route branch needs a name");
+  if (PROTOTYPE_NAMES.has(to)) throw new EditError("NAME_INVALID", path, `"${to}" is a name an object's prototype answers to`);
   const draft = new Draft();
   if (to === from) return finish(draft, before, before);
   if (Object.hasOwn(node.branches, to)) throw new EditError("BRANCH_TAKEN", path, `${path} already has a branch "${to}"`);
@@ -950,9 +963,9 @@ const checkUnshared = (doc: Json, entries: Entry[], entry: Entry, key: string): 
   }
 };
 
-/** Rename the label of the node at `path`. When the label is the key the node writes (an agent, decide or extract with
- *  no `as`), every reference in scope follows it, and the code and shell sources in scope that mention the old key are
- *  listed in `mentions`, unchanged. */
+/** Rename the label of the node at `path`. When the label is the key the node writes (an agent, decide, extract or code
+ *  node with no `as`), every reference in scope follows it, and the code and shell sources in scope that mention the old
+ *  key are listed in `mentions`, unchanged: a code node's own code included, when it names the key. */
 export function rename(doc: WorkflowDocument, path: string, name: string): RenameResult {
   const before = documentOf(doc);
   const entries = entriesOf(before);
@@ -960,6 +973,7 @@ export function rename(doc: WorkflowDocument, path: string, name: string): Renam
   const node = entry.node;
   if (!editableFields(node).includes("label")) throw new EditError("FIELD_INVALID", path, `a ${String(node.node)} node has no label`);
   if (typeof name !== "string" || !name.trim() || name.includes("$")) throw new EditError("NAME_INVALID", path, `a label is a non-empty name with no "$": ${JSON.stringify(name)}`);
+  if (PROTOTYPE_NAMES.has(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype answers to`);
   const draft = new Draft();
   if (name === node.label) return { ...finish(draft, before, before), mentions: [] };
   const keyed = labelIsKey(node) && typeof node.label === "string";
@@ -972,30 +986,42 @@ export function rename(doc: WorkflowDocument, path: string, name: string): Renam
   if (namesUsed(before, entries, entry.scope).has(name)) throw new EditError("NAME_TAKEN", path, `"${name}" is already a key, a reference, an input or a word of code in this workflow`);
   checkUnshared(before, entries, entry, key);
   const carried = carry(draft, relabel(), entries, [entry], renameHead(key, name), key);
-  return { ...finish(draft, before, carried.doc), mentions: carried.mentions };
+  // A code node whose record names its own label still writes that key, under the old name: the caller must see it. In
+  // a loop, the node reads its own key and carry has listed it already.
+  const own = sourcesOf(node).some((source) => mentions(source, key)) && !carried.mentions.includes(path) ? [path] : [];
+  return { ...finish(draft, before, carried.doc), mentions: [...own, ...carried.mentions] };
 }
 
+/** Which key renameKey renames: the node's `as` (the default), or a map's `failedAs`. */
+export type RenameKeyOptions = { field?: "as" | "failedAs" };
+
 /** Rename the state key the node at `path` writes: its `as` when it has one, else its label when the label is the key
- *  (an agent, decide or extract with no `as`, where this is `rename`). Every reference in scope follows it, `<key>$answers`
- *  and `<key>$verify` included, and the code and shell sources in scope that mention the old key are listed in
- *  `mentions`, unchanged. */
-export function renameKey(doc: WorkflowDocument, path: string, name: string): RenameResult {
+ *  (an agent, decide, extract or code node with no `as`, where this is `rename`); or, with `field: "failedAs"`, the key a
+ *  map writes its failed items under. Every reference in scope follows it, `<key>$answers` and `<key>$verify` included,
+ *  and the code and shell sources in scope that mention the old key are listed in `mentions`, unchanged. */
+export function renameKey(doc: WorkflowDocument, path: string, name: string, options: RenameKeyOptions = {}): RenameResult {
   const before = documentOf(doc);
   const entries = entriesOf(before);
   const entry = find(entries, path);
   const node = entry.node;
-  if (typeof node.as !== "string") {
-    if (labelIsKey(node) && typeof node.label === "string") return rename(before, path, name);
-    throw new EditError("FIELD_INVALID", path, `a ${String(node.node)} node ${node.as === undefined ? "with no as " : ""}writes no key of its own to rename`);
+  const field = options?.field ?? "as";
+  if (field !== "as" && field !== "failedAs") throw new EditError("FIELD_INVALID", path, `renameKey renames "as" or "failedAs", not ${JSON.stringify(field)}`);
+  if (typeof node[field] !== "string") {
+    if (field === "as" && labelIsKey(node) && typeof node.label === "string") return rename(before, path, name);
+    throw new EditError("FIELD_INVALID", path, field === "as"
+      ? `a ${String(node.node)} node ${node.as === undefined ? "with no as " : ""}writes no key of its own to rename`
+      : `a ${String(node.node)} node with no failedAs has no failedAs to rename`);
   }
   if (typeof name !== "string" || !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `a state key takes letters, digits and "_" only: ${JSON.stringify(name)}`);
+  if (PROTOTYPE_NAMES.has(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype answers to`);
   const draft = new Draft();
-  const key = node.as;
+  const key = node[field] as string;
   if (name === key) return { ...finish(draft, before, before), mentions: [] };
-  const holder = entries.find((other) => other.node.label === name);
+  // The node's own label is a name, not a key: its key may take it.
+  const holder = entries.find((other) => other !== entry && other.node.label === name);
   if (holder) throw new EditError("NAME_TAKEN", path, `${holder.path} is labelled "${name}"`, [holder.path]);
-  if (namesUsed(before, entries, entry.scope).has(name)) throw new EditError("NAME_TAKEN", path, `"${name}" is already a key, a reference, an input or a word of code in this workflow`);
+  if (namesUsed(before, entries, entry.scope, entry).has(name)) throw new EditError("NAME_TAKEN", path, `"${name}" is already a key, a reference, an input or a word of code in this workflow`);
   checkUnshared(before, entries, entry, key);
-  const carried = carry(draft, draft.update(before, [...entry.keys, "as"], () => name), entries, [entry], renameHead(key, name), key, undefined, key);
+  const carried = carry(draft, draft.update(before, [...entry.keys, field], () => name), entries, [entry], renameHead(key, name), key, undefined, field === "as" ? key : undefined);
   return { ...finish(draft, before, carried.doc), mentions: carried.mentions };
 }

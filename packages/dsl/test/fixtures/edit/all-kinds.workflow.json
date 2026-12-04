@@ -32,7 +32,7 @@
         { "node": "call", "label": "lookup", "via": "tool", "tool": "lookup", "args": { "id": "{topic}" }, "out": "Found", "as": "found", "deadline_s": 30 },
         { "node": "code", "label": "side", "code": "s => ({ side: 1 })" }
       ] },
-      { "node": "map", "label": "each", "itemsPath": "items", "as": "outs", "resultPath": "sub", "maxConcurrency": 1, "body": {
+      { "node": "map", "label": "each", "itemsPath": "items", "as": "outs", "resultPath": "sub", "maxConcurrency": 1, "onItemFailure": "collect", "failedAs": "failed", "body": {
         "node": "workflow", "label": "sub", "as": "sub", "out": "Any", "input": { "id": "{item.id}" },
         "workflow": { "v": 2, "name": "child", "schemas": { "Any": { "type": "object" }, "ChildIn": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } } },
           "input": { "schemaId": "ChildIn" }, "output": { "schemaId": "Any", "path": "res" },

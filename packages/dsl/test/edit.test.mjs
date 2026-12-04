@@ -9,7 +9,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { NODE_FIELDS, validateWorkflow } from '@parcha/agentrun-dsl';
+import { NODE_FIELDS, runWorkflow, validateWorkflow } from '@parcha/agentrun-dsl';
 import { workflowGraph } from '@parcha/agentrun-dsl/graph';
 import {
   EDIT_ERROR_CODES, EditError, addBranch, duplicate, editableFields, insert, locate, move, remove, removeBranch, rename,
@@ -565,7 +565,7 @@ test('renameKey renames a judge\'s as, read after it, in a later map\'s body and
 });
 
 test('renameKey on a label that is the key gives the document rename gives', () => {
-  for (const [doc, path] of [[keyed, '/root/steps/0'], [keyed, '/root/steps/3/body/steps/0']]) {
+  for (const [doc, path] of [[keyed, '/root/steps/0'], [keyed, '/root/steps/3/body/steps/0'], [judged, '/root/steps/5']]) {
     const [byLabel, byKey] = [rename(doc, path, 'note'), renameKey(doc, path, 'note')];
     assert.equal(json(byKey.doc), json(byLabel.doc), path);
     assert.deepEqual([byKey.mentions, byKey.changed, [...byKey.moved]], [byLabel.mentions, byLabel.changed, [...byLabel.moved]], path);
@@ -574,7 +574,8 @@ test('renameKey on a label that is the key gives the document rename gives', () 
 
 test('renameKey refuses a node that writes no key of its own, a taken name, a shared key and a name that is no key', () => {
   refuses(() => renameKey(judged, '/root', 'x'), 'FIELD_INVALID', '/root');
-  refuses(() => renameKey(judged, '/root/steps/5', 'x'), 'FIELD_INVALID', '/root/steps/5');
+  refuses(() => renameKey(allKinds, '/root/steps/9', 'x'), 'FIELD_INVALID', '/root/steps/9');
+  refuses(() => renameKey(allKinds, '/root/steps/11', 'x'), 'FIELD_INVALID', '/root/steps/11');
   refuses(() => renameKey(allKinds, '/root/steps/12', 'x'), 'FIELD_INVALID');
   refuses(() => renameKey(judged, '/root/steps/1', 'again'), 'NAME_TAKEN', '/root/steps/1');
   refuses(() => renameKey(judged, '/root/steps/1', 'draft'), 'NAME_TAKEN');
@@ -636,6 +637,112 @@ test('unwrap leaves out a nested map\'s body when the map is the body itself', (
   refuses(() => unwrap(doc('item.children'), '/root/steps/0'), 'UNWRAP_INVALID', '/root/steps/0');
 });
 
+/** A code node whose code returns a number, which the run writes under the node's label, read by a guard after it. */
+const counted = deepFreeze({ v: 2, name: 'counted',
+  schemas: { Any: { type: 'object' }, In: { type: 'object', required: ['topic'], properties: { topic: { type: 'string' } } }, Verdict: keyed.schemas.Verdict },
+  input: { schemaId: 'In' }, output: { schemaId: 'Any', path: 'res' }, root: { node: 'chain', steps: [
+    { node: 'code', label: 'count', code: 's => s.topic.length' },
+    { node: 'escalate', label: 'stop', when: { predicate: 'gte', path: 'count', n: 3 }, kind: 'review', stage: 'end', summary: 'A long topic.' },
+    { node: 'code', label: 'done', code: 's => ({ res: { ok: true } })' },
+  ] } });
+
+test('rename and renameKey carry the key a code node with no as writes under its label, so the run takes the same path', async () => {
+  assert.deepEqual(validate(counted).issues ?? [], []);
+  const status = async (doc) => (await runWorkflow(doc, { topic: 'abcdef' }, {})).status;
+  assert.equal(await status(counted), 'escalated');
+  for (const [op, renamed] of [['rename', rename(counted, '/root/steps/0', 'total')], ['renameKey', renameKey(counted, '/root/steps/0', 'total')]]) {
+    checkResult(counted, renamed, op);
+    assert.equal(at(renamed.doc, '/root/steps/0').label, 'total', op);
+    assert.deepEqual(at(renamed.doc, '/root/steps/1').when, { predicate: 'gte', path: 'total', n: 3 }, op);
+    assert.deepEqual(renamed.changed.sort(), ['/root/steps/0', '/root/steps/1'], op);
+    assert.deepEqual(renamed.mentions, [], op);
+    assert.deepEqual(validate(renamed.doc).issues ?? [], [], op);
+    assert.equal(await status(renamed.doc), 'escalated', `${op}: the guard still fires`);
+  }
+});
+
+test('rename of a code node with no as lists its own code when that names the old label, and refuses a label another node also writes', () => {
+  const recorded = deepFreeze({ ...counted, root: { ...counted.root, steps: [{ node: 'code', label: 'count', code: 's => ({ count: s.topic.length })' }, ...counted.root.steps.slice(1)] } });
+  const renamed = rename(recorded, '/root/steps/0', 'total');
+  assert.deepEqual(at(renamed.doc, '/root/steps/1').when, { predicate: 'gte', path: 'total', n: 3 });
+  assert.deepEqual(renamed.mentions, ['/root/steps/0'], 'its record still writes count, which the caller must change');
+  const shared = deepFreeze({ ...counted, root: { ...counted.root, steps: [
+    counted.root.steps[0], { node: 'judge', label: 'recount', state: { text: '{topic}' }, out: 'Verdict', as: 'count' }, ...counted.root.steps.slice(1),
+  ] } });
+  refuses(() => rename(shared, '/root/steps/0', 'total'), 'NAME_SHARED', '/root/steps/0');
+  refuses(() => renameKey(shared, '/root/steps/0', 'total'), 'NAME_SHARED', '/root/steps/0');
+  refuses(() => renameKey(shared, '/root/steps/1', 'total'), 'NAME_SHARED', '/root/steps/1');
+  refuses(() => rename(counted, '/root/steps/0', 'a b'), 'NAME_INVALID', '/root/steps/0');
+});
+
+test('rename carries a key into the files a shell call declares in produces', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    keyed.root.steps[0],
+    { node: 'call', label: 'render', via: 'shell', command: 'render.sh', as: 'render', deadline_s: 5, produces: ['notes/{draft.summary}.md', 'fixed.txt'] },
+  ] } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  const renamed = rename(doc, '/root/steps/0', 'note');
+  assert.deepEqual(at(renamed.doc, '/root/steps/1').produces, ['notes/{note.summary}.md', 'fixed.txt']);
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/0', '/root/steps/1']);
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+});
+
+test('renameKey renames a map\'s failedAs when asked, and the reads of it follow', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    keyed.root.steps[0],
+    { ...keyed.root.steps[3], onItemFailure: 'collect', failedAs: 'fails' },
+    { node: 'escalate', label: 'failing', when: { predicate: 'count_gte', path: 'fails', n: 1 }, kind: 'review', stage: 'end', summary: 'Failed: {fails}' },
+  ] } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  const renamed = renameKey(doc, '/root/steps/1', 'failed', { field: 'failedAs' });
+  checkResult(doc, renamed, 'renameKey failedAs');
+  assert.deepEqual([at(renamed.doc, '/root/steps/1').as, at(renamed.doc, '/root/steps/1').failedAs], ['outs', 'failed']);
+  assert.deepEqual(at(renamed.doc, '/root/steps/2').when, { predicate: 'count_gte', path: 'failed', n: 1 });
+  assert.equal(at(renamed.doc, '/root/steps/2').summary, 'Failed: {failed}');
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/1', '/root/steps/2']);
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+  const byAs = renameKey(doc, '/root/steps/1', 'rows');
+  assert.deepEqual([at(byAs.doc, '/root/steps/1').as, at(byAs.doc, '/root/steps/1').failedAs], ['rows', 'fails']);
+  assert.equal(at(byAs.doc, '/root/steps/2'), doc.root.steps[2], 'as is the default; failedAs and its readers stay');
+  refuses(() => renameKey(doc, '/root/steps/1', 'outs', { field: 'failedAs' }), 'NAME_TAKEN', '/root/steps/1');
+  refuses(() => renameKey(keyed, '/root/steps/3', 'failed', { field: 'failedAs' }), 'FIELD_INVALID', '/root/steps/3');
+  refuses(() => renameKey(keyed, '/root/steps/0', 'failed', { field: 'failedAs' }), 'FIELD_INVALID', '/root/steps/0');
+  refuses(() => renameKey(doc, '/root/steps/1', 'failed', { field: 'label' }), 'FIELD_INVALID', '/root/steps/1');
+});
+
+test('mentions lists code that names one of a key\'s engine-owned <key>$... keys', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    { node: 'pick', label: 'choose', itemsPath: 'items', describe: '{item}', instructions: 'Pick one.', as: 'chosen' },
+    { node: 'code', label: 'answers', code: 's => ({ res: s.chosen$answers })' },
+    { node: 'code', label: 'other', code: 's => ({ res2: s.chosenx })' },
+  ] }, output: { schemaId: 'Any', path: 'chosen' } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  assert.deepEqual(renameKey(doc, '/root/steps/0', 'picked').mentions, ['/root/steps/1']);
+  const unread = deepFreeze({ ...doc, root: { node: 'chain', steps: [keyed.root.steps[0], doc.root.steps[1]] }, output: { schemaId: 'Any', path: 'draft' } });
+  refuses(() => rename(unread, '/root/steps/0', 'chosen'), 'NAME_TAKEN', '/root/steps/0');
+});
+
+test('renameKey may give a node\'s key the node\'s own label', () => {
+  const renamed = renameKey(judged, '/root/steps/1', 'check');
+  checkResult(judged, renamed, 'renameKey to its own label');
+  const steps = renamed.doc.root.steps;
+  assert.deepEqual([steps[1].label, steps[1].as], ['check', 'check']);
+  assert.deepEqual(steps[2].state, { valid: '{check.valid}', answers: '{check$answers}' });
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+  refuses(() => renameKey(judged, '/root/steps/1', 'again'), 'NAME_TAKEN', '/root/steps/1');
+});
+
+test('no label, key or branch takes a name an object\'s prototype answers to', () => {
+  const branch = Object.keys(allKinds.root.steps[8].branches)[0];
+  for (const name of ['__proto__', 'constructor', 'prototype']) {
+    refuses(() => rename(keyed, '/root/steps/0', name), 'NAME_INVALID', '/root/steps/0');
+    refuses(() => rename(keyed, '/root/steps/1', name), 'NAME_INVALID', '/root/steps/1');
+    refuses(() => renameKey(judged, '/root/steps/1', name), 'NAME_INVALID', '/root/steps/1');
+    refuses(() => renameBranch(allKinds, '/root/steps/8', branch, name), 'NAME_INVALID', '/root/steps/8');
+    refuses(() => addBranch(allKinds, '/root/steps/8', code('x'), name), 'NAME_INVALID', '/root/steps/8');
+  }
+});
+
 // ---- the corpus sweep --------------------------------------------------------------------------------------------------
 
 /** Every operation the sweep runs at one node, each a thunk. */
@@ -657,7 +764,8 @@ function operations(doc, node, siblings) {
     ['unwrap', () => unwrap(doc, node.path, target.node === 'route' ? Object.keys(target.branches)[0] : undefined)],
   ];
   if (target.node !== 'chain') ops.push(['rename', () => rename(doc, node.path, `renamed_${siblings}`)]);
-  if (typeof target.as === 'string' || (['agent', 'decide', 'extract'].includes(target.node) && target.as === undefined)) ops.push(['renameKey', () => renameKey(doc, node.path, `rekeyed_${siblings}`)]);
+  if (typeof target.as === 'string' || (['agent', 'decide', 'extract', 'code'].includes(target.node) && target.as === undefined)) ops.push(['renameKey', () => renameKey(doc, node.path, `rekeyed_${siblings}`)]);
+  if (typeof target.failedAs === 'string') ops.push(['renameKey failedAs', () => renameKey(doc, node.path, `failed_${siblings}`, { field: 'failedAs' })]);
   if (target.node === 'parallel') ops.push(['addBranch', () => addBranch(doc, node.path, code('probe', '({ probe: 1 })'))], ['removeBranch', () => removeBranch(doc, node.path, 0)]);
   if (target.node === 'route') {
     const first = Object.keys(target.branches)[0];
@@ -680,7 +788,7 @@ const MAY = {
   insert: { add: 'any', remove: false }, 'move to first': { add: 'chain', remove: false }, 'move into a body': { add: 'chain', remove: false },
   'wrap map': { add: 'any', remove: false }, 'wrap loop': { add: 'any', remove: false }, 'wrap route': { add: 'any', remove: false },
   'wrap chain': { add: 'any', remove: false }, 'wrap parallel': { add: 'any', remove: false }, unwrap: { add: 'chain', remove: true },
-  rename: { add: 'none', remove: false }, renameKey: { add: 'none', remove: false }, addBranch: { add: 'any', remove: false }, removeBranch: { add: 'none', remove: true }, renameBranch: { add: 'none', remove: false },
+  rename: { add: 'none', remove: false }, renameKey: { add: 'none', remove: false }, 'renameKey failedAs': { add: 'none', remove: false }, addBranch: { add: 'any', remove: false }, removeBranch: { add: 'none', remove: true }, renameBranch: { add: 'none', remove: false },
 };
 
 test('every operation on every node of the corpus keeps the structure, the untouched paths and bytes, and leaves only its own issues, or refuses with an EditError', () => {
@@ -701,7 +809,7 @@ test('every operation on every node of the corpus keeps the structure, the untou
           count(`${op}:refused`);
           continue;
         }
-        checkResult(doc, result, what, { outputMayChange: op === 'rename' || op === 'renameKey' });
+        checkResult(doc, result, what, { outputMayChange: ['rename', 'renameKey', 'renameKey failedAs'].includes(op) });
         if (!MAY[op].remove) assert.deepEqual(result.removed, [], `${what}: removes nothing`);
         if (MAY[op].add === 'none') assert.deepEqual(result.added, [], `${what}: adds nothing`);
         if (MAY[op].add === 'chain') for (const path of result.added) assert.equal(at(result.doc, path).node, 'chain', `${what}: adds only a chain (${path})`);
@@ -714,7 +822,7 @@ test('every operation on every node of the corpus keeps the structure, the untou
     });
   }
   assert.deepEqual([...kinds].sort(), [...KINDS].sort(), 'the corpus holds every node kind');
-  for (const op of ['remove', 'duplicate', 'setField', 'insert', 'move to first', 'move into a body', 'wrap map', 'wrap loop', 'wrap route', 'wrap chain', 'wrap parallel', 'unwrap', 'rename', 'renameKey', 'addBranch', 'removeBranch', 'renameBranch']) {
+  for (const op of ['remove', 'duplicate', 'setField', 'insert', 'move to first', 'move into a body', 'wrap map', 'wrap loop', 'wrap route', 'wrap chain', 'wrap parallel', 'unwrap', 'rename', 'renameKey', 'renameKey failedAs', 'addBranch', 'removeBranch', 'renameBranch']) {
     assert.ok((tally.get(`${op}:done`) ?? 0) > 0, `${op} succeeds somewhere: ${JSON.stringify(Object.fromEntries(tally))}`);
   }
 });
