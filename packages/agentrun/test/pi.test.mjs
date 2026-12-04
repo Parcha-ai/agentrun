@@ -295,6 +295,32 @@ test("pi's streamed message is drawn from its RPC deltas, a part missed (attache
   assert.deepEqual(late.content.filter(Boolean), [{ type: "text", text: "tail" }]);
 });
 
+test("a tool call is drawn with its arguments as the model writes them: a bash call's command shows while it streams, not \"...\" until its last delta", () => {
+  const message = { role: "assistant", content: [] };
+  applyAssistantEvent(message, { type: "toolcall_start", contentIndex: 0, id: "c1", toolName: "bash" });
+  for (const delta of ['{"com', 'mand":"sl', "eep 40; ec"]) applyAssistantEvent(message, { type: "toolcall_delta", contentIndex: 0, delta });
+  assert.deepEqual(message.content[0].arguments, { command: "sleep 40; ec" }, "the arguments so far");
+
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
+  screen.event({ type: "message_start", message: { role: "assistant", content: [] } });
+  screen.event({ type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "c2", toolName: "bash" } });
+  for (const delta of ['{"command":"sleep', ' 40; echo l']) screen.event({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta } });
+  // eslint-disable-next-line no-control-regex
+  const drawn = screen.chat.children.map((child) => child.render(110).join("\n")).join("\n").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "");
+  assert.match(drawn, /\$ sleep 40; echo l/, drawn);
+});
+
+test("a stopped bash command says how long it ran: pi's own measure from the runner, whatever the client saw", () => {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
+  screen.event({ type: "tool_execution_start", toolCallId: "b1", toolName: "bash", args: { command: "sleep 40; echo late" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "b1", toolName: "bash", result: { content: [{ type: "text", text: "Command aborted" }], details: {} }, isError: true, durationMs: 3400 });
+  // eslint-disable-next-line no-control-regex
+  const drawn = screen.chat.children.map((child) => child.render(110).join("\n")).join("\n").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "");
+  assert.match(drawn, /\$ sleep 40; echo late/);
+  assert.match(drawn, /Command aborted/);
+  assert.match(drawn, /Took 3\.4s/, drawn);
+});
+
 test("agentrun pi: the TUI on a pi session over the attach route; a turn, a tool call, a person's command, a dialog, Esc; a dropped connection attached again; leaving leaves the session to the next TUI, drawn whole", { timeout: 120_000 }, async (t) => {
   t.gw = await gateway(t);
   const { dir } = scratch("pi-tui");

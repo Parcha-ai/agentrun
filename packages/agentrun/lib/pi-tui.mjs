@@ -10,7 +10,7 @@
 // machine's: while the session is away (reconnecting), what is typed stays in it. The first attach opens what the
 // command asked for (`open`): a new session, pi's pick of an earlier one, or the session as it was left.
 // pi's components and terminal UI, from the server package (this package's one dependency), at the pinned pi's version.
-import { P, SESSION_STATUS, T } from "@parcha/agentrun-serve/pi-tui";
+import { P, SESSION_STATUS, T, ToolCallArgumentsStream } from "@parcha/agentrun-serve/pi-tui";
 
 /** The folder the session's tools work in (the sandbox's, pi-pane-extension.ts). */
 export const CWD = "/workspace";
@@ -35,6 +35,9 @@ const HELP = [
   "/model [id]  /thinking [level]  /compact [instructions]  /new  /resume  /tree  /name NAME  /quit",
   "Ctrl+O shows tools' whole output; Shift+Tab changes the thinking level; Ctrl+D leaves (the session goes on).",
 ].join("\n");
+
+/** Each streaming tool call's argument parser, kept off the call so the raw text never reaches what is drawn. */
+const argumentStreams = new WeakMap();
 
 /** pi's assistant message streaming event (pi-ai's AssistantMessageEvent, as pi's RPC sends it: no partial) applied to
  *  `message`, the message as drawn so far. A part the client missed (it attached mid-message) is started from its
@@ -69,12 +72,10 @@ export function applyAssistantEvent(message, event) {
     case "toolcall_delta": {
       const call = content[at];
       if (call?.type !== "toolCall") break;
-      call.json = (call.json ?? "") + event.delta;
-      try {
-        call.arguments = JSON.parse(call.json);
-      } catch {
-        // not whole yet: the arguments as last parsed stay
-      }
+      // The arguments so far, partial JSON included, so a bash call shows its command while the model writes it.
+      let stream = argumentStreams.get(call);
+      if (!stream) argumentStreams.set(call, (stream = new ToolCallArgumentsStream()));
+      call.arguments = stream.append(event.delta);
       break;
     }
     case "toolcall_end":
