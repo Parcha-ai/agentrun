@@ -80,6 +80,10 @@ test('schemaUsers lists the pointers that name a schema: input, output, out, ver
   assert.ok(edit.schemaUsers(verified, 'Verdict').includes('/root/steps/1/verify/out'));
   assert.deepEqual(edit.schemaUsers(doc('evidence-gate.json'), 'Record'), ['/schemas/Input/properties/record/$ref', '/schemas/Result/properties/record/$ref']);
   refuses(() => edit.schemaUsers(allKinds, 'Any', '/root/steps/1'), 'SLOT_INVALID', '/root/steps/1');
+  const tree = { type: 'object', properties: { children: { type: 'array', items: { $ref: '#/definitions/Tree' } } } };
+  const own = { type: 'object', definitions: { Tree: { type: 'string' } }, properties: { leaf: { $ref: '#/definitions/Tree' } } };
+  const recursive = deepFreeze({ ...keyed, schemas: { ...keyed.schemas, Tree: tree, Own: own } });
+  assert.deepEqual(edit.schemaUsers(recursive, 'Tree'), ['/schemas/Own/properties/leaf/$ref'], 'a schema\'s $ref to itself is no user; one under another schema\'s own definitions still is, since that schema may be reached by a $ref');
 });
 
 test('schemaUsers agrees with the validator: deleting a schema by hand leaves the document valid exactly when nothing names it', () => {
@@ -112,6 +116,8 @@ test('setSchema adds, replaces and removes a schema of the document or of a chil
   assert.throws(() => edit.setSchema(keyed, 'Notes', undefined), (error) => json(error.related) === json(['/root/steps/0/out', '/root/steps/3/body/steps/0/out']));
   refuses(() => edit.setSchema(allKinds, 'ChildIn', undefined, '/root/steps/10/body'), 'SCHEMA_IN_USE', '/root/steps/10/body');
   refuses(() => edit.setSchema(keyed, 'Nothing', undefined), 'SCHEMA_NOT_FOUND');
+  const { schemas: _, ...bare } = keyed;
+  assert.deepEqual(edit.setSchema(bare, 'Extra', { type: 'string' }).doc.schemas, { Extra: { type: 'string' } }, 'a workflow with no schemas gets them');
   refuses(() => edit.setSchema(keyed, 'Extra', 'string'), 'SCHEMA_INVALID');
   refuses(() => edit.setSchema(keyed, 'Extra', ['x']), 'SCHEMA_INVALID');
   refuses(() => edit.setSchema(keyed, '', {}), 'NAME_INVALID');
@@ -134,6 +140,14 @@ test('namesInScope lists what a node may read: the input, the keys written befor
   const result = names(edit.namesInScope(keyed, '/root/steps/3', 'resultPath'));
   for (const name of ['line <- /root/steps/3/body/steps/0', 'graded <- /root/steps/3/body/steps/1', 'item <- engine']) assert.ok(result.includes(name), `resultPath reads ${name}`);
   assert.ok(names(edit.namesInScope(keyed, '/root/steps/4')).includes('outs <- /root/steps/3'));
+  const after = names(edit.namesInScope(allKinds, '/root/steps/12'));
+  for (const name of ['chosen <- /root/steps/5', 'chosen$answers <- /root/steps/5', 'kept <- /root/steps/6', 'verdict$answers <- /root/steps/4']) assert.ok(after.includes(name), `${name} in ${json(after)}`);
+  assert.ok(!after.some((name) => /^(kept|notes|plan|facts)\$answers /.test(name)), 'a sift, an agent, a decide and an extract write no answers');
+  const routedAs = deepFreeze({ ...allKinds, root: { ...allKinds.root, steps: allKinds.root.steps.map((step, i) => i !== 8 ? step : { ...step, as: 'switched' }) } });
+  const byValue = names(edit.namesInScope(routedAs, '/root/steps/9'));
+  assert.ok(byValue.includes('switched <- /root/steps/8') && !byValue.includes('switched$answers <- /root/steps/8'), 'a route by value writes its choice and no answers');
+  assert.deepEqual(names(edit.namesInScope(allKinds, '/root/steps/5', 'describe')).filter((name) => name.endsWith('<- engine')), ['item <- engine', 'item_index <- engine'], 'a pick\'s describe reads its own candidate');
+  assert.ok(!names(edit.namesInScope(allKinds, '/root/steps/5')).some((name) => name.endsWith('<- engine')));
   assert.ok(!names(edit.namesInScope(keyed, '/root/steps/4')).some((name) => name.startsWith('line ')), 'scope ends at the map');
 });
 
@@ -143,7 +157,9 @@ test('namesInScope follows the scope rules rename carries: a route\'s choice in 
   assert.ok(!names(edit.namesInScope(allKinds, '/root/steps/7')).some((name) => name.startsWith('triaged')), 'the route\'s own fields run before its choice');
   const steps = allKinds.root.steps;
   const verified = deepFreeze({ ...allKinds, root: { ...allKinds.root, steps: steps.map((step, i) => i !== 1 ? step : { ...step, verify: { out: 'Verdict', state: { draft: '{notes.summary}' } } }) } });
-  assert.ok(names(edit.namesInScope(verified, '/root/steps/1', 'verify')).includes('notes <- /root/steps/1'));
+  const verify = names(edit.namesInScope(verified, '/root/steps/1', 'verify'));
+  for (const name of ['notes <- /root/steps/1', 'submission <- engine']) assert.ok(verify.includes(name), `${name} in ${json(verify)}`);
+  assert.ok(!verify.includes('notes$verify <- /root/steps/1'), 'the verifier runs before its verdict is written');
   assert.ok(!names(edit.namesInScope(verified, '/root/steps/1')).includes('notes <- /root/steps/1'), 'only verify sees the submission');
   assert.ok(names(edit.namesInScope(verified, '/root/steps/2')).includes('notes$verify <- /root/steps/1'));
   const loop = deepFreeze({ ...keyed, root: { node: 'chain', steps: [

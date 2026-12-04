@@ -89,8 +89,9 @@
 //   never renames one.
 // - namesInScope runs rename's scope rules backwards: a node may read its workflow's input keys, a map body's `item`
 //   and `item_index`, and every key whose readers include it, with that key's `<key>$answers` and `<key>$verify`. A
-//   map's `resultPath`, a loop's `until`, a `verify` and a child's `output.path` see more than the node's other fields,
-//   so namesInScope takes the field. It cannot list a key only a code node's returned record writes, nor the keys of an
+//   map's `resultPath`, a loop's `until`, a `verify` (the node's own `as` and `submission`), a pick's or sift's
+//   `describe` (its own `item`) and a child's `output.path` see more than the node's other fields, so namesInScope
+//   takes the field. It cannot list a key only a code node's returned record writes, nor the keys of an
 //   input whose schema lists no properties; the validator does not flag a read of either.
 // - placeholderNode makes the smallest node of a kind that holds no nodes: wrap makes containers of nodes that exist.
 
@@ -1116,10 +1117,10 @@ const scopeOf = (doc: Json, entries: Entry[], scope: string): { workflow: Json; 
   return { workflow: entry.node.workflow, pointer: `${scope}/workflow`, keys: [...entry.keys, "workflow"] };
 };
 
-/** The pointers, in `value` (at `pointer`), of each `$ref` that names the workflow schema `id`: `#/definitions/<id>`,
- *  which the validator resolves against the workflow's schemas unless the schema defines `id` itself. */
+/** The pointers, in `schema` (at `pointer`), of each `$ref` that names the workflow schema `id`: `#/definitions/<id>`.
+ *  One under the schema's own `definitions` counts too: the validator resolves it there only when the schema is the
+ *  one a field names, not when another schema's `$ref` reaches it. */
 const refsTo = (schema: unknown, id: string, pointer: string): string[] => {
-  if (isObject(schema) && isObject(schema.definitions) && Object.hasOwn(schema.definitions, id)) return [];
   const out: string[] = [];
   const visit = (value: unknown, at: string): void => {
     if (Array.isArray(value)) value.forEach((inner, i) => visit(inner, `${at}/${i}`));
@@ -1196,7 +1197,8 @@ const inMapBody = (entries: Entry[], target: Entry): boolean => {
  *  workflow's input keys, a map body's `item` and `item_index`, and the keys (with their `<key>$answers` and
  *  `<key>$verify`) of each node whose write it runs after and sees. With `field`, the names that one field of the node
  *  reads, where it sees more than the rest: a map's `resultPath` its body's keys and item, a loop's `until` its body's
- *  keys, `verify` the node's own `as`, and a workflow node's `workflow` (its child's `output.path`) the child's state. */
+ *  keys, `verify` the node's own `as` and `submission`, a pick's or sift's `describe` its own `item` and `item_index`,
+ *  and a workflow node's `workflow` (its child's `output.path`) the child's state. */
 export function namesInScope(doc: WorkflowDocument, path: string, field?: string): NameInScope[] {
   const before = documentOf(doc);
   const entries = entriesOf(before);
@@ -1206,15 +1208,20 @@ export function namesInScope(doc: WorkflowDocument, path: string, field?: string
   const seen = new Set<string>();
   const add = (name: string, from: string): void => { const key = JSON.stringify([name, from]); if (!seen.has(key)) { seen.add(key); out.push({ name, from }); } };
   for (const key of inputKeys(before, entries, child ? target.path : target.scope)) add(key, "input");
-  if (!child && (inMapBody(entries, target) || (field === "resultPath" && target.node.node === "map"))) for (const key of OWN_ITEM) add(key, "engine");
+  // A map's body, and its resultPath, read the item; so does a pick's or sift's describe, its own candidate. A verifier
+  // reads the node's result as `submission` too.
+  const item = inMapBody(entries, target) || (field === "resultPath" && target.node.node === "map") || (field === "describe" && (target.node.node === "pick" || target.node.node === "sift"));
+  if (!child && item) for (const key of OWN_ITEM) add(key, "engine");
+  if (field === "verify" && target.node.verify !== undefined) add("submission", "engine");
   const modes: ReadMode[] = child ? ["childOutput"] : ["own", ...(field === "resultPath" || field === "until" || field === "verify" ? [field as ReadMode] : [])];
   const reads = (readers: { entry: Entry; mode: ReadMode }[]): boolean => readers.some(({ entry, mode }) => entry === target && modes.includes(mode));
   for (const writer of entries) {
     const keys = keysWritten(writer.node);
     if (!keys.length) continue;
-    // A key a node writes reaches its readers; its own `as` also reaches a route's branches and the node's verifier.
+    // A key a node writes reaches its readers. Its own `as` also reaches a route's branches, which run after the route
+    // wrote its choice and answers, and the node's verifier, which runs before its verdict is written.
     if (reads(readersOf(entries, writer).readers)) { for (const key of keys) for (const name of [key, ...sidecarsOf(writer.node, key)]) add(name, writer.path); }
-    else if (typeof writer.node.as === "string" && reads(readersOf(entries, writer, true).readers)) for (const name of [writer.node.as, ...sidecarsOf(writer.node, writer.node.as)]) add(name, writer.path);
+    else if (typeof writer.node.as === "string" && reads(readersOf(entries, writer, true).readers)) for (const name of [writer.node.as, ...(writer.node.node === "route" ? sidecarsOf(writer.node, writer.node.as) : [])]) add(name, writer.path);
   }
   return out;
 }
