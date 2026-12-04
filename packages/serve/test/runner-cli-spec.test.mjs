@@ -410,6 +410,35 @@ test("a CLI run whose runner died mid-claim: the dead claim's folder is swept an
   await until(() => !existsSync(scratch), () => `the run's scratch folder swept at its end; left: ${left()}`, 10_000);
 });
 
+// Which runner worked a run, and on which build: a phase row at its claim names both, once per runner and build, so a run
+// a stray runner took (an older build still claiming from the same store) says so on its Timeline, its export and /v2.
+for (const crashed of [false, true]) test(`a CLI run's Timeline names the runner that claimed it and its agentrun version, once${crashed ? ", then the takeover row naming the dead runner" : ""}`, async (t) => {
+  const gateway = await responsesGateway(t, "Hello from OpenCode.");
+  const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
+  const { row, server } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, crashed });
+  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  const rows = await runTimeline(server, RUN, ctx, { settled: true });
+  const named = rows.filter((r) => /^Run by runner /.test(r.summary ?? ""));
+  assert.deepEqual(named.map((r) => r.summary), [`Run by runner runner-a (agentrun ${version})`], `one row names the claim's runner and build: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  if (crashed) {
+    const resumed = rows.findIndex((r) => /runner-dead/.test(r.summary ?? ""));
+    assert.ok(resumed > rows.indexOf(named[0]), `the new runner's row, said before its spec is built, then the takeover row: ${JSON.stringify(rows.map((r) => r.summary))}`);
+  }
+});
+
+// A run whose setup fails before its first turn (here its spec refuses the claim) still names the runner that took it:
+// the row is said before the spec is built, so a model its build refuses or an image that won't build leaves it there.
+test("a CLI run whose spec fails at its claim still names the runner that claimed it on its Timeline, before the failure", async (t) => {
+  const gateway = await responsesGateway(t, "never asked");
+  const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
+  const failing = { forClaim: async () => { throw new Error("the claim's computer would not start"); } };
+  const { row, server } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, deps: { computerForClaim: failing.forClaim } });
+  assert.equal(row.state, "failed", `the run failed: ${JSON.stringify(row)}`);
+  const rows = await runTimeline(server, RUN, ctx, { settled: true });
+  assert.ok(rows.some((r) => /^Run by runner runner-a \(agentrun [^)]+\)$/.test(r.summary ?? "")), `the runner's row is there: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+});
+
 // A claim's start sweeps what earlier claims of its run left (a killed runner's): its own folder and another run's stay.
 test("a CLI claim's start sweeps every earlier claim's folder of its run, never its own or another run's", async (t) => {
   const other = (dir) => join(scratchFolder(dir, "agent-1", "run-2"), "harness", "1", "home");

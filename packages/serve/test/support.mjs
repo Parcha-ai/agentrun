@@ -975,12 +975,13 @@ export async function responsesEndpoint(t, text, tokens, { incomplete = false, r
     req.on("end", () => {
       if (req.method === "POST") bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null"));
       if (req.method === "POST") models.push(bodies.at(-1)?.model);
-      // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer.
+      // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer. An
+      // `incomplete` that is a string is the provider's reason (content_filter); true, the output limit's.
       const { text: said = text, incomplete: cut = incomplete } = replies[bodies.length - 1] ?? {};
       const item = { type: "message", id: "msg_1", role: "assistant", status: cut ? "incomplete" : "completed", content: [{ type: "output_text", text: said, annotations: [] }] };
       const usage = { input_tokens: tokens, output_tokens: tokens, total_tokens: 2 * tokens };
       const end = cut
-        ? { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [item], usage } }
+        ? { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: typeof cut === "string" ? cut : "max_output_tokens" }, output: [item], usage } }
         : { type: "response.completed", response: { id: "resp_1", status: "completed", output: [item], usage } };
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const event of [

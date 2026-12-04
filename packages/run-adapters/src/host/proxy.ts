@@ -153,6 +153,9 @@ export interface ProviderPolicy {
    *  count that failed or said none. That request's input bound when it is below the byte bound. Undefined: the body has
    *  no local count (a model whose tokenizer the policy does not have), and keeps its byte bound. Absent: never counted. */
   countInputLocally?(body: Record<string, unknown>): Promise<number | undefined> | number | undefined;
+  /** What the session's first request would otherwise wait on (the local count's vocabulary: o200kLoad), started when
+   *  the proxy starts. Never awaited and never throws: a failure is left for that request, which meets it as before. */
+  prepare?(): void;
   /** The most input tokens the body `apply` returned can be billed for, from `earlier`, the session's last request on
    *  the same model whose answer reported what its whole input billed (`messagesInputAfter`, `responsesInputAfter`): for a request the provider
    *  did not count, its input bound when it is below its other bounds. Undefined: the earlier request says nothing of this
@@ -851,6 +854,16 @@ export const PROC_UNREADABLE = "agentrun-kernel: the model proxy can't read /pro
 
 /** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
 const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
+
+/** `res` with its end (its last bytes and its close) held until `first` settles; what is written before it goes out at
+ *  once. An answer cut off (`destroy`) is not held. */
+function endAfter(res: ServerResponse, first: Promise<unknown>): void {
+  const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+  res.end = ((...args: unknown[]) => {
+    void first.then(() => end(...args), () => end(...args));
+    return res;
+  }) as ServerResponse["end"];
+}
 /** The stall bound for a model on the host's own machine (an Ollama model), which says nothing while it loads or reads a
  *  long prompt: 30 minutes, as long as the CLIs wait on one (their LOCAL_STREAM_IDLE_MS). Its route's own fetch must not
  *  cut it sooner. */
@@ -1479,6 +1492,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
   const wrongHeaders = hostHeaderProblems(options.headers);
   if (wrongHeaders.length) throw new Error(`agentrun-kernel: ${wrongHeaders.join("; ")}`);
+  policy.prepare?.();
   const hostHeaders = { ...options.headers };
   const forward = options.fetch ?? fetch;
   const origin = baseOf(options.origin);
@@ -1524,8 +1538,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   const accepted = new WeakMap<Socket, string | undefined>();
   const uid = process.getuid?.() ?? -1;
   /** Whether the client of `req` may send the session's key: checked, and a refusal logged, once per connection. Under
-   *  `log` a connection the check would refuse is admitted. */
-  const fromSession = async (req: IncomingMessage): Promise<boolean> => {
+   *  `log` every connection is admitted at once: the check runs, and its line is said when its verdict lands, after its
+   *  request may have been sent on; only the end of the answer, `res`, waits for it. */
+  const fromSession = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     if (!peerCheck || !options.peers) return true;
     const { mode, session, runUid } = options.peers;
     const socket = req.socket;
@@ -1551,7 +1566,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       })();
       checked.set(socket, admitted);
     }
-    return admitted;
+    if (mode === "enforce") return admitted;
+    // Log-only, nothing waits for the verdict (it never refuses) but the answer's end: its head and its stream go out at
+    // once, its last bytes and its close once the verdict is in. A client that exits as soon as it has its answer is still
+    // there when its socket is read, so the line names it.
+    endAfter(res, admitted);
+    return true;
   };
 
   /** The host's log, which must never break a request (a throw from it is dropped). */
@@ -1614,7 +1634,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       const sent = policy.keyOf(req.headers);
       if (!sameKey(sent, key) && sideOf(sent) === undefined) return refuse(res, 401, "this session's key is required", req);
-      if (sameKey(sent, key) && !(await fromSession(req))) return refuse(res, 403, NOT_THE_SESSION, req);
+      if (sameKey(sent, key) && !(await fromSession(req, res))) return refuse(res, 403, NOT_THE_SESSION, req);
       res.writeHead(route.local, { "content-type": "application/json", "content-length": String(Buffer.byteLength(route.localJson)) });
       return res.end(route.localJson);
     }
@@ -1623,15 +1643,20 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const host = sameKey(sentKey, key) ? undefined : sideOf(sentKey);
     if (host === undefined && !sameKey(sentKey, key)) return refuse(res, 401, "this session's key is required", req);
     // The session's key, from a process of the session's: another process of the same user can read it in the harness's
-    // environment, so the key alone is not the session.
-    if (host === undefined && !(await fromSession(req))) return refuse(res, 403, NOT_THE_SESSION, req);
+    // environment, so the key alone is not the session. Enforced, the check runs while the body is read and read by the
+    // policy, and is awaited before the provider's credential is read: a request it refuses reads no credential and sends
+    // nothing, not even its count.
+    const admitted = host === undefined ? fromSession(req, res) : undefined;
+    /** A refusal before the verdict is awaited: a client the check refuses is told only that. */
+    const refuseChecked = async (status: number, message: string) =>
+      admitted !== undefined && !(await admitted) ? refuse(res, 403, NOT_THE_SESSION, req) : refuse(res, status, message, req);
     // The conversation its client names for it, told to the host with its admission; no header sent on carries it.
     const conversation = conversationLabel(req.headers[CONVERSATION_HEADER]);
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > MAX_BODY) return refuse(res, 413, "the body is too large", req);
+      if (size > MAX_BODY) return refuseChecked(413, "the body is too large");
       chunks.push(chunk as Buffer);
     }
     let body: Record<string, unknown>;
@@ -1646,7 +1671,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
     } catch (error) {
       const e = error as ProxyRefusal;
-      return refuse(res, e instanceof ProxyRefusal ? e.status : 400, e instanceof ProxyRefusal ? e.message : "the body was refused", req);
+      return refuseChecked(e instanceof ProxyRefusal ? e.status : 400, e instanceof ProxyRefusal ? e.message : "the body was refused");
     }
     // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
     // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
@@ -1659,11 +1684,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         heldHeader = Object.keys(headers).find((name) => name !== "content-type" && hooks.cutRequest!(headers[name]!) !== headers[name]);
       } catch (error) {
         say(`model proxy (${policy.id}): the host could not cut the request's body; it was not sent`, { error: String((error as Error)?.name ?? "Error") });
-        return refuse(res, refusedStatus, "refused before it was sent: the runner could not cut its secrets from the request", req);
+        return refuseChecked(refusedStatus, "refused before it was sent: the runner could not cut its secrets from the request");
       }
       if (heldHeader !== undefined) {
         say(`model proxy (${policy.id}): the request's ${heldHeader} header holds a secret the runner holds; it was not sent`);
-        return refuse(res, refusedStatus, `refused before it was sent: the request's ${heldHeader} header holds a secret the runner holds`, req);
+        return refuseChecked(refusedStatus, `refused before it was sent: the request's ${heldHeader} header holds a secret the runner holds`);
       }
     }
     // The model this request is for, as the policy read it from the body it checked: the runner is asked about it, and
@@ -1683,7 +1708,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       sent = JSON.stringify(body);
     } catch (error) {
       say(`model proxy (${policy.id}): the body could not be serialized`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-      return refuse(res, 500, "the body could not be serialized", req);
+      return refuseChecked(500, "the body could not be serialized");
     }
     let inputTokensMax = inputTokensMaxOf(policy, body, sent, say);
     /** Its byte bound, kept: a note adds to the bound what it adds to this. */
@@ -1728,6 +1753,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       say(`model proxy (${policy.id}): the request's fees have no bound; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       inputTokensMax = undefined;
     }
+    // The check's verdict, before anything of the credential's (above).
+    if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
     // refused without being admitted, so it is never booked and spends no turn.
     let credential = "";

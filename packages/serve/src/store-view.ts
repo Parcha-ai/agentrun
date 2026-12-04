@@ -20,7 +20,7 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { cutAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -61,6 +61,7 @@ import {
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalRecords, recordOf } from "./runner/journal-reader.js";
@@ -74,7 +75,8 @@ import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
-import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, withoutFeedbackRounds } from "./store-reads/journal.js";
+import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
+import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
@@ -305,9 +307,10 @@ interface StoreRun {
   readonly output: unknown;
   /** An escalated workflow run's review, as its end kept it (EndData.review); undefined when it kept none. */
   readonly review?: EndData["review"];
-  /** Why a failed run failed, as the end it is served by kept it (EndData.stop; a look-back's kept end's): undefined when
-   *  it kept none. */
+  /** That the answer the run ended on was cut at the model's output limit, as the end it is served by kept it (EndData.stop
+   *  and its outputTokens; a look-back's kept end's): undefined when it kept none. */
   readonly stop?: EndData["stop"];
+  readonly cutTokens?: number;
   /** An ended agentic run's structured answer against its revision's output schema (definition.output_schema), read off
    *  its final answer as the journal keeps it, whole and uncut (answer-json.ts structuredAnswer), or why it has none (a
    *  run with no final answer among them: result.output_error): undefined when the agent has no schema or the run has not
@@ -378,7 +381,8 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<
     return known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }) : undefined;
   };
   if (!(await store.runs.get(runId))) return undefined;
-  const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) => store.snapshot((snapshot) => storeRunIn(snapshot, runId, deps, cut, since)));
+  const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
+    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since), readAheadSaid("view_read_ahead_miss", `run=${runId}`)));
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
@@ -423,6 +427,34 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
   return lookingBackOf(stored, (await journalRecords(store.readJournal(stored.id), BACKGROUND_CONTEXT)).entries, () => store.commands(stored.id, 0));
 }
 
+/** The reads storeRunIn makes of run `runId` for `deps`, made in its snapshot ahead of the build (outsideSnapshot): the
+ *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
+ *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
+async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
+  const context = BACKGROUND_CONTEXT;
+  const read = await readRun(store, runId, context);
+  const stored = await store.runs.get(runId);
+  if (!read || !stored) return;
+  // The run's journal, read once: runReflect and wholeAnswers read it again by the same calls, which find it kept.
+  const records = await journalRecords(store.readJournal(runId), context);
+  // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
+  // in any state, so they are read for every run (one indexed read).
+  await store.commands(runId, 0);
+  if (!FINAL_STATES.includes(stored.state)) await absorbedOfRecords(store, runId, records);
+  const launch = await launchOf(store, runId);
+  await store.agents.revision(read.revision);
+  await store.agents.revisions(read.agent);
+  await runLearningEnd(store, runId);
+  const [liveRow] = await store.live.read([runId]);
+  // runTimeline's catalog (its MCP pins and its revision's monid pin, when a row names an MCP tool).
+  await store.mcp.pin(runId);
+  await store.agents.revision(stored.revisionId);
+  if (!deps.factory) return;
+  await store.runs.changesHead();
+  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, deps.now?.() ?? Date.now()), liveRow?.updatedAt, deps.now ?? Date.now);
+  if (stored.state === "running") await factoryChildren(store, runId, records, (text) => text);
+}
+
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
 async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
@@ -452,7 +484,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const terminal = row.state !== "running";
   // Its structured answer, from the final answer as the journal keeps it: never the served text, which a held value
   // (a number among them) or a long answer's cut would have changed, so a block that meets the schema reads as written.
-  const rawAnswer = outputSchema !== undefined && terminal ? answerOf(await runTimeline(store, runId, context, { settled: true, caps: { text: Number.POSITIVE_INFINITY } }, records)) : null;
+  // Rendered whole (no text cap, no redactor) at most once per rendering, over the records above: the structured answer
+  // and a cut final answer read the same Whole when they ask for the same rendering.
+  const wholeOf = wholeOfRecords(store, runId, context, records);
+  const rawAnswer = outputSchema !== undefined && terminal ? (await wholeOf({ settled: true })).readWith(answerOf) : null;
   const structured = outputSchema !== undefined && terminal ? (rawAnswer !== null ? structuredAnswer(rawAnswer, outputSchema) : { why: "the run gave no final answer" }) : undefined;
   // The timeline, then the waiting row a run asking a question shows (withAsks), as the file path's rows carried it, so a
   // run waiting on a question reads the same status and pending.
@@ -464,7 +499,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
-  const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values), since));
+  const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values), since, wholeOf));
   const revisions = await store.agents.revisions(row.agent);
   const version = revisions.findIndex((r) => r.id === row.revision) + 1;
   const ended = await runLearningEnd(store, runId);
@@ -622,7 +657,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // An escalated workflow run's review, as its end kept it (the escalate node's kind, label and summary).
   const review = (end?.data as EndData | undefined)?.review;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const stop = lookingBack ? lookingBack.stop : (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.stop;
+  const servedEnd: Pick<EndData, "stop" | "outputTokens"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const stop = servedEnd?.stop;
+  const cutTokens = stop ? servedEnd?.outputTokens : undefined;
   // What its decisions booked (their own session, never on the usage row, which counts its model requests and paid tools).
   const booked = bookedSpend(records.entries as never, "decisions");
   const decisions = booked.requests ? booked : undefined;
@@ -647,7 +684,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     github: unshown ? null : factoryGithub(launch, (text) => withoutLoopback(redacted(text, values))),
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -907,7 +944,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // whose answer was cut at the model's output limit, or at the output its cap left (loop-contract's cutAnswerEnd): the
   // model wrote it and never finished, and the run still reads failed in the cut's words, so it is never taken for done.
   // Its answer is its last turn's (cutTurnRowOf), never the row's summary, which holds the cap's or the cut's words.
-  const keepsCut = status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary));
+  // A completed run that ended on an answer the model's output limit cut (its end's stop) serves that answer the same way.
+  const limitCut = status === "completed" && run.stop === OUTPUT_LIMIT;
+  const keepsCut = (status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary))) || limitCut;
   // A text the timeline cut at its cap is read whole from the journal and served as an answer row is (wholeAnswerFor).
   const capRow = keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
   let capAnswer = capRow?.text ?? null;
@@ -918,17 +957,26 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // Why a completed agentic run with an output schema has no output (its answer still missed the schema after the runner's
   // one retry), in shown words: a JSON parse error can quote the answer.
   const outputError = row.kind === "agentic" && !unshown && structured && "why" in structured ? { output_error: shownWords(structured.why) } : {};
-  const result = status === "completed" ? { output: servedOutput, final_answer: servedAnswer(finalAnswer), ...outputError } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
+  // A completed run whose answer the model's output limit cut says so beside it (its end's stop, never words): the answer
+  // is the model's own text as it came, and `cut` names the limit and what the answer used (openapi cutanswer/1).
+  const cut = limitCut ? { cut: { reason: OUTPUT_LIMIT, output_tokens: typeof run.cutTokens === "number" && Number.isSafeInteger(run.cutTokens) && run.cutTokens > 0 ? run.cutTokens : null, message: cutNote(run.cutTokens) } } : {};
+  const result = status === "completed" ? { output: servedOutput, final_answer: servedAnswer(limitCut ? capAnswer ?? finalAnswer : finalAnswer), ...outputError, ...cut } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
   // A failed run's reason in the model's own words when the store holds them: the last model-error row's text (a provider's
   // refusal, rendered from its pi.assistant error entry), else the run row's summary (the runner's generic "gave no answer").
   // It reads as the run's Timeline error row does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
   // words, else cut of every secret (the view's values) and of any loopback address, so a key or a pointer the provider
   // quoted never shows, as main serves the run's error.
-  const failedReason = run.rows.findLast((r) => r.kind === "error")?.text ?? row.summary ?? null;
+  const errorRow = run.rows.findLast((r) => r.kind === "error");
+  const failedReason = errorRow?.text ?? row.summary ?? null;
   const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }) : undefined;
   const withheld = unshown || errorWords === "unreadable";
   if (read) read.withheld = withheld;
-  const error = status === "failed" ? (withheld ? { code: "run_failed", message: WITHHELD_SIGN_IN, retryable: false } : servedRunErrorWith(errorWords ?? shownWords, errorOfRow(failedReason, run.stop))) : null;
+  // A workflow run's run_failed served in its own summary's words (where it failed and why, never a model's error row) says
+  // so: details.reason workflow_failed.
+  const rowError = errorOfRow(failedReason, run.stop);
+  const workflowWords = row.kind === "workflow" && errorRow === undefined && rowError.code === "run_failed" && rowError.details === undefined;
+  const ownError = workflowWords ? { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } } : rowError;
+  const error = status === "failed" ? (withheld ? { code: "run_failed", message: WITHHELD_SIGN_IN, retryable: false } : servedRunErrorWith(errorWords ?? shownWords, ownError)) : null;
   const review = endedAtMs === null ? null : servedReviewWith(shownWords, unshown, reviewAt(reviewOfRow(row.state, row.summary ?? null, kept), iso(endedAtMs)));
   // The card the run shows while it waits, in the order the file-backed view (runs.ts) picks them: a tool call parked for a
   // person's approval (approvalOf, its arguments shown through the run's redactor), else a run parked at its cap (the budget

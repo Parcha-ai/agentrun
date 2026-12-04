@@ -243,9 +243,13 @@ test("on a gateway server, a package's model is never one the gateway has not sa
   // A tier-only package: the tier's model is the gateway's own id, which a definition can't name ("provider/model-id").
   const tierOnly = await packageModel(gateway, { tier: "balanced" }, "pi");
   assert.equal(tierOnly.model, undefined, "left out: the agent runs on the server's default, the gateway's model");
-  const fast = await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast" }, "pi");
+  // A harness with a default of its own (AGENT_MODEL_PI) runs an agent that names no model on that default: where the
+  // tier's model is that same id, the agent runs on the model the package asked for, and nothing warns otherwise.
+  const piOwn = await packageModel({ ...gateway, AGENT_MODEL_PI: "particle-1" }, { tier: "balanced" }, "pi");
+  assert.deepEqual(piOwn, {}, "the balanced tier's model on pi is pi's own default: no model named, and no warning");
+  const fast =await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast" }, "pi");
   assert.equal(fast.model, undefined);
-  assert.match(fast.warning ?? "", /fast tier's model gpt-6-mini .* server's default/);
+  assert.equal(fast.warning, "The template's fast model, gpt-6-mini, can't be set on an agent here, so the agent runs on gpt-6-luna.", "names the model it runs on, in words an owner reads");
   // A preferred model the gateway never confirmed is not used, even where a key for its provider is also here.
   const preferred = await packageModel({ ...gateway, OPENROUTER_API_KEY: "fake-test-key" }, { tier: "fast", prefer: "openrouter/particle-ai/particle-1" }, "pi");
   assert.notEqual(preferred.model, "openrouter/particle-ai/particle-1");
@@ -254,7 +258,7 @@ test("on a gateway server, a package's model is never one the gateway has not sa
   // default, never the tier's model it can't name.
   const both = await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast", prefer: "openrouter/particle-ai/particle-1" }, "pi");
   assert.equal(both.model, undefined);
-  assert.match(both.warning ?? "", /is not used: .* The fast tier's model gpt-6-mini is this gateway's own id, .* runs on this server's default model\. overrides\.model/);
+  assert.match(both.warning ?? "", /is not used: .* The template's fast model, gpt-6-mini, can't be set on an agent here, so the agent runs on gpt-6-luna\. overrides\.model/);
   assert.doesNotMatch(both.warning ?? "", /model for the fast tier/);
 });
 
@@ -1144,4 +1148,39 @@ test("Docker stopped since the server's start is no shell: a [shell, none] packa
   const refused = await api("POST", "/templates/shell-only/apply", {});
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
   assert.deepEqual(refused.body.error.fields.map((f) => f.field), ["computer"]);
+});
+
+/** A package whose agent makes images on fal: its tools and its tool_policy lines as given. */
+function falPackage(dir, { tools = "[read, fal]", policy = '{ fal: { models: { "fal-ai/flux/schnell": 0.003 } } }' } = {}) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "agent.md"), `---\nname: fal-images\nversion: 1.0.0\ndescription: Makes an image on fal.\ntools: ${tools}\n${policy === undefined ? "" : `tool_policy: ${policy}\n`}---\nMake it.\n`);
+  return dir;
+}
+
+test("a package names its fal models in tool_policy.fal: apply writes them as fal's models in the agent's tool settings, the only models its fal tool makes jobs on", async (t) => {
+  const dir = falPackage(join(await scratch(t), "fal-images"), { policy: '{ bash: read-only, fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } }', tools: "[read, bash, fal]" });
+  const p = readPackage(dir);
+  assert.deepEqual(p.toolPolicy, { bash: "read-only", fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } });
+  const made = compiled(p, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition;
+  assert.deepEqual(made.tool_settings.fal, { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } });
+  assert.equal(made.tool_settings.bash.policy, "read-only", "bash's policy beside it, as before");
+});
+
+test("a package's fal models are refused where they could not hold: no fal in its tools, a model id that could reach another route, a price that is not one, or another key", async (t) => {
+  const problems = async (options) => {
+    try {
+      readPackage(falPackage(join(await scratch(t), "fal-images"), options));
+    } catch (error) {
+      assert.ok(error instanceof PackageError, error.stack);
+      return error.problems.join("\n");
+    }
+    return "";
+  };
+  assert.match(await problems({ tools: "[read]" }), /tool_policy\.fal: the package's tools grant no fal/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/../schnell": 0.003 } } }' }), /fal-ai\/flux\/\.\.\/schnell/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": "cheap" } } }' }), /the price of one fal-ai\/flux\/schnell job is a number/);
+  assert.match(await problems({ policy: "{ fal: { models: {} } }" }), /lists at least one model/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": 0.003 }, key: x } }' }), /tool_policy\.fal is \{models/);
+  assert.match(await problems({ policy: "{ web_search: off }" }), /tool_policy is \{bash\?/);
+  assert.equal(await problems({}), "", "a well-formed one reads");
 });

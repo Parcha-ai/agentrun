@@ -13,6 +13,7 @@ import { ApiError, invalid } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESSES } from "./harness.js";
 import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
+import { serveFile } from "./serve-file.js";
 
 export const MCP_PATH = "/v2/mcp";
 /** The protocol versions this endpoint speaks, newest first. `initialize` answers the client's when it is one of them,
@@ -264,7 +265,7 @@ const rpcError = (id: unknown, code: number, message: string) => ({ jsonrpc: "2.
  *  `src/llms.txt`, copied beside the server by the build; it holds no data of this server's. */
 export async function answerLlms(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (req.method !== "GET" && req.method !== "HEAD") throw new ApiError("method_not_allowed", `${req.method} is not a method of /llms.txt`, {}, { allow: "GET, HEAD" });
-  const body = await readFile(new URL("./llms.txt", import.meta.url));
+  const body = await readFile(serveFile("dist/llms.txt"));
   res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "content-length": String(body.length), "cache-control": "no-cache", "x-content-type-options": "nosniff" });
   res.end(req.method === "HEAD" ? undefined : body);
 }

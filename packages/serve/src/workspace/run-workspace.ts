@@ -55,6 +55,9 @@ export type RunWorkspaceOptions = {
 
 export interface RunWorkspace {
   readonly workspace: Workspace;
+  /** Mode 2: this open made the run's folder (none was there), so nothing is in it yet and placeRunInputs looks for
+   *  nothing there. Absent when the folder was there (a resumed or retried claim) and in Mode 1, whose reads are local. */
+  readonly rootMade?: true;
   /** What the run's end does to its Workspace: Mode 2 sweeps the exec spill folder. Once; later calls do nothing. */
   end(): Promise<void>;
 }
@@ -124,12 +127,16 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
       say(`the run's exec spill folder could not be swept at the run's ${when} (the next sweep takes what is left): ${(error as Error)?.message ?? error}`);
     }
   };
+  // The spill folder (beside the run's folder, never in it) swept beside the folder's check: neither reads what the other
+  // does. On a fresh folder too: the run's folder can be gone where its spill folder is not.
+  const swept = sweep("start");
   // The run's folder on the disk (its run key), ensured at the claim as Mode 1's is: a fresh run has none yet. One already
   // there (a later claim's, its kept computer perhaps holding it) is left as it is.
-  await workspace.ensureRoot().catch((error: WorkspaceError) => {
+  const made = await workspace.ensureRoot().catch(async (error: WorkspaceError) => {
+    await swept;
     throw new WorkspaceError(error.code, `the run's folder on its Archil disk could not be made: ${error.message}`, { cause: error, words: error.words });
   });
-  await sweep("start");
+  await swept;
   let ended: Promise<void> | undefined;
-  return { workspace, end: () => (ended ??= sweep("end")) };
+  return { workspace, ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
 }

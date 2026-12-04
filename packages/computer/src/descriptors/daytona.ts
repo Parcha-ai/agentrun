@@ -107,7 +107,7 @@ export const DAYTONA = defineProvider({
 		{ name: DAYTONA_ARCHIL_EGRESS, option: "archilEgress", required: false },
 		{ name: DAYTONA_ATTACH_EGRESS, option: "attachEgress", required: false },
 		{ name: DAYTONA_PUBLIC_EGRESS, option: "publicEgress", required: false },
-		// How long create waits for the label listing, in ms (DaytonaProviderOptions.listedMs): no secret, a tuning.
+		// How long the check after a create looks for the sandbox in the label listing, in ms (DaytonaProviderOptions.listedMs): no secret, a tuning.
 		{ name: "DAYTONA_LISTED_MS", option: "listedMs", required: false },
 	],
 	// How the server reaches its machines: exec (the provider's default, when the server's settings name none), a session

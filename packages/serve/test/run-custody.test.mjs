@@ -2,7 +2,7 @@
 // launcher with every secret it names set to a canary (the seal key a key it takes, the token list an id and a
 // 32-character secret); a pi run of a revision on an OpenAI model that names web_search answers, through the faux model
 // (fixtures/faux-custody.mjs), which secrets the process its loop runs in answers secret(name) for. Its process answers
-// Parallel's key alone, the one its web_search runs on: no model provider's key (the faux model it runs on sends none, so
+// Firecrawl's key alone, the one its web_search runs on (the server holds Parallel's too; Firecrawl's comes first): no model provider's key (the faux model it runs on sends none, so
 // not its revision's model's either), never the server's token, its token list, its API key or its seal key, nor a box's.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -61,8 +61,8 @@ test("a faux run's process answers secret(name) for its tool's key alone: no mod
   }
   const { handed } = JSON.parse(view.result.final_answer);
   const held = Object.entries(handed).filter(([, digest]) => digest !== "none").map(([name]) => name);
-  assert.ok(held.includes("PARALLEL_API_KEY"), "the run's process holds the key of the tool it is given");
+  assert.ok(held.includes("FIRECRAWL_API_KEY"), "the run's process holds the key of the tool it is given");
   assert.deepEqual(held.filter((name) => MODEL_KEY_NAMES.includes(name)), [], "a faux run's process holds a model provider's key, which its model never sends");
   assert.deepEqual(held.filter((name) => SERVER_ONLY.includes(name)), [], "a run's code reads the server's own secrets through secret()");
-  assert.deepEqual(held, ["PARALLEL_API_KEY"], "a faux run's process holds its tool's key alone");
+  assert.deepEqual(held, ["FIRECRAWL_API_KEY"], "a faux run's process holds its tool's key alone");
 });

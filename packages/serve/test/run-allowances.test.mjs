@@ -148,6 +148,21 @@ test("fal's allowance pays fal's jobs, then the pool: a job is held on what fal'
   await assert.rejects(job(drained, "c2"), /fal has no allowance/);
 });
 
+test("a direct fal job (a server's own FAL_KEY: charged by fal, on no model key) draws fal's allowance as a gateway job does", async () => {
+  const job = (paid, id) => paid.admit({ id, name: "fal fal-ai/flux/schnell", holdUsd: 0.003, basis: "its price", chargedBy: "fal", tool: "fal" });
+  const half = await (await capOn({ capUsd: 0.006, allowances: [allowance("fal", 0.006)], spent: [{ usd: 0.003, by: "fal" }] })).tools();
+  assert.ok(Math.abs((await job(half, "d1")).heldUsd - 0.003) < TOL, "held on fal's allowance");
+  const run = await capOn({ capUsd: 1.006, allowances: [allowance("fal", 0.006), allowance("anthropic", 1)], chargedBy: "anthropic" });
+  const booked = await run.tools();
+  for (const id of ["d2", "d3"]) {
+    await job(booked, id);
+    await booked.settle(id, 0.003);
+  }
+  await assert.rejects(job(booked, "d4"), /fal's allowance and the run's remaining budget can't cover this request/);
+  const model = await run.ask();
+  assert.ok(model && !("refuse" in model) && model.holdUsd > 1 - TOL, `fal's direct spend took none of anthropic's allowance: ${JSON.stringify(model)}`);
+});
+
 test("concurrent holds can't overdraw one allowance: daytona's $1 takes one $0.60 hold, refuses the second, and openai's $5 still holds all of its own", async () => {
   const { tools } = await capOn({ capUsd: 6, allowances: [allowance("daytona", 1), allowance("openai", 5)] });
   const paid = await tools();

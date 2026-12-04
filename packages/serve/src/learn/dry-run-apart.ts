@@ -8,6 +8,7 @@
 import { Worker } from "node:worker_threads";
 import type { DryRunJob, DryRunReply } from "./dry-run-worker.js";
 import { DRY_RUN_FAILED, type DraftDryRun } from "./workflow-draft.js";
+import { serveFile } from "../serve-file.js";
 
 /** The longest a draft's dry run may hold its worker (ms), its start included, and the heap the worker may grow to
  *  (MiB): far past the dry run's own bounds (ten seconds, SYNTHESIS_BUDGET), which stop every draft that yields. */
@@ -23,7 +24,7 @@ export function draftDryRunApart(json: string, example?: string, outputSchema?: 
     let worker: Worker;
     try {
       // No process flags: the worker needs none, and some it would inherit refuse a worker started from a file.
-      worker = new Worker(new URL("./dry-run-worker.js", import.meta.url), { workerData: job, execArgv: [], resourceLimits: { maxOldGenerationSizeMb: limits.heapMb } });
+      worker = new Worker(serveFile("dist/learn/dry-run-worker.js"), { workerData: job, execArgv: [], resourceLimits: { maxOldGenerationSizeMb: limits.heapMb } });
     } catch (error) {
       resolve(failed(`its worker could not start (${error instanceof Error ? error.name : "error"})`));
       return;

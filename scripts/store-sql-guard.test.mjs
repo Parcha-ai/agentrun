@@ -22,6 +22,17 @@ const READ_ONLY = [
   "packages/import/src/readers/opencode.ts",
   "packages/import/src/readers/cursor.ts",
 ];
+/** The files outside the store that copy another program's SQLite databases and change none: the Codex adapter's state
+ *  seed takes the databases Codex's own binary made in a folder of the seed's, checks each and vacuums it into a new file
+ *  (state-seed.ts), after it counts the rows of each table, to refuse a copy that holds any the binary does not write
+ *  itself. That is no state of agentrun's either. Each opens its databases read-only, and its SQL is the check, the
+ *  count and the copy alone (COPY_SQL); the .sqlite names it holds are the other program's. */
+const COPIES = [
+  "packages/run-adapters-codex/src/state-seed.ts",
+];
+/** The statements a copier may run: SQLite's check of a file, the copy into a new one, and three reads of what the copy
+ *  holds (its tables, a table's row count by its quoted name, its AUTOINCREMENT counters). */
+const COPY_SQL = /^(?:PRAGMA integrity_check|VACUUM INTO \?|SELECT type, name FROM sqlite_schema ORDER BY name|SELECT count\(\*\) AS n FROM "\$\{…\}"|SELECT seq FROM sqlite_sequence)$/;
 /** A SQL string that changes a database or its connection. */
 const WRITES = /\b(?:INSERT|REPLACE|UPDATE|DELETE|CREATE|ALTER|DROP|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|BEGIN|COMMIT|SAVEPOINT)\b/i;
 /** The one statement a read-only reader may run that is no SELECT: how long its connection waits on a lock (bun:sqlite's
@@ -139,7 +150,21 @@ test("the store holds the SQL: its SQLite adapter and its schema", () => {
 
 test("no SQL or PRAGMA outside the store, but for today's files on the list", () => {
   const outside = withSql.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
+  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
+});
+
+test("a copier outside the store opens its databases read-only, takes node:sqlite alone, and runs only the check, the count and the copy", () => {
+  for (const file of COPIES) {
+    const source = readFileSync(join(ROOT, file), "utf8");
+    const sql = sqlStringsIn(source, file);
+    assert.ok(sql.length > 0, `${file} holds no SQL now: take it off COPIES`);
+    for (const text of sql) assert.match(text, COPY_SQL, `${file}: ${text}`);
+    assert.deepEqual(driversIn(source, file), ["node:sqlite"], file);
+    assert.ok((source.match(/new DatabaseSync\(/g) ?? []).length > 0, `${file} opens no database now: take it off COPIES`);
+    assert.equal((source.match(/new DatabaseSync\(/g) ?? []).length, (source.match(/new DatabaseSync\([^)]*\{\s*readOnly:\s*true\s*\}\)/g) ?? []).length, `${file}: node:sqlite opened read-only`);
+  }
+  // Anything else it might run is a change to a database: refused.
+  for (const text of ["PRAGMA journal_mode = WAL", "VACUUM", "VACUUM INTO ?; DELETE FROM threads", "PRAGMA integrity_check; DROP TABLE threads", 'SELECT count(*) AS n FROM "${…}"; DELETE FROM threads', "SELECT seq FROM sqlite_sequence; UPDATE sqlite_sequence SET seq = 0", 'SELECT count(*) AS n FROM ${…}']) assert.equal(COPY_SQL.test(text), false, text);
 });
 
 test("a read-only reader outside the store opens its database read-only and only SELECTs", () => {
@@ -189,7 +214,7 @@ const TODAY_DRIVER = [
 
 test("no SQLite driver taken outside the store, but for today's files on the list and the read-only readers", () => {
   const outside = withDriver.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY_DRIVER.includes(file) && !READ_ONLY.includes(file)), [], "a SQLite driver taken outside packages/serve/src/store/: go through the Store interface");
+  assert.deepEqual(outside.filter((file) => !TODAY_DRIVER.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file)), [], "a SQLite driver taken outside packages/serve/src/store/: go through the Store interface");
 });
 
 test("a read-only reader takes the drivers it opens read-only, each seen however it names the module", () => {
@@ -211,7 +236,7 @@ test("the store names its own file: its SQLite adapter picks it in the data dire
 
 test("no .sqlite file named outside the store, but for today's files on the list", () => {
   const outside = withFile.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY_FILE.includes(file)), [], "a .sqlite file named outside packages/serve/src/store/: pass the data directory to openSqliteStore instead");
+  assert.deepEqual(outside.filter((file) => !TODAY_FILE.includes(file) && !COPIES.includes(file)), [], "a .sqlite file named outside packages/serve/src/store/: pass the data directory to openSqliteStore instead");
 });
 
 test("the file list only shrinks: a listed file that names no .sqlite file is taken off it", () => {

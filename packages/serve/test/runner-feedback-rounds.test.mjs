@@ -444,7 +444,7 @@ test("a grade names its round only once the round opened: a failed reopen leaves
   const { server, start, grade } = await world(t);
   const first = await start("run-reopen", 1, { byHand: true });
   assert.equal(first.metrics?.path, "agent", "the agent finished it: a label opens a correction round");
-  const failing = { settings: server.settings, learning: server.learning, agents: server.agents, runs: { get: (id) => server.runs.get(id), launch: (id) => server.runs.launch(id), reopen: async () => { throw new Error("the store went away") } } };
+  const failing = { settings: server.settings, learning: server.learning, agents: server.agents, readJournal: (id) => server.readJournal(id), runs: { get: (id) => server.runs.get(id), launch: (id) => server.runs.launch(id), reopen: async () => { throw new Error("the store went away") } } };
   await assert.rejects(grade(first, false, LABEL(1), failing), /the store went away/);
   const [failed] = await gradesOf(server.learning, "agent-1");
   assert.deepEqual([failed?.run, failed?.feedback], ["run-reopen", null], `the grade is kept, naming no round: ${JSON.stringify(failed)}`);

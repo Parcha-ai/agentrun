@@ -1057,3 +1057,209 @@ test("the conformance module's daemon: an option's path over COMPUTER_E2B_DAEMON
 	assert.equal(drifted.ok, false);
 	assert.match(drifted.error.message, /no daemon binary at \/nonexistent\/untangle-drift\/computerd/);
 });
+
+test("E2B's bake hook: the seed's createSnapshot, full (memory and disk: a create from it resumes in ms, and nothing of ours runs in the seed to be resumed), under the name given, with the key's connection; deleteSnapshot forgets one; its scope is the key's and the API's, never the key; no hook for an SDK with no createSnapshot, or on dial", async () => {
+	const calls = [];
+	const withSnapshots = {
+		...recorder().Sandbox,
+		createSnapshot: async (id, opts) => {
+			calls.push(["Sandbox.createSnapshot", id, opts]);
+			return { snapshotId: "team-fake/agentrun-seed-0123456789ab-01234567:abc", names: ["team-fake/agentrun-seed-0123456789ab-01234567:abc"] };
+		},
+		deleteSnapshot: async (id, opts) => {
+			calls.push(["Sandbox.deleteSnapshot", id, opts]);
+			return true;
+		},
+	};
+	const made = (options) => new E2BProvider({ apiKey: KEY, Sandbox: withSnapshots, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
+	const { bake } = made().host;
+	const image = await bake.snapshot("sbx-seed", "agentrun-seed-0123456789ab-01234567", { timeoutMs: 60_000 });
+	assert.deepEqual(image, { image: "team-fake/agentrun-seed-0123456789ab-01234567:abc" });
+	const [, id, opts] = calls[0];
+	assert.equal(id, "sbx-seed");
+	assert.equal(opts.name, "agentrun-seed-0123456789ab-01234567");
+	assert.equal(opts.mode, "full", "full, said and not left to the SDK's default: a filesystem snapshot cold-boots every create");
+	assert.equal(opts.apiKey, KEY);
+	assert.equal(opts.requestTimeoutMs, 60_000);
+	await bake.forget(image.image, { timeoutMs: 1_000 });
+	assert.deepEqual(calls[1].slice(0, 2), ["Sandbox.deleteSnapshot", image.image]);
+	assert.match(bake.scope, /^[0-9a-f]{64}$/);
+	assert.equal(bake.scope.includes(KEY), false);
+	assert.equal(made().host.bake.scope, bake.scope, "the same key");
+	assert.notEqual(made({ apiKey: `${KEY}x` }).host.bake.scope, bake.scope, "another key");
+	assert.notEqual(made({ domain: "e2b.example" }).host.bake.scope, bake.scope, "another cloud");
+	assert.equal(setup().provider.host.bake, undefined, "an SDK with no createSnapshot");
+	assert.equal(made({ connect: "dial" }).host.bake, undefined, "a dial machine fetches its daemon itself");
+});
+
+test("E2B's bake find (a process that starts again): listSnapshots by the name, with the key's connection; the snapshot whose name is that one (its team and tag aside) is the image; none: undefined; an SDK with no listSnapshots has no find", async () => {
+	const NAME = "agentrun-seed-89abcdef-0123456789ab";
+	const asked = [];
+	const listing = (items) => ({
+		...recorder().Sandbox,
+		createSnapshot: async () => ({ snapshotId: "unused", names: [] }),
+		deleteSnapshot: async () => true,
+		listSnapshots: (opts) => {
+			asked.push(opts);
+			return { hasNext: true, nextItems: async () => items };
+		},
+	});
+	const made = (Sandbox) => new E2BProvider({ apiKey: KEY, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const held = { snapshotId: `team-fake/${NAME}:default`, names: [`team-fake/${NAME}:default`] };
+	const other = { snapshotId: `team-fake/${NAME}-x:default`, names: [`team-fake/${NAME}-x:default`] };
+	assert.deepEqual(await made(listing([other, held])).host.bake.find(NAME, { timeoutMs: 5_000 }), { image: held.snapshotId });
+	assert.equal(asked[0].name, NAME);
+	assert.equal(asked[0].apiKey, KEY);
+	assert.equal(await made(listing([other])).host.bake.find(NAME, { timeoutMs: 5_000 }), undefined, "another name is not it");
+	assert.equal(await made(listing([])).host.bake.find(NAME, { timeoutMs: 5_000 }), undefined);
+	const { listSnapshots, ...noList } = listing([]);
+	assert.equal(typeof listSnapshots, "function");
+	assert.equal(made(noList).host.bake.find, undefined);
+});
+
+/**
+ * E2B's snapshots as two teams hold them, one per key: a key's createSnapshot makes its team's, its listSnapshots lists
+ * its team's alone, and its Sandbox.create refuses a template its team doesn't hold (404), as E2B does another team's
+ * private template. A create from its own team's snapshot fails only past that refusal (no sandbox in this fake).
+ */
+function twoTeams() {
+	const teams = new Map();
+	const team = (key) => teams.get(key) ?? teams.set(key, new Map()).get(key);
+	const calls = [];
+	const Sandbox = {
+		...createRecorder().Sandbox,
+		createSnapshot: async (id, opts) => {
+			const snapshotId = `team-${createHash("sha256").update(opts.apiKey).digest("hex").slice(0, 6)}/${opts.name}:default`;
+			team(opts.apiKey).set(snapshotId, [snapshotId]);
+			return { snapshotId, names: [snapshotId] };
+		},
+		deleteSnapshot: async (id, opts) => team(opts.apiKey).delete(id),
+		listSnapshots: (opts) => {
+			calls.push(["Sandbox.listSnapshots", opts.apiKey, opts.name]);
+			return { hasNext: true, nextItems: async () => [...team(opts.apiKey)].map(([snapshotId, names]) => ({ snapshotId, names })) };
+		},
+		create: async (template, opts) => {
+			calls.push(["Sandbox.create", template, opts.apiKey]);
+			if (!team(opts.apiKey).has(template)) throw Object.assign(new Error(`404: template '${template}' not found`), { name: "NotFoundError" });
+			throw Object.assign(new Error("500: no sandbox in this fake"), { name: "SandboxError" });
+		},
+	};
+	return { calls, Sandbox };
+}
+
+test("another key's host never finds, lists or starts from this key's snapshot, even handed its name and id: its scope is another, its listing is its own team's, and E2B refuses its create from that id", async () => {
+	const { calls, Sandbox } = twoTeams();
+	const KEY_B = "e2b_fake_other_team_key_9876543210";
+	const a = new E2BProvider({ apiKey: KEY, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const b = new E2BProvider({ apiKey: KEY_B, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const NAME = "agentrun-seed-89abcdef-0123456789ab";
+	const { image } = await a.host.bake.snapshot("sbx-seed-a", NAME, { timeoutMs: 5_000 });
+	assert.deepEqual(await a.host.bake.find(NAME, { timeoutMs: 5_000 }), { image }, "a finds its own");
+	assert.notEqual(b.host.bake.scope, a.host.bake.scope, "another scope: b's bake names are never a's");
+	assert.equal(await b.host.bake.find(NAME, { timeoutMs: 5_000 }), undefined, "b, asked a's very name, finds none");
+	assert.deepEqual(calls.filter(([what]) => what === "Sandbox.listSnapshots").map(([, key]) => key), [KEY, KEY_B], "each lists with its own key");
+	const fromB = await b.create({ ...SPEC, image }, { requestId: "r-isolation-b" });
+	assert.equal(fromB.ok, false, "b's create from a's snapshot id is refused");
+	assert.equal(fromB.error.code, "not_found", fromB.error.message);
+	assert.match(fromB.error.message, /404: template .* not found/);
+	assert.deepEqual(calls.filter(([what]) => what === "Sandbox.create").at(-1), ["Sandbox.create", image, KEY_B], "with b's key, never a's");
+	const fromA = await a.create({ ...SPEC, image }, { requestId: "r-isolation-a" });
+	assert.equal(fromA.ok, false);
+	assert.doesNotMatch(fromA.error.message, /404/, "the same create with a's key gets past E2B's refusal: the fake tells the teams apart");
+});
+
+test("E2B's bake images (the old builds' sweep), in the shapes E2B answered live on 12-03: listSnapshots with the key's connection, every page, the snapshots whose name (team aside) starts with the prefix, each by its listed id (team/name:tag); its age from its template, found by its listed name (GET /templates/aliases/{team/name}, then GET /templates/{templateID}: lastSpawnedAt, else createdAt; GET /templates/{snapshotID} is a 404) under the key's X-API-KEY; a refused read or a listing past 50 pages throws", async () => {
+	const PREFIX = "agentrun-seed-89abcdef-";
+	// E2B's listing as it answered live: names without the tag, snapshotId with it.
+	const snap = (name, team = "team-fake") => ({ snapshotId: `${team}/${name}:default`, names: [`${team}/${name}`] });
+	const pages = [[snap(`${PREFIX}aaaaaaaaaaaa`), snap("someone-elses")], [snap(`${PREFIX}bbbbbbbbbbbb`)], [snap(`${PREFIX}cccccccccccc`)]];
+	const asked = [];
+	const listing = (all) => ({
+		...recorder().Sandbox,
+		createSnapshot: async () => ({ snapshotId: "unused", names: [] }),
+		deleteSnapshot: async () => true,
+		listSnapshots: (opts) => {
+			asked.push(opts);
+			let page = 0;
+			return {
+				get hasNext() {
+					return page < all.length;
+				},
+				nextItems: async () => all[page++],
+			};
+		},
+	});
+	// A template as GET /templates/{templateID} answered live for a snapshot (its fields, and a spawn left lastSpawnedAt null).
+	const template = (templateID, name, at) => ({
+		aliases: [name],
+		buildCount: 1,
+		buildID: "926e9d11-3c9b-42b7-aea7-e4abc57ae01d",
+		buildStatus: "ready",
+		builds: [{ buildID: "926e9d11-3c9b-42b7-aea7-e4abc57ae01d", cpuCount: 2, createdAt: at.createdAt, diskSizeMB: 23688, envdVersion: "0.12.1", finishedAt: at.createdAt, memoryMB: 512, status: "ready", updatedAt: at.createdAt }],
+		cpuCount: 2,
+		createdBy: null,
+		diskSizeMB: 23688,
+		envdVersion: "0.12.1",
+		isDefault: false,
+		memoryMB: 512,
+		names: [`team-fake/${name}`],
+		public: false,
+		spawnCount: 0,
+		templateID,
+		...at,
+	});
+	const templates = {
+		tplaaaa: template("tplaaaa", `${PREFIX}aaaaaaaaaaaa`, { lastSpawnedAt: "2026-11-20T10:00:00Z", updatedAt: "2026-11-01T09:00:00Z", createdAt: "2026-11-01T09:00:00Z" }),
+		// The live shape: never spawned by E2B's count, updatedAt the creation.
+		tplbbbb: template("tplbbbb", `${PREFIX}bbbbbbbbbbbb`, { lastSpawnedAt: null, updatedAt: "2026-11-02T09:00:01.067192Z", createdAt: "2026-11-02T09:00:01.067192Z" }),
+		// updatedAt moved past createdAt is no use of it: the age counts from createdAt.
+		tplcccc: template("tplcccc", `${PREFIX}cccccccccccc`, { lastSpawnedAt: null, updatedAt: "2026-11-30T09:00:00Z", createdAt: "2026-11-03T09:00:00Z" }),
+	};
+	const aliases = { [`team-fake/${PREFIX}aaaaaaaaaaaa`]: "tplaaaa", [`team-fake/${PREFIX}bbbbbbbbbbbb`]: "tplbbbb", [`team-fake/${PREFIX}cccccccccccc`]: "tplcccc" };
+	const fetched = [];
+	const fetch = async (url, init) => {
+		fetched.push({ url: String(url), method: init.method, key: new Headers(init.headers).get("x-api-key") });
+		const path = new URL(url).pathname.replace(/^.*?\/templates\//, "");
+		if (path.startsWith("aliases/")) {
+			const templateID = aliases[decodeURIComponent(path.slice("aliases/".length))];
+			return templateID === undefined ? Response.json({ code: 404, message: "template alias not found" }, { status: 404 }) : Response.json({ public: false, templateID });
+		}
+		const id = decodeURIComponent(path);
+		const body = templates[id];
+		return body === undefined ? Response.json({ code: 404, message: `Template ${id} not found` }, { status: 404 }) : Response.json(body);
+	};
+	const made = (Sandbox, options = {}) => new E2BProvider({ apiKey: KEY, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, fetch, ...options });
+	const listed = await made(listing(pages)).host.bake.images(PREFIX, { timeoutMs: 5_000 });
+	assert.deepEqual(
+		listed.map(({ image, name, lastUsedAt }) => [image, name, lastUsedAt?.toISOString()]),
+		[
+			[`team-fake/${PREFIX}aaaaaaaaaaaa:default`, `${PREFIX}aaaaaaaaaaaa`, "2026-11-20T10:00:00.000Z"],
+			[`team-fake/${PREFIX}bbbbbbbbbbbb:default`, `${PREFIX}bbbbbbbbbbbb`, "2026-11-02T09:00:01.067Z"],
+			[`team-fake/${PREFIX}cccccccccccc:default`, `${PREFIX}cccccccccccc`, "2026-11-03T09:00:00.000Z"],
+		],
+	);
+	assert.equal(asked[0].apiKey, KEY);
+	assert.equal(asked[0].name, undefined, "the whole listing: E2B's name filter is no prefix");
+	assert.deepEqual(
+		fetched.map(({ url }) => url),
+		["aaaa", "bbbb", "cccc"].flatMap((x) => [`https://api.e2b.app/templates/aliases/${encodeURIComponent(`team-fake/${PREFIX}${x.repeat(3)}`)}`, `https://api.e2b.app/templates/tpl${x}`]),
+		"per listed snapshot of the prefix: its template's id by its listed name, then the template; none for another's",
+	);
+	assert.ok(fetched.every(({ method, key }) => method === "GET" && key === KEY));
+	const onOtherApi = made(listing([pages[1]]), { apiUrl: "https://e2b-api.example/v1" });
+	await onOtherApi.host.bake.images(PREFIX, { timeoutMs: 5_000 });
+	assert.deepEqual(
+		fetched.slice(-2).map(({ url }) => url),
+		[`https://e2b-api.example/v1/templates/aliases/${encodeURIComponent(`team-fake/${PREFIX}bbbbbbbbbbbb`)}`, "https://e2b-api.example/v1/templates/tplbbbb"],
+		"the API URL given",
+	);
+	await assert.rejects(made(listing([[snap(`${PREFIX}dddddddddddd`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /404/, "no template has its name: the sweep stops, none deleted");
+	aliases[`team-fake/${PREFIX}eeeeeeeeeeee`] = "tpl-gone";
+	await assert.rejects(made(listing([[snap(`${PREFIX}eeeeeeeeeeee`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /404/, "its template gone: the same");
+	aliases[`team-fake/${PREFIX}ffffffffffff`] = "";
+	await assert.rejects(made(listing([[snap(`${PREFIX}ffffffffffff`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /named no template/, "an answer with no template id: never GET /templates/, which lists every template");
+	const endless = listing(Array.from({ length: 51 }, () => []));
+	await assert.rejects(made(endless).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /past 50 pages/);
+	const { listSnapshots, ...noList } = listing([]);
+	assert.equal(made(noList).host.bake.images, undefined, "no listSnapshots: no sweep");
+});

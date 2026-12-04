@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
-import { createWeb, destinationsWords, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
+import { createWeb, destinationsWords, FIRECRAWL_API_URL, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { webJevOff } from "./env-switch.js";
@@ -27,7 +27,7 @@ export const GUARD: Guard = {
   html: async (html, url, options) => (await import("@parcha/pi-browser")).readPage(html, url, options),
 };
 
-export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key.";
+export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Firecrawl key (or a Parallel key) in Settings → API Keys to search with a key.";
 
 /** Under `--faux` only: a module whose default export gives `{ lookup, fetchImpl }` for the fetch. */
 export const FAUX_WEB_ENV = "AGENTRUN_SERVE_FAUX_WEB";
@@ -36,6 +36,44 @@ export const FAUX_EXA_ENV = "AGENTRUN_SERVE_FAUX_EXA";
 /** Under `--faux` only: the URL of a fake MCP server asked in place of keyless Firecrawl. With none named, Firecrawl is
  *  never asked. */
 export const FAUX_FIRECRAWL_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL";
+/** Under `--faux` only: a module whose default export is the fetch Firecrawl on its key (its /v2/search and /v2/scrape)
+ *  goes through, as AGENTRUN_SERVE_FAUX_PARALLEL is Parallel's. */
+export const FAUX_FIRECRAWL_KEYED_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL_KEYED";
+/** The base of the host's Firecrawl relay. Set, keyed Firecrawl's search and scrape go to
+ *  `<base>/r/<route>/op/firecrawl_search|firecrawl_scrape` on the run's Firecrawl web token, and the relay forwards them
+ *  to its Credential Proxy, which calls Firecrawl on the account the connection names. Unset, keyed Firecrawl calls
+ *  Firecrawl's API on the run's key. */
+export const FIRECRAWL_PROXY_BASE_ENV = "FIRECRAWL_PROXY_BASE_URL";
+
+/** A Firecrawl web token, the only Firecrawl credential a run sends to the relay:
+ *  `fwt1.<route id>.<route generation>.<expiry, unix seconds>.<job id, 32 hex>.<signature, 43 base64url>`. The relay
+ *  checks its signature and expiry, and swaps in the Route's own bearer, which no run ever holds (a `cfr1.` Route bearer
+ *  is fixed and never expires, so a run that held one could use the connection forever: it is refused here). */
+export const FIRECRAWL_WEB_TOKEN = /^fwt1\.([a-z0-9][a-z0-9-]{0,62})\.[1-9][0-9]{0,8}\.[1-9][0-9]{0,11}\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$/;
+
+/** Keyed Firecrawl's transport through the relay at `base` on the run's web `token`: search and scrape alone, each
+ *  `POST <base>/r/<route>/op/<operation>`, the route the token's own, its request's headers (the token as its bearer)
+ *  and body as the Firecrawl client made them, and a redirect refused, so the token goes nowhere else. It throws
+ *  before anything is sent where the token is not a web token or the base is not a plain http(s) URL, saying neither. */
+export function firecrawlProxySend(base: string, token: string, send: typeof fetch = fetch): typeof fetch {
+  const route = FIRECRAWL_WEB_TOKEN.exec(token)?.[1];
+  if (!route) throw new Error(`${FIRECRAWL_PROXY_BASE_ENV} is set, and the run's FIRECRAWL_API_KEY is not a Firecrawl web token (fwt1): nothing is sent to the relay`);
+  let proxy: URL;
+  try {
+    proxy = new URL(base);
+  } catch {
+    throw new Error(`${FIRECRAWL_PROXY_BASE_ENV} is not a URL`);
+  }
+  if (proxy.username || proxy.password || proxy.search || proxy.hash || !["http:", "https:"].includes(proxy.protocol)) throw new Error(`${FIRECRAWL_PROXY_BASE_ENV} must be a plain http or https URL, with no user, query or fragment`);
+  const prefix = proxy.href.replace(/\/$/, "");
+  return (input, init) => {
+    const target = new URL(input instanceof Request ? input.url : input.toString());
+    const operation = target.origin === FIRECRAWL_API_URL && target.pathname === "/v2/search" ? "firecrawl_search"
+      : target.origin === FIRECRAWL_API_URL && target.pathname === "/v2/scrape" ? "firecrawl_scrape" : undefined;
+    if (!operation || target.search || (init?.method ?? "POST").toUpperCase() !== "POST") throw new Error("Firecrawl's relay takes search and scrape alone");
+    return send(`${prefix}/r/${route}/op/${operation}`, { ...init, headers: new Headers(init?.headers), redirect: "error" });
+  };
+}
 
 /** The fetch's resolver and transport: the faux module's under `--faux` with one named, else none. */
 export async function fetchOptions(env: NodeJS.ProcessEnv, fauxEnv: string): Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> {
@@ -182,6 +220,10 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     if (key !== undefined) keys[id as KeyedProvider] = key;
   }
   const fakeFirecrawl = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_ENV] : undefined;
+  // Through the host's relay, on a web token for the run owner's own Firecrawl connection: Firecrawl bills that account,
+  // never the workspace, so each request is booked at $0 (WebConfig.ownerPaid).
+  const proxyBase = env[FIRECRAWL_PROXY_BASE_ENV]?.trim();
+  const firecrawlProxy = proxyBase && keys.firecrawl ? firecrawlProxySend(proxyBase, keys.firecrawl, fetch) : undefined;
   const jev = jevWebOf(env);
   const robots = robotsOf(env);
   const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
@@ -189,6 +231,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     order,
     ...(jev ? { decider: jev.decider, policy: jev.policy } : {}),
     ...(Object.keys(keys).length ? { keys } : {}),
+    ...(firecrawlProxy ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
@@ -196,6 +239,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
+      firecrawl: firecrawlProxy ?? (async (...args) => ((await fauxFetch(env, FAUX_FIRECRAWL_KEYED_ENV)) ?? fetch)(...args)),
       ...(env[FAUX_ENV] && env[FAUX_EXA_ENV] ? { "exa-keyless": async (...args: Parameters<typeof fetch>) => (await fauxFetch(env, FAUX_EXA_ENV))!(...args) } : {}),
     },
     words: { rateLimited: RATE_LIMITED },
@@ -211,6 +255,6 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     },
   });
   webs.set(env, web);
-  serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
+  serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
   return web;
 }

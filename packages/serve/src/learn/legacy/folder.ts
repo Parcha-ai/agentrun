@@ -25,6 +25,7 @@ import { isWorkspaceError, type Workspace, WorkspaceError } from "../../workspac
 import { CORRECTIONS_FILE } from "../corrections.js";
 import { learnedFront, learnedStatus, retiredFrom, WORKFLOW_NAME, WORKFLOWS_DIR } from "../workflow-draft.js";
 import { type LearningPlace as OneLearningPlace, type LearningWorkspace as OneLearningWorkspace, learningWorkspace as oneLearningWorkspace } from "./place.js";
+import { serveFile } from "../../serve-file.js";
 
 /** The host's folder inside the learning folder: the snapshot, the diffs and the script. Never learned, never seeded. */
 export const HOST_DIR = ".agentrun";
@@ -606,7 +607,7 @@ export async function runMergeOf(ws: Workspace, runId: string, round = 1): Promi
 // Writing: the script, one exec a write.
 
 /** The script, as checked in (learning.sh beside this file), and the name it is written under in the folder. */
-export const LEARNING_SH = readFileSync(new URL("./learning.sh", import.meta.url), "utf8");
+export const LEARNING_SH = readFileSync(serveFile("dist/learn/legacy/learning.sh"), "utf8");
 export const SCRIPT_FILE = `${HOST_DIR}/learning-${createHash("sha256").update(LEARNING_SH).digest("hex").slice(0, 8)}.sh`;
 
 /** Test seams, tests only: variables added to the script's environment (AGENTRUN_LEARNING_FAIL), each exec's argv, and
