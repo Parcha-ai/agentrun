@@ -419,6 +419,23 @@ function absorbing(t, providers) {
   t.after(() => (before === undefined ? delete process.env.AGENTRUN_ABSORBED_PROVIDERS : (process.env.AGENTRUN_ABSORBED_PROVIDERS = before)));
 }
 
+test("a pending paid step of a provider the server absorbs is left out of the wrap-up, by the note as by the gate: the read beside it runs and no note is told", async (t) => {
+  // The same pending step as above, charged by fal, which the server absorbs: the cap holds it apart from the run's
+  // spend, and so do the gate and the note, so neither winds the run down for its hold.
+  absorbing(t, "fal");
+  const { row, requests, ran, server, judged } = await besideOpenStep(t, {
+    heldUsd: OUT,
+    open: (ledger, holdUsd) => ledger.paid.admit({ id: "job-1", name: "a queued job", holdUsd, basis: "its quoted price", pending: true, chargedBy: "fal" }),
+    close: (ledger) => ledger.paid.settle("job-1", 0.001),
+  });
+  assert.deepEqual([row.state, row.summary], ["ended", null], JSON.stringify(row));
+  assert.deepEqual(texts(requests), ["opened", "read", "closed"], "the read beside the absorbed step ran");
+  assert.equal(ran.read, 1);
+  assert.deepEqual(await refusalsKept(server), [], "no call was refused for the cap");
+  assert.deepEqual(await notesKept(server), [], "no wrap-up note was told: the note leaves the absorbed hold out as the gate does");
+  assert.equal(judged.filter((answer) => answer && "refuse" in answer).length, 0, "the cap refused no request");
+});
+
 test("a charge of a provider the server absorbs is left out of the note's spend once, never twice: a pending step of the run's own past the line still has the note told", async (t) => {
   // The run first searches on parallel, which the server absorbs, at $0.50, then opens a pending step of its own held
   // past the line (the pending case above, a request later: held $0.01 less). The search is none of the cap's: the run's
