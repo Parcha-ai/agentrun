@@ -1,4 +1,4 @@
-// POST /runs/{id}/pause and /resume under an Idempotency-Key (GRE-5071): a retry answers as the first request did and
+// POST /runs/{id}/pause and /resume under an Idempotency-Key: a retry answers as the first request did and
 // writes no second command. Without it, a resume retried after a newer pause would undo that pause (and a pause retried
 // after a newer resume would undo that resume). No runner here: the run waits unclaimed, so its commands stay as written.
 import assert from "node:assert/strict";
@@ -39,6 +39,38 @@ test("a pause or resume retried under its Idempotency-Key answers as the first d
   await api("POST", `/runs/${id}/resume`);
   await api("POST", `/runs/${id}/resume`);
   assert.deepEqual((await kinds()).slice(-3), ["pause", "resume", "resume"]);
+});
+
+test("a resume whose answer was lost before its key was kept (a restart between) is still found by its key: the command carries it, so the retry writes nothing and the newer pause stands", { timeout: 120_000 }, async (t) => {
+  // The first server writes the resume and stops before it keeps the key's answer: its kept answers never hold it.
+  const lost = { armed: true };
+  const first = await serve(t, {
+    runner: false,
+    beforeKeep: async (path) => {
+      if (!lost.armed || !path.endsWith("/resume")) return;
+      lost.armed = false;
+      throw new Error("the server stopped before it kept the answer");
+    },
+  });
+  assert.equal((await first.api("POST", "/agents", flowAgent("flow"))).status, 201);
+  const id = (await first.api("POST", "/agents/flow/runs", { input: { question: "two plus two?" } })).body.run_id;
+  assert.equal((await first.api("POST", `/runs/${id}/pause`, undefined, { "idempotency-key": "pause-1" })).body.paused, true);
+  const cut = await first.api("POST", `/runs/${id}/resume`, undefined, { "idempotency-key": "resume-1" });
+  assert.notEqual(cut.status, 200, "its answer never came");
+  await first.stop();
+
+  const { api, store } = await serve(t, { runner: false, data: first.data });
+  const kinds = async () => (await store.commands(id, 0)).map((command) => command.kind);
+  assert.deepEqual(await kinds(), ["pause", "resume"], "the resume was written before the answer was lost");
+  // A newer pause lands; then the resume's retry, under its key, on the server started again.
+  assert.equal((await api("POST", `/runs/${id}/pause`, undefined, { "idempotency-key": "pause-2" })).body.paused, true);
+  const retry = await api("POST", `/runs/${id}/resume`, undefined, { "idempotency-key": "resume-1" });
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.body.paused, false);
+  assert.equal(retry.headers.get("idempotent-replayed"), "true", "found by its key on the command");
+  assert.deepEqual(await kinds(), ["pause", "resume", "pause"], "nothing written: the newer pause stands");
+  // The key is kept on the command as its origin, hashed: never the key the request sent.
+  assert.ok((await store.commands(id, 0)).every((command) => !JSON.stringify(command.body).includes("resume-1")), "no raw key in the store");
 });
 
 test("the pause and resume routes declare the Idempotency-Key parameter", async (t) => {

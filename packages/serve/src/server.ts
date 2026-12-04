@@ -7033,10 +7033,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // routes take no body, so the key's fingerprint is its path alone.
         const run = await needRun(id);
         const verb = found.name === "pauseRun" ? "pause" : "resume";
-        const answer = await idempotent(req, `/runs/${run.id}/${verb}`, {}, async () => {
-          const { paused } = await (verb === "pause" ? pauseRunOverStore : resumeRunOverStore)(store, run);
+        // The key's origin is kept on the command itself (runs-over-store.pauseOrResume): a retry after a restart lost the
+        // kept answer, or one sent to another server on the store, finds it there and writes nothing.
+        const answer = await idempotent(req, `/runs/${run.id}/${verb}`, {}, async (origin) => {
+          const { paused, replayed } = await (verb === "pause" ? pauseRunOverStore : resumeRunOverStore)(store, run, origin?.key);
           const { status } = await runStatusState(run.id);
-          return { status: 200, body: { run_id: run.id, paused, status } };
+          return { status: 200, body: { run_id: run.id, paused, status }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
         });
         return send(res, answer.status, answer.body, answer.headers);
       }
