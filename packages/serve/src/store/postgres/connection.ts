@@ -254,8 +254,8 @@ function storeClient(connectMs: number): typeof pg.Client {
 
 /** A pool whose wait for a client, while every one is in use, is bounded by `waitMs` of the time this process could run,
  *  and by GETTING_CEILING times it of wall time (gettingDeadline), never by pg-pool's wall-clock timer, for the reason
- *  storeClient's connect is. Past it the call is refused in pg-pool's words (POOL_WAIT_TIMEOUT), and a client that comes
- *  free for it later goes back to the pool at once. A call that finds an idle client or room for a new one waits for no
+ *  storeClient's connect is. Past it the call is refused in pg-pool's words (POOL_WAIT_TIMEOUT) and leaves the pool's
+ *  queue then, as pg-pool's own timeout takes it out. A call that finds an idle client or room for a new one waits for no
  *  other: a new client's connect keeps its own bound (storeClient), never cut short as a busy pool's wait. */
 export class StorePool extends pg.Pool {
   readonly #waitMs: number;
@@ -272,11 +272,19 @@ export class StorePool extends pg.Pool {
     if (this.idleCount > 0 || this.totalCount < (this.options.max ?? 10)) return super.connect();
     return new Promise<pg.PoolClient>((resolve, reject) => {
       let late = false;
+      // pg-pool's own queue of waiters (its timeout takes a waiter out of it the same way); a pg-pool without one leaves
+      // a waiter past its bound in the queue, and the client it is handed later goes back at once (below).
+      const queue = (this as unknown as { _pendingQueue?: unknown[] })._pendingQueue;
       const deadline = gettingDeadline(this.#waitMs, () => {
         late = true;
+        const at = queue && waiter !== undefined ? queue.indexOf(waiter) : -1;
+        if (at >= 0) queue!.splice(at, 1);
         reject(new Error("timeout exceeded when trying to connect"));
       });
-      super.connect().then(
+      const waiting = super.connect();
+      // The waiter this call just queued: the queue's last, as pg-pool pushes it.
+      const waiter = Array.isArray(queue) ? queue.at(-1) : undefined;
+      waiting.then(
         (client) => {
           deadline.clear();
           if (late) client.release();
