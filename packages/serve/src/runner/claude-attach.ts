@@ -189,6 +189,15 @@ export async function latestConversation(folder: string, since: number, latest: 
 export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<ClaudeAttach> {
   const startedAt = Date.now();
   await mkdir(opts.cwd, { recursive: true, mode: 0o700 });
+  // The shell prefix: one program, which Claude Code's shell runs before each command (its whole text as one argument),
+  // in claudeBinOf's folder: the jail lets the CLI read and execute it, never a folder it may write (the private one
+  // too). Made before the pane starts, since the jail's probe opens every path it is given. Not secret (two paths), so
+  // readable to a pane of another user; gone with the claim's folder.
+  const bin = claudeBinOf(opts.dir);
+  if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The shell prefix's folder ${bin} is beneath one the CLI may write.`);
+  await mkdir(bin, { recursive: true, mode: 0o755 });
+  const prefix = join(bin, "pane-sh");
+  await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
   const link = linkScript(opts.cwd);
   const { startPtyPane, SANDBOX_MCP } = await import("./pty-pane.js");
   return startPtyPane({
@@ -216,14 +225,6 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         ...(opts.instructions ? [opts.instructions] : []),
       ].join("\n\n");
       await writeFile(instructions, told, { mode: 0o600 });
-      // The shell prefix: one program, which Claude Code's shell runs before each command (its whole text as one argument),
-      // in claudeBinOf's folder: the jail lets the CLI read and execute it, never a folder it may write (the private one
-      // too). Not secret (two paths), so readable to a pane of another user.
-      const bin = claudeBinOf(opts.dir);
-      if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The shell prefix's folder ${bin} is beneath one the CLI may write.`);
-      await mkdir(bin, { recursive: true, mode: 0o755 });
-      const prefix = join(bin, "pane-sh");
-      await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
 
       const env: Record<string, string> = {
         PATH: opts.path ?? "/usr/bin:/bin",
