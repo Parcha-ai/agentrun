@@ -10,6 +10,8 @@
 // A body may carry only the keys the pinned CLI sends; `client_metadata` (its installation and session ids) is dropped,
 // `store` is always false, `include` may ask only for the encrypted reasoning the CLI replays, `text` only for an output
 // format (plain text, or the JSON schema a node's output schema becomes) and a verbosity, and the model is the session's.
+// An input never ends on the model's own items: those of an answer a cut stream left in Codex's history are dropped
+// (`withoutCutAnswer`).
 // `max_output_tokens` is clamped. No tool the provider runs on its own passes: web search, which the CLI
 // adds whatever its config says, is dropped, and any other provider-hosted tool is refused. A session with Codex's own web
 // search on (`webSearch: "live"`) is the one exception: the live search tool the pinned CLI sends then passes, exactly as
@@ -448,6 +450,30 @@ function cellRunning(input: readonly unknown[]): boolean {
   return cells.size > 0;
 }
 
+/** Whether an input item is the model's own words: its reasoning, or a message of its role (`assistant`). */
+const isModelItem = (item: unknown): boolean => isPlain(item) && (item.type === "reasoning" || ((item.type === "message" || item.type === undefined) && item.role === "assistant"));
+/** Whether an input item may be no turn of the conversation to a chat provider: a developer or system message (a gateway
+ *  may lift it out as the system instruction, or send it as a user turn: read past either way, so the model's turn is
+ *  never left last) or the code-mode carrier (a gateway makes it tools). */
+const isTurnless = (item: unknown): boolean => isPlain(item) && (item.type === "additional_tools" || ((item.type === "message" || item.type === undefined) && (item.role === "developer" || item.role === "system")));
+
+/** `input` less the model's own items at its end (read past turnless items, which stay). Codex keeps each item of an
+ *  answer in its history as the item completes, so the request it sends again after a stream cut mid-answer ends on that
+ *  answer's reasoning or message. A provider that takes no prefill (Vertex Gemini, newer Claude models) refuses a
+ *  request that ends on the model's turn with a 400, and on any provider the cut answer is asked again, not continued.
+ *  An input with no item of the user's or a tool's before them is left as it is. */
+export function withoutCutAnswer(input: readonly unknown[]): unknown[] {
+  const kept: unknown[] = [];
+  let dropped = false;
+  for (let at = input.length - 1; at >= 0; at--) {
+    const item = input[at];
+    if (isTurnless(item)) kept.unshift(item);
+    else if (isModelItem(item)) dropped = true;
+    else return dropped ? [...input.slice(0, at + 1), ...kept] : [...input];
+  }
+  return [...input];
+}
+
 /** The code-mode runtime a request may carry: Codex's `exec` (a custom tool) and `wait` (a function), in the `functions`
  *  namespace of an `additional_tools` item. Every other tool the item lists is dropped, and an item of any other shape is
  *  refused. Other input items pass as they are. */
@@ -724,6 +750,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     // Without the search now, its tool is dropped as a session without one drops it (DROPPED_TOOLS).
     if (out.tools !== undefined) out.tools = ownTools(out.tools, own, searchNow);
     if (out.tool_choice !== undefined) out.tool_choice = toolChoice(out.tool_choice, own, searchNow);
+    // A request sent again after a cut answer goes without that answer's items: it never ends on the model's turn.
+    if (Array.isArray(out.input)) out.input = withoutCutAnswer(out.input);
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
       // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
       const offerExec = !cellRunning(out.input);

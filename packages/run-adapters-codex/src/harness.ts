@@ -287,6 +287,11 @@ interface ActiveTurn {
   stopped?: true;
   /** Completed agent messages since the last transcript entry. */
   said: string[];
+  /** Where in `said` the answer Codex is asking for now began: what it said from there on is that answer's. Moved on as
+   *  each answer starts to pass the model proxy (`onAnswer`), when every earlier answer has ended and what it said is in
+   *  `said`. Codex keeps each message of an answer as it completes and, when the stream is cut, asks for the answer again
+   *  (an `error` that will retry), so the cut answer's messages are taken back and the retried answer is said once. */
+  answerFrom: number;
   /** Agent messages still streaming (item id to text so far). */
   partial: Map<string, string>;
   error?: string;
@@ -878,6 +883,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // The model sometimes repeats a message verbatim (its commentary, then the same as its answer): say it once.
         const text = [...t.said, ...t.partial.values()].filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
         t.said = [];
+        t.answerFrom = 0;
         t.partial.clear();
         return text;
       };
@@ -892,6 +898,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => {
           log('codex: the turn whose answer was cut could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) });
         });
+      });
+
+      // An answer starts to pass the proxy: the answers before it ended (a script that only printed sends no host call to
+      // mark it), and what they said stays whatever becomes of this one.
+      machine.onAnswer?.(() => {
+        const t = active;
+        if (t) t.answerFrom = t.said.length;
       });
 
       // The built-ins: each command and patch an intent before Codex runs it, its outcome when the item completes.
@@ -1011,7 +1024,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         else if (n.method === 'item/completed' && p.item?.type === 'agentMessage') {
           t.partial.delete(p.item.id);
           if (p.item.text) t.said.push(String(p.item.text));
-        } else if (n.method === 'error' && !p.willRetry) t.error = p.error?.message ?? 'Codex reported an error';
+        } else if (n.method === 'error' && p.willRetry) {
+          // A cut stream Codex asks for again: what its answer said is said again by the retried one, or not at all. An
+          // answer cut at its output limit is no such cut: the turn ends on it (onCut), its text kept.
+          if (!t.cut) {
+            t.said.length = t.answerFrom;
+            t.partial.clear();
+          }
+        } else if (n.method === 'error') t.error = p.error?.message ?? 'Codex reported an error';
         else if (n.method === 'turn/completed' && (!t.id || p.turn?.id === t.id)) t.done(p.turn ?? {});
       };
 
@@ -1188,7 +1208,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         let done!: ActiveTurn['done'];
         const completed = new Promise<Parameters<ActiveTurn['done']>[0]>((r) => (done = r));
-        const t: ActiveTurn = { said: [], partial: new Map(), done, completed };
+        const t: ActiveTurn = { said: [], answerFrom: 0, partial: new Map(), done, completed };
         active = t;
         const endsBefore = turnEnds;
         const started = await guard(
