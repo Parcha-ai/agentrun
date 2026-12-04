@@ -588,6 +588,54 @@ test('renameKey refuses a node that writes no key of its own, a taken name, a sh
   assert.equal(json(renameKey(judged, '/root/steps/1', 'verdict').doc), json(judged), 'its own key is no change');
 });
 
+test('rename carries a key into every state path a predicate reads: path, key, and each of quote_missing\'s pages, under not too', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    keyed.root.steps[0],
+    { node: 'agent', label: 'topic_notes', instructions: 'Notes on the topic.', out: 'Notes' },
+    { node: 'escalate', label: 'unquoted', when: { predicate: 'quote_missing', path: 'topic', pages: ['draft', 'topic_notes'] }, kind: 'review', stage: 'end', summary: 'A quote is not in {draft.summary}.' },
+    { node: 'escalate', label: 'quoted', when: { predicate: 'not', of: { predicate: 'quote_missing', path: 'topic', pages: ['draft.summary'] } }, kind: 'review', stage: 'end', summary: 'Quoted.' },
+    { node: 'loop', label: 'again', maxIters: 2, until: { predicate: 'no_new_items', key: 'draft.summary' }, body: { node: 'code', label: 'tick', code: 's => ({ ticked: true })' } },
+  ] } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  const renamed = rename(doc, '/root/steps/0', 'sources');
+  assert.deepEqual(at(renamed.doc, '/root/steps/2').when, { predicate: 'quote_missing', path: 'topic', pages: ['sources', 'topic_notes'] });
+  assert.deepEqual(at(renamed.doc, '/root/steps/3').when, { predicate: 'not', of: { predicate: 'quote_missing', path: 'topic', pages: ['sources.summary'] } });
+  assert.deepEqual(at(renamed.doc, '/root/steps/4').until, { predicate: 'no_new_items', key: 'sources.summary' });
+  assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+});
+
+test('duplicate keeps a copied child\'s names off the keys its input gives it', () => {
+  const child = { v: 2, name: 'child', schemas: { Notes: keyed.schemas.Notes, ChildIn: { type: 'object', required: ['draft_2'], properties: { draft_2: { type: 'string' } } } },
+    input: { schemaId: 'ChildIn' }, output: { schemaId: 'Notes', path: 'draft' },
+    root: { node: 'agent', label: 'draft', instructions: 'Redo it.', state: { prior: '{draft_2}' }, out: 'Notes' } };
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    { node: 'workflow', label: 'sub', as: 'sub', out: 'Notes', input: { draft_2: '{topic}' }, workflow: child },
+  ] }, output: { schemaId: 'Any', path: 'sub' } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  const copy = at(duplicate(doc, '/root/steps/0').doc, '/root/steps/1');
+  assert.deepEqual([copy.label, copy.as, copy.workflow.root.label], ['sub_2', 'sub_3', 'draft_3'], 'draft_2 is the child\'s input; the copied agent must not write it');
+  assert.deepEqual(copy.workflow.root.state, { prior: '{draft_2}' });
+  assert.equal(copy.workflow.output.path, 'draft_3', 'the child\'s output follows its renamed key');
+});
+
+test('unwrap reads a pick\'s or sift\'s describe as state, all but its own item', () => {
+  const steps = allKinds.root.steps;
+  const picked = { node: 'pick', label: 'quick_pick', itemsPath: 'items', describe: '{triaged}: {item.id}', instructions: 'Pick one.', as: 'quick_choice' };
+  const route = deepFreeze({ ...allKinds, root: { ...allKinds.root, steps: steps.map((step, i) => i !== 7 ? step : { ...step, branches: { ...step.branches, quick: { body: picked } } }) } });
+  refuses(() => unwrap(route, '/root/steps/7', 'quick'), 'UNWRAP_INVALID', '/root/steps/7');
+  const sifted = { node: 'sift', label: 'per', itemsPath: 'items', describe: '{item.id} ({item_index})', out: 'Verdict', as: 'kept_each' };
+  const map = deepFreeze({ ...allKinds, root: { ...allKinds.root, steps: [...steps.slice(0, 10), { ...steps[10], resultPath: undefined, body: sifted }, ...steps.slice(11)] } });
+  assert.equal(at(unwrap(map, '/root/steps/10').doc, '/root/steps/10').label, 'per', 'a describe\'s {item} is the sift\'s own, not the map\'s');
+});
+
+test('unwrap leaves out a nested map\'s body when the map is the body itself', () => {
+  const inner = (itemsPath) => ({ node: 'map', label: 'inner', itemsPath, as: 'inner_outs', body: { node: 'judge', label: 'per', state: { text: '{item}' }, out: 'Verdict', as: 'per' } });
+  const doc = (itemsPath) => deepFreeze({ ...keyed, root: { node: 'chain', steps: [{ node: 'map', label: 'outer', itemsPath: 'items', as: 'outs', body: inner(itemsPath) }] }, output: { schemaId: 'Any', path: 'outs' } });
+  const unwrapped = unwrap(doc('items'), '/root/steps/0');
+  assert.equal(at(unwrapped.doc, '/root/steps/0').label, 'inner', 'only the inner map reads {item}, its own');
+  refuses(() => unwrap(doc('item.children'), '/root/steps/0'), 'UNWRAP_INVALID', '/root/steps/0');
+});
+
 // ---- the corpus sweep --------------------------------------------------------------------------------------------------
 
 /** Every operation the sweep runs at one node, each a thunk. */

@@ -26,8 +26,9 @@
 // - move counts `index` in the document as given: the drop point a canvas shows between two steps.
 // - duplicate puts the copy right after the node, in a chain if the node sits alone in its slot. Every node of the
 //   copy gets a fresh label. Every key the copy writes (`as`, `failedAs`, or the label of an agent, decide or extract
-//   with no `as`) gets a fresh name, and the copy's own references to those keys follow them, a copied route's
-//   branches and a copied verifier's state included (both read the node's own `as`). Code is copied as it is.
+//   with no `as`) gets a fresh name, off every name its scope uses (a copied child workflow's own input keys
+//   included), and the copy's own references to those keys follow them, a copied route's branches and a copied
+//   verifier's state included (both read the node's own `as`). Code is copied as it is.
 // - wrap takes one node, or consecutive steps or branches of one container, and fills the new container's fields
 //   with placeholders the validator flags:
 //   - map: `itemsPath: ""` and a fresh `as`;
@@ -38,7 +39,9 @@
 // - unwrap puts a container's children where it was: a chain's steps or a parallel's branches spliced into the
 //   enclosing chain, or the body of a map or a loop. A route needs the name of the branch to keep, and its other
 //   branches go. A child workflow is never unwrapped, since it runs on its own state, and neither is a map whose body
-//   reads `item` or `item_index`, nor a route whose kept branch reads the route's `as`.
+//   reads `item` or `item_index`, nor a route whose kept branch reads the route's `as`. A nested map's body (the body
+//   itself a map included) and a pick's or sift's `describe` read their own `item`, not the outer map's; the rest of
+//   `describe` reads the state like any field.
 // - removeBranch keeps a branch that `otherwise` or `unsure` names. renameBranch carries `otherwise` and `unsure`, but
 //   not a value elsewhere that compares against the old name.
 // - setField writes exactly the field it names, as given. It refuses the kind, a child slot (use the tree
@@ -46,8 +49,9 @@
 //   label this way carries nothing; rename does.
 // - rename changes a node's label. When that label is the key the node writes (an agent, decide or extract with no
 //   `as`), every reference in scope follows it: the `{placeholders}` in state maps, call args, input, env and
-//   produces, a child workflow's input, `escalate.summary`, and pick and sift `describe`, plus the state paths in
-//   itemsPath, valuePath, resultPath, requires and predicates, and the workflow's `output.path`.
+//   produces, a child workflow's input, `escalate.summary`, and pick and sift `describe` (all but its own `item`),
+//   plus the state paths in itemsPath, valuePath, resultPath, requires and predicates (`path`, `key`, quote_missing's
+//   `pages`, under `not` too), and the workflow's `output.path`.
 //   - In scope means the nodes that run after the write and see it: later steps of the enclosing chains, and the
 //     whole body of an enclosing loop (a later pass reads what an earlier one wrote) with its `until`. Scope ends at
 //     the nearest enclosing map (whose `resultPath` reads the item's state) or child workflow (whose `output.path`
@@ -552,17 +556,26 @@ const renamePlaceholders = (value: unknown, rename: Rename): unknown => {
   }
   return value;
 };
-/** A predicate with the state paths it reads and the placeholders of its `ask` rewritten. */
+/** A predicate with the state paths it reads (`path`, `key`, quote_missing's `pages`, and those of a `not`'s `of`) and
+ *  the placeholders of its `ask` (`state`, `images`) rewritten. A quote_missing `field` names a field of each quote's
+ *  record, not a state path. */
 const renamePredicate = (value: unknown, rename: Rename): unknown => {
   if (!isObject(value)) return value;
   const next: Json = { ...value };
   if (typeof value.path === "string") next.path = renamePath(value.path, rename, false);
   if (typeof value.key === "string") next.key = renamePath(value.key, rename, false);
+  if (Array.isArray(value.pages)) {
+    const pages = value.pages.map((page) => typeof page === "string" ? renamePath(page, rename, false) : page);
+    if (pages.some((page, i) => page !== (value.pages as unknown[])[i])) next.pages = pages;
+  }
   if (value.state !== undefined) next.state = renamePlaceholders(value.state, rename);
   if (value.images !== undefined) next.images = renamePlaceholders(value.images, rename);
   if (value.of !== undefined) next.of = renamePredicate(value.of, rename);
   return Object.keys(value).some((key) => next[key] !== value[key]) ? next : value;
 };
+
+/** The keys a pick's or sift's describe gives its own candidate. */
+const OWN_ITEM: ReadonlySet<string> = new Set(["item", "item_index"]);
 
 /** How much of a node reads the state a write in scope leaves: all its own fields, or only the one field of an
  *  enclosing map, loop or child workflow that reads it. */
@@ -579,7 +592,9 @@ function renameReads(node: Json, mode: ReadMode, rename: Rename): Json {
   else if (mode === "childOutput") field("workflow", (child) => isObject(child) && isObject(child.output) && typeof child.output.path === "string" && path(child.output.path) !== child.output.path
     ? { ...child, output: { ...child.output, path: path(child.output.path) } } : child);
   else {
-    for (const name of ["state", "images", "args", "env", "produces", "summary", "describe"]) field(name, (value) => renamePlaceholders(value, rename));
+    for (const name of ["state", "images", "args", "env", "produces", "summary"]) field(name, (value) => renamePlaceholders(value, rename));
+    // A pick's or sift's describe reads the state, and its own candidate as `item` and `item_index`, which are no state's.
+    field("describe", (value) => renamePlaceholders(value, (head) => OWN_ITEM.has(head) ? head : rename(head)));
     if (node.node === "workflow" || node.node === "call") field("input", (value) => renamePlaceholders(value, rename));
     field("verify", (value) => isObject(value) ? renamePredicate({ ...value }, rename) : value);
     for (const name of ["itemsPath", "valuePath", "resultPath"]) field(name, path);
@@ -589,10 +604,10 @@ function renameReads(node: Json, mode: ReadMode, rename: Rename): Json {
   return Object.keys(node).some((key) => next[key] !== node[key]) ? next : node;
 }
 
-/** The heads of the state paths a node's own fields read (pick and sift `describe` left out: its `{item}` is its own). */
+/** The heads of the state paths a node's own fields read; a pick's or sift's describe counts all but its own item. */
 function headsRead(node: Json): Set<string> {
   const heads = new Set<string>();
-  renameReads(node.node === "pick" || node.node === "sift" ? { ...node, describe: undefined } : node, "own", (head) => { heads.add(head); return head; });
+  renameReads(node, "own", (head) => { heads.add(head); return head; });
   return heads;
 }
 
@@ -748,11 +763,18 @@ export function duplicate(doc: WorkflowDocument, path: string): EditResult {
   const names = new Set([...labels, ...namesUsed(before, entries, source.scope)]);
   const renamed = new Map<string, Map<string, string>>();
   const inCopy = entriesOf(copy);
+  // A copied child workflow's keys also stay off the names its own scope uses: the keys its input gives it, first.
+  const childNames = new Map<string, Set<string>>();
+  for (const entry of inCopy) if (entry.scope !== "" && !childNames.has(entry.scope)) childNames.set(entry.scope, namesUsed(copy, inCopy, entry.scope));
   for (const entry of inCopy) {
     const key = (old: string): string => {
       const scope = renamed.get(entry.scope) ?? new Map<string, string>();
       renamed.set(entry.scope, scope);
-      if (!scope.has(old)) scope.set(old, fresh(old, names));
+      if (!scope.has(old)) {
+        const name = fresh(old, entry.scope === "" ? names : new Set([...names, ...childNames.get(entry.scope)!]));
+        names.add(name);
+        scope.set(old, name);
+      }
       return scope.get(old)!;
     };
     copy = scratch.update(copy, entry.keys, (value) => {
@@ -811,7 +833,8 @@ export function wrap(doc: WorkflowDocument, paths: readonly string[], kind: Wrap
  *  a word of its code. With `maps`, a nested map's body is left out: its `item` is that map's own. */
 const bodyReads = (entries: Entry[], owner: Entry, body: string, keys: string[], maps: boolean): boolean => {
   const under = (path: string, root: string): boolean => path === root || path.startsWith(`${root}/`);
-  const nested = maps ? entries.filter((entry) => entry.node.node === "map" && entry.path.startsWith(`${body}/`)).map((entry) => `${entry.path}/body`) : [];
+  // A nested map, the body itself included, reads its own item in its body; its own fields still read the outer one.
+  const nested = maps ? entries.filter((entry) => entry.node.node === "map" && under(entry.path, body)).map((entry) => `${entry.path}/body`) : [];
   const reads = (head: string): boolean => keys.some((key) => head === key || head.startsWith(`${key}$`));
   return entries.some((entry) => entry.scope === owner.scope && under(entry.path, body) && !nested.some((inner) => under(entry.path, inner))
     && ([...headsRead(entry.node)].some(reads) || sourcesOf(entry.node).some((source) => keys.some((key) => mentions(source, key)))));
