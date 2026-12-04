@@ -79,6 +79,8 @@ __all__ = [
     "CapabilitiesResource",
     "CapabilitiesSecrets",
     "CapabilitiesServer",
+    "CapabilitiesSignIn",
+    "CapabilitiesSignInDevice",
     "CapabilitiesStoreSchema",
     "CapabilitiesSwitchesValue",
     "CapabilitiesToolsItem",
@@ -1692,7 +1694,7 @@ class DefinitionPlace1(TypedDict):
 
 class DefinitionPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionComputerRequired(TypedDict):
@@ -2213,7 +2215,7 @@ class DefinitionInputPlace1(TypedDict):
 
 class DefinitionInputPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _DefinitionInputComputerRequired(TypedDict):
@@ -3646,6 +3648,7 @@ class _CostLimitsRequired(TypedDict):
 
 class CostLimits(_CostLimitsRequired, total=False):
     allowances: list[CostLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class CostLimitsAllowancesItem(TypedDict):
@@ -6320,7 +6323,7 @@ class RunPlace1(TypedDict):
 
 class RunPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _RunComputerRequired(TypedDict):
@@ -8140,6 +8143,7 @@ class _RunCreateInlineLimitsRequired(TypedDict):
 
 class RunCreateInlineLimits(_RunCreateInlineLimitsRequired, total=False):
     allowances: list[RunCreateInlineLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class RunCreateInlineLimitsAllowancesItem(TypedDict):
@@ -8594,6 +8598,7 @@ class _RaiseRunCapResponseLimitsRequired(TypedDict):
 
 class RaiseRunCapResponseLimits(_RaiseRunCapResponseLimitsRequired, total=False):
     allowances: list[RaiseRunCapResponseLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
@@ -8619,6 +8624,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    revision: str
     limits: RunCreateLimits
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -8645,6 +8651,7 @@ class _RunCreateLimitsRequired(TypedDict):
 
 class RunCreateLimits(_RunCreateLimitsRequired, total=False):
     allowances: list[RunCreateLimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class RunCreateLimitsAllowancesItem(TypedDict):
@@ -9223,6 +9230,9 @@ class _CapabilitiesRequired(TypedDict):
 
 
 class Capabilities(_CapabilitiesRequired, total=False):
+    hosted: bool
+    deployments: bool
+    sign_in: CapabilitiesSignIn
     store_schema: CapabilitiesStoreSchema
     workflows: CapabilitiesWorkflows
     links: CapabilitiesLinks
@@ -9481,6 +9491,15 @@ class LimitsMaxCostUsd(TypedDict):
 Usd: TypeAlias = "float"
 
 
+class CapabilitiesSignIn(TypedDict):
+    device: CapabilitiesSignInDevice
+
+
+class CapabilitiesSignInDevice(TypedDict):
+    metadata: str
+    scope: str
+
+
 class _CapabilitiesBudgetsRequired(TypedDict):
     limits: bool
     allowances: bool
@@ -9488,6 +9507,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
+    rates: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -9531,7 +9551,7 @@ class CapabilitiesPlaces(_CapabilitiesPlacesRequired, total=False):
 
 
 class _CapabilitiesPlacesBoxesItemRequired(TypedDict):
-    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    id: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
     available: bool
     state: Literal["ready", "unavailable"]
 
@@ -9549,7 +9569,7 @@ class CapabilitiesPlacesDefaultPlace1(TypedDict):
 
 class CapabilitiesPlacesDefaultPlace2(TypedDict):
     mode: Literal["sandbox"]
-    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle"]
+    box: Literal["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"]
 
 
 class _CapabilitiesHarnessesItemRequired(TypedDict):
@@ -11040,6 +11060,7 @@ class _CreateTriggerBodyTarget1LimitsRequired(TypedDict):
 
 class CreateTriggerBodyTarget1Limits(_CreateTriggerBodyTarget1LimitsRequired, total=False):
     allowances: list[CreateTriggerBodyTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class CreateTriggerBodyTarget1LimitsAllowancesItem(TypedDict):
@@ -11284,6 +11305,7 @@ class _CreateTriggerResponseTarget1LimitsRequired(TypedDict):
 
 class CreateTriggerResponseTarget1Limits(_CreateTriggerResponseTarget1LimitsRequired, total=False):
     allowances: list[CreateTriggerResponseTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class CreateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
@@ -11650,6 +11672,7 @@ class _GetTriggerResponseTarget1LimitsRequired(TypedDict):
 
 class GetTriggerResponseTarget1Limits(_GetTriggerResponseTarget1LimitsRequired, total=False):
     allowances: list[GetTriggerResponseTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class GetTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
@@ -11956,6 +11979,7 @@ class _ListTriggersResponseTriggersItemTarget1LimitsRequired(TypedDict):
 
 class ListTriggersResponseTriggersItemTarget1Limits(_ListTriggersResponseTriggersItemTarget1LimitsRequired, total=False):
     allowances: list[ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem(TypedDict):
@@ -12286,6 +12310,7 @@ class _UpdateTriggerBodyTarget1LimitsRequired(TypedDict):
 
 class UpdateTriggerBodyTarget1Limits(_UpdateTriggerBodyTarget1LimitsRequired, total=False):
     allowances: list[UpdateTriggerBodyTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class UpdateTriggerBodyTarget1LimitsAllowancesItem(TypedDict):
@@ -12529,6 +12554,7 @@ class _UpdateTriggerResponseTarget1LimitsRequired(TypedDict):
 
 class UpdateTriggerResponseTarget1Limits(_UpdateTriggerResponseTarget1LimitsRequired, total=False):
     allowances: list[UpdateTriggerResponseTarget1LimitsAllowancesItem]
+    rates: dict[str, float]
 
 
 class UpdateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
@@ -13970,7 +13996,7 @@ class TriggersResource(Group):
     """client.triggers: one method per operation."""
 
     def create(self, body: CreateTriggerBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateTriggerResponse:
-        """Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run (POST /triggers)."""
+        """Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run (POST /triggers)."""
         return self._call("createTrigger", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def delete(self, trigger_id: str, *, timeout: float | None = None) -> DeleteTriggerResponse | None:
@@ -13990,7 +14016,7 @@ class TriggersResource(Group):
         return self._call("getTrigger", (trigger_id,), None, None, timeout=timeout)
 
     def list(self, *, timeout: float | None = None) -> ListTriggersResponse:
-        """The triggers: schedules and signed webhooks that start an agent's capped runs or message a run (GET /triggers)."""
+        """The triggers: schedules and signed webhooks that start an agent's runs or message a run (GET /triggers)."""
         return self._call("listTriggers", (), None, None, timeout=timeout)
 
     def release_firing(self, trigger_id: str, firing_id: str, body: ReleaseTriggerFiringBody, *, timeout: float | None = None) -> ReleaseTriggerFiringResponse:

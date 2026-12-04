@@ -447,6 +447,7 @@ describe("LiveRun, a run's screen recordings", () => {
       // Ended, its recording unfinished for the first three reads (its encoder still letting go), then finished.
       getRun: async () => ({ ...at("completed", false), recordings: [recording(++reads > 3)] }),
       listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      fileUrl: (id: string, path: string) => `/v2/runs/${id}/files/${path}`,
       getTimeline: async () => final("completed"),
       listRevisions: async () => ({ revisions: [], next_cursor: null }),
     };

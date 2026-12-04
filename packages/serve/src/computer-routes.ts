@@ -16,6 +16,7 @@ import {
 import { ApiError, invalid } from "./errors.js";
 import { unknownFields } from "./validate.js";
 import { HOLD_IDLE_MS, type HoldState } from "./workspace/computer-hold.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export type { ViewedKind } from "./computer-commands.js";
 export { computerAsk, computerHoldOf, handBackComputer, runComputerKind, runViewedKind, takeOverComputer };
@@ -56,7 +57,7 @@ export async function computerRoute(name: string, runId: string, request: unknow
   const body = request ?? {};
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw new ApiError("input_invalid", "the body is a JSON object");
   const given = body as Record<string, unknown>;
-  const issues = unknownFields(given, name === "handBackRunComputer" ? ["outcome"] : []);
+  const issues = unknownFields(given, name === "handBackRunComputer" ? BODY_FIELDS.handBackRunComputer : BODY_FIELDS.takeOverRunComputer);
   if (name === "handBackRunComputer" && given.outcome !== undefined && given.outcome !== "done" && given.outcome !== "cancelled") issues.push({ field: "outcome", reason: "not_an_option", message: "outcome is done or cancelled" });
   if (issues.length) throw invalid(issues);
   if (name === "takeOverRunComputer") return takeOverComputer(store, runId, options);

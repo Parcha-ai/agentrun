@@ -112,10 +112,12 @@ const DIFF = typescriptDiff(281_000);
 /** The eight reviewers' findings, as each returns to the parent. */
 const FINDING = (n) => `Reviewer ${n}: settle${n * 31} rounds each line before summing, so a ledger of many small lines drifts by up to a cent a line; sum in cents first. No other finding.`;
 const CODE_CAP = 2;
+/** The window a route through a router names for sol, under its price tier (translated-route-window.test.mjs). */
+const SOL_WINDOW = 272_000;
 /** What the parent and its reviewers spent before the merge request: its first step, billed at Sol's list price. */
 const SPENT_BEFORE_MERGE = 0.62;
 
-test("a code review's merge step on sol through a router: a pi parent at $2 with $0.62 spent, whose merge request carries a pasted 281 KB TypeScript diff and eight reviewers' findings, is never sent: the route gives pi no window, so its 200,000-token stand-in leaves no room to answer, and the run fails in the window's words at $0 more", { timeout: 90_000 }, async (t) => {
+test("a code review's merge step on sol through a router: a pi parent at $2 with $0.62 spent, whose merge request carries a pasted 281 KB TypeScript diff and eight reviewers' findings, is never sent: the window the route names for it (272,000 tokens, under its price tier) leaves no room to answer, and the run fails in the window's words at $0 more", { timeout: 90_000 }, async (t) => {
   const sent = [];
   let billed = 0;
   // Step 0 starts the eight reviewers (one tool call each), billed $0.62; step 1 merges their findings and answers,
@@ -143,7 +145,7 @@ test("a code review's merge step on sol through a router: a pi parent at $2 with
   };
   const review = { name: "review", replaySafe: true, ask: false, run: async (args) => FINDING(args.reviewer ?? 0) };
   const spec = (_claim, run) => ({
-    adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: SOL, provider: { api: "anthropic-messages", origin: "https://model-route.invalid", credential: () => "model-route" }, fetch, price }),
+    adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: SOL, provider: { api: "anthropic-messages", origin: "https://model-route.invalid", credential: () => "model-route" }, like: { contextWindow: SOL_WINDOW }, fetch, price }),
     session: { key: "root", label: "root", system: ["Review the pasted diff: start eight reviewers, then merge their findings."], tools: hostTools({ review }), context: "fresh" },
     input: `Review this change.\n\n${DIFF}`,
     hooks: quiet,
@@ -157,15 +159,15 @@ test("a code review's merge step on sol through a router: a pi parent at $2 with
   t.diagnostic(`${row.state} ${JSON.stringify(row.summary ?? row.error ?? null).slice(0, 400)}: spent $${spent.toFixed(4)}; bodies ${JSON.stringify(sent.map((one) => one.bytes))}; billed ${billed}`);
   t.diagnostic(`asked: ${JSON.stringify(asked.map((one) => ({ inputTokensMax: one.request?.inputTokensMax, answer: one.answer && ("refuse" in one.answer ? { refuse: one.answer.refuse } : { holdUsd: Number(one.answer.holdUsd?.toFixed(4)), outputTokensMax: one.answer.outputTokensMax }) })))}`);
   assert.ok(Math.abs(price(SOL, { input: 260_000, output: 10_000 }) - SPENT_BEFORE_MERGE) < 1e-9, "the first step is billed $0.62");
-  // A route through a router names no window for the model (model-route.ts `like`), so pi's session takes its 200,000-token
-  // stand-in, and the first step's 260,000 tokens leave the merge no room to answer: the request is refused before it is
-  // sent, never held or booked, and the run fails in the window's words.
+  // A route through a router names the model's window under its price tier (model-route.ts translatedWindow: 272,000),
+  // and the first step's 260,000 tokens and the findings leave the merge no room to answer in it: the request is refused
+  // before it is sent, never held or booked, and the run fails in the window's words.
   assert.equal(sent.length, 1, "only the first step was sent: the merge request never was");
   assert.deepEqual(asked.filter((one) => one.answer && "refuse" in one.answer), [], "the cap refused nothing: the window did");
   assert.equal(asked.length, 1, "the cap was asked of the first step alone");
   assert.ok(Math.abs(spent - SPENT_BEFORE_MERGE) < 1e-9, `nothing past the first step is booked: $${spent}`);
   assert.equal(row.state, "failed", JSON.stringify(row));
-  assert.match(JSON.stringify(await rootEntries(store)), /Not sent: the input fills openai\/gpt-6\.1-sol's context window of 200,000 tokens: it leaves [\d,]+ tokens? for the answer, under the least of 1,024/);
+  assert.match(JSON.stringify(await rootEntries(store)), /Not sent: the input fills openai\/gpt-6\.1-sol's context window of 272,000 tokens: it leaves [\d,]+ tokens? for the answer, under the least of 1,024/);
 });
 
 /** A code review's three requests on sol, the wrap-up's case: step 0 reads the review skill; step 1 writes a script that

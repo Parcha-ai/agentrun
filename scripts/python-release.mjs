@@ -7,17 +7,20 @@
 // version is published, so the release leaves the connector out (a notice, publish=false) and publishes the client alone. The
 // client has no such state: its version is always a release. The release builds each sdist and wheel with `python -m build`, and
 // this script checks them before anything is uploaded:
-//   node scripts/python-release.mjs [--project python|connector] --verify DIST [--python PYTHON]
+//   node scripts/python-release.mjs [--project python|connector] --check DIST [--python PYTHON]
 //       the project (its name, version, classifiers, LICENSE and NOTICE), DIST's sdist and wheel against this tree's project
-//       directory, file for file, `twine check --strict`, and the wheel installed in a clean venv whose smoke runs with no
-//       network; writes .release/<project>-plan.json, the files' SHA-256, as evidence: the release job retains it with the
-//       archives it uploads
+//       directory, file for file, and `twine check --strict`; writes .release/<project>-plan.json, the files' SHA-256, as
+//       evidence. The release's pypi-build job runs it
+//   node scripts/python-release.mjs [--project python|connector] --verify DIST [--python PYTHON]
+//       --check, then the wheel installed in a clean venv by its SHA-256 whose smoke runs with no network
+//       (scripts/python-release-smoke.mjs, which the release's pypi-smoke job runs on its own)
 //   node scripts/python-release.mjs [--project python|connector] --on-pypi DIST [--python PYTHON]
 //       whether this version is on PyPI already: publish=true on PyPI's 404; publish=false when its wheel there carries DIST's
 //       wheel's package files byte for byte (a re-run publishes nothing twice); a version there with other contents, any
 //       other answer and any network failure stop the release. Written to $GITHUB_OUTPUT when it is set
-// For a project that may wait (the connector) at a development or pre-release version, both say so, write publish=false and exit 0.
-// --project defaults to python. PYTHON (default python3) needs twine for --verify. The script uploads nothing: the release
+// For a project that may wait (the connector) at a development or pre-release version, each says so, writes publish=false and
+// exits 0. --project defaults to python. PYTHON (default python3) needs twine for --check and --verify
+// (scripts/python-release/build-requirements.txt pins it). The script uploads nothing: the release
 // workflow's trusted-publishing step does.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -30,49 +33,22 @@ import { promisify } from 'node:util';
 import { parseArgs } from 'node:util';
 import { pythonVersionOf } from './changes.mjs';
 import { isMain } from './is-main.mjs';
+import { smokeInstall } from './python-release-smoke.mjs';
 
 const exec = promisify(execFile);
 export const PYTHON_NAME = 'parcha-agentrun';
 /** The highest version PyPI holds from the old hosted SDK: the client's line is above it. */
 export const PYPI_FLOOR = '0.2.1';
 
-// The client's smoke: it constructs a client and has a usage error refused.
-const CLIENT_SMOKE = `
-client = agentrun.AgentRun(base_url="https://agentrun.example.com/v2", api_key="test-key")
-try:
-    client.runs.get("..")
-except agentrun.AgentRunUsage as error:
-    usage = error.kind
-else:
-    raise AssertionError("a .. path argument was not refused")
-assert "test-key" not in repr(client)
-result.update({"client": True, "usage": usage})
-`;
-// The connector's smoke: its one console script names its entry point, and that entry point answers --help.
-const CONNECTOR_SMOKE = `
-import contextlib, io
-scripts = [entry for entry in importlib.metadata.entry_points(group="console_scripts") if entry.dist.name == "parcha-agentrun-connector"]
-assert [(entry.name, entry.value) for entry in scripts] == [("agentrun-connector", "agentrun_connector.cli:main")], scripts
-out = io.StringIO()
-with contextlib.redirect_stdout(out):
-    try:
-        scripts[0].load()(["--help"])
-    except SystemExit as exit:
-        assert exit.code == 0, exit.code
-assert out.getvalue().startswith("usage: agentrun-connector"), out.getvalue()[:200]
-result.update({"script": "agentrun-connector", "help": True})
-`;
-
 /** What the release publishes to PyPI, by --project: each project's directory, its distribution and import names, where its
  *  package sits under the directory (`src`), the files its sdist carries beside the package and the Python sources of the
  *  directories it carries whole (`sdistTrees`: the connector's in-tree build backend and its tests), the licence files that must be
- *  the repository root's (the rest are the project's own), the version its line starts above (`floor`, or none), and its
- *  clean-venv smoke. The client depends on nothing and installs with no index; the connector's dependencies come from PyPI,
- *  before its smoke refuses the network. A project that `waits` may sit at a development or pre-release version between its
- *  releases, and is then not released (unreleased()). */
+ *  the repository root's (the rest are the project's own), and the version its line starts above (`floor`, or none). Each one's
+ *  clean-venv smoke is scripts/python-release-smoke.mjs's. A project that `waits` may sit at a development or pre-release
+ *  version between its releases, and is then not released (unreleased()). */
 export const PROJECTS = {
-  python: { key: 'python', dir: 'python', name: PYTHON_NAME, module: 'agentrun', src: '', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'], sdistTrees: [], rootLicences: ['LICENSE', 'NOTICE'], floor: PYPI_FLOOR, dependencies: false, smoke: CLIENT_SMOKE },
-  connector: { key: 'connector', dir: 'connector', name: 'parcha-agentrun-connector', module: 'agentrun_connector', src: 'src', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'], sdistTrees: ['build_support', 'tests'], rootLicences: ['LICENSE'], floor: null, dependencies: true, smoke: CONNECTOR_SMOKE, waits: true },
+  python: { key: 'python', dir: 'python', name: PYTHON_NAME, module: 'agentrun', src: '', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'], sdistTrees: [], rootLicences: ['LICENSE', 'NOTICE'], floor: PYPI_FLOOR },
+  connector: { key: 'connector', dir: 'connector', name: 'parcha-agentrun-connector', module: 'agentrun_connector', src: 'src', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'], sdistTrees: ['build_support', 'tests'], rootLicences: ['LICENSE'], floor: null, waits: true },
 };
 /** A project's normalized file name stem (PEP 625 and the wheel spec), and where its package sits under its directory. */
 const stem = project => project.name.replace(/-/g, '_');
@@ -214,41 +190,9 @@ export async function checkPythonDist(root, dist, python = 'python3', project = 
   return { name, version, files };
 }
 
-/** `twine check --strict` on DIST's files, then the wheel installed into a clean venv (with no index, or with its dependencies
- *  from PyPI for a project that has them), whose smoke imports the installed package (not this tree's), checks its version
- *  and runs the project's own smoke, all with every connection refused. */
-async function verifyInstall(dist, plan, python, project = PROJECTS.python) {
-  const paths = plan.files.map(file => join(dist, file.filename));
-  console.log((await exec(python, ['-m', 'twine', 'check', '--strict', ...paths])).stdout.trim());
-  const venv = await mkdtemp(join(tmpdir(), `${project.name}-venv-`));
-  try {
-    await exec(python, ['-m', 'venv', venv]);
-    const bin = join(venv, process.platform === 'win32' ? 'Scripts' : 'bin', 'python');
-    const wheel = paths.find(path => path.endsWith('.whl'));
-    const index = project.dependencies ? ['--only-binary', ':all:'] : ['--no-index', '--no-deps'];
-    await exec(bin, ['-m', 'pip', 'install', ...index, '--disable-pip-version-check', '--quiet', wheel], { maxBuffer: 16 * 1024 * 1024 });
-    const smoke = `
-import json, socket, sys
-def refused(*args, **kwargs):
-    raise AssertionError("the smoke tried the network")
-socket.socket.connect = refused
-socket.create_connection = refused
-socket.getaddrinfo = refused
-import importlib, importlib.metadata
-${project.module} = importlib.import_module(${JSON.stringify(project.module)})
-version = sys.argv[1]
-assert importlib.metadata.version(${JSON.stringify(project.name)}) == version
-assert ${project.module}.__version__ == version, ${project.module}.__version__
-assert "site-packages" in ${project.module}.__file__, ${project.module}.__file__
-result = {"installed": version}
-${project.smoke}
-result["network"] = "refused"
-print(json.dumps(result))
-`;
-    return JSON.parse((await exec(bin, ['-I', '-c', smoke, plan.version], { cwd: venv })).stdout.trim());
-  } finally {
-    await rm(venv, { recursive: true, force: true });
-  }
+/** `twine check --strict` on DIST's files. */
+async function twineCheck(dist, plan, python) {
+  console.log((await exec(python, ['-m', 'twine', 'check', '--strict', ...plan.files.map(file => join(dist, file.filename))])).stdout.trim());
 }
 
 /** Whether this version is on PyPI, and if so whether it is this tree's: 'absent' on PyPI's 404, 'same' when the wheel it
@@ -288,13 +232,13 @@ export async function publishedState(version, builtWheel, python = 'python3', fe
 
 async function main() {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  const usage = 'Usage: node scripts/python-release.mjs [--project python|connector] --verify DIST [--python PYTHON] | [--project python|connector] --on-pypi DIST [--python PYTHON]';
-  const { values } = parseArgs({ options: { verify: { type: 'string' }, python: { type: 'string' }, 'on-pypi': { type: 'string' }, project: { type: 'string', default: 'python' } } });
+  const usage = 'Usage: node scripts/python-release.mjs [--project python|connector] --check DIST | --verify DIST | --on-pypi DIST [--python PYTHON]';
+  const { values } = parseArgs({ options: { check: { type: 'string' }, verify: { type: 'string' }, python: { type: 'string' }, 'on-pypi': { type: 'string' }, project: { type: 'string', default: 'python' } } });
   const python = values.python ?? 'python3';
   const project = Object.hasOwn(PROJECTS, values.project) ? PROJECTS[values.project] : null;
   if (!project) throw new Error(`--project ${values.project} is not one of ${Object.keys(PROJECTS).join(', ')}\n${usage}`);
   const planFile = `.release/${project.key}-plan.json`;
-  if (values.verify || values['on-pypi']) {
+  if (values.check || values.verify || values['on-pypi']) {
     const { name, version, released } = await checkPythonProject(root, project);
     if (!released) {
       const say = `${name} ${version} is a development or pre-release version: it is not released this run, and nothing of it is checked or uploaded.`;
@@ -303,14 +247,19 @@ async function main() {
       return;
     }
   }
-  if (values.verify) {
-    const dist = resolve(values.verify);
+  if (values.check || values.verify) {
+    const dist = resolve(values.check ?? values.verify);
     const plan = await checkPythonDist(root, dist, python, project);
     console.log(`${plan.name} ${plan.version}: the sdist and wheel are this tree's ${project.dir}/, file for file`);
-    const smoke = await verifyInstall(dist, plan, python, project);
-    console.log(`Clean venv: ${JSON.stringify(smoke)}`);
+    await twineCheck(dist, plan, python);
+    let smoke;
+    if (values.verify) {
+      const wheel = plan.files.find(file => file.filename.endsWith('.whl'));
+      smoke = await smokeInstall({ project: project.key, wheel: join(dist, wheel.filename), sha256: wheel.sha256, version: plan.version, python });
+      console.log(`Clean venv: ${JSON.stringify(smoke)}`);
+    }
     await mkdir(join(root, '.release'), { recursive: true });
-    await writeFile(join(root, planFile), `${JSON.stringify({ ...plan, smoke }, null, 2)}\n`);
+    await writeFile(join(root, planFile), `${JSON.stringify(smoke ? { ...plan, smoke } : plan, null, 2)}\n`);
     for (const file of plan.files) console.log(`${file.sha256}  ${file.filename}`);
     console.log(`Python release checks passed for ${plan.name}. Plan: ${planFile}. Nothing was uploaded.`);
   } else if (values['on-pypi']) {

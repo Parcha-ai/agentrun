@@ -1,7 +1,7 @@
 // Triggers: what starts a run with no caller. A trigger is a source (one of the registry's adapters,
 // trigger-adapters.ts: a schedule on a clock, a signed webhook pushed to the server) and a target (a run of an agent,
-// always capped, or a message to one run). They live in the store (store.triggers): each trigger a row, and its firings
-// rows of their own, so a burst of firings for one trigger writes that trigger's rows only. Every change is one store
+// under its own or its agent's cap when it has one, or a message to one run). They live in the store (store.triggers):
+// each trigger a row, and its firings rows of their own, so a burst of firings for one trigger writes that trigger's rows only. Every change is one store
 // transaction.
 // A firing starts exactly once. Its key is fixed by what it fires for: the trigger and its nominal time (a schedule), or
 // the trigger and the caller's Idempotency-Key (run now) or the sender's id (a webhook). A key already recorded is not
@@ -42,6 +42,7 @@ import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
 import { capOfBody, type KnownProviders, limitsBody, limitsIssues, runLimitsOf } from "./run-limits.js";
 import { outsideWorkspace } from "./workspace-scope.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export { MAX_EVERY_S, MIN_EVERY_S } from "./trigger-schedule.js";
 
@@ -335,7 +336,7 @@ function settingsOf(body: Json, issues: InputIssue[]): { catchup_window_s?: numb
   if (max !== undefined && max !== null && !(Number.isSafeInteger(max) && (max as number) >= 1 && (max as number) <= MAX_ACTIVE_RUNS)) issues.push({ field: "max_active_runs", reason: "invalid", message: `max_active_runs is a whole number, 1 to ${MAX_ACTIVE_RUNS}, or null for none` });
   return { ...(typeof body.catchup_window_s === "number" ? { catchup_window_s: body.catchup_window_s } : {}), ...(typeof max === "number" || max === null ? { max_active_runs: max as number | null } : {}) };
 }
-const WRITABLE = ["name", "enabled", "source", "target", "catchup_window_s", "max_active_runs"];
+const WRITABLE = BODY_FIELDS.createTrigger;
 
 /** Why a trigger of `source` and `target` takes no max_active_runs, if it does not: any start_run trigger of a pushed
  *  or polled source does, with or without accept (set, each event starts its own run up to the cap); a schedule keeps
@@ -693,7 +694,7 @@ export class Triggers {
       const by = trigger.source.kind;
       await this.record(trigger, { key: firingKey(by, id, eventId), by, nominalAt: Math.floor(this.clock.now() / 1000) * 1000, status: "ignored", shown: false });
     } catch (error) {
-      this.deps.say({ condition: "triggers_unwritable", trigger: id, error: String((error as Error)?.message ?? error) });
+      this.deps.say({ condition: "triggers_unwritable", trigger: id, error: String((error as Error)?.message ?? error), level: "error" });
     }
   }
 
@@ -981,7 +982,7 @@ export class Triggers {
       for (const firing of waiting) if (firing.free && !this.driving.has(firing.key) && !this.starting.has(firing.key)) void this.inTurn(firing.triggerId, firing.key);
     } catch (error) {
       // The store did not answer: the timer tries again after the backoff table's first wait.
-      this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error) });
+      this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error), level: "error" });
       if (!this.closed) this.timer = this.clock.arm(() => void this.tick(), BACKOFF_MS[0]);
       return;
     }
@@ -1042,7 +1043,7 @@ export class Triggers {
     for (const t of triggers) {
       const detail = this.problem(t.source)!;
       await this.store.triggers.update(t.id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: "source_unreadable", detail } });
-      this.deps.say({ condition: "trigger_source_unreadable", trigger: t.id, error: detail });
+      this.deps.say({ condition: "trigger_source_unreadable", trigger: t.id, error: detail, level: "warn" });
     }
     await this.offThere(triggers);
   }
@@ -1125,7 +1126,7 @@ export class Triggers {
         return after;
       },
       (error: unknown) => {
-        this.deps.say({ condition: "trigger_poll_unrecorded", trigger: trigger.id, error: String((error as Error)?.message ?? error) });
+        this.deps.say({ condition: "trigger_poll_unrecorded", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
         this.pollDone(trigger.id);
       },
     );
@@ -1152,7 +1153,7 @@ export class Triggers {
     const told = () => waiters.forEach((done) => done());
     if (again === undefined || this.closed) return told();
     void this.find(id).then((trigger) => (trigger?.enabled ? this.kick(trigger, again) : undefined)).then(told, (error: unknown) => {
-      this.deps.say({ condition: "trigger_poll_unrecorded", trigger: id, error: String((error as Error)?.message ?? error) });
+      this.deps.say({ condition: "trigger_poll_unrecorded", trigger: id, error: String((error as Error)?.message ?? error), level: "error" });
       told();
     });
   }
@@ -1218,7 +1219,7 @@ export class Triggers {
       const refusals = result.refused ? (checkOf(settings?.get(trigger.id, LAST_CHECK))?.refused ?? 0) + 1 : 0;
       if (result.refused && refusals >= REFUSALS_TO_STOP) {
         await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "sign_in_refused", detail: result.refused.detail } });
-        this.deps.say({ condition: "trigger_sign_in_refused", trigger: trigger.id, refused: refusals });
+        this.deps.say({ condition: "trigger_sign_in_refused", trigger: trigger.id, refused: refusals, level: "warn" });
         await this.arm();
       }
       // Its source can't be read again as it is (every feed gone): off now, in its words, until an owner edits it and
@@ -1226,15 +1227,15 @@ export class Triggers {
       // beside a trigger still on.
       if (result.stop && !result.refused) {
         await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "source_unreadable", detail: result.stop.detail } });
-        this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: result.stop.detail });
+        this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: result.stop.detail, level: "warn" });
         await this.offThere([current]);
         await this.arm();
       }
       const message = full ? `${result.check.message} ${DUE_KEPT} firings are still waiting for their runs: the rest wait for the next check.` : result.check.message;
       await settings?.set(trigger.id, LAST_CHECK, JSON.stringify({ at: iso(now), ok: result.check.ok, message, refused: refusals }));
-      if (!result.check.ok) this.deps.say({ condition: "trigger_check_failed", trigger: trigger.id, error: result.check.message });
+      if (!result.check.ok) this.deps.say({ condition: "trigger_check_failed", trigger: trigger.id, error: result.check.message, level: "warn" });
     } catch (error) {
-      this.deps.say({ condition: "trigger_poll_unrecorded", trigger: trigger.id, error: String((error as Error)?.message ?? error) });
+      this.deps.say({ condition: "trigger_poll_unrecorded", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
     }
     return true;
   }
@@ -1348,7 +1349,7 @@ export class Triggers {
     if (!(await this.store.runs.get(target.run_id))) {
       await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "source_unreadable", detail: RUN_DELETED } });
       await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: RUN_DELETED, from: "due" });
-      this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: RUN_DELETED });
+      this.deps.say({ condition: "trigger_source_unreadable", trigger: trigger.id, error: RUN_DELETED, level: "warn" });
       await this.offThere([trigger]);
       return;
     }
@@ -1455,7 +1456,7 @@ export class Triggers {
       await this.failed(triggerId, key, errorOf(error), undefined, failedReason(error));
     } catch (failure) {
       // The store could not keep the failure: said, and the timer tries again after the table's first wait.
-      this.deps.say({ condition: "trigger_firing_failed", trigger: triggerId, firing: key, error: String((failure as Error)?.message ?? failure) });
+      this.deps.say({ condition: "trigger_firing_failed", trigger: triggerId, firing: key, error: String((failure as Error)?.message ?? failure), level: "error" });
       if (!this.closed) this.timer ??= this.clock.arm(() => void this.tick(), BACKOFF_MS[0]);
     }
   }
@@ -1593,7 +1594,7 @@ export class Triggers {
     try {
       await this.store.triggers.settle(triggerId, key, { status: "sent", reason, keepAttrs: true, startBy: pushed.from, from: "sent", startByWas: pushed.to });
     } catch (error) {
-      this.deps.say({ condition: "trigger_start_by_kept", trigger: triggerId, firing: key, error: String((error as Error)?.message ?? error) });
+      this.deps.say({ condition: "trigger_start_by_kept", trigger: triggerId, firing: key, error: String((error as Error)?.message ?? error), level: "error" });
     }
   }
 
@@ -1691,7 +1692,7 @@ export class Triggers {
   async release(triggerId: string, key: string, body: Json, cut: (text: string) => string) {
     if (!this.deps.launchHook) throw invalid([{ field: "firing_id", reason: "not_allowed", message: "This server has no launch hook: only a firing the hook handed to its host is released by that host." }]);
     await this.need(triggerId);
-    const issues = unknownFields(body, ["error"]);
+    const issues = unknownFields(body, BODY_FIELDS.releaseTriggerFiring);
     const words = typeof body.error === "string" ? body.error.trim() : "";
     if (!words || words.length > RELEASE_WORDS_MAX) issues.unshift({ field: "error", reason: typeof body.error === "string" ? "invalid" : "wrong_type", message: `error is why the host starts no run for the firing, in plain words: 1 to ${RELEASE_WORDS_MAX} characters.` });
     if (issues.length) throw invalid(issues);
@@ -1804,10 +1805,10 @@ export class Triggers {
       try {
         const said = await upstream.turned(t.source, t.id, false);
         for (const [where, what] of Object.entries(isObject(said) ? said : {})) {
-          if (isObject(what) && typeof what.note === "string") this.deps.say({ condition: "trigger_off_upstream_failed", trigger: t.id, upstream: where, note: what.note });
+          if (isObject(what) && typeof what.note === "string") this.deps.say({ condition: "trigger_off_upstream_failed", trigger: t.id, upstream: where, note: what.note, level: "warn" });
         }
       } catch (error) {
-        this.deps.say({ condition: "trigger_off_upstream_failed", trigger: t.id, upstream: t.source.kind, note: String((error as Error)?.message ?? error) });
+        this.deps.say({ condition: "trigger_off_upstream_failed", trigger: t.id, upstream: t.source.kind, note: String((error as Error)?.message ?? error), level: "warn" });
       }
     }
   }
@@ -1851,7 +1852,7 @@ export class Triggers {
     const cap = this.deps.seenKept ?? SEEN_KEPT;
     const over = await this.store.triggers.prune(trigger.id, { history: HISTORY_KEPT, dayMs: DAY_MS, keepByKey: (by) => by === "manual" || eventful(adapterIn(this.adapters, by)), kept: cap, now: this.clock.now() });
     if (over > 0) {
-      if (!this.seenFull.has(trigger.id)) this.deps.say({ condition: "trigger_seen_full", trigger: trigger.id, kept: cap });
+      if (!this.seenFull.has(trigger.id)) this.deps.say({ condition: "trigger_seen_full", trigger: trigger.id, kept: cap, level: "warn" });
       this.seenFull.add(trigger.id);
     } else this.seenFull.delete(trigger.id);
   }

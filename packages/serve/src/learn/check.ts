@@ -179,11 +179,16 @@ export function answerTierProblems(doc: unknown): string[] {
 /** The key each page mark stands for (pageStateOf). */
 const pageKeyOf = new WeakMap<object, string>();
 /** A state holding a page at each of `pages` and nothing else, as a static read sees it: a page has every path (its
- *  fields are the run's), so any path under one reads the page itself. */
+ *  fields are the run's), so any path under one reads the page itself. Each is the page's own key, as the engine reads
+ *  one (the DSL's getPath reads a record's own keys alone): a read under a page asks whether it holds the key first. */
 function pageStateOf(pages: ReadonlySet<string>): Record<string, unknown> {
   const state: Record<string, unknown> = Object.create(null);
   for (const key of pages) {
-    const mark: object = new Proxy(Object.create(null), { get: (_target, prop) => (typeof prop === "string" ? mark : undefined) });
+    const mark: object = new Proxy(Object.create(null), {
+      get: (_target, prop) => (typeof prop === "string" ? mark : undefined),
+      getOwnPropertyDescriptor: (_target, prop) => (typeof prop === "string" ? { value: mark, writable: true, enumerable: true, configurable: true } : undefined),
+      has: (_target, prop) => typeof prop === "string",
+    });
     pageKeyOf.set(mark, key);
     state[key] = mark;
   }

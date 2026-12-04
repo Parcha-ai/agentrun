@@ -83,8 +83,8 @@ RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
  && chmod -R a+rX,go-w dist
 
 # agentrun-runas (packages/serve/runas), the helper that starts each run's process as a uid of its own, and agentrun-jail
-# (its jail/ folder), which starts a codemode script's host confined, each built for this image's architecture alone,
-# from their own folder; the final stage copies them.
+# (its jail/ folder), which starts a codemode script's host, or a pane's CLI, confined, each built for this image's
+# architecture alone, from their own folder; the final stage copies them.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runas
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
@@ -141,6 +141,7 @@ RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-d
  && rm -rf /tmp/pnpm-store
 COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
+COPY packages/dsl/schema packages/dsl/schema
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/web/src/text-urls.ts packages/web/src/

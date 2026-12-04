@@ -71,3 +71,62 @@ test("a decision in flight is named by where the run asks it, which the run's gr
   await follow(api, id, ["completed"], { deadlineMs: 60_000 });
   assert.deepEqual((await api("GET", `/runs/${id}/timeline`)).body.in_flight, [], "nothing in flight once the run is over");
 });
+
+/** A value this server keeps secret (a secret-named setting's), and a route whose branch it names: the branch's name is in
+ *  the execution path of every decision asked inside it. */
+const HELD_BRANCH = "route-branch-held-7f3c9a";
+const routed = {
+  v: 2, name: "routed",
+  schemas: {
+    In: { type: "object", required: ["pick", "text"], properties: { pick: { type: "string" }, text: { type: "string" } } },
+    Verdict: judged.schemas.Verdict,
+    Out: judged.schemas.Out,
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Out", path: "result" },
+  root: {
+    node: "chain",
+    steps: [
+      {
+        // By value, so no model is asked which: `pick` names "open", anything else takes the secret's branch.
+        node: "route", label: "which", valuePath: "pick", otherwise: HELD_BRANCH,
+        branches: Object.fromEntries(["open", HELD_BRANCH].map((name) => [name, { body: { node: "judge", label: `check ${name === "open" ? "open" : "held"}`, state: { text: "{text}" }, out: "Verdict", as: "verdict" } }])),
+      },
+      { node: "code", label: "result", code: "(s) => ({ result: { count: 1 } })" },
+    ],
+  },
+};
+
+test("a decision in flight inside a branch a secret names is not placed: the page never sends the secret", async (t) => {
+  const dir = await scratch(t);
+  const hold = join(dir, "hold");
+  await writeFile(hold, "");
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_MS: "50", AGENTRUN_SMOKE_DECISION_HOLD: hold, ROUTE_BRANCH_SECRET: HELD_BRANCH }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
+  const { api } = await serve(t, { fauxJev: FAUX_DECISIONS });
+  assert.equal((await api("POST", "/agents", flowAgent("routed", routed))).status, 201);
+  const start = async (pick) => (await api("POST", "/agents/routed/runs", { input: { pick, text: "FAUX_HOLD" } })).body.run_id;
+  const open = await start("open");
+  const secret = await start("elsewhere");
+  t.after(() => rm(hold, { force: true }));
+
+  /** Run `id`'s page once its one decision is in flight, held. */
+  const deciding = async (id) => {
+    for (const end = Date.now() + 60_000; ; ) {
+      const page = (await api("GET", `/runs/${id}/timeline`)).body;
+      const asked = (page.in_flight ?? []).filter((f) => f.kind === "model");
+      if (asked.length >= 1) return { page, asked };
+      assert.ok(Date.now() < end, `run ${id}'s decision is held within a minute: ${JSON.stringify(page.in_flight)}`);
+      await sleep(100);
+    }
+  };
+  // Beside it, the same decision in a branch of a plain name is placed: the run's saved progress places a route's branch.
+  const plain = await deciding(open);
+  assert.deepEqual(plain.asked.map((f) => [f.name, f.execution_path]), [["decision", "/root/steps/0/branches/open/body"]]);
+  // In the secret's branch it is a decision, at no place the page could send.
+  const cut = await deciding(secret);
+  assert.deepEqual(cut.asked.map((f) => [f.name, f.execution_path]), [["decision", undefined]], `no place for a decision the cut would change: ${JSON.stringify(cut.asked)}`);
+  assert.ok(!JSON.stringify(cut.page).includes(HELD_BRANCH), "the secret is nowhere on the page");
+
+  await rm(hold);
+  for (const id of [open, secret]) await follow(api, id, ["completed"], { deadlineMs: 60_000 });
+});

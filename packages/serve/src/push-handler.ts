@@ -190,7 +190,7 @@ export async function receivePush(deps: PushDeps, req: IncomingMessage, segment:
     const ids = event.scope === undefined ? [] : await deps.scoped(adapter.id, event.scope);
     if (ids.length === 1) fired.push(await deps.receive(ids[0]!, event.key, event.text, event.attrs));
     else if (!ids.length) deps.say({ condition: "hook_no_trigger", source: adapter.id, route, scope: String(event.scope ?? "") });
-    else deps.say({ condition: "hook_scope_ambiguous", source: adapter.id, route, scope: String(event.scope), triggers: ids.join(",") });
+    else deps.say({ condition: "hook_scope_ambiguous", source: adapter.id, route, scope: String(event.scope), triggers: ids.join(","), level: "warn" });
   }
   return { status: fired.some((f) => f.created) ? 202 : 200, body: { firings: fired.map((f) => f.firing) } };
 }

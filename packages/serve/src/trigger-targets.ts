@@ -264,7 +264,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const pinned = await deps.start.pinnedOf(entry, { input: target.input });
       const revision = pinned?.revision;
       const defaultCap = (revision?.body as { maxCostUsd?: number } | undefined)?.maxCostUsd;
-      // A native run takes no cap and none of nativeRunOverrides, which its start refuses: so does a trigger on one.
+      // A native run takes no cap and none of nativeRunOverrides, which its start refuses: so does a trigger on one. Any
+      // other target needs no cap: with none of its own and none on the agent, its runs start with none, as a run
+      // started directly with none does (a hosted install may apply its own default).
       const native = revision !== undefined && nativeOf(revision.body) !== undefined;
       const start = native
         ? [
@@ -272,9 +274,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
             ...(defaultCap !== undefined ? [{ field: "target.agent_id", reason: "not_allowed", message: NATIVE_CAP_UNSUPPORTED }] : []),
             ...nativeRunOverrides(target).map((field) => ({ field: `target.${field}`, reason: "not_allowed", message: NATIVE_RUN_OVERRIDES_UNSUPPORTED })),
           ]
-        : target.max_cost_usd === undefined && defaultCap === undefined
-          ? [{ field: "target.max_cost_usd", reason: "missing", message: `Every run a trigger starts is capped: give the target a max_cost_usd or set the agent's (the agent ${target.agent_id} has none).` }]
-          : [];
+        : [];
       const wrong = revision ? await deps.start.explainRun(await deps.start.inputIssuesOf(revision, target.input), { input: target.input }, revision) : [];
       return [...start, ...wrong.map((issue) => ({ ...issue, field: `target.${issue.field}` }))];
     },
@@ -287,11 +287,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       const handed = previous && entry.revision?.kind === "agentic" && typeof content === "string" ? await previousResultOf(store, deps, trigger) : "";
       const input = handed ? { ...(given as Json), content: `${content}${handed}` } : given;
       // The target's cap (for a handed firing, the lower of it and the cap the hook told: toldCap), else the agent's default
-      // as it stands now on the revision the run starts on, either of which a host's may lower and never raise: a run a
-      // trigger starts is never uncapped (capped), but a connected agent's, which its own CLI's limits keep and AgentRun
-      // can't cap (NATIVE_CAP_UNSUPPORTED). A told null was the agent's default, so a cap told or set since runs under
-      // that default too (`under_default`). The effort is the target's when it sets one, else the host's, else the agent's.
-      const native = Boolean(nativeOf(entry.revision?.body));
+      // as it stands now on the revision the run starts on, either of which a host's may lower and never raise; with
+      // neither, the host's, else none, as a run started directly with none. A connected agent's run is never capped: its
+      // own CLI's limits keep it (NATIVE_CAP_UNSUPPORTED). A told null was the agent's default, so a cap told or set since
+      // runs under that default too (`under_default`). The effort is the target's when it sets one, else the host's, else
+      // the agent's.
       const { max_cost_usd: hostCap, ...overlay } = host?.body ?? {};
       const body = { ...overlay, ...(input !== undefined ? { input } : {}) };
       const told = host?.told;
@@ -310,7 +310,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
-        { trigger, origin: { key: trigger.firing_key }, capped: !native, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
       );
       return { run_id: run.id };
     },

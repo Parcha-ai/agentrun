@@ -14,7 +14,7 @@ test("computer keys: the table is the descriptors': every provider's keys with t
   for (const entry of PROVIDERS) {
     assert.deepEqual(KEY_TABLE.keys[entry.id], entry.keys.map(({ name, option, required, picked }) => ({ name, option, required, ...(picked ? { picked } : {}) })), entry.id);
     assert.equal(KEY_TABLE.labels[entry.id], entry.label, entry.id);
-    assert.deepEqual(KEY_TABLE.settings[entry.id], (entry.settings ?? []).map(({ name, option, default: fallback }) => ({ name, option, ...(fallback === undefined ? {} : { default: fallback }) })), entry.id);
+    assert.deepEqual(KEY_TABLE.settings[entry.id], (entry.settings ?? []).map(({ name, option, default: fallback, required }) => ({ name, option, ...(fallback === undefined ? {} : { default: fallback }), ...(required ? { required } : {}) })), entry.id);
   }
 });
 
@@ -26,6 +26,15 @@ test("computer keys: a provider no serve file names is mapped from its descripto
   assert.deepEqual(providerOptions("acme-cloud", { ACME_TOKEN: KEY, ACME_REGION: "eu" }, { acmePool: " gold " }, table), { ok: true, options: { token: KEY, region: "eu", pool: "gold" } });
   const missing = providerOptions("acme-cloud", {}, {}, table);
   assert.match(missing.error.message, /^Acme Cloud needs ACME_TOKEN saved/);
+});
+
+test("computer keys: a required setting the server names no value for leaves its provider not set up, in words naming it (Archil's region)", () => {
+  assert.deepEqual(KEY_TABLE.settings.archil, [{ name: "archilRegion", option: "region", required: true }]);
+  const unset = { ok: false, error: { code: "missing_setting", message: "Archil needs its archilRegion setting, and this server names none" } };
+  assert.deepEqual(providerOptions("archil", { ARCHIL_API_KEY: KEY }), unset);
+  assert.deepEqual(providerOptions("archil", { ARCHIL_API_KEY: KEY }, { archilRegion: " " }), unset, "a blank value names none");
+  assert.deepEqual(providerOptions("archil", { ARCHIL_API_KEY: KEY }, { archilRegion: "aws-us-east-1" }), { ok: true, options: { apiKey: KEY, region: "aws-us-east-1" } });
+  assert.match(providerOptions("archil", {}, { archilRegion: "aws-us-east-1" }).error.message, /^Archil needs ARCHIL_API_KEY saved/, "the key is asked first");
 });
 
 test("computer keys: the saved keys become each provider's create() options; a name it does not declare is never passed on", () => {

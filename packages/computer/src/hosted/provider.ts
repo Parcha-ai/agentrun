@@ -238,6 +238,13 @@ const LISTED_POLL_MS = 150;
 const LISTED_ROUNDS = 2;
 const LISTEN_RETRY_MS = 250;
 const START_POLL_MS = 500;
+/**
+ * How long create's connection waits for the computer's first connect (#keep). A real host's bridge holds node's event
+ * loop while it is open, so a process that creates a computer and never connects to it or releases it would be held
+ * open by it for good; a first lease no connect took by then is closed. A caller connects at once after create, so the
+ * bound is short; it is fixed, not requestMs, because it bounds how long such a process lingers, not a vendor's call.
+ */
+const KEPT_UNTAKEN_MS = 10_000;
 /** How much of agentrun-dial's output a dial failure carries (MachineHost.dialLog): its last lines, cut to these characters. */
 const DIAL_LOG_LINES = 10;
 const DIAL_LOG_CHARS = 800;
@@ -400,9 +407,9 @@ export class HostedProvider implements ComputerProvider {
 	 * The connection a create opened and checked from inside (#start), by machine id, on a host reached by bridges: bound
 	 * to the computer's name, its first lease for the computer's first connect (#takeKept), shared with network none's
 	 * tripwire probe. Closed, and gone from here, once every lease is closed, or when the machine is deleted (#kill) or
-	 * released.
+	 * released. untaken: the timer that closes the first lease no connect took within KEPT_UNTAKEN_MS.
 	 */
-	readonly #kept = new Map<string, { name: string; held: Shared; first: ComputerConnection | undefined; archil: boolean }>();
+	readonly #kept = new Map<string, { name: string; held: Shared; first: ComputerConnection | undefined; archil: boolean; untaken: ReturnType<typeof setTimeout> }>();
 	/** Network none's outside-address probe on a computer just started (#start), by machine id, from its start beside the
 	 *  rest of create until the create answers with its tripwire (#createOnce). Never rejects. */
 	readonly #wires = new Map<string, Promise<Result<ProbeReport>>>();
@@ -521,7 +528,7 @@ export class HostedProvider implements ComputerProvider {
 			daemon: facts.daemon,
 			groups: [...this.#configuration.groups],
 			maxLifetimeMs: this.#maxLifetimeMs,
-			release: ["delete"],
+			...(this.#parks ? { release: ["stop", "delete"] as Array<"stop" | "delete">, parks: "pause" as const } : { release: ["delete"] as Array<"stop" | "delete"> }),
 			// A synced folder is derived for this configuration alone (descriptor.ts syncs), whatever the descriptor's list
 			// says: a dial machine takes one too, its /workspace made by the box image's agentrun-dial.
 			mount: [...this.#mounts.mounts.filter((kind) => kind !== "sync"), ...(syncs(descriptor, this.#configuration) ? (["sync"] as const) : [])],
@@ -664,6 +671,11 @@ export class HostedProvider implements ComputerProvider {
 		} finally {
 			done.abort();
 		}
+	}
+
+	/** Whether the host parks by pause (facts.parks, with its pause and resume): release's stop parks, attach resumes. */
+	get #parks(): boolean {
+		return this.host.facts.parks === "pause" && typeof this.host.pause === "function" && typeof this.host.resume === "function";
 	}
 
 	/** Whether the host takes a spec's user (facts.user): then a computer's daemon runs as the one a spec names. */
@@ -1547,12 +1559,14 @@ export class HostedProvider implements ComputerProvider {
 			const held = this.#dialing ? undefined : this.#keep(ref, { ...opened.value, hello: inside.hello ?? opened.value.hello }, spec.mount?.kind === "archil", opened.ended);
 			kept = held !== undefined;
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
-			// rest of create and the caller's first call, never under create's signal; its lease closes once they end.
+			// rest of create and the caller's first call, never under create's signal; its lease closes once they end. On a
+			// lease the caller shares, its answer can wait behind the caller's traffic past its bound: one it never had is
+			// tried once more on a bridge of its own (#probeAlone) before the tripwire reads anything of it.
 			if (network === "none") {
 				const connection = held?.lease() ?? opened.value;
 				wire = this.#probe(connection, ref.name).then(async (read) => {
 					await connection.close().catch(() => undefined);
-					return read;
+					return held !== undefined && !read.ok && read.unanswered ? this.#probeAlone(ref, read) : read;
 				});
 				this.#wires.set(ref.id, wire);
 			}
@@ -1844,14 +1858,48 @@ export class HostedProvider implements ComputerProvider {
 		return ok({ drift, probe: probe.value });
 	}
 
-	/** `computerd probe` through the daemon, so it runs as the computer's own user: to targets, the configured ones by default. */
-	async #probe(connection: ComputerConnection, name: string, signal?: AbortSignal, targets: readonly string[] = this.#probeTargets): Promise<Result<ProbeReport>> {
+	/**
+	 * Network none's tripwire probe once more, on a bridge into ref of its own, after first found no answer on create's
+	 * connection, shared with the caller (a stream backed up behind a big answer looks so). The whole retry, its bridge's
+	 * open included, is held to one bound, the probe's (probeMs and the call's slack), so the tripwire ends within twice
+	 * that; the bridge is closed once its probe ends, never waited on. Its answer is the tripwire's, whatever it is;
+	 * neither answering, or a bridge that does not open, says both.
+	 */
+	async #probeAlone(ref: ComputerRef, first: { error: ComputerError }): Promise<Result<ProbeReport>> {
+		const { probeMs, helloMs } = this.#timeouts;
+		const withinMs = probeMs + CALL_SLACK_MS;
+		const deadline = AbortSignal.timeout(withinMs);
+		let bridged = false;
+		// Past the deadline the retry goes on alone: an open that lands late finds the deadline gone, so its probe ends at
+		// once and its bridge is closed.
+		const retry = (async () => {
+			const opened = await this.#open(ref, deadline, Math.min(helloMs, withinMs));
+			if (!opened.ok) return opened;
+			bridged = true;
+			const again = await this.#probe(opened.value, ref.name, deadline);
+			void opened.value.close().catch(() => undefined);
+			return { again };
+		})();
+		const ran = await untilAborted(retry, [deadline]);
+		const both = `${first.error.message} on create's connection`;
+		if (ran === undefined || (!("again" in ran) && deadline.aborted)) return bridged ? this.#fail("timeout", `${both}, nor on a bridge of its own`) : this.#fail("timeout", `${both}, and a bridge of its own did not open within ${seconds(withinMs)}`);
+		if (!("again" in ran)) return this.#fail("timeout", `${both}, and a bridge of its own did not open: ${ran.error.message}`);
+		const { again } = ran;
+		return !again.ok && (again.unanswered || (deadline.aborted && again.error.code === "aborted")) ? this.#fail("timeout", `${both}, nor on a bridge of its own`) : again;
+	}
+
+	/**
+	 * `computerd probe` through the daemon, so it runs as the computer's own user: to targets, the configured ones by
+	 * default. unanswered: no answer came within probeMs and the call's slack (the daemon's own answer of a probe out of
+	 * time is timedOut, never this).
+	 */
+	async #probe(connection: ComputerConnection, name: string, signal?: AbortSignal, targets: readonly string[] = this.#probeTargets): Promise<Result<ProbeReport> & { unanswered?: true }> {
 		const { probeMs } = this.#timeouts;
 		const argv = [DAEMON_IN_COMPUTER, "probe", ...targets.flatMap((target) => ["--connect", target])];
 		const ran = await connection.client.call("exec.run", { argv, timeoutMs: probeMs }, { signal: bounded(probeMs + CALL_SLACK_MS, signal) });
 		if (!ran.ok) {
 			if (signal?.aborted) return this.#fail("aborted", `the probe in ${name} was aborted`);
-			if (ran.error.code === "aborted") return this.#fail("timeout", `the probe in ${name} did not answer within ${seconds(probeMs)}`);
+			if (ran.error.code === "aborted") return { ...this.#fail("timeout", `the probe in ${name} did not answer within ${seconds(probeMs)}`), unanswered: true };
 			return this.#fail(ran.error.code, `the probe in ${name} failed: ${ran.error.message}`);
 		}
 		const { exitCode, stdout, stderr, timedOut } = ran.value;
@@ -1968,17 +2016,31 @@ export class HostedProvider implements ComputerProvider {
 	 * connection, create's checked one, kept for ref's first connect (#kept): the held connection, its first lease set
 	 * aside. Once its bridge ends (ended: its close, or the vendor's end of the machine), nothing is kept: a later connect
 	 * reads the machine. A first lease no connect took is closed then; one a connect took stays its caller's to close, so
-	 * its calls keep their answers (deletedSaid).
+	 * its calls keep their answers (deletedSaid). A first lease no connect took within KEPT_UNTAKEN_MS is closed then too:
+	 * the bridge is closed with it unless network none's probe still holds a lease, and then once the probe ends. Its
+	 * timer never holds the process open.
 	 */
 	#keep(ref: ComputerRef, connection: ComputerConnection, archil: boolean, ended?: Promise<void>): Shared {
 		const held = shared(connection, () => {
+			clearTimeout(entry.untaken);
 			if (this.#kept.get(ref.id)?.held === held) this.#kept.delete(ref.id);
 		});
-		const first = held.lease();
-		this.#kept.set(ref.id, { name: ref.name, held, first, archil });
+		const entry = {
+			name: ref.name,
+			held,
+			first: held.lease() as ComputerConnection | undefined,
+			archil,
+			untaken: setTimeout(() => {
+				const first = entry.first;
+				entry.first = undefined;
+				void first?.close().catch(() => undefined);
+			}, KEPT_UNTAKEN_MS),
+		};
+		entry.untaken.unref();
+		this.#kept.set(ref.id, entry);
 		void ended?.then(() => {
-			const entry = this.#kept.get(ref.id);
-			if (entry?.held !== held) return;
+			clearTimeout(entry.untaken);
+			if (this.#kept.get(ref.id) !== entry) return;
 			this.#kept.delete(ref.id);
 			if (entry.first !== undefined) void entry.first.close().catch(() => undefined);
 		});
@@ -1999,6 +2061,7 @@ export class HostedProvider implements ComputerProvider {
 		if (entry?.name !== ref.name || entry.first === undefined) return undefined;
 		const connection = entry.first;
 		entry.first = undefined;
+		clearTimeout(entry.untaken);
 		return { connection, archil: entry.archil };
 	}
 
@@ -2079,7 +2142,17 @@ export class HostedProvider implements ComputerProvider {
 	 * The read-back of a computer attach did not make: its spec read back from the vendor and held to what check()
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
-	async #attached(machine: Machine, signal?: AbortSignal): Promise<Result<AttachedComputer>> {
+	async #attached(read: Machine, signal?: AbortSignal): Promise<Result<AttachedComputer>> {
+		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
+		// its deadline, which is the janitor's to end.
+		let machine = read;
+		if (machine.state === "stopped" && machine.parked && this.#parks && ours(machine.labels)) {
+			const ends = deadlineOf(machine);
+			if (ends === undefined || ends.getTime() <= Date.now()) return this.#fail("refused", `the computer ${machine.labels[NAME_LABEL]} is paused past its deadline (${ends?.toISOString() ?? "none read"}), so attach does not resume it, and it is left as it is for the janitor`);
+			const resumed = await this.#resumed(machine, signal);
+			if (!resumed.ok) return resumed;
+			machine = resumed.value;
+		}
 		const name = machine.labels[NAME_LABEL] as string;
 		const ref = { id: machine.id, name };
 		const found: string[] = [];
@@ -2115,6 +2188,12 @@ export class HostedProvider implements ComputerProvider {
 				await opened.value.close();
 			}
 			kind = opened.value.hello.kind;
+		} else if (folder !== undefined && machine.state === "stopped" && this.#parks && found.length === 0) {
+			// On a host that parks by pause, a stopped machine that is not paused was stopped otherwise (its vendor's stop):
+			// the run's processes and its folder's mount ended with it, and attach never starts it again. Gone, so a run's
+			// claim takes it as lost and starts a new one, the folder kept on its disk. Elsewhere stopped can be paused or
+			// asleep, so it stays refused.
+			return this.#fail("gone", `the computer ${name} is stopped: its processes and its folder's mount ended with it, and attach does not start it again`);
 		} else if (folder !== undefined) found.push(`mount: ${name} is ${machine.state}, so its mount cannot be read back from inside`);
 		if (found.length > 0) return this.#fail("refused", `the computer ${name} does not match this provider, so attach refuses it and it is left as it is: ${found.join("; ")}`);
 		return ok({
@@ -2297,7 +2376,7 @@ export class HostedProvider implements ComputerProvider {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (how === "detach") return this.#fail("unsupported", `the ${this.#label} provider keeps no computer for an agent (it declares no persistence), so release detach is refused: release it with delete`);
-		if (how === "stop") return this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
+		if (how === "stop") return this.#parks ? this.#park(ref, signal) : this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
 		if (how !== "delete") return this.#fail("invalid", `release is "delete", not ${String(how)}`);
 		this.#unkeep(ref);
 		// Create's connection, where one is still kept for this computer, goes with it, whatever the read below answers.
@@ -2316,6 +2395,43 @@ export class HostedProvider implements ComputerProvider {
 		if (!done.ok) return this.#fail(done.error.code, `${done.error.message}; and ${letGo.error.message}`);
 		this.#onNote?.({ computer: ref.name, note: `${ref.name} was deleted, and ${letGo.error.message}` });
 		return done;
+	}
+
+	/**
+	 * A run's park on a host that parks by pause: the machine paused, its memory, processes and mount kept, its folder's
+	 * hold too, until attach resumes it or a delete ends it. Its connections close with the pause (the vendor's attached
+	 * ones). One parked already is ok; one not running is refused, and one not this provider's is not_found, each in words
+	 * and left as it is.
+	 */
+	async #park(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
+		const found = await this.#get(ref.id, signal);
+		if (!found.ok) return found;
+		const machine = found.value;
+		if (machine === undefined) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id})`);
+		if (!ours(machine.labels, ref.name)) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id}): the machine is not this provider's, so it is left as it is`);
+		if (machine.state === "stopped" && machine.parked) return ok(undefined);
+		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
+		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
+		return paused.ok ? ok(undefined) : paused;
+	}
+
+	/**
+	 * A parked machine run again (host.resume), then read until it runs, within createMs: the machine as read then. One
+	 * that does not come back is refused in words and left as it is.
+	 */
+	async #resumed(machine: Machine, signal?: AbortSignal): Promise<Result<Machine>> {
+		const name = machine.labels[NAME_LABEL] as string;
+		const resumed = await this.#call(`the resume of ${name}`, (ctx) => this.host.resume!(machine.id, ctx), this.#timeouts.requestMs, signal);
+		if (!resumed.ok) return resumed;
+		const until = Date.now() + this.#timeouts.createMs;
+		for (;;) {
+			const read = await this.#get(machine.id, signal);
+			if (!read.ok) return read;
+			if (read.value === undefined) return this.#fail("not_found", `${name} was gone after its resume`);
+			if (read.value.state === "running") return ok(read.value);
+			if (read.value.state === "gone" || Date.now() + this.#startPollMs() >= until) return this.#fail("refused", `${name} did not run again within ${seconds(this.#timeouts.createMs)} of its resume: it reads ${read.value.state}`);
+			await pause(this.#startPollMs(), signal);
+		}
 	}
 
 	/**
