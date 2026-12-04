@@ -20,7 +20,7 @@ import { stopOnce } from "./stop-signals.js";
 import { catalogPrices, type Listed, providerModels } from "./model.js";
 import { logLine } from "./print.js";
 import { launchBody } from "./run-launch.js";
-import { DEFAULT_PORT } from "./server.js";
+import { DEFAULT_PORT } from "./listen-first.js";
 import { REDACTED, secretCut, secretsIn } from "./secret-cut.js";
 import { handedSecret, SECRET_NAMES, withSecrets } from "./secrets.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "./tool-keys.js";
