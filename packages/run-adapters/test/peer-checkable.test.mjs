@@ -3,6 +3,7 @@
 // start cost tens of milliseconds before the harness was even started.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
 import { test } from 'node:test';
 
 // In a process of its own: a table of well over a page (40 loopback connections, two rows each), every byte read from it
@@ -35,7 +36,18 @@ server.close();
 process.stdout.write(JSON.stringify({ checkable, read, table }));
 `;
 
-test('peerCheckable reads the head of the TCP table, never all of it, and says the table reads', { skip: process.platform !== 'linux' && 'reads Linux /proc' }, () => {
+// A host whose /proc has no TCP table to read (not Linux, or hidden) has nothing for this test to count: the proxy turns
+// the check off there, as proxy-peer.test.mjs's own skip says.
+const readable = (() => {
+  try {
+    closeSync(openSync('/proc/self/net/tcp', 'r'));
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test('peerCheckable reads the head of the TCP table, never all of it, and says the table reads', { skip: readable ? false : 'reads Linux /proc' }, () => {
   const out = spawnSync(process.execPath, ['--input-type=module', '-e', CHILD], { encoding: 'utf8', timeout: 60_000 });
   assert.equal(out.status, 0, out.stderr);
   const { checkable, read, table } = JSON.parse(out.stdout);
