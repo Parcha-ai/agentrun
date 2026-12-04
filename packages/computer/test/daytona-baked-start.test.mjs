@@ -78,6 +78,10 @@ function recorder(routes = {}) {
 const provider = (fetch, options = {}) => new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: TIMEOUTS, pause: async () => {}, ...options });
 const base = (fields = {}) => ({ id: "snap-base", name: "agentrun-debian", imageName: DIGEST, state: "active", cpu: 2, gpu: 0, mem: 4, disk: 10, entrypoint: ["sleep", "infinity"], ...fields });
 const snapshot = (fields = {}) => ({ id: "snap-built", name: NAME, imageName: "", state: "active", cpu: 2, gpu: 0, mem: 4, disk: 10, ...fields });
+const made = (result) => {
+	assert.equal(result.ok, true, result.ok ? "" : `${result.error.code}: ${result.error.message}`);
+	return result.value;
+};
 /** What a build or a find of the bake answers: its name, and the snapshot's id as this build's own (BakedImage.build). */
 const BUILT = { image: NAME, build: "snap-built" };
 /** A log stream that opens at once and sends nothing. */
@@ -505,6 +509,44 @@ test("a pool that cannot be made is a note, never the bake's failure: the build 
 	assert.equal(notes.length, 1, JSON.stringify(notes));
 	assert.equal(notes[0].computer, NAME);
 	assert.match(notes[0].note, /warm pool of 2 .*Warm pool quota exceeded/);
+});
+
+test("each provider keeps its own warmPool on a bake the process holds already: two providers of one bake key, pools of 2 then 3, the second PATCHes it to 3; one of 0 makes no pool call", async () => {
+	const pools = [];
+	let built;
+	const routes = {
+		"GET /api/snapshots/agentrun-debian": { body: base() },
+		"GET /api/object-storage/push-access": { body: PUSH },
+		"POST /api/snapshots": (request) => ((built = request.body.name), { body: snapshot({ name: built, state: "pending" }) }),
+		"GET /api/snapshots": { body: { items: [], totalPages: 1 } },
+		"GET /api/warm-pools": () => ({ body: [...OTHERS, ...pools] }),
+		"POST /api/warm-pools": (request) => {
+			const pool = { id: `pool-ours-${pools.length + 1}`, ...request.body, currentSize: 0 };
+			pools.push(pool);
+			return { body: pool };
+		},
+	};
+	const { requests, fetch: answered } = withPut(routes);
+	// The bake's name is the provider's own (its hashes): its snapshot, and the pool made on it, are routed as they come.
+	const fetch = (url, init = {}) => {
+		const { pathname } = new URL(url);
+		const name = pathname.slice("/api/snapshots/".length);
+		if (pathname.startsWith("/api/snapshots/agentrun-seed-")) routes[`GET ${pathname}`] ??= () => (built === name ? { body: snapshot({ name }) } : { status: 404, body: { statusCode: 404, message: "Snapshot not found" } });
+		const pool = pools.find(({ id }) => pathname === `/api/warm-pools/${id}`);
+		if (pool !== undefined) routes[`PATCH ${pathname}`] ??= (request) => ({ body: Object.assign(pool, request.body) });
+		return answered(url, init);
+	};
+	const image = made(await provider(fetch, { target: "us", warmPool: 2 }).bakeImage("agentrun-debian"));
+	assert.equal(image, built);
+	assert.deepEqual(poolCalls(requests), ["GET /api/warm-pools", `POST /api/warm-pools ${JSON.stringify({ snapshot: built, pool: 2, target: "us" })}`]);
+	requests.length = 0;
+	assert.equal(made(await provider(fetch, { target: "us", warmPool: 3 }).bakeImage("agentrun-debian")), image, "the bake the process holds: no build");
+	assert.equal(requests.filter(({ method, path }) => method === "POST" && path === "/api/snapshots").length, 0);
+	assert.deepEqual(poolCalls(requests), ["GET /api/warm-pools", `PATCH /api/warm-pools/pool-ours-1 ${JSON.stringify({ pool: 3 })}`], "its own size kept");
+	requests.length = 0;
+	assert.equal(made(await provider(fetch, { target: "us" }).bakeImage("agentrun-debian")), image);
+	assert.deepEqual(poolCalls(requests), [], "warmPool 0: no pool call");
+	assert.deepEqual(pools.map(({ snapshot: on, pool }) => [on, pool]), [[built, 3]], "one pool, on the bake's snapshot alone");
 });
 
 test("warmPool: a whole number, 0 or more, as a number or its digits (DAYTONA_WARM_POOL); above 0 it needs a target, which a pool's creates must name", () => {
