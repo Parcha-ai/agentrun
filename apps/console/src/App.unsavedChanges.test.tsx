@@ -244,6 +244,19 @@ describe("App, the agent builder's unsaved changes", () => {
     expect(p.host.textContent).toContain("another revision was saved first, so this save was not made");
   });
 
+  it("a save on its way still asks when the edit is undone back to the saved text before it lands", async () => {
+    serve({ put: () => new Promise<Response>(() => {}) });
+    const p = await open("#/agents/calc/edit");
+    await p.type(p.instructions()!, "Answer in French.");
+    await act(async () => { p.button("Save revision")!.click(); });
+    // Undone while the save that carries the edit is on its way: the form reads as the saved agent again.
+    await p.type(p.instructions()!, "Answer.");
+    await act(async () => { p.sidebar("Runs").click(); });
+    await wait(() => !!p.dialog(), "Leave without saving? is asked");
+    expect(location.hash).toBe("#/agents/calc/edit");
+    expect(p.unloadAsks()).toBe(true);
+  });
+
   it("a new agent's Create on its way asks before a move away: one that then fails keeps the form", async () => {
     let answer!: (r: Response) => void;
     serve({ create: () => new Promise<Response>((r) => { answer = r; }) });

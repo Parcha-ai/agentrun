@@ -287,6 +287,30 @@ describe("Workflows, the editor", () => {
     expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("The agent changed since it was read.");
   });
 
+  it("asks before leaving when the edit is undone back to the saved workflow while its save is on its way", async () => {
+    let answer!: (r: Response) => void;
+    const { v2 } = editorServer(undefined, undefined, () => new Promise<Response>((r) => { answer = r; }));
+    location.hash = "#/workflows/kyb-check/edit";
+    const page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    const saved = box.value;
+    const edited = withInstructions("First edit.");
+    await page.type(box, JSON.stringify(edited, null, 2));
+    await page.click(/^Save revision$/);
+    // Undone while the save that carries the edit is on its way: the screen reads as the saved workflow again.
+    await page.type(box, saved);
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows/kyb-check/edit");
+    expect(asked()).toMatch(/on its way/);
+    expect(unloadAsks()).toBe(true);
+    await page.click(/^Stay$/);
+    // The save lands with the edit: what is on screen is now the unsaved change.
+    await act(async () => { answer(json({ ...KYB, revision: "kyb-check-r2", revisions: 2, definition: { ...KYB.definition, workflow: edited } }, 200, { etag: "\"kyb-r2\"" })); });
+    await settle();
+    expect(page.host.textContent).toContain("revision 2 · unsaved changes");
+    expect(box.value).toBe(saved);
+  });
+
   it("leaves without asking once the save has landed, and the tab's close no longer asks", async () => {
     const { v2 } = editorServer();
     location.hash = "#/workflows/kyb-check/edit";
@@ -321,6 +345,25 @@ describe("Workflows, the editor", () => {
     expect(alerts.join(" | ")).toContain("The agent store could not be read.");
     expect(page.button(/^Try again$/)).toBeTruthy();
     expect(box.value).toBe(edited);
+  });
+
+  it("a save after a failed Reload shows how that save ended, not the old read failure", async () => {
+    let reads = 0;
+    const { v2 } = server((c) => {
+      if (c.method === "GET" && c.path === "/v2/agents/kyb-check") return ++reads === 1 ? json(KYB, 200, { etag: "\"kyb-r1\"" }) : refusal(500, "internal", "The agent store could not be read.");
+      if (c.method === "POST" && c.path === "/v2/workflows/validate") return json({ ok: true, issues: [], warnings: [] });
+      if (c.method === "PUT" && c.path === "/v2/agents/kyb-check/definition") return refusal(412, "precondition_failed", "The agent changed since it was read.");
+      return undefined;
+    });
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    await page.click(/^Save revision$/);
+    await page.click(/^Reload$/);
+    expect(page.host.textContent).toContain("The agent store could not be read.");
+    await page.click(/^Save revision$/);
+    const alerts = [...page.host.querySelectorAll('[role="alert"]')].map((a) => a.textContent ?? "").join(" | ");
+    expect(alerts).toContain("Another save landed first");
+    expect(alerts).not.toContain("The agent store could not be read.");
   });
 
   it("takes the saved workflow reformatted or with its keys reordered as no change: Save stays off and Run on", async () => {
