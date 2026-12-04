@@ -260,6 +260,9 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const own = join(dirs.cache, "codex-catalog");
     if (options.catalog) mkdirSync(own, { recursive: true, mode: 0o700 });
     const reading = options.catalog ? patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
+    // Handled from here on: the read can fail (a drive stopped while it runs) before acquire awaits it, while the proxy
+    // starts, and a rejection with no handler then ends the process. Acquire still gets that failure where it awaits.
+    void reading?.catch(() => {});
     // Whatever else fails first, the read is waited for: nothing it started is left running.
     const settled = () => (reading ?? Promise.resolve()).then(() => {}, () => {});
     let catalog: Uint8Array | undefined;

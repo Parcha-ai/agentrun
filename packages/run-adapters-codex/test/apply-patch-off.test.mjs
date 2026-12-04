@@ -179,3 +179,23 @@ test("a catalog that can't be read is said with the binary's name only: no host 
   assert.match(failed.why ?? '', /exit code 2/, `it says how it failed: ${failed.why}`);
   for (const path of [dirs.own, dirs.home, '/opt/secret-place']) assert.ok(!(failed.why ?? '').includes(path), `no ${path} in: ${failed.why}`);
 });
+
+test("on the machine: a drive stopped while the catalog is read fails the acquire in the stop's words, and leaves no rejection unhandled while the proxy starts", async () => {
+  const dir = scratch();
+  const command = binaryIn(dir, 'sleep 5');
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const stop = new AbortController();
+    const acquired = localMachine({ dir: join(dir, 'session'), env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r5', signal: stop.signal }, model: gatewayHandler(route) });
+    // Stopped while the read's spawn is under way and the model proxy starts: the read fails first, the acquire later.
+    stop.abort(new Error('the drive stopped'));
+    await assert.rejects(acquired, /the drive stopped/);
+    // A rejection is reported once the turn of the event loop it was made in has passed with no handler.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled.map((reason) => String(reason?.message ?? reason)), [], "the catalog read's failure was left unhandled while the proxy started: a host that runs with --unhandled-rejections=throw (node's default) dies of it");
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
