@@ -521,7 +521,6 @@ export class HostedProvider implements ComputerProvider {
 			daemon: facts.daemon,
 			groups: [...this.#configuration.groups],
 			maxLifetimeMs: this.#maxLifetimeMs,
-			// A host that parks by pause parks on release's stop (a run's park), and attach resumes it.
 			...(this.#parks ? { release: ["stop", "delete"] as Array<"stop" | "delete">, parks: "pause" as const } : { release: ["delete"] as Array<"stop" | "delete"> }),
 			// A synced folder is derived for this configuration alone (descriptor.ts syncs), whatever the descriptor's list
 			// says: a dial machine takes one too, its /workspace made by the box image's agentrun-dial.
@@ -2343,7 +2342,8 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * A run's park on a host that parks by pause: the machine paused, its memory, processes and mount kept, its folder's
 	 * hold too, until attach resumes it or a delete ends it. Its connections close with the pause (the vendor's attached
-	 * ones). One parked already is ok; one not running, or not this provider's, is refused in words and left as it is.
+	 * ones). One parked already is ok; one not running is refused, and one not this provider's is not_found, each in words
+	 * and left as it is.
 	 */
 	async #park(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
 		const found = await this.#get(ref.id, signal);

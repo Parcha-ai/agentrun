@@ -55,7 +55,6 @@ interface SdkSandbox {
 	exitReason?: string;
 	run(command: string, options: { env: Record<string, string>; collectOutput: false }): Promise<SdkProcess>;
 	stop(): Promise<unknown>;
-	start(): Promise<unknown>;
 	pause(): Promise<unknown>;
 	resume(): Promise<unknown>;
 	delete(): Promise<unknown>;
@@ -133,9 +132,7 @@ const IMAGE = /^[a-z0-9][a-z0-9._:/-]*[a-z0-9](:[A-Za-z0-9_][A-Za-z0-9._-]{0,127
 /** Archil's labels (its create's 400 words, live 12-03): a value of 1 to 63 letters, digits and ._-, at most 32 labels. */
 const LABEL_VALUE_BYTES = 63;
 const LABEL_COUNT = 32;
-/** The PATH a process runs with: the system's directories alone. */
 const ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
-/** The env names that carry a process's argv, in order. */
 const ARGV = (i: number) => `AGENTRUN_ARGV_${i}`;
 /** The daemon files a provider of this process compressed ahead of its first create (primeUpload). */
 const primed = new Set<string>();
@@ -147,7 +144,6 @@ function primeUpload(path: string): void {
 	primed.add(path);
 	readFile(path).then((bytes) => compressedOf(bytes)).catch(() => primed.delete(path));
 }
-/** How much base64 text an upload writes to exec's stdin at a time. */
 const UPLOAD_PIECE_CHARS = 1 << 20;
 /** The last content an upload compressed, by its sha256, and its gzip (level 3: within 5% of level 6's size at half
  *  its time). One entry: a server uploads one daemon per architecture, so a second content replaces the first. */
@@ -158,7 +154,6 @@ const compressedOf = (bytes: Uint8Array): Promise<Buffer> => {
 	if (compressed?.sha !== sha) {
 		const gzip = promisify(gzipCallback)(bytes, { level: 3 });
 		compressed = { sha, gzip };
-		// A compression that fails is tried again by the next upload.
 		gzip.catch(() => {
 			if (compressed?.gzip === gzip) compressed = undefined;
 		});
@@ -166,7 +161,7 @@ const compressedOf = (bytes: Uint8Array): Promise<Buffer> => {
 	return compressed.gzip;
 };
 
-/** Archil's states as the adapter's (T SandboxStatus); one unknown here is stopped, so the janitor still ends it. */
+/** Archil's states as the adapter's (T SandboxStatus). */
 const STATES: Readonly<Record<string, Machine["state"] | "none">> = {
 	pending: "starting",
 	running: "running",
@@ -254,7 +249,6 @@ class ExitMarkCut {
 			this.code = Number.isInteger(code) ? code : -1;
 			return;
 		}
-		// The longest tail that is the mark's start waits; the rest goes now.
 		let keep = Math.min(bytes.length, this.#mark.length - 1);
 		while (keep > 0 && !this.#mark.subarray(0, keep).equals(bytes.subarray(bytes.length - keep))) keep--;
 		if (bytes.length > keep) this.#emit(bytes.subarray(0, bytes.length - keep));
@@ -267,7 +261,6 @@ class ExitMarkCut {
 	}
 }
 
-/** One chunk of a process's output into a stream, unless the stream has ended. */
 const push = (stream: PassThrough, data: Uint8Array) => void (stream.writableEnded || stream.write(data));
 
 /** Archil's persistent sandboxes as a MachineHost (./host.ts). */
@@ -286,13 +279,11 @@ export class ArchilHost implements MachineHost {
 		parks: "pause",
 	};
 	readonly #client: SdkClient;
-	readonly #region: string;
 	/** Each sandbox create or get gave, by id, for its calls: let go of at its delete. */
 	readonly #sandboxes = new Map<string, SdkSandbox>();
 
-	constructor(client: SdkClient, region: string) {
+	constructor(client: SdkClient) {
 		this.#client = client;
-		this.#region = region;
 	}
 
 	errorCode(error: unknown): ComputerErrorCode {
@@ -318,9 +309,9 @@ export class ArchilHost implements MachineHost {
 	/**
 	 * sandboxes.create, answering its id at once (wait false: the adapter waits for running). The backstop is Archil's
 	 * maxTtlSeconds, at which Archil deletes it (onTimeout delete: never a pause, which would read as a run's park and be
-	 * resumed by attach), the idle timer is off, since a
-	 * computer with no process attached is still in use, and network none adds Archil's egress deny under init's own. No
-	 * native mount: the run's folder is the helper's (mount kind archil).
+	 * resumed by attach), and the idle timer is off, since a computer with no process attached is still in use. A request
+	 * with no egress (network none and no Archil mount, whose helper needs Archil's endpoints) adds Archil's egress deny
+	 * under init's own. No native mount: the run's folder is the helper's (mount kind archil).
 	 */
 	async create(req: MachineRequest, _ctx: HostCall): Promise<{ id: string }> {
 		const ttl = Math.min(MAX_TTL_S, Math.max(MIN_TTL_S, Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000)));
@@ -342,7 +333,7 @@ export class ArchilHost implements MachineHost {
 		return { id: sandbox.id };
 	}
 
-	/** sandboxes.get: Archil's state, labels, size and mounts; a 404 or a deleted sandbox is none. */
+	/** sandboxes.get: Archil's state, labels and size; a 404 or a deleted sandbox is none. */
 	async get(id: string, _ctx: HostCall): Promise<Machine | undefined> {
 		const sandbox = await this.#read(id);
 		if (sandbox === undefined) return undefined;
@@ -350,8 +341,8 @@ export class ArchilHost implements MachineHost {
 	}
 
 	/**
-	 * sandboxes.list, every page, with no filter of Archil's (its label and name filters are newer than the API this was
-	 * read against): the computers' name prefix and every asked label are held here.
+	 * sandboxes.list, every page, the computers' name prefix and every asked label held here: the labels are stored packed
+	 * (facts.labels.packed), so Archil's label filter can't match them, and its namePrefix filter is unproven live.
 	 */
 	async list(labels: Record<string, string>, _ctx: HostCall): Promise<Machine[]> {
 		const asked = Object.entries(labels);
@@ -372,12 +363,6 @@ export class ArchilHost implements MachineHost {
 	}
 
 	/**
-	 * A process through the sandbox's process API: argv in env (AGENTRUN_ARGV_0..n) with PATH the system's directories,
-	 * no PTY, no output kept by the SDK. Its output goes to stdout and stderr by the stream each chunk names, as it
-	 * comes; write is sendInput, end is closeStdin, kill is the SDK's kill; its exit code is the process's, or -1 when
-	 * it was killed or none was read.
-	 */
-	/**
 	 * Puts bytes at path as root: gzip-compressed, then base64 text through exec's stdin in pieces, decoded and
 	 * decompressed by root (the box image is Debian's, with gzip). For the daemon, about a third of the bytes the
 	 * adapter's default (uploadThroughExec, base64 alone) sends: the upload was the longest step of a create (1.2 s of
@@ -397,6 +382,12 @@ export class ArchilHost implements MachineHost {
 		if (code !== 0) throw new HostError("vendor", `the upload to ${path} exited with ${code}: ${Buffer.concat(said).toString("utf8").trim().slice(0, 300)}`);
 	}
 
+	/**
+	 * A process through the sandbox's process API: argv in env (AGENTRUN_ARGV_0..n) with PATH the system's directories,
+	 * no PTY, no output kept by the SDK. Its output goes to stdout and stderr by the stream each chunk names, as it
+	 * comes; write is sendInput, end is closeStdin, kill is the SDK's kill; its exit code is the process's, or -1 when
+	 * it was killed or none was read.
+	 */
 	async exec(id: string, argv: readonly string[], _ctx: HostCall): Promise<MachineProcess> {
 		if (argv.length === 0) throw new HostError("invalid", "exec needs a command: argv is empty");
 		const sandbox = await this.#sandbox(id);
@@ -461,16 +452,6 @@ export class ArchilHost implements MachineHost {
 		await (await this.#sandbox(id)).resume();
 	}
 
-	/** Stops a sandbox: every process ends, its disk and mounts are kept. */
-	async stop(id: string, _ctx: HostCall): Promise<void> {
-		await (await this.#sandbox(id)).stop();
-	}
-
-	/** Boots a stopped sandbox from its disk, with the mounts it was made with: start names none. */
-	async start(id: string, _ctx: HostCall): Promise<void> {
-		await (await this.#sandbox(id)).start();
-	}
-
 	/** A sandbox as the adapter reads a machine; a deleted one is none. */
 	#machineOf(sandbox: SdkSandbox): Machine | undefined {
 		const state = STATES[sandbox.status];
@@ -493,7 +474,6 @@ export class ArchilHost implements MachineHost {
 		};
 	}
 
-	/** The sandbox, read fresh; a 404 is none. */
 	async #read(id: string): Promise<SdkSandbox | undefined> {
 		try {
 			const sandbox = await this.#client.sandboxes.get(id);
@@ -506,7 +486,6 @@ export class ArchilHost implements MachineHost {
 		}
 	}
 
-	/** The sandbox's handle for its calls: the one create or get gave, else a get; none is not_found. */
 	async #sandbox(id: string): Promise<SdkSandbox> {
 		const held = this.#sandboxes.get(id) ?? (await this.#read(id));
 		if (held === undefined) throw new HostError("not_found", `Archil has no sandbox ${id}`);
@@ -541,7 +520,7 @@ export class ArchilProvider extends HostedProvider {
 		settingsProblem({ apiKey, region });
 		if (typeof Archil !== "function") throw new Error("options.Archil must be the disk SDK's Archil class");
 		const client = new (Archil as unknown as SdkArchil)({ apiKey, region });
-		super(new ArchilHost(client, region), { ...rest, kind: "linux" });
+		super(new ArchilHost(client), { ...rest, kind: "linux" });
 		primeUpload(rest.daemonPath ?? hostedDaemonPath(this.host.facts.arch));
 	}
 }

@@ -152,6 +152,32 @@ test("with no admission, a redirect is followed as before and nothing is asked",
   assert.deepEqual(net.dialled, ["http://hop.example/spent", "http://spent.example/page"]);
 });
 
+test("with an admission, a direct read that a guard ignoring beforeRedirect ended on a host never admitted is refused, its page unread, and the receipt says why; a redirect within an admitted host still reads", async () => {
+  const net = hops();
+  // A guard whose fetch drops beforeRedirect, as pi-browser's publicFetch before 0.1.0-beta.118 did.
+  const deaf = { ...net.guard, fetch: (url, { beforeRedirect: _dropped, ...options }) => net.guard.fetch(url, options) };
+  const asked = [];
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: deaf, admit: (host) => (asked.push(host), host === "spent.example" ? "this run reached its limit of new pages from spent.example" : undefined) });
+  const SKIPPED = /^refused: .*beforeRedirect.*0\.1\.0-beta\.118/;
+
+  for (const [url, hosts] of [["http://hop.example/spent", ["hop.example"]], ["http://hop.example/notes", ["hop.example"]]]) {
+    asked.length = 0;
+    const { answer, receipt } = await w.fetch(url);
+    assert.equal(answer.ok, false, `${url}: ${JSON.stringify(answer)}`);
+    assert.match(answer.refused, SKIPPED, url);
+    assert.equal(answer.url, url, "the page names the URL asked, not where the guard ended");
+    assert.equal(answer.text, "", "nothing of the redirected page is read out");
+    assert.equal(answer.via, "direct");
+    assert.deepEqual(asked, hosts, `${url}: the redirect's host was never asked about`);
+    assert.deepEqual(receipt.tries.map(({ provider, outcome, failure }) => ({ provider, outcome, class: failure?.class, code: failure?.code })), [{ provider: "direct", outcome: "error", class: "refused", code: "ADMIT_SKIPPED" }], url);
+    assert.match(receipt.tries[0].error, SKIPPED);
+  }
+
+  const within = await w.fetch("http://public.example/moved");
+  assert.equal(within.answer.ok, true, JSON.stringify(within.answer));
+  assert.equal(within.answer.url, "https://public.example/notes.txt");
+});
+
 test("an admission that does not answer within its bound refuses the read, unsent, as one that failed, a redirect's as the first's; the read is not kept, so the next call is asked about again (#4570 review)", { timeout: 20_000 }, async () => {
   const net = hops();
   const asked = [];

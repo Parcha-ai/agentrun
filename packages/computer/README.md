@@ -3750,7 +3750,7 @@ import { providerFor } from "@parcha/agentrun-computer";
 const archil = await providerFor("archil", { apiKey, region: "aws-us-east-1" });
 const image = await archil.prepareImage();
 const made = await archil.create(
-	{ image: image.value, lifetimeMs: 600_000, network: "none", mount: { kind: "disk", disk, region: "aws-us-east-1", folder } },
+	{ image: image.value, lifetimeMs: 600_000, network: "none", mount: { kind: "archil", disk, region: "aws-us-east-1", folder, token } },
 	{ requestId: "r1#3" },
 );
 ```
@@ -3763,35 +3763,32 @@ over the `disk` SDK (1.15.1, an optional dependency loaded on first use).
 
 | MachineHost | Archil |
 | --- | --- |
-| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels, the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours), `idleTtlSeconds` 0 (off), egress deny for network `none`, and a disk mount's folder as Archil's own mount at `/workspace`; it answers without waiting for the boot |
-| `get` | `sandboxes.get`: Archil's status as `starting`, `running`, `stopped` or `gone`, with the vCPUs and memory it runs at and the disks it mounted; a 404 or a deleted sandbox is none |
+| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels (packed: Archil takes a value of 1 to 63 letters, digits and `._-`), the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours) with `onTimeout` delete, `idleTtlSeconds` 0 (off), and Archil's egress deny for a request with no way out (network `none` and no Archil mount); it answers without waiting for the boot |
+| `get` | `sandboxes.get`: Archil's status as `starting`, `running`, `stopped` (paused ones marked `parked`) or `gone`, with the vCPUs and memory it runs at; a 404 or a deleted sandbox is none |
 | `list` | `sandboxes.list()`, every page, kept by the `computer-` name prefix and every asked label |
 | `delete` | a stop, unless the sandbox is stopping, stopped or ended already, then a delete; a 404 is done |
-| `exec` | `sandbox.run` with `collectOutput: false`: the argv as `AGENTRUN_ARGV_<n>` environment variables, which the shell command execs, so nothing is quoted into it; stdout and stderr apart, stdin and its end, the exit code, and the SDK's kill |
-| `pause`, `resume`, `start` | the sandbox's own: `facts.parks` is `"pause"`. Nothing in the adapter calls them yet |
+| `exec` | `sandbox.run` with `collectOutput: false`: the argv as `AGENTRUN_ARGV_<n>` environment variables, which the shell command execs, so nothing is quoted into it; stdout and stderr apart, stdin and its end, the exit code, and the SDK's kill. Archil ends what an exec started when the exec exits attached, so the command marks its exit and the host detaches first: a daemon it started outlives it |
+| `upload` | gzip, then base64 through exec's stdin, decoded and unpacked by root: about a third of the daemon's bytes |
+| `pause`, `resume` | the sandbox's own: `facts.parks` is `"pause"`, so release `stop` (a run's park) pauses it and attach resumes it |
 
-The run's folder is the `disk` mount kind, `{ kind: "disk", disk, region, folder }`: a subdirectory of an Archil disk
-that Archil mounts at `/workspace` itself, from the first boot, exclusive. There is no token, and nothing of Archil's
-client runs in the sandbox. `check()` refuses a disk in another region than the provider's, in words, before any call;
-the read-back takes the mount Archil says it made beside the mount table inside. The `archil` mount kind, which mounts
-a disk with a token through the box image's helper, is not one this provider takes. No `upload` and no `extend` (the
-janitor moves the deadline label). Archil's errors map by status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`,
-400 and 422 `invalid`, 429 and 503 `limit`.
+The run's folder is the shared `archil` mount kind: the box image's root helper mounts the run's folder with the run's
+own minted token, given on its stdin. Archil's native mount is never used: its client's token, readable by root in the
+box, reaches the disk's other folders. A sandbox Archil stopped (not paused) is gone to attach, so a run's claim starts
+a new one; its folder is on the disk. No `extend` (the janitor moves the deadline label). Archil's errors map by
+status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invalid`, 429 and 503 `limit`.
 
 serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
 ([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).
 
 The conformance module, `dist/conformance/archil-sandbox.js`, checks `AGENTRUN_COMPUTER_LIVE_ARCHIL=1` first, then
 reads `COMPUTER_ARCHIL_API_KEY` and `COMPUTER_ARCHIL_REGION`, both required, and `COMPUTER_ARCHIL_DAEMON` and
-`COMPUTER_ARCHIL_MAX_LIFETIME_MS`, never `ARCHIL_API_KEY`. The disk mount cases run where `COMPUTER_ARCHIL_DISK` names
-a disk in that region and `COMPUTER_ARCHIL_S3_URL` its object API; they skip otherwise. Its own cases are
-`archil.pause-resume` (a process kept across a pause), `archil.stop-start` (a file kept across a stop) and
-`archil.leftovers` (the sweep finds and deletes a run's sandbox). Every computer of a run lives at most 30 minutes.
+`COMPUTER_ARCHIL_MAX_LIFETIME_MS`, never `ARCHIL_API_KEY`. The mount cases run where `COMPUTER_ARCHIL_DISK`,
+`COMPUTER_ARCHIL_TOKEN` and `COMPUTER_ARCHIL_S3_URL` name a disk in that region; they skip otherwise. Its own cases are
+`archil.pause-resume` (a process kept across a pause) and `archil.leftovers` (the sweep finds and deletes a run's
+sandbox). Every computer of a run lives at most 30 minutes.
 
-Unverified until the live run: the native mount being exclusive, and a stop letting its hold go; the mount table
-inside reading it; exec running as root, its kill, and root making a network namespace; a paused sandbox keeping its
-processes; egress deny leaving the native mount working; the listing reading back labels and names; and an idle TTL of
-0 never parking a sandbox, with the backstop parking one by pause.
+Live in aws-us-east-1 (2026-12-03): processes run as root; a paused sandbox keeps its processes and comes back in
+about 0.3 s; Archil's GCP region has no sandboxes.
 
 ## Conformance
 

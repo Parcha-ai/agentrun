@@ -2,7 +2,7 @@
 // and its facts, five calls about its own machines (create, get, list, delete, exec), and four optional hooks (upload,
 // errorCode, extend, check). An exec host whose exec output is slow may also have download, a file's way out. A host
 // whose machines dial the server (facts.connect "dial") has no exec, no upload and no download. A host whose machines
-// park (facts.parks) has pause, resume and start too; nothing in the adapter calls them yet.
+// park by pause (facts.parks) has pause and resume too: a run's park pauses its computer, and attach resumes it.
 // HostedProvider (./hosted/provider.ts) owns everything else a ComputerProvider does: the spec's check, the daemon's
 // upload, install and start, the stdio bridge, the read-back and the probe, labels (packed where the host declares it),
 // list and attach, the deadline and extend, the wait after a delete, the sweep of a lost create, the Archil mount, and
@@ -151,11 +151,6 @@ export interface MachineHost {
 	pause?(id: string, ctx: HostCall): Promise<void>;
 	/** With facts.parks "pause": runs a paused machine again, its processes as they were; one running already is ok. */
 	resume?(id: string, ctx: HostCall): Promise<void>;
-	/**
-	 * With facts.parks: boots a stopped machine again from its disk, with the mounts it was made with. Its files are there
-	 * and its processes are not: init and the daemon start again by the adapter's hand, as at create.
-	 */
-	start?(id: string, ctx: HostCall): Promise<void>;
 	/**
 	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
 	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
@@ -366,8 +361,9 @@ export interface HostFacts {
 	 */
 	connect?: "dial";
 	/**
-	 * pause: the host's machines park by pause, which keeps their memory and processes, and come back by resume; a stopped
-	 * one comes back by start, its files kept and its processes gone. The host has pause, resume and start. Absent: none.
+	 * pause: the host's machines park by pause, which keeps their memory and processes, and come back by resume. One
+	 * stopped otherwise (by its vendor) never comes back: attach answers it gone. The host has pause and resume. Absent:
+	 * none.
 	 */
 	parks?: "pause";
 }

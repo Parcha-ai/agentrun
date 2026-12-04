@@ -193,7 +193,7 @@ export interface ComputerCapabilities {
 	/**
 	 * "pause": its release(ref, "stop") parks the computer with its memory (a run's park), so its processes are there
 	 * when attach brings it back, which resumes it; one stopped otherwise (by its vendor) is not resumed, and attach
-	 * refuses it. Absent: a stop, where release takes one, keeps no process.
+	 * answers it gone, so a run's claim replaces it. Absent: a stop, where release takes one, keeps no process.
 	 */
 	parks?: "pause";
 	/** The kinds of spec.mount this provider takes: bind (a host folder), archil (a folder of an Archil disk). Absent: none. */

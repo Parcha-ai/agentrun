@@ -1170,7 +1170,6 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: () => Promise<void>, attaches?: AttachMarks): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   const found = await provider.attach({ id: ref.id }, signal ? { signal } : {});
-  // Refused, or gone where its host says so of a machine there but stopped (a vendor's stop): words the log keeps.
   if (!found.ok) return found.error.code === "refused" || found.error.code === "gone" ? { refused: found.error.message } : undefined;
   const connected = await provider.connect(ref);
   if (!connected.ok) {

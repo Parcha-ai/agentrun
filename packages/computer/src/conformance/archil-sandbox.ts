@@ -9,15 +9,14 @@
 // from outside with the host's disk SDK (COMPUTER_ARCHIL_API_KEY and COMPUTER_ARCHIL_S3_URL, ./archil.ts); with no disk
 // named the cases are skipped.
 //
-// Its own cases (cases): a pause and resume that keep a process, a stop and start that keep a file, and the leftover
-// sweep, which lists every sandbox and keeps those of the run by name prefix and labels.
+// Its own cases (cases): a pause and resume that keep a process, and the leftover sweep, which lists every sandbox and
+// keeps those of the run by name prefix and labels.
 import { randomBytes } from "node:crypto";
 import { type ArchilOptions, type ArchilProvider, create } from "../archil.js";
 import { boxImageRef } from "../box-image.js";
 import { COMPUTER_LABEL } from "../drift.js";
 import type { HostCall, Machine, MachineHost } from "../host.js";
 import { unpackLabels } from "../hosted/values.js";
-import { WORKSPACE } from "../mount.js";
 import { ARCHIL_ENV, type ArchilMountOptions, archilMountFor } from "./archil.js";
 import { type Env, type HostedModuleOptions, hostedModule, keyPrint, lifetimeFromEnv, requiredSecret, setOptions } from "./module-kit.js";
 import type { Case, CaseContext, RunFolder } from "./types.js";
@@ -50,7 +49,7 @@ export function settingsFromEnv(env: Env = process.env): ArchilSandboxSettings {
 }
 
 export const conformanceNotes: string[] = [
-	"archil: every computer is an Archil persistent sandbox (a microVM, amd64) from the box image; the daemon is a child of a process on Archil's process API, its argv in env, no PTY; network none is init's, with Archil's egress deny under it; lifetime is the janitor's, capped at 30 minutes for the run, Archil's maxTtlSeconds the backstop. The run's folder is the shared Archil mount, by the image's root helper with the run's minted token. Its own cases pause and resume, stop and start, and sweep leftovers.",
+	"archil: every computer is an Archil persistent sandbox (a microVM, amd64) from the box image; the daemon is a child of a process on Archil's process API, its argv in env, no PTY; network none is init's, with Archil's egress deny under it where no Archil mount needs a way out; lifetime is the janitor's, capped at 30 minutes for the run, Archil's maxTtlSeconds the backstop. The run's folder is the shared Archil mount, by the image's root helper with the run's minted token. Its own cases pause and resume, and sweep leftovers.",
 ];
 
 export interface ArchilSandboxModuleOptions extends HostedModuleOptions, Pick<ArchilOptions, "Archil" | "daemonPath" | "timeouts" | "onNote">, ArchilMountOptions {}
@@ -83,9 +82,6 @@ export const mountFor: typeof archilMount = async (kind, options = {}) => {
 	return MOUNT_ONLY.some((name) => env[name]) ? archilMount(kind, options) : undefined;
 };
 
-/** The host's calls beside MachineHost's that these cases make: an Archil host's stop. */
-type ParkingHost = MachineHost & { stop?(id: string, ctx: HostCall): Promise<void> };
-
 /**
  * The machines of the account with the computers' label and these labels: those a sweep of them would delete. The host
  * keeps the computers' name prefix (ArchilHost.list), and stores the labels packed (facts.labels.packed): each machine's
@@ -108,11 +104,11 @@ export async function sweepLeftovers(host: MachineHost, labels: Record<string, s
 }
 
 /** The run's host, with the parking calls a case needs; skips the case when the provider has none. */
-function hostOf(t: CaseContext, calls: readonly ("pause" | "resume" | "start" | "stop")[]): ParkingHost {
-	const host = (t.provider as { host?: ParkingHost }).host;
+function hostOf(t: CaseContext, calls: readonly ("pause" | "resume")[]): MachineHost {
+	const host = (t.provider as { host?: MachineHost }).host;
 	const lacks = calls.filter((name) => typeof host?.[name] !== "function");
 	if (host === undefined || lacks.length > 0) t.skip(`the provider's host has no ${lacks.join(", ") || "MachineHost"}`);
-	return host as ParkingHost;
+	return host as MachineHost;
 }
 
 const ctxOf = (t: CaseContext): HostCall => ({ timeoutMs: t.patience, signal: t.signal });
@@ -120,20 +116,6 @@ const ctxOf = (t: CaseContext): HostCall => ({ timeoutMs: t.patience, signal: t.
 /** The machine's state as the host reads it, once it reads as want. */
 const stateBecomes = (t: CaseContext, host: MachineHost, want: Machine["state"], what: string) =>
 	t.until(async () => (await host.get(t.ref.id, ctxOf(t)))?.state === want, `${what}: the sandbox reads ${want}`);
-
-/** Everything a host process printed on stdout, and its exit code. */
-async function hostRun(host: MachineHost, id: string, argv: string[], ctx: HostCall): Promise<{ out: string; code: number }> {
-	const exec = host.exec;
-	if (exec === undefined) throw new Error("the host has no exec");
-	const proc = await exec.call(host, id, argv, ctx);
-	await proc.end();
-	const chunks: Buffer[] = [];
-	const drain = async (stream: AsyncIterable<Uint8Array>, keep: boolean) => {
-		for await (const chunk of stream) if (keep) chunks.push(Buffer.from(chunk));
-	};
-	const [, , code] = await Promise.all([drain(proc.stdout, true), drain(proc.stderr, false), proc.wait()]);
-	return { out: Buffer.concat(chunks).toString("utf8"), code };
-}
 
 /** The connection to a parked sandbox: none should open. One that does is closed, and answered as opened. */
 async function connects(t: CaseContext): Promise<boolean> {
@@ -165,27 +147,6 @@ export const cases: Case[] = [
 			t.equal(waited.running, true, "the process started before the pause still runs after the resume");
 			const ran = await t.exec(["true"], {}, again.client);
 			t.equal(ran.exitCode, 0, "exec works after the resume");
-		},
-	},
-	{
-		id: "archil.stop-start",
-		level: "full",
-		group: "provider",
-		needs: ["exec", "files"],
-		computer: "fresh",
-		run: async (t) => {
-			const host = hostOf(t, ["stop", "start"]);
-			// On the sandbox's own disk, in the computer's home: never /tmp, which a boot may clear.
-			const path = `${WORKSPACE}/kept-${randomBytes(6).toString("hex")}.txt`;
-			await t.call("files.write", { path, data: Buffer.from("kept").toString("base64") });
-			await host.stop?.(t.ref.id, ctxOf(t));
-			await stateBecomes(t, host, "stopped", "after stop");
-			await host.start?.(t.ref.id, ctxOf(t));
-			await stateBecomes(t, host, "running", "after start");
-			const read = await hostRun(host, t.ref.id, ["cat", path], ctxOf(t));
-			t.equal(read.out, "kept", "a file written before the stop is there after the start");
-			t.equal(read.code, 0, "cat of the kept file");
-			t.observe((await connects(t)) ? "after the start a connection opened: computerd was running again" : "after the start nothing answers the bridge: computerd ended with the stop, and only the adapter starts it");
 		},
 	},
 	{

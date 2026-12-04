@@ -1,4 +1,4 @@
-// Every provider is asked the same questions in the same words, so the arms differ only in who answers them.
+// Every provider is asked the same questions in the same words, so two providers' answers differ only in who gave them.
 import { createHash } from "node:crypto";
 import type { Fee } from "../fees.js";
 import type { Hit } from "../search.js";
@@ -129,13 +129,13 @@ export function judgeRequest(url: string, task: string, passages: readonly strin
  *  provider is sent the same states. */
 export const STATE_BUDGET_BYTES = 90_000;
 /** The most questions one request asks: within the fewest any provider takes (Parallel's 100). A judge request asks
- *  at most PASSAGES_MAX, as many passages as a part has, so looking_for's FIND_CHUNKS_MAX chunks go in several: the
- *  lab's proxy refuses an anthropic request of more than 72 questions (at any size). */
+ *  at most PASSAGES_MAX, as many passages as a part has, so looking_for's FIND_CHUNKS_MAX chunks go in several: some
+ *  proxies in front of Anthropic's API refuse a request of more than 72 questions (at any size). */
 export const QUESTIONS_PER_REQUEST = 100;
 /** The most requests of one ask in flight at once. */
 export const REQUESTS_AT_ONCE = 4;
 /** The Jev model a decider sends on TypeSafe's own route when the caller names none: the version its thresholds were
- *  read on (INJECTION_THRESHOLD over 507 pages; THRESHOLD and LOW_RELEVANCE in C1 and D11), never the moving alias.
+ *  read on (THRESHOLD, LOW_RELEVANCE, and INJECTION_THRESHOLD over 507 pages), never the moving alias.
  *  TypeSafe: "If you have tuned confidence thresholds against one version, send that version's ID instead of the
  *  alias." OpenRouter's route names models its own way and is sent none: the provider's own default holds there. */
 export const JEV_MODEL = "jev-1.14.0";

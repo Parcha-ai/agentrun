@@ -603,7 +603,6 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   if (missing.length > 0) {
     return { refused: `${entry.label} needs its key${missing.length === 1 ? "" : "s"} ${missing.join(", ")} saved: add ${missing.length === 1 ? "it" : "them"} in ${SETTINGS}.` };
   }
-  // Its required settings (a descriptor's, with no default): a provider the server names none for is not set up.
   const unset = missingSettings(entry.settings, side.settings);
   if (unset.length > 0) return { refused: `${missingSettingsWords(entry.label, unset)}: pick another provider for this agent's computer in ${SETTINGS}.` };
   const keys = Object.fromEntries(entry.keys.filter((key) => has(key.name)).map((key) => [key.name, saved[key.name]!]));

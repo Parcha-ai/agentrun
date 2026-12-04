@@ -330,8 +330,6 @@ export class Channel {
       if (carried === undefined || !this.#within) return this.#dispatch(message.to, message.m, args);
       return this.#within(carried, () => this.#dispatch(message.to, message.m, args));
     };
-    // A call is served with its id known to the work that serves it (#serving); one made while the other side serves a
-    // call of this side's runs in that call's context, where this side reenters.
     const served = message.t === "call" ? () => this.#serving.run(message.id, run) : run;
     const back = this.#reenters && message.t === "call" && message.r !== undefined ? this.#pending.get(message.r)?.context : undefined;
     const answered = back ? back(served) : served();

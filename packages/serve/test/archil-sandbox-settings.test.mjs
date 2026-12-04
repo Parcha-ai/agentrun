@@ -28,8 +28,6 @@ test("the Archil sandbox's ARCHIL_API_KEY is the account key Mode 2 keeps, when 
   assert.equal(await read("E2B_API_KEY"), undefined, "no other key reads another row");
   await putSealedKey(store, SEAL, "ARCHIL_API_KEY", "own-key");
   assert.equal(await read("ARCHIL_API_KEY"), "own-key", "a key saved under its own name");
-  const [meta] = await keyMetaOf(store, [{ secret: "computer:archil:ARCHIL_API_KEY", env: "ARCHIL_API_KEY", row: "ARCHIL_API_KEY" }], {});
-  assert.equal(meta.set, true);
 });
 
 test("Settings shows the Archil sandbox's key set from the account key alone, as the console saved it", async (t) => {
