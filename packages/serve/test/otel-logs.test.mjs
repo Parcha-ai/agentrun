@@ -221,6 +221,9 @@ test("an endpoint the rule refuses (a user and password) leaves logs off, said o
 // OTEL_ one, or the one SENTRY_DSN derives), with no header. An operator keeps Sentry's logs and traces and adds a
 // collector of their own.
 const SECOND = "AGENTRUN_OTLP_LOGS_ENDPOINT";
+/** The OTLP exports among a collector's requests: its POSTs. Anything else on a loopback port (a local port prober's GET)
+ *  was not sent by the process under test. */
+const posts = (requests) => requests.filter((request) => request.method === "POST");
 
 test("a second logs endpoint turns logs on by itself, under the same off switches; its settings are its /v1/logs with no header, under the endpoint rule", () => {
   assert.equal(logsOn({ [SECOND]: "http://127.0.0.1:4318" }), true, "the second endpoint alone");
@@ -253,19 +256,18 @@ test("with SENTRY_DSN and a second endpoint, every record goes to both: Sentry's
   );
   assert.equal(result.code, 0, result.err.join("\n"));
   assert.equal(result.report.flushed, true, "the flush ended in time");
-  assert.ok(sentry.requests.length > 0, "Sentry heard the records");
-  assert.ok(second.requests.length > 0, "the second endpoint heard the records");
-  for (const request of sentry.requests) {
+  assert.ok(posts(sentry.requests).length > 0, "Sentry heard the records");
+  assert.ok(posts(second.requests).length > 0, "the second endpoint heard the records");
+  for (const request of posts(sentry.requests)) {
     assert.equal(request.url, "/api/42/integration/otlp/v1/logs");
     assert.equal(request.headers["x-sentry-auth"], `sentry sentry_key=${KEY}`);
   }
-  for (const request of second.requests) {
-    assert.equal(request.method, "POST");
+  for (const request of posts(second.requests)) {
     assert.equal(request.url, "/v1/logs");
     assert.equal(request.headers["x-sentry-auth"], undefined, "the DSN's header never goes to the second endpoint");
     assert.ok(!JSON.stringify(request.headers).includes(KEY), "no header holds the key");
   }
-  for (const sent of [records(sentry.requests), records(second.requests)]) {
+  for (const sent of [records(posts(sentry.requests)), records(posts(second.requests))]) {
     assert.deepEqual(sent.map((record) => record.body.stringValue).sort(), [started, failed].sort(), "the same records at each endpoint");
     for (const record of sent) {
       assert.equal(record.resource["service.name"], "agentrun-runner");
@@ -284,8 +286,8 @@ test("a second endpoint alone sends every record there with no header; an endpoi
   const result = await child({ [SECOND]: `http://127.0.0.1:${second.port}` }, [{ to: "out", line }]);
   assert.equal(result.code, 0, result.err.join("\n"));
   assert.deepEqual(result.out, [line]);
-  assert.deepEqual(records(second.requests).map((record) => record.body.stringValue), [line]);
-  for (const request of second.requests) assert.equal(request.url, "/v1/logs");
+  assert.deepEqual(records(posts(second.requests)).map((record) => record.body.stringValue), [line]);
+  for (const request of posts(second.requests)) assert.equal(request.url, "/v1/logs");
   assert.deepEqual(result.err.filter((said) => said.startsWith("[otel]")), [`[otel] logs are on: records export to http://127.0.0.1:${second.port}`]);
 
   const user = ["walk-user", "dummy-otlp-pass-2222"].join(":");
@@ -312,15 +314,15 @@ test("a second endpoint is off while the environment names an OTLP header (the e
     ], result.err.join("\n"));
     assert.ok(!result.err.join("\n").includes(KEY), "no header value on stderr");
   }
-  assert.equal(second.requests.length, 0, "the second endpoint heard nothing");
-  assert.ok(first.requests.length > 0 && first.requests.every((request) => request.headers["x-sentry-auth"] === `sentry sentry_key=${KEY}`), "the first endpoint kept its records and its header");
+  assert.equal(posts(second.requests).length, 0, "the second endpoint heard nothing");
+  assert.ok(posts(first.requests).length > 0 && posts(first.requests).every((request) => request.headers["x-sentry-auth"] === `sentry sentry_key=${KEY}`), "the first endpoint kept its records and its header");
 
-  const before = first.requests.length;
+  const before = posts(first.requests).length;
   const refused = await child({ OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${first.port}`, [SECOND]: "http://127.0.0.1:1?k=v" }, [{ to: "out", line }]);
   assert.equal(refused.code, 0, refused.err.join("\n"));
   assert.deepEqual(refused.err.filter((said) => said.startsWith("[otel]")), [
     "[otel] logs are off at AGENTRUN_OTLP_LOGS_ENDPOINT: AGENTRUN_OTLP_LOGS_ENDPOINT takes no query or fragment: http://127.0.0.1:1",
     `[otel] logs are on: records export to http://127.0.0.1:${first.port}`,
   ]);
-  assert.ok(first.requests.length > before, "the first endpoint still heard the record");
+  assert.ok(posts(first.requests).length > before, "the first endpoint still heard the record");
 });
