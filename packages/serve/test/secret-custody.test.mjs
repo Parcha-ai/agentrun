@@ -168,7 +168,7 @@ function canaries() {
 /** The server, started by its launcher in a session of its own, with `env` (its secrets among it) in its environment.
  *  `args` are the server's, or, as a function of its data directory, the launcher's own (`-- COMMAND ...`). `ready`: the
  *  line its output says it is up with (a server's address; a command that serves none, its own line, and no `api`). */
-async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN_BASE_URL=\S+$/m } = {}) {
+async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN_BASE_URL=\S+$/m, into } = {}) {
   // Its own directory, gone only once every process under the launcher is (below): a harness's CLI starts a session
   // of its own, which a kill of the launcher's group does not reach, and it may still be writing there.
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
@@ -189,7 +189,13 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
   child.once("exit", () => {
     alive = false;
   });
-  t.after(async () => {
+  // Launches that write into this one's data (`into` it): each stopped before this one's directory goes. A test's after
+  // hooks run in the order they were made, so this one's would otherwise remove its data under a launch made later
+  // that is still writing there.
+  const writers = [];
+  let stopped;
+  const stop = () => (stopped ??= (async () => {
+    for (const writer of writers) await writer();
     // Every process under the launcher, found before it goes (its children then belong to init), killed, and waited for.
     // Read and signalled in one turn of the event loop, so the launcher is not reaped between the check and the kill.
     const tree = new Set(alive ? treeOf(child.pid) : []);
@@ -211,11 +217,13 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
       if (Date.now() > end) throw new Error(`still running after the test: ${[...tree].filter((pid) => processAlive(pid)).map((pid) => `${pid} ${read(`/proc/${pid}/cmdline`)?.toString().replaceAll("\0", " ").slice(0, 80)}`).join("; ")}`);
     }
     await rm(dir, { recursive: true, force: true });
-  });
+  })());
+  t.after(stop);
+  into?.writers.push(stop);
   const out = await printed(child, ready);
   assert.deepEqual(readdirSync(tmp), [], "the launcher's FIFO and its directory are gone");
   const base = /AGENTRUN_BASE_URL=(\S+)/.exec(out)?.[1];
-  return { root: child.pid, child, data, api: base === undefined ? undefined : client(base, env.AGENTRUN_TOKEN), output: () => out };
+  return { root: child.pid, child, data, writers, api: base === undefined ? undefined : client(base, env.AGENTRUN_TOKEN), output: () => out };
 }
 
 /** `root` and every process under it (a harness's CLI may start a session of its own, so not by session). */
@@ -430,7 +438,7 @@ test(`started by their launchers, ${keyEnv} reaches Composio but no server, runn
     const tmp = join(mine, "..", "runs-tmp");
     mkdirSync(tmp);
     return ["--", process.execPath, "--input-type=module", "-e", COMPOSIO_RUNNER, server.data, composio.mcpOrigin, own, tmp];
-  }, { ready: /^AGENTRUN_RUNNER_READY$/m });
+  }, { ready: /^AGENTRUN_RUNNER_READY$/m, into: server });
   /** The API token's request, never an owner's session (an API-only server has no owner). */
   const token = (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${env.AGENTRUN_TOKEN}` });
 
