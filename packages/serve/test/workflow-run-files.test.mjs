@@ -32,6 +32,16 @@ const STAND_IN = "faux-test-placeholder";
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Waits up to 10 s, 50 ms apart, for `path` to be gone. A run's end is written before its folder goes (workflow-loop.ts
+ *  writeEnd commits the end, then calls the spec's `ended`; the runner's runEnded runs once the row is final), so a test
+ *  that saw the row at rest can look before the removal ran. */
+async function goneWithin(path, words) {
+  for (const end = Date.now() + 10_000; existsSync(path); ) {
+    assert.ok(Date.now() < end, `${words}, within 10 s`);
+    await sleep(50);
+  }
+}
+
 /** A two-page PDF drawn with Ghostscript. */
 function pdf(file, title) {
   const ps = `${file}.ps`;
@@ -527,7 +537,7 @@ test("a run with no run folder on this machine never reads the shared temporary 
   assert.deepEqual(seen, [], "the decision was never handed the planted file");
   assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.match(row.summary ?? "", /the run's work directory has no file planted\.png/);
-  assert.ok(!existsSync(runTempFolder(temp, "run-1")), "the folder of its own, made at its claim, went with its end");
+  await goneWithin(runTempFolder(temp, "run-1"), "the folder of its own, made at its claim, went with its end");
   assert.ok(existsSync(join(temp, "planted.png")), "the shared folder's own file is left");
 });
 
@@ -631,7 +641,7 @@ test("on Archil, a run with no documents folder works in a folder of its own und
   const got = await onArchil(t);
   sawItsPage(got);
   assert.ok(!existsSync(got.folder), "no run folder in the data directory");
-  assert.ok(!existsSync(got.own), "its folder under the temporary folder went with its end");
+  await goneWithin(got.own, "its folder under the temporary folder went with its end");
 });
 
 test("on Archil, a run begun on this build whose folder under the temporary folder is gone when it resumes (another machine's claim, a restart, a cleanup) works in a fresh folder of its own, never in the shared temporary folder: a page planted there under its page's name is no page of its", async (t) => {
@@ -657,7 +667,7 @@ test("on Archil, a run begun on the build whose mark was its own folder under th
   sawItsPage(got);
   assert.ok(!existsSync(join(got.temp, "pages")), "nothing was drawn in the shared temporary folder");
   assert.deepEqual(got.mark, { begun: true, marked: true }, "its claim on this build marked it on its journal");
-  assert.ok(!existsSync(got.own), "its folder under the temporary folder went with its end");
+  await goneWithin(got.own, "its folder under the temporary folder went with its end");
 });
 
 test("on Archil, a run given a documents folder works in it, and its calls find a document there as one of its work files: its pages keep the names they had before runs had folders of their own", async (t) => {
@@ -701,10 +711,7 @@ test("a run whose claim fails after its folder under the temporary folder was ma
   assert.ok((row.summary ?? "").includes(words), `failed in the failure's words: ${row.summary}`);
   assert.deepEqual(made, [true], "its folder was made before its claim failed");
   // The runner ends the run, then lets go of what the run kept: the folder goes just after the row is final.
-  for (const end = Date.now() + 10_000; existsSync(own); ) {
-    assert.ok(Date.now() < end, "its runner's end of the run removed its folder within 10 s");
-    await sleep(50);
-  }
+  await goneWithin(own, "its runner's end of the run removed its folder");
 });
 
 test("a server's runner, beside it or in a process of its own, removes a run's folder under the temporary folder once the run has ended", { timeout: 180_000 }, async (t) => {
@@ -730,10 +737,7 @@ test("a server's runner, beside it or in a process of its own, removes a run's f
     const started = await server.api("POST", `/agents/flow-${where}/runs`, { input: { question: "What is six times seven?" }, run_id: id });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     await follow(server.api, id, ["completed", "failed", "stopped", "cancelled", "escalated"], { deadlineMs: 60_000 });
-    for (const end = Date.now() + 10_000; existsSync(own); ) {
-      assert.ok(Date.now() < end, `${where}: the runner's end of the run removed its folder within 10 s`);
-      await sleep(50);
-    }
+    await goneWithin(own, `${where}: the runner's end of the run removed its folder`);
     await close();
     await server.stop();
   }
