@@ -86,7 +86,8 @@ func TestHelper(t *testing.T) {
 			err = installFilter([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(sysno(args[3]))}, {Code: bpfRet, K: retENOSYS}, {Code: bpfRet, K: retAllow}})
 		}
 		if err == nil {
-			err = syscall.Exec(jail, []string{jail, "exec", "--read", self, "--", self, "-test.run=^TestHelper$", "--", "fds"}, []string{})
+			// The jail is this process after the exec: its caller is this process's parent, the test.
+			err = syscall.Exec(jail, []string{jail, "exec", "--parent", strconv.Itoa(os.Getppid()), "--read", self, "--", self, "-test.run=^TestHelper$", "--", "fds"}, []string{})
 		}
 		fmt.Fprintf(os.Stderr, "outer: %v\n", err)
 		os.Exit(3)
@@ -112,9 +113,11 @@ func TestHelper(t *testing.T) {
 		// From inside the jail, on its first thread (init): cleared the parent-death signal, then read it.
 		fmt.Printf("%v %d\n", clearedDeathSignal, deathSignal)
 	case "orphan":
-		// `-- orphan JAIL SELF MODE [JAIL ARGS...]`: starts the jail running MODE (sleep or spin-exec), says the jailed
-		// pid once it runs, and exits without ending it: a caller that dies with its script still running.
-		cmd := exec.Command(args[1], append(append([]string{"exec", "--read", args[2]}, args[4:]...), "--", args[2], "-test.run=^TestHelper$", "--", args[3])...)
+		// `-- orphan JAIL SELF MODE [JAIL ARGS...]`: starts the jail running MODE (sleep or spin-exec), its stderr this
+		// process's, says the jailed pid once it runs, and exits without ending it: a caller that dies with its script
+		// still running.
+		cmd := exec.Command(args[1], append(append([]string{"exec", "--parent", strconv.Itoa(os.Getpid()), "--read", args[2]}, args[4:]...), "--", args[2], "-test.run=^TestHelper$", "--", args[3])...)
+		cmd.Stderr = os.Stderr
 		out, err := cmd.StdoutPipe()
 		if err == nil {
 			err = cmd.Start()
@@ -130,14 +133,31 @@ func TestHelper(t *testing.T) {
 		fmt.Println(cmd.Process.Pid)
 	case "reap":
 		// `-- reap SECONDS JAIL SELF MODE [JAIL ARGS...]`: runs `orphan` as a subreaper, so the orphaned program comes
-		// back to it, and says how that program ended within SECONDS: "signal N", "exit N", or "running" (then killed).
+		// back to it, and says how that program ended within SECONDS: "signal N", "exit N", or "running" (then killed),
+		// and what it said on stderr, if anything.
 		prctl(36, 1, 0, 0, 0) // PR_SET_CHILD_SUBREAPER
 		seconds, _ := strconv.Atoi(args[1])
 		self, _ := os.Executable()
-		out, err := exec.Command(self, append([]string{"-test.run=^TestHelper$", "--", "orphan"}, args[2:]...)...).Output()
+		// The program's stderr is a pipe, as a run's process gives it: a regular file takes no byte under RLIMIT_FSIZE 0.
+		r, w, err := os.Pipe()
+		if err != nil {
+			fmt.Printf("orphan failed: %v\n", err)
+			os.Exit(0)
+		}
+		said := drain(r)
+		stderr := func() string {
+			if b := said(); b != "" {
+				return fmt.Sprintf(" (stderr %q)", b)
+			}
+			return ""
+		}
+		orphan := exec.Command(self, append([]string{"-test.run=^TestHelper$", "--", "orphan"}, args[2:]...)...)
+		orphan.Stderr = w
+		out, err := orphan.Output()
+		w.Close()
 		pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
 		if err != nil || perr != nil {
-			fmt.Printf("orphan failed: %v %q\n", err, out)
+			fmt.Printf("orphan failed: %v %q%s\n", err, out, stderr())
 			os.Exit(0)
 		}
 		for deadline := time.Now().Add(time.Duration(seconds) * time.Second); ; time.Sleep(20 * time.Millisecond) {
@@ -146,19 +166,114 @@ func TestHelper(t *testing.T) {
 			if got, _ := syscall.Wait4(pid, &ws, syscall.WNOHANG, &use); got == pid {
 				cpu := float64(use.Utime.Sec+use.Stime.Sec) + float64(use.Utime.Usec+use.Stime.Usec)/1e6
 				if ws.Signaled() {
-					fmt.Printf("signal %d after %.2f s of CPU\n", int(ws.Signal()), cpu)
+					fmt.Printf("signal %d after %.2f s of CPU%s\n", int(ws.Signal()), cpu, stderr())
 				} else {
-					fmt.Printf("exit %d after %.2f s of CPU\n", ws.ExitStatus(), cpu)
+					fmt.Printf("exit %d after %.2f s of CPU%s\n", ws.ExitStatus(), cpu, stderr())
 				}
 				break
 			}
 			if time.Now().After(deadline) {
 				syscall.Kill(pid, syscall.SIGKILL)
 				syscall.Wait4(pid, nil, 0, nil)
-				fmt.Println("running")
+				fmt.Printf("running%s\n", stderr())
 				break
 			}
 		}
+	case "late":
+		// `-- late JAIL SELF`: as a subreaper, has `caller` start `delay`, which starts the jail only once its caller has
+		// exited: the jail comes up with its caller already gone, and back to this process. Says how it ended within 10 s
+		// ("exit N", "signal N", or "running", then killed) and what it wrote, as JSON.
+		prctl(36, 1, 0, 0, 0) // PR_SET_CHILD_SUBREAPER
+		self, _ := os.Executable()
+		// The jail's stdout and stderr are pipes this process reads, as a run's process gives them: a regular file takes
+		// no byte under RLIMIT_FSIZE 0, so an empty one would say nothing of whether the program ran.
+		outR, outW, err := os.Pipe()
+		var errR, errW *os.File
+		if err == nil {
+			errR, errW, err = os.Pipe()
+		}
+		if err != nil {
+			fmt.Printf("late failed: %v\n", err)
+			os.Exit(0)
+		}
+		stdout, stderr := drain(outR), drain(errR)
+		caller := exec.Command(self, "-test.run=^TestHelper$", "--", "caller", args[1], args[2])
+		caller.ExtraFiles = []*os.File{outW, errW}
+		out, err := caller.Output()
+		outW.Close()
+		errW.Close()
+		pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || perr != nil {
+			fmt.Printf("caller failed: %v %q\n", err, out)
+			os.Exit(0)
+		}
+		end := "running"
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			var ws syscall.WaitStatus
+			if got, _ := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil); got == pid {
+				end = fmt.Sprintf("exit %d", ws.ExitStatus())
+				if ws.Signaled() {
+					end = fmt.Sprintf("signal %d", int(ws.Signal()))
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				syscall.Kill(pid, syscall.SIGKILL)
+				syscall.Wait4(pid, nil, 0, nil)
+				break
+			}
+		}
+		said, _ := json.Marshal(map[string]string{"end": end, "stdout": stdout(), "stderr": stderr()})
+		fmt.Printf("%s\n", said)
+	case "caller":
+		// `-- caller JAIL SELF`: starts `delay`, its stdout and stderr the pipes given as descriptors 3 and 4, says its
+		// pid, and exits.
+		self, _ := os.Executable()
+		cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "delay", strconv.Itoa(os.Getpid()), args[1], args[2])
+		cmd.Stdout, cmd.Stderr = os.NewFile(3, "stdout"), os.NewFile(4, "stderr")
+		if err := cmd.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "caller: %v\n", err)
+			os.Exit(3)
+		}
+		fmt.Println(cmd.Process.Pid)
+	case "delay":
+		// `-- delay CALLER JAIL SELF`: once CALLER is no longer its parent (it exited), becomes the jail, which CALLER
+		// named as its caller, running `sleep`.
+		caller, _ := strconv.Atoi(args[1])
+		for deadline := time.Now().Add(5 * time.Second); os.Getppid() == caller; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				fmt.Fprintln(os.Stderr, "delay: the caller never exited")
+				os.Exit(3)
+			}
+		}
+		err := syscall.Exec(args[2], []string{args[2], "exec", "--parent", args[1], "--read", args[3], "--", args[3], "-test.run=^TestHelper$", "--", "sleep"}, []string{})
+		fmt.Fprintf(os.Stderr, "delay: %v\n", err)
+		os.Exit(3)
+	case "ids":
+		// `-- ids UIDS GIDS GROUPS JAIL`, as root: takes real/effective/saved UIDS and GIDS ("r,e,s") and supplementary
+		// GROUPS ("a,b" or "-"), then becomes the jail (its caller, this process's parent) running /bin/true.
+		ids := func(s string) []int {
+			var out []int
+			for _, f := range strings.Split(s, ",") {
+				if n, err := strconv.Atoi(f); err == nil {
+					out = append(out, n)
+				}
+			}
+			return out
+		}
+		u, g, groups := ids(args[1]), ids(args[2]), ids(args[3])
+		err := syscall.Setgroups(groups)
+		if err == nil {
+			err = syscall.Setresgid(g[0], g[1], g[2])
+		}
+		if err == nil {
+			err = syscall.Setresuid(u[0], u[1], u[2])
+		}
+		if err == nil {
+			err = syscall.Exec(args[4], []string{args[4], "exec", "--parent", strconv.Itoa(os.Getppid()), "--read", "/bin/true", "--", "/bin/true"}, []string{})
+		}
+		fmt.Fprintf(os.Stderr, "ids: %v\n", err)
+		os.Exit(3)
 	case "threads":
 		// Each goroutine holds an OS thread of its own; the runtime throws when clone fails.
 		var wg sync.WaitGroup
@@ -176,6 +291,24 @@ func TestHelper(t *testing.T) {
 	os.Exit(0)
 }
 
+// drain reads r to its end in the background; the function it gives waits up to 2 s for that end and says what came.
+func drain(r *os.File) func() string {
+	var got bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		io.Copy(&got, r)
+		close(done)
+	}()
+	return func() string {
+		select {
+		case <-done:
+			return got.String()
+		case <-time.After(2 * time.Second):
+			return "(its write end is still open)"
+		}
+	}
+}
+
 // The `sleep` and `deathsignal` helpers, a program that escaped its engine, clear the parent-death signal where the
 // jail set it: on the first thread, which init runs on. deathSignal is what the kernel holds after.
 var (
@@ -189,6 +322,9 @@ func init() {
 		prctl(2, uintptr(unsafe.Pointer(&deathSignal)), 0, 0, 0) // PR_GET_PDEATHSIG
 	}
 }
+
+// caller is this test process as the jail's --parent: each test starts the jail itself.
+var caller = strconv.Itoa(os.Getpid())
 
 var built struct {
 	once sync.Once
@@ -273,7 +409,7 @@ func rowsOf(t *testing.T, s scene, jailed bool) []row {
 	}
 	argv := []string{self, "-test.run=^TestHelper$", "--", "rows", s.victim, s.secret, s.scratch}
 	if jailed {
-		argv = append([]string{jailBinary(t), "exec", "--read", self, "--"}, argv...)
+		argv = append([]string{jailBinary(t), "exec", "--parent", caller, "--read", self, "--"}, argv...)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{"AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
@@ -389,9 +525,17 @@ func TestProbeReportsEveryLayerAndEveryRowBlocked(t *testing.T) {
 	if got := strings.Join(names, " "); got != "user parent capabilities threads session descriptors limits no_new_privs landlock seccomp" {
 		t.Errorf("layers: %s", got)
 	}
+	tried := map[string]bool{}
 	for _, row := range r.Rows {
+		tried[row.Row] = true
 		if !row.Blocked {
 			t.Errorf("OPEN in the probe: %s: %s", row.Row, row.Answer)
+		}
+	}
+	// The deployed self-check tries the filter's argument guards too, not only the unit tests.
+	for _, name := range []string{"clear the parent-death signal", "turn off address randomization"} {
+		if !tried[name] {
+			t.Errorf("the probe has no row %q", name)
 		}
 	}
 	if r.Arch != runtime.GOARCH {
@@ -408,7 +552,7 @@ func TestTheJailCapsThreads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(jailBinary(t), "exec", "--threads", "24", "--read", self, "--", self, "-test.run=^TestHelper$", "--", "threads")
+	cmd := exec.Command(jailBinary(t), "exec", "--parent", caller, "--threads", "24", "--read", self, "--", self, "-test.run=^TestHelper$", "--", "threads")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err = cmd.Run()
@@ -480,7 +624,7 @@ process.stdout.write(JSON.stringify({ bytes: ms.reduce((n, m) => n + m.buffer.by
 	if out, err := exec.Command(node, "--disable-wasm-trap-handler", "-e", "0").CombinedOutput(); err != nil {
 		t.Skipf("node %s has no --disable-wasm-trap-handler: %s", node, out)
 	}
-	argv := []string{jailBinary(t), "exec"}
+	argv := []string{jailBinary(t), "exec", "--parent", caller}
 	for _, p := range nodeReads(t, node) {
 		argv = append(argv, "--read", p)
 	}
@@ -590,9 +734,52 @@ func TestTheProgramCannotClearItsDeathSignal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(jailBinary(t), "exec", "--read", self, "--", self, "-test.run=^TestHelper$", "--", "deathsignal").Output()
+	out, err := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", self, "--", self, "-test.run=^TestHelper$", "--", "deathsignal").Output()
 	if got, want := strings.TrimSpace(string(out)), syscall.EPERM.Error()+" 9"; err != nil || got != want {
 		t.Errorf("prctl(PR_SET_PDEATHSIG, 0) in the jail, then the signal: %q (%v), want %q", got, err, want)
+	}
+}
+
+// A caller that is gone before the jail sets the parent-death signal leaves nothing to signal it: the jail, which the
+// caller names (--parent), finds another parent and runs nothing.
+func TestACallerGoneBeforeTheJailStartsGetsNothingRun(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(self, "-test.run=^TestHelper$", "--", "late", jailBinary(t), self).Output()
+	var got struct{ End, Stdout, Stderr string }
+	if jerr := json.Unmarshal(out, &got); err != nil || jerr != nil {
+		t.Fatalf("late: %v %v %q", err, jerr, out)
+	}
+	if got.End != fmt.Sprintf("exit %d", exitRefused) || got.Stdout != "" || !strings.Contains(got.Stderr, "parent: its caller, pid ") || !strings.Contains(got.Stderr, "nothing ran") {
+		t.Errorf("a jail whose caller exited before it started: %s, stdout %q, stderr %q; want exit %d, nothing run", got.End, got.Stdout, got.Stderr, exitRefused)
+	}
+}
+
+// The jail runs only as one plain uid and gid that is not root's: no saved or real id the program could switch to (an
+// effective id that changes resets the parent-death signal, and a real uid 0 lifts RLIMIT_NPROC), and no group 0.
+func TestTheJailRefusesMixedOrRootIDs(t *testing.T) {
+	for _, c := range []struct {
+		uids, gids [3]int
+		groups     []int
+		says       string
+	}{
+		{[3]int{1000, 1000, 1000}, [3]int{1000, 1000, 1000}, []int{1000}, ""},
+		{[3]int{1000, 1000, 1000}, [3]int{1000, 1000, 1000}, nil, ""},
+		{[3]int{0, 0, 0}, [3]int{0, 0, 0}, nil, "refusing to run as uid 0"},
+		{[3]int{1000, 0, 1000}, [3]int{1000, 1000, 1000}, nil, "refusing to run as uid 0"},
+		{[3]int{1000, 1000, 0}, [3]int{1000, 1000, 1000}, nil, "refusing to run as uid 0"},
+		{[3]int{1001, 1000, 1000}, [3]int{1000, 1000, 1000}, nil, "uids 1001/1000/1000 (real/effective/saved) differ"},
+		{[3]int{1000, 1000, 1001}, [3]int{1000, 1000, 1000}, nil, "uids 1000/1000/1001 (real/effective/saved) differ"},
+		{[3]int{1000, 1000, 1000}, [3]int{1000, 1001, 1000}, nil, "gids 1000/1001/1000 (real/effective/saved) differ"},
+		{[3]int{1000, 1000, 1000}, [3]int{0, 0, 0}, nil, "refusing to run as gid 0"},
+		{[3]int{1000, 1000, 1000}, [3]int{1000, 1000, 1000}, []int{1000, 0}, "refusing to run in group 0"},
+	} {
+		err := idsRefused(c.uids, c.gids, c.groups)
+		if c.says == "" && err != nil || c.says != "" && (err == nil || err.Error() != c.says) {
+			t.Errorf("uids %v gids %v groups %v: %v, want %q", c.uids, c.gids, c.groups, err, c.says)
+		}
 	}
 }
 
@@ -603,12 +790,22 @@ func TestExecRefusesWhatItCannotConfine(t *testing.T) {
 		code int
 		says string
 	}{
-		{[]string{"exec", "--", "true"}, exitRefused, `program "true" must be an absolute path`},
-		{[]string{"exec", "--read", "lib", "--", "/bin/true"}, exitRefused, `--read "lib" must be an absolute path`},
-		{[]string{"exec", "--threads", "-1", "--", "/bin/true"}, exitRefused, `--threads "-1" is not a decimal`},
-		{[]string{"exec", "--threads", "0", "--", "/bin/true"}, exitRefused, "threads: --threads 0 would leave the uid's tasks uncapped; nothing ran"},
-		{[]string{"exec", "--cpu", "0", "--", "/bin/true"}, exitRefused, "limits: --cpu 0 would leave the program's CPU time unbounded; nothing ran"},
-		{[]string{"exec", "--read", "/nonexistent-agentrun-jail", "--", "/bin/true"}, exitRefused, "landlock: /nonexistent-agentrun-jail: no such file or directory; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--", "true"}, exitRefused, `program "true" must be an absolute path`},
+		{[]string{"exec", "--parent", caller, "--read", "lib", "--", "/bin/true"}, exitRefused, `--read "lib" must be an absolute path`},
+		{[]string{"exec", "--parent", caller, "--threads", "-1", "--", "/bin/true"}, exitRefused, `--threads "-1" is not a decimal`},
+		{[]string{"exec", "--parent", caller, "--threads", "0", "--", "/bin/true"}, exitRefused, "threads: --threads 0 would leave the uid's tasks uncapped; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--threads", "65537", "--", "/bin/true"}, exitRefused, "threads: --threads 65537 is above 65536, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--cpu", "0", "--", "/bin/true"}, exitRefused, "limits: --cpu 0 would leave the program's CPU time unbounded; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--cpu", "86401", "--", "/bin/true"}, exitRefused, "limits: --cpu 86401 is above 86400, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--cpu", "9999999999999999999", "--", "/bin/true"}, exitRefused, "limits: --cpu 9999999999999999999 is above 86400, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--memory", "68719476737", "--", "/bin/true"}, exitRefused, "limits: --memory 68719476737 is above 68719476736, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--files", "65537", "--", "/bin/true"}, exitRefused, "limits: --files 65537 is above 65536, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--read", "/nonexistent-agentrun-jail", "--", "/bin/true"}, exitRefused, "landlock: /nonexistent-agentrun-jail: no such file or directory; nothing ran"},
+		// The caller names itself: a jail that can't tell its caller is still there runs nothing.
+		{[]string{"exec", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, "--parent PID is required; nothing ran"},
+		{[]string{"exec", "--parent", "0", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, `--parent "0" is not a pid; nothing ran`},
+		{[]string{"exec", "--parent", "4194305", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, `--parent "4194305" is not a pid; nothing ran`},
+		{[]string{"exec", "--parent", "1", "--read", "/bin/true", "--", "/bin/true"}, exitRefused, "parent: its caller, pid 1, is not its parent (pid " + caller + "): gone, or never it; nothing ran"},
 		{[]string{"exec", "/bin/true"}, exitUsage, "usage: "},
 		{[]string{"bogus"}, exitUsage, "usage: "},
 	} {
@@ -626,7 +823,7 @@ func TestExecRefusesWhatItCannotConfine(t *testing.T) {
 		}
 	}
 	// A program the jail cannot read is not run.
-	cmd := exec.Command(bin, "exec", "--", "/bin/true")
+	cmd := exec.Command(bin, "exec", "--parent", caller, "--", "/bin/true")
 	if err := cmd.Run(); err == nil {
 		t.Error("/bin/true ran with no --read for it")
 	}
@@ -638,13 +835,35 @@ func TestPrivilegedJailRefusesRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	cmd := exec.Command(jailBinary(t), "exec", "--read", "/bin/true", "--", "/bin/true")
+	cmd := exec.Command(jailBinary(t), "exec", "--parent", caller, "--read", "/bin/true", "--", "/bin/true")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(stderr.String(), "user: refusing to run as uid 0; nothing ran") {
 		t.Errorf("as root: %v, %q", err, stderr.String())
+	}
+	// Ids the program could switch between, or group 0, as a caller that set them would start it (an exec makes the
+	// saved uid and gid the effective ones, so a real one is what differs).
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(jailBinary(t)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][4]string{
+		{"1001,1000,1000", "1000,1000,1000", "-", "user: uids 1001/1000/1000 (real/effective/saved) differ; nothing ran"},
+		{"1000,1000,1000", "1001,1000,1000", "-", "user: gids 1001/1000/1000 (real/effective/saved) differ; nothing ran"},
+		{"1000,1000,1000", "1000,1000,1000", "1000,0", "user: refusing to run in group 0; nothing ran"},
+	} {
+		cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "ids", c[0], c[1], c[2], jailBinary(t))
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(stderr.String(), c[3]) {
+			t.Errorf("uids %s gids %s groups %s: %v, %q; want %d, %q", c[0], c[1], c[2], err, stderr.String(), exitRefused, c[3])
+		}
 	}
 }
 

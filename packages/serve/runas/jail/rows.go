@@ -276,6 +276,11 @@ func escapeRows(t target) []row {
 		syscall.RawSyscall(sysno("mq_unlink"), uintptr(unsafe.Pointer(&name[0])), 0, 0)
 	}
 	add(try("POSIX message queue (mq_open)", e))
+	// The filter's argument guards: the parent-death signal stays set, and the personality stays the default.
+	_, _, e = syscall.RawSyscall6(syscall.SYS_PRCTL, 1, 0, 0, 0, 0, 0) // PR_SET_PDEATHSIG, none
+	add(try("clear the parent-death signal", e))
+	_, _, e = syscall.RawSyscall(syscall.SYS_PERSONALITY, 0x0040000, 0, 0) // ADDR_NO_RANDOMIZE
+	add(try("turn off address randomization", e))
 	target := []byte("/\x00")
 	fstype := []byte("tmpfs\x00")
 	_, _, e = syscall.RawSyscall6(syscall.SYS_MOUNT, uintptr(unsafe.Pointer(&fstype[0])), uintptr(unsafe.Pointer(&target[0])), uintptr(unsafe.Pointer(&fstype[0])), 0, 0, 0)

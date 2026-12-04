@@ -3,11 +3,12 @@
 // Command agentrun-jail starts a codemode script's host confined, on the runner, with no keys, no network and no way
 // to reach another process:
 //
-//	agentrun-jail exec [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] -- PROGRAM [ARGS...]
+//	agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] -- PROGRAM [ARGS...]
 //
-// On one locked thread it refuses uid 0, has the kernel kill it when its caller goes, drops every capability, caps the
-// uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, at least 1), starts a session of its own, marks every
-// descriptor above 2 close-on-exec, sets its limits (CPU time always: --cpu, 900 s by default, at least 1), sets
+// On one locked thread it refuses uid 0 and mixed ids, has the kernel kill it when its caller goes (--parent, the
+// caller's own pid: if that is no longer its parent, the caller is gone and nothing runs), drops every capability, caps
+// the uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, 1 to 65536), starts a session of its own, marks
+// every descriptor above 2 close-on-exec, sets its limits (CPU time always: --cpu, 900 s by default, 1 to 86400), sets
 // no_new_privs, confines the file system with Landlock (read and execute beneath the --read paths, nothing else), loads
 // a seccomp filter (filter.go), and then execs PROGRAM with an empty environment. It refuses, in words and with exit
 // 126, when any layer fails: nothing runs half-confined. What stays reachable: a path's metadata (stat: names, sizes
@@ -48,9 +49,11 @@ const (
 	defaultThreads = 64
 	// CPU seconds, a backstop: the caller's own deadline ends a script first (the runner's is 600 s of wall clock).
 	defaultCPU = 900
+	// The kernel's largest pid (PID_MAX_LIMIT).
+	maxPid = 1 << 22
 )
 
-const usageLine = "usage: agentrun-jail exec [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N]" +
+const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N]" +
 	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]"
 
 // Every layer is per thread until the exec: everything runs on the main thread.
@@ -116,6 +119,15 @@ func cmdExec(args []string, stderr io.Writer) int {
 			p.reads = append(p.reads, value)
 			continue
 		}
+		if flag == "--parent" {
+			n, err := number(flag, value)
+			if err != nil || n == 0 || n > maxPid {
+				say(stderr, "--parent %q is not a pid; nothing ran", value)
+				return exitRefused
+			}
+			p.parent = int(n)
+			continue
+		}
 		var target *uint64
 		switch flag {
 		case "--cpu":
@@ -138,6 +150,11 @@ func cmdExec(args []string, stderr io.Writer) int {
 	}
 	if len(args) == 0 {
 		return usage(stderr)
+	}
+	if p.parent == 0 {
+		// The jail can't read its caller off itself: one gone before the jail starts has left it a reaper's child.
+		say(stderr, "--parent PID is required; nothing ran")
+		return exitRefused
 	}
 	program := args[0]
 	if !filepath.IsAbs(program) {
@@ -172,7 +189,7 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		switch flag {
 		case "--victim":
 			n, err := number(flag, value)
-			if err != nil || n > 1<<22 {
+			if err != nil || n > maxPid {
 				say(stderr, "--victim %q is not a pid", value)
 				return exitUsage
 			}
@@ -204,7 +221,8 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		say(stderr, "probe: %v", err)
 		return 1
 	}
-	layers, err := confine(policy{reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
+	// It runs no script: its caller is its parent as it starts.
+	layers, err := confine(policy{parent: os.Getppid(), reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
 	said, _ := json.Marshal(layers)
 	if err != nil {
 		return printReport(stdout, report{Arch: native.name, Layers: layers})

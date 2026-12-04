@@ -14,14 +14,25 @@ import (
 	"unsafe"
 )
 
-// policy is what the caller gives the jail for one child: the paths its program may read and run, and its limits.
+// policy is what the caller gives the jail for one child: who the caller is, the paths its program may read and run,
+// and its limits.
 type policy struct {
+	parent  int // the caller's pid (--parent): the jail runs its program only while that process is its parent
 	reads   []string
 	cpu     uint64 // RLIMIT_CPU in seconds, soft and hard alike: the kernel kills at it (the caller's deadline comes first)
 	memory  uint64 // RLIMIT_AS in bytes
 	files   uint64 // RLIMIT_NOFILE
 	threads uint64 // RLIMIT_NPROC's headroom over the tasks the uid runs when the jail starts
 }
+
+// The most each limit may be: a limit far above any script's need is no limit (and RLIMIT_CPU's seconds overflow the
+// kernel's timer arithmetic long before 2^64).
+const (
+	maxCPU     = 86400
+	maxMemory  = 64 << 30
+	maxFiles   = 1 << 16
+	maxThreads = 1 << 16
+)
 
 // layer is one step of the confinement as it went: its name, whether it holds, and what it set or why it failed.
 type layer struct {
@@ -49,7 +60,7 @@ func confine(p policy) ([]layer, error) {
 		run  func() (string, error)
 	}{
 		{"user", refuseRoot},
-		{"parent", dieWithCaller},
+		{"parent", func() (string, error) { return dieWithCaller(p.parent) }},
 		// First: CAP_SYS_RESOURCE or CAP_SYS_ADMIN would exempt the count below from RLIMIT_NPROC.
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
@@ -68,32 +79,69 @@ func confine(p policy) ([]layer, error) {
 	return done, nil
 }
 
-// refuseRoot: RLIMIT_NPROC does not hold for uid 0, and root owns the files the rest keep out of reach.
+// refuseRoot runs the program only as one plain uid and gid, neither root's: RLIMIT_NPROC does not hold for uid 0, root
+// owns the files the rest keep out of reach, and a real or saved id other than the effective one is one the program
+// could switch to (setresuid is not filtered), which resets the parent-death signal.
 func refuseRoot() (string, error) {
-	if os.Getuid() == 0 || os.Geteuid() == 0 {
-		return "", errors.New("refusing to run as uid 0")
+	var u, g [3]uint32
+	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRESUID, uintptr(unsafe.Pointer(&u[0])), uintptr(unsafe.Pointer(&u[1])), uintptr(unsafe.Pointer(&u[2]))); e != 0 {
+		return "", fmt.Errorf("getresuid: %w", e)
 	}
-	return "uid " + strconv.Itoa(os.Getuid()), nil
+	if _, _, e := syscall.RawSyscall(syscall.SYS_GETRESGID, uintptr(unsafe.Pointer(&g[0])), uintptr(unsafe.Pointer(&g[1])), uintptr(unsafe.Pointer(&g[2]))); e != 0 {
+		return "", fmt.Errorf("getresgid: %w", e)
+	}
+	groups, err := syscall.Getgroups()
+	if err != nil {
+		return "", fmt.Errorf("getgroups: %w", err)
+	}
+	if err := idsRefused([3]int{int(u[0]), int(u[1]), int(u[2])}, [3]int{int(g[0]), int(g[1]), int(g[2])}, groups); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("uid %d, gid %d", u[0], g[0]), nil
 }
 
-// caller is the process that started the jail, as it was when the jail started.
-var caller = os.Getppid()
+// idsRefused is why the jail won't run as real, effective and saved `uids` and `gids` with supplementary `groups`.
+func idsRefused(uids, gids [3]int, groups []int) error {
+	for _, id := range uids {
+		if id == 0 {
+			return errors.New("refusing to run as uid 0")
+		}
+	}
+	if uids[0] != uids[1] || uids[1] != uids[2] {
+		return fmt.Errorf("uids %d/%d/%d (real/effective/saved) differ", uids[0], uids[1], uids[2])
+	}
+	for _, id := range gids {
+		if id == 0 {
+			return errors.New("refusing to run as gid 0")
+		}
+	}
+	if gids[0] != gids[1] || gids[1] != gids[2] {
+		return fmt.Errorf("gids %d/%d/%d (real/effective/saved) differ", gids[0], gids[1], gids[2])
+	}
+	for _, id := range groups {
+		if id == 0 {
+			return errors.New("refusing to run in group 0")
+		}
+	}
+	return nil
+}
 
 // dieWithCaller has the kernel SIGKILL the program when its caller goes, so a script that never ends on its own
 // doesn't outlive the run that started it: the parent-death signal, which the exec keeps (the program is no setuid
-// binary, and no_new_privs makes none one), and which the filter keeps it from clearing. The kernel sends it when the
-// caller's thread that started the jail ends: the run's process starts it from its main thread. A program past its
-// engine can still drop it, by an exec from another thread (the kernel starts every thread without it); the CPU limit
-// (setLimits) then ends one that loops, and the caller's group kill one that doesn't. A caller already gone gets
-// nothing run.
-func dieWithCaller() (string, error) {
+// binary, and no_new_privs makes none one), and which the filter keeps it from clearing. Set first, then checked: the
+// caller names itself (--parent), and a jail whose parent is not that pid (the caller went before the signal was set,
+// and the jail is a reaper's now) runs nothing. The kernel sends the signal when the caller's thread that started the
+// jail ends, so a caller starts it from its main thread, never from a worker thread that may end first. A program past
+// its engine can still drop it, by an exec from another thread (the kernel starts every thread without it); the CPU
+// limit (setLimits) then ends one that loops, and the caller's group kill one that doesn't.
+func dieWithCaller(parent int) (string, error) {
 	if err := prctl(1, uintptr(syscall.SIGKILL), 0, 0, 0); err != nil { // PR_SET_PDEATHSIG
 		return "", err
 	}
-	if now := os.Getppid(); now != caller {
-		return "", fmt.Errorf("its caller, pid %d, has gone (now pid %d)", caller, now)
+	if now := os.Getppid(); now != parent {
+		return "", fmt.Errorf("its caller, pid %d, is not its parent (pid %d): gone, or never it", parent, now)
 	}
-	return "SIGKILL when pid " + strconv.Itoa(caller) + " goes", nil
+	return "SIGKILL when pid " + strconv.Itoa(parent) + " goes", nil
 }
 
 // capThreads sets RLIMIT_NPROC to the tasks the kernel counts against this uid now plus `headroom`. The kernel counts
@@ -105,6 +153,9 @@ func capThreads(headroom uint64) (string, error) {
 	if headroom == 0 {
 		// No caller turns a layer off: a script runs with every layer or not at all.
 		return "", errors.New("--threads 0 would leave the uid's tasks uncapped")
+	}
+	if headroom > maxThreads {
+		return "", fmt.Errorf("--threads %d is above %d, the most the jail allows", headroom, maxThreads)
 	}
 	n, err := kernelTasks()
 	if err != nil {
@@ -270,6 +321,14 @@ func setLimits(p policy) (string, error) {
 	// Always a CPU limit: the end of a program that dropped its parent-death signal (dieWithCaller) and loops.
 	if p.cpu == 0 {
 		return "", errors.New("--cpu 0 would leave the program's CPU time unbounded")
+	}
+	for _, c := range []struct {
+		flag       string
+		value, max uint64
+	}{{"--cpu", p.cpu, maxCPU}, {"--memory", p.memory, maxMemory}, {"--files", p.files, maxFiles}} {
+		if c.value > c.max {
+			return "", fmt.Errorf("%s %d is above %d, the most the jail allows", c.flag, c.value, c.max)
+		}
 	}
 	limits = append(limits, lim{"CPU", syscall.RLIMIT_CPU, p.cpu})
 	var said []string
