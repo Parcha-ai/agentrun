@@ -19,7 +19,8 @@ export function cutSnippet(s: string, n: number): string {
 /** The most passages one snippet is cut into for a "best" pick. */
 export const SNIPPET_PASSAGES_MAX = 24;
 /** `snippet` as passages of at most `size` characters, in order: its sentences and lines packed together, a sentence
- *  longer than `size` cut on a word. Its excerpts (Parallel and Exa join theirs with " … ") stay apart: two packed into
+ *  longer than `size` cut on a word. A passage is never part of a character: one of two code units is a passage
+ *  of its own where `size` is 1. Its excerpts (Parallel and Exa join theirs with " … ") stay apart: two packed into
  *  one passage are joined with " … " again, never run together. At most SNIPPET_PASSAGES_MAX (the rest dropped). */
 export function passagesOfSnippet(snippet: string, size: number): string[] {
   const pieces = snippet.split(/\s…\s/).flatMap((excerpt, e) =>
@@ -32,7 +33,10 @@ export function passagesOfSnippet(snippet: string, size: number): string[] {
         const out: string[] = [];
         let rest = one;
         while (rest.length > size) {
-          const head = cutSnippet(rest, size).replace(/…$/, "");
+          // A cut can hold nothing (size 1 on a character of two code units); the passage is then that one character,
+          // so every pass takes at least one.
+          const cut = cutSnippet(rest, size).replace(/…$/, "");
+          const head = cut || rest.slice(0, (rest.codePointAt(0) ?? 0) > 0xffff ? 2 : 1);
           out.push(head);
           rest = rest.slice(head.length).trimStart();
         }
