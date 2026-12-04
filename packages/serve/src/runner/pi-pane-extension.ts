@@ -251,6 +251,24 @@ function treeLines(roots: SessionTreeNode[], onBranch: ReadonlySet<string>): { l
   return out;
 }
 
+/** `lines` as options a pick can tell apart. pi's select answers with the option's text, so a line that repeats an
+ *  earlier one (the same prompt twice in /tree, two sessions alike in /resume) gets its count among its twins after it,
+ *  " (2)", " (3)", or a higher one where that text is taken already. Each option's index is its line's. */
+export function distinctOptions(lines: readonly string[]): string[] {
+  const taken = new Set(lines);
+  const seen = new Map<string, number>();
+  return lines.map((line) => {
+    const count = (seen.get(line) ?? 0) + 1;
+    seen.set(line, count);
+    if (count === 1) return line;
+    let n = count;
+    while (taken.has(`${line} (${n})`)) n += 1;
+    const option = `${line} (${n})`;
+    taken.add(option);
+    return option;
+  });
+}
+
 /** Whether `file` is a session file of this pane's: a regular file (not a link) ending in .jsonl whose real path is in
  *  `dir`'s real path, links resolved. pi opens any path it is told to switch to as the runner's user; only the pane's
  *  own sessions are ever its to open. */
@@ -335,7 +353,7 @@ export default function piPane(pi: ExtensionAPI): void {
       const dir = ctx.sessionManager.getSessionDir();
       const sessions = (await SessionManager.listAll(dir)).filter((info) => ownSessionFile(info.path, dir)).sort((a, b) => b.modified.getTime() - a.modified.getTime());
       if (!sessions.some((info) => info.path !== here)) return void ctx.ui.notify("This pane has no other session.", "info");
-      const lines = sessions.map((info) => `${info.path === here ? CURRENT : NOT_CURRENT}${sessionLine(info)}`);
+      const lines = distinctOptions(sessions.map((info) => `${info.path === here ? CURRENT : NOT_CURRENT}${sessionLine(info)}`));
       const picked = await ctx.ui.select("Resume a session", lines);
       const at = picked === undefined ? -1 : lines.indexOf(picked);
       if (at >= 0 && sessions[at]!.path !== here) await ctx.switchSession(sessions[at]!.path);
@@ -347,9 +365,10 @@ export default function piPane(pi: ExtensionAPI): void {
       const onBranch = new Set(ctx.sessionManager.getBranch().map((entry) => entry.id));
       const lines = treeLines(ctx.sessionManager.getTree(), onBranch);
       if (lines.length === 0) return void ctx.ui.notify("This session has no message yet.", "info");
-      const picked = await ctx.ui.select("Go back to a message", lines.map((one) => one.line));
-      const found = lines.find((one) => one.line === picked);
-      if (found) await ctx.navigateTree(found.id);
+      const options = distinctOptions(lines.map((one) => one.line));
+      const picked = await ctx.ui.select("Go back to a message", options);
+      const at = picked === undefined ? -1 : options.indexOf(picked);
+      if (at >= 0) await ctx.navigateTree(lines[at]!.id);
     },
   });
 }

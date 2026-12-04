@@ -15,7 +15,7 @@ import { WebSocketServer } from "ws";
 import { runLocal } from "../lib/cli.mjs";
 import { paneUp } from "../lib/pane.mjs";
 import { PI, piPane } from "../lib/pi.mjs";
-import { applyAssistantEvent, commandFor, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
+import { applyAssistantEvent, commandFor, DIALOG_CLOSED, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
 import { checkout, paneOf, projectServer as projectServerOf } from "./pane-support.mjs";
 
@@ -23,8 +23,10 @@ const TOKEN = "pi-test-token-0123456789";
 const PI_CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
 /** AgentRun's own extension of a pane's pi (serve's runner/pi-pane-extension.ts), in the server's dist. */
 const PANE_EXTENSION = join(dirname(fileURLToPath(import.meta.resolve("@parcha/agentrun-serve"))), "runner", "pi-pane-extension.js");
+/** The runner's front of a pane's pi (serve's runner/pi-attach.ts), in the server's dist. */
+const PI_ATTACH = join(dirname(fileURLToPath(import.meta.resolve("@parcha/agentrun-serve"))), "runner", "pi-attach.js");
 
-test("the TUI's pi modules are its own dependencies, at the version the server's runners run, and its session-switch key is the pane extension's", async () => {
+test("the TUI's pi modules are its own dependencies, at the version the server's runners run, its session-switch key is the pane extension's, and its dialog-closed line the front's", async () => {
   const { readFileSync } = await import("node:fs");
   const own = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies;
   const serve = JSON.parse(readFileSync(new URL("../../serve/package.json", import.meta.url), "utf8")).dependencies;
@@ -33,6 +35,7 @@ test("the TUI's pi modules are its own dependencies, at the version the server's
   assert.equal(own["@earendil-works/pi-tui"], pi.dependencies["@earendil-works/pi-tui"], "the pi-tui that pi draws with");
   const { pathToFileURL } = await import("node:url");
   assert.equal(SESSION_STATUS, (await import(pathToFileURL(PANE_EXTENSION).href)).SESSION_STATUS);
+  assert.equal(DIALOG_CLOSED, (await import(pathToFileURL(PI_ATTACH).href)).DIALOG_CLOSED);
 });
 
 async function until(check, what, ms = 30_000) {
@@ -358,6 +361,37 @@ test("a dialog the session sends again at an attach, while the screen is read an
   assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), [], "the lost read's dialog is not shown from it");
 });
 
+test("a dialog another TUI answered is closed here: shown, held through a read, or shown through a session switch's read", () => {
+  const sent = [];
+  const answered = [];
+  const screen = new PiScreen({ terminal: terminal(), send: async (command) => (sent.push(command), {}), raw: (line) => answered.push(line), quit: () => undefined, runId: "run-1" });
+  const read = () => sent.filter((command) => command.type === "get_messages").at(-1);
+  screen.attached();
+  screen.line({ type: "response", id: read().id, command: "get_messages", success: true, data: { messages: [] } });
+  // Shown, then answered elsewhere: off the screen, the editor back, and nothing answered from here.
+  screen.line({ type: "extension_ui_request", id: "pick-1", method: "select", title: "Resume a session", options: ["  first", "* second"] });
+  screen.line({ type: "extension_ui_request", id: "ask-1", method: "confirm", title: "Sure?" });
+  assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), ["pick-1", "ask-1"]);
+  screen.line({ type: DIALOG_CLOSED, id: "pick-1" });
+  assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), ["ask-1"], "the one closed elsewhere goes, the other stays");
+  // A session switch reads the session anew and keeps what is shown: one closed during that read goes too.
+  screen.line({ type: "extension_ui_request", method: "setStatus", id: "s-1", statusKey: SESSION_STATUS, statusText: "x" });
+  assert.ok(screen.syncing, "the switch reads the session anew");
+  screen.line({ type: DIALOG_CLOSED, id: "ask-1" });
+  assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), [], "closed while the switch's read is out");
+  screen.line({ type: "response", id: read().id, command: "get_messages", success: true, data: { messages: [] } });
+  // Held through an attach's read, then closed elsewhere before it is answered: never shown.
+  screen.attached();
+  screen.line({ type: "extension_ui_request", id: "pick-2", method: "select", title: "Resume a session", options: ["  first"] });
+  screen.line({ type: DIALOG_CLOSED, id: "pick-2" });
+  screen.line({ type: "response", id: read().id, command: "get_messages", success: true, data: { messages: [] } });
+  assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), [], "a held dialog closed elsewhere is not shown");
+  assert.deepEqual(answered, [], "nothing is answered for a dialog closed elsewhere");
+  // A line for a dialog this TUI never had changes nothing.
+  screen.line({ type: DIALOG_CLOSED, id: "never" });
+  assert.equal(screen.editorBox.children.at(-1), screen.editor, "the editor is in its place");
+});
+
 test("agentrun pi: the TUI on a pi session over the attach route; a turn, a tool call, a person's command, a dialog, Esc; a dropped connection attached again; leaving leaves the session to the next TUI, drawn whole", { timeout: 120_000 }, async (t) => {
   t.gw = await gateway(t);
   const { dir } = scratch("pi-tui");
@@ -656,4 +690,30 @@ test("agentrun pi outside a GitHub checkout, on a server with no agent pi: says 
   const words = String(named.said ?? "") + String(named.error?.message ?? "");
   assert.match(words, /not_found: no agent named/);
   assert.doesNotMatch(words, /GitHub/);
+});
+
+test("agentrun pi: a leave while the session's WebSocket is still opening closes it, so nothing attaches after and no open handle is left", { timeout: 30_000 }, async (t) => {
+  // A server that takes the upgrade's request and holds it unanswered: the TUI's WebSocket stays opening.
+  const held = [];
+  const server = createServer((_req, res) => res.writeHead(426).end());
+  server.on("upgrade", (_req, socket) => void held.push(socket));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of held) socket.destroy();
+    server.close();
+  });
+  // The TUI's own socket among the handles that keep this process alive, found by its ports (the server's side of it is
+  // the held socket). An opening WebSocket nobody closes holds the process on it; Node's WebSocket lets it go once it is
+  // closed (its server never told).
+  const port = server.address().port;
+  const tuiSocket = () => process._getActiveHandles().find((handle) => handle.remotePort === port && handle.localPort === held[0]?.remotePort);
+  const { term, result, ended } = tui(t, { url: `ws://127.0.0.1:${port}/v2/runs/run-7/attach/pi` });
+  await until(() => held.length === 1, "the TUI's WebSocket, opening");
+  assert.ok(tuiSocket(), "the TUI's socket, open while its WebSocket opens");
+  // The run ends while it opens: the TUI leaves, and the opening WebSocket is closed, not left to open with nobody on it.
+  ended("cancelled");
+  assert.deepEqual(await result, { ended: "cancelled" });
+  await until(() => !tuiSocket(), "the TUI's socket let go", 5_000);
+  assert.equal(held.length, 1, "no second WebSocket was opened after the leave");
+  assert.doesNotMatch(term.text(), /attached/i, "nothing attached");
 });
