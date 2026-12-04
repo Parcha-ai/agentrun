@@ -51,8 +51,16 @@ const factsOf = (bytes: Uint8Array): Facts | undefined => {
 export function diskRecordings(disk: () => ArchilDisk, agentId: string, runId: string, tell?: ProviderTell): RecordingsKeep {
   let opened: ReturnType<typeof archilWorkspace> | undefined;
   const workspace = () => (opened ??= archilWorkspace(disk(), recordingsKey(agentId, runId), { tell: tell ?? { runId, log: stderrLog } }));
+  // The files there as this keep knows them, by name: its last listing, and each kept since. One keep serves every recording
+  // of a claim, so a recording's cap counts the others' files as they leave this machine.
+  const there = new Map<string, number>();
   return {
-    listed: async () => (await listedOn(workspace())).map(({ name, size }) => ({ name, bytes: size })),
+    listed: async () => {
+      const files = (await listedOn(workspace())).map(({ name, size }) => ({ name, bytes: size }));
+      for (const { name, bytes } of files) there.set(name, bytes);
+      return files;
+    },
+    bytes: () => [...there.values()].reduce((sum, bytes) => sum + bytes, 0),
     keep: async (name, path) => {
       const facts: Facts = { v: 1, ...(await recordingFacts(path)) };
       const { size } = await stat(path);
@@ -64,6 +72,8 @@ export function diskRecordings(disk: () => ArchilDisk, agentId: string, runId: s
       const wrote = await store.put(factsName(name), Buffer.from(JSON.stringify(facts)));
       if (!wrote.ok) throw new WorkspaceError("UNAVAILABLE", `recordings/${name}'s facts were not put on the run's disk: ${wrote.error.message}`);
       await unlink(path);
+      // Counted there once it is no longer counted here.
+      there.set(name, size);
     },
   };
 }
@@ -128,7 +138,17 @@ export function recordingsOnBoth(local: Workspace | null, disk: Workspace | null
   const one = onlyRecordings(local);
   const where = async (path: string): Promise<Reads> => ((await one.stat(path).catch(() => undefined)) ? one : two);
   return readOnlyWorkspace({
-    read: async (path, range) => (await where(path)).read(path, range),
+    // A file this machine's runner puts on the disk leaves here once it is there: one gone between the look and the read
+    // (or between two reads of one stream) is read from the disk, where it is by then.
+    read: async (path, range) => {
+      if ((await where(path)) === two) return two.read(path, range);
+      try {
+        return await one.read(path, range);
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === "NOT_FOUND") return two.read(path, range);
+        throw error;
+      }
+    },
     stat: async (path) => (await where(path)).stat(path),
     list: async (dir) => {
       const [here, there] = await Promise.all([one.list(dir).catch(() => []), two.list(dir)]);

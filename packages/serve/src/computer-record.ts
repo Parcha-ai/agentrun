@@ -95,12 +95,14 @@ export function sessionRecordings(view: Pick<LiveViewHost, "watch">, record: ((i
   };
 }
 
-/** Where a run's finished files go besides this machine (recordings-disk.ts diskRecordings, in Mode 2): `listed`, the
- *  files already there, by name (`<computer>.mp4`) and bytes; `keep`, file `name`, finished at `path` on this machine,
- *  put there with its facts and then removed here. */
+/** Where a run's finished files go besides this machine (recordings-disk.ts diskRecordings, in Mode 2), one for every
+ *  recording of a claim: `listed`, the files already there, by name (`<computer>.mp4`) and bytes; `keep`, file `name`,
+ *  finished at `path` on this machine, put there with its facts and then removed here; `bytes`, the bytes there as this
+ *  keep knows them (its last listing and every file kept since, by any of the claim's recordings), read at each cap check. */
 export interface RecordingsKeep {
   listed(): Promise<readonly { readonly name: string; readonly bytes: number }[]>;
   keep(name: string, path: string): Promise<void>;
+  bytes(): number;
 }
 
 export type RecordInput = {
@@ -194,8 +196,6 @@ export function startRecording(input: RecordInput): Recording {
   let written = 0;
   let dropped = 0;
   let thinned = 0;
-  /** The bytes of the run's files kept off this machine (input.keep), as last listed, with this recording's since. */
-  let keptBytes = 0;
   /** The files being put off this machine (kept() waits on them). */
   const keeps: Promise<void>[] = [];
   /** Watches ended in a row with no frame between. */
@@ -229,7 +229,8 @@ export function startRecording(input: RecordInput): Recording {
   /** The bytes of every video in the run's folder: the byte cap is the run's, so it counts a park's earlier files and the
    *  files of the run's other recordings (a browser's sessions, each its own, can record at once). */
   const runBytes = async (listed?: readonly string[]): Promise<number> => {
-    let total = keptBytes;
+    // The run's files already off this machine (input.keep): the claim's other recordings' too, as they are kept.
+    let total = input.keep?.bytes() ?? 0;
     for (const one of (listed ?? (await readdir(input.folder).catch(() => []))).filter((name) => name.endsWith(".mp4"))) total += await stat(join(input.folder, one)).then((file) => file.size, () => 0);
     return total;
   };
@@ -245,15 +246,17 @@ export function startRecording(input: RecordInput): Recording {
       const taken = new Set(listed);
       if (input.keep) {
         // The run's files already off this machine (a park's on another runner, this run's other recordings' kept ones):
-        // their names are taken, so a file never replaces one there, and their bytes count toward the cap.
-        const there = await input.keep.listed().catch((error: unknown) => {
-          log(`the run's kept recordings could not be listed (their names and bytes are not counted): ${(error as Error)?.message ?? error}`);
+        // their names are taken, so a file never replaces one there, and their bytes count toward the cap. Names that
+        // can't be read can't be checked: the recording stops rather than risk putting a file over one there.
+        let there: Awaited<ReturnType<RecordingsKeep["listed"]>>;
+        try {
+          there = await input.keep.listed();
+        } catch (error) {
+          log(`the run's kept recordings could not be listed: ${(error as Error)?.message ?? error}`);
+          void finish("the run's disk did not answer, so the names already saved there could not be checked");
           return undefined;
-        });
-        if (there) {
-          for (const one of there) taken.add(one.name);
-          keptBytes = there.reduce((sum, one) => sum + one.bytes, 0);
         }
+        for (const one of there) taken.add(one.name);
       }
       bytes = await runBytes(listed);
       let n = 1;
@@ -310,7 +313,6 @@ export function startRecording(input: RecordInput): Recording {
       if (size === 0) return;
       try {
         await keep.keep(basename(kept.path), kept.path);
-        keptBytes += size;
       } catch (error) {
         const why = (error as Error)?.message ?? String(error);
         log(`${kept.name} was not put on the run's disk: ${why}`);

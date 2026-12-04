@@ -2098,6 +2098,8 @@ export async function computerForClaim(
         endHold();
         await keeps.computer.close();
         await meter?.stopAll();
+        // Its recordings' files on the run's disk before the claim lets its disk go, as the release waits for them.
+        await Promise.all(recordings.map((one) => one.kept()));
       })();
       await released;
       // Its delete, its interval's end and its mount credential's remove, where no claim takes it back.
@@ -2135,6 +2137,8 @@ export async function computerForClaim(
         await Promise.resolve(view?.close({ parked: cause, until: localUntil })).catch(() => undefined);
         endHold();
         await keeps.computer.close();
+        // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
+        await Promise.all(recordings.map((one) => one.kept()));
       })();
       await released;
       // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock

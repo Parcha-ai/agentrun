@@ -11,6 +11,7 @@ import { diskRecordings, KEPT_READ_MS, keptRecordingsOn, keptRecordingsReader, r
 import { recordingsOf, recordingsWorkspace } from "../dist/run-recordings.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
 import { readOnlyWorkspace, recordingsKey } from "../dist/workspace/index.js";
+import { WorkspaceError } from "../dist/workspace/workspace.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
 const dirs = [];
@@ -89,6 +90,11 @@ test("keep puts the finished file and its facts on the run's disk, then removes 
   assert.equal(existsSync(join(folder, "c1.mp4")), false, "removed from this machine");
   assert.equal(existsSync(join(folder, "c1-2.mp4")), false);
   assert.deepEqual((await kept.listed()).sort((a, b) => a.name.localeCompare(b.name)), [{ name: "c1-2.mp4", bytes: big.length }, { name: "c1.mp4", bytes: video.length }], "the videos, not their facts");
+  assert.equal(kept.bytes(), big.length + video.length, "the bytes there, for the cap");
+  const another = diskRecordings(() => disk, AGENT, RUN);
+  assert.equal(another.bytes(), 0, "a keep that has neither listed nor kept knows of none");
+  await another.listed();
+  assert.equal(another.bytes(), big.length + video.length);
 });
 
 test("a file that can't be put on the disk stays here, and keep says why", async () => {
@@ -188,4 +194,17 @@ test("the disk is asked for at the first call, never when the keep is made: a ru
   assert.equal(asked, 0);
   await assert.rejects(kept.listed(), /its runner's/);
   assert.equal(asked, 1);
+});
+
+test("a file this machine's runner moves to the disk between the look and the read is read from the disk", async () => {
+  const disk = new FakeArchilDisk();
+  disk.files.set(`${KEY}/c1.mp4`, Buffer.from("disk-c1"));
+  const moved = readOnlyWorkspace({
+    stat: async () => ({ kind: "file", size: 7, mtimeMs: 0 }),
+    list: async () => [{ name: "c1.mp4", kind: "file", size: 7, mtimeMs: 0 }],
+    read: async (path) => { throw new WorkspaceError("NOT_FOUND", "not there", { path }); },
+    grep: async () => ({ matches: [] }),
+  });
+  const both = recordingsOnBoth(moved, readOnlyWorkspace(archilWorkspace(disk, KEY)));
+  assert.equal(Buffer.from(await both.read("c1.mp4")).toString(), "disk-c1");
 });

@@ -331,7 +331,11 @@ function disk(there = {}) {
     there: new Map(Object.entries(there)),
     kept,
     fails: undefined,
-    listed: async () => [...one.there].map(([name, bytes]) => ({ name, bytes })),
+    listed: async () => {
+      if (one.listFails) throw new Error(one.listFails);
+      return [...one.there].map(([name, bytes]) => ({ name, bytes }));
+    },
+    bytes: () => [...one.there.values()].reduce((sum, bytes) => sum + bytes, 0),
     keep: async (name, path) => {
       if (one.fails) throw new Error(one.fails);
       const bytes = readFileSync(path);
@@ -420,7 +424,7 @@ test("Mode 2: the stop does not wait for the upload, so the computer goes at onc
   const dir = scratch();
   let land;
   const landed = new Promise((resolve) => (land = resolve));
-  const runDisk = { listed: async () => [], keep: async () => landed };
+  const runDisk = { listed: async () => [], keep: async () => landed, bytes: () => 0 };
   const { tv, recorder } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk });
   await until(() => tv.watches.length === 1, "the recorder's watch");
   tv.show(frame("jpeg", [1]));
@@ -432,4 +436,34 @@ test("Mode 2: the stop does not wait for the upload, so the computer goes at onc
   assert.equal(settled, false, "kept() waits for the upload");
   land();
   await kept;
+});
+
+test("Mode 2: names on the run's disk that can't be read stop the recording, so no file is put over one there", async () => {
+  const dir = scratch();
+  const argsAt = join(dir, "args.json");
+  const runDisk = disk({ "c1.mp4": 100 });
+  runDisk.listFails = "the disk answered 503";
+  const { tv, recorder, lines, logged } = recording({ ffmpeg: program(dir, COPY(argsAt)), keep: runDisk });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().ended, "the end");
+  assert.deepEqual(lines, ["The recording of the desktop stopped: the run's disk did not answer, so the names already saved there could not be checked."]);
+  assert.ok(logged.includes("the run's kept recordings could not be listed: the disk answered 503"));
+  assert.equal(existsSync(argsAt), false, "no ffmpeg started");
+  await recorder.kept();
+  assert.deepEqual(runDisk.kept, []);
+});
+
+test("Mode 2: the cap counts the files the claim's other recordings keep while this one records (a browser's sessions at once)", async () => {
+  const dir = scratch();
+  const runDisk = disk();
+  const { tv, recorder, lines } = recording({ ffmpeg: program(dir, COPY(join(dir, "args.json"))), keep: runDisk, limits: { maxBytes: 4_096, checkMs: 50 } });
+  await until(() => tv.watches.length === 1, "the recorder's watch");
+  tv.show(frame("jpeg", [1]));
+  await until(() => recorder.facts().files.length === 1, "the file");
+  // Another session's recording, on the same keep, puts its file on the disk and removes it from this machine.
+  runDisk.there.set("other-session.mp4", 5_000);
+  await until(() => recorder.facts().ended, "the cap");
+  assert.equal(lines.at(-1), "The recording of the desktop stopped: it reached its cap of 4096 bytes. recordings/c1.mp4 keeps what was recorded until then.");
+  await recorder.kept();
 });
