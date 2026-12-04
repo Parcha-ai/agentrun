@@ -1,7 +1,8 @@
 // The machine host: what a vendor writes to put computers on its machines. A host has eleven members: its descriptor
 // and its facts, five calls about its own machines (create, get, list, delete, exec), and four optional hooks (upload,
 // errorCode, extend, check). An exec host whose exec output is slow may also have download, a file's way out. A host
-// whose machines dial the server (facts.connect "dial") has no exec, no upload and no download.
+// whose machines dial the server (facts.connect "dial") has no exec, no upload and no download. A host whose machines
+// park by pause (facts.parks) has pause and resume too: a run's park pauses its computer, and attach resumes it.
 // HostedProvider (./hosted/provider.ts) owns everything else a ComputerProvider does: the spec's check, the daemon's
 // upload, install and start, the stdio bridge, the read-back and the probe, labels (packed where the host declares it),
 // list and attach, the deadline and extend, the wait after a delete, the sweep of a lost create, the Archil mount, and
@@ -143,6 +144,14 @@ export interface MachineHost {
 	 */
 	check?(spec: Partial<ComputerSpec>): Refusal[];
 	/**
+	 * With facts.parks "pause": parks a running machine with its memory, so its processes are there at resume. The
+	 * vendor's attached connections close (the stdio bridge with them), and get reads it stopped until resume. A machine
+	 * not running throws in the vendor's words.
+	 */
+	pause?(id: string, ctx: HostCall): Promise<void>;
+	/** With facts.parks "pause": runs a paused machine again, its processes as they were; one running already is ok. */
+	resume?(id: string, ctx: HostCall): Promise<void>;
+	/**
 	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
 	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
 	 * Optional: a host without it installs the daemon in every machine.
@@ -261,6 +270,8 @@ export interface Machine {
 	 * janitor still ends it; gone: being deleted, ended, or failed (why says how).
 	 */
 	state: "starting" | "running" | "stopped" | "gone";
+	/** With facts.parks "pause": a stopped machine that is paused (its memory and processes kept), which resume runs again. */
+	parked?: true;
 	/** With facts.lifetime "vendor": when the vendor's timer ends it. */
 	endsAt?: Date;
 	/**
@@ -349,4 +360,10 @@ export interface HostFacts {
 	 * exec.
 	 */
 	connect?: "dial";
+	/**
+	 * pause: the host's machines park by pause, which keeps their memory and processes, and come back by resume. One
+	 * stopped otherwise (by its vendor) never comes back: attach answers it gone. The host has pause and resume. Absent:
+	 * none.
+	 */
+	parks?: "pause";
 }

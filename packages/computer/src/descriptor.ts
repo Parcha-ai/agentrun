@@ -31,6 +31,11 @@ export interface DescriptorSetting {
 	readonly option: string;
 	/** The value when the server's settings name none. */
 	readonly default?: string;
+	/**
+	 * true: it has no default, and the provider can't be made without it, so a server that names none has the provider
+	 * not set up, as with a required key it has not saved (Archil's region).
+	 */
+	readonly required?: true;
 }
 
 /**
@@ -261,6 +266,7 @@ export function descriptorProblems(value: unknown): string[] {
 	named(d.settings, "settings");
 	if (Array.isArray(d.keys) && d.keys.some((key) => typeof key?.required !== "boolean")) problems.push("each key says whether it is required");
 	if (Array.isArray(d.keys) && d.keys.some((key) => key?.picked !== undefined && typeof key.picked !== "boolean")) problems.push("a key's picked is true or false");
+	if (Array.isArray(d.settings) && d.settings.some((setting) => setting?.required !== undefined && (setting.required !== true || setting.default !== undefined))) problems.push("a setting's required is true, on a setting with no default");
 	if (d.connect !== undefined && d.connect !== "dial" && d.connect !== "either") problems.push("connect is dial or either");
 	else if ((d.connect === "either") !== (Array.isArray(d.settings) && d.settings.some((setting) => setting?.option === "connect"))) problems.push("connect is either exactly where a setting fills the connect option");
 	if (d.ledger !== undefined && (typeof d.ledger?.option !== "string" || d.ledger.option === "")) problems.push("ledger names the option it fills");
