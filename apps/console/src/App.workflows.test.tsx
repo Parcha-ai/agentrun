@@ -13,6 +13,9 @@ afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.in
 it("routes #/workflows, a new workflow and one workflow's editor, and leaves the agent addresses as they were", () => {
   expect(route("#/workflows")).toEqual({ section: "workflows" });
   expect(route("#/workflows/new")).toEqual({ section: "workflows", workflow: null });
+  // A learned workflow's copy (the Learning tab's Open as new workflow): the new workflow's form, filled from it.
+  expect(route("#/workflows/new?learned=kyb%2Fcheck&file=workflows%2Fvendor%2Fworkflow.json")).toEqual({ section: "workflows", workflow: null, learned: { agent: "kyb/check", file: "workflows/vendor/workflow.json" } });
+  expect(route("#/workflows/new?learned=kyb-check")).toEqual({ section: "workflows", workflow: null });
   expect(route("#/workflows/kyb%2Fcheck/edit")).toEqual({ section: "workflows", workflow: "kyb/check" });
   expect(route("#/agents/kyb-check/workflow")).toEqual({ section: "agents", agent: "kyb-check", tab: "workflow" });
 });

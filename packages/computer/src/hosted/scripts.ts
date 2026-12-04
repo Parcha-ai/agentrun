@@ -28,7 +28,7 @@ export const NOT_HELD = "is not root's alone:";
  *  coreutils alike; a trailing `.` (an SELinux label) is allowed, a `+` (an ACL) is not. */
 const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d ' + NOT_HELD + ' $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
 
-/** Installs the uploaded daemon root-owned and read-only to its user, makes its home and socket directory (init gives
+/** Installs the uploaded daemon (its gzip, unpacked here: gzip is needed on the machine, as sha256sum is) root-owned and read-only to its user, makes its home and socket directory (init gives
  *  them to the daemon's user), and prints who installed it and the installed binary's sha256. As root, or through passwordless sudo; else
  *  it says why. The daemon's directory is made root's (0755) even when the image already had it, a stale entry at
  *  the daemon's path is removed first, and the whole path is held to `held` before and after; a path another user can
@@ -49,7 +49,9 @@ const INSTALL_SCRIPT = [
 	'[ -d "${b%/*}" ] || $p mkdir -p -m 0755 "${b%/*}" || { echo "installing the daemon at $d failed"; exit 5; }',
 	'held "${b%/*}" || exit 6',
 	'[ ! -L "$b" ] || { echo "the daemon at $d is not root\'s alone: $b is a symbolic link"; exit 6; }',
-	'$p mkdir -p "$b" "$h" "$r" && $p chown 0:0 "$b" && $p chmod 0755 "$b" && $p rm -f "$d" "$t" "$d.installed" && $p install -m 0755 -o 0 -g 0 "$s" "$t" || { echo "installing the daemon at $d failed"; exit 5; }',
+	// The upload is the daemon's gzip: unpacked by root into a file of root's alone that the noclobber makes new, then
+	// made 0755. One that fails to unpack (cut short, corrupted, no gzip on the machine) leaves nothing of it behind.
+	`$p mkdir -p "$b" "$h" "$r" && $p chown 0:0 "$b" && $p chmod 0755 "$b" && $p rm -f "$d" "$t" "$d.installed" && $p sh -c 'umask 077 && set -C && gzip -dc < "$1" > "$2"' sh "$s" "$t" && $p chown 0:0 "$t" && $p chmod 0755 "$t" || { $p rm -f "$t"; echo "installing the daemon at $d failed"; exit 5; }`,
 	'[ -z "$k" ] || { [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; exit 8; }',
 	'if [ -n "$a" ] && [ -n "$e" ]; then w=$($p sha256sum "$t" | cut -c1-64); [ "$w" = "$e" ] || { echo "sha256 $w"; echo "the daemon written to $t reads sha256 $w, not $e, so it is not moved into place"; $p rm -f "$t"; exit 7; }; fi',
 	'[ "$t" = "$d" ] || $p mv -f "$t" "$d" || { echo "installing the daemon at $d failed"; exit 5; }',

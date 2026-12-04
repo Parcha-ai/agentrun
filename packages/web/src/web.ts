@@ -1,6 +1,5 @@
 // One run's web search and fetch (createWeb). The providers asked are data (WebConfig.order); everything from outside
 // comes in through the config. Every answer comes with a Receipt, which is never put in front of the model.
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { WebDecider } from "./decide/decider.js";
 import { decideFetch, type FetchAnswer } from "./decide/fetch.js";
 import { guardPage, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
@@ -8,7 +7,7 @@ import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, skipped, ty
 import { type Ranking, siftSearch } from "./decide/search.js";
 import type { Trim } from "./decide/trim.js";
 import { type Admit, missesOf, Pages, type Readers, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
-import { chargedSaid, type Fee, type Pay, unmetered, unsentOf } from "./fees.js";
+import { type Fee, FeeLedger, type Pay, unmetered } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
 import { askedUrl, type Page, type Part, partProblem } from "./page.js";
 import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebClient } from "./provider.js";
@@ -134,8 +133,6 @@ export function destinationsLine(destinations: Destinations): string {
   return `search: ${search}; fetch: ${fetch}`;
 }
 
-/** The fees of the requests sent within one call. */
-const feesOfCall = new AsyncLocalStorage<Fee[]>();
 const usd = (lines: Fee[]) => Math.round(lines.reduce((sum, fee) => sum + fee.usd, 0) * 1e6) / 1e6;
 const outOf = (text: string) => ({ bytes: Buffer.byteLength(text), chars: text.length });
 const unjudged = { wall: { verdict: "unjudged" }, injection: "unjudged" } as const;
@@ -308,34 +305,8 @@ export function createWeb(config: WebConfig): Web {
     };
   };
   const toolBreaker = (tool: "search" | "fetch", id: ProviderId, own: Breaker, key: Breaker): Breaker => withKeyBreaker(watched(tool, id, own), watched("key", id, key));
-  // A fee goes on the call's receipt once its request is sent, whatever the cap then books. One that never left (its send
-  // answered unsentAnswer, which the cap settles at $0) is $0 on it, saying so, as decisionPay's line for an unbilled
-  // request is, once the cap's settle is written: a settle that failed leaves the line at the hold, as the cap keeps it.
-  const pay: Pay = async (fee, send, charged, settled) => {
-    const lines = feesOfCall.getStore();
-    let at = -1;
-    let unsent: string | undefined;
-    let booked = true;
-    // Its line: the fee, or, when the cap held less of it (Fee.least), what the cap held. Never the fee's least.
-    const { least: _least, ...priced } = fee;
-    let line: Fee = priced;
-    const answer = await (config.pay ?? unmetered)(fee, async (heldUsd) => {
-      if (heldUsd !== undefined && heldUsd < fee.usd) line = { ...priced, usd: heldUsd, basis: `${fee.basis}, held at the $${heldUsd} the cap had left` };
-      if (lines) at = lines.push(line) - 1;
-      const response = await send(heldUsd);
-      unsent = unsentOf(response);
-      return response;
-    }, charged, (landed) => {
-      booked = landed;
-      settled?.(landed);
-    });
-    if (lines && at >= 0 && unsent !== undefined) lines[at] = booked ? { ...line, usd: 0, basis: `not billed (not sent: ${unsent})` } : { ...line, basis: `${line.basis}; its settle failed, so the hold stands, not $0 (not sent: ${unsent})` };
-    // A provider that reports what an answer cost (keyed.ts chargeOf): the line is that charge, in its words, once the
-    // cap's settle is written; a settle that failed leaves it at the hold.
-    const said = unsent === undefined ? chargedSaid(charged) : undefined;
-    if (lines && at >= 0 && said !== undefined && charged) lines[at] = booked ? { ...line, usd: Math.min(charged(), line.usd), basis: said } : { ...line, basis: `${line.basis}; its settle failed, so the hold stands (${said})` };
-    return answer;
-  };
+  // Each paid request goes on its call's receipt (FeeLedger), the call's ledger passed to what sends it.
+  const pay: Pay = config.pay ?? unmetered;
 
   // Each provider an order names is made once per Web, at its first use, from the run's parts for it: one client a
   // provider, so a key refused by one tool is refused by both.
@@ -383,7 +354,7 @@ export function createWeb(config: WebConfig): Web {
     async search(input, { n, signal, breakers: given, keyLimits = given ? "call" : "web", task, bounds, session } = {}) {
       const ownOf = given ?? runBreakers;
       const breakerOf = (name: string) => toolBreaker("search", name as ProviderId, ownOf(name), keyLimits === "web" ? keyBreakers(name) : ownOf(`${name} key`));
-      const lines: Fee[] = [];
+      const fees = new FeeLedger();
       const tries: Try[] = [];
       // An old shape throws (searchInputOf); only the objective, the queries and n are read.
       const asked = searchInputOf(input);
@@ -393,14 +364,14 @@ export function createWeb(config: WebConfig): Web {
       // No provider is asked an empty objective.
       const found: Search = !ask.objective ? { error: "web_search needs an objective" }
         : !order.length ? { error: "web_search has no provider to ask" }
-        : await feesOfCall.run(lines, () => searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => runOf(id).search!({ ask, deadline, ...(signal ? { signal } : {}), ...(bounds ? { bounds } : {}), ...(session ? { client: { session } } : {}) }) })), breakerOf, signal, searchMs, tries));
+        : await searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => runOf(id).search!({ ask, deadline, ...(signal ? { signal } : {}), ...(bounds ? { bounds } : {}), ...(session ? { client: { session } } : {}), fees }) })), breakerOf, signal, searchMs, tries);
       // Sifted before it is fitted, so the fit sees only the kept results; fitSearch keeps every other field.
       const held = deciderNow();
-      const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(config.pay ?? unmetered, lines), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };
+      const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, fees), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };
       const answer: Search & Sift = fitSearch(sifted.answer);
       const { classifier } = sifted;
-      // A copy: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
-      const spent = [...lines];
+      // As they stand: a sift this call stopped waiting for may still pay, and its fee is not on this receipt.
+      const spent = fees.lines();
       // An empty search's receipt keeps the words it was given. One whose provider found nothing while another was held
       // answers an error (searchInTurn), and its receipt still names the provider asked.
       const receipt: Receipt = { op: "search", asked: ask.objective || asked.objective, queries: ask.queries, provider: "error" in answer ? ((tries.find(({ outcome }) => outcome === "empty")?.provider as Receipt["provider"] | undefined) ?? null) : answer.provider, tries, classifier, ...unjudged, out: outOf(searchText(answer)), cost: { usd: usd(spent), lines: spent }, ...unsifted(() => searchText(fitSearch(found))) };
@@ -414,7 +385,7 @@ export function createWeb(config: WebConfig): Web {
       const asked = typeof url === "string" ? url : "";
       // What a receipt names: the URL as the page names it, with no user name or password (askedUrl).
       const named = askedUrl(url);
-      const lines: Fee[] = [];
+      const fees = new FeeLedger();
       const tries: Try[] = [];
       // A part a call may not ask for is refused before anything is fetched.
       const problem = partProblem({ offset, maxChars });
@@ -422,38 +393,37 @@ export function createWeb(config: WebConfig): Web {
         const refused: Page = { ok: false, url: named, status: 0, title: "", text: "", links: [], error: problem };
         const held = deciderNow();
         const classifier = held ? skipped(held, "fetch", "no page") : "off";
-        return { answer: refused, receipt: { op: "fetch", asked: named, provider: null, tries, classifier, ...unjudged, out: outOf(webFetchText(refused)), cost: { usd: 0, lines }, ...unsifted(() => webFetchText(refused)) } };
+        return { answer: refused, receipt: { op: "fetch", asked: named, provider: null, tries, classifier, ...unjudged, out: outOf(webFetchText(refused)), cost: { usd: 0, lines: [] }, ...unsifted(() => webFetchText(refused)) } };
       }
       const cached = typeof url === "string" && pages.has(url);
-      const { read: whole, shared } = await feesOfCall.run(lines, () =>
-        webRead(url, {
-          ...(lookup ? { lookup } : {}),
-          ...(fetchImpl ? { fetchImpl } : {}),
-          ...(signal ? { signal } : {}),
-          ...(session ? { client: { session } } : {}),
-          readers: readersOf(),
-          pages,
-          order: config.order.fetch,
-          ...(config.guard ? { guard: config.guard } : {}),
-          ...(config.bounds?.checkMs === undefined ? {} : { checkMs: config.bounds.checkMs }),
-          ...(config.log ? { log: config.log } : {}),
-          ...(config.admit ? { admit: config.admit } : {}),
-          ...(config.bounds?.admitMs === undefined ? {} : { admitMs: config.bounds.admitMs }),
-          tries,
-        }),
-      );
+      const { read: whole, shared } = await webRead(url, {
+        ...(lookup ? { lookup } : {}),
+        ...(fetchImpl ? { fetchImpl } : {}),
+        ...(signal ? { signal } : {}),
+        ...(session ? { client: { session } } : {}),
+        fees,
+        readers: readersOf(),
+        pages,
+        order: config.order.fetch,
+        ...(config.guard ? { guard: config.guard } : {}),
+        ...(config.bounds?.checkMs === undefined ? {} : { checkMs: config.bounds.checkMs }),
+        ...(config.log ? { log: config.log } : {}),
+        ...(config.admit ? { admit: config.admit } : {}),
+        ...(config.bounds?.admitMs === undefined ? {} : { admitMs: config.bounds.admitMs }),
+        tries,
+      });
       const part = webPart(whole, { ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }) });
       const provider = part.ok && part.via !== "stopped" && part.via !== "none" ? part.via : null;
       const decider = deciderNow();
       const guard = judge?.pageGuard && decider && whole.ok && shared.ok ? (step: StepOptions) => guardOf(decider, asked, whole, shared, step) : undefined;
       // Found chunks are the whole page's: the sift line names the part's bounds a find left aside.
       const ignored = find ? [...(offset ? ["offset"] : []), ...(maxChars === undefined ? [] : ["max_chars"])] : [];
-      const decided = await decideFetch(decider, asked, whole, part, { find, ignored, chunks: judge?.find?.chunks, signal, ms: config.bounds?.decideMs, pay: config.pay ?? unmetered, lines, guard });
+      const decided = await decideFetch(decider, asked, whole, part, { find, ignored, chunks: judge?.find?.chunks, signal, ms: config.bounds?.decideMs, pay, fees, guard });
       // What the objective found names each provider asked ahead that gave no page, as the part does.
       const answer: FetchAnswer = "found" in decided.answer ? { ...decided.answer, ...missesOf(whole) } : decided.answer;
       const { classifier, guard: verdicts } = decided;
-      // Copies: a read this call stopped waiting for goes on, and its later turns and fees are not on this receipt.
-      const spent = [...lines];
+      // As they stand: a read this call stopped waiting for goes on, and its later turns and fees are not on this receipt.
+      const spent = fees.lines();
       const receipt: Receipt = { op: "fetch", asked: named, provider, tries: [...tries], classifier, ...(verdicts ? { wall: verdicts.wall, injection: verdicts.injection } : unjudged), out: outOf(webFetchText(answer)), cost: { usd: usd(spent), lines: spent }, ...(cached ? { cache: "hit" as const } : {}), ...unsifted(() => webFetchText(part)) };
       return { answer, receipt };
     },

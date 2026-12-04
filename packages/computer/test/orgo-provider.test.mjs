@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gunzipSync } from "node:zlib";
 import { kindOf, serves, sweep } from "../dist/index.js";
 import { API, fakeOrgoApi, fakeOrgoChannel, KEY, LABELS_PATH, ORGO_AUTOCUTSELS, selectionsOf, VNC, WORKSPACE } from "./fake-orgo.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -179,7 +180,7 @@ test("Orgo create: the computer in the workspace, computerd uploaded and install
 	assert.ok(created.value.notes.some((note) => /Orgo's own network listens on 5900, 8231/.test(note)), JSON.stringify(created.value.notes));
 	const upload = channel.calls[0];
 	assert.match(upload.path, /^\/tmp\/agentrun-computerd-[0-9a-f]{16}$/);
-	assert.equal(upload.size, DAEMON_BYTES.length);
+	assert.deepEqual(gunzipSync(upload.bytes), DAEMON_BYTES, "the daemon's gzip, which install unpacks");
 	const x11 = channel.calls.find((call) => call.kind === "orgo-x11");
 	assert.equal(x11.argv.at(-1), "/tmp/.X11-unix/X99", "the path socket, which init's own network namespace still reaches");
 	const init = channel.boxes.get(record.id).init;
