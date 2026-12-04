@@ -75,7 +75,7 @@ test("keep puts the finished file and its facts on the run's disk, then removes 
   const big = fmp4([[2000]], { created: created + 60_000, padding: 9 * 1024 * 1024 });
   writeFileSync(join(folder, "c1.mp4"), video);
   writeFileSync(join(folder, "c1-2.mp4"), big);
-  const kept = diskRecordings(disk, AGENT, RUN);
+  const kept = diskRecordings(() => disk, AGENT, RUN);
   assert.deepEqual(await kept.listed(), [], "nothing there before the first file");
   await kept.keep("c1.mp4", join(folder, "c1.mp4"));
   await kept.keep("c1-2.mp4", join(folder, "c1-2.mp4"));
@@ -96,7 +96,7 @@ test("a file that can't be put on the disk stays here, and keep says why", async
   disk.gone = { region: "aws-us-east-1", words: "no such disk" };
   const folder = tempDir();
   writeFileSync(join(folder, "c1.mp4"), fmp4([[1000]]));
-  await assert.rejects(diskRecordings(disk, AGENT, RUN).keep("c1.mp4", join(folder, "c1.mp4")));
+  await assert.rejects(diskRecordings(() => disk, AGENT, RUN).keep("c1.mp4", join(folder, "c1.mp4")));
   assert.equal(existsSync(join(folder, "c1.mp4")), true);
 });
 
@@ -107,7 +107,7 @@ test("the server lists what the runner kept, beside this machine's files: the di
   // Two computers, the later-named first: c9's file was kept, then c1's; c1 records on in c1-2 on this machine.
   writeFileSync(join(runner, "c9.mp4"), fmp4([[3000]], { created: t0 }));
   writeFileSync(join(runner, "c1.mp4"), fmp4([[1000]], { created: t0 + 5_000 }));
-  const keep = diskRecordings(disk, AGENT, RUN);
+  const keep = diskRecordings(() => disk, AGENT, RUN);
   await keep.keep("c9.mp4", join(runner, "c9.mp4"));
   await keep.keep("c1.mp4", join(runner, "c1.mp4"));
   // The server's machine: the runner beside it still writing c1-2.
@@ -177,4 +177,15 @@ test("the run view's read of the disk: none for a run whose computer does not re
   assert.match(logged.join("\n"), /run run-1's recordings on its disk could not be listed: Archil did not answer/);
   fails = false;
   assert.equal((await read(RUN)).length, 1, "a failed read is not kept");
+});
+
+test("the disk is asked for at the first call, never when the keep is made: a run's own process refuses to answer it", async () => {
+  let asked = 0;
+  const kept = diskRecordings(() => {
+    asked += 1;
+    throw new Error("a Mode 2 run's disk is its runner's, not its own process's");
+  }, AGENT, RUN);
+  assert.equal(asked, 0);
+  await assert.rejects(kept.listed(), /its runner's/);
+  assert.equal(asked, 1);
 });

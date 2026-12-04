@@ -43,17 +43,20 @@ const factsOf = (bytes: Uint8Array): Facts | undefined => {
   }
 };
 
-/** Run `runId`'s recordings on `disk`, as its runner keeps them (RecordInput.keep): `listed` reads the files already there,
- *  `keep` puts one finished file and its facts there and removes it from this machine. `tell`: where Archil's own words
- *  go when a call fails (default: the runner's stderr, under the run). */
-export function diskRecordings(disk: ArchilDisk, agentId: string, runId: string, tell?: ProviderTell): RecordingsKeep {
-  const workspace = archilWorkspace(disk, recordingsKey(agentId, runId), { tell: tell ?? { runId, log: stderrLog } });
+/** Run `runId`'s recordings on the disk `disk()` answers, as its runner keeps them (RecordInput.keep): `listed` reads the
+ *  files already there, `keep` puts one finished file and its facts there and removes it from this machine. The disk is
+ *  asked for at the first call, never before: a run's own process holds a claim whose disk is its runner's and refuses
+ *  to answer it, and the recorder runs where the computer is held, on the runner. `tell`: where Archil's own words go
+ *  when a call fails (default: the runner's stderr, under the run). */
+export function diskRecordings(disk: () => ArchilDisk, agentId: string, runId: string, tell?: ProviderTell): RecordingsKeep {
+  let opened: ReturnType<typeof archilWorkspace> | undefined;
+  const workspace = () => (opened ??= archilWorkspace(disk(), recordingsKey(agentId, runId), { tell: tell ?? { runId, log: stderrLog } }));
   return {
-    listed: async () => (await listedOn(workspace)).map(({ name, size }) => ({ name, bytes: size })),
+    listed: async () => (await listedOn(workspace())).map(({ name, size }) => ({ name, bytes: size })),
     keep: async (name, path) => {
       const facts: Facts = { v: 1, ...(await recordingFacts(path)) };
       const { size } = await stat(path);
-      const store = workspace.syncStore();
+      const store = workspace().syncStore();
       // The video first, then its facts: the server lists a file by its video, and reads one with no facts yet as 0 s.
       // In parts as it is read (a multipart upload above one part): a file up to the recorder's cap is never held whole.
       const put = await store.putStream!(name, size, createReadStream(path));
