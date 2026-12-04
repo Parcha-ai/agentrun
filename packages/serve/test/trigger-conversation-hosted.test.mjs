@@ -132,8 +132,8 @@ test("demo: with a launch hook a conversation's next event is handed to the host
   const tried = await firingOnce(api, id, busy.body.key, (f) => f.attempts === 1, "the 503 counted as a try");
   assert.equal(tried.status, "due", JSON.stringify(tried));
   assert.match(tried.reason, /^hook_failed \(503\)/);
-  clock.to(tried.retry_at);
-  const retried = await firingOnce(api, id, busy.body.key, (f) => f.status === "sent", "taken on its retry");
+  // The clock moved to the retry each read: the engine arms its timer after the try's write, so a single move can come first.
+  const retried = await firingOnce(api, id, busy.body.key, (f) => (clock.to(tried.retry_at), f.status === "sent"), "taken on its retry");
   assert.equal(retried.run_id, runId);
   assert.equal(hook.got.filter((got) => got.sent.firing_id === busy.body.key).length, 2, "handed twice under one webhook-id");
 });
