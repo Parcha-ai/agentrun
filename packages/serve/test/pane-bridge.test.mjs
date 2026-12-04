@@ -112,7 +112,7 @@ async function connect(t, mcp) {
 test("the MCP server's sandbox tools are pi's read, write and edit (bash only when asked), in pi's words, each run in the sandbox; a path under the CLI's own folder is the same path under /workspace", { timeout: 120_000 }, async (t) => {
   const { root, bridge } = await bridged(t);
   const journal = [];
-  const cwd = "/home/runner/pane-workspace";
+  const cwd = "/runner/pane-workspace";
   const mcp = await startPaneMcp({ sandbox: { env: bridge.env, cwd }, journal: async (kind, data) => void journal.push({ kind, data }), redact: (text) => text });
   t.after(() => mcp.close());
   assert.deepEqual([...mcp.tools], [...SANDBOX_TOOLS]);
