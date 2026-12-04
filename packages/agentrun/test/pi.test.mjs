@@ -15,7 +15,7 @@ import { WebSocketServer } from "ws";
 import { runLocal } from "../lib/cli.mjs";
 import { paneUp } from "../lib/pane.mjs";
 import { piPane } from "../lib/pi.mjs";
-import { applyAssistantEvent, commandFor, runPiTui, usageLine } from "../lib/pi-tui.mjs";
+import { applyAssistantEvent, commandFor, PiScreen, runPiTui, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const TOKEN = "pi-test-token-0123456789";
@@ -223,6 +223,52 @@ test("a line typed is pi's RPC command: a prompt, or while a turn runs a steer o
 test("the footer's usage, as pi's own: tokens in and out, the prompt cache's reads and writes when there are any, the cost", () => {
   assert.equal(usageLine({ tokens: { input: 1200, output: 340, cacheRead: 0, cacheWrite: 0 }, cost: 0.0123 }), "in 1.2k out 340 $0.012");
   assert.equal(usageLine({ tokens: { input: 1200, output: 340, cacheRead: 45_000, cacheWrite: 2_100 }, cost: 0.5 }), "in 1.2k out 340 R45k W2.1k $0.500");
+});
+
+test("the agentrun MCP server's web_fetch and web_search are drawn for a person, not as the JSON the model reads: the page's title, status and length, the start of its text, where the part is in the page, its links counted; expanded, every link", () => {
+  const term = terminal();
+  const screen = new PiScreen({ terminal: term, send: async () => ({}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
+  const drawn = (expanded = false) => {
+    const component = screen.chat.children.at(-1);
+    component.setExpanded(expanded);
+    // eslint-disable-next-line no-control-regex
+    return component.render(110).join("\n").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "");
+  };
+  const links = Array.from({ length: 240 }, (_, i) => `https://example.com/page-${i}`);
+  // As web_fetch answers (packages/web's webFetchText): the page's JSON, then the line saying which part this is.
+  const page = { ok: true, url: "https://example.com/doc", status: 200, title: "Example Doc", text: "# Example Doc\nFirst line of the page.\nSecond line.\nThird line.\nFourth line, beyond the preview.", chars: 20000, truncated: true, original_chars: 85000, next_offset: 20000, links, via: "direct" };
+  const fetched = `${JSON.stringify(page)}\nCharacters 0-20000 of 85000: call web_fetch again with offset=20000 for the rest.`;
+  screen.event({ type: "tool_execution_start", toolCallId: "w1", toolName: "mcp__agentrun__web_fetch", args: { url: "https://example.com/doc" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "w1", toolName: "mcp__agentrun__web_fetch", result: { content: [{ type: "text", text: fetched }] }, isError: false });
+  const short = drawn();
+  assert.match(short, /web_fetch https:\/\/example\.com\/doc/);
+  assert.match(short, /Example Doc · 200 · 20,000 chars · via direct/);
+  assert.match(short, /First line of the page\./);
+  assert.doesNotMatch(short, /Fourth line/, "the text's start alone");
+  assert.match(short, /offset=20000/, "where the part is, and the offset that reads on");
+  assert.match(short, /240 links/);
+  assert.doesNotMatch(short, /page-17|"links"|\{"ok"/, "no link listed, no JSON");
+  const long = drawn(true);
+  assert.match(long, /Fourth line/);
+  assert.match(long, /page-239/, "expanded, every link");
+
+  const hits = [{ url: "https://a.example/x", title: "Result A", snippet: "Snippet of A." }, { url: "https://b.example/y", title: "Result B", snippet: "Snippet of B." }];
+  screen.event({ type: "tool_execution_start", toolCallId: "s1", toolName: "mcp__agentrun__web_search", args: { objective: "find the docs" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "s1", toolName: "mcp__agentrun__web_search", result: { content: [{ type: "text", text: `${JSON.stringify({ provider: "exa", objective: "find the docs", queries: [], results: hits })}\nCite the URL of each result you rely on.` }] }, isError: false });
+  const searched = drawn();
+  assert.match(searched, /web_search find the docs/);
+  assert.match(searched, /2 results · exa/);
+  assert.match(searched, /Result A https:\/\/a\.example\/x/);
+  assert.doesNotMatch(searched, /Snippet of A|\{"provider"/);
+  assert.match(drawn(true), /Snippet of A\./);
+
+  // A page refused, and an answer that is no JSON (the MCP call's own error): said as they are.
+  screen.event({ type: "tool_execution_start", toolCallId: "w2", toolName: "mcp__agentrun__web_fetch", args: { url: "http://10.0.0.1/" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "w2", toolName: "mcp__agentrun__web_fetch", result: { content: [{ type: "text", text: JSON.stringify({ ok: false, url: "http://10.0.0.1/", refused: "a private address" }) }] }, isError: false });
+  assert.match(drawn(), /a private address/);
+  screen.event({ type: "tool_execution_start", toolCallId: "w3", toolName: "mcp__agentrun__web_fetch", args: { url: "https://example.com/" } });
+  screen.event({ type: "tool_execution_end", toolCallId: "w3", toolName: "mcp__agentrun__web_fetch", result: { content: [{ type: "text", text: "MCP error -32001: Request timed out" }] }, isError: true });
+  assert.match(drawn(), /Request timed out/);
 });
 
 test("pi's streamed message is drawn from its RPC deltas, a part missed (attached mid-message) started at the first event seen", () => {
