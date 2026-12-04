@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { EditError, editableFields, insert, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, insert, rename, setBranchCriteria, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
   const edit = await actual<typeof import("@dsl/edit")>();
@@ -762,6 +762,42 @@ describe("NodeForm, the names a node reads", () => {
     expect(describe.value).toBe("{to");
     await key(describe, "Escape");
     expect(describe.value).toBe("{item.id}");
+  });
+});
+
+describe("NodeForm, a judged route's branches", () => {
+  const ROUTE = "/root/steps/7";
+  const criteriaOf = (host: Element, branch: string) => host.querySelector<HTMLTextAreaElement>(`[data-branch="${branch}"] textarea`)!;
+  it("edits each branch's criteria, under the route's question, through setBranchCriteria", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, ROUTE, { onDoc });
+    const section = host.querySelector("[data-branch-criteria]")!;
+    expect([...section.querySelectorAll("[data-branch]")].map((branch) => branch.getAttribute("data-branch"))).toEqual(["deep", "quick"]);
+    expect(fieldOf(host, "instructions").nextElementSibling).toBe(section);
+    expect(criteriaOf(host, "deep").value).toBe("It needs a closer look.");
+    await leave(criteriaOf(host, "deep"));
+    expect(onDoc).not.toHaveBeenCalled();
+    await type(criteriaOf(host, "quick"), "It is short and plain.");
+    await leave(criteriaOf(host, "quick"));
+    const written = setBranchCriteria(allKinds, ROUTE, "quick", "It is short and plain.");
+    expect(onDoc.mock.calls[0]).toEqual([written.doc, written]);
+    await type(criteriaOf(host, "deep"), "");
+    await leave(criteriaOf(host, "deep"));
+    const removed = setBranchCriteria(written.doc, ROUTE, "deep", undefined);
+    expect(onDoc.mock.calls[1]).toEqual([removed.doc, removed]);
+  });
+  it("puts a branch's criteria back on Escape", async () => {
+    const host = mount(allKinds, ROUTE);
+    await type(criteriaOf(host, "deep"), "Hmm");
+    await act(async () => { criteriaOf(host, "deep").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(criteriaOf(host, "deep").value).toBe("It needs a closer look.");
+  });
+  it("shows a route by value no criteria, and a read-only route its criteria as text", () => {
+    expect(mount(allKinds, "/root/steps/8").querySelector("[data-branch-criteria]")).toBeNull();
+    drop(document.querySelector("[data-node-form]")!.parentElement!);
+    const host = mount(allKinds, ROUTE, { readOnly: true });
+    expect(host.querySelector("[data-branch-criteria] textarea")).toBeNull();
+    expect(host.querySelector('[data-branch="quick"]')!.textContent).toContain("It is plain.");
   });
 });
 

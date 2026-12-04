@@ -1,7 +1,7 @@
-import { EditError, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, type EditResult, type RenameResult, setBranchCriteria, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 import * as React from "react";
 import { cn } from "../lib/cn";
-import { type AnswerRule, answerRule, type FieldChoices, fieldChoices, type NodeFormCapabilities } from "../lib/nodeChoices";
+import { type AnswerRule, answerRule, type FieldChoices, fieldChoices, judgedBranches, type NodeFormCapabilities } from "../lib/nodeChoices";
 import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Chip } from "../ui/chip";
@@ -78,6 +78,25 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   }
   const nodeIssues = placed.get("") ?? [];
   const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
+  const branches = judgedBranches(doc, path);
+  const criteriaOf = (branch: string): string => {
+    const all = node.branches as Record<string, { criteria?: unknown }> | undefined;
+    return typeof all?.[branch]?.criteria === "string" ? all[branch].criteria as string : "";
+  };
+  /** Write a branch's criteria, or say why the edit refused them; true when nothing is left to write. */
+  const writeCriteria = (branch: string, text: string): boolean => {
+    let result: EditResult;
+    try {
+      result = setBranchCriteria(doc, path, branch, text.trim() === "" ? undefined : text);
+    } catch (error) {
+      if (!(error instanceof EditError)) throw error;
+      setErrors((all) => ({ ...all, [`branches/${branch}`]: error.message }));
+      return false;
+    }
+    setErrors(without(`branches/${branch}`));
+    onDoc(result.doc, result);
+    return true;
+  };
 
   /** Write a field's new value with the edit it takes, or show why the edit refused it. */
   const write = (field: NodeField, value: unknown) => {
@@ -121,7 +140,19 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
         </ul>
       )}
       {readOnly
-        ? <dl className="space-y-4">{fields.filter((field) => field.required || node[field.name] !== undefined).map((field) => <ReadOnlyField key={field.name} field={field} node={node} issues={placed.get(field.name) ?? []} />)}</dl>
+        ? <>
+          <dl className="space-y-4">{fields.filter((field) => field.required || node[field.name] !== undefined).map((field) => <ReadOnlyField key={field.name} field={field} node={node} issues={placed.get(field.name) ?? []} />)}</dl>
+          {branches && (
+            <dl data-branch-criteria="" className="space-y-4">
+              {branches.map((branch) => (
+                <div key={branch} data-branch={branch}>
+                  <dt className="caps text-small font-semibold">criteria · {branch}</dt>
+                  <dd className="mt-1 whitespace-pre-wrap break-words font-mono text-body">{criteriaOf(branch) || <span className="text-muted-foreground">Not set</span>}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </>
         : fields.map((field) => {
           const value = node[field.name];
           const input: FieldInput = fits(field.input, value) ? field.input : { kind: "json" };
@@ -135,28 +166,41 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const rule = answerRule(doc, path, field.name, value);
           const unset = reads.unset.get(field.name);
           return (
-            <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
-              {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : {})}>
-              <Field label={field.name} required={field.required} note={field.description} group={choices?.many || rule ? true : input.kind === "boolean" ? "heading" : undefined}
-                hint={locked ? LABEL_KEY_HINT : undefined}
-                error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
-                warning={unset || mentions ? <>
-                  {unset && <span data-unset="" className="block">Nothing before this node is known to set {unset.map((name) => `“${name}”`).join(", ")}.</span>}
-                  {mentions && <MentionsNotice doc={doc} renamed={mentions} />}
-                </> : undefined}>
-                {locked
-                  ? <Input disabled readOnly value="" placeholder={String(node.label)} />
-                  : choices
-                    ? <ChoiceControl field={field} choices={choices} value={value} onValue={(next) => write(field, next)} />
-                    : rule
-                      ? <RuleControl field={field} rule={rule} value={value} onValue={(next) => write(field, next)}
-                        onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
-                      : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
-                        complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
-                        onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
-                        onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
-              </Field>
-            </div>
+            <React.Fragment key={field.name}>
+              <div data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
+                {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : {})}>
+                <Field label={field.name} required={field.required} note={field.description} group={choices?.many || rule ? true : input.kind === "boolean" ? "heading" : undefined}
+                  hint={locked ? LABEL_KEY_HINT : undefined}
+                  error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
+                  warning={unset || mentions ? <>
+                    {unset && <span data-unset="" className="block">Nothing before this node is known to set {unset.map((name) => `“${name}”`).join(", ")}.</span>}
+                    {mentions && <MentionsNotice doc={doc} renamed={mentions} />}
+                  </> : undefined}>
+                  {locked
+                    ? <Input disabled readOnly value="" placeholder={String(node.label)} />
+                    : choices
+                      ? <ChoiceControl field={field} choices={choices} value={value} onValue={(next) => write(field, next)} />
+                      : rule
+                        ? <RuleControl field={field} rule={rule} value={value} onValue={(next) => write(field, next)}
+                          onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
+                        : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
+                          complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
+                          onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
+                          onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
+                </Field>
+              </div>
+              {field.name === "instructions" && branches && (
+                <section data-branch-criteria="" aria-label="Branch criteria" className="space-y-4 border-l-2 border-border pl-3">
+                  {branches.map((branch) => (
+                    <div key={branch} data-branch={branch}>
+                      <Field label={`criteria · ${branch}`} note="What makes this branch the answer." error={errors[`branches/${branch}`]}>
+                        <DraftText value={criteriaOf(branch)} onCommit={(text) => writeCriteria(branch, text)} />
+                      </Field>
+                    </div>
+                  ))}
+                </section>
+              )}
+            </React.Fragment>
           );
         })}
     </div>
@@ -294,6 +338,21 @@ function RuleControl({ field, rule, value, onValue, onError }: {
       </div>
       {held !== undefined && <p className="text-small text-muted-foreground">Written once it has a gte.</p>}
     </div>
+  );
+}
+
+/** A text of several lines that keeps what is typed until the focus leaves it or Ctrl or Cmd with Enter is pressed, and
+ *  then hands it on (`onCommit`, false when it was refused, which keeps it); Escape puts the value back. */
+function DraftText({ value, onCommit }: { value: string; onCommit: (text: string) => boolean }) {
+  const [draft, setDraft] = React.useState<string>();
+  const text = draft ?? value;
+  const commit = () => { if (draft !== undefined && (draft === value || onCommit(draft))) setDraft(undefined); };
+  return (
+    <Textarea value={text} rows={Math.min(8, Math.max(2, text.split("\n").length))} onChange={(event) => setDraft(event.target.value)} onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") { event.preventDefault(); setDraft(undefined); }
+        else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); commit(); }
+      }} />
   );
 }
 

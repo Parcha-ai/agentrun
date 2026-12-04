@@ -126,3 +126,10 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
     ]), "Not a question of this sift's schema.").options,
   } : undefined;
 }
+
+/** The branches of the judged route at `path`, the options of the question it asks, in their order; undefined for any
+ *  other node (a route by value asks none). */
+export function judgedBranches(doc: WorkflowDocument, path: string): string[] | undefined {
+  const node = workflowGraph(doc).nodes.find((entry) => entry.path === path);
+  return node?.kind === "route" ? node.questions?.find((question) => question.id === "branch")?.options : undefined;
+}
