@@ -16,7 +16,8 @@ const json = (status: number, body: unknown, headers: Record<string, string> = {
 const calc = { agent_id: "calc", kind: "agentic", revision: "r1", revisions: 1, archived_at: null, definition: { version: 1, name: "Calc", instructions: "Answer.", harness: "pi", skills: [], tools: [] } };
 const made = { ...calc, agent_id: "made", definition: { ...calc.definition, name: "Made" } };
 
-function serve() {
+/** `put`, `create`: what a save, a create, answers in place of the server's own (one that hangs, say). */
+function serve({ put, create }: { put?: () => Promise<Response>; create?: () => Promise<Response> } = {}) {
   const writes: string[] = [];
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     const u = new URL(url, "http://serve.test");
@@ -24,9 +25,10 @@ function serve() {
     if (method !== "GET") writes.push(`${method} ${u.pathname}`);
     if (u.pathname === "/v2/auth/session") return json(200, { password_set: true, signed_in: true, secrets_writable: true });
     if (u.pathname === "/v2/capabilities") return json(200, { models: { source: "providers", ready: true }, harnesses: [{ id: "pi", available: true }], features: {} });
-    if (u.pathname === "/v2/agents" && method === "POST") return json(201, made);
+    if (u.pathname === "/v2/agents" && method === "POST") return create ? create() : json(201, made);
     if (u.pathname === "/v2/agents") return json(200, { agents: [calc], next_cursor: null });
     if (u.pathname === "/v2/agents/calc/definition" && method === "PUT") {
+      if (put) return put();
       const body = JSON.parse(String(init!.body)) as { definition: Partial<typeof calc.definition> };
       return json(200, { ...calc, revision: "r2", revisions: 2, definition: { ...calc.definition, ...body.definition } }, { etag: '"r2"' });
     }
@@ -218,6 +220,63 @@ describe("App, the agent builder's unsaved changes", () => {
     expect(p.unloadAsks()).toBe(false);
     // A revision note alone saves nothing (Save stays off), so it holds nothing either: one flag for both.
     await p.type(p.host.querySelector<HTMLInputElement>('input[aria-label="Revision note"]')!, "French now");
+    expect(p.unloadAsks()).toBe(false);
+  });
+
+  it("a save on its way still asks before a move away, and the tab's close asks too: one that then fails keeps the edits", async () => {
+    let answer!: (r: Response) => void;
+    serve({ put: () => new Promise<Response>((r) => { answer = r; }) });
+    const p = await open("#/agents/calc/edit");
+    await p.type(p.instructions()!, "Answer in French.");
+    await act(async () => { p.button("Save revision")!.click(); });
+    await act(async () => { p.sidebar("Runs").click(); });
+    await wait(() => !!p.dialog(), "Leave without saving? is asked");
+    expect(location.hash).toBe("#/agents/calc/edit");
+    expect(p.dialog()?.textContent).toMatch(/on its way/);
+    expect(p.unloadAsks()).toBe(true);
+    // Another tab saved first: the save is refused while the question is open.
+    await act(async () => { answer(json(412, { error: { code: "precondition_failed", message: "The agent changed since it was read.", retryable: false } })); });
+    await settle();
+    await act(async () => { p.button("Stay", p.dialog()!)!.click(); });
+    await wait(() => !p.dialog(), "the question is gone");
+    expect(location.hash).toBe("#/agents/calc/edit");
+    expect(p.instructions()?.value).toBe("Answer in French.");
+    expect(p.host.textContent).toContain("another revision was saved first, so this save was not made");
+  });
+
+  it("a new agent's Create on its way asks before a move away: one that then fails keeps the form", async () => {
+    let answer!: (r: Response) => void;
+    serve({ create: () => new Promise<Response>((r) => { answer = r; }) });
+    const p = await open("#/agents/calc/edit");
+    await act(async () => { location.hash = "#/agents/new"; });
+    await wait(() => p.host.querySelector("h1")?.textContent === "New agent", "the new agent form");
+    await p.type(p.host.querySelector<HTMLInputElement>("#agent-name")!, "Made");
+    await p.type(p.instructions()!, "Answer in French.");
+    await act(async () => { p.button("Create")!.click(); });
+    await act(async () => { p.sidebar("Runs").click(); });
+    await wait(() => !!p.dialog(), "Leave without saving? is asked");
+    expect(location.hash).toBe("#/agents/new");
+    expect(p.unloadAsks()).toBe(true);
+    await act(async () => { answer(json(422, { error: { code: "input_invalid", message: "An agent named Made exists.", retryable: false } })); });
+    await settle();
+    await act(async () => { p.button("Stay", p.dialog()!)!.click(); });
+    await wait(() => !p.dialog(), "the question is gone");
+    expect(location.hash).toBe("#/agents/new");
+    expect(p.instructions()?.value).toBe("Answer in French.");
+    expect(p.host.textContent).toContain("An agent named Made exists.");
+  });
+
+  it("a new agent's Create that lands opens the new agent with no question", async () => {
+    const writes = serve();
+    const p = await open("#/agents/calc/edit");
+    await act(async () => { location.hash = "#/agents/new"; });
+    await wait(() => p.host.querySelector("h1")?.textContent === "New agent", "the new agent form");
+    await p.type(p.host.querySelector<HTMLInputElement>("#agent-name")!, "Made");
+    await p.type(p.instructions()!, "Answer in French.");
+    await act(async () => { p.button("Create")!.click(); });
+    await wait(() => location.hash === "#/agents/made", "on the new agent's page");
+    expect(p.dialog()).toBeUndefined();
+    expect(writes).toEqual(["POST /v2/agents"]);
     expect(p.unloadAsks()).toBe(false);
   });
 });

@@ -19,6 +19,10 @@ afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.in
 
 /** The console's own move (App's `go`): a page with unsaved changes holds it and asks first. */
 const consoleGo = (hash: string) => { if (!holdsMove(hash)) location.hash = hash; };
+/** Whether closing or reloading the tab now gets the browser's own prompt (beforeunload). */
+const unloadAsks = () => { const e = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; };
+/** "Leave without saving?", open: its words. */
+const asked = () => [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find((d) => d.textContent?.includes("Leave without saving?"))?.textContent;
 
 const WF = {
   v: 2, name: "kyb",
@@ -164,6 +168,26 @@ describe("Workflows, a new one", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it("asks before leaving while the create is on its way: one that then fails keeps the form here, and says why", async () => {
+    let answer!: (r: Response) => void;
+    const { v2 } = server((c) => (c.method === "POST" && c.path === "/v2/agents" ? new Promise<Response>((r) => { answer = r; }) : undefined));
+    location.hash = "#/workflows/new";
+    const page = await mount({ v2, go: consoleGo, workflow: null });
+    const name = page.field<HTMLInputElement>("#workflow-name")!;
+    await page.type(name, "Vendor check");
+    await page.click(/^Create workflow$/);
+    await page.click(/^Back to workflows$/);
+    expect(location.hash).toBe("#/workflows/new");
+    expect(asked()).toMatch(/being created/);
+    expect(unloadAsks()).toBe(true);
+    await act(async () => { answer(refusal(422, "input_invalid", "An agent named Vendor check exists.")); });
+    await settle();
+    await page.click(/^Stay$/);
+    expect(location.hash).toBe("#/workflows/new");
+    expect(name.value).toBe("Vendor check");
+    expect(page.host.textContent).toContain("An agent named Vendor check exists.");
+  });
+
   it("refuses pasted text that is not JSON, inline, and sends nothing", async () => {
     const { v2, writes } = server(() => undefined);
     const go = vi.fn();
@@ -241,23 +265,36 @@ describe("Workflows, the editor", () => {
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Leave without saving?");
   });
 
-  it("leaves without asking while a save of what is on screen is on its way, and once it has landed", async () => {
-    const hung = editorServer(undefined, undefined, () => new Promise<Response>(() => {}));
+  it("asks before leaving while a save is on its way, and the tab's close asks too: one that then fails keeps the edits here", async () => {
+    let answer!: (r: Response) => void;
+    const { v2 } = editorServer(undefined, undefined, () => new Promise<Response>((r) => { answer = r; }));
     location.hash = "#/workflows/kyb-check/edit";
-    let page = await mount({ v2: hung.v2, go: consoleGo, workflow: "kyb-check" });
-    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    const page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    const box = page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!;
+    const edited = JSON.stringify(withInstructions("First edit."), null, 2);
+    await page.type(box, edited);
     await page.click(/^Save revision$/);
     await page.click(/^Back to workflows$/);
-    expect(location.hash).toBe("#/workflows");
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    act(() => root?.unmount());
-    document.body.innerHTML = "";
+    expect(location.hash).toBe("#/workflows/kyb-check/edit");
+    expect(asked()).toMatch(/on its way/);
+    expect(unloadAsks()).toBe(true);
+    // Another tab saved first: the save is refused while the question is open.
+    await act(async () => { answer(refusal(412, "precondition_failed", "The agent changed since it was read.")); });
+    await settle();
+    await page.click(/^Stay$/);
+    expect(location.hash).toBe("#/workflows/kyb-check/edit");
+    expect(box.value).toBe(edited);
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("The agent changed since it was read.");
+  });
+
+  it("leaves without asking once the save has landed, and the tab's close no longer asks", async () => {
     const { v2 } = editorServer();
     location.hash = "#/workflows/kyb-check/edit";
-    page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
+    const page = await mount({ v2, go: consoleGo, workflow: "kyb-check" });
     await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
     await page.click(/^Save revision$/);
     expect(page.host.querySelector('[role="status"]')?.textContent).toMatch(/Saved/);
+    expect(unloadAsks()).toBe(false);
     await page.click(/^Back to workflows$/);
     expect(location.hash).toBe("#/workflows");
     expect(document.querySelector('[role="dialog"]')).toBeNull();

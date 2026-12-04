@@ -55,10 +55,9 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
   // Unsaved: the text is not the saved workflow, as JSON (a save compares the same way, editBody). Reformatted or with
   // its keys in another order it is the same workflow; text that does not parse is an edit in progress.
   const dirty = !!agent && !(workflow !== undefined && same(workflow, agent.definition.workflow));
-  // The workflow a save on its way sends: leaving then loses nothing, as that save goes on without the page. An edit typed
-  // since is not in it, so a move away still asks (the same workflow reformatted is no edit, as above).
-  const sending = useRef<unknown>(undefined);
-  const guard = useUnsavedChangesGuard(dirty && !(saving && workflow !== undefined && same(workflow, sending.current)));
+  // A save on its way is still unsaved: the agent moves to the new revision only once it lands. One that fails (another
+  // tab saved first, the network) has only this page to say so, so until then a move away asks and so does the tab's close.
+  const guard = useUnsavedChangesGuard(dirty);
   const onText = (t: string) => { setText(t); setSaved(null); };
 
   const save = async () => {
@@ -69,7 +68,6 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
     const body = editBody(agent, { workflow: next }, note);
     if (body.unchanged) { setProblem({ kind: "other", message: "Nothing to save: this is the saved workflow, and a note alone makes no new revision." }); return; }
     const { unchanged: _unchanged, ...send } = body;
-    sending.current = next;
     setSaving(true); setProblem(null); setSaved(null);
     try {
       const r = await v2.updateDefinition(agent.agent_id, send, etag);
@@ -127,7 +125,7 @@ export function WorkflowEditPage({ v2, agentId, go, upload, limits, nodePanel }:
       </div>
       {running && <WorkflowRunDialog agent={agent} v2={v2} go={go} onClose={() => setRunning(false)} upload={upload} limits={limits} />}
       <ConfirmDialog open={guard.asking} title="Leave without saving?" confirm="Leave" cancel="Stay" onConfirm={guard.leave} onCancel={guard.stay}>
-        The workflow's edits are not saved. Leaving drops them.
+        {saving ? "A save of these edits is on its way. If it fails, leaving now drops them." : dirty ? "The workflow's edits are not saved. Leaving drops them." : "The edits are saved now: leaving drops nothing."}
       </ConfirmDialog>
     </section>
   );
