@@ -196,6 +196,12 @@ test("max_active_runs counts runs, not firings: a conversation's run opened agai
   await store.triggers.update("trg-1", { agentId: "agent-2" });
   assert.equal(await store.triggers.conversation("trg-1", "CA"), undefined, "forgotten with the move");
   assert.equal(await free(), false, "run-1 still holds the one place by the firing that opened it again");
+  // That follow-up's firing past every keep of the history (shown, its key's day, the day's keys): kept while run-1 works,
+  // since nothing else counts run-1 now.
+  await store.triggers.prune("trg-1", { history: 0, dayMs: 0, keepByKey: () => true, kept: 0, now: clock.now + 1 });
+  await store.triggers.prune("trg-1", { history: 0, dayMs: 0, keepByKey: () => false, now: clock.now + 1 });
+  assert.equal((await store.triggers.firing("trg-1", "k-a2"))?.runId, "run-1", "the follow-up's firing outlives the history while its run works");
+  assert.equal(await free(), false, "run-1 still holds the one place after the history was pruned");
   // A run reached by its started firing and by its conversation's row is counted once.
   await store.triggers.update("trg-1", { maxActiveRuns: 3 });
   await store.triggers.record("trg-1", [due("k-c", "CC")]);
