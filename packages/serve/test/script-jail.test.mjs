@@ -13,7 +13,7 @@ import { until } from "./runner-support.mjs";
 
 const { metaTools } = await import("../dist/runner/meta-tools.js");
 const { runPython } = await import("../dist/runner/codemode-python.js");
-const { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
+const { JailedCodemodeSandbox, keepWarmChild, scriptChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
 
 const REAL = process.env[SCRIPT_JAIL_PATH_ENV];
 const LINUX = process.platform === "linux";
@@ -231,6 +231,20 @@ test("a child that speaks before it is ready, or ends before it is, runs no scri
       assert.deepEqual(calls, []);
     }
   }
+});
+
+test("a JavaScript child that never answers ends at the script's deadline, kept in this process, and is killed", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
+  const child = await scriptChild(fakeJail("silent", ""), "javascript", 60);
+  const sandbox = new JailedCodemodeSandbox(child, { memoryLimitBytes: 64 << 20 });
+  const began = Date.now();
+  const run = sandbox.start("return 1;", { startedAt: began, seed: 1, tools: [], signal: new AbortController().signal, timeoutMs: 500, onCall: () => {} });
+  const result = await run.result;
+  const took = Date.now() - began;
+  await sandbox.close();
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.kind, "timeout", JSON.stringify(result.error));
+  assert.ok(took < 2_000, `ended ${took} ms in`);
+  await until(async () => !running(child.pid), "the child is gone", 5_000);
 });
 
 test("a Python child that dies mid-script fails the script in the jail's or the system's words, and is sent no signal once gone (its pid may be another's)", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {

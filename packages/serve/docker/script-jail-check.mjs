@@ -31,14 +31,22 @@ const hosts = () =>
     })
     .map(Number);
 
-/** What the kernel says of `pid`: no_new_privs, seccomp mode, environment names, whether it leads its session. */
+/** What the kernel says of `pid`: no_new_privs, seccomp mode, environment names (null where the child is not dumpable,
+ *  as it is when its Node can't be read: its environment is then no one's to read, this process's included), whether it
+ *  leads its session. */
 function confinement(pid) {
   const status = readFileSync(`/proc/${pid}/status`, "utf8");
   const field = (name) => status.match(new RegExp(`^${name}:\\s*(\\S+)`, "m"))?.[1];
+  let env = null;
+  try {
+    env = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("=")));
+  } catch (error) {
+    if (error.code !== "EACCES") throw error;
+  }
   return {
     noNewPrivs: field("NoNewPrivs"),
     seccomp: field("Seccomp"),
-    env: readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("="))),
+    env,
     sessionLeader: Number(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[3]) === pid,
   };
 }
@@ -59,7 +67,14 @@ async function run(language, script) {
   return { language, answer: { text: answer.text.slice(0, 400), isError: answer.isError === true, structured: answer.structured }, calls, seen };
 }
 
-const jailedRight = (r) => r.answer.structured === "done" && r.calls.join() === "read_file" && r.seen.length === 1 && JSON.stringify(r.seen[0]) === JSON.stringify({ noNewPrivs: "1", seccomp: "2", env: [], sessionLeader: true });
+const jailedRight = (r) =>
+  r.answer.structured === "done" &&
+  r.calls.join() === "read_file" &&
+  r.seen.length === 1 &&
+  r.seen[0].noNewPrivs === "1" &&
+  r.seen[0].seccomp === "2" &&
+  r.seen[0].sessionLeader === true &&
+  (r.seen[0].env === null || r.seen[0].env.length === 0);
 
 if (process.env.AGENTRUN_SCRIPT_JAIL !== "required") problems.push(`AGENTRUN_SCRIPT_JAIL is ${JSON.stringify(process.env.AGENTRUN_SCRIPT_JAIL)}, not required`);
 
