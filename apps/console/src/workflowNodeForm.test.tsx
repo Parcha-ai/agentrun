@@ -3,6 +3,11 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditError, editableFields, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+// The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
+vi.mock("@dsl/edit", async (actual) => {
+  const edit = await actual<typeof import("@dsl/edit")>();
+  return { ...edit, renameKey: vi.fn(edit.renameKey) };
+});
 import { workflowGraph } from "@dsl/graph";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
 import { Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
@@ -328,6 +333,23 @@ describe("NodeForm, what it refuses", () => {
     expect(textControl(host, "instructions").getAttribute("aria-invalid")).toBe("true");
     expect(textControl(host, "instructions").value).toBe("");
   });
+  it("takes no optional label to clear: a kind with a label requires it, and a chain has none", () => {
+    for (const node of [...WORKFLOW_NODE_KINDS.map((kind) => ({ node: kind })), { node: "route", valuePath: "x" }]) {
+      if (editableFields(node).includes("label")) expect(requiredFields(node), node.node).toContain("label");
+    }
+    expect(editableFields({ node: "chain" })).not.toContain("label");
+  });
+  it("refuses a required label cleared, with the rename's own words", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    await type(textControl(host, "label"), "");
+    await leave(textControl(host, "label"));
+    let refused = "";
+    try { rename(allKinds, "/root/steps/1", ""); } catch (error) { refused = (error as EditError).message; }
+    expect(refused).not.toBe("");
+    expect(errorOf(host, "label")).toBe(refused);
+    expect(onDoc).not.toHaveBeenCalled();
+  });
   it("shows a rename's refusal on the label: a name another node holds", async () => {
     const onDoc = vi.fn<Edit>();
     const host = mount(keyed, "/root/steps/0", { onDoc });
@@ -366,6 +388,16 @@ describe("NodeForm, what it refuses", () => {
     expect(errorOf(host, "budget_usd")).toBe("budget_usd takes a number.");
     expect(textControl(host, "budget_usd").value).toBe("1e");
     expect(onDoc).not.toHaveBeenCalled();
+  });
+});
+
+describe("NodeForm, while a field is typed in", () => {
+  it("asks the edits nothing more as each key is typed: whether the node writes under its label is asked once per document", async () => {
+    const host = mount(allKinds, "/root/steps/0");
+    expect(fieldOf(host, "as").hasAttribute("data-locked")).toBe(true);
+    vi.mocked(renameKey).mockClear();
+    for (const text of ["s", "s =>", "s => ({})"]) await type(textControl(host, "code"), text);
+    expect(vi.mocked(renameKey)).not.toHaveBeenCalled();
   });
 });
 

@@ -47,6 +47,9 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className
   const [drafts, setDrafts] = React.useState<Record<string, string>>({});
   const [errors, setErrors] = React.useState<Record<string, string>>({});
   const [renamed, setRenamed] = React.useState<Renamed | null>(null);
+  // A node that writes under its label (an agent, decide, extract or code node with no `as`) takes no `as` here: one
+  // would move what it writes and orphan the readers. Asked of the edits once per document, not on each key typed.
+  const underLabel = React.useMemo(() => writesUnderLabel(doc, path), [doc, path]);
   const node = nodeAt(doc, path);
   if (!node) return <p role="status" className={cn("text-body text-muted-foreground", className)}>No node at {path}.</p>;
 
@@ -58,9 +61,6 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], className
     if (place !== null) placed.set(place, [...(placed.get(place) ?? []), issue.message]);
   }
   const nodeIssues = placed.get("") ?? [];
-  // A node that writes under its label (an agent, decide, extract or code node with no `as`) takes no `as` here: one
-  // would move what it writes and orphan the readers.
-  const underLabel = writesUnderLabel(doc, path);
   const kind = String(node.node) + (node.node === "route" && node.valuePath !== undefined ? " by value" : "");
 
   /** Write a field's new value with the edit it takes, or show why the edit refused it. */
