@@ -530,6 +530,19 @@ test("a run with no run folder on this machine makes its own folder the server u
   assert.deepEqual(modes, [0o700], "made 0700 at its claim, where a folder made under this umask would be 0755");
 });
 
+test("a run with no run folder on this machine refuses a real folder of its name that is open to others, and leaves it", async (t) => {
+  const temp = await scratch(t);
+  const own = runTempFolder(temp, "run-1");
+  await mkdir(own);
+  await chmod(own, 0o755);
+  png(join(own, "page.png"), "Laid there");
+  const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "page.png" });
+  assert.deepEqual(seen, [], "nothing in the open folder reached the decision");
+  assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.match(row.summary ?? "", /is not this server's own/);
+  assert.ok(existsSync(join(own, "page.png")), "a folder the claim refused is left as it was");
+});
+
 test("a run with no run folder on this machine refuses a folder of its name that is not the server's own: a link there is never followed", async (t) => {
   const temp = await scratch(t);
   const elsewhere = await scratch(t);
@@ -671,4 +684,13 @@ test("a runner's start removes the folders under the temporary folder of runs th
   const swept = await sweepEndedWorkflowTemp(server, temp);
   assert.deepEqual(readdirSync(temp).sort(), ["agentrun-workflow-run-2", "agentrun-workflow-run-elsewhere", "unrelated"], "the ended run's folder removed, the rest left");
   assert.deepEqual(swept, { examined: 3, swept: 1, kept: 2, failed: 0 });
+});
+
+test("an image in the documents folder is opened without following a link: one swapped in after its path was checked is refused", async (t) => {
+  const { readCapped } = await import("../dist/pdf-pages.js");
+  const dir = await scratch(t);
+  await writeFile(join(dir, "real.png"), "png bytes");
+  await symlink(join(dir, "real.png"), join(dir, "link.png"));
+  await assert.rejects(readCapped(join(dir, "link.png"), 64), { code: "ELOOP" }, "the link is not followed");
+  assert.equal(Buffer.from(await readCapped(join(dir, "real.png"), 64)).toString(), "png bytes", "the file itself reads");
 });
