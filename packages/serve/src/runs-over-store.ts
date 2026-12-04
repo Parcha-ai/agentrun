@@ -196,12 +196,14 @@ export type MessageMode = "steer" | "answer" | "follow_up";
  *  the row beside its text, for the run's learning alone (runner/learning-end.ts messagesOf); the run takes `content`.
  *  `learn: false` (POST /runs/{id}/messages `learn`): kept on the row in its place, so the run's learning keeps nothing of
  *  the message; the run takes `content` all the same. Refused, nothing written, while a runner of an earlier build is
- *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. */
+ *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. `firing`: a
+ *  conversation's follow-up to a run that ended (trigger-targets.ts conversationMessage, no `queue`): the firing is marked
+ *  sent in the write that opens the run again (store.runs.reopen `firing`), so a firing driven again never opens it twice. */
 export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: { triggerId: string; key: string } } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -261,7 +263,7 @@ export async function message(
     const queued = await queue({ kind: "steer", body });
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
-  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed);
+  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing);
   return { mode, messageId };
 }
 
@@ -271,8 +273,9 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
 /** The message's steer row: one door. A run the store holds final takes no new row (RunFinal); the message then goes
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
  *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both).
- *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written. */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed): Promise<void> {
+ *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
+ *  `firing`: marked sent in the reopen's own write (message `firing`). */
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: { triggerId: string; key: string }): Promise<void> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const sealed = launchSealed ? { launchSealed } : undefined;
   try {
@@ -280,7 +283,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
     try {
-      await store.runs.reopen(moment.id, command, sealed);
+      await store.runs.reopen(moment.id, command, { ...sealed, ...(firing ? { firing } : {}) });
     } catch (again) {
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now

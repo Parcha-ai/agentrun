@@ -1352,8 +1352,11 @@ export interface Runs {
    *  Only an agentic run that ended completed (state 'ended') or that a person stopped (state 'stopped', outcome
    *  'stopped'), not imported and not a learning run, reopens: a workflow, a failed or cancelled run, any other, or none
    *  is RunFinal, and nothing is written. With `endedAt`, only the run whose end is at that time (a grade's round opens
-   *  the end it read, never a later one): any other is RunFinal too. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number }): Promise<Command>;
+   *  the end it read, never a later one): any other is RunFinal too. With `firing` (a conversation's event, the follow-up
+   *  it is: triggers.ts converse), that firing is marked sent with this run and its trigger's streak reset in the same
+   *  transaction, under its trigger's row lock taken first (as store.triggers.message takes it); a firing that is gone or
+   *  no longer due is FiringMoved, and nothing is written, so a firing driven again never opens the run twice. */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: { readonly triggerId: string; readonly key: string } }): Promise<Command>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the

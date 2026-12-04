@@ -117,3 +117,23 @@ test("a trigger's conversations: kept with their run, last written only forward,
   assert.equal(await store.triggers.remove("trg-1"), true);
   assert.equal(await store.triggers.conversation("trg-1", "C1:1.1"), undefined, "gone with its trigger");
 });
+
+test("a conversation's firing keeps its run as the conversation's in the write that starts it; a follow-up that opens that run again is marked sent in the reopen's own write, once", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  await store.triggers.record("trg-1", [{ key: "k-open", by: "webhook", nominalAt: clock.now, status: "due", attrs: { conversation: "C1:1.1", user: "U1" } }]);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-open", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  assert.equal((await store.triggers.conversation("trg-1", "C1:1.1"))?.runId, "run-1", "kept with its run, from the attrs its start cleared");
+  assert.equal((await store.triggers.firing("trg-1", "k-open")).attrs, null);
+  // The run completes; the conversation's next event opens it again, its firing marked sent in that same write.
+  await store.runs.update(await store.claim("run-1", "runner-a", { leaseMs: 30_000 }), { state: "ended" });
+  // A firing no longer due (one driven again after its reopen landed, or another settle of it): refused, nothing written.
+  await assert.rejects(store.runs.reopen("run-1", { kind: "steer", body: { text: "More." } }, { firing: { triggerId: "trg-1", key: "k-open" } }), (error) => error instanceof stored.FiringMoved);
+  assert.equal((await store.runs.get("run-1")).state, "ended", "not opened");
+  assert.equal((await store.commands("run-1", 0)).filter((row) => row.kind === "steer").length, 0, "no steer written");
+  await store.triggers.record("trg-1", [{ key: "k-next", by: "webhook", nominalAt: clock.now, status: "due", attrs: { conversation: "C1:1.1" } }]);
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "More." } }, { firing: { triggerId: "trg-1", key: "k-next" } });
+  const next = await store.triggers.firing("trg-1", "k-next");
+  assert.deepEqual([next.status, next.runId, (await store.runs.get("run-1")).state], ["sent", "run-1", "running"]);
+  assert.equal((await store.commands("run-1", 0)).filter((row) => row.kind === "steer").length, 1);
+});
