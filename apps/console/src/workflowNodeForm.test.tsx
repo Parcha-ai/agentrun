@@ -10,12 +10,12 @@ vi.mock("@dsl/edit", async (actual) => {
 });
 import { workflowGraph } from "@dsl/graph";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
-import { Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
+import { Checkbox as ConsoleCheckbox, Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
 import { Picker as ConsolePicker } from "@/components/ui/picker";
 import { Switch as ConsoleSwitch } from "@/components/ui/switch";
 import type { Capabilities } from "@/lib/v2";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "@/workflow-ui/components/NodeForm";
-import { Field, Input, Textarea } from "@/workflow-ui/ui/field";
+import { Checkbox, Field, Input, Textarea } from "@/workflow-ui/ui/field";
 import { Picker } from "@/workflow-ui/ui/picker";
 import { Switch } from "@/workflow-ui/ui/switch";
 import { editField, nodeFields, writesUnderLabel } from "@/workflow-ui/lib/nodeFields";
@@ -406,11 +406,20 @@ describe("NodeForm, while a field is typed in", () => {
   });
 });
 
-// What the host hands on of the server's GET /v2/capabilities answer, as serve lists it: its model tiers, and the
-// providers a decision node runs on.
+// What the host hands on of the server's GET /v2/capabilities answer, as serve lists it: its model tiers, its tools, the
+// tools a workflow's model node may name, and the providers a decision node runs on.
 const capabilities: NonNullable<NodeFormOptions["capabilities"]> = {
   models: { fast: "acme/small-1", default: "acme/mid-2", strong: "acme/large-3" },
+  tools: [
+    { name: "read", available: true, summary: "Read a file.", calls: false },
+    { name: "web_fetch", available: true, summary: "Fetch a page.", blurb: "Reads a web page.", calls: true },
+    { name: "browser", available: false, reason: "Needs BROWSERBASE_API_KEY.", summary: "Drive a browser.", calls: false },
+    { name: "llm", available: true, summary: "Ask a model.", calls: true },
+    { name: "pdf_pages", available: false, reason: "Needs pdftoppm.", summary: "Draw a PDF's pages.", calls: true },
+    { name: "tools_search", available: true, summary: "Search the run's tools.", calls: true, meta: true },
+  ],
   workflows: {
+    node_tools: ["read", "web_fetch", "browser"],
     decisions: { providers: [{ id: "jev", available: true }, { id: "parallel", available: false, reason: "Needs PARALLEL_API_KEY." }, { id: "openrouter", available: true, note: "Answers through OpenRouter." }] },
   },
 };
@@ -459,6 +468,62 @@ describe("NodeForm, choices from the server", () => {
     expect(options.find((option) => option.value === "fast")!.text).toContain("acme/small-1");
     expect(options.find((option) => option.value === "strong")!.text).toContain("acme/large-3");
   });
+  /** A tools field's boxes: each one's tool, whether it is ticked or shut, and its words. */
+  const boxesOf = (host: Element) => [...fieldOf(host, "tools").querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+    .map((box) => ({ value: box.value, checked: box.checked, disabled: box.disabled, text: box.closest("label")?.textContent ?? "" }));
+  const tick = async (host: Element, tool: string) => { await act(async () => { fieldOf(host, "tools").querySelector<HTMLInputElement>(`input[value="${tool}"]`)!.click(); }); };
+  it("offers a model node's tools among those the server lets a node name, one that does not run here shut with its reason", () => {
+    for (const path of ["/root/steps/1", "/root/steps/2", "/root/steps/3", "/root/steps/13"]) {
+      const host = mount(allKinds, path, { options: { capabilities } });
+      expect(fieldOf(host, "tools").getAttribute("data-choice"), path).toBe("many");
+      const boxes = boxesOf(host);
+      expect(boxes.map((box) => [box.value, box.checked, box.disabled]), path).toEqual([["read", false, false], ["web_fetch", false, false], ["browser", false, true]]);
+      expect(boxes[1]!.text).toContain("Reads a web page.");
+      expect(boxes[0]!.text).toContain("Read a file.");
+      expect(boxes[2]!.text).toContain("Needs BROWSERBASE_API_KEY.");
+      drop(host);
+    }
+  });
+  it("writes the tools ticked through setField, in the order they were ticked, and none ticked removes the field", async () => {
+    const onDoc = vi.fn<Edit>();
+    const path = "/root/steps/1";
+    const host = mount(allKinds, path, { onDoc, options: { capabilities } });
+    await tick(host, "web_fetch");
+    const one = setField(allKinds, path, "tools", ["web_fetch"]);
+    expect(onDoc.mock.calls[0]).toEqual([one.doc, one]);
+    await tick(host, "read");
+    const two = setField(one.doc, path, "tools", ["web_fetch", "read"]);
+    expect(onDoc.mock.calls[1]).toEqual([two.doc, two]);
+    await tick(host, "web_fetch");
+    await tick(host, "read");
+    const none = setField(setField(two.doc, path, "tools", ["read"]).doc, path, "tools", undefined);
+    expect(onDoc.mock.calls[3]).toEqual([none.doc, none]);
+    expect(at(none.doc, path).tools).toBeUndefined();
+  });
+  it("keeps a tool the node names that the server does not list, or does not run, ticked and open", async () => {
+    const onDoc = vi.fn<Edit>();
+    const path = "/root/steps/1";
+    const doc = setField(allKinds, path, "tools", ["browser", "mystery"]).doc;
+    const host = mount(doc, path, { onDoc, options: { capabilities } });
+    expect(boxesOf(host).map((box) => [box.value, box.checked, box.disabled])).toEqual([["read", false, false], ["web_fetch", false, false], ["browser", true, false], ["mystery", true, false]]);
+    await tick(host, "mystery");
+    const expected = setField(doc, path, "tools", ["browser"]);
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
+  it("offers a call node's tool among those the server's call nodes call, keeping the one it names", async () => {
+    const onDoc = vi.fn<Edit>();
+    const path = "/root/steps/9/branches/0";
+    const host = mount(allKinds, path, { onDoc, options: { capabilities } });
+    expect(fieldOf(host, "tool").getAttribute("data-choice")).toBe("one");
+    const tool = picker(fieldOf(host, "tool"), "tool")!;
+    expect(tool.getAttribute("data-value")).toBe("lookup");
+    const options = await optionsOf(tool);
+    expect(options.map((option) => [option.value, option.disabled])).toEqual([["", false], ["web_fetch", false], ["llm", false], ["pdf_pages", true], ["lookup", false]]);
+    expect(options.find((option) => option.value === "pdf_pages")!.text).toContain("Needs pdftoppm.");
+    await pick(tool, "llm");
+    const expected = setField(allKinds, path, "tool", "llm");
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
   it("keeps a decision node's model a text field: the server lists no models for a decision provider", () => {
     const host = mount(allKinds, "/root/steps/4", { options: { capabilities } });
     expect(fieldOf(host, "model").querySelector("input")).toBeTruthy();
@@ -469,8 +534,13 @@ describe("NodeForm, choices from the server", () => {
     expect(fieldOf(host, "provider").querySelector("input")).toBeTruthy();
     expect(fieldOf(host, "provider").hasAttribute("data-choice")).toBe(false);
     drop(host);
+    const call = mount(allKinds, "/root/steps/9/branches/0");
+    expect(fieldOf(call, "tool").querySelector("input")).toBeTruthy();
+    drop(call);
     const agent = mount(allKinds, "/root/steps/1");
     expect((await optionsOf(picker(fieldOf(agent, "tier"), "tier")!)).map((option) => option.text)).toEqual(["Not set", "fast", "default", "strong"]);
+    expect(fieldOf(agent, "tools").getAttribute("data-input")).toBe("json");
+    expect(fieldOf(agent, "tools").querySelector("textarea")).toBeTruthy();
   });
 });
 
@@ -526,6 +596,9 @@ describe("the workflow views' own fields", () => {
     expect(markup(createElement(Field, { label: "Name", required: true, error: "e", children: createElement(Input) }))).toBe(markup(createElement(ConsoleField, { label: "Name", required: true, error: "e", children: createElement(ConsoleInput) })));
     for (const props of [{ checked: true, onChange: () => {} }, { checked: false, onChange: () => {}, label: "On", busy: true }, { checked: false, onChange: () => {}, disabled: true, labelledBy: "x" }]) {
       expect(markup(createElement(Switch, props))).toBe(markup(createElement(ConsoleSwitch, props)));
+    }
+    for (const props of [{ label: "read", value: "read", checked: true, onChange: () => {} }, { label: "browser", note: "Needs a key.", disabled: true, checked: false, onChange: () => {} }]) {
+      expect(markup(createElement(Checkbox, props))).toBe(markup(createElement(ConsoleCheckbox, props)));
     }
   });
 });

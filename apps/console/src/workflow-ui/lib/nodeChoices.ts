@@ -1,6 +1,7 @@
-// The fields of a node whose value is one of a known set, and that set: a decision node's provider among the server's
-// decision providers, a model node's tier with the model it runs on here. Each set comes from what the host hands on
-// of the server's capabilities; a field with no such set, or a host that hands on none, keeps its plain input.
+// The fields of a node whose value is one of a known set, or some of one, and that set: a decision node's provider among
+// the server's decision providers, a model node's tier with the model it runs on here, the tools a model node names
+// among those a node may name, the tool a call node calls among those call nodes call. Each set comes from what the host
+// hands on of the server's capabilities; a field with no such set, or a host that hands on none, keeps its plain input.
 
 import type { NodeField } from "./nodeFields";
 
@@ -9,7 +10,12 @@ import type { NodeField } from "./nodeFields";
 export type NodeFormCapabilities = {
   /** The model each tier of a model node runs on here. */
   models?: { fast?: string | null; default?: string | null; strong?: string | null };
+  /** The server's tools: whether each runs here and why not, what it does, whether a call node calls it, and whether it
+   *  is a host tool over the run's own (`meta`), which nothing names. */
+  tools?: readonly { name: string; available: boolean; reason?: string; summary?: string; blurb?: string; calls?: boolean; meta?: boolean }[];
   workflows?: {
+    /** The tools a workflow's model node may name. */
+    node_tools?: readonly string[];
     /** The providers a decision node's questions run on: whether each runs here, and why not. */
     decisions?: { providers?: readonly { id: string; available: boolean; reason?: string; note?: string }[] };
   };
@@ -17,8 +23,8 @@ export type NodeFormCapabilities = {
 
 /** One choice: the value it writes, its words, what it says under them, and whether it cannot be picked. */
 export type Choice = { value: string; label: string; description?: string; disabled?: boolean };
-/** A field's choices: its value is one of `options`. */
-export type FieldChoices = { options: Choice[] };
+/** A field's choices: its value is one of `options`, or with `many` a list of some of them. */
+export type FieldChoices = { many: boolean; options: Choice[] };
 
 const TIERS = ["fast", "default", "strong"] as const;
 const isTier = (value: string): value is typeof TIERS[number] => (TIERS as readonly string[]).includes(value);
@@ -27,11 +33,21 @@ const isTier = (value: string): value is typeof TIERS[number] => (TIERS as reado
  *  document holds that the set lacks is kept among them, and so is one the server does not run: the form never drops
  *  or shuts what the document says. */
 export function fieldChoices(field: NodeField, value: unknown, capabilities: NodeFormCapabilities | undefined): FieldChoices | undefined {
+  const tools = capabilities?.tools ?? [];
+  const nodeTools = capabilities?.workflows?.node_tools;
+  if (field.name === "tools" && nodeTools) {
+    const named = Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : [];
+    const offers = nodeTools.map((name) => tools.find((tool) => tool.name === name) ?? { name, available: true });
+    return keepAll(named, offers.map((offer) => toolChoice(offer, named.includes(offer.name))), "Not a tool this server lets a node name.");
+  }
+  if (field.name === "tool" && capabilities?.tools) {
+    return keep(value, tools.filter((tool) => tool.calls && !tool.meta).map((tool) => toolChoice(tool, tool.name === value)), "Not a tool this server's call nodes call.");
+  }
   const providers = capabilities?.workflows?.decisions?.providers;
   if (field.name === "provider" && providers) {
     return keep(value, providers.map((offer) => ({
       value: offer.id, label: offer.id,
-      ...(offer.available ? (offer.note ? { description: offer.note } : {}) : { description: offer.reason ?? "Does not run on this server.", disabled: offer.id !== value }),
+      ...(offer.available ? (offer.note ? { description: offer.note } : {}) : { description: offer.reason ?? "Does not run on this server.", ...(offer.id === value ? {} : { disabled: true }) }),
     })), "Not a provider this server lists.");
   }
   const models = capabilities?.models;
@@ -44,7 +60,20 @@ export function fieldChoices(field: NodeField, value: unknown, capabilities: Nod
   return undefined;
 }
 
+type ToolOffer = NonNullable<NodeFormCapabilities["tools"]>[number];
+/** A tool as a choice: what it does, or why it does not run here, and shut then unless the node names it already. */
+const toolChoice = (tool: ToolOffer, named: boolean): Choice => ({
+  value: tool.name, label: tool.name,
+  ...(tool.available
+    ? (tool.blurb ?? tool.summary ? { description: tool.blurb ?? tool.summary } : {})
+    : { description: tool.reason ?? "Does not run on this server.", ...(named ? {} : { disabled: true }) }),
+});
+
 /** `options`, with the document's value added when they lack it. */
 function keep(value: unknown, options: Choice[], note: string): FieldChoices {
-  return { options: typeof value === "string" && value !== "" && !options.some((option) => option.value === value) ? [...options, { value, label: value, description: note }] : options };
+  return { many: false, options: typeof value === "string" && value !== "" && !options.some((option) => option.value === value) ? [...options, { value, label: value, description: note }] : options };
+}
+/** `options`, with each of the document's values they lack added. */
+function keepAll(values: readonly string[], options: Choice[], note: string): FieldChoices {
+  return { many: true, options: [...options, ...values.filter((value) => !options.some((option) => option.value === value)).map((value) => ({ value, label: value, description: note }))] };
 }

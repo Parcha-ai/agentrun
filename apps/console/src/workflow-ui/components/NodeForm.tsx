@@ -4,7 +4,7 @@ import { cn } from "../lib/cn";
 import { type FieldChoices, fieldChoices, type NodeFormCapabilities } from "../lib/nodeChoices";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Chip } from "../ui/chip";
-import { Field, Input, Textarea } from "../ui/field";
+import { Checkbox, Field, Input, Textarea } from "../ui/field";
 import { Picker } from "../ui/picker";
 import { Switch } from "../ui/switch";
 
@@ -17,8 +17,9 @@ import { Switch } from "../ui/switch";
 export type NodeFormIssue = { path: string; code?: string; message: string };
 
 /** What the host knows that a node's fields choose from. `capabilities`: the server's GET /v2/capabilities answer (the
- *  console's `client.capabilities()`), as it is: a decision node's provider is then one of its decision providers, and a
- *  model node's tier names the model it runs on. With none, each such field is the plain one. */
+ *  console's `client.capabilities()`), as it is: a decision node's provider is then one of its decision providers, a
+ *  model node's tier names the model it runs on, its tools are ticked among those a node may name, and a call node's
+ *  tool is one of those call nodes call. With none, each such field is the plain one. */
 export type NodeFormOptions = { capabilities?: NodeFormCapabilities };
 
 /** `doc`: the workflow document; `path`: the JSON Pointer of the node to edit, as `workflowGraph` gives it. `onDoc`: called
@@ -121,11 +122,12 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const messages = [...(error ? [error] : []), ...fieldIssues];
           const mentions = renamed?.field === field.name ? renamed : null;
           const locked = field.name === "as" && underLabel;
-          const choices = !locked && (value === undefined || typeof value === "string") ? fieldChoices(field, value, options?.capabilities) : undefined;
+          const offered = locked ? undefined : fieldChoices(field, value, options?.capabilities);
+          const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
           return (
             <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
-              {...(choices ? { "data-choice": "one" } : {})}>
-              <Field label={field.name} required={field.required} note={field.description} group={input.kind === "boolean" ? "heading" : undefined}
+              {...(choices ? { "data-choice": choices.many ? "many" : "one" } : {})}>
+              <Field label={field.name} required={field.required} note={field.description} group={choices?.many ? true : input.kind === "boolean" ? "heading" : undefined}
                 hint={locked ? LABEL_KEY_HINT : undefined}
                 error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
                 warning={mentions ? <MentionsNotice doc={doc} renamed={mentions} /> : undefined}>
@@ -180,8 +182,24 @@ function FieldControl({ field, input, value, draft, onDraft, onCommit, onRevert,
 }
 
 /** A field whose value is one of a known set: a picker of the set, with Not set first for a field the node may leave
- *  out. It writes at once. */
+ *  out; or some of one: a box for each, a new one ticked going last, and none ticked removing the field. It writes at
+ *  once. */
 function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; choices: FieldChoices; value: unknown; onValue: (value: unknown) => void }) {
+  if (choices.many) {
+    const ticked = Array.isArray(value) ? (value as string[]) : [];
+    return (
+      <div className="space-y-2">
+        {choices.options.map((option) => (
+          <Checkbox key={option.value} value={option.value} label={<span className="font-mono">{option.label}</span>} note={option.description} disabled={option.disabled}
+            checked={ticked.includes(option.value)}
+            onChange={(event) => {
+              const next = event.target.checked ? [...ticked, option.value] : ticked.filter((name) => name !== option.value);
+              onValue(next.length ? next : undefined);
+            }} />
+        ))}
+      </div>
+    );
+  }
   return <Picker label={field.name} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
     options={field.required ? choices.options : [{ value: "", label: "Not set" }, ...choices.options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
 }
