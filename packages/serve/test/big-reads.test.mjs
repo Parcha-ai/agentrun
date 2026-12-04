@@ -92,3 +92,25 @@ test("an answer's bound is never under what it serializes to, so one within a pa
     assert.ok(bound >= bytes, `bound ${bound} under ${bytes} serialized, value ${i}`);
   }
 });
+
+test("a turn whose commit is past the channel's frame (several full-size images) fails as TurnTooLarge, naming its bytes and the frame, and the channel goes on", async (t) => {
+  const { duplexPair } = await import("node:stream");
+  const { Channel, TurnTooLarge } = await import("../dist/runner/run-channel.js");
+  const { registerRunErrors } = await import("../dist/runner/run-errors.js");
+  const { commitWithin } = await import("../dist/runner/big-reads.js");
+  registerRunErrors();
+  const [a, b] = duplexPair();
+  const runner = new Channel(a, { maxFrame: FRAME });
+  const child = new Channel(b, { maxFrame: FRAME });
+  t.after(() => (runner.close(), child.close()));
+  const commits = [];
+  runner.expose("journal", (method, args) => (commits.push(method), { result: { ok: true }, seqs: [] }));
+  // One turn's tool results, each an image near the cap a model is handed (scaled to the frame): 9 of them.
+  const image = "i".repeat(Math.floor(FRAME / 8));
+  const turn = [Array.from({ length: 9 }, (_, i) => ({ type: "entry", value: { id: 10 + i, conversationId: 1, kind: "message", data: { role: "toolResult", toolCallId: `call-${i}`, content: [{ type: "image", mimeType: "image/png", data: image }] } } }))];
+  await assert.rejects(commitWithin(() => child.call("journal", "commit", [turn])), (error) => error instanceof TurnTooLarge && /^turn result too large \(\d+ bytes, frame 65536\)$/.test(error.message), "named, with its bytes and the frame");
+  assert.deepEqual(commits, [], "nothing of it reached the runner");
+  // One image less than the frame holds commits.
+  assert.deepEqual(await commitWithin(() => child.call("journal", "commit", [[turn[0][0]]])), { result: { ok: true }, seqs: [] });
+  assert.equal(runner.closed, false);
+});
