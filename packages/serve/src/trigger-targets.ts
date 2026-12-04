@@ -218,7 +218,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
    *  a person's message is (runs-over-store message, answers "question": a steer, the answer to its question, a
    *  follow-up), from the trigger. A run that has not ended takes it through the trigger's door (store.triggers.message:
    *  its row and the firing marked sent in one write, within `bound`); one that completed, or that a person stopped, opens
-   *  again with it as a person's follow-up does, and the engine marks the firing sent after. */
+   *  again with it as a person's follow-up does, the firing marked sent in the reopen's own write (store.runs.reopen
+   *  `firing`), so a firing driven again after a stop between the two never opens it twice. */
   async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }): Promise<void | { skipped: string }> {
     const triggerId = (from as { trigger_id: string }).trigger_id;
     const queue = async (command: SteerCommand) => {
@@ -232,7 +233,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         origin: from,
         requestId: key,
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
-        ...(run.terminal ? {} : { queue }),
+        ...(run.terminal ? { firing: { triggerId, key } } : { queue }),
       }));
       if (sent.skipped !== undefined) return { skipped: sent.skipped };
     } catch (error) {

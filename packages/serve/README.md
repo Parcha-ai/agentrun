@@ -3980,8 +3980,10 @@ The answer is the firing, with its `conversation` and its `run_id`: at once for 
 for one that starts a run until that run has started. A client reads it then from
 `GET /v2/triggers/{trigger_id}/firings/{firing_key}`, the one firing by its key, readable with a token and scoped to the
 workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active, and
-past it a thread's first event waits due. The trigger keeps a thread 30 days after its last event, and its 1,000
-latest threads: past either, the thread's next event that opens starts a new run.
+past it a thread's first event waits due, as does an event that would open a completed run again. A thread's later
+events received while its first still waits wait behind it and reach the run it starts. The trigger keeps a thread 30
+days after its last event, and its 1,000 latest threads: past either, the thread's next event that opens starts a new
+run. A trigger moved to another agent forgets its threads.
 
 ### Composio triggers
 
