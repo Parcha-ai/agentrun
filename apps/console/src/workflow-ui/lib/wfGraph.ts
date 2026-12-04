@@ -47,7 +47,17 @@ const WORD: Record<string, string> = { review: "needs review", "not-run": "", pe
 type Node = { path: string; kind: string; label: string; via: string };
 type Kid = { node: Node; order: number; name: string | null };
 type Box = { w: number; h: number; cx: number; exit?: boolean; place: (x: number, y: number) => void };
-type Ctx = { svg: SVGSVGElement; kids: Record<string, Kid[]>; marks: GraphMarks; taken: Set<string> };
+/** The room around the nodes: the drawing's edge, between a chain's steps, between branches, over a branch's name,
+ *  under the branches, inside a frame. An editor asks for more, for the controls it draws between the nodes. */
+type Room = { pad: number; gap: number; branchGap: number; names: number; join: number; frame: number };
+const ROOM: Room = { pad: PAD, gap: GAP, branchGap: BRANCH_GAP, names: NAMES, join: JOIN, frame: FRAME };
+const ROOMY: Room = { pad: 32, gap: 36, branchGap: 48, names: NAMES + 22, join: JOIN + 14, frame: FRAME + 16 };
+
+type Rect = { x: number; y: number; w: number; h: number };
+/** Where the drawing put each node: its whole box (`cx` its spine, from the box's left), and its card or exit pill. A
+ *  chain with steps has a box and no card. */
+export type GraphLayout = { w: number; h: number; boxes: Record<string, Rect & { cx: number }>; cards: Record<string, Rect> };
+type Ctx = { svg: SVGSVGElement; kids: Record<string, Kid[]>; marks: GraphMarks; taken: Set<string>; room: Room; boxes: GraphLayout["boxes"]; cards: GraphLayout["cards"] };
 
 function el(tag: string, attrs: Record<string, string | number> | null, ...kids: (Node_ | string | null | undefined | (Node_ | string | null)[])[]): SVGElement {
   const n = document.createElementNS(NS, tag);
@@ -152,6 +162,7 @@ function card(ctx: Ctx, g: SVGElement, node: Node, x: number, y: number) {
   const kind = (ran && !meta?.decision ? kindWithModel(node.kind, ran) : node.kind) + (mcp ? ` · ${mcp.tool} on ${mcp.server}` : meta?.tool ? ` · ${meta.tool}` : node.via ? ` · ${node.via}` : "") + (meta?.decision && nq ? ` · ${nq} ${nq === 1 ? "question" : "questions"}` : "");
   const badges = [meta?.images?.length ? "IMG" : "", meta?.web ? "WEB" : "", mcp ? "MCP" : ""].filter(Boolean);
   const badgeW = badges.reduce((s, b) => s + tagWidth(b) + 4, 0);
+  ctx.cards[node.path] = { x, y, w: W, h };
   if (l.selected) g.appendChild(el("rect", { x: x - 4, y: y - 4, width: W + 8, height: h + 8, class: "sel" }));
   add(g, [
     el("rect", { x, y, width: W, height: h, class: "box" }),
@@ -192,6 +203,7 @@ function exitRow(ctx: Ctx, node: Node, alone: boolean): Box {
       const g = group(ctx, node, "exit");
       const mid = y + ROW / 2;
       let at = x + TICK + pill;
+      ctx.cards[node.path] = { x: x + TICK, y: mid - PILL / 2, w: pill, h: PILL };
       if (alone) g.appendChild(wire(x, y, x, y + ROW, "spine"));
       if (l.selected) g.appendChild(el("rect", { x: x + TICK - 3, y: mid - PILL / 2 - 3, width: pill + 6, height: PILL + 6, class: "sel" }));
       add(g, [
@@ -207,9 +219,10 @@ function exitRow(ctx: Ctx, node: Node, alone: boolean): Box {
 
 /** A chain: its steps down one spine, from each card's bottom to the next card's top through the exits' rows between. */
 function chainBox(ctx: Ctx, node: Node, kids: Kid[]): Box {
-  const parts = kids.map((k) => (k.node.kind === "escalate" ? exitRow(ctx, k.node, false) : layout(ctx, k.node)));
-  let left = W / 2, right = W / 2, h = -GAP;
-  for (const p of parts) { left = Math.max(left, p.cx); right = Math.max(right, p.w - p.cx); h += p.h + GAP; }
+  const parts = kids.map((k) => (k.node.kind === "escalate" ? tracked(ctx, k.node.path, exitRow(ctx, k.node, false)) : layout(ctx, k.node)));
+  const { gap } = ctx.room;
+  let left = W / 2, right = W / 2, h = -gap;
+  for (const p of parts) { left = Math.max(left, p.cx); right = Math.max(right, p.w - p.cx); h += p.h + gap; }
   return {
     w: left + right, h, cx: left,
     place: (x, y) => {
@@ -218,7 +231,7 @@ function chainBox(ctx: Ctx, node: Node, kids: Kid[]): Box {
       let at = y;
       let from: number | null = null;
       parts.forEach((p, i) => {
-        if (i) at += GAP;
+        if (i) at += gap;
         if (p.exit) { if (from === null) from = at; }
         else if (from !== null) g.appendChild(wire(spine, from, spine, at, "spine"));
         p.place(p.exit ? spine : spine - p.cx, at);
@@ -235,13 +248,14 @@ function fanBox(ctx: Ctx, node: Node, kids: Kid[]): Box {
   const ch = cardH(ctx, node);
   const branches = kids.map((kid) => ({ kid, box: layout(ctx, kid.node), x: 0, c: 0 }));
   let at = 0, deepest = 0;
-  branches.forEach((b, i) => { if (i) at += BRANCH_GAP; b.x = at; b.c = at + b.box.cx; at += b.box.w; deepest = Math.max(deepest, b.box.h); });
+  const { branchGap, names, join: joinH } = ctx.room;
+  branches.forEach((b, i) => { if (i) at += branchGap; b.x = at; b.c = at + b.box.cx; at += b.box.w; deepest = Math.max(deepest, b.box.h); });
   const last = branches.length - 1;
   const mid = Math.round((branches[0].c + branches[last].c) / 2);
   const left = Math.min(0, mid - W / 2);
   const right = Math.max(at, mid + W / 2);
-  const top = ch + FAN + NAMES;
-  const h = top + deepest + JOIN;
+  const top = ch + FAN + names;
+  const h = top + deepest + joinH;
   return {
     w: right - left, h, cx: mid - left,
     place: (x, y) => {
@@ -336,12 +350,13 @@ function itemGrid(ctx: Ctx, node: Node) {
 /** A map, a loop or a child workflow: its card on the top edge of a frame around its body; a map's item cells between. */
 function frameBox(ctx: Ctx, node: Node, body: Node): Box {
   const inner = layout(ctx, body);
+  const { frame } = ctx.room;
   const ch = cardH(ctx, node);
   const grid = node.kind === "map" ? itemGrid(ctx, node) : null;
-  const gh = grid ? grid.h + FRAME : 0;
-  const left = Math.max(W / 2, inner.cx, grid ? grid.w / 2 : 0) + FRAME;
-  const right = Math.max(W / 2, inner.w - inner.cx, grid ? grid.w / 2 : 0) + FRAME;
-  const h = ch + FRAME + gh + inner.h + FRAME;
+  const gh = grid ? grid.h + frame : 0;
+  const left = Math.max(W / 2, inner.cx, grid ? grid.w / 2 : 0) + frame;
+  const right = Math.max(W / 2, inner.w - inner.cx, grid ? grid.w / 2 : 0) + frame;
+  const h = ch + frame + gh + inner.h + frame;
   return {
     w: left + right, h, cx: left,
     place: (x, y) => {
@@ -349,17 +364,17 @@ function frameBox(ctx: Ctx, node: Node, body: Node): Box {
       const c = x + left;
       add(g, el("rect", { x, y: y + ch / 2, width: left + right, height: h - ch / 2, class: "frame" }));
       if (grid) {
-        add(g, wire(c, y + ch, c, y + ch + FRAME));
-        add(g, wire(c, y + ch + FRAME + grid.h, c, y + ch + FRAME + gh));
-      } else add(g, wire(c, y + ch, c, y + ch + FRAME));
-      add(g, wire(c, y + ch + FRAME + gh + inner.h, c, y + h));
+        add(g, wire(c, y + ch, c, y + ch + frame));
+        add(g, wire(c, y + ch + frame + grid.h, c, y + ch + frame + gh));
+      } else add(g, wire(c, y + ch, c, y + ch + frame));
+      add(g, wire(c, y + ch + frame + gh + inner.h, c, y + h));
       card(ctx, g, node, c - W / 2, y);
       if (grid) {
         const cells = el("g", { class: "items" });
-        grid.place(cells, c, y + ch + FRAME);
+        grid.place(cells, c, y + ch + frame);
         g.appendChild(cells);
       }
-      inner.place(c - inner.cx, y + ch + FRAME + gh);
+      inner.place(c - inner.cx, y + ch + frame + gh);
     },
   };
 }
@@ -374,7 +389,16 @@ function drawnAs(node: Node, kids: Kid[]): "exit" | "leaf" | "chain" | "fan" | "
   return "frame";
 }
 
+/** `box`, its place written down in the layout as it is drawn. */
+function tracked(ctx: Ctx, path: string, box: Box): Box {
+  return { ...box, place: (x, y) => { ctx.boxes[path] = { x, y, w: box.w, h: box.h, cx: box.cx }; box.place(x, y); } };
+}
+
 function layout(ctx: Ctx, node: Node): Box {
+  return tracked(ctx, node.path, layoutOf(ctx, node));
+}
+
+function layoutOf(ctx: Ctx, node: Node): Box {
   const kids = ctx.kids[node.path] ?? [];
   const as = drawnAs(node, kids);
   if (as === "exit") return exitRow(ctx, node, true);
@@ -406,32 +430,36 @@ const nodesOf = (graph: GraphInput | null | undefined): Node[] => (graph && Arra
   .map((n) => ({ path: n.path, kind: n.kind, label: String(n.label ?? n.kind), via: typeof n.via === "string" ? n.via : "" }));
 
 /** Draws `graph` (the DSL's workflowGraph) into `svg` at its natural size, which CSS shrinks to fit and never grows.
- *  Drawing again clears the last. Returns the drawing's size. */
-export function drawWorkflowGraph(svg: SVGSVGElement, graph: GraphInput | null | undefined, marks: GraphMarks = {}): { w: number; h: number } {
+ *  Drawing again clears the last. Returns the drawing's size and where it put each node. `roomy` leaves room between
+ *  the nodes for the controls an editor draws over them. */
+export function drawWorkflowGraph(svg: SVGSVGElement, graph: GraphInput | null | undefined, marks: GraphMarks = {}, { roomy = false }: { roomy?: boolean } = {}): GraphLayout {
   while (svg.firstChild) svg.removeChild(svg.firstChild);
   svg.classList.add("wf");
   const tree = treeOf(nodesOf(graph));
-  const size = (w: number, h: number) => {
+  const room = roomy ? ROOMY : ROOM;
+  const { pad } = room;
+  const boxes: GraphLayout["boxes"] = {}, cards: GraphLayout["cards"] = {};
+  const size = (w: number, h: number): GraphLayout => {
     svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     svg.setAttribute("width", String(w));
     svg.setAttribute("height", String(h));
     svg.style.setProperty("min-width", `${Math.min(w, 480)}px`);
-    return { w, h };
+    return { w, h, boxes, cards };
   };
   if (!tree.byPath["/root"]) return size(0, 0);
-  const ctx: Ctx = { svg, kids: tree.kids, marks, taken: new Set(marks.taken ?? []) };
+  const ctx: Ctx = { svg, kids: tree.kids, marks, taken: new Set(marks.taken ?? []), room, boxes, cards };
   const drawn = layout(ctx, tree.byPath["/root"]);
-  drawn.place(PAD, PAD);
+  drawn.place(pad, pad);
   let w = drawn.w, h = drawn.h;
   const removed = (marks.diff?.removed ?? []).map((r) => `${r.label} (${r.kind})`);
   if (removed.length) {
     const lines = ["Removed:", ...removed.map((t) => clip(t, fits(Math.max(w, 300), NOTE)))];
     const list = el("g", { class: "removed-list" }, el("title", null, `Removed: ${removed.join(", ")}`));
-    lines.forEach((line, i) => { list.appendChild(el("text", { x: PAD, y: PAD + h + 33 + i * LINE, class: "removed" }, line)); w = Math.max(w, wide(line, NOTE)); });
+    lines.forEach((line, i) => { list.appendChild(el("text", { x: pad, y: pad + h + 33 + i * LINE, class: "removed" }, line)); w = Math.max(w, wide(line, NOTE)); });
     svg.appendChild(list);
     h += 22 + lines.length * LINE;
   }
-  return size(w + 2 * PAD, h + 2 * PAD);
+  return size(w + 2 * pad, h + 2 * pad);
 }
 
 /** What a click in the drawing names: an item cell (a map's path and the item's index) or a node's card. */

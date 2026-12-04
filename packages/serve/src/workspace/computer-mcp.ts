@@ -9,7 +9,7 @@
 // Stateless Streamable HTTP through the official SDK: one McpServer per request (createMcpHandler), so nothing of one
 // request is kept for the next. The route that serves it decides who may call it (the claim's own token) and goes
 // through the run's gate before it hands a request here: this module checks nothing.
-import { createMcpHandler, fromJsonSchema, McpServer } from "@modelcontextprotocol/server";
+import type * as McpSdk from "@modelcontextprotocol/server";
 import type { HostTool } from "@parcha/agentrun-kernel";
 
 /** The MCP server's name and version, as a client's initialize reads them. */
@@ -35,15 +35,22 @@ export async function mcpAnswerOf(tool: HostTool, args: unknown, signal: AbortSi
 
 /** The MCP handler over `tools` (a claim's computer tools, bound to its run): `fetch` answers one Streamable HTTP
  *  request (POST of JSON-RPC; GET and DELETE as the SDK answers them statelessly). */
+/** The MCP SDK, loaded when a handler answers its first request: a process that answers none (a run's own, which loads
+ *  this module with the workspace) never loads it. */
+let sdk: Promise<typeof McpSdk> | undefined;
+
 export function computerMcp(tools: readonly HostTool[]): { fetch(request: Request): Promise<Response> } {
   let calls = 0;
-  const handler = createMcpHandler(() => {
-    const server = new McpServer({ name: COMPUTER_MCP_NAME, version: VERSION });
-    for (const tool of tools) {
-      server.registerTool(tool.name, { description: tool.description, inputSchema: fromJsonSchema(tool.inputSchema as Parameters<typeof fromJsonSchema>[0]) }, (args: unknown, ctx) =>
-        mcpAnswerOf(tool, args, ctx.mcpReq.signal, `mcp-${tool.name}-${++calls}`) as never);
-    }
-    return server;
-  });
-  return { fetch: (request) => handler.fetch(request) };
+  let handler: Promise<ReturnType<typeof McpSdk.createMcpHandler>> | undefined;
+  const made = () =>
+    (handler ??= (sdk ??= import("@modelcontextprotocol/server")).then(({ createMcpHandler, fromJsonSchema, McpServer }) =>
+      createMcpHandler(() => {
+        const server = new McpServer({ name: COMPUTER_MCP_NAME, version: VERSION });
+        for (const tool of tools) {
+          server.registerTool(tool.name, { description: tool.description, inputSchema: fromJsonSchema(tool.inputSchema as Parameters<typeof fromJsonSchema>[0]) }, (args: unknown, ctx) =>
+            mcpAnswerOf(tool, args, ctx.mcpReq.signal, `mcp-${tool.name}-${++calls}`) as never);
+        }
+        return server;
+      })));
+  return { fetch: async (request) => (await made()).fetch(request) };
 }
