@@ -312,3 +312,48 @@ test("archil-sandbox client: a suspend waits for a call to the sandbox under way
   await suspending;
   assert.deepEqual(order, ["killed", "pause"]);
 });
+
+test("archil-sandbox client: process.wait answers a process's end and exit code, waiting up to timeoutMs, never waking a paused sandbox; an ended process is let go once its end was answered and its output read", async () => {
+  const sbx = fakeSandbox("s", "running");
+  const { client, suspend } = sandboxComputer(sbx);
+  const { value: { id } } = await client.call("process.start", { argv: ["sh", "-c", "work"], cwd: "/workspace" });
+  const proc = sbx.procs[0];
+  const t0 = Date.now();
+  const running = await client.call("process.wait", { id, timeoutMs: 50 });
+  assert.deepEqual(running.value, { running: true, exitCode: null, signal: null });
+  assert.ok(Date.now() - t0 >= 40, "it waited for its timeout");
+
+  // A wait is of what was received: on a paused sandbox it never resumes it.
+  await suspend();
+  const before = sbx.calls.filter(([call]) => call === "resume").length;
+  assert.equal((await client.call("process.wait", { id, timeoutMs: 0 })).value.running, true);
+  assert.equal(sbx.calls.filter(([call]) => call === "resume").length, before, "no resume for a wait");
+  await client.call("process.start", { argv: ["true"] });
+  assert.equal(sbx.calls.filter(([call]) => call === "resume").length, before + 1, "a start resumes it");
+
+  // Its end, while a wait is under way: answered at once, with its code.
+  const attached = sbx.procs.find((p) => p.id === id && !p.ended && p !== proc) ?? proc;
+  const pending = client.call("process.wait", { id, timeoutMs: 5_000 });
+  attached.push("stdout", "done\n");
+  attached.end(3);
+  const ended = await pending;
+  assert.deepEqual(ended.value, { running: false, exitCode: 3, signal: null });
+  // Not let go before its output is read.
+  const out = await client.call("process.read", { id, stream: "stdout", offset: 0, waitMs: 1_000 });
+  assert.equal(unb64(out.value.data), "done\n");
+  assert.equal(out.value.exited, true);
+  const err = await client.call("process.read", { id, stream: "stderr", offset: 0 });
+  assert.equal(err.value.exited, true);
+  assert.equal((await client.call("process.read", { id, stream: "stdout", offset: 5 })).error?.code, "not_found", "let go: waited, ended and read");
+});
+
+test("archil-sandbox client: a process that is never waited for keeps its output for a later read (a Codex exec-server's reads alone)", async () => {
+  const sbx = fakeSandbox("s", "running");
+  const client = sandboxClient(sbx);
+  const { value: { id } } = await client.call("process.start", { argv: ["codex", "exec-server"], cwd: "/workspace" });
+  sbx.procs[0].push("stdout", "bye\n");
+  sbx.procs[0].end(0);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal((await client.call("process.read", { id, stream: "stdout", offset: 0 })).value.exited, true);
+  assert.equal((await client.call("process.read", { id, stream: "stdout", offset: 4 })).ok, true, "still there: no wait answered its end");
+});

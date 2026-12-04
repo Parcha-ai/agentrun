@@ -364,14 +364,14 @@ export const LEARNING_ROWS: readonly string[] = [
 ];
 
 /** A pane's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
- *  run and CLI (`cli`: "codex"), where the session answers (`host`, a runner's live host, none for the server's own
+ *  run and CLI (`cli`: "codex" or "pi"), where the session answers (`host`, a runner's live host, none for the server's own
  *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
  *  `epoch`. Gone with the run's end, a take or reclaim at a newer epoch, the session's stop, and the run. A table no
  *  earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build of this version made, as
  *  HAND_BACKS is; a runner that finds none hands over no session (the attach is refused, the run goes on). */
-export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
+const agentAttachesTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name} (
     run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
-    cli TEXT NOT NULL CHECK (cli IN ('codex')),
+    cli TEXT NOT NULL CHECK (cli IN ('codex', 'pi')),
     host TEXT,
     port INTEGER NOT NULL,
     sealed BLOB NOT NULL,
@@ -380,6 +380,19 @@ export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
     epoch INTEGER NOT NULL,
     PRIMARY KEY (run_id, cli)
   ) STRICT`;
+export const AGENT_ATTACHES = agentAttachesTable("agent_attaches");
+/** An agent_attaches an earlier build of this version made, its check taking 'codex' alone, made again at a server's
+ *  open (sqlite/store.ts) with the check that takes 'pi' too (Postgres's 0039_agent_attaches_pi.sql), each row copied.
+ *  The version stays: a runner of the earlier build writes 'codex' alone, which the wider check takes. */
+export function attachClisUpgrade(): readonly string[] {
+  return [
+    "DROP TABLE IF EXISTS agent_attaches_clis",
+    agentAttachesTable("agent_attaches_clis"),
+    "INSERT INTO agent_attaches_clis (run_id, cli, host, port, sealed, at, runner, epoch) SELECT run_id, cli, host, port, sealed, at, runner, epoch FROM agent_attaches",
+    "DROP TABLE agent_attaches",
+    "ALTER TABLE agent_attaches_clis RENAME TO agent_attaches",
+  ];
+}
 
 /** EXPERIMENTAL (runner/pane-loop.ts): an agent's pane, at most one live at once: the run that is its agent's pane
  *  (Runs.create `pane`). A row whose run has ended is stale: the next pane start of the agent takes its place, in the

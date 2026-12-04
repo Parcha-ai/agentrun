@@ -7,7 +7,7 @@
 // again from the last byte received, so nothing Codex holds is lost to the pause.
 //
 // Archil's process API is the computer (sandboxClient): a ComputerClient answering what a pane asks of one, exec.run and
-// process.start/read/write/signal; any other call is unsupported. Every program runs as the tool user (ARCHIL_TOOL_UID,
+// process.start/read/write/signal/wait; any other call is unsupported. Every program runs as the tool user (ARCHIL_TOOL_UID,
 // the owner of what the server writes on the disk), with the protocol's minimal environment and the caller's on top.
 // Its egress is the launch's allow list as Archil's firewall: no relay in the sandbox.
 import { ARCHIL_TOOL_UID, MAX_CHUNK_BYTES, MAX_READ_WAIT_MS, PROCESS_RING_BYTES, ok, type ComputerClient, type ComputerErrorCode, type Result } from "@parcha/agentrun-computer";
@@ -140,6 +140,8 @@ function asTool(argv: readonly string[], env: Readonly<Record<string, string>> |
 class Stream {
   #buf = Buffer.alloc(0);
   #base = 0;
+  /** Whether a read answered this stream's end (the process ended, and every byte taken): its reader is done with it. */
+  ended = false;
   push(data: Uint8Array): void {
     this.#buf = Buffer.concat([this.#buf, data]);
     const over = this.#buf.length - PROCESS_RING_BYTES;
@@ -164,7 +166,7 @@ class Stream {
 
 /** A process of the client's: its connection now, its output so far, and the offset after the last byte received (where
  *  an attach picks it up). `cut` while its connection is gone and the process is not known to have exited. */
-type Running = { proc: SandboxProcessLike; streams: Record<string, Stream>; next: number; ended: boolean; cut: boolean; changed: Promise<void>; wake: () => void };
+type Running = { proc: SandboxProcessLike; streams: Record<string, Stream>; next: number; ended: boolean; exitCode: number | null; waited: boolean; cut: boolean; changed: Promise<void>; wake: () => void };
 
 const failed = (code: ComputerErrorCode, message: string): Result<never> => (code === "vendor" ? { ok: false, error: { code, vendor: "archil", message } } : { ok: false, error: { code, message } });
 
@@ -172,7 +174,7 @@ const failed = (code: ComputerErrorCode, message: string): Result<never> => (cod
  *  from. Asked twice, or while one is under way, it pauses once. */
 export type SandboxComputer = { readonly client: ComputerClient; suspend(): Promise<void> };
 
-/** A ComputerClient over an Archil sandbox's process API: exec.run and process.start/read/write/signal. */
+/** A ComputerClient over an Archil sandbox's process API: exec.run and process.start/read/write/signal/wait. */
 export function sandboxClient(sbx: SandboxLike): ComputerClient {
   return sandboxComputer(sbx).client;
 }
@@ -252,7 +254,8 @@ export function sandboxComputer(sbx: SandboxLike, log?: (line: string) => void):
           r.next = chunk.offset + chunk.data.length;
           r.wake();
         }
-        await proc.wait().catch(() => undefined);
+        const exit = await proc.wait().catch(() => undefined);
+        r.exitCode = typeof exit?.exitCode === "number" ? exit.exitCode : null;
         r.ended = true;
       } catch (error) {
         if (closed || r.ended) return;
@@ -267,6 +270,10 @@ export function sandboxComputer(sbx: SandboxLike, log?: (line: string) => void):
         r.wake();
       }
     })();
+  };
+
+  const forget = (id: string, r: Running) => {
+    if (r.ended && r.waited && Object.values(r.streams).every((stream) => stream.ended)) procs.delete(id);
   };
 
   const calls: Record<string, (params: never) => Promise<Result<unknown>>> = {
@@ -287,7 +294,7 @@ export function sandboxComputer(sbx: SandboxLike, log?: (line: string) => void):
     "process.start": async (p: { argv: string[]; cwd?: string; env?: Record<string, string>; stdin?: boolean; pty?: { cols: number; rows: number } }) => {
       const proc = await sbx.run(asTool(p.argv, p.env), { ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.pty ? { terminal: { cols: p.pty.cols, rows: p.pty.rows } } : {}) });
       let wake = () => {};
-      const r: Running = { proc, streams: { stdout: new Stream(), stderr: new Stream() }, next: 0, ended: false, cut: false, changed: Promise.resolve(), wake: () => wake() };
+      const r: Running = { proc, streams: { stdout: new Stream(), stderr: new Stream() }, next: 0, ended: false, exitCode: null, waited: false, cut: false, changed: Promise.resolve(), wake: () => wake() };
       const arm = () => {
         r.changed = new Promise<void>((resolve) => {
           wake = () => {
@@ -318,7 +325,10 @@ export function sandboxComputer(sbx: SandboxLike, log?: (line: string) => void):
         }
       }
       const got = stream.read(p.offset, max);
-      return ok({ data: got.data.toString("base64"), nextOffset: got.nextOffset, dropped: got.dropped, exited: r.ended && got.nextOffset >= stream.size, size: stream.size });
+      const exited = r.ended && got.nextOffset >= stream.size;
+      if (exited) stream.ended = true;
+      forget(p.id, r);
+      return ok({ data: got.data.toString("base64"), nextOffset: got.nextOffset, dropped: got.dropped, exited, size: stream.size });
     },
     "process.write": async (p: { id: string; data?: string; close?: boolean }) => {
       const r = procs.get(p.id);
@@ -333,6 +343,23 @@ export function sandboxComputer(sbx: SandboxLike, log?: (line: string) => void):
       if (!r.ended) await r.proc.kill();
       return ok({});
     },
+    // The process's end as its connection saw it, waited for up to timeoutMs. Archil says an exit code alone: a process
+    // it killed (process.signal) reads as one that ended with none. An ended process is let go once its end was answered
+    // and its output all read (`forget`), whichever comes last.
+    "process.wait": async (p: { id: string; timeoutMs: number }) => {
+      const r = procs.get(p.id);
+      if (!r) return failed("not_found", `no process ${p.id}`);
+      const deadline = Date.now() + Math.max(0, p.timeoutMs);
+      while (!r.ended && Date.now() < deadline) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([r.changed, new Promise<void>((resolve) => (timer = setTimeout(resolve, deadline - Date.now())))]);
+        clearTimeout(timer);
+      }
+      if (!r.ended) return ok({ running: true, exitCode: null, signal: null });
+      r.waited = true;
+      forget(p.id, r);
+      return ok({ running: false, exitCode: r.exitCode, signal: null });
+    },
   };
 
   const client = {
@@ -341,8 +368,8 @@ export function sandboxComputer(sbx: SandboxLike, log?: (line: string) => void):
       const handler = calls[method];
       if (!handler) return failed("unsupported", `an Archil sandbox answers ${Object.keys(calls).join(", ")}; not ${method}`);
       try {
-        // A read is of what was received, here: it never wakes the sandbox. Every other call needs it running.
-        if (method === "process.read") return await handler(params as never);
+        // A read or a wait is of what was received, here: it never wakes the sandbox. Every other call needs it running.
+        if (method === "process.read" || method === "process.wait") return await handler(params as never);
         await awake();
         try {
           return await handler(params as never);

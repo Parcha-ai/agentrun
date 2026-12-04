@@ -20,8 +20,22 @@ export const CODEX_CLI = codexFacts.id as AttachCli;
 /** The wire Codex speaks to its model (its facts'): a Codex pane's model is chosen and sent on it, as a Codex run's is. */
 export const CODEX_WIRE = codexFacts.wire;
 
+/** pi's attach CLI: its harness's id (harness.ts HARNESSES). Its TUI is `agentrun pi`'s, built from pi's own components. */
+export const PI_CLI: AttachCli = "pi";
 /** The CLIs a pane runs. */
-export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI];
+export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI];
+
+/** Where a pane of `cli` takes its messages: the words a message sent another way is refused with. */
+export const paneMessageRefusal = (cli: unknown): string =>
+  cli === PI_CLI ? "A pane takes its messages in its pi session: attach with `agentrun pi --run <run id>`." : "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`.";
+
+/** A pane start of `asked` on an agent whose live pane (run `runId`) is a session of `live`, another CLI: an agent has one
+ *  pane, so the start is refused, in words that say which CLI joins the live one and how to stop it. */
+export const paneCliRefusal = (live: unknown, runId: string, asked: unknown): string => {
+  const name = (cli: unknown) => (cli === PI_CLI ? "pi" : "Codex");
+  const command = (cli: unknown) => `agentrun ${cli === PI_CLI ? PI_CLI : CODEX_CLI}`;
+  return `This agent's live pane is a ${name(live)} session (run ${runId}): \`${command(live)}\` joins it. To start a ${name(asked)} pane instead, stop it first: \`agentrun runs stop ${runId}\`.`;
+};
 
 /** A run create body's `pane`, each issue: the experiment on, a CLI a pane runs, and no hold (a pane's sandbox is made when
  *  its session first runs a command, never held). */

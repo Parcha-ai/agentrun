@@ -1,0 +1,95 @@
+// A pi pane's file and shell operations in its sandbox (runner/pi-box.ts), over the computer protocol's process calls
+// alone. The sandbox is the stand-in whose process calls run real programs on this machine over a folder bound at
+// /workspace (workspace-fake-processes.mjs), as an Archil sandbox or computerd runs them.
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { MAX_CHUNK_BYTES } from "@parcha/agentrun-computer";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
+
+const { boxExec, boxProbe, boxRead, boxRun, boxWrite, PROBE_BYTES } = await import("../dist/runner/pi-box.js");
+
+function sandbox(t) {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pi-box-"));
+  t.after(() => {
+    chmodSync(root, 0o755);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const computer = realProcesses(fakeComputer(root), root);
+  return { root, computer, client: computer.client, methods: () => computer.calls.map(([method]) => method) };
+}
+
+const read = async (client, path) => {
+  const parts = [];
+  await boxRead(client, path, (data) => parts.push(data));
+  return Buffer.concat(parts);
+};
+
+test("pi-box: a write makes its folders and writes every byte, in chunks past one call's; a read streams them back whole", async (t) => {
+  const { root, client, methods } = sandbox(t);
+  const big = Buffer.alloc(MAX_CHUNK_BYTES * 2 + 123);
+  for (let i = 0; i < big.length; i += 1) big[i] = (i * 7) % 251;
+  await boxWrite(client, "/workspace/deep/er/big.bin", big);
+  assert.ok(readFileSync(join(root, "deep", "er", "big.bin")).equals(big), "written whole, its folders made");
+  assert.ok((await read(client, "/workspace/deep/er/big.bin")).equals(big), "read back whole");
+  assert.ok(methods().filter((m) => m === "process.write").length >= 3, "stdin fed in chunks");
+  assert.deepEqual(methods().filter((m) => !m.startsWith("process.")), [], "process calls alone: no files.* call, no exec.run");
+  // An empty write leaves an empty file.
+  await boxWrite(client, "/workspace/empty.txt", Buffer.alloc(0));
+  assert.equal(readFileSync(join(root, "empty.txt"), "utf8"), "");
+});
+
+test("pi-box: a probe says a file is there, readable and writable, with its first bytes (what tells an image); a folder is there with none; a path that is not there is ENOENT", async (t) => {
+  const { root, client } = sandbox(t);
+  const bytes = Buffer.alloc(PROBE_BYTES + 900, 0x61);
+  writeFileSync(join(root, "a.txt"), bytes);
+  const file = await boxProbe(client, "/workspace/a.txt");
+  assert.deepEqual([file.readable, file.writable, file.head.length], [true, true, PROBE_BYTES]);
+  assert.ok(file.head.equals(bytes.subarray(0, PROBE_BYTES)));
+  writeFileSync(join(root, "line"), "\n\nsecond\n");
+  assert.equal((await boxProbe(client, "/workspace/line")).head.toString(), "\n\nsecond\n", "a file that starts with newlines keeps them");
+  mkdirSync(join(root, "dir"));
+  const dir = await boxProbe(client, "/workspace/dir");
+  assert.deepEqual([dir.readable, dir.writable, dir.head.length], [true, true, 0]);
+  await assert.rejects(boxProbe(client, "/workspace/none.txt"), (error) => error.code === "ENOENT" && /no such file or directory, access '\/workspace\/none.txt'/.test(error.message));
+});
+
+test("pi-box: a file the tool user may not read probes unreadable, and its read fails EACCES; a folder read fails EISDIR; a missing file ENOENT", { skip: process.getuid?.() === 0 ? "root reads every file" : false }, async (t) => {
+  const { root, client } = sandbox(t);
+  writeFileSync(join(root, "secret"), "no");
+  chmodSync(join(root, "secret"), 0o200);
+  const probe = await boxProbe(client, "/workspace/secret");
+  assert.deepEqual([probe.readable, probe.writable, probe.head.length], [false, true, 0]);
+  await assert.rejects(read(client, "/workspace/secret"), (error) => error.code === "EACCES");
+  mkdirSync(join(root, "d"));
+  await assert.rejects(read(client, "/workspace/d"), (error) => error.code === "EISDIR");
+  await assert.rejects(read(client, "/workspace/gone"), (error) => error.code === "ENOENT" && /open '\/workspace\/gone'/.test(error.message));
+});
+
+test("pi-box: a command runs in its folder with stdout and stderr both given as they come, and its exit code answered", async (t) => {
+  const { root, client } = sandbox(t);
+  mkdirSync(join(root, "sub"));
+  const out = [];
+  const code = await boxExec(client, "pwd; echo to-err >&2; exit 7", "/workspace/sub", (data) => out.push(data.toString()));
+  assert.equal(code, 7);
+  const all = out.join("");
+  assert.match(all, /sub\n/);
+  assert.match(all, /to-err/);
+  assert.equal(await boxExec(client, "true", "/workspace", () => {}), 0);
+});
+
+test("pi-box: an abort kills the program in the sandbox and throws the signal's reason; an aborted signal starts nothing", async (t) => {
+  const { client, methods } = sandbox(t);
+  const stop = new AbortController();
+  const began = Date.now();
+  const running = boxExec(client, "echo started; sleep 30", "/workspace", () => stop.abort(new Error("aborted")), stop.signal);
+  await assert.rejects(running, /aborted/);
+  assert.ok(Date.now() - began < 10_000, `ended at once: ${Date.now() - began} ms`);
+  assert.ok(methods().includes("process.signal"), "the program was sent KILL");
+  const before = methods().length;
+  await assert.rejects(boxRun(client, ["true"], { signal: stop.signal }), /aborted/);
+  assert.equal(methods().length, before, "nothing started");
+});

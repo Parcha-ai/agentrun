@@ -10,7 +10,7 @@ import { createServer as createTcp, connect } from "node:net";
 import { once } from "node:events";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
-import { proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
+import { paneAttach, proxyAgentAttach, putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { ATTACH_CODEX_INTEGRITY, ATTACH_CODEX_VERSION, attachPolicy, boxCodexScript, offeredToolNames, sessionConfig, sessionPolicy } from "../dist/runner/codex-attach.js";
 import { RECORD_CHARS, quoted, startCodexFront, userShellRecord } from "../dist/runner/codex-front.js";
 import { WebSocket, WebSocketServer } from "ws";
@@ -63,6 +63,16 @@ test("the hand-over on the real store: put and read round trip sealed; a stale c
 
   await store.runs.update(second, { state: "ended" });
   assert.deepEqual(await rawRows(file, "run-1"), [], "gone with the end");
+});
+
+test("an attach waiting for a pane's session gives up as the run ends or stops: no hand-over is coming, and the socket holding it is let go", async () => {
+  // The run is a pane being stopped when the attach comes (still running, its session gone), and ends 300 ms later.
+  let state = "running";
+  const store = { agentAttaches: { of: async () => [] }, runs: { get: async () => ({ state }), launch: async () => ({ body: { pane: "pi" } }), wake: async () => undefined } };
+  const from = Date.now();
+  setTimeout(() => (state = "stopped"), 300);
+  assert.equal(await paneAttach(store, KEY, "run-1", "pi", { waitMs: 5_000 }), undefined);
+  assert.ok(Date.now() - from < 2_000, `answered ${Date.now() - from} ms after it asked, not at its 5 s bound`);
 });
 
 test("a hand-over that is not a session's is refused before it is written", async (t) => {

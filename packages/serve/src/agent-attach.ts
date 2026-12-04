@@ -1,15 +1,16 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a person's own agent CLI attached to a pane's live agent session.
 //
 // A run started with `pane: "codex"` runs a Codex session on its runner (runner/pane-loop.ts, runner/codex-attach.ts):
-// `codex app-server` headless, its commands in a sandbox. The session listens on an ephemeral port of the runner
+// `codex app-server` headless, its commands in a sandbox; one started with `pane: "pi"`, a pi session
+// (runner/pi-attach.ts): `pi --mode rpc`, its tools in a sandbox. The session listens on an ephemeral port of the runner
 // (loopback, or the runner's live host when it is on another host than its server, live-reach.ts) behind a capability
 // token minted on the runner, which hands the port and the token over in the store under the run's claim
 // (store.agentAttaches, the token sealed), as a live viewer is handed over (browser-live.ts). The server reads the row for
-// GET /v2/runs/{id}/attach/codex, a WebSocket on the owner's bearer, and proxies the person's socket to the session with
+// GET /v2/runs/{id}/attach/<cli>, a WebSocket on the owner's bearer, and proxies the person's socket to the session with
 // the session's token in place of the bearer: the person's CLI never holds the session's token, and the session never
 // sees the person's key. A pane parked while nothing used it is woken by the attach, which waits for its hand-over.
 //
-// What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC), unread: the server checks who dials and
+// What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
 import type { IncomingMessage } from "node:http";
 import { connect } from "node:net";
@@ -53,16 +54,20 @@ export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, 
   return TOKEN.test(token) ? { cli, port: row.port, token, at: row.at, ...(row.host !== undefined ? { host: row.host } : {}) } : undefined;
 }
 
+/** The run states whose pane has a session up or coming: a parked one is woken. */
+const WAKEABLE: ReadonlySet<string> = new Set(["parked", "running", "queued"]);
+
 /** How long an attach waits for a woken pane's session. */
 export const WAKE_MS = 120_000;
 
 /** Run `runId`'s live session for `cli`, as readAgentAttach reads it; a pane run parked with none (nothing used it) woken
- *  first (store.runs.wake), its session's hand-over waited for up to `waitMs`. Undefined: no session, and none coming. */
+ *  first (store.runs.wake), its session's hand-over waited for up to `waitMs`, or until the run ends or `signal` aborts.
+ *  Undefined: no session, and none coming. */
 export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs">, sealKey: Buffer, runId: string, cli: AttachCli, opts: { readonly waitMs?: number; readonly signal?: AbortSignal } = {}): Promise<AttachHandover | undefined> {
   const now = await readAgentAttach(store, sealKey, runId, cli);
   if (now) return now;
   const run = await store.runs.get(runId);
-  if (!run || (run.state !== "parked" && run.state !== "running" && run.state !== "queued")) return undefined;
+  if (!run || !WAKEABLE.has(run.state)) return undefined;
   const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown } | undefined;
   if (body?.pane !== cli) return undefined;
   if (run.state === "parked") await store.runs.wake(runId);
@@ -70,6 +75,9 @@ export async function paneAttach(store: AgentAttachStore & Pick<Store, "runs">, 
     await new Promise((resolve) => setTimeout(resolve, 250));
     const handed = await readAgentAttach(store, sealKey, runId, cli);
     if (handed) return handed;
+    // A run that ended or was stopped while it was waited for (a pane stopping as the attach came) has none coming.
+    const later = await store.runs.get(runId);
+    if (!later || !WAKEABLE.has(later.state)) return undefined;
   }
   return undefined;
 }
