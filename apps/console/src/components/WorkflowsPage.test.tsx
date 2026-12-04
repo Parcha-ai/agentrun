@@ -395,10 +395,32 @@ describe("Workflows, the editor", () => {
     expect(link?.getAttribute("href")).toBe("#/agents/kyb-check/settings");
   });
 
-  it("puts what the host passes as the node panel beside the editor", async () => {
-    const { v2 } = editorServer();
-    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check", nodePanel: ({ workflow }) => createElement("p", null, `panel for ${(workflow as { name: string }).name}`) });
-    expect(page.host.querySelector('aside[data-slot="node-form"]')?.textContent).toBe("panel for kyb");
+  it("hands the server's capabilities on to the node form: a selected node's tools are picked from those it may name", async () => {
+    const capabilities = { tools: [{ name: "web_fetch", available: true, summary: "Fetch a page." }], workflows: { node_tools: ["read", "web_fetch"] } };
+    const toolsOf = () => page.host.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
+    const select = async () => { const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]'); expect(node, "the node check").toBeTruthy(); await act(async () => { node!.click(); }); await settle(); };
+    let page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check", capabilities });
+    await select();
+    expect(toolsOf(), "the form's tools field").toBeTruthy();
+    expect(toolsOf()!.getAttribute("data-choice")).toBe("many");
+    expect(toolsOf()?.textContent).toContain("web_fetch");
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
+    await select();
+    expect(toolsOf()).toBeTruthy();
+    expect(toolsOf()!.hasAttribute("data-choice")).toBe(false);
+  });
+
+  it("shows the selected node's form once, inside the editor, and no panel of its own beside it", async () => {
+    const page = await mount({ v2: editorServer().v2, go: vi.fn(), workflow: "kyb-check" });
+    const node = page.host.querySelector<HTMLElement>('[data-node-label="check"]');
+    expect(node, "the node check").toBeTruthy();
+    await act(async () => { node!.click(); });
+    await settle();
+    expect(page.host.querySelectorAll('[aria-label="Node properties"]')).toHaveLength(1);
+    expect(page.host.querySelectorAll("[data-node-form]")).toHaveLength(1);
+    expect(page.host.querySelector("[data-slot]")).toBeNull();
   });
 
   it("Run sends the example input and the attached files, then opens the run's live page", async () => {

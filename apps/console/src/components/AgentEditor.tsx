@@ -1,6 +1,6 @@
 import { cliLearningOf } from "@/lib/cliLearning";
 import { Archive, ArchiveRestore, ArrowLeft, BookOpen, Brain, Eye, FileText, History, Monitor, Settings, TriangleAlert, Workflow, Wrench } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LearningField } from "@/components/LearningSwitch";
 import { MonidGrants, monidCards } from "@/components/MonidGrants";
 import { ComputerSetting } from "@/components/ComputerSetting";
@@ -14,6 +14,7 @@ import { ConfirmDialog } from "@/components/ui/dialog";
 import { ToolPicker } from "@/components/ToolPicker";
 import { AgentToolSettings } from "@/components/ToolSettings";
 import { AgentSkillsEditor } from "@/components/AgentSkillsEditor";
+import type { NodeFormOptions } from "@/workflow-ui/components/NodeForm";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
@@ -91,6 +92,8 @@ export type EditorProps = {
   permissionGates?: ToolGate[];
   /** A tool whose permission the Tools step opens on, focused (a start refused for it links here). */
   focusTool?: string;
+  /** The server's GET /v2/capabilities answer, as it is: the workflow step's node form offers its choices from it. */
+  nodeFormCapabilities?: NodeFormOptions["capabilities"];
 };
 type Step = "context" | "workflow" | "computer" | "tools" | "skills" | "settings" | "learning" | "history";
 /** The workflow in the form's text, when it parses; else undefined (the saved one stands). */
@@ -130,13 +133,14 @@ const STEPS: { id: Step; label: string; note: string; Icon: typeof FileText }[] 
 /** Create and configure agents with one settings editor and one set of configuration controls. A save makes a
  *  new revision. A save made on a revision that is no longer current is refused (If-Match), and the editor says so
  *  instead of overwriting the other save. */
-export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError, onRetrySkills, caps, onSave, onMakeCurrent, onArchive, onReload, onBack, embedded = false, onEditPromptChange, initialInstructions, step: initialStep, problem: initialProblem = null, notice, draft, validate, providerChoices = [], permissionGates = [], focusTool, mcpServers = null, serverToolSettings, onRetryMcp }: EditorProps) {
+export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError, onRetrySkills, caps, onSave, onMakeCurrent, onArchive, onReload, onBack, embedded = false, onEditPromptChange, initialInstructions, step: initialStep, problem: initialProblem = null, notice, draft, validate, providerChoices = [], permissionGates = [], focusTool, mcpServers = null, serverToolSettings, onRetryMcp, nodeFormCapabilities }: EditorProps) {
   const creating = !agent;
   const d = agent?.definition;
   const sdk = backendSdkOf(d);
   const cli = cliLearningOf(d);
   const sourceOwned = !!d?.native || !!sdk || !!cli;
   const [chosen, setStep] = useState<Step>(initialStep ?? (agent?.kind === "workflow" ? "workflow" : "context"));
+  const nodeFormOptions = useMemo<NodeFormOptions | undefined>(() => (nodeFormCapabilities ? { capabilities: nodeFormCapabilities } : undefined), [nodeFormCapabilities]);
   // Tools are on by default: a new agent starts with every tool its harness runs here; an agent keeps its own. A new
   // agent starts on the place the server gives new agents (a sandbox where it has a box: bash ticked too); else none.
   const startPlace = creating ? newAgentPlace(caps.places) : undefined;
@@ -448,7 +452,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
 
           {step === "workflow" && (
             <WorkflowEditor text={f.workflowText ?? ""} onText={(t) => set({ workflowText: t })} base={workflow ? d!.workflow : undefined}
-              baseLabel={current ? `rev ${current.version}` : undefined} validate={validate} tools={f.tools} serverIssues={workflowIssues(problem, workflow)} />
+              baseLabel={current ? `rev ${current.version}` : undefined} validate={validate} tools={f.tools} serverIssues={workflowIssues(problem, workflow)} nodeFormOptions={nodeFormOptions} />
           )}
 
           {step === "computer" && !workflow && caps.computers && (

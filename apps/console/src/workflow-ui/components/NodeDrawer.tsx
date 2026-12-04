@@ -493,9 +493,12 @@ function RunImage({ file, readFile, alt, className, box }: { file: string; readF
     }, (e: unknown) => {
       if (!ctl.signal.aborted) setImage({ file, error: e instanceof Error ? e.message : String(e) });
     });
+    // What this read drew goes with its URL: a file that comes back (a map's item 1, item 2, then item 1 again) is read
+    // again, never drawn from the URL revoked here.
     return () => {
       ctl.abort();
       if (url) URL.revokeObjectURL(url);
+      setImage(null);
     };
   }, [file, near]);
   const now = image?.file === file ? image : null;

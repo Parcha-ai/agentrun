@@ -3,7 +3,7 @@
 // page's (https://docs.parallel.ai/resources/pricing, read 2026-11-20), worked out by hand, not read from the code.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { exaFeeOf, firecrawlFeeOf, parallelFeeOf } from "../dist/index.js";
+import { exaFeeOf, firecrawlFeeOf, parallelFeeOf } from "../dist/server.js";
 
 const SEARCH = "https://api.parallel.ai/v1/search";
 const EXTRACT = "https://api.parallel.ai/v1/extract";
