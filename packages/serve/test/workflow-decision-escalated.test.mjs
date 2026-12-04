@@ -32,7 +32,7 @@ async function escalated(t, vars) {
   await follow(api, id, ["completed", "failed"], { deadlineMs: 60_000 });
   const run = (await api("GET", `/runs/${id}`)).body;
   assert.equal(storeRun(data, id).state, "escalated", JSON.stringify(storeRun(data, id)));
-  assert.deepEqual([run.status, run.error, run.result?.output ?? null], ["completed", null, null], JSON.stringify({ status: run.status, error: run.error, result: run.result }));
+  assert.deepEqual([run.status, run.error, run.result.output], ["completed", null, null], JSON.stringify({ status: run.status, error: run.error, result: run.result }));
   const listed = (await api("GET", "/runs?status=completed")).body.runs.map((r) => [r.run_id, r.review]);
   assert.deepEqual(listed, [[id, run.review]], "the list serves the same review");
   assert.deepEqual((await api("GET", "/runs?status=failed")).body.runs, [], "an escalated run is not a failed one");
