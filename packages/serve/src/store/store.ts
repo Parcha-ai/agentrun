@@ -880,6 +880,16 @@ export interface FiringHooked {
   readonly max_cost_usd: number | null;
   readonly under_default?: true;
 }
+/** A trigger's conversation (trigger_conversations): a sender's thread, by the key the sender gives it, and the run its
+ *  events reach. `runId`: null until a run is kept for it. `createdAt` and `lastAt` are the triggers' clock: when it was
+ *  first kept, and when it was last written. */
+export interface ConversationRow {
+  readonly triggerId: string;
+  readonly key: string;
+  readonly runId: string | null;
+  readonly createdAt: number;
+  readonly lastAt: number;
+}
 /** A firing recorded: due (to be driven), or settled at once (skipped, missed, ignored). */
 export interface NewFiring {
   readonly key: string;
@@ -1161,6 +1171,15 @@ export interface Triggers {
    *  firing, a failure not yet told, a started firing whose run has not ended, nor a sent one whose startBy is not before
    *  `now` (the triggers' clock, which stamped it). Answers how many went past `kept`. */
   prune(triggerId: string, options: { history: number; dayMs: number; keepByKey: (by: string) => boolean; kept?: number; now: number }): Promise<number>;
+  /** The trigger's conversation `key`, or undefined when it has none (never kept, pruned, its trigger or its run gone). */
+  conversation(triggerId: string, key: string): Promise<ConversationRow | undefined>;
+  /** Conversation `key` of the trigger kept, in one statement: made at `at` when it is new; its `lastAt` moved to `at`
+   *  (never back); with `runId`, its run is that one from now on (a new run for a conversation whose run ended), and
+   *  without, its run stays. A trigger that is gone is a StoreConstraint, nothing written. */
+  keepConversation(conversation: { triggerId: string; key: string; runId?: string; at: number }): Promise<void>;
+  /** The trigger's conversations past keeping, in one statement: each last written more than `keptMs` before `now` (the
+   *  triggers' clock; the store's when absent), and each past its newest `kept` by `lastAt`. How many went. */
+  pruneConversations(triggerId: string, options: { keptMs: number; kept: number; now?: number }): Promise<number>;
 }
 
 export interface Runs {

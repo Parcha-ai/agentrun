@@ -2340,6 +2340,29 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-trigger-firing"
+    ],
+    "operationId": "getTriggerFiring",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/firings/{firing_id}",
+    "pathParams": [
+      "trigger_id",
+      "firing_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One firing of the trigger, by its key: its run once started"
+  },
+  {
+    "command": [
+      "local",
       "get-workspace-archil"
     ],
     "operationId": "getWorkspaceArchil",

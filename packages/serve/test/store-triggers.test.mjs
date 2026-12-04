@@ -86,3 +86,34 @@ test("disable and enable change the trigger and its scope rows together", async 
   await store.triggers.enable("trg-1", [{ kind: "schedule", scope: "trg-1" }]);
   assert.equal((await store.triggers.get("trg-1"))?.enabled, true);
 });
+
+test("a trigger's conversations: kept with their run, last written only forward, the run kept when none is named; pruned by age and past the newest kept; gone with the trigger", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-1", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-2", by: "webhook", nominalAt: clock.now }, { id: "run-2", agentId: "agent-1", revisionId: "rev-1" });
+  const t0 = clock.now;
+  assert.equal(await store.triggers.conversation("trg-1", "C1:1.1"), undefined, "none yet");
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", runId: "run-1", at: t0 });
+  assert.deepEqual(await store.triggers.conversation("trg-1", "C1:1.1"), { triggerId: "trg-1", key: "C1:1.1", runId: "run-1", createdAt: t0, lastAt: t0 });
+  // A later write moves last_at on and keeps the run; an earlier one moves nothing back; a run named replaces it.
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", at: t0 + 5_000 });
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", at: t0 + 1_000 });
+  assert.deepEqual(await store.triggers.conversation("trg-1", "C1:1.1"), { triggerId: "trg-1", key: "C1:1.1", runId: "run-1", createdAt: t0, lastAt: t0 + 5_000 });
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "C1:1.1", runId: "run-2", at: t0 + 6_000 });
+  assert.equal((await store.triggers.conversation("trg-1", "C1:1.1")).runId, "run-2");
+  // A trigger the store does not hold keeps nothing.
+  await store.triggers.keepConversation({ triggerId: "trg-ghost", key: "C1:1.1", runId: "run-1", at: t0 });
+  assert.equal(await store.triggers.conversation("trg-ghost", "C1:1.1"), undefined);
+  // Prune: one older than the kept window goes; past `kept`, the oldest go, the newest stay.
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "old", at: t0 - 100_000 });
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "a", at: t0 + 1 });
+  await store.triggers.keepConversation({ triggerId: "trg-1", key: "b", at: t0 + 2 });
+  assert.equal(await store.triggers.pruneConversations("trg-1", { keptMs: 50_000, kept: 10, now: t0 }), 1, "the old one");
+  assert.equal(await store.triggers.conversation("trg-1", "old"), undefined);
+  assert.equal(await store.triggers.pruneConversations("trg-1", { keptMs: 50_000, kept: 2, now: t0 }), 1, "the oldest past two");
+  assert.equal(await store.triggers.conversation("trg-1", "a"), undefined);
+  assert.deepEqual([(await store.triggers.conversation("trg-1", "b"))?.key, (await store.triggers.conversation("trg-1", "C1:1.1"))?.key], ["b", "C1:1.1"]);
+  assert.equal(await store.triggers.remove("trg-1"), true);
+  assert.equal(await store.triggers.conversation("trg-1", "C1:1.1"), undefined, "gone with its trigger");
+});

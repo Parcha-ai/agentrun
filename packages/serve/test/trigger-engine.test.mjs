@@ -1964,3 +1964,95 @@ test("a drive whose overlap check skipped its firing, its write landing after th
   const row = await store.triggers.firing(made.id, b);
   assert.deepEqual([row.status, row.runId, row.reason], ["started", "run-b", null], JSON.stringify(row));
 });
+
+/** A webhook trigger with conversations, its runs started as run-1, run-2, ... (their states in `states`), and every
+ *  message the engine sends kept in `sent`. */
+async function talking(t, { message } = {}) {
+  const states = new Map();
+  const sent = [];
+  let n = 0;
+  const on = await engine(t, {
+    start: async () => {
+      const runId = `run-${++n}`;
+      states.set(runId, "working");
+      return { run_id: runId };
+    },
+    statusOf: async (runId) => states.get(runId) ?? null,
+    message: async (...args) => {
+      sent.push(args);
+      return message?.(...args);
+    },
+  });
+  const hook = await on.triggers.create({ name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "a", input: { content: "Answer the thread." }, max_cost_usd: 0.5 } });
+  const settledFiring = async (key) => {
+    await until(async () => (await on.store.triggers.firing(hook.id, key))?.status !== "due", `firing ${key} settled`);
+    return on.store.triggers.firing(hook.id, key);
+  };
+  return { ...on, hook, states, sent, settledFiring };
+}
+
+test("a conversation's first event starts its run and keeps it as the conversation's; its next is a message to that run, from the trigger, with no second run", async (t) => {
+  const { triggers, store, hook, sent, settledFiring } = await talking(t);
+  const first = await triggers.receive(hook.id, "msg_1", "Deploy?", { user: "U1" }, { key: "C1:1.0", opens: true });
+  assert.deepEqual([first.created, first.firing.status, first.firing.conversation, first.firing.run_id], [true, "due", "C1:1.0", null]);
+  const opened = await settledFiring(first.firing.key);
+  assert.deepEqual([opened.status, opened.runId], ["started", "run-1"]);
+  await until(async () => (await store.triggers.conversation(hook.id, "C1:1.0"))?.runId === "run-1", "the conversation kept with its run");
+
+  const next = await triggers.receive(hook.id, "msg_2", "Rollback?", undefined, { key: "C1:1.0", opens: false });
+  assert.deepEqual([next.firing.conversation, next.firing.run_id], ["C1:1.0", "run-1"], "the run it reaches, at once");
+  const reply = await settledFiring(next.firing.key);
+  assert.deepEqual([reply.status, reply.runId], ["sent", "run-1"]);
+  assert.equal(sent.length, 1);
+  const [target, input, key, from, , options] = sent[0];
+  assert.deepEqual([target.kind, target.run_id, key, from.kind, from.owner, options], ["message_run", "run-1", next.firing.key, "trigger", false, { conversation: true }]);
+  assert.match(input.content, /^<trigger-payload source="webhook" conversation="C1:1.0" untrusted>\nRollback\?\n<\/trigger-payload>/, "the event alone, its trigger's input told once at the start");
+  assert.doesNotMatch(input.content, /Answer the thread\.|opens=/);
+  assert.deepEqual((await store.triggers.firings(hook.id)).filter((f) => f.runId === "run-1").length, 2, "both firings name the one run");
+});
+
+test("a conversation event that may not open one, on a conversation with no run, is skipped at once with no run: answered settled", async (t) => {
+  const { triggers, store, hook, sent } = await talking(t);
+  const stray = await triggers.receive(hook.id, "msg_1", "Thanks", undefined, { key: "C9:9.9", opens: false });
+  assert.deepEqual([stray.created, stray.settled, stray.firing.status, stray.firing.reason, stray.firing.run_id, stray.firing.conversation], [true, true, "skipped", "no conversation", null, "C9:9.9"]);
+  assert.equal(await store.triggers.conversation(hook.id, "C9:9.9"), undefined, "no conversation kept");
+  assert.equal(sent.length, 0);
+  assert.deepEqual((await triggers.firing(hook.id, stray.firing.key)).status, "skipped");
+  await assert.rejects(triggers.firing(hook.id, `fir_${"0".repeat(32)}`), (error) => error instanceof ApiError && error.code === "not_found");
+});
+
+test("an event that may not open a conversation, behind one still due that opens it, waits its turn and reaches the run it opened", async (t) => {
+  const { triggers, hook, sent, settledFiring } = await talking(t);
+  const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C2:2.0", opens: true });
+  const after = await triggers.receive(hook.id, "msg_2", "Also", undefined, { key: "C2:2.0", opens: false });
+  assert.notEqual(after.settled, true, "not skipped while its opener is due");
+  assert.equal((await settledFiring(opener.firing.key)).runId, "run-1");
+  const reply = await settledFiring(after.firing.key);
+  assert.deepEqual([reply.status, reply.runId, sent.length], ["sent", "run-1", 1]);
+});
+
+test("a conversation whose run failed or was cancelled starts a new run at its next event that opens; a completed one is messaged", async (t) => {
+  const { triggers, store, hook, states, sent, settledFiring } = await talking(t);
+  const first = await triggers.receive(hook.id, "msg_1", "One", undefined, { key: "C3:3.0", opens: true });
+  assert.equal((await settledFiring(first.firing.key)).runId, "run-1");
+  states.set("run-1", "completed");
+  const followUp = await triggers.receive(hook.id, "msg_2", "Two", undefined, { key: "C3:3.0", opens: true });
+  assert.deepEqual([(await settledFiring(followUp.firing.key)).status, sent.length], ["sent", 1], "a completed run is followed up");
+  states.set("run-1", "failed");
+  const ended = await triggers.receive(hook.id, "msg_3", "Three", undefined, { key: "C3:3.0", opens: false });
+  assert.deepEqual([ended.settled, ended.firing.reason], [true, "no conversation"], "a failed run is no run to reach");
+  const reopened = await triggers.receive(hook.id, "msg_4", "Four", undefined, { key: "C3:3.0", opens: true });
+  const started = await settledFiring(reopened.firing.key);
+  assert.deepEqual([started.status, started.runId], ["started", "run-2"]);
+  await until(async () => (await store.triggers.conversation(hook.id, "C3:3.0"))?.runId === "run-2", "the conversation moved to its new run");
+});
+
+test("a conversation's message its run refuses is skipped in the run's words, never a failure toward the trigger's pause", async (t) => {
+  const { triggers, hook, settledFiring } = await talking(t, { message: async () => { throw new ApiError("not_continuable", "The run is archived."); } });
+  const first = await triggers.receive(hook.id, "msg_1", "One", undefined, { key: "C4:4.0", opens: true });
+  await settledFiring(first.firing.key);
+  const next = await triggers.receive(hook.id, "msg_2", "Two", undefined, { key: "C4:4.0", opens: true });
+  const row = await settledFiring(next.firing.key);
+  assert.deepEqual([row.status, row.reason], ["skipped", "The run is archived."]);
+  assert.deepEqual([(await triggers.get(hook.id)).failures_in_a_row, (await triggers.get(hook.id)).enabled], [0, true]);
+});

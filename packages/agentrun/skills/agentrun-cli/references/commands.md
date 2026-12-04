@@ -769,6 +769,12 @@ Route: `GET /suggestions/{suggestion_id}`.
 
 - `--name STRING` (string): The agent's name a create would be sent (`POST .../create` `name`): `files` are rendered with it, as the create pushes them. 422 when it is not 3 to 60 characters.
 
+### `agentrun local get-trigger-firing TRIGGER_ID FIRING_ID`
+
+One firing of the trigger, by its key: its run once started.
+
+Route: `GET /triggers/{trigger_id}/firings/{firing_id}`.
+
 ### `agentrun local get-workspace-archil`
 
 Whether run folders are on Archil disks (Mode 2), the settings, and whether its keys are saved.

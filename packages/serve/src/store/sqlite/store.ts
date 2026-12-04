@@ -1514,6 +1514,29 @@ class SqliteStore implements Store {
             triggerId, triggerId, kept,
           );
         }),
+      conversation: async (triggerId, key) => {
+        const row = await db.get<{ trigger_id: string; key: string; run_id: string | null; created_at: number; last_at: number }>("SELECT trigger_id, key, run_id, created_at, last_at FROM trigger_conversations WHERE trigger_id = ? AND key = ?", triggerId, key);
+        return row && { triggerId: row.trigger_id, key: row.key, runId: row.run_id, createdAt: Number(row.created_at), lastAt: Number(row.last_at) };
+      },
+      // One statement, read from the trigger's row: a trigger that is gone writes nothing. Its last_at only moves on (a
+      // keep stamped earlier never moves it back), and a run given is its run from now on, one not given leaves it.
+      keepConversation: async ({ triggerId, key, runId, at }) => {
+        await db.write([{
+          sql: `INSERT INTO trigger_conversations (trigger_id, key, run_id, created_at, last_at) SELECT id, ?, ?, ?, ? FROM triggers WHERE id = ?
+                ON CONFLICT (trigger_id, key) DO UPDATE SET last_at = ${d.greatest}(trigger_conversations.last_at, excluded.last_at), run_id = COALESCE(excluded.run_id, trigger_conversations.run_id)`,
+          params: [key, runId ?? null, at, at, triggerId],
+        }]);
+      },
+      // One statement: every conversation of the trigger last written before `keptMs` ago, and every one past its newest
+      // `kept`, go together.
+      pruneConversations: async (triggerId, { keptMs, kept, now: clockNow }) =>
+        db.transaction(async (tx) =>
+          tx.runCounted(
+            `DELETE FROM trigger_conversations WHERE trigger_id = ? AND (last_at < ? OR key NOT IN (
+               SELECT key FROM trigger_conversations WHERE trigger_id = ? ORDER BY last_at DESC, key DESC LIMIT ?))`,
+            triggerId, (clockNow ?? now()) - keptMs, triggerId, kept,
+          ),
+        ),
       enable: async (triggerId, scopes) => {
         await db.transaction(async (tx) => {
           const on = await tx.get<{ agent_id: string }>("UPDATE triggers SET enabled = 1, disabled = NULL, updated_at = ? WHERE id = ? RETURNING agent_id", now(), triggerId);
