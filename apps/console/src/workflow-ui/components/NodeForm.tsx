@@ -122,7 +122,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const messages = [...(error ? [error] : []), ...fieldIssues];
           const mentions = renamed?.field === field.name ? renamed : null;
           const locked = field.name === "as" && underLabel;
-          const offered = locked ? undefined : fieldChoices(field, value, options?.capabilities);
+          const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities);
           const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
           return (
             <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}

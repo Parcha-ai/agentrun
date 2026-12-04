@@ -1,9 +1,11 @@
-// The fields of a node whose value is one of a known set, or some of one, and that set: a decision node's provider among
-// the server's decision providers, a model node's tier with the model it runs on here, the tools a model node names
-// among those a node may name, the tool a call node calls among those call nodes call. Each set comes from what the host
-// hands on of the server's capabilities; a field with no such set, or a host that hands on none, keeps its plain input.
+// The fields of a node whose value is one of a known set, or some of one, and that set: a node's out among its workflow's
+// schemas, a decision node's provider among the server's decision providers, a model node's tier with the model it runs
+// on here, the tools a model node names among those a node may name, the tool a call node calls among those call nodes
+// call. The schemas come from the document; the rest from what the host hands on of the server's capabilities, and a
+// field with no such set, or a host that hands on none, keeps its plain input.
 
-import type { NodeField } from "./nodeFields";
+import { locate, type WorkflowDocument } from "@dsl/edit";
+import { type NodeField, nodeAt } from "./nodeFields";
 
 /** What the form reads of the server's GET /v2/capabilities answer. The console's `Capabilities` (lib/v2.ts) is one, so
  *  the host hands on the answer as it is. */
@@ -29,10 +31,23 @@ export type FieldChoices = { many: boolean; options: Choice[] };
 const TIERS = ["fast", "default", "strong"] as const;
 const isTier = (value: string): value is typeof TIERS[number] => (TIERS as readonly string[]).includes(value);
 
-/** The choices of `field`, valued `value` on its node, or undefined for a field the form keeps plain. A value the
- *  document holds that the set lacks is kept among them, and so is one the server does not run: the form never drops
- *  or shuts what the document says. */
-export function fieldChoices(field: NodeField, value: unknown, capabilities: NodeFormCapabilities | undefined): FieldChoices | undefined {
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The schemas the node at `path` names its out among: its workflow's, the child's for a node inside a workflow node's
+ *  child workflow (whose own out is its parent's). */
+function schemasAround(doc: WorkflowDocument, path: string): string[] {
+  let workflow: unknown = doc;
+  for (let where = locate(doc, path); where; where = locate(doc, where.parentPath)) {
+    if (where.slot === "workflow/root") { workflow = nodeAt(doc, where.parentPath)?.workflow; break; }
+  }
+  return isObject(workflow) && isObject(workflow.schemas) ? Object.keys(workflow.schemas) : [];
+}
+
+/** The choices of `field` of the node at `path`, valued `value`, or undefined for a field the form keeps plain. A value
+ *  the document holds that the set lacks is kept among them, and so is one the server does not run: the form never
+ *  drops or shuts what the document says. */
+export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeField, value: unknown, capabilities: NodeFormCapabilities | undefined): FieldChoices | undefined {
+  if (field.name === "out") return keep(value, schemasAround(doc, path).map((id) => ({ value: id, label: id })), "No schema of this workflow has this id.");
   const tools = capabilities?.tools ?? [];
   const nodeTools = capabilities?.workflows?.node_tools;
   if (field.name === "tools" && nodeTools) {

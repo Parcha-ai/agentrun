@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { EditError, editableFields, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, insert, rename, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
   const edit = await actual<typeof import("@dsl/edit")>();
@@ -541,6 +541,41 @@ describe("NodeForm, choices from the server", () => {
     expect((await optionsOf(picker(fieldOf(agent, "tier"), "tier")!)).map((option) => option.text)).toEqual(["Not set", "fast", "default", "strong"]);
     expect(fieldOf(agent, "tools").getAttribute("data-input")).toBe("json");
     expect(fieldOf(agent, "tools").querySelector("textarea")).toBeTruthy();
+  });
+});
+
+describe("NodeForm, a node's schema among its workflow's", () => {
+  const OWN = ["In", "Any", "Notes", "Verdict", "Found"];
+  it("offers a node's out among the workflow's schemas, and writes the one picked through setField", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/1", { onDoc });
+    expect(fieldOf(host, "out").getAttribute("data-choice")).toBe("one");
+    const out = picker(fieldOf(host, "out"), "out")!;
+    expect(out.getAttribute("data-value")).toBe("Notes");
+    expect((await optionsOf(out)).map((option) => option.value)).toEqual(OWN);
+    await pick(out, "Any");
+    const expected = setField(allKinds, "/root/steps/1", "out", "Any");
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
+  it("lets an out a node may leave out be Not set", async () => {
+    const out = picker(fieldOf(mount(allKinds, "/root/steps/9/branches/0"), "out"), "out")!;
+    expect((await optionsOf(out)).map((option) => option.value)).toEqual(["", ...OWN]);
+  });
+  it("offers a node inside a child workflow its child's schemas, and the workflow node its own workflow's", async () => {
+    const child = insert(allKinds, "/root/steps/10/body/workflow/root", "steps", 1, { node: "agent", label: "inner", instructions: "Look at {id}.", out: "ChildIn" }).doc;
+    const inner = mount(child, "/root/steps/10/body/workflow/root/steps/1");
+    expect((await optionsOf(picker(fieldOf(inner, "out"), "out")!)).map((option) => option.value)).toEqual(["Any", "ChildIn"]);
+    drop(inner);
+    const node = mount(child, "/root/steps/10/body");
+    expect((await optionsOf(picker(fieldOf(node, "out"), "out")!)).map((option) => option.value)).toEqual(OWN);
+  });
+  it("keeps an out that names no schema of the workflow, picked", async () => {
+    const doc = setField(allKinds, "/root/steps/1", "out", "Gone").doc;
+    const out = picker(fieldOf(mount(doc, "/root/steps/1"), "out"), "out")!;
+    expect(out.getAttribute("data-value")).toBe("Gone");
+    const options = await optionsOf(out);
+    expect(options.map((option) => option.value)).toEqual([...OWN, "Gone"]);
+    expect(options.at(-1)!.text).toContain("No schema of this workflow");
   });
 });
 
