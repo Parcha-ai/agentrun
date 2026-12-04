@@ -383,8 +383,8 @@ export const SCENARIOS = {
     await sleep(2500);
     const rows = (await toolRows(x, x.S.run, /web_search/)).slice(before);
     x.R.check(sc, "journaled_server_side", rows.length >= 1, `${rows.length} web_search rows`, K);
-    const run = await x.c.api("GET", `/runs/${x.S.run}`);
-    x.R.check(sc, "booked", (run.json?.cost?.tools_usd ?? 0) > 0, `cost.tools_usd=${run.json?.cost?.tools_usd}`, { ...K, severity: "warn" });
+    const got = await x.c.api("GET", `/runs/${x.S.run}`);
+    x.R.check(sc, "booked", (got.json?.cost?.tools_usd ?? 0) > 0, `cost.tools_usd=${got.json?.cost?.tools_usd}`, { ...K, severity: "warn" });
   },
 
   async paneTools(x) {
