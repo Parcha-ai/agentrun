@@ -17,7 +17,7 @@ const FAKES = new URL("./fixtures/readme-fakes.mjs", import.meta.url).href;
 const blocks = (lang) => [...README.matchAll(new RegExp(`^\`\`\`${lang}\\n([\\s\\S]*?)^\`\`\`$`, "gm"))].map((match) => match[1]);
 const samples = blocks("js");
 /** Keys no one holds, for each key a sample may read; nothing a sample sends leaves the machine. */
-const KEYS = { TYPESAFE_API_KEY: "fake-typesafe-key", PARALLEL_API_KEY: CANARY, EXA_API_KEY: "fake-exa-key", FIRECRAWL_API_KEY: "fake-firecrawl-key" };
+const KEYS = { TYPESAFE_API_KEY: "fake-test-key", PARALLEL_API_KEY: CANARY, EXA_API_KEY: "fake-test-key", FIRECRAWL_API_KEY: "fake-test-key" };
 
 /** The searches and fetches sample `code` made, run as a child process. */
 function run(code, name) {
