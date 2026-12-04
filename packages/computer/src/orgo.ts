@@ -15,7 +15,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { networkRefusal } from "./hosted/network.js";
-import { type DaemonRead, daemonAt } from "./hosted/provider.js";
+import { type DaemonRead, daemonAt, gzWithin } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { childCommands, type DaemonExpected, daemonDrift } from "./hosted/scripts.js";
 import { DaemonClient } from "./client.js";
@@ -680,14 +680,16 @@ export class OrgoProvider implements ComputerProvider {
 		if (!running.ok) return running;
 		const staging = `${STAGING}${randomBytes(8).toString("hex")}`;
 		at = performance.now();
-		// The daemon's gzip, which install unpacks as root: the sha256 read back is the daemon's, unpacked in place.
-		let packed: Buffer;
-		try {
-			packed = await gz();
-		} catch (error) {
+		// The daemon's gzip, which install unpacks as root: the sha256 read back is the daemon's, unpacked in place. This
+		// create's own wait on the shared gzip: one aborted meanwhile sends nothing to the computer.
+		const waited = await gzWithin(gz, signal);
+		if (waited === undefined || "error" in waited) {
 			marked(mark, "upload", at);
-			return fail("invalid", `the daemon binary at ${this.#daemonPath} could not be gzipped for its upload: ${error instanceof Error ? error.message : String(error)}`);
+			return waited === undefined
+				? fail("aborted", `the daemon's upload into ${ref.name} was aborted before it began`)
+				: fail("invalid", `the daemon binary at ${this.#daemonPath} could not be gzipped for its upload: ${waited.error instanceof Error ? waited.error.message : String(waited.error)}`);
 		}
+		const { packed } = waited;
 		const uploaded = await this.#channel.upload(ref.id, staging, packed, { timeoutMs: uploadMs, ...(signal ? { signal } : {}) });
 		marked(mark, "upload", at);
 		if (!uploaded.ok) return fail(uploaded.error.code, `the daemon's upload into ${ref.name} failed: ${uploaded.error.message}`);

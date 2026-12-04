@@ -120,6 +120,22 @@ export interface DaemonRead {
 const gzipOf = (daemon: Buffer) => new Promise<Buffer>((done, failed) => gzip(daemon, { level: 6 }, (error, packed) => (error ? failed(error) : done(packed))));
 
 /**
+ * The daemon's gzip as one caller waits for it: gz()'s shared promise raced against the caller's signal, and never
+ * cancelled (another create may be waiting on it). undefined once signal aborts, so a start cut while the gzip is still
+ * being made sends nothing to its machine; a gzip that failed answers its error. No bound of its own: the gzip is this
+ * process's CPU, with no I/O to hang on.
+ */
+export function gzWithin(gz: DaemonRead["gz"], signal?: AbortSignal): Promise<{ packed: Buffer } | { error: unknown } | undefined> {
+	return untilAborted(
+		gz().then(
+			(packed) => ({ packed }),
+			(error: unknown) => ({ error }),
+		),
+		[signal],
+	);
+}
+
+/**
  * How old a file's ctime is before a read of it is kept: a write in the same tick of the filesystem's clock as the
  * read leaves every number the same, so a file written that recently is read again by the next create.
  */
@@ -1023,11 +1039,11 @@ export class HostedProvider implements ComputerProvider {
 		};
 		// The machines the reads deleted: this one, where a read listed it (or read it by get) beside the older.
 		const deleted = new Set<string>();
-		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec), deleted).then((read) => (marked(mark, "converge", began), cutOn(read)));
+		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec), deleted, cut).then((read) => (marked(mark, "converge", began), cutOn(read)));
 		let last: Promise<Result<Machine | undefined>> | undefined;
 		const startLast = (): Promise<Result<Machine | undefined>> => {
 			const at = performance.now();
-			last ??= this.#converge(name, ref.id, signal, undefined, deleted).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
+			last ??= this.#converge(name, ref.id, signal, undefined, deleted, cut).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
 			return last;
 		};
 		// Another instance's machine of this request, older, is answered: this one goes, by its own delete where no read
@@ -1124,9 +1140,10 @@ export class HostedProvider implements ComputerProvider {
 	 * Across processes this settles the vendor's machines alone. A dial machine's token and hub socket go by the name,
 	 * not the machine, so a delete here revokes the name's token and drops the name's socket in this process's hub, and
 	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn). `deleted` is
-	 * given each machine it deleted and read back gone.
+	 * given each machine it deleted and read back gone. `cut` is aborted once another machine is kept, before any delete:
+	 * a start still running in mine stops before it reaches a machine this read is about to delete.
 	 */
-	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>, deleted?: Set<string>): Promise<Result<Machine | undefined>> {
+	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>, deleted?: Set<string>, cut?: AbortController): Promise<Result<Machine | undefined>> {
 		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal, also);
 		if (!listed.ok) return listed;
 		const holders = listed.value.filter((machine) => ours(machine.labels, name) && alive(machine.state));
@@ -1136,6 +1153,7 @@ export class HostedProvider implements ComputerProvider {
 			if (read.ok && read.value !== undefined && alive(read.value.state)) holders.push(read.value);
 		}
 		const [kept, ...others] = holders.sort(oldestFirst(holders));
+		if (kept !== undefined && kept.id !== mine) cut?.abort();
 		for (const other of others) {
 			const { letGo, gone } = await this.#remove({ id: other.id, name }, other, signal);
 			if (!letGo.ok) this.#onNote?.({ computer: name, note: `${other.id}, a second machine of one request, was deleted, and ${letGo.error.message}` });
@@ -1678,13 +1696,15 @@ export class HostedProvider implements ComputerProvider {
 		const staging = commands.install[4] as string;
 		const upload = this.host.upload?.bind(this.host);
 		at = performance.now();
-		let packed: Buffer;
-		try {
-			packed = await gz();
-		} catch (error) {
+		// This start's own wait on the shared gzip: a start cut meanwhile (a read deleted its machine) sends nothing.
+		const waited = await gzWithin(gz, signal);
+		if (waited === undefined || "error" in waited) {
 			marked(mark, "upload", at);
-			return this.#fail("invalid", `the daemon binary at ${this.#daemonPath} could not be gzipped for its upload: ${words(error)}`);
+			return waited === undefined
+				? this.#fail("aborted", `the daemon's upload into ${ref.name} was aborted before it began`)
+				: this.#fail("invalid", `the daemon binary at ${this.#daemonPath} could not be gzipped for its upload: ${words(waited.error)}`);
 		}
+		const { packed } = waited;
 		const bytes = new Uint8Array(packed.buffer, packed.byteOffset, packed.byteLength);
 		const uploaded = upload
 			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
