@@ -43,6 +43,7 @@ import { PI_CLI } from "../attach-clis.js";
 import { sessionModel, type SessionLike } from "../port-models.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { BOX_CWD, BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
+import { endClients, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { PANE_MCP_TOKEN_ENV } from "./pane-mcp.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
@@ -108,7 +109,8 @@ export type PiAttachOptions = {
   readonly policy?: ProviderPolicy;
 };
 
-export type PiAttach = { stop(): Promise<void>; readonly ended: Promise<string> };
+/** `stop(end)`: what attached clients are told (codex-front.ts SessionEnd; SESSION_GONE when not said). */
+export type PiAttach = { stop(end?: SessionEnd): Promise<void>; readonly ended: Promise<string> };
 
 /** The most of pi's own stderr lines a session puts in the run's log. */
 const LOGGED = 200;
@@ -234,8 +236,10 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
   };
   let stopped: Promise<void> | undefined;
   let stopping = false;
-  const stopOnce = () => (stopped ??= (async () => {
+  let ending: SessionEnd = SESSION_GONE;
+  const stopOnce = (end?: SessionEnd) => (stopped ??= (async () => {
     stopping = true;
+    if (end) ending = end;
     await stopAll();
     log?.("pi-attach: stopped");
   })());
@@ -492,7 +496,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     const bind = opts.live?.bind ?? "127.0.0.1";
     await new Promise<void>((resolve, reject) => front.once("error", reject).listen(0, bind, () => resolve()));
     stops.push(async () => {
-      for (const client of clients) client.terminate();
+      await endClients(clients, ending);
       front.closeAllConnections();
       await new Promise<void>((resolve) => front.close(() => resolve()));
     });

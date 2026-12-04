@@ -378,7 +378,11 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.equal(third.seen.filter((m) => m.type === "extension_ui_request" && m.method === "select").length, 0, "an answered pick is not sent again");
   await until(async () => new Set((await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.path)).size === 2, "both session files mirrored");
 
+  // An attached client is told the run ended in a close frame, which a TLS edge in between passes on at once (a bare TCP
+  // close it may hold for seconds).
+  const closed = new Promise((resolve) => third.ws.once("close", (code, reason) => resolve({ code, reason: String(reason) })));
   await sendCommand(server, RUN, { kind: "stop" });
+  assert.deepEqual(await closed, { code: 1000, reason: "the run ended" }, `told in a close frame, not dropped (1006): ${said()}`);
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return now.state === "stopped" && now.runner === null && now;

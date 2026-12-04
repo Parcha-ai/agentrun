@@ -30,7 +30,7 @@ import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
-import { startCodexFront } from "./codex-front.js";
+import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
@@ -100,7 +100,8 @@ export type CodexAttachOptions = {
 };
 
 /** A started session: its stop, and its end of its own (app-server exited when nobody stopped it), with why. */
-export type CodexAttach = { stop(): Promise<void>; readonly ended: Promise<string> };
+/** `stop(end)`: what attached clients are told (codex-front.ts SessionEnd; SESSION_GONE when not said). */
+export type CodexAttach = { stop(end?: SessionEnd): Promise<void>; readonly ended: Promise<string> };
 
 /** The most of app-server's own stderr lines a session puts in the run's log. */
 const LOGGED = 200;
@@ -483,8 +484,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
   };
   let stopped: Promise<void> | undefined;
   let stopping = false;
-  const stopOnce = () => (stopped ??= (async () => {
+  let ending: SessionEnd = SESSION_GONE;
+  const stopOnce = (end?: SessionEnd) => (stopped ??= (async () => {
     stopping = true;
+    if (end) ending = end;
     await stopAll();
     log?.("codex-attach: stopped");
   })());
@@ -622,7 +625,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       clock,
       ...(log ? { log } : {}),
     });
-    stops.push(() => front.close());
+    stops.push(() => front.close(ending));
 
     const handed = await opts.hand.put({ cli: CODEX_CLI, port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");

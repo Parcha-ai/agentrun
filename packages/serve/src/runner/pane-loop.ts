@@ -51,6 +51,7 @@ import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
+import { RUN_ENDED, SESSION_GONE, type SessionEnd } from "./codex-front.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -200,7 +201,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           holds.logTo((line) => host.log?.(`pane ${claim.runId}: ${line}`));
           const cli = launch.pane === PI_CLI ? PI_CLI : CODEX_CLI;
           const name = cli === PI_CLI ? "pi" : "Codex";
-          let session: { stop(): Promise<void>; readonly ended: Promise<string> } | undefined;
+          let session: { stop(end?: SessionEnd): Promise<void>; readonly ended: Promise<string> } | undefined;
           const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
           let mirror: (() => Promise<void>) | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
@@ -518,8 +519,9 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               if (clock.unusedFor(Date.now()) >= idleMs) break;
             }
 
-            // The session stopped first, so its files are whole; then their last growth mirrored.
-            await session.stop();
+            // The session stopped first, so its files are whole; then their last growth mirrored. Its attached clients are
+            // told why: a person's stop ends the run, anything else leaves it to attach to again.
+            await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
             session = undefined;
             if (interrupted()) return (await lastMirror(), { state: "interrupted" as const });
             await mirror();
