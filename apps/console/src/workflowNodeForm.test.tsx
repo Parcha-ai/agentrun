@@ -9,7 +9,6 @@ vi.mock("@dsl/edit", async (actual) => {
   return { ...edit, renameKey: vi.fn(edit.renameKey) };
 });
 import { workflowGraph } from "@dsl/graph";
-import { validateWorkflow, type Workflow } from "@dsl/workflow";
 import { WORKFLOW_NODE_KINDS } from "@dsl/vocabulary";
 import { Checkbox as ConsoleCheckbox, Field as ConsoleField, Input as ConsoleInput, Textarea as ConsoleTextarea } from "@/components/ui/field";
 import { Picker as ConsolePicker } from "@/components/ui/picker";
@@ -1348,15 +1347,25 @@ describe("NodeForm, a node's state", () => {
     for (const name of ["text", "quote", "topic", "r", "q"]) await press(labelled(host, `Remove ${name}`));
     expect(stateOf(onDoc.mock.calls.at(-1)![0], CHECK)).toEqual({});
     drop(host);
-    // Unset, on a state the node may leave out, removes it: then a model node is given the whole state.
+    // Reading nothing and reading the whole workflow state are two: the last key removed gives the first, and the second
+    // is its own action, removing the field, which a node given nothing with no state (a sift) does not offer.
     const agent = mount(setField(allKinds, "/root/steps/1", "state", { a: "{topic}" }).doc, "/root/steps/1", { onDoc });
+    const said = () => fieldOf(agent, "state").querySelector("[data-state-note]")?.textContent;
     await press(labelled(agent, "Remove a"));
-    expect(stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1")).toEqual({});
-    await press(buttonNamed(agent, "Unset"));
-    expect(stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1")).toBeUndefined();
-    expect([fieldOf(agent, "state").textContent, buttonNamed(agent, "Unset")]).toEqual([expect.stringContaining("Not set: a model node is given the workflow's whole state."), null]);
+    expect([stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1"), said()]).toEqual([{}, "Reads nothing."]);
+    await press(buttonNamed(agent, "Read the whole workflow state"));
+    expect([stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1"), said(), buttonNamed(agent, "Read the whole workflow state")]).toEqual([undefined, "Reads the whole workflow state.", null]);
+    await press(buttonNamed(agent, "Add a key"));
+    await act(async () => labelled(agent, "new state key")!.focus());
+    await type(labelled(agent, "new state key") as HTMLInputElement, "topic");
+    await enter(labelled(agent, "new state key")!);
+    expect(stateOf(onDoc.mock.calls.at(-1)![0], "/root/steps/1")).toEqual({ topic: "{topic}" });
+    drop(agent);
+    expect(buttonNamed(mount(setField(allKinds, "/root/steps/6", "state", { a: "{topic}" }).doc, "/root/steps/6"), "Read the whole workflow state")).toBeNull();
   });
-  it("writes a value picked in a map's body that the server's check takes, and a check that sees a name nothing sets says so", async () => {
+  it("offers a map body's item and its place, and writes the name picked as its placeholder", async () => {
+    // What the server's check makes of these documents (an import of the validator would pull typebox into the console)
+    // is probed outside the console: see the pull request.
     const onDoc = vi.fn<Edit>();
     const host = mount(mapped, BODY, { onDoc });
     const options = await optionsOf(valueOf(host, "document")!);
@@ -1365,26 +1374,8 @@ describe("NodeForm, a node's state", () => {
     expect(options.find((option) => option.value === "{item}")?.text).toContain("The item this node is on");
     expect(options.find((option) => option.value === "{item_index}")?.text).toContain("The place of the item this node is on, from 0");
     await pick(valueOf(host, "document")!, "{item}");
-    const written = onDoc.mock.calls[0]![0];
-    expect(stateOf(written, BODY)).toEqual({ document: "{item}" });
-    // POST /workflows/validate's check (serve workflowIssues), and the run's, which knows the input's keys.
-    for (const options of [{ executeCode: false }, { executeCode: false, inputKeys: ["documents"] }]) {
-      const checked = validateWorkflow(written as unknown as Workflow, options);
-      expect([checked.ok, checked.ok ? [] : checked.issues, (checked as { warnings?: string[] }).warnings ?? []], JSON.stringify(options)).toEqual([true, [], []]);
-    }
-    drop(host);
-    // Before any code or map node the check reads each name: one picked passes, one typed that nothing sets does not.
-    const check = mount(keyed, CHECK, { onDoc });
-    await pick(valueOf(check, "whole")!, "{topic}");
-    const picked = onDoc.mock.calls.at(-1)![0] as unknown as Workflow;
-    expect(validateWorkflow(picked, { executeCode: false, inputKeys: ["topic", "items"] }).ok).toBe(true);
-    await pick(valueOf(check, "whole")!, "*");
-    await type(typedOf(check, "whole")!, "{nonsense}");
-    await leave(typedOf(check, "whole")!);
-    const typed = onDoc.mock.calls.at(-1)![0] as unknown as Workflow;
-    const refused = validateWorkflow(typed, { executeCode: false, inputKeys: ["topic", "items"] });
-    expect(refused.ok ? [] : refused.issues.map((issue) => issue.code)).toContain("STATE_PATH_UNPRODUCED");
-    expect(((validateWorkflow(typed, { executeCode: false }) as { warnings?: string[] }).warnings ?? []).join(" ")).toContain("nonsense");
+    const expected = setField(mapped, BODY, "state", { document: "{item}" });
+    expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
   });
 });
 

@@ -1,4 +1,5 @@
 import { EditError, type EditResult, type RenameResult, setBranchCriteria, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { GENERATIVE_NODE_KINDS } from "@dsl/vocabulary";
 import * as React from "react";
 import { cn } from "../lib/cn";
 import { type AnswerRule, answerRule, asksOutQuestions, EMPTY_SCHEMA, type FieldChoices, fieldChoices, giveOutSchema, judgedBranches, type NodeFormCapabilities, schemaScope, schemasOf } from "../lib/nodeChoices";
@@ -48,6 +49,9 @@ export function NodeForm(props: NodeFormProps) {
   // What was typed, refused or renamed belongs to one node: another node's form starts clean.
   return <NodeFormAt key={props.path} {...props} />;
 }
+
+// A node of these kinds given no state is given the workflow's whole state (a prose artifact runs as a report).
+const WHOLE_STATE: readonly string[] = [...GENERATIVE_NODE_KINDS, "pick", "artifact"];
 
 /** What the last rename of a key left behind: the code that still names the old key, which no edit rewrites. */
 type Renamed = { field: string; from: string; mentions: string[] };
@@ -215,7 +219,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                         ? <RuleControl field={field} rule={rule} value={value} onValue={(next) => write(field, next)}
                           onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                         : state
-                          ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} required={field.required}
+                          ? <StateMapField label={field.label} value={value as Record<string, unknown> | undefined} whole={!field.required && WHOLE_STATE.includes(String(node.node))}
                             complete={(prefix) => completions(doc, path, field.name, prefix)} onValue={(next) => write(field, next)}
                             onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                           : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}

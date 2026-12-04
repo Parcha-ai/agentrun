@@ -12,13 +12,14 @@ import { usePlaceholders } from "./usePlaceholders";
 // and written as the placeholder "{name}", which the run fills with that name's value. Other types any other text: a path
 // into a name ("{item.text}"), an optional read ("{plan?}"), or words with placeholders in them. JSON types a value that
 // is not text. Each change hands the whole state on, for the form to write as one edit of the field. The last key
-// removed leaves `{}`, which gives the node nothing; Unset removes the field, which gives a model node the whole state.
+// removed leaves `{}`, which gives the node nothing; where no state gives the node the whole workflow state (`whole`),
+// that is its own action, which removes the field.
 
 /** The picker's values for a value typed as text and as JSON: a placeholder always has braces, so no name's is either. */
 const TEXT = "*", JSON_VALUE = "#";
 
-export function StateMapField({ label, value, required, complete, onValue, onError }: {
-  label: string; value: Record<string, unknown> | undefined; required: boolean; complete: (prefix: string) => Completion[];
+export function StateMapField({ label, value, whole, complete, onValue, onError }: {
+  label: string; value: Record<string, unknown> | undefined; whole: boolean; complete: (prefix: string) => Completion[];
   onValue: (next: Record<string, unknown> | undefined) => void; onError: (message?: string) => void;
 }) {
   const entries = Object.entries(value ?? {});
@@ -62,7 +63,7 @@ export function StateMapField({ label, value, required, complete, onValue, onErr
   };
   return (
     <div ref={rows.box} className="space-y-2">
-      {value === undefined && !required && <p className="text-small text-muted-foreground">Not set: a model node is given the workflow's whole state.</p>}
+      {(value === undefined ? whole : entries.length === 0) && <p data-state-note="" className="text-small text-muted-foreground">{value === undefined ? "Reads the whole workflow state." : "Reads nothing."}</p>}
       {entries.map(([key, v]) => {
         const as = typed.get(key) ?? (typeof v !== "string" ? "json" : v !== "" && !listed.has(v) ? "text" : undefined);
         return (
@@ -87,7 +88,7 @@ export function StateMapField({ label, value, required, complete, onValue, onErr
         {adding
           ? <div {...rows.row("")} className="flex-1"><DraftText one code label="new state key" placeholder="The key's name" value="" onCommit={add} /></div>
           : <Button type="button" size="xs" onClick={() => setAdding(true)}>Add a key</Button>}
-        {value !== undefined && !required && <Button type="button" size="xs" variant="ghost" onClick={() => { onError(); onValue(undefined); }}>Unset</Button>}
+        {value !== undefined && whole && <Button type="button" size="xs" variant="ghost" onClick={() => { onError(); onValue(undefined); }}>Read the whole workflow state</Button>}
       </div>
     </div>
   );
