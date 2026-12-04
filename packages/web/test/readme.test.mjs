@@ -34,7 +34,7 @@ for (const [i, code] of blocks.entries()) {
     const file = join(dir, `example-${i + 1}.mjs`);
     writeFileSync(file, code);
     // A key that is no one's: the example reads TYPESAFE_API_KEY, and nothing it sends leaves the machine.
-    const run = spawnSync(process.execPath, ["--import", PRELOAD, file], { encoding: "utf8", timeout: 100_000, env: { ...process.env, TYPESAFE_API_KEY: "readme-example-key" } });
+    const run = spawnSync(process.execPath, ["--import", PRELOAD, file], { encoding: "utf8", timeout: 100_000, env: { ...process.env, TYPESAFE_API_KEY: "fake-test-key" } });
     assert.equal(run.status, 0, `example ${i + 1} exited ${run.status} (${run.signal ?? "no signal"}):\n${run.stderr}\n--- example ---\n${code}`);
   });
 }
