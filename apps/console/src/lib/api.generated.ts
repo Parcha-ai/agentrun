@@ -2237,6 +2237,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -2374,6 +2375,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -2515,6 +2517,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -2874,6 +2877,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -4460,6 +4464,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -4601,6 +4606,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -4615,6 +4621,37 @@ export interface operations {
       hook_url?: string;
       secret?: components["SecretMeta"];
       note?: string;
+    };
+  };
+  getTriggerConversation: {
+    body: never;
+    answer: {
+      key: string;
+      state: "none" | "opening" | "open";
+      run_id: string | null;
+      last_at: string | null;
+    };
+  };
+  getTriggerFiring: {
+    body: never;
+    answer: {
+      key: string;
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      nominal_at: string;
+      status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
+      at: string;
+      run_id: string | null;
+      reason: string | null;
+      error: {
+        code: string;
+        message: string;
+      } | null;
+      conversation?: string;
+      count?: number;
+      attempts?: number;
+      retry_at?: string;
+      start_by?: string;
+      catch_up?: true;
     };
   };
   getUsage: {
@@ -6035,6 +6072,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6078,6 +6116,7 @@ export interface operations {
               prefix: string;
             })[];
           }[];
+          conversation?: boolean;
         } | {
           kind: "github";
           accept: {
@@ -6219,6 +6258,7 @@ export interface operations {
             code: string;
             message: string;
           } | null;
+          conversation?: string;
           count?: number;
           attempts?: number;
           retry_at?: string;
@@ -6665,6 +6705,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -6686,6 +6727,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -6708,6 +6750,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6731,6 +6774,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6756,6 +6800,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6779,6 +6824,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6927,6 +6973,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -8066,6 +8113,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -8203,6 +8251,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -8344,6 +8393,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;

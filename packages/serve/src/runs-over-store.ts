@@ -190,7 +190,9 @@ export type MessageMode = "steer" | "answer" | "follow_up";
  *  call waiting for approval is a deny with the person's words as the reason (as runs.ts declineBy did); every other message
  *  is a steer, which the runner places into the turn in flight, answers a question with, or runs as a follow-up turn, by the
  *  run's state. `answers: false` is a trigger's message, which never answers a person: refused while the run waits on one,
- *  and never a deny of an approval. The mode is the label the v2 answer reports, from the run's moment. `queue`: the steer's
+ *  and never a deny of an approval. `answers: "question"` is a conversation's message (a trigger's, triggers.ts converse):
+ *  it steers and answers the run's question as a person's message does, and is refused while the run waits on anything
+ *  else (an approval, its cap), never a deny of an approval. The mode is the label the v2 answer reports, from the run's moment. `queue`: the steer's
  *  write when it is not this run's own (a trigger's: its firing marked with it, within its bound, store.triggers.message),
  *  which may skip it, in words. A runner applies every message, so while every runner here refused to claim, any message
  *  (a person's or a trigger's) is refused in their words first, as a start is (prepareLaunch, runner/presence.ts).
@@ -200,12 +202,14 @@ export type MessageMode = "steer" | "answer" | "follow_up";
  *  refuseSaidWhileEarlierRunner): it would keep the whole `content`.
  *  `learn: false` (POST /runs/{id}/messages `learn`): kept on the row in its place, so the run's learning keeps nothing of
  *  the message; the run takes `content` all the same. Refused, nothing written, while a runner of an earlier build is
- *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. */
+ *  there (runner/presence.ts refuseLearnWhileEarlierRunner): it would keep the message's content. `firing`: a
+ *  conversation's follow-up to a run that ended (trigger-targets.ts conversationMessage, no `queue`): the firing is marked
+ *  sent in the write that opens the run again (store.runs.reopen `firing`), so a firing driven again never opens it twice. */
 export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit }: { requestId?: string; answers?: boolean; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void } = {},
+  { requestId, answers = true, origin, said, learn, queue, launchSealed, beforeSubmit, firing }: { requestId?: string; answers?: boolean | "question"; origin?: unknown; said?: string; learn?: false; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: { triggerId: string; key: string } } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -230,13 +234,15 @@ export async function message(
   if (moment.cancelled) throw finished(moment);
   // A message that may not answer a person (a trigger's) is refused while the run waits on one, before anything else, as the
   // old door refused it (WAITING): it never declines a parked approval, nor answers a question or a cap's pause.
-  if (!answers && moment.waitsOnPerson) throw waitingRefusal();
+  if (answers === false && moment.waitsOnPerson) throw waitingRefusal();
+  // A conversation's message answers a question alone: refused while the run waits on an approval or its cap.
+  if (answers === "question" && moment.waitsOnPerson && !(moment.awaitingAnswer && moment.waitingApprovalId === undefined && !moment.paused)) throw waitingRefusal();
   // A person's message while a tool call waits for approval declines it, with the message as the reason: a deny the run's
   // gate acts on as any deny, resuming the session with the refusal and the person's words in one turn. A trigger's never
   // does (answers false, refused above). Marked as the person's message (`by`), so its approval reads "Declined by your
   // message", as main's declineBy kept it. A person's answer to that call written first (not taken yet) stands, and the store refuses this deny (one answer per
   // approval): the message is then a message like any other, below.
-  if (answers && moment.kind === "agentic" && moment.waitingApprovalId !== undefined) {
+  if (answers === true && moment.kind === "agentic" && moment.waitingApprovalId !== undefined) {
     const messageId = newMessageId();
     const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, launchSealed ? { launchSealed } : undefined).then(
       () => true,
@@ -256,16 +262,16 @@ export async function message(
   }
   const mode: MessageMode = moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up";
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
-  if (mode === "answer" && !answers) throw waitingRefusal();
+  if (mode === "answer" && answers === false) throw waitingRefusal();
   const messageId = requestId ?? newMessageId();
-  const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers ? {} : { answers: false }), ...(origin !== undefined ? { origin } : {}) };
+  const body: Record<string, unknown> = { text: content, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false } : {}), ...(origin !== undefined ? { origin } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   if (queue) {
     const queued = await queue({ kind: "steer", body });
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
-  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed);
+  await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing);
   return { mode, messageId };
 }
 
@@ -275,8 +281,9 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
 /** The message's steer row: one door. A run the store holds final takes no new row (RunFinal); the message then goes
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
  *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both).
- *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written. */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed): Promise<void> {
+ *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
+ *  `firing`: marked sent in the reopen's own write (message `firing`). */
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: { triggerId: string; key: string }): Promise<void> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const sealed = launchSealed ? { launchSealed } : undefined;
   try {
@@ -284,7 +291,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
     try {
-      await store.runs.reopen(moment.id, command, sealed);
+      await store.runs.reopen(moment.id, command, { ...sealed, ...(firing ? { firing } : {}) });
     } catch (again) {
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
