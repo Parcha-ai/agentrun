@@ -242,6 +242,11 @@ test("a Mode 2 run on a synced sandbox in a process of its own: its first bash c
   for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, FIELD, `a step's fields are labels, counts and ordinals: ${name}=${value}`);
 });
 
+test("every call a sync can say it was asked by passes the field check, a tar push's three words included", () => {
+  for (const why of SYNC_WHY) assert.match(`why=${why}`, FIELD, `why=${why}`);
+  assert.doesNotMatch("why=tar.push.", FIELD, "a word ends each dot");
+});
+
 /** The server's settings in memory, as the store keeps them. */
 function memorySettings() {
   const rows = new Map();
