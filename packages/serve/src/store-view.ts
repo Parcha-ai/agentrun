@@ -356,6 +356,20 @@ export function liveOf(runRow: RunRow, now: number): boolean {
   return !FINAL_STATES.includes(runRow.state) && runRow.runner !== null && runRow.claimedUntil !== null && runRow.claimedUntil >= now;
 }
 
+/** The instant each read of a run's row was taken at (the promise store.runs.get handed back), on the view's clock. */
+const rowReadAt = new WeakMap<Promise<RunRow | undefined>, number>();
+
+/** Run `runId`'s row, and the instant it was read at: the clock (`now`) when storedAt first sees that read. A view's
+ *  read-ahead hands its build the very promise it read (outsideSnapshot), so the build judges the lease (liveOf) at the
+ *  read, never at the end of a build that can take longer than the lease has left; a read made in the build (the old
+ *  path, inside one snapshot) is judged at its own read. */
+async function storedAt(store: Store, runId: string, now: () => number): Promise<{ readonly stored: RunRow | undefined; readonly at: number }> {
+  const read = store.runs.get(runId);
+  let at = rowReadAt.get(read);
+  if (at === undefined) rowReadAt.set(read, (at = now()));
+  return { stored: await read, at };
+}
+
 /** Whether the run's turn stands on a person: a tool call asked for their approval with no answer in its journal (the
  *  view's `approvals`, asksOf), or a browser or desktop hand-over neither answered in its journal nor by a hand-back row.
  *  By the journal alone, never by the clock: a hand-over past its expiry still holds the turn until its expiry is written
@@ -435,6 +449,9 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
  *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
  *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
 async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
+  // The row first, kept with the instant it was read: the build judges its lease at that instant (storedAt), however
+  // long the reads after it take (a running run's whole journal among them).
+  const { at } = await storedAt(store, runId, deps.now ?? Date.now);
   const context = BACKGROUND_CONTEXT;
   const read = await readRun(store, runId, context);
   const stored = await store.runs.get(runId);
@@ -455,16 +472,17 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Prom
   await store.agents.revision(stored.revisionId);
   if (!deps.factory) return;
   await store.runs.changesHead();
-  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, deps.now?.() ?? Date.now()), liveRow?.updatedAt, deps.now ?? Date.now);
+  if (deps.factory !== "kept") await factoryObservation(store, launch, liveOf(stored, at), liveRow?.updatedAt, deps.now ?? Date.now);
   if (stored.state === "running") await factoryChildren(store, runId, records, (text) => text);
 }
 
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
 async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
+  // The row first, with the instant it was read (storedAt): the read-ahead's own, or, built inside one snapshot, this one.
+  const { stored, at: readAt } = await storedAt(store, runId, deps.now ?? Date.now);
   const read = await readRun(store, runId, context);
   if (!read) return undefined;
-  const stored = await store.runs.get(runId);
   if (!stored) return undefined;
   // The run's root records (the turns it took, its asks, its ends), and its command rows, read once for what needs them:
   // the end it keeps while it looks back, a stop or a cancel asked for, a hand-over's answers, the person's messages not
@@ -511,8 +529,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Whether a runner holds the run now, and the time of its latest change: the live tick while it runs (store.live, the
   // runner's own tick), its end once ended, its start before either.
   const [liveRow] = await store.live.read([runId]);
-  // A run looking back is held by the runner that looks back: its claim is served as such.
-  const live = liveOf(stored, deps.now?.() ?? Date.now());
+  // A run looking back is held by the runner that looks back: its claim is served as such. Judged at the instant its row
+  // was read (storedAt): the build above can take longer than the lease the row carries has left.
+  const live = liveOf(stored, readAt);
   const updatedAtMs = liveRow?.updatedAt ?? runRow.endedAt ?? runRow.startedAt;
 
   // The turns the run took, rebuilt from the journal the same way the file path's noteTurns fed Turns: the root's records
