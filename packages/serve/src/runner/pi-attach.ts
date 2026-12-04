@@ -132,6 +132,10 @@ const OWN = "agentrun-pane-";
 const ASK_MS = 10_000;
 /** The methods of pi's extension_ui_request that are a dialog pi waits on an answer to. */
 const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
+/** The type of the front's own line to its clients that a dialog pi asked is closed: one client answered it, or its own
+ *  timeout passed. pi's RPC says neither, so a TUI showing the dialog closes its copy on this line (pi-tui.mjs holds the
+ *  same name; pi.test.mjs holds the two equal). */
+export const DIALOG_CLOSED = "agentrun_dialog_closed";
 
 /** The pi this pane's lists below were read against (package.json pins it exactly); a test fails when the installed pi
  *  is another one, or when its RPC mode's commands are not PI_RPC_COMMANDS. */
@@ -442,9 +446,11 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // Its stderr in the run's log, redacted, at most LOGGED lines.
     let logged = 0;
     let partial = "";
-    pi.stderr!.on("data", (d: Buffer) => {
-      tail = (tail + d.toString()).slice(-4000);
-      const lines = (partial + d.toString()).split("\n");
+    // Decoded as one stream, as stdout is: a character split between two chunks is read whole.
+    pi.stderr!.setEncoding("utf8");
+    pi.stderr!.on("data", (d: string) => {
+      tail = (tail + d).slice(-4000);
+      const lines = (partial + d).split("\n");
       partial = lines.pop() ?? "";
       for (const line of lines) {
         if (!line.trim() || logged >= LOGGED) continue;
@@ -456,13 +462,21 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // pi's stdout, line by line (LF alone: a JSON string may hold U+2028), to every client; its answers to this
     // process's own commands to their waiter. A dialog pi waits on (an extension's select, confirm, input or editor) is
     // kept until a client answers it, and sent again to each client that attaches meanwhile: pi asks once, and a
-    // person who was away, or whose TUI went, still has it to answer.
+    // person who was away, or whose TUI went, still has it to answer. Once it is closed (a client answers it, or its own
+    // timeout passes, when pi gives up on it), every other client is told (DIALOG_CLOSED), so no TUI keeps showing it.
     const clients = new Set<WebSocket>();
     const waiting = new Map<string, (line: Record<string, unknown>) => void>();
     const asking = new Map<string, string>();
+    const closed = (id: string, by?: WebSocket) => {
+      if (!asking.delete(id)) return;
+      const line = JSON.stringify({ type: DIALOG_CLOSED, id });
+      for (const client of clients) if (client !== by && client.readyState === client.OPEN) client.send(line);
+    };
     let out = "";
-    pi.stdout!.on("data", (d: Buffer) => {
-      out += d.toString("utf8");
+    // One UTF-8 stream across pi's chunks: a chunk can end inside a character, which decoding each alone would replace.
+    pi.stdout!.setEncoding("utf8");
+    pi.stdout!.on("data", (d: string) => {
+      out += d;
       let at: number;
       while ((at = out.indexOf("\n")) >= 0) {
         const line = out.slice(0, at).replace(/\r$/, "");
@@ -472,7 +486,12 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         // withheld by clientLine; it never throws out of this callback, which would take the runner down.
         if (line.includes('"extension_ui_request"')) {
           const request = objectOf(line);
-          if (request?.type === "extension_ui_request" && typeof request.id === "string" && DIALOGS.has(request.method as string)) asking.set(request.id, line);
+          if (request?.type === "extension_ui_request" && typeof request.id === "string" && DIALOGS.has(request.method as string)) {
+            const id = request.id;
+            asking.set(id, line);
+            // pi answers a dialog with a timeout itself when it passes, and says nothing: closed here then too.
+            if (typeof request.timeout === "number" && request.timeout > 0) setTimeout(() => closed(id), request.timeout).unref();
+          }
           // A session switch, said by the pane's extension: the file pi is on now, read from pi and told to the caller.
           if (request?.type === "extension_ui_request" && request.method === "setStatus" && request.statusKey === SESSION_STATUS && opts.onSession) {
             const told = opts.onSession;
@@ -555,8 +574,8 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
           } catch {
             return refuse(`${type as string} could not be read: it is nested too deep`);
           }
-          if (type === "extension_ui_response" && typeof id === "string") asking.delete(id);
           pi.stdin!.write(`${line}\n`);
+          if (type === "extension_ui_response" && typeof id === "string") closed(id, client);
         });
       });
     });

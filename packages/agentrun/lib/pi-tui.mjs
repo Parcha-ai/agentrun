@@ -20,6 +20,10 @@ import { ToolCallArgumentsStream } from "@earendil-works/pi-ai";
  *  SESSION_STATUS; pi.test.mjs holds the two equal): the TUI draws the session anew at it. */
 export const SESSION_STATUS = "agentrun.session";
 
+/** The type of the server's own line that a dialog pi asked is closed (another TUI answered it, or its timeout passed;
+ *  the server's runner/pi-attach.ts DIALOG_CLOSED, which pi.test.mjs holds equal): this TUI closes its copy. */
+export const DIALOG_CLOSED = "agentrun_dialog_closed";
+
 /** The folder the session's tools work in (the sandbox's, pi-pane-extension.ts). */
 export const CWD = "/workspace";
 
@@ -494,6 +498,13 @@ export class PiScreen {
     this.showDialog();
   }
 
+  /** Dialog `id` closed elsewhere (DIALOG_CLOSED): taken off the screen, or out of those held through a read. */
+  dialogClosed(id) {
+    this.held = this.held.filter((request) => request.id !== id);
+    const shown = this.dialogs.find((dialog) => dialog.id === id);
+    if (shown) this.closeDialog(shown.component);
+  }
+
   closeDialog(component) {
     const at = component === undefined ? this.dialogs.length - 1 : this.dialogs.findIndex((dialog) => dialog.component === component);
     if (at < 0) return;
@@ -630,6 +641,8 @@ export class PiScreen {
       }
       return;
     }
+    // Said of a dialog shown or held, whether the screen is being read anew or not.
+    if (event.type === DIALOG_CLOSED) return void this.dialogClosed(event.id);
     if (this.syncing) {
       // A dialog pi waits on is not in the messages (the server sends the open ones at an attach, as the read begins):
       // held, and shown once the read is answered, or pi would wait on it with nobody shown it.
