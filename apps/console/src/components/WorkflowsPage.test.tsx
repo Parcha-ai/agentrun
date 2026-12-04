@@ -402,6 +402,17 @@ describe("Workflows, the editor", () => {
     expect((writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!.body as { revision?: string }).revision).toBe("kyb-check-r1");
   });
 
+  it("Run after a save starts the revision that save made", async () => {
+    const { v2, writes } = editorServer();
+    const page = await mount({ v2, go: vi.fn(), workflow: "kyb-check" });
+    await page.type(page.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workflow JSON"]')!, JSON.stringify(withInstructions("First edit."), null, 2));
+    await page.click(/^Save revision$/);
+    expect(page.host.textContent).toContain("revision 2");
+    await page.click(/^Run$/);
+    await page.click(/^Start run$/);
+    expect((writes().find((c) => c.path === "/v2/agents/kyb-check/runs")!.body as { revision?: string }).revision).toBe("kyb-check-r2");
+  });
+
   it("a run the server refuses says the server's message as given, and opens nothing", async () => {
     const message = "This server keeps run folders on Archil: a workflow run can't take files here yet.";
     const { v2 } = editorServer(undefined, () => refusal(409, "files_unsupported", message));
