@@ -178,6 +178,31 @@ test("a request the server answers 500 is said at error and one answered 503 at 
   assert.deepEqual(said.filter(([, path]) => path === "/v2/agents"), [["GET", "/v2/agents", "401", undefined]], "a refused credential is the caller's doing: no level");
 });
 
+test("a harness install that fails on its own says level=error; one the server's stop cuts says it failed with no level", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret-anthropic" });
+  // The installer of a harness that installs on first use (claude-agent), which an agent's save starts: one that fails
+  // at once, as npm exiting 1 does, then one that holds until the server's stop aborts it, as npm's SIGTERM ends it.
+  const installed = (installer) => async () => {
+    const lines = [];
+    const served = await serve(t, { faux: undefined, harnesses: false, runner: false, harnessInstall: installer, log: (line) => lines.push(line) });
+    assert.equal((await served.api("POST", "/agents", agent("claude", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5" }))).status, 201);
+    return { served, failed: () => lines.filter((line) => line.includes(" event=harness_install_failed ")).map(fields) };
+  };
+  const failing = await installed(async () => { throw new Error("npm exited 1: E404"); })();
+  for (let i = 0; i < 200 && !failing.failed().length; i++) await sleep(20);
+  assert.deepEqual(failing.failed().map((f) => [f.harness, f.level]), [["claude-agent", "error"]], "a failed install is the server's trouble");
+  let began;
+  const asked = new Promise((resolve) => (began = resolve));
+  const holding = await installed((_entry, _dir, _pins, signal) => new Promise((_, reject) => {
+    began();
+    signal.addEventListener("abort", () => reject(new Error("the server stopped, and npm with it")), { once: true });
+  }))();
+  await asked;
+  await holding.served.stop();
+  for (let i = 0; i < 200 && !holding.failed().length; i++) await sleep(20);
+  assert.deepEqual(holding.failed().map((f) => [f.harness, f.level]), [["claude-agent", undefined]], "an install the stop cut is no failure of the server's");
+});
+
 test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers, start relist, run and refused-credential lines stay", async (t) => {
   withEnv(t, { AGENTRUN_LOG: "quiet" });
   const lines = [];
