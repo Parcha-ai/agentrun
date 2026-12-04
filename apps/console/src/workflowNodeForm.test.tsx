@@ -1056,6 +1056,19 @@ describe("NodeForm, the schema a node owns", () => {
     await click(button(host, "Remove option angry from tone"));
     expect(onDoc).toHaveBeenCalledTimes(3);
     expect(enumOf(2).enum).toEqual(["calm", "flat", "angry"]);
+    // Three copies: one renamed away is written; renamed back, it adds a copy and is refused.
+    drop(host);
+    const triple = setField(setSchema(allKinds, "Check", { ...CHECK, properties: { ...CHECK.properties, tone: { type: "string", enum: ["a", "a", "a"], description: "What is its tone?" } } }).doc, JUDGE, "out", "Check").doc;
+    const onTriple = vi.fn<Edit>();
+    const three = mount(triple, JUDGE, { onDoc: onTriple });
+    await type(control(three, "tone option 2"), "b");
+    await enter(control(three, "tone option 2"));
+    expect(onTriple).toHaveBeenCalledTimes(1);
+    expect((schemaOf(onTriple.mock.calls[0]![0], "Check").properties as Record<string, { enum?: string[] }>).tone!.enum).toEqual(["a", "b", "a"]);
+    await type(control(three, "tone option 2"), "a");
+    await enter(control(three, "tone option 2"));
+    expect(onTriple).toHaveBeenCalledTimes(1);
+    expect(three.querySelector('[data-schema] [role="alert"]')?.textContent).toBe("“tone” has an option named “a” already.");
   });
   it("edits a schema of another kind as JSON, and refuses text that is not JSON", async () => {
     const onDoc = vi.fn<Edit>();
