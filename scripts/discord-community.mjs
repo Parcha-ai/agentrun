@@ -64,9 +64,10 @@ export function releaseEmbed({ tag, url, notes, packages = [], copy }) {
     throw new Error('The published AgentRun release URL does not match its tag.');
   }
   const sections = releaseSections(notes);
-  const changes = noteBlocks(sections.get('changes'));
+  const changes = noteBlocks(sections.get('changes'))
+    .filter(note => note.replace(bullet, '') !== 'Package changes only; see the package changelogs.');
   const intro = changes[0] && !bullet.test(changes[0]) ? changes[0] : '';
-  const summary = intro === 'Package changes only; see the package changelogs.' ? '' : excerpt(intro, 240, true);
+  const summary = excerpt(intro, 240, true);
   const rootHighlights = changes.filter(note => bullet.test(note));
   const sourceHighlights = rootHighlights.length ? rootHighlights : packages.flatMap(({ name, changes: packageNotes }) => {
     const sections = releaseSections(packageNotes);

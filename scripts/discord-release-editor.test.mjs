@@ -8,7 +8,7 @@ import { releaseEmbed } from './discord-community.mjs';
 
 const tag = 'v0.1.0-beta.245';
 const url = `https://github.com/Parcha-ai/agentrun/releases/tag/${tag}`;
-const notes = 'Package changes only; see the package changelogs.\n\n## Install\n\n- Launcher and CLI: `npx @parcha/agentrun@0.4.56`';
+const notes = '- Package changes only; see the package changelogs.\n\n## Install\n\n- Launcher and CLI: `npx @parcha/agentrun@0.4.56`';
 const copy = { headline: 'Keep a run open while checking its output', highlights: ['Use @parcha/agentrun to wait for the active turn without polling from your script.'] };
 
 test('package-only beta uses this version of each folded changelog for the editor and fallback', t => {
@@ -21,7 +21,9 @@ test('package-only beta uses this version of each folded changelog for the edito
   const input = releaseEditorInput({ tag, notes, changelogRoot: root, checkout: root });
   assert.deepEqual(input.packages, [{ name: '@parcha/agentrun-serve', changes: '- Wait for the active turn.' }]);
   assert.doesNotMatch(input.notes, /npx/);
-  assert.match(releaseEmbed({ tag, url, notes, packages: input.packages }).description, /Wait for the active turn/);
+  const fallback = releaseEmbed({ tag, url, notes, packages: input.packages });
+  assert.match(fallback.description, /Wait for the active turn/);
+  assert.doesNotMatch(fallback.description, /Package changes only/);
   const edited = releaseEmbed({ tag, url, notes, copy });
   assert.match(edited.description, /Keep a run open/);
   assert.doesNotMatch(edited.description, /Package changes only/);
