@@ -36,7 +36,7 @@
 // token for the repository, pull requests write alone, for a branch a push of this claim made.
 import { randomUUID } from "node:crypto";
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
-import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GITHUB_API, GITHUB_WEB } from "../github.js";
@@ -267,13 +267,35 @@ async function clashOf(workspace: Workspace, from: string, rel: string): Promise
       if (inner !== undefined) return inner;
       continue;
     }
-    if (there.kind === "file" && (at.isFile() || at.isSymbolicLink())) {
-      const ours = at.isFile() ? await readFile(join(from, child)) : Buffer.from(await readlink(join(from, child)), "utf8");
+    if (there.kind === "file" && at.isSymbolicLink()) {
+      const ours = Buffer.from(await readlink(join(from, child)), "utf8");
       if (ours.length === there.size && Buffer.from(await workspace.read(child)).equals(ours)) continue;
     }
+    if (there.kind === "file" && at.isFile() && at.size === there.size && (await sameBytes(workspace, child, join(from, child), at.size))) continue;
     return child;
   }
   return undefined;
+}
+
+/** Bytes read from a workspace at once: under every Workspace's own bound on a read (a local one's is 64 MiB). */
+const CHUNK = 32 * 1024 * 1024;
+
+/** Whether the workspace's file `rel` and this machine's file `path`, both `size` bytes, hold the same bytes: compared a
+ *  chunk at a time, so a file of any size is read in bounded pieces. */
+async function sameBytes(workspace: Workspace, rel: string, path: string, size: number): Promise<boolean> {
+  const ours = await open(path, "r");
+  try {
+    const mine = Buffer.alloc(Math.min(CHUNK, Math.max(size, 1)));
+    for (let offset = 0; offset < size; offset += CHUNK) {
+      const length = Math.min(CHUNK, size - offset);
+      const theirs = await workspace.read(rel, { offset, length });
+      const { bytesRead } = await ours.read(mine, 0, length, offset);
+      if (bytesRead !== length || theirs.length !== length || !mine.subarray(0, length).equals(theirs)) return false;
+    }
+    return true;
+  } finally {
+    await ours.close();
+  }
 }
 
 /** Mode 1: the clone in private folder `from` copied into the workspace's root through its Workspace, which follows no
@@ -425,16 +447,19 @@ async function copyGitOut(workspace: Workspace, to: string, signal: AbortSignal 
     signal?.throwIfAborted();
     if (Date.now() > deadline) throw new Error("the copy out of the workspace ran past the push's time");
   };
-  const CHUNK = 32 * 1024 * 1024;
+  // Each chunk goes to the file as it is read, so a pack of any size holds one chunk in memory at a time.
   const file = async (rel: string, size: number): Promise<void> => {
-    const parts: Uint8Array[] = [];
-    for (let offset = 0; offset < size || offset === 0; offset += CHUNK) {
-      cut();
-      const part = await workspace.read(rel, { offset, length: CHUNK });
-      parts.push(part);
-      if (part.length < CHUNK) break;
+    const out = await open(join(to, rel.slice(".git/".length)), "w", 0o600);
+    try {
+      for (let offset = 0; offset < size || offset === 0; offset += CHUNK) {
+        cut();
+        const part = await workspace.read(rel, { offset, length: CHUNK });
+        for (let written = 0; written < part.length; ) written += (await out.write(part, written, part.length - written)).bytesWritten;
+        if (part.length < CHUNK) break;
+      }
+    } finally {
+      await out.close();
     }
-    await writeFile(join(to, rel.slice(".git/".length)), Buffer.concat(parts), { mode: 0o600 });
   };
   const tree = async (rel: string): Promise<void> => {
     await mkdir(join(to, rel.slice(".git/".length)), { recursive: true, mode: 0o700 });
