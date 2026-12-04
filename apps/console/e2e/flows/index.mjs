@@ -64,7 +64,6 @@ import playgroundAgentWidth from "./playground-agent-width.mjs";
 import devToolsPanelWidth from "./dev-tools-panel-width.mjs";
 import suggestAgents from "./suggest-agents.mjs";
 import pageFrames from "./page-frames.mjs";
-import workflowsSection from "./workflows-section.mjs";
 
 export const flows = [
   setupOpen,
@@ -116,5 +115,4 @@ export const flows = [
   playgroundPaneLines,
   ...suggestAgents,
   ...pageFrames,
-  ...workflowsSection,
 ];
