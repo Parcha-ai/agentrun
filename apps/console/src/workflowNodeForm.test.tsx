@@ -685,6 +685,86 @@ describe("NodeForm, a decision node's rule on its answers", () => {
   });
 });
 
+describe("NodeForm, the names a node reads", () => {
+  const unsetOf = (host: Element, name: string) => fieldOf(host, name).querySelector("[data-unset]")?.textContent ?? null;
+  it("warns on a field that reads a name nothing before the node sets, and only there", () => {
+    const doc = setField(allKinds, "/root/steps/4", "state", { text: "{nothere}", notes: "{notes.summary}" }).doc;
+    const host = mount(doc, "/root/steps/4");
+    expect(unsetOf(host, "state")).toBe("Nothing before this node is known to set “nothere”.");
+    expect(fieldOf(host, "state").querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelectorAll("[data-unset]")).toHaveLength(1);
+  });
+  it("warns on a read of a name only a later node sets, and on a state path", () => {
+    const later = mount(setField(allKinds, "/root/steps/1", "state", { p: "{plan}" }).doc, "/root/steps/1");
+    expect(unsetOf(later, "state")).toContain("“plan”");
+    drop(later);
+    const path = mount(setField(allKinds, "/root/steps/5", "itemsPath", "nowhere").doc, "/root/steps/5");
+    expect(unsetOf(path, "itemsPath")).toContain("“nowhere”");
+  });
+  it("reads each field with what that field sees: a describe its own item, a map body its map's", () => {
+    expect(mount(allKinds, "/root/steps/5").querySelector("[data-unset]")).toBeNull();
+    drop(document.querySelector("[data-node-form]")!.parentElement!);
+    expect(mount(allKinds, "/root/steps/10/body").querySelector("[data-unset]")).toBeNull();
+  });
+  it("writes a read of an unset name all the same, and warns once it is written", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/4", { onDoc });
+    await type(textControl(host, "state"), '{ "text": "{gone}" }');
+    await leave(textControl(host, "state"));
+    const expected = setField(allKinds, "/root/steps/4", "state", { text: "{gone}" });
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+    expect(unsetOf(host, "state")).toContain("“gone”");
+  });
+
+  /** Types `text` with the cursor at its end, as a person does. */
+  const options = () => [...document.querySelectorAll('[role="listbox"] [role="option"]')].map((option) => option.getAttribute("data-value"));
+  const key = async (control: Element, name: string) => { await act(async () => { control.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true })); }); };
+  it("completes an open {placeholder} from the names set before the node, and writes nothing until the field is left", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/5", { onDoc });
+    const describe = textControl(host, "describe");
+    await type(describe, "{item.id} for {no");
+    expect(options()).toEqual(["notes"]);
+    expect(document.querySelector('[role="listbox"]')!.textContent).toContain("research");
+    await key(describe, "Enter");
+    expect(describe.value).toBe("{item.id} for {notes}");
+    expect(options()).toEqual([]);
+    expect(onDoc).not.toHaveBeenCalled();
+    await leave(describe);
+    const expected = setField(allKinds, "/root/steps/5", "describe", "{item.id} for {notes}");
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
+  it("offers what the field itself reads: a describe its own item, among the rest", async () => {
+    const host = mount(allKinds, "/root/steps/5");
+    await type(textControl(host, "describe"), "{it");
+    expect(options()).toEqual(["items", "item", "item_index"]);
+    await key(textControl(host, "describe"), "ArrowDown");
+    await key(textControl(host, "describe"), "Tab");
+    expect(textControl(host, "describe").value).toBe("{item}");
+  });
+  it("completes inside a JSON field's strings", async () => {
+    const host = mount(allKinds, "/root/steps/4");
+    await type(textControl(host, "state"), '{ "text": "{fa');
+    expect(options()).toEqual(["facts"]);
+  });
+  it("offers nothing in a field the run does not fill, such as instructions", async () => {
+    const host = mount(allKinds, "/root/steps/2");
+    await type(textControl(host, "instructions"), "Plan from {no");
+    expect(document.querySelector('[role="listbox"]')).toBeNull();
+  });
+  it("closes the list on Escape and keeps what was typed; a second Escape puts the value back", async () => {
+    const host = mount(allKinds, "/root/steps/5");
+    const describe = textControl(host, "describe");
+    await type(describe, "{to");
+    expect(options()).toEqual(["topic"]);
+    await key(describe, "Escape");
+    expect(options()).toEqual([]);
+    expect(describe.value).toBe("{to");
+    await key(describe, "Escape");
+    expect(describe.value).toBe("{item.id}");
+  });
+});
+
 describe("NodeForm, read only", () => {
   it("shows the node's values with no control to change them", () => {
     const host = mount(allKinds, "/root/steps/1", { readOnly: true });

@@ -2,11 +2,13 @@ import { EditError, type EditResult, type RenameResult, type WorkflowDocument, t
 import * as React from "react";
 import { cn } from "../lib/cn";
 import { type AnswerRule, answerRule, type FieldChoices, fieldChoices, type NodeFormCapabilities } from "../lib/nodeChoices";
+import { type Completion, completions, fillsPlaceholders, unsetReads } from "../lib/stateNames";
 import { draftOf, editField, type FieldInput, fits, issuePlace, LABEL_KEY_HINT, nodeAt, type NodeField, nodeFields, readDraft, writesUnderLabel } from "../lib/nodeFields";
 import { Chip } from "../ui/chip";
 import { Checkbox, Field, Input, Textarea } from "../ui/field";
 import { Picker } from "../ui/picker";
 import { Switch } from "../ui/switch";
+import { usePlaceholders } from "./usePlaceholders";
 
 // A workflow node's property form: a field for each field its kind lets an edit write, drawn from the workflow's schema
 // (lib/nodeFields.ts), and never one for a child slot (a chain's steps, a body, branches, a child workflow), which the
@@ -59,6 +61,12 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
   // would move what it writes and orphan the readers. Asked of the edits once per document, not on each key typed.
   const underLabel = React.useMemo(() => writesUnderLabel(doc, path), [doc, path]);
   const node = nodeAt(doc, path);
+  // What the node's fields read, asked of the edits once per document: the names in each that nothing before the node
+  // is known to set, and the fields the run fills placeholders in, which complete one as it is typed.
+  const reads = React.useMemo(() => {
+    const fields = node ? nodeFields(node).map((field) => field.name) : [];
+    return { unset: node ? unsetReads(doc, path, fields) : new Map<string, string[]>(), fills: new Set(fields.filter((field) => fillsPlaceholders(doc, path, field))) };
+  }, [doc, path]);
   if (!node) return <p role="status" className={cn("text-body text-muted-foreground", className)}>No node at {path}.</p>;
 
   const fields = nodeFields(node);
@@ -125,13 +133,17 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
           const offered = locked ? undefined : fieldChoices(doc, path, field, value, options?.capabilities);
           const choices = offered && (value === undefined || (offered.many ? Array.isArray(value) && value.every((name) => typeof name === "string") : typeof value === "string")) ? offered : undefined;
           const rule = answerRule(doc, path, field.name, value);
+          const unset = reads.unset.get(field.name);
           return (
             <div key={field.name} data-field={field.name} data-input={input.kind} {...(field.required ? { "data-required": "" } : {})} {...(locked ? { "data-locked": "" } : {})}
               {...(choices ? { "data-choice": choices.many ? "many" : "one" } : rule ? { "data-choice": "rule" } : {})}>
               <Field label={field.name} required={field.required} note={field.description} group={choices?.many || rule ? true : input.kind === "boolean" ? "heading" : undefined}
                 hint={locked ? LABEL_KEY_HINT : undefined}
                 error={messages.length ? messages.map((message, i) => <span key={i} className="block">{message}</span>) : undefined}
-                warning={mentions ? <MentionsNotice doc={doc} renamed={mentions} /> : undefined}>
+                warning={unset || mentions ? <>
+                  {unset && <span data-unset="" className="block">Nothing before this node is known to set {unset.map((name) => `“${name}”`).join(", ")}.</span>}
+                  {mentions && <MentionsNotice doc={doc} renamed={mentions} />}
+                </> : undefined}>
                 {locked
                   ? <Input disabled readOnly value="" placeholder={String(node.label)} />
                   : choices
@@ -140,6 +152,7 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                       ? <RuleControl field={field} rule={rule} value={value} onValue={(next) => write(field, next)}
                         onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                       : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
+                        complete={reads.fills.has(field.name) ? (prefix) => completions(doc, path, field.name, prefix) : undefined}
                         onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
                         onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
               </Field>
@@ -152,16 +165,28 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
 
 /** The control for one field: the schema's type picks it. Text, numbers and JSON keep what is typed until the focus
  *  leaves or Enter is pressed (Ctrl or Cmd with Enter in a field of several lines), so a rename never runs on half a name;
- *  Escape puts the value back. A picker and a switch write at once. */
-function FieldControl({ field, input, value, draft, onDraft, onCommit, onRevert, onValue }: {
-  field: NodeField; input: FieldInput; value: unknown; draft: string | undefined;
+ *  Escape puts the value back. A picker and a switch write at once. `complete`: the names a `{placeholder}` typed in
+ *  the field may read, for a field the run fills them in; its list takes the arrow keys, Enter, Tab and Escape while
+ *  it is open. */
+function FieldControl({ field, input, value, draft, complete, onDraft, onCommit, onRevert, onValue }: {
+  field: NodeField; input: FieldInput; value: unknown; draft: string | undefined; complete?: (prefix: string) => Completion[];
   onDraft: (text: string) => void; onCommit: () => void; onRevert: () => void; onValue: (value: unknown) => void;
 }) {
   const text = draft ?? draftOf(input, value);
+  const names = usePlaceholders(text, onDraft, complete);
   const keys = (many: boolean) => (event: React.KeyboardEvent) => {
+    if (names.onKey(event)) return;
     if (event.key === "Escape") { event.preventDefault(); onRevert(); }
     else if (event.key === "Enter" && (!many || event.metaKey || event.ctrlKey)) { event.preventDefault(); onCommit(); }
   };
+  // A text that completes placeholders: its list under it, and the cursor read on each change and move.
+  const typed = {
+    ...names.attributes, ref: names.ref,
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => { onDraft(event.target.value); names.look(event.target); },
+    onSelect: (event: React.SyntheticEvent<HTMLInputElement | HTMLTextAreaElement>) => names.look(event.currentTarget),
+    onBlur: () => { names.close(); onCommit(); },
+  };
+  const listed = (control: React.ReactElement) => complete ? <div className="relative">{control}{names.list}</div> : control;
   switch (input.kind) {
     case "boolean":
       return <Switch checked={value === true} onChange={onValue} label={field.name} />;
@@ -176,12 +201,12 @@ function FieldControl({ field, input, value, draft, onDraft, onCommit, onRevert,
       return <Input inputMode={input.integer ? "numeric" : "decimal"} value={text} spellCheck={false}
         onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(false)} />;
     case "text":
-      return input.lines === "one"
-        ? <Input value={text} spellCheck={false} onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(false)} />
-        : <Textarea value={text} rows={Math.min(12, Math.max(3, text.split("\n").length))} onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(true)} />;
+      return listed(input.lines === "one"
+        ? <Input value={text} spellCheck={false} {...typed} onKeyDown={keys(false)} />
+        : <Textarea value={text} rows={Math.min(12, Math.max(3, text.split("\n").length))} {...typed} onKeyDown={keys(true)} />);
     case "json":
-      return <Textarea value={text} spellCheck={false} rows={Math.min(10, Math.max(2, text.split("\n").length))} placeholder={input.takes === "array" ? "[ ]" : input.takes === "object" ? "{ }" : undefined}
-        className="text-small" onChange={(event) => onDraft(event.target.value)} onBlur={onCommit} onKeyDown={keys(true)} />;
+      return listed(<Textarea value={text} spellCheck={false} rows={Math.min(10, Math.max(2, text.split("\n").length))} placeholder={input.takes === "array" ? "[ ]" : input.takes === "object" ? "{ }" : undefined}
+        className="text-small" {...typed} onKeyDown={keys(true)} />);
   }
 }
 
