@@ -678,6 +678,13 @@ func TestProbeReportsEveryLayerAndEveryRowBlocked(t *testing.T) {
 		if l.Layer == "limits" && !strings.Contains(l.Detail, "CPU 900") {
 			t.Errorf("limits with no --cpu: %s, want CPU 900", l.Detail)
 		}
+		// The limits the jail pins whatever its caller had, as it says it set them: where a caller's limit is 0
+		// already, the program's own reading (TestTheProgramInheritsNoLockedMemoryOrPriority) can't tell a pin from it.
+		for _, pinned := range []string{"MEMLOCK 0", "RTPRIO 0", "NICE 0", "MSGQUEUE 0"} {
+			if l.Layer == "limits" && !strings.Contains(l.Detail, pinned) {
+				t.Errorf("limits: %s, want %s", l.Detail, pinned)
+			}
+		}
 	}
 	if got := strings.Join(names, " "); got != "user parent capabilities threads session descriptors limits no_new_privs landlock seccomp" {
 		t.Errorf("layers: %s", got)
@@ -888,7 +895,9 @@ func TestAnEscapedLoopEndsAtItsCPULimit(t *testing.T) {
 // The program inherits none of its caller's room to lock memory, run at real-time priority, raise its priority or
 // queue POSIX messages: each limit is 0, soft and hard alike. A caller's RLIMIT_MEMLOCK is often far above the
 // program's RLIMIT_AS (64 GiB on a large host), and the filter lets mlock through, so an inherited one would let a
-// script pin its whole address space in RAM; an inherited RLIMIT_RTPRIO would let it take SCHED_FIFO on itself.
+// script pin its whole address space in RAM; an inherited RLIMIT_RTPRIO would let it take SCHED_FIFO on itself. Where
+// the caller's limit is 0 already, this reading can't tell a pin from it: the probe's limits layer, which says each
+// limit the jail set, covers that (TestProbeReportsEveryLayerAndEveryRowBlocked).
 func TestTheProgramInheritsNoLockedMemoryOrPriority(t *testing.T) {
 	self, err := os.Executable()
 	if err != nil {
