@@ -21,7 +21,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { attachPath, call, dial, ENDED, githubRepo, ID, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -170,7 +170,9 @@ export const CODEX = {
       const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "codex", harness: "codex", fallback }) : fallback);
       if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CODEX_AGENT ${agent}: not an id.`);
       const body = { input: { content: values.task ?? "Codex session" }, pane: "codex", ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
-      const started = await startPane({ cli, target, io, agent, body });
+      // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
+      const missing = values.agent === undefined && !repo ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
+      const started = await startPane({ cli, target, io, agent, body, missing });
       runId = started.runId;
       // The agent's pane already live (one pane per agent): this TUI joins its session, as --run does.
       io.stderr.write(started.existing ? `agentrun codex: joining run ${runId}, the agent's live session (\`agentrun codex resume\` opens an earlier conversation)\n` : `agentrun codex: run ${runId}\n`);

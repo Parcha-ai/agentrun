@@ -548,7 +548,7 @@ test("a session switch on a pane, made by any TUI attached (/new here), is drawn
 
 /** A server with `agents` (one page), their creation, and a pane's start (answered `existing: true` when `existing`).
  *  `seen.requests` in order; the bodies of `seen.agents` and `seen.runs`. */
-async function projectServer(t, { agents = [], existing = false } = {}) {
+async function projectServer(t, { agents = [], existing = false, missing = [] } = {}) {
   const seen = { requests: [], agents: [], runs: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -567,6 +567,7 @@ async function projectServer(t, { agents = [], existing = false } = {}) {
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(req.url);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
+      if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
       return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
     }
     res.writeHead(404).end();
@@ -656,4 +657,17 @@ test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever C
   assert.equal((await piPaneOf(plain.base, [], { ...env, AGENTRUN_PI_AGENT: "mine" })).code, 0);
   assert.deepEqual(plain.seen.runs.map((run) => run.agent), ["pi", "mine"]);
   assert.deepEqual(plain.seen.requests.filter((r) => r.startsWith("GET")), [], "no agent list read outside a checkout");
+});
+
+test("agentrun pi outside a GitHub checkout, on a server with no agent pi: says the next step (a GitHub checkout, or --agent), not the 404 alone", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pi-no-agent");
+  delete env.AGENTRUN_PI_AGENT;
+  const server = await projectServer(t, { missing: ["pi", "named"] });
+  const none = await piPaneOf(server.base, [], env).catch((error) => ({ error }));
+  assert.match(String(none.said ?? "") + String(none.error?.message ?? ""), /no agent pi\. Run agentrun pi in a checkout whose origin is on GitHub \(its agent is made for you\), or name an agent with --agent AGENT_ID \(or AGENTRUN_PI_AGENT\)\./);
+  // An agent the person named: the server's words alone, as before.
+  const named = await piPaneOf(server.base, ["--agent", "named"], env).catch((error) => ({ error }));
+  const words = String(named.said ?? "") + String(named.error?.message ?? "");
+  assert.match(words, /not_found: no agent named/);
+  assert.doesNotMatch(words, /GitHub/);
 });

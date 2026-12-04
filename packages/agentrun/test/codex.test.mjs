@@ -242,7 +242,7 @@ function checkout(dir, url, env) {
 /** A server with agents (listed `page` at a time, by cursor), their creation (409 agent_exists for `taken` ids), a pane's
  *  start of any of them (answered `existing: true` when `existing`), the run's read and its attach. `seen.requests`: every
  *  request but the run's reads and the attach, in order. */
-async function projectServer(t, { agents = [], page = 2, taken = [], existing = false } = {}) {
+async function projectServer(t, { agents = [], page = 2, taken = [], existing = false, missing = [] } = {}) {
   const seen = { requests: [], agents: [], runs: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -267,6 +267,7 @@ async function projectServer(t, { agents = [], page = 2, taken = [], existing = 
     const start = /^\/v2\/agents\/([^/]+)\/runs$/.exec(url.pathname);
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
+      if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
       return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
     }
     res.writeHead(404).end();
@@ -403,6 +404,22 @@ test("--agent still names the agent in a checkout; outside one, or with an origi
   const chosen = await cli({ ...env, AGENTRUN_CODEX_AGENT: "mine" }, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
   assert.equal(chosen.code, 0, chosen.err);
   assert.deepEqual(seen.requests, ["POST /v2/agents/coder/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/codex/runs", "POST /v2/agents/mine/runs"], "no agent listed or made");
+});
+
+test("agentrun codex outside a GitHub checkout, on a server with no agent codex: says the next step (a GitHub checkout, or --agent), not the 404 alone", { timeout: 60_000 }, async (t) => {
+  const { dir, env: base0 } = scratch("codex-no-agent");
+  delete base0.AGENTRUN_CODEX_AGENT;
+  const { base } = await projectServer(t, { missing: ["codex", "named"] });
+  const { codex, env } = codexIn(dir, base0);
+  mkdirSync(join(dir, "plain"));
+  const none = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
+  assert.equal(none.code, 1, none.err);
+  assert.match(none.err, /no agent codex\. Run agentrun codex in a checkout whose origin is on GitHub \(its agent is made for you\), or name an agent with --agent AGENT_ID \(or AGENTRUN_CODEX_AGENT\)\./);
+  // An agent the person named: the server's words alone, as before.
+  const named = await cli(env, ["codex", "--base-url", base, "--codex", codex, "--agent", "named"], { cwd: join(dir, "plain") });
+  assert.equal(named.code, 1, named.err);
+  assert.match(named.err, /not_found: no agent named/);
+  assert.doesNotMatch(named.err, /GitHub/);
 });
 
 // The Codex the TUI runs: the person's own when it is the session's version, else the pinned one.

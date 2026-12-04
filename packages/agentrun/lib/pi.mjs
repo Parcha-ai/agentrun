@@ -15,7 +15,7 @@
 // on this machine, an `agentrun pi` that starts the pane opens a new session, and `agentrun pi resume` picks an earlier
 // one. pi in RPC mode holds one session at a time: a switch any TUI makes (/new, /resume, /tree) is drawn on every TUI
 // attached.
-import { attachPath, call, ENDED, githubRepo, ID, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun pi` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "pi";
@@ -33,7 +33,9 @@ export async function piPane({ values, args, env, io, cli, target }) {
   if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_PI_AGENT ${agent}: not an id.`);
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   const body = { input: { content: values.task ?? "pi session" }, pane: "pi", ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
-  const { runId, existing } = await startPane({ cli, target, io, agent, body });
+  // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
+  const missing = values.agent === undefined && !repo ? noAgentHint("pi", "AGENTRUN_PI_AGENT") : undefined;
+  const { runId, existing } = await startPane({ cli, target, io, agent, body, missing });
   // The agent's pane already live (one pane per agent): this TUI joins its pi in the session it is in, which every TUI
   // attached shows; a new one would leave the others drawing the session their prompts no longer go to.
   io.stderr.write(existing ? `agentrun pi: joining run ${runId}, the agent's live pi\n` : `agentrun pi: run ${runId}\n`);

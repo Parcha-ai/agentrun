@@ -140,12 +140,21 @@ export async function repoAgent({ cli, target, io, repo, name, harness, fallback
   throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
 }
 
+/** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
+ *  checkout): where the agent comes from instead. */
+export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
+
 /** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
  *  with the agent's live pane (one pane an agent), which this CLI joins. A refused start fails the command with the
- *  server's words (a live pane of the other CLI's says how to reach or stop it). */
-export async function startPane({ cli, target, io, agent, body }) {
+ *  server's words (a live pane of the other CLI's says how to reach or stop it); `missing`, said after them when the
+ *  server has no such agent. */
+export async function startPane({ cli, target, io, agent, body, missing }) {
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
-  if (made.refused) throw cli.fail(1, `The run was not started: ${made.refused.code}: ${made.refused.message}`);
+  if (made.refused) {
+    const words = `${made.refused.code}: ${made.refused.message}`;
+    const next = missing && made.refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
+    throw cli.fail(1, `The run was not started: ${words}${next}`);
+  }
   const runId = made.answer?.run_id;
   if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, "The server started a run and named no run id.");
   return { runId, existing: made.answer?.existing === true };
