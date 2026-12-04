@@ -19,7 +19,8 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
 const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
-const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf } = await import("../dist/runner/pane-drivers.js");
+const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf, claudeCwd, claudeResumeOf, ROLLOUT: claudeDriverRollout } = await import("../dist/runner/pane-drivers.js");
+const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { MCP_SERVER_NAME } = await import("../dist/tool-names.js");
@@ -50,13 +51,35 @@ async function until(check, what, ms = 60_000) {
   }
 }
 
+const RUN = { agentId: "agt_1", runId: "run_1" };
+
+test("Claude Code's working directory is in a folder the run's own slot owns (its uid's, under uid isolation) and the same at every claim of the run", () => {
+  const host = { data: "/srv/data" };
+  const cwd = claudeCwd(host, RUN);
+  assert.ok(runTops("/srv/data", RUN.agentId, RUN.runId).some((top) => cwd.startsWith(`${top}/`)), `${cwd} is beneath the run's own folders`);
+  assert.equal(claudeCwd(host, RUN), cwd, "the same at the next claim");
+  assert.notEqual(claudeCwd(host, { ...RUN, runId: "run_2" }), cwd, "another run's is its own");
+  assert.equal(claudeCwd({ data: "/srv/data", paneClaude: { cwd: "/elsewhere" } }, RUN), "/elsewhere");
+});
+
+test("a wake goes on with the conversation written last, a subagent's file its parent's", () => {
+  const rollout = (path) => ({ kind: claudeDriverRollout, data: { path } });
+  const restored = new Map([["a.jsonl", 10], ["b.jsonl", 20], ["b/subagents/agent-1.jsonl", 5]]);
+  assert.equal(claudeResumeOf([rollout("b.jsonl"), rollout("a.jsonl")], restored), "a");
+  assert.equal(claudeResumeOf([rollout("a.jsonl"), rollout("b.jsonl"), rollout("b/subagents/agent-1.jsonl")], restored), "b", "a subagent wrote last: its parent's");
+  assert.equal(claudeResumeOf([rollout("b.jsonl"), rollout("a.jsonl"), rollout("b/subagents/agent-1.jsonl")], restored), "b");
+  assert.equal(claudeResumeOf([rollout("a.jsonl"), rollout("c/subagents/agent-2.jsonl")], restored), "a", "a subagent whose parent was not restored: the last that was");
+  assert.equal(claudeResumeOf([rollout("gone.jsonl")], restored), undefined);
+  assert.equal(claudeResumeOf([], restored), undefined);
+});
+
 test("a Claude Code pane: its CLI's words, its driver, its conversations' folder and the sandbox's paths", () => {
   assert.equal(CLAUDE_CLI, "claude");
   assert.deepEqual(paneIssues({ pane: "claude" }, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }), []);
   assert.match(paneMessageRefusal("claude"), /agentrun claude --run/);
   assert.equal(paneDriverOf("claude"), claudeDriver);
   assert.equal(claudeProjectFolder("/srv/data/pane-workspace"), join(".claude", "projects", "-srv-data-pane-workspace"));
-  assert.equal(claudeDriver.sessionsOf({ data: "/srv/data" }), join(".claude", "projects", "-srv-data-pane-workspace"));
+  assert.equal(claudeDriver.sessionsOf({ data: "/srv/data" }, RUN), claudeProjectFolder(claudeCwd({ data: "/srv/data" }, RUN)));
   assert.equal(claudeDriver.keep("abc.jsonl"), true);
   assert.equal(claudeDriver.keep("abc/tool-results/out.txt"), false);
   assert.equal(boxCwdOf("/srv/data/pane-workspace", "/srv/data/pane-workspace"), "/workspace");

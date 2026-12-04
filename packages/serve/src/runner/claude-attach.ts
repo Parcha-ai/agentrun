@@ -17,7 +17,7 @@
 // loads: its settings are its home's alone (--setting-sources user), written fresh here, and its MCP servers this one
 // (--strict-mcp-config).
 //
-// Its working directory on the runner (`cwd`) is an empty folder of the server's, the same on every claim on this server
+// Its working directory on the runner (`cwd`) is an empty folder of the run's own, the same on every claim of the run
 // (Claude Code keys a conversation's folder by it); the sandbox gets a link at that path to /workspace before each
 // command, so a path the model read in its system prompt names the same files there.
 //
@@ -61,7 +61,8 @@ export type ClaudeAttachOptions = PtyPaneCommon & {
   /** Claude Code's home (HOME): its conversations under claudeProjectFolder(cwd), kept by the caller. Its settings are
    *  written fresh here. Never removed here. */
   readonly home: string;
-  /** Claude Code's working directory on the runner: an empty folder of the server's, made here when missing. */
+  /** Claude Code's working directory on the runner: an empty folder of the run's own (pane-drivers.ts claudeCwd), made here
+   *  when missing. */
   readonly cwd: string;
   /** The conversation the journal's last piece grew (its id): the one a new terminal goes on with when no conversation
    *  has grown on this claim. */
