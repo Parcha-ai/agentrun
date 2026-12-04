@@ -55,7 +55,9 @@ const server = createServer((socket) => {
   socket.on('error', () => {});
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-const pin = spawn('python3', [${JSON.stringify(PROC)}], { stdio: ['pipe', 'pipe', 'inherit'] });
+// In a process group of its own, ended whole on the way out: the shell exec-keep starts runs a sleep of its own.
+const pin = spawn('python3', [${JSON.stringify(PROC)}], { stdio: ['pipe', 'pipe', 'inherit'], detached: true });
+process.on('exit', () => { try { process.kill(-pin.pid, 'SIGKILL'); } catch {} });
 pin.stdout.setEncoding('utf8');
 let out = '';
 const line = (command) => new Promise((resolve) => {
@@ -80,8 +82,6 @@ for (let i = 0; i < 1000 && (accepted === undefined || !ready()); i += 1) await 
 listed.length = 0;
 const verdict = await peerOf({ socket: accepted.inode, proxy: accepted.proxy, client: accepted.client }, [await pinOf(pin.pid)], process.getuid());
 const holdsAfter = fs.readdirSync('/proc/' + child + '/fd').includes('9');
-try { process.kill(child, 'SIGKILL'); } catch {}
-pin.kill('SIGKILL');
 server.close();
 process.stdout.write(JSON.stringify({ pin: pin.pid, child, self: process.pid, listed, step: verdict.step, holders: verdict.holders.map((h) => h.pid), rescans: verdict.rescans, holdsAfter }));
 process.exit(0);

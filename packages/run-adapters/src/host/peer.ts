@@ -252,14 +252,16 @@ const SCAN_CHUNK = 32;
 const TREE_MAX = 4096;
 
 /** `roots` and the processes below them, breadth first, from each thread's /proc/<pid>/task/<tid>/children (a child is
- *  listed under the thread that started it). Only `roots` where the kernel doesn't list children. */
-function treeOf(roots: readonly number[]): number[] {
+ *  listed under the thread that started it). Only `roots` where the kernel doesn't list children. Like holdersOf, it
+ *  lets the event loop run after each SCAN_CHUNK processes. */
+async function treeOf(roots: readonly number[]): Promise<number[]> {
   const seen = new Set<number>();
   const queue = [...roots];
   for (let at = 0; at < queue.length && seen.size < TREE_MAX; at += 1) {
     const pid = queue[at]!;
     if (seen.has(pid)) continue;
     seen.add(pid);
+    if (seen.size % SCAN_CHUNK === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     let tids: string[] = [];
     try {
       tids = readdirSync(`/proc/${pid}/task`);
@@ -300,7 +302,7 @@ async function holdersOf(
   } catch {
     return { holders, unreadable, kept };
   }
-  const tree = treeOf(first);
+  const tree = await treeOf(first);
   const early = new Set(tree);
   pids = [...tree, ...pids.filter((pid) => !early.has(pid))];
   // A holder is judged by keptNow as soon as it is read holding the socket: one that lets go of it later in the walk was
