@@ -42,6 +42,7 @@ import { repoOfHash } from "@/lib/suggestions";
 import { freeModels } from "@/lib/freeShelf";
 import { WrappedPage } from "@/components/WrappedPage";
 import { WorkflowsSection } from "@/components/WorkflowsPage";
+import { type LearnedCopy, learnedCopyHash } from "@/lib/workflowSection";
 import { LiveRun } from "@/components/LiveRun";
 import { Race } from "@/components/Race";
 import { RaceStart } from "@/components/RaceStart";
@@ -98,7 +99,7 @@ const MODEL_CHECK_MS = 10_000;
  *  `archived` (for runs): the runs list's filters. `race`: a race's label (lib/race.ts); `newRace`: the form that starts
  *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. `templateModel`: the
  *  model a template's Apply screen sets (`?model=`, the Free shelf's Use free), apart from the runs list's `model`. */
-type Where = { workflow?: string | null; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
+type Where = { workflow?: string | null; learned?: LearnedCopy; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
 /** The page an address opens. Exported for its test. An id with a malformed escape (`#/workflows/%E0/edit`) names
  *  nothing: the address opens its section's list (an observation's, the agents'). */
 export function route(h: string = location.hash): Where & AgentEditorLocation {
@@ -153,7 +154,12 @@ function routeOf(h: string): Where & AgentEditorLocation {
   // Workflows: the workflow agents, a new one, and one workflow's editor (lib/workflowSection's workflowsHash). The
   // editor's address ends in /edit, so an agent whose id is `new` never opens the new workflow's form. Any other
   // address under it is the list.
-  if (h === "#/workflows/new") return { section: "workflows", workflow: null };
+  m = h.match(/^#\/workflows\/new(?:\?(.*))?$/);
+  if (m) {
+    // A learned workflow's copy (learnedCopyHash): the form, filled from the agent's workflow.json.
+    const params = new URLSearchParams(m[1] ?? ""), agent = params.get("learned"), file = params.get("file");
+    return { section: "workflows", workflow: null, ...(agent && file ? { learned: { agent, file } } : {}) };
+  }
   m = h.match(/^#\/workflows\/([^/?]+)\/edit$/);
   if (m) return { section: "workflows", workflow: decodeURIComponent(m[1]) };
   if (h === "#/workflows" || h.startsWith("#/workflows/") || h.startsWith("#/workflows?")) return { section: "workflows" };
@@ -1051,7 +1057,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
           </section>
         : where.section === "workflows"
         // Demo mode's picked files stay in this page (demoUpload), as on an agent's page.
-        ? <WorkflowsSection key={where.workflow === undefined ? "list" : where.workflow === null ? "new" : `edit:${where.workflow}`} v2={v2} go={go} workflow={where.workflow} limits={caps?.limits} capabilities={caps ?? undefined} {...(demo ? { upload: demoUpload } : {})} />
+        ? <WorkflowsSection key={where.workflow === undefined ? "list" : where.workflow === null ? `new:${where.learned ? learnedCopyHash(where.learned.agent, where.learned.file) : ""}` : `edit:${where.workflow}`} v2={v2} go={go} workflow={where.workflow} learned={where.learned} limits={caps?.limits} capabilities={caps ?? undefined} {...(demo ? { upload: demoUpload } : {})} />
         : where.section === "agents"
         ? where.observation ? <ObservedSessionPage v2={v2} sessionId={where.observation} go={go} /> : where.nativeConnect ? <NativeConnections v2={v2} initialSource={where.connectionSource} />
           : where.agent === undefined ? <AgentsPage key={refreshed} v2={v2} archived={!!where.archived} go={go} learning={learningCap} />
