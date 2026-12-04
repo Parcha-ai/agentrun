@@ -37,9 +37,8 @@ import { held as runnerSeam } from "./held.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
-import { answersCutInside, CALL_TOOLS, type EffectRun, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
+import { answersCutInside, CALL_TOOLS, type EffectRun, NODE_TOOLS, nodeToolUnbound, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
 import { forModel } from "../result.js";
-import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { runGate } from "../tool-gate.js";
 import { callNodeAskText, deniedText, modelNodeAskText } from "../refusal-words.js";
 import { quotaCovers, quotaKeysOf, quotaNodeText } from "../tool-quotas.js";
@@ -47,7 +46,6 @@ import { loadToolSettings, planeOf, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agentrun-web/server";
 import { bookedIn, unraisedOf, type PaidBooking } from "../paid-calls.js";
-import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { money, pricingOf, requestPrice, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, layJevRunKey, withoutModelKeys } from "./claim-secrets.js";
 import { type ModelRoute, routeOf } from "./model-route.js";
@@ -296,11 +294,11 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       return opened;
     };
     const claimed = await readClaim(deps, claim.runId);
-    // The model nodes' tools (main's app.ts:301-306): the ones the runner binds for a node, each through the run's ToolHost
-    // and the run's gate; a node naming one it does not bind yet refuses the run here, before anything starts, in words
-    // naming it.
+    // The model nodes' tools (main's app.ts:301-306): the ones the runner binds for a node (tools.ts NODE_TOOLS, the set a
+    // save and capabilities read), each through the run's ToolHost and the run's gate; a node naming one it does not bind
+    // yet (a revision stored before its save refused it) refuses the run here, before anything starts, in words naming it.
     const nodeNames = workflowTools(workflowNodes(claimed.workflow, inspectWorkflow(claimed.workflow))).nodes;
-    const unbound = nodeNames.find((name) => !RUNNER_NODE_TOOLS.includes(name));
+    const unbound = nodeNames.find((name) => !NODE_TOOLS.includes(name));
     if (unbound !== undefined) throw new Error(nodeToolUnboundText(unbound));
     // Every secret the server keeps sealed (store-secrets.ts) held by the runner's one redactor before the workflow runs.
     if (deps.sealKey) await holdStored(redact, deps.store, deps.sealKey, deps.data);
@@ -1297,13 +1295,11 @@ function tiersOf(workflow: Workflow): Tier[] {
 }
 
 /** The tools the workflow may call, for the host to register. */
-/** The tools a workflow's model node takes on the runner: main's NODE_TOOLS (tools.ts) that bind through a ToolHost alone.
- *  Its file tools (read, write, edit) need the run's Workspace and its browser a computer, which the workflow loop does not
- *  claim yet: a node naming one is refused at the claim (nodeToolUnboundText). */
-export const RUNNER_NODE_TOOLS: readonly string[] = Object.freeze([WEB_FETCH_TOOL, WEB_SEARCH_TOOL]);
-/** A node naming a tool the runner does not bind for a model node yet: the run is refused at its claim in these words,
- *  the tool never offered and never silently dropped. */
-export const nodeToolUnboundText = (tool: string): string => `A workflow's model node names ${tool}, which the runner does not bind for a model node yet (it needs the run's workspace or computer); this run cannot start here.`;
+/** A node naming a tool the runner does not bind for a model node yet (one outside tools.ts NODE_TOOLS: its file tools
+ *  need the run's Workspace and its browser a computer, which the workflow loop does not claim yet): the run is refused
+ *  at its claim in these words, the tool never offered and never silently dropped. A save refuses such a node first, in
+ *  the same reason (runnable.ts); this holds a revision stored before that. */
+export const nodeToolUnboundText = (tool: string): string => `${nodeToolUnbound(tool)}; this run cannot start here.`;
 
 /** The model nodes' tools bound for this claim (main's app.ts:243-249, 301-302): each through `host`, the run's
  *  ToolHost on the runner (its own keys and plane, as an agentic run's non-hand tools bind). */
@@ -1332,7 +1328,7 @@ function nodeToolGate(names: readonly string[], policy: CallPolicy, tracing?: Ca
 }
 
 /** A model node's tool call, the gate's answer included (a refusal is the call's error), as an execute_tool span of the
- *  claim's trace (loop-trace.ts tracedCall): named by the tool (one the runner binds: RUNNER_NODE_TOOLS), its id the
+ *  claim's trace (loop-trace.ts tracedCall): named by the tool (one the runner binds: NODE_TOOLS), its id the
  *  call's (pi-durable's ToolExecutionApi.callId), an error when its result is one. Its arguments and result are on no
  *  span. */
 function tracedNodeCall(name: string, tracing: CallTracing | undefined, execute: GatedExecute): GatedExecute {

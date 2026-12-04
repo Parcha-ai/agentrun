@@ -104,11 +104,19 @@ var (
 )
 
 // A descriptor's owner is who the kernel signals when it is ready (SIGIO, SIGURG or F_SETSIG's), checked only by uid at
-// delivery: fcntl's F_SETOWN, F_SETOWN_EX and F_SETSIG and a socket's FIOSETOWN and SIOCSPGRP are refused, every other
-// fcntl and ioctl runs.
+// delivery: fcntl's F_SETOWN, F_SETOWN_EX and F_SETSIG and a socket's FIOSETOWN and SIOCSPGRP are refused. So are a
+// lease on a file the uid owns (F_SETLEASE: a read lease holds back another process that opens the file to write, for
+// up to the kernel's lease-break time) and watching a folder through dnotify (F_NOTIFY, as inotify is refused above).
+// Every other fcntl and ioctl runs.
 var (
-	fcntlRefused = []uint32{8, 15, 10}      // F_SETOWN, F_SETOWN_EX, F_SETSIG
-	ioctlRefused = []uint32{0x8901, 0x8902} // FIOSETOWN, SIOCSPGRP
+	fcntlRefused = []uint32{8, 15, 10, fSetlease, fNotify} // F_SETOWN, F_SETOWN_EX, F_SETSIG, F_SETLEASE, F_NOTIFY
+	ioctlRefused = []uint32{0x8901, 0x8902}                // FIOSETOWN, SIOCSPGRP
+)
+
+const (
+	fSetlease = 1024 // F_SETLEASE
+	fNotify   = 1026 // F_NOTIFY
+	dnModify  = 0x2  // DN_MODIFY
 )
 
 // prctl's PR_SET_PDEATHSIG is refused: the jail sets the parent-death signal (layers.go), and a program that cleared it

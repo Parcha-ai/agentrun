@@ -17,7 +17,9 @@
 // start that relisted: KEYS_SETTING) and an agent's learning (a learning held for its owner's OK reads as it stands there;
 // read for the agents that have such runs, each pass, and at a start for those FOLDERS_SETTING names: only an agent whose
 // learning moved since has its held listings relisted). A list that finds a listing behind builds it
-// through the lister too (Lister.build), so every build of a held listing hands the lister the folder state it read.
+// through the lister too (Lister.build), so every build of a held listing hands the lister the folder state it read, and
+// a list never builds a run beside another build of it at the same mark: it joins that build, and a pass passes over a run
+// a list is building.
 import { createHash, createHmac } from "node:crypto";
 import { harnessTable } from "./harness-table.js";
 import { runKeyOf } from "./key-refusal.js";
@@ -107,7 +109,8 @@ export interface Lister {
   /** Builds run `runId`'s listing over `deps` and writes it at `mark`, the mark read before the build (Runs.putListing:
    *  not written when a write moved it since). A listing that read a workflow held for its owner's OK puts its agent's
    *  folder among those each pass reads, with the statuses this build read: an approval that lands after that read is
-   *  then seen by the next pass, whoever built the listing (a pass, or a list). Undefined for an unknown run. */
+   *  then seen by the next pass, whoever built the listing (a pass, or a list). Undefined for an unknown run. A build of
+   *  the same run at the same mark under way is joined, never made again beside it. */
   build(runId: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }>;
   /** Resolves once a pass finds nothing it may build now: every run's listing is current, but for a held run built within
    *  its rebuild time. For tests and benchmarks; the server never waits on it. */
@@ -178,14 +181,31 @@ export function createLister(
 
   const say = (what: string, error: unknown) => options.log?.(what, error instanceof Error ? error : new Error(String(error)));
 
-  /** Lister.build: the one build of a listing, a pass's or a list's. */
-  async function build(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
+  /** The build of each run under way, with the mark it builds at. */
+  const building = new Map<string, { mark: number; done: Promise<{ listing: RunListing | undefined; written: boolean }> }>();
+  /** Lister.build: a list's build of a run's listing, or a pass's. A build asked for at the mark of the one under way is
+   *  that build, so a list and a pass never build one run at once, each holding the loop as long; one at another mark
+   *  starts once it ends. A pass passes over a run whose build is under way (buildRow), so it never waits on a list. */
+  function build(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
+    const under = building.get(id);
+    if (under?.mark === mark) return under.done;
+    const done = (under ? under.done.then(() => undefined, () => undefined) : Promise.resolve()).then(() => buildOnce(id, mark, deps));
+    const entry = { mark, done };
+    building.set(id, entry);
+    const over = () => void (building.get(id) === entry && building.delete(id));
+    done.then(over, over);
+    return done;
+  }
+
+  /** One build of run `id`'s listing at `mark` (Lister.build). */
+  async function buildOnce(id: string, mark: number, deps: ViewDeps): Promise<{ listing: RunListing | undefined; written: boolean }> {
     // The folder statuses this build read, by agent: the baseline a later pass compares against, never a read made after
     // it, which a person's approval landing before this listing's write would already hold.
     const read = new Map<string, unknown>();
     const statuses = deps.statuses;
     const buildDeps: ViewDeps = statuses ? { ...deps, statuses: async (agentId) => { const seen = await statuses(agentId); if (!read.has(agentId)) read.set(agentId, seen); return seen; } } : deps;
-    // Under way while it builds, for a stall's line (loop-doing.ts): a long run's build is one long hold of the loop.
+    // Under way while it builds, for a stall's line (loop-doing.ts). Its renderings over the run's journal yield to the
+    // loop as they go (timeline.ts timelineOfYielding), so a long run's build costs its own time, never one long hold.
     const listing = await loopDoing.around(`listing ${id}`, () => listingOverStore(store, id, buildDeps));
     const agentId = listing ? String(listing.item.agent_id) : "";
     if (listing && listing.flags & LISTING_HELD && !folders.has(agentId)) {
@@ -275,7 +295,8 @@ export function createLister(
     const buildRow = async (id: string, mark: number, held: boolean): Promise<boolean> => {
       if (closing || (tried && spent >= passMs)) return false;
       const last = built.get(id);
-      if ((held && last && now() - last.at < Math.max(minMs, 4 * last.ms)) || (failed.get(id) ?? -Infinity) > now() - LISTING_RETRY_MS) {
+      // A run a list is building now is passed over: its row stays behind if that build's write misses, for the next pass.
+      if (building.has(id) || (held && last && now() - last.at < Math.max(minMs, 4 * last.ms)) || (failed.get(id) ?? -Infinity) > now() - LISTING_RETRY_MS) {
         passed++;
         return true;
       }
