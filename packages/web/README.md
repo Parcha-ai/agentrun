@@ -18,7 +18,7 @@ It needs Node 24.22.3 or later. `@parcha/pi-browser` provides the guard that kee
 No key needed: `firecrawl-keyless` and `exa-keyless` are those services' free use.
 
 ```js
-import { createWeb } from "@parcha/agentrun-web";
+import { createWeb, searchText } from "@parcha/agentrun-web";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
 
 const web = createWeb({
@@ -32,6 +32,7 @@ const { answer, receipt } = await web.search({
   n: 5,
 });
 console.log(answer.results); // [{ url, title, snippet }, ...]
+const forModel = searchText(answer); // what the model reads: the results, and a line asking it to cite the URLs it uses
 ```
 
 - `objective`: what you want found out, in a sentence. Required.
@@ -45,7 +46,7 @@ as `web.search("text")`: a `TypeError` that names the right call.
 ## A first fetch
 
 ```js
-import { createWeb } from "@parcha/agentrun-web";
+import { createWeb, webFetchText } from "@parcha/agentrun-web";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
 
 const web = createWeb({
@@ -55,6 +56,7 @@ const web = createWeb({
 
 const { answer } = await web.fetch("https://example.org/", { part: { maxChars: 5_000 } });
 console.log(answer.title, answer.text);
+const forModel = webFetchText(answer); // what the model reads: the page, and where the next part starts if there is more
 if (answer.truncated) await web.fetch("https://example.org/", { part: { offset: answer.next_offset } });
 ```
 
@@ -65,8 +67,8 @@ for a page it could not read either.
 
 ## What a receipt tells you
 
-Every call returns `{ answer, receipt }`. The answer is what you hand the model. The receipt is for you and your logs,
-and never holds a key. The first search above gives:
+Every call returns `{ answer, receipt }`. The model reads the answer, as `searchText(answer)` or `webFetchText(answer)`
+makes it. The receipt is for you and your logs, and never holds a key. The first search above gives:
 
 ```json
 {
@@ -210,7 +212,7 @@ answer's `sift` line says why, and a `find` answers its `fallback` part. `jevWeb
 
 | Import | Holds |
 |---|---|
-| `@parcha/agentrun-web` | `createWeb` and every type it takes and gives, `jevWebDecider`, `JEV_MODEL`, `breakers`, `searchBreaker`, `PaidRefused`, `WALLS`, and the tools' descriptions and JSON Schemas for a model: `WEB_SEARCH_DESCRIPTION`, `WEB_SEARCH_PARAMETERS`, `WEB_FETCH_DESCRIPTION`, `WEB_FETCH_PARAMETERS`. |
+| `@parcha/agentrun-web` | `createWeb` and every type it takes and gives, `jevWebDecider`, `JEV_MODEL`, `breakers`, `searchBreaker`, `PaidRefused`, `WALLS`, the model's text for each answer (`searchText`, `webFetchText`), and the tools' descriptions and JSON Schemas for a model: `WEB_SEARCH_DESCRIPTION`, `WEB_SEARCH_PARAMETERS`, `WEB_FETCH_DESCRIPTION`, `WEB_FETCH_PARAMETERS`. |
 | `@parcha/agentrun-web/server` | What AgentRun's server builds on: prices, bounds, provider clients and the parts `createWeb` is made of. A caller of `createWeb` needs none of it. |
 | `@parcha/agentrun-web/text-urls` | The link finder (`linksOf`) for text that holds URLs, which AgentRun's console uses. |
 
