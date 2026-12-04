@@ -69,7 +69,7 @@ export type WebConfig = {
    *  asked at each call for the decider that call uses, or none (that call is not sifted, as with no decider): a host
    *  whose decider can run only once something arrives later (a run's own key) keeps one Web, its pages and holds. */
   decider?: WebDecider | (() => WebDecider | undefined);
-  /** How a search's results reach the model once the decider has scored them ("drop" by default); checked when the
+  /** How a search's results reach the model once the decider has scored them ("rerank+label" by default); checked when the
    *  web is made. */
   policy?: DecidePolicy;
   /** The page guard: with a decider, each page a fetch reads is asked once a run whether it is a wall or holds
