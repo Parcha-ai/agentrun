@@ -259,7 +259,7 @@ test("Postgres migration 0036 keys each imported package in the workspace it had
   const step = migrationsIn().find((m) => m.version === 36);
   assert.equal(step.name, "imported_templates_by_workspace");
   assert.equal(step.breaking, true, "the key on the id alone, which an earlier build's import names, goes");
-  await migrate(sql, schema, Date.now());
+  await migrate(sql, schema, Date.now(), migrationsIn().filter((m) => m.version <= 36));
   // A runner of the build before (it knows 35) is refused the migrated schema at its open: the floor rose past it.
   const state = await runnerFloorOf(sql, schema);
   assert.deepEqual(state, { version: 36, runnerFloor: 36 });
@@ -267,7 +267,7 @@ test("Postgres migration 0036 keys each imported package in the workspace it had
   assert.throws(() => refuseBelowFloor(schema, state, 35), RunnerBelowFloor);
   const store = await openPostgresStore({ url: PG_URL, schema });
   t.after(() => store.close());
-  assert.equal((await store.schemaState()).version, 36);
+  assert.equal((await store.schemaState()).version, migrationsIn().at(-1).version, "this build's server takes it the rest of the way");
   const rows = async () => (await store.importedTemplates.list()).map((row) => [row.workspace, row.id, row.sha[0]]).sort((x, y) => `${x}`.localeCompare(`${y}`));
   assert.deepEqual(await rows(), [[A, ID, "a"], [B, "github:acme/notes", "c"], [null, "upload:plans", "b"]].sort((x, y) => `${x}`.localeCompare(`${y}`)));
   assert.deepEqual(await store.importedTemplates.stamp(ID, A), { sha: "a".repeat(64), importedAt: 1 }, "A's row, in A");

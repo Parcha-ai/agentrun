@@ -41,6 +41,7 @@ import { SuggestionsPage } from "@/components/SuggestionsPage";
 import { repoOfHash } from "@/lib/suggestions";
 import { freeModels } from "@/lib/freeShelf";
 import { WrappedPage } from "@/components/WrappedPage";
+import { WorkflowsSection } from "@/components/WorkflowsPage";
 import { LiveRun } from "@/components/LiveRun";
 import { Race } from "@/components/Race";
 import { RaceStart } from "@/components/RaceStart";
@@ -97,7 +98,7 @@ const MODEL_CHECK_MS = 10_000;
  *  `archived` (for runs): the runs list's filters. `race`: a race's label (lib/race.ts); `newRace`: the form that starts
  *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. `templateModel`: the
  *  model a template's Apply screen sets (`?model=`, the Free shelf's Use free), apart from the runs list's `model`. */
-type Where = { factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
+type Where = { workflow?: string | null; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
 /** The page an address opens. Exported for its test. */
 export function route(h: string = location.hash): Where & AgentEditorLocation {
   if (h === "#/dojo") return { section: "dojo" };
@@ -138,6 +139,13 @@ export function route(h: string = location.hash): Where & AgentEditorLocation {
   m = h.match(/^#\/agents\/([^/?]+)(?:\/([a-z]+))?$/);
   if (m) return { section: "agents", agent: decodeURIComponent(m[1]), ...(m[2] === "edit" ? { edit: true } : m[2] ? { tab: m[2] } : {}) };
   if (h.startsWith("#/agents")) return { section: "agents", archived: /[?&]archived=true\b/.test(h) };
+  // Workflows: the workflow agents, a new one, and one workflow's editor (lib/workflowSection's workflowsHash). The
+  // editor's address ends in /edit, so an agent whose id is `new` never opens the new workflow's form. Any other
+  // address under it is the list.
+  if (h === "#/workflows/new") return { section: "workflows", workflow: null };
+  m = h.match(/^#\/workflows\/([^/?]+)\/edit$/);
+  if (m) return { section: "workflows", workflow: decodeURIComponent(m[1]) };
+  if (h === "#/workflows" || h.startsWith("#/workflows/") || h.startsWith("#/workflows?")) return { section: "workflows" };
   if (h.startsWith("#/playground")) {
     const params = new URLSearchParams(h.split("?")[1] ?? "");
     const agent = params.get("agent"), operation = params.get("operation"), draft = params.get("draft");
@@ -627,7 +635,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   // kept out of what a demo shows.
   const settingsShown: SettingsPage[] = demo ? ["demo"] : settingsOffered;
   const settingsPage: SettingsPage = demo ? "demo" : where.settings ?? "keys";
-  const nav = (s: Section) => go({ runs: "#/runs", agents: "#/agents", playground: "#/playground", dojo: "#/dojo", mission: "#/", factory: "#/factory", triggers: "#/triggers", templates: "#/templates", suggestions: "#/suggestions", free: "#/free", wrapped: "#/wrapped", settings: `#/settings/${settingsShown[0] ?? "keys"}` }[s]);
+  const nav = (s: Section) => go({ runs: "#/runs", agents: "#/agents", workflows: "#/workflows", playground: "#/playground", dojo: "#/dojo", mission: "#/", factory: "#/factory", triggers: "#/triggers", templates: "#/templates", suggestions: "#/suggestions", free: "#/free", wrapped: "#/wrapped", settings: `#/settings/${settingsShown[0] ?? "keys"}` }[s]);
   // One click on a template makes its agent (once) on the first harness with a model, runs it, and opens the run.
   // Try it keeps its start's key until a start lands: a click after a lost answer is the same start, not a second run.
   const templateKeys = useRef(keeper()).current;
@@ -1030,6 +1038,9 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
               {startError && <div className="m-8 border p-4" role="alert"><p className="text-lead text-destructive-text">The agents could not be read: {startError}</p><Button size="sm" className="mt-3" type="button" onClick={() => setRetry((n) => n + 1)}>Try again</Button></div>}
             </>}
           </section>
+        : where.section === "workflows"
+        // Demo mode's picked files stay in this page (demoUpload), as on an agent's page.
+        ? <WorkflowsSection key={where.workflow === undefined ? "list" : where.workflow === null ? "new" : `edit:${where.workflow}`} v2={v2} go={go} workflow={where.workflow} limits={caps?.limits} {...(demo ? { upload: demoUpload } : {})} />
         : where.section === "agents"
         ? where.observation ? <ObservedSessionPage v2={v2} sessionId={where.observation} go={go} /> : where.nativeConnect ? <NativeConnections v2={v2} initialSource={where.connectionSource} />
           : where.agent === undefined ? <AgentsPage key={refreshed} v2={v2} archived={!!where.archived} go={go} learning={learningCap} />

@@ -1,12 +1,7 @@
-// A workflow run's node log and live view, as the graph reads them.
+// A workflow run's node log, as the graph reads it.
 //
 // Node log: one line per node start and end and per call's start and end with its input and output (the runner's
 // KINDS.nodeEffect entries), so GET /v2/runs/{id}/graph shows timings and call I/O while the run goes.
-//
-// Live view: `live.json`, the driver's frame and the run's decision receipts, as GET /v2/runs/{id}/graph reads it.
-import { join } from "node:path";
-
-const LIVE_VIEW = "live.json";
 
 /** One line of the node log (the runner's KINDS.nodeEffect entries). `path` is the execution path; `item` the map item's
  *  index, null outside a map. */
@@ -18,17 +13,3 @@ export type NodeLine =
 /** The llm calls the node log says answered, in order: a run's `llmRead` counts them, and its cost reads the rest. */
 export const llmAnswers = (lines: readonly NodeLine[]) =>
   lines.filter((line): line is Extract<NodeLine, { t: "effect.end" }> => line.t === "effect.end" && line.tool === "llm" && line.status === "done");
-
-/** What the run's process last wrote of its driver's frame and its receipts. */
-export type LiveView = { at: string; pin: Record<string, unknown>; receipts: Array<Record<string, unknown>> };
-
-/** The live view of the run at `root`; undefined when its process wrote none, or it does not parse. */
-export async function readLiveView(root: string): Promise<LiveView | undefined> {
-  const { readFile } = await import("node:fs/promises");
-  try {
-    const view = JSON.parse(await readFile(join(root, LIVE_VIEW), "utf8")) as LiveView;
-    return view && typeof view === "object" && view.pin && Array.isArray(view.receipts) ? view : undefined;
-  } catch {
-    return undefined;
-  }
-}

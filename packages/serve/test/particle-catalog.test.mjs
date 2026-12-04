@@ -18,16 +18,17 @@ test("pi-ai 1.5.0's own catalog lists particle-ai/particle-1 at OpenRouter's pro
   const catalog = builtinModels().getModel("openrouter", ID);
   assert.ok(catalog, "pi-ai lists it");
   assert.deepEqual(catalog.cost, { input: 0.05, output: 0.5, cacheRead: 0.003, cacheWrite: 0 }, "the catalog's promotional price");
-  assert.deepEqual(PRICE_OVERRIDES.map(({ provider, id }) => `${provider}/${id}`), [`openrouter/${ID}`]);
+  assert.deepEqual(PRICE_OVERRIDES.filter(({ id }) => id === ID).map(({ provider, id }) => `${provider}/${id}`), [`openrouter/${ID}`]);
 });
 
 test("a later catalog whose entry carries promotional price tiers still holds at the list price: the override replaces the whole cost, its tiers too", () => {
   // pi-ai prices a request at the highest tier its input passes (calculateCost), so a promotional tier left in place
   // would price every hold below the list price.
   const promo = { input: 0.05, output: 0.5, cacheRead: 0.003, cacheWrite: 0, tiers: [{ inputTokensAbove: 0, input: 0.01, output: 0.1, cacheRead: 0.001, cacheWrite: 0 }] };
+  // OpenRouter alone: serve also adds entries on other providers (local-models.ts ADDED_MODELS), which this catalog lacks.
   const own = { id: "openrouter", getModels: () => [{ id: ID, cost: promo }] };
   let listed;
-  withLocalModels({ getProvider: () => own, setProvider: (provider) => void (listed = provider) });
+  withLocalModels({ getProvider: (id) => (id === "openrouter" ? own : undefined), setProvider: (provider) => void (provider.id === "openrouter" && (listed = provider)) });
   assert.deepEqual(listed.getModels()[0].cost, { ...PARTICLE_1_PRICE }, "the list price, whole: no promotional tier left");
 });
 

@@ -20,7 +20,18 @@ export const DAEMON = "/opt/agentrun/computerd";
 export const LINUX_GROUPS = ["exec", "files", "processes"];
 export const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"];
 const NO_CAPS = "0000000000000000";
+/** A fresh network namespace's routes with lo up, as computerd probe reads them over rtnetlink: the loopback's alone. */
+export const LOOPBACK_ROUTES = [
+	{ family: "inet", dst: "127.0.0.0/8", type: "local", table: 255, iface: "lo" },
+	{ family: "inet", dst: "127.0.0.1/32", type: "local", table: 255, iface: "lo" },
+	{ family: "inet", dst: "127.255.255.255/32", type: "broadcast", table: 255, iface: "lo" },
+	{ family: "inet6", dst: "::1/128", type: "local", table: 255, iface: "lo" },
+];
 const STDIN_VERBS = new Set(["mount", "revoke"]);
+/** What start says, as its script does, when a session bus would not close: init is then never started. */
+const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
+/** What boot says, after install's own words, when install failed: nothing else ran. */
+const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -78,10 +89,11 @@ function opened(m, path) {
 /** The file computerd's files.read opens for path in m: the path cleaned (filepath.Clean), then opened. */
 const daemonOpens = (m, path) => (path.startsWith("/") ? opened(m, posix.normalize(path)) : path);
 
-/** A stream an exec'd process writes, read as an async iterable until it ends. */
+/** A stream an exec'd process writes, read as an async iterable until it ends, or fails with an error (fail). */
 function feed() {
 	const queue = [];
 	let ended = false;
+	let failed;
 	let wake;
 	return {
 		push(text) {
@@ -93,10 +105,16 @@ function feed() {
 			ended = true;
 			wake?.();
 		},
+		fail(error) {
+			failed ??= error;
+			ended = true;
+			wake?.();
+		},
 		iterable: {
 			async *[Symbol.asyncIterator]() {
 				for (;;) {
 					if (queue.length > 0) yield queue.shift();
+					else if (failed) throw failed;
 					else if (ended) return;
 					else await new Promise((done) => (wake = done));
 				}
@@ -125,14 +143,21 @@ const START = Date.now();
  *  - sha: "ok" or "lie"; install: the install's exit code; initFails: words init writes before it exits;
  *  - notListening: how many bridges find no daemon before one does;
  *  - box: what the daemon reports (hello patch, uid, gid, status, interfaces, reached, accepted, quiet, raised, and
- *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's);
+ *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's); what
+ *    network none's gate reads of the probe: routes (default the loopback's alone; null reads routesError back),
+ *    nameservers (default 127.0.0.53; null reads none back) and dns (port 53's listeners, default none; null reads
+ *    no table back), and probe "no-gate" for a probe that
+ *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "exit 1", "garbage"
+ *    (stdout not its report) or "error" (exec.run answers an error);
  *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
  *    finds no dbus-run-session) or "manager dies" (it ends at once);
  *  - lingers: { reads, lists, state } after a delete, a lingering read in state (running unless given); fileApi: false
  *    for a host with no upload;
  *  - download: true for a host with download (src/host.ts), which reads a machine's files as root; stage: how the
- *    read-stage script copies a file as the daemon's user, "ok", "fail" (it reads none) or "short" (its copy one byte
- *    short, as a file that changed since the daemon read it); a test may give a machine links (m.links, a Map of a
+ *    read-stage script copies a file as the daemon's user, "ok", "fail" (it reads none), "short" (its copy one byte
+ *    short, as a file that changed since the daemon read it) or "long" (the file 1 KiB longer than the daemon read it,
+ *    as one a writer grew; the copy is held to read-stage's cap all the same); download holds a file to the byte cap
+ *    it is given, as Daytona's does, and fails limit past it; a test may give a machine links (m.links, a Map of a
  *    symlinked directory's path to its target), which a file's open follows (opened): the daemon's, after it cleans the
  *    path as computerd does, and read-stage's cat, which opens the path as given; treeStage: how tree-stage makes a
  *    pull's tar as the daemon's user, "ok" (the daemon's own tar), "fail" (it makes none) or "big" (cut off at its
@@ -140,11 +165,13 @@ const START = Date.now();
  *  - timer: "ok" (extend moves the end and the deadline label: the vendor's timer, or with lifetime janitor the label
  *    alone, rounded up to a whole second), "limit" (extend throws a HostError limit, nothing moves), or "none" (a host
  *    with no extend);
- *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there;
+ *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there; a
+ *    daemon request it holds (a promise) holds that request's answer alone, as computerd answers each on its own;
  *  - hang: a script's kind ("install", ...) whose process never ends; killHangs: a process's kill that never settles;
  *  - archil: root verbs' answers, as fake-archil.mjs's;
- *  - sockets: the path sockets every machine holds, which the sockets script closes where a pattern names them;
- *    socketsFail: a path among them whose chmod fails;
+ *  - sockets: the path sockets every machine holds, which the sockets script, and start before init, close where a
+ *    pattern names them; socketsFail: a path among them whose chmod fails (start then says so and starts nothing);
+ *    startFails: words start writes as it exits 1 with every bus closed, init never started;
  *  - stale: the listing reads each machine as its create made it, running, forever: it keeps a deleted machine, and
  *    shows create's end and labels after a timer moved (E2B's Sandbox.list, read live 11-14). get stays current.
  *  - clock ({ now() }) with the vendor's own timers on it: idle, the ms after which it ends a machine no exec reached;
@@ -152,6 +179,19 @@ const START = Date.now();
  *    there.
  *  - onBoot(m): with facts.connect "dial" (no exec, no upload), called once a create's machine has started init from its
  *    boot env (MachineRequest.boot): the dialer (fake-dial-host.mjs).
+ *  - bake: a host with a bake hook (src/host.ts MachineBake): "ok" (its snapshot keeps the machine's daemon and its
+ *    root-only paths as an image, fake.images, which a create of that image starts with in place, its marker gone),
+ *    "fail" (the snapshot throws), or "hold" (the snapshot answers once fake.releaseBake() is called); bakeScope, the
+ *    hook's scope (default one of this fake's own); expiresIn, ms after which the vendor drops an image it made.
+ *    fake.tamper(image) makes an image's daemon read another sha256 from then on; fake.bakes lists each snapshot,
+ *    fake.forgotten each image the hook was asked to delete. find: the hook has find (MachineBake.find), which answers
+ *    the held image of that name and lists each name asked in fake.finds; images: the images the vendor holds as the
+ *    fake starts, [ref, { name, daemon, lastUsedAt? }] pairs, as another process's bake left them. listImages: the
+ *    hook has images (MachineBake.images), which answers the held images whose names start with the prefix, with their
+ *    lastUsedAt (a Date) where they have one, or throws when listImages is "fail"; each prefix asked is in fake.listings.
+ *    fake.bakes[i].ran lists the commands run on the seed before its snapshot, and .open its processes still open then.
+ *    idByName: the snapshot's id is its name's (`team/<name>:default`), as E2B answers it, so a bake of a name made
+ *    before builds over it: the same id, now the new build's.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -180,6 +220,7 @@ export function fakeHost({
 	killHangs = false,
 	sockets = [],
 	socketsFail,
+	startFails,
 	rootOnlyFail,
 	stale = false,
 	descriptor = FAKE_DESCRIPTOR,
@@ -187,10 +228,18 @@ export function fakeHost({
 	idle,
 	backstop = false,
 	onBoot = () => {},
+	bake,
+	bakeScope = `fake-scope-${++counter}`,
+	expiresIn,
+	find = false,
+	images = [],
+	listImages = false,
+	idByName = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [] };
+	const heldBakes = [];
+	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -334,6 +383,11 @@ export function fakeHost({
 				// Init's egress relay answers on the loopback where init started a proxy, unless the box says it is down.
 				const relayed = m.init?.network && m.box.relay !== "down" ? [RELAY] : [];
 				const targets = argv.slice(2).filter((_, i) => i % 2 === 1);
+				if (targets.length > 0 && m.box.tripwire === "hang") return undefined;
+				if (targets.length > 0 && m.box.tripwire === "error") return error("denied", "exec.run: the probe could not be started");
+				if (targets.length > 0 && m.box.tripwire === "exit 1") return result({ exitCode: 1, stdout: "", stderr: Buffer.from("computerd probe: socket: too many open files\n").toString("base64"), timedOut: false, truncated: false });
+				if (targets.length > 0 && m.box.tripwire === "garbage") return result({ exitCode: 0, stdout: Buffer.from("not json\n").toString("base64"), stderr: "", timedOut: false, truncated: false });
+				const routes = m.box.routes === undefined ? LOOPBACK_ROUTES : m.box.routes;
 				const report = {
 					uid: m.box.uid,
 					gid: m.box.gid,
@@ -341,10 +395,15 @@ export function fakeHost({
 					interfaces: m.box.interfaces,
 					quiet: m.box.quiet ?? [],
 					raised: m.box.raised ?? [],
+					routes,
+					...(routes === null ? { routesError: m.box.routesError ?? "cannot dump the inet routes over rtnetlink: operation not supported" } : {}),
+					nameservers: m.box.nameservers === undefined ? ["127.0.0.53"] : m.box.nameservers,
+					dns: m.box.dns === undefined ? { listeners: [], incomplete: [] } : m.box.dns,
 					reached: [...(m.box.reached ?? []), ...relayed.filter((t) => targets.includes(t))],
 					accepted: m.box.accepted ?? targets.filter((t) => !t.endsWith("/udp") && !t.startsWith("[") && t !== RELAY),
 				};
 				if (m.box.probe === "no-accepted") delete report.accepted;
+				if (m.box.probe === "no-gate") for (const key of ["routes", "routesError", "nameservers", "dns"]) delete report[key];
 				return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			}
 			// A command still running: its answer comes once it ends, which a test never lets it.
@@ -379,13 +438,14 @@ export function fakeHost({
 		return error("unsupported", `${method} is not a method`);
 	}
 
-	/** One process: what it writes, its stdin, its end. */
+	/** One process: what it writes, its stdin, its end. m.open counts the machine's processes that have not exited. */
 	function processOf(m, what) {
 		const out = feed();
 		const err = feed();
 		const done = deferred();
 		let exitCode;
 		const chunks = [];
+		m.open = (m.open ?? 0) + 1;
 		const proc = {
 			m,
 			out,
@@ -398,9 +458,19 @@ export function fakeHost({
 				if (exitCode !== undefined) return;
 				if (stderr) err.push(stderr);
 				exitCode = code;
+				m.open--;
 				out.end();
 				err.end();
 				done.resolve(code);
+			},
+			/** Its stdout fails with error (a vendor's exec stream that broke), and it ends with code 255. */
+			break(error) {
+				if (exitCode !== undefined) return;
+				exitCode = 255;
+				m.open--;
+				out.fail(error);
+				err.end();
+				done.resolve(255);
 			},
 			api: {
 				stdout: out.iterable,
@@ -436,6 +506,19 @@ export function fakeHost({
 		m.init = { deadline, user, display: shown, max, network, windowManager, publicEgress };
 	}
 
+	/** verify's arguments, [d, e, n, k, u], on m: the daemon there read back (another sha256 for one fake.tamper reached),
+	 *  held to e; then the synced folder and the marker. Its words and exit code, as the script's. */
+	function verified(m, [daemon, expected, nonce, workspace, owner]) {
+		fake.verified = [...(fake.verified ?? []), { machine: m.id, expected, nonce }];
+		if (m.daemon === undefined) return { out: `the daemon at ${daemon} is not root's alone: ${daemon} is missing, owner none\n`, code: 6 };
+		const read = m.daemon.tampered ? "1".repeat(64) : createHash("sha256").update(m.daemon.bytes).digest("hex");
+		let out = `sha256 ${read}\n`;
+		if (read !== expected) return { out: `${out}the daemon at ${daemon} reads sha256 ${read}, not ${expected || "none"}, so it is not started\n`, code: 7 };
+		if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
+		if (nonce) m.daemon.marker = nonce;
+		return { out, code: 0 };
+	}
+
 	/**
 	 * hello's windowManager where init was given --window-manager: starting until the display is up and on the first hello
 	 * after, then running, or with display "manager missing" or "manager dies", ended in computerd's words.
@@ -449,6 +532,63 @@ export function fakeHost({
 		if (display === "manager missing") return { state: "ended", why: `${words} ended with exit code 127 within 1 s of starting on ${m.init.display}: sh: 1: exec: dbus-run-session: not found` };
 		if (display === "manager dies") return { state: "ended", why: `${words} ended with exit code 1 within 1 s of starting on ${m.init.display}: Xfconf could not be initialized` };
 		return { state: "running" };
+	}
+
+	/**
+	 * The session buses the patterns name closed, as the sockets script closes them (a pattern matched as a shell's: *
+	 * any characters but "/", the rest as written), each said on proc's stdout: true where one failed (socketsFail).
+	 */
+	function closeSockets(proc, patterns) {
+		const named = (path) => patterns.some((pattern) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*")}$`).test(path));
+		let failed = false;
+		for (const path of sockets.filter(named).sort()) {
+			if (path === socketsFail) failed = true;
+			proc.out.push(`${path === socketsFail ? "failed" : "closed"} ${path}\n`);
+		}
+		return failed;
+	}
+
+	/**
+	 * The install script's work on m, its words on proc's stdout: [exit code, stderr]. install: [s, d, h, r, a?, e?, n?, k?,
+	 * u?]. With a and e, the daemon is moved into place only once it reads e (sha "lie": it reads 64 zeros), as the script
+	 * checks it (exit 7, nothing moved).
+	 */
+	function installOn(m, proc, [staging, daemon, , , atomic, sha256, nonce, workspace, owner]) {
+		const bytes = m.files.get(staging);
+		if (install !== 0 || bytes === undefined) {
+			proc.out.push(`installing the daemon at ${daemon} failed\n`);
+			return [install || 5, ""];
+		}
+		const read = sha === "lie" ? "0".repeat(64) : createHash("sha256").update(bytes).digest("hex");
+		if (atomic === "1" && sha256 && read !== sha256) {
+			proc.out.push(`sha256 ${read}\nthe daemon written to ${daemon}.part reads sha256 ${read}, not ${sha256}, so it is not moved into place\n`);
+			return [7, ""];
+		}
+		m.files.delete(staging);
+		// A synced folder's directory, made the computer user's before init (box.workspace stands for another).
+		if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
+		m.daemon = { path: daemon, bytes, atomic: atomic === "1", sha256, ...(nonce ? { marker: nonce } : {}) };
+		proc.out.push(`installer 0 root\nsha256 ${read}\n`);
+		if (m.pid1) maybeEntry(m);
+		return [0, ""];
+	}
+
+	/**
+	 * start's work on m, its words on proc's stdout: [exit code, stderr]. start: [k, k patterns, log, "sh", "-c", INIT, "sh",
+	 * d, t, w, h, r, v?, m?, n?, g?, e?]: the session buses the patterns name closed, as the sockets script closes them, then
+	 * init started, only once every one closed.
+	 */
+	function startOn(m, proc, args) {
+		const count = Number(args[0]);
+		const patterns = args.slice(1, 1 + count);
+		const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = args.slice(1 + count);
+		if (closeSockets(proc, patterns)) {
+			proc.out.push(`${START_REFUSED}\n`);
+			return [1, ""];
+		}
+		if (startFails !== undefined) return [1, startFails];
+		startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
+		return [0, ""];
 	}
 
 	/** Runs one argv as the machine's root shell would. */
@@ -506,43 +646,34 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "install") {
-			const [staging, daemon, , , atomic, sha256, nonce, workspace, owner] = script.args;
 			queueMicrotask(() => {
-				const bytes = m.files.get(staging);
-				if (install !== 0 || bytes === undefined) {
-					proc.out.push(`installing the daemon at ${daemon} failed\n`);
-					return proc.exit(install || 5);
-				}
-				m.files.delete(staging);
-				// A synced folder's directory, made the computer user's before init (box.workspace stands for another).
-				if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
-				m.daemon = { path: daemon, bytes, atomic: atomic === "1", sha256, ...(nonce ? { marker: nonce } : {}) };
-				proc.out.push(`installer 0 root\nsha256 ${sha === "lie" ? "0".repeat(64) : createHash("sha256").update(bytes).digest("hex")}\n`);
-				if (m.pid1) maybeEntry(m);
-				proc.exit(0);
+				const [code, stderr] = installOn(m, proc, script.args);
+				proc.exit(code, stderr);
 			});
 			return proc;
 		}
 		if (kind === "start") {
-			// start: [log, "sh", "-c", INIT, "sh", d, t, w, h, r, v?, m?, n?, g?, e?]
-			const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = script.args;
 			queueMicrotask(() => {
-				startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
-				proc.exit(0);
+				const [code, stderr] = startOn(m, proc, script.args);
+				proc.exit(code, stderr);
+			});
+			return proc;
+		}
+		if (kind === "boot") {
+			// boot: [install's nine arguments, then start's]: start only once install exited 0, which says so when it did not.
+			queueMicrotask(() => {
+				const [installed] = installOn(m, proc, script.args.slice(0, 9));
+				if (installed !== 0) {
+					proc.out.push(`${INSTALL_REFUSED}\n`);
+					return proc.exit(installed);
+				}
+				const [code, stderr] = startOn(m, proc, script.args.slice(9));
+				proc.exit(code, stderr);
 			});
 			return proc;
 		}
 		if (kind === "sockets") {
-			// The script's patterns, matched as a shell's: * any characters but "/", the rest as written.
-			const named = (path) => script.args.some((pattern) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*")}$`).test(path));
-			queueMicrotask(() => {
-				let failed = 0;
-				for (const path of sockets.filter(named).sort()) {
-					if (path === socketsFail) failed = 1;
-					proc.out.push(`${path === socketsFail ? "failed" : "closed"} ${path}\n`);
-				}
-				proc.exit(failed);
-			});
+			queueMicrotask(() => proc.exit(closeSockets(proc, script.args) ? 1 : 0));
 			return proc;
 		}
 		if (kind === "root-only") {
@@ -557,14 +688,49 @@ export function fakeHost({
 			});
 			return proc;
 		}
-		if (kind === "read-stage") {
-			// read-stage: [uid, gid, path, copy]: the file as the daemon's user reads it, copied to a path of root's.
-			const [uid, gid, path, copy] = script.args;
+		if (kind === "verify") {
+			// verify: [d, e, n, k, u]: the daemon in place read back and held to e, then the folder and the marker.
 			queueMicrotask(() => {
-				fake.stages.push({ machine: m.id, uid, gid, path, copy });
-				const bytes = m.files.get(opened(m, path));
-				if (stage === "fail" || bytes === undefined) return proc.exit(1, `cat: ${path}: Permission denied\n`);
-				m.files.set(copy, Buffer.from(stage === "short" ? bytes.subarray(0, -1) : bytes));
+				const said = verified(m, script.args);
+				proc.out.push(said.out);
+				if (said.code === 0 && m.pid1) maybeEntry(m);
+				proc.exit(said.code);
+			});
+			return proc;
+		}
+		if (kind === "ready") {
+			// ready: [r, r root-only paths, verify's five, then start's]: each step only once the one before passed.
+			const args = [...script.args];
+			const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
+			const verify = args.splice(0, 5);
+			queueMicrotask(() => {
+				if (rootOnly.length > 0) {
+					if (rootOnlyFail !== undefined) {
+						proc.out.push(`${rootOnlyFail}\n`);
+						return proc.exit(5);
+					}
+					m.rootOnly = rootOnly;
+				}
+				const said = verified(m, verify);
+				proc.out.push(said.out);
+				if (said.code !== 0) return proc.exit(said.code);
+				const [code, stderr] = startOn(m, proc, args);
+				proc.exit(code, stderr);
+			});
+			return proc;
+		}
+		if (kind === "read-stage") {
+			// read-stage: [uid, gid, path, copy, max]: the file as the daemon's user reads it, at most max bytes of it (head
+			// -c), copied to a path of root's.
+			const [uid, gid, path, copy, max] = script.args;
+			queueMicrotask(() => {
+				fake.stages.push({ machine: m.id, uid, gid, path, copy, max: max === undefined ? undefined : Number(max) });
+				const found = m.files.get(opened(m, path));
+				if (stage === "fail" || found === undefined) return proc.exit(1, `cat: ${path}: Permission denied\n`);
+				// "long": the file grew since the daemon read its size.
+				const bytes = stage === "long" ? Buffer.concat([found, Buffer.alloc(1024, 7)]) : found;
+				const capped = max === undefined ? bytes : bytes.subarray(0, Number(max));
+				m.files.set(copy, Buffer.from(stage === "short" ? capped.subarray(0, -1) : capped));
 				proc.exit(0);
 			});
 			return proc;
@@ -615,13 +781,19 @@ export function fakeHost({
 				while ((at = buffered.indexOf("\n")) >= 0) {
 					const request = JSON.parse(buffered.slice(0, at));
 					buffered = buffered.slice(at + 1);
-					if (typeof request.id !== "number") continue;
+					// A notification (no id: a cancel of a call the client gave up on) is kept apart, never answered.
+					if (typeof request.id !== "number") {
+						fake.notices.push({ machine: m.id, method: request.method, params: request.params });
+						continue;
+					}
 					fake.requests.push({ machine: m.id, method: request.method, params: request.params });
 					fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
-					await onStep(request.method, m);
-					const reply = answer(m, request);
-					if (reply === undefined) continue;
-					proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+					// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
+					// never holds the requests sent after it on the same connection.
+					void Promise.resolve(onStep(request.method, m)).then(() => {
+						const reply = answer(m, request);
+						if (reply !== undefined) proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+					});
 				}
 			};
 			return proc;
@@ -689,7 +861,14 @@ export function fakeHost({
 					startInit(m, { deadline: flag("--deadline"), user: flag("--user"), display: m.boot.DISPLAY ?? "", max: flag("--max-deadline"), network: flag("--network"), windowManager: args.includes("--window-manager"), publicEgress: args.includes("--public-egress") ? flag("--public-egress") : "" });
 					queueMicrotask(() => onBoot(m));
 				}
-				if (req.command) {
+				// A baked image's machine starts with the daemon the seed had, in place, and no marker: no create's nonce.
+				const baked = fake.images.get(req.image);
+				if (baked !== undefined) {
+					m.daemon = { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
+					delete m.daemon.marker;
+					m.bakedFrom = req.image;
+				}
+				if (req.command && scriptOfWords(req.command)?.kind === "entrypoint") {
 					// The entrypoint's words: the daemon, the wait, the home, the display, the nonce, then --gate <path> or not,
 					// then init's.
 					const args = req.command.slice(4);
@@ -778,13 +957,15 @@ export function fakeHost({
 			: {}),
 		...(download && facts.connect !== "dial"
 			? {
-					async download(id, path, ctx) {
+					async download(id, path, ctx, maxBytes) {
 						const m = machines.get(id);
 						await step("download", ctx, m);
 						if (gone(m)) throw new NotFound(`machine ${id} not found`);
 						const bytes = m.files.get(path);
 						if (bytes === undefined) throw new HostError("not_found", `${path}: no such file`);
-						fake.downloads.push({ machine: id, path });
+						// The cap, as Daytona's download holds a body to it: a file past it fails limit and comes through nothing.
+						if (maxBytes !== undefined && bytes.length > maxBytes) throw new HostError("limit", `${path} is past ${maxBytes} bytes`);
+						fake.downloads.push({ machine: id, path, maxBytes });
 						return new Uint8Array(bytes);
 					},
 				}
@@ -808,6 +989,57 @@ export function fakeHost({
 						m.labels[DEADLINE_LABEL] = m.endsAt.toISOString();
 					},
 				}),
+		...(bake === undefined
+			? {}
+			: {
+					bake: {
+						scope: bakeScope,
+						...(find
+							? {
+									async find(name, ctx) {
+										await step("find", ctx);
+										fake.finds.push(name);
+										const held = [...fake.images.entries()].find(([, one]) => one.name === name);
+										return held === undefined ? undefined : { image: held[0] };
+									},
+								}
+							: {}),
+						...(listImages
+							? {
+									async images(prefix, ctx) {
+										await step("images", ctx);
+										fake.listings.push(prefix);
+										if (listImages === "fail") throw new Error("503: the listing is down");
+										return [...fake.images.entries()]
+											.filter(([, one]) => one.name?.startsWith(prefix))
+											.map(([image, { name, lastUsedAt }]) => ({ image, name, ...(lastUsedAt === undefined ? {} : { lastUsedAt }) }));
+									},
+								}
+							: {}),
+						async snapshot(id, name, ctx) {
+							const m = machines.get(id);
+							await step("snapshot", ctx, m);
+							if (gone(m)) throw new NotFound(`machine ${id} not found`);
+							// What the seed had at the snapshot: init or not, its processes still open, every command run on it.
+							const ran = fake.events.filter(({ machine, what }) => machine === id && what.startsWith("run ")).map(({ what }) => what);
+							fake.bakes.push({ machine: id, name, timeoutMs: ctx.timeoutMs, init: m.init !== undefined, open: m.open ?? 0, ran, daemon: m.daemon === undefined ? undefined : { ...m.daemon } });
+							if (bake === "hold") {
+								const wait = deferred();
+								heldBakes.push(wait);
+								await wait.promise;
+							}
+							if (bake === "fail") throw new Error("500: the snapshot could not be made");
+							const image = idByName ? `team/${name}:default` : `baked-${++counter}`;
+							fake.images.set(image, { daemon: { ...m.daemon }, rootOnly: m.rootOnly, from: id, name });
+							return { image, ...(expiresIn === undefined ? {} : { expiresAt: new Date(Date.now() + expiresIn) }) };
+						},
+						async forget(image, ctx) {
+							await step("forget", ctx);
+							fake.forgotten.push(image);
+							fake.images.delete(image);
+						},
+					},
+				}),
 	};
 
 	fake.host = host;
@@ -824,16 +1056,29 @@ export function fakeHost({
 	};
 	/**
 	 * A machine deleted out from under the adapter, by the vendor's own API: get reads it gone and the listing leaves it
-	 * out. stream "end": every bridge into it ends, as a VM that died closes its exec streams; "hang": the bridges stay
-	 * open and nothing answers, as a dead tunnel nobody has noticed yet.
+	 * out. stream "end": every bridge into it ends, as a VM that died closes its exec streams; "error": every bridge's
+	 * stream fails with an error, as a vendor's exec stream that broke; "hang": the bridges stay open and nothing answers,
+	 * as a dead tunnel nobody has noticed yet.
 	 */
 	fake.vanish = (id, stream = "end") => {
 		const m = machines.get(id);
 		m.deleted = true;
 		fake.events.push({ machine: id, what: `vanish (${stream})` });
 		if (stream === "hang") m.hung = true;
+		else if (stream === "error") for (const bridge of m.bridges ?? []) bridge.break(new Error("the exec stream broke"));
 		else for (const bridge of m.bridges ?? []) bridge.exit(255);
 	};
+	/** Lets every held snapshot go on. */
+	fake.releaseBake = async () => {
+		for (const one of heldBakes.splice(0)) one.resolve();
+		await new Promise((done) => setTimeout(done, 10));
+	};
+	/** An image whose daemon reads another sha256 from now on, in every machine made from it after this. */
+	fake.tamper = (image) => {
+		fake.images.get(image).tampered = true;
+	};
+	/** The machines a bake made (seeds): those whose request carried no computer name label. */
+	fake.seeds = () => [...machines.values()].filter((m) => m.request !== undefined && m.request.labels["agentrun.computer"] === undefined);
 	/** Every machine not deleted. */
 	fake.live = () => [...machines.values()].filter((m) => !m.deleted);
 	fake.creates = () => fake.calls.filter(([name]) => name === "create").length;

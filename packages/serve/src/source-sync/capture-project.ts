@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { secretsIn } from "../secret-cut.js";
 import { secretShapes } from "../learn/secrets.js";
 import { sourceSnapshotDigest, type SourceSnapshot, type SourceSnapshotEntry } from "../native/source-snapshot-types.js";
-import { relativeSegments } from "../workspace/paths.js";
+import { relativeSegments, underAgents } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { SnapshotError, validateSourceSnapshot, type SnapshotLimits } from "./snapshots.js";
 import { ProjectCaptureRefusal, recheckCapture } from "./capture-refusal.js";
@@ -26,7 +26,6 @@ export interface ProjectGitOptions {
   readonly signal?: AbortSignal; readonly secretValues?: readonly string[];
   /** Select names before validating or descending into them; ignored dependency trees are not project content. */
   readonly inventory: (select: ProjectInventorySelector) => Promise<readonly ProjectInventoryEntry[]>;
-  readonly retain: readonly string[];
   readonly exclude: readonly ProjectExclusion[];
   readonly limits: SnapshotLimits;
 }
@@ -117,7 +116,8 @@ function sourcePath(snapshot: SourceSnapshot, entry: SourceSnapshotEntry): strin
 }
 
 /** A complete immutable successor, or a refusal. Original source instructions, tool policy and skill identities
- * remain configuration; current project and authored-skill bytes/modes become the separately pinned project. */
+ * remain configuration; current project bytes/modes, beside the baseline's own .agents/ (its authored skills), become
+ * the separately pinned project. */
 export async function captureProject(options: ProjectCaptureOptions): Promise<SourceSnapshot> {
   const { workspace: work, baseline, signal } = options;
   signal?.throwIfAborted(); validateCapture(baseline, options.limits);
@@ -133,22 +133,19 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
   const cap = { ...MAX, ...options.limits };
   const probe = await inventory(work, options.exclude, cap, signal, async rows => new Set(rows.filter(row => row.path === "" || row.path === ".git").map(row => row.path)));
   const gitEntry = probe.find(entry => entry.path === ".git");
-  // Imported skills and explicit owner-authored skill files remain required even when Git ignores .agents/.
-  // Named skills keep their whole asset directory; standalone owned companions keep only their exact paths.
-  const ownedSkillFiles = baseline.entries.filter(entry => entry.role === "project" && entry.type === "file" && entry.path.startsWith("project/.agents/skills/"))
-    .map(entry => entry.path.slice("project/".length));
-  const retainedSkills = [...new Set([...baseline.skills.map(skill => `.agents/skills/${skill.name}`), ...ownedSkillFiles,
-    ...ownedSkillFiles.filter(path => path.endsWith("/SKILL.md") && path !== ".agents/skills/SKILL.md").map(path => path.slice(0, -9))])];
   let git: ProjectGitCapture | undefined;
   if (gitEntry || baseline.project.git) {
     if (gitEntry?.type !== "directory" || !options.git) throw new ProjectCaptureRefusal("prerequisite", "Git project capture requires a complete safe isolated Git metadata capability.");
-    git = await options.git(work, { inventory: select => inventory(work, options.exclude, cap, signal, select), retain: retainedSkills, exclude: options.exclude, limits: cap, ...(signal ? { signal } : {}), ...(options.secretValues ? { secretValues: options.secretValues } : {}) });
+    git = await options.git(work, { inventory: select => inventory(work, options.exclude, cap, signal, select), exclude: options.exclude, limits: cap, ...(signal ? { signal } : {}), ...(options.secretValues ? { secretValues: options.secretValues } : {}) });
     for (const path of git.files) portable(path);
     if (git.bundle.length > cap.gitBytes) throw new ProjectCaptureRefusal("limit", "Git history exceeds the project checkpoint limit.");
   }
   const before = git?.inventory ?? await inventory(work, options.exclude, cap, signal);
-  const selected = (entry: InventoryEntry): boolean => entry.path !== ".git" && (!git || entry.path === "" || git.files.some(path => entry.path === path || entry.type === "directory" && contains(entry.path, path))
-    || retainedSkills.some(path => contains(path, entry.path) || entry.type === "directory" && contains(entry.path, path)));
+  // The run's .agents/ is never taken: the run's tools and its computer can write there, and a later run's harness loads
+  // its skills. The baseline's own .agents/ entries are kept as they are (below), so an owner's skill edit
+  // (skill-edits.ts) is the one way they change.
+  const selected = (entry: InventoryEntry): boolean => entry.path !== ".git" && !underAgents(entry.path)
+    && (!git || entry.path === "" || git.files.some(path => entry.path === path || entry.type === "directory" && contains(entry.path, path)));
   const entries = baseline.entries.filter(entry => entry.role === "instruction").map(entry => ({ ...entry }));
   const blobs: Record<string, string> = Object.create(null), observed = new Map<string, string>(); let expanded = 0;
   const keep = (bytes: Uint8Array): string => { const sha = hash(bytes); blobs[sha] = Buffer.from(bytes).toString("base64"); return sha; };
@@ -171,7 +168,16 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     }
     entries.push(target);
   }
-  for (const skill of baseline.skills) if (!entries.some(entry => entry.path === `${skill.path}/SKILL.md` && entry.type === "file")) throw new ProjectCaptureRefusal("incomplete", "A required authored skill is missing from the current project.");
+  // The baseline's .agents/ entries (its skills and any owned file there), each with the bytes the seed laid: a skill
+  // rewrite's destination where the source was rewritten at the move, whose receipt this checkpoint does not keep.
+  for (const entry of baseline.entries) {
+    const path = sourcePath(baseline, entry);
+    if (path === undefined || !underAgents(path)) continue;
+    const transform = baseline.transforms?.find(item => item.path === entry.path);
+    const kept: SourceSnapshotEntry = transform ? { ...entry, sha256: transform.destination_sha256, bytes: transform.destination_bytes } : { ...entry };
+    if (kept.sha256) { blobs[kept.sha256] = baseline.blobs[kept.sha256]!; expanded += kept.bytes; }
+    entries.push(kept);
+  }
   if (!git && !same(before, await recheckCapture(() => inventory(work, options.exclude, cap, signal)))) throw new SnapshotError("conflict", "Project metadata changed during checkpoint capture.");
   // Backend mount inode/timestamp identities can change between execs. Verify actual bytes instead of treating a
   // fresh mount's inode as a source mutation, or trusting unchanged sizes as proof of unchanged content.
@@ -180,7 +186,9 @@ export async function captureProject(options: ProjectCaptureOptions): Promise<So
     if (body.length !== entry.bytes || hash(body) !== observed.get(entry.path)) throw new SnapshotError("conflict", "Project bytes changed during checkpoint capture.");
   }
   if (git?.verify) await recheckCapture(git.verify);
-  const project = git ? { git: { ...git.metadata, bundle: { sha256: keep(git.bundle), bytes: git.bundle.length } } } : { git: null };
+  // A tracked .agents/ path the run deleted is not deleted: the baseline's entry stands; the baseline's own stay.
+  const project = git ? { git: { ...git.metadata, deleted: [...git.metadata.deleted.filter(path => !underAgents(path)), ...(baseline.project.git?.deleted ?? []).filter(underAgents)].sort(),
+    bundle: { sha256: keep(git.bundle), bytes: git.bundle.length } } } : { git: null };
   // Project rewrites have already been applied before dispatch. Their original-source receipts remain in the
   // separately pinned source snapshot; replaying that transform over current managed bytes would be incorrect.
   // External instruction assets were never materialized, so retain their verifiable provenance while its exact

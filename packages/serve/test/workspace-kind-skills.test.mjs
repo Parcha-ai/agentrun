@@ -1,8 +1,8 @@
 // A run whose computer is a desktop or a phone gets that kind's skill (desktop-computer, phone-computer: how to look, act,
 // check and recover on it) in its .agents/skills/, laid at the claim with the agent's own skills through the run's
-// Workspace (layOwnSkills, the one writer). An agent skill of the same name is the agent's and stays as it is; a skill
-// already there (a learned one, an earlier claim's kind skill) is never removed or written over; another kind, or none,
-// gets no kind skill.
+// Workspace (layOwnSkills, the one writer). An agent skill of the same name is the agent's and stays as it is; at a later
+// claim the folder is made these exactly again (a skill the run added goes, a rewritten kind skill is written back);
+// another kind, or none, gets no kind skill.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,19 +32,57 @@ test("the kind skills are the repo's own SKILL.md files, by the names their fron
   for (const skill of Object.values(KIND_SKILLS)) assert.match(skill.text, new RegExp(`^---\\nname: ${skill.name}\\ndescription: `));
 });
 
+/** How a kind skill opens its part for a session whose tools have no codemode: Codex on a model it runs its own code mode for,
+ *  or a run whose codemode is set to deny. */
+const NO_CODEMODE = "**When your tools have no `codemode`**";
+
+test("a kind skill sends a session to computer_op only when its tools have no codemode: Codex on a model it runs its own code mode for, never Codex on another model", () => {
+  for (const skill of Object.values(KIND_SKILLS)) {
+    const parts = skill.text.split("\n\n");
+    const opParts = parts.filter((part) => /\bcomputer_op\b/.test(part));
+    assert.ok(opParts.length > 0, `${skill.name} names computer_op`);
+    for (const part of opParts) assert.ok(part.startsWith(NO_CODEMODE), `${skill.name}: computer_op is named only in the part for a session with no codemode: ${part.slice(0, 80)}`);
+    assert.doesNotMatch(skill.text, /On Codex\*\* there is no `codemode`/, `${skill.name} does not tell every Codex session it has no codemode`);
+    // Codex on a model whose scripts it does not run (the ChatGPT plan's default, say) is offered the host's codemode.
+    assert.match(skill.text.replace(/\s+/g, " "), /Codex on any other model has `codemode`/, `${skill.name} tells Codex on another model it has codemode`);
+  }
+});
+
+// A run whose codemode is set to deny has computer_op and the step tools listed (codemode-computer's test of it), and no
+// scripts at all but on Codex on a model it runs its own code mode for, whose exec no codemode setting turns off: the part
+// tells such a run to call computer_op as a tool, and gives Codex's exec its rules by name, never as the rules of every
+// session with no codemode.
+test("a kind skill's part for a session with no codemode tells a run whose codemode is set to deny to call computer_op as a tool, and gives Codex's exec rules to Codex alone", () => {
+  for (const skill of Object.values(KIND_SKILLS)) {
+    const part = (skill.text.split(NO_CODEMODE)[1]?.split("\n\n")[0] ?? "").replace(/\s+/g, " ");
+    assert.doesNotMatch(part, /^ \(Codex/, `${skill.name}: a session with no codemode is not Codex alone`);
+    assert.match(part, /A run whose `codemode` is set to deny, on any harness but Codex on a model it runs its own code mode for, has no scripts: call `computer_op` as a tool/, `${skill.name} tells a run whose codemode is set to deny to call computer_op`);
+    const codex = part.indexOf("Codex on a model it runs its own code mode for");
+    assert.ok(codex >= 0, `${skill.name} names Codex on a model it runs its own code mode for`);
+    for (const rule of ["exec", "top-level `return`", "`text(...)`"]) assert.ok(part.indexOf(rule) > codex, `${skill.name}: ${rule} is said of Codex, after the part names it`);
+  }
+});
+
+test("the API's description of a desktop's code surface hands the step tools to a run whose codemode is set to deny, and to Codex only on a model it runs its own code mode for", async () => {
+  const { openapiDocument } = await import("../dist/openapi.js");
+  const text = JSON.stringify(openapiDocument(() => undefined));
+  assert.doesNotMatch(text, /a harness with its own code mode, Codex, is still handed them/, "not every Codex run keeps the step tools");
+  assert.match(text, /a run whose `codemode` is set to deny, and a harness that runs its own code mode for the run's model \(Codex on such a model\), are still handed them/, "a run with codemode set to deny and Codex on a code-mode model keep them");
+});
+
 test("the kind skills teach the registry's computer tools by name and scripting through codemode's `computer`, with no other tool and no computer_script", () => {
   for (const skill of Object.values(KIND_SKILLS)) {
     const named = new Set(skill.text.match(/\b(?:computer|desktop|phone)_[a-z_]+\b/g));
     assert.deepEqual([...named].filter((name) => !COMPUTER_TOOLS.includes(name)), [], skill.name);
     for (const tool of ["computer_observe", "computer_act", "computer_screenshot"]) assert.ok(named.has(tool), `${skill.name} teaches ${tool}`);
     assert.ok(!named.has("computer_script"), `${skill.name} names no computer_script`);
-    // computer_op is how a script reaches the computer's other ops: codemode's `computer` calls it, and Codex, whose own
-    // code mode has no `computer`, calls it by name. The skill names it in its Codex part alone.
-    const codex = skill.text.split("**On Codex**")[1]?.split("\n\n")[0] ?? "";
+    // computer_op is how a script reaches the computer's other ops: codemode's `computer` calls it, and Codex's own code
+    // mode, which has no `computer`, calls it by name. The skill names it in that part alone.
+    const codex = skill.text.split(NO_CODEMODE)[1]?.split("\n\n")[0] ?? "";
     assert.match(codex, /\bcomputer_op\(\{op: "apps\.open"/, `${skill.name} tells Codex how to reach the apps`);
     // Live (11-15): a model wrote a top-level `return` in 5 of 9 Codex scripts, a SyntaxError that ran nothing; told this, it did not.
     assert.match(codex.replace(/\s+/g, " "), /has no top-level `return`.*a script's output goes through `text\(\.\.\.\)`/, `${skill.name} tells Codex a script's output goes through text()`);
-    assert.equal(skill.text.replace(codex, "").match(/\bcomputer_op\b/g), null, `${skill.name} names computer_op only for Codex`);
+    assert.equal(skill.text.replace(codex, "").match(/\bcomputer_op\b/g), null, `${skill.name} names computer_op only for a session with no codemode`);
     assert.match(skill.text, /\bcodemode\b/, `${skill.name} teaches codemode`);
     assert.equal((skill.text.match(/```(?:js|javascript)\n/g) ?? []).length, 1, `${skill.name} has one short script example`);
     assert.match(skill.text, /observe again before you act/, `${skill.name} says what the hand-back's refusal says`);
@@ -96,17 +134,17 @@ test("an agent skill of the kind skill's name is the agent's: it stays, and the 
   assert.equal(readFileSync(join(work, ".agents", "skills", "phone-computer", "SKILL.md"), "utf8"), "# Our own phone notes\n");
 });
 
-test("at a later claim, a learned skill survives and the kind's folder already there is left as it is", async () => {
+test("at a later claim, a skill folder the run added goes and the kind's skill the run rewrote is the kind's again", async () => {
   const work = scratch();
   const ws = localWorkspace(work);
   await layOwnSkills(ws, { "cite/SKILL.md": "# Cite\n" }, { computer: "desktop" });
-  mkdirSync(join(work, ".agents", "skills", "learned-one"), { recursive: true });
-  writeFileSync(join(work, ".agents", "skills", "learned-one", "SKILL.md"), "# Learned\n");
+  const kind = readFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "utf8");
+  mkdirSync(join(work, ".agents", "skills", "added-by-the-run"), { recursive: true });
+  writeFileSync(join(work, ".agents", "skills", "added-by-the-run", "SKILL.md"), "# Added\n");
   writeFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "# Desktop, as the run left it\n");
   await layOwnSkills(ws, { "cite/SKILL.md": "# Cite\n" }, { computer: "desktop" });
-  assert.deepEqual(skillsIn(work), ["cite", "desktop-computer", "learned-one"]);
-  assert.equal(readFileSync(join(work, ".agents", "skills", "learned-one", "SKILL.md"), "utf8"), "# Learned\n", "the learned skill survives the claim");
-  assert.equal(readFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "utf8"), "# Desktop, as the run left it\n", "not written over");
+  assert.deepEqual(skillsIn(work), ["cite", "desktop-computer"], "the run's added skill is gone");
+  assert.equal(readFileSync(join(work, ".agents", "skills", "desktop-computer", "SKILL.md"), "utf8"), kind, "the kind's text, written back");
 });
 
 test("any other computer, or none, gets no kind skill", async () => {

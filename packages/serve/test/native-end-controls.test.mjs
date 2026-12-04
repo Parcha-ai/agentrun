@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { serve, follow } from './support.mjs';
+import { serve, follow, SELF_HOST_FACTS } from './support.mjs';
 import { nativeFixture } from './native-fixtures/setup.mjs';
 import { openSqliteStore } from '../dist/store/index.js';
 import { createDispatchLoop } from '../dist/runner/dispatch.js';
@@ -69,7 +69,7 @@ for (const cancel of [false, true]) {
     const dispatch = createDispatchLoop({
       launchOf: runId => store.runs.launch(runId),
       resolve: (_harness, launch) => deps => {
-        const native = createNativeLoop(launch, { store, data, sealKey: Buffer.alloc(32) })({
+        const native = createNativeLoop(launch, { store, data, sealKey: Buffer.alloc(32), serverFacts: SELF_HOST_FACTS })({
           ...deps,
           journal: claim => {
             const journal = deps.journal(claim);
@@ -136,7 +136,7 @@ for (const mode of ['reject', 'stall', 'stall-stop']) {
     const dispatch = createDispatchLoop({
       launchOf: runId => store.runs.launch(runId),
       resolve: (_harness, launch) => deps => {
-        const native = createNativeLoop(launch, { store, data, sealKey: Buffer.alloc(32), endPatchTimer: clock })({
+        const native = createNativeLoop(launch, { store, data, sealKey: Buffer.alloc(32), endPatchTimer: clock, serverFacts: SELF_HOST_FACTS })({
           ...deps,
           journal: claim => {
             const journal = deps.journal(claim);

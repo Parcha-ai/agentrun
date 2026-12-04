@@ -3,7 +3,10 @@
 // Statements are the shared code's, with `?` parameters, numbered here. Postgres has many writers, so unlike SQLite's one
 // queue, calls run side by side; what must not interleave locks (postgres/dialect.ts), and a fenced statement that changes
 // no row rolls its transaction back with the typed error, as SQLite's worker does. A server's connection also holds the
-// store's owner lock (one server per schema): a session advisory lock on a client of its own, held until close.
+// store's owner lock (one server per schema): a session advisory lock on a client of its own, held until close. Beside its
+// pool it keeps two connections of their own, each a pool of one: the lease connection (a claim's renew) and the readiness
+// connection (the reads GET /v2/health makes: PgConnection.readiness), so work holding every client of the pool holds up
+// neither.
 import pg from "pg";
 import { type RunnableDeadline, runnableDeadline } from "../deadline.js";
 import { cleanText } from "../dialect.js";
@@ -315,6 +318,10 @@ function typed(error: unknown, deadlineMs?: number): Error {
   if (code === "55P03" || code === "40P01" || code === "40001") return new StoreBusy(`the store stayed locked past its busy wait: ${message}`);
   // 57014: a statement cancelled by the transaction's statement_timeout, its deadline.
   if (code === "57014" && deadlineMs !== undefined) return new StoreDeadline(deadlineMs);
+  // 25P03: the database ended the session, idle in its transaction past the deadline and its slack (sessionEnded). pg
+  // hands its FATAL to the statement in flight when one was sent before the client heard it: judged here, on the raw
+  // error, since the wrapped one below keeps the code only on its cause and sessionEnded would not see it (GREP-3K2).
+  if (code === "25P03" && deadlineMs !== undefined) return new StoreDeadline(deadlineMs);
   return new Error(`the store's Postgres: ${message}`, { cause: error });
 }
 
@@ -341,6 +348,8 @@ export class PgConnection implements StoreConnection {
   readonly #pool: pg.Pool;
   /** One connection kept for renewing claims (TransactionOptions.lease). */
   readonly #leasePool: pg.Pool;
+  /** One connection kept for the server's readiness reads (readiness). */
+  readonly #readyPool: pg.Pool;
   /** The owner lock's session (a server's), replaced when it is taken back after its connection was lost. */
   #owner: OwnerSession | undefined;
   /** What taking the owner lock back needs. */
@@ -375,11 +384,12 @@ export class PgConnection implements StoreConnection {
     return columns;
   };
 
-  private constructor(pool: pg.Pool, owner: OwnerSession | undefined, schema: string, busyTimeoutMs: number, where: string, testClock: boolean, connectMs: number, poolWait: { readonly ms: number; readonly size: number }, leasePool: pg.Pool, ownerConfig: OwnerConfig | undefined) {
+  private constructor(pool: pg.Pool, owner: OwnerSession | undefined, schema: string, busyTimeoutMs: number, where: string, testClock: boolean, connectMs: number, poolWait: { readonly ms: number; readonly size: number }, leasePool: pg.Pool, readyPool: pg.Pool, ownerConfig: OwnerConfig | undefined) {
     this.#connectMs = connectMs;
     this.#poolWait = poolWait;
     this.#pool = pool;
     this.#leasePool = leasePool;
+    this.#readyPool = readyPool;
     this.#owner = owner;
     this.#ownerConfig = ownerConfig;
     this.schema = schema;
@@ -505,14 +515,18 @@ export class PgConnection implements StoreConnection {
     // Kept, never idled out (idleTimeoutMillis 0; pg-pool's default lets an idle client go after 10 s), so a renew does
     // not open a fresh connection, and meet a database out of connections, every interval.
     const leasePool = new pg.Pool({ ...config, max: 1, application_name: `agentrun-store-lease:${schema}`, idleTimeoutMillis: 0 });
+    // The readiness connection: one more, for the server's readiness reads only (readiness), so requests holding every
+    // client of the pool never make GET /v2/health read as failing. Opened at the first such read (a runner's store makes
+    // none), kept as the lease's is, and a wait for it bounded by the connect's bound, never a busy pool's longer one.
+    const readyPool = new pg.Pool({ ...config, max: 1, application_name: `agentrun-store-ready:${schema}`, idleTimeoutMillis: 0, connectionTimeoutMillis: connectMs });
     // A client's error (its backend ended, the server went away) is never an unhandled event: an idle client's reaches
     // the pool ('error', below; the pool drops it), and a checked-out one's, which pg-pool does not listen for, its own
     // listener here. The call using it still fails, through its query's rejection.
-    for (const each of [pool, leasePool]) {
+    for (const each of [pool, leasePool, readyPool]) {
       each.on("error", () => undefined);
       each.on("connect", (fresh) => fresh.on("error", () => undefined));
     }
-    return new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck } : undefined);
+    return new PgConnection(pool, lock, schema, busyTimeoutMs, where, testClock, connectMs, { ms: poolWait, size: poolSize }, leasePool, readyPool, lock ? { url, waitMs, onLost: onOwnerLost, check: ownerCheck } : undefined);
   }
 
   /** `work`, counted in flight, refused after close. A connection it never got in time is StoreDeadline, naming the
@@ -534,11 +548,11 @@ export class PgConnection implements StoreConnection {
   /** One statement on its own (autocommit) on a client of the pool, bounded past both a transaction's deadline and the
    *  busy wait (lock_timeout), so a statement waiting on a lock gets the database's StoreBusy first: unanswered past it,
    *  its client is let go (destroyed) and the call is Unanswered. */
-  #single(statement: Statement): Promise<StatementResult> {
+  #single(statement: Statement, pool: pg.Pool = this.#pool): Promise<StatementResult> {
     return this.#call(async () => {
       let client: pg.PoolClient;
       try {
-        client = await this.#pool.connect();
+        client = await pool.connect();
       } catch (error) {
         throw typed(error);
       }
@@ -750,6 +764,24 @@ export class PgConnection implements StoreConnection {
     });
   }
 
+  /** This store's readiness reads (the server's GET /v2/health: an agent's row, the runners' rows), each one statement on
+   *  its own on the readiness connection, never waiting for a client of the pool: the pool may be full of requests that
+   *  hold their clients while the server is busy, and the server is still ready. Reads only: a write is refused. Refused
+   *  after close, and while the owner lock is not held, as every call is. */
+  get readiness(): StoreConnection {
+    const readsOnly = () => Promise.reject(new TypeError("the store's readiness connection takes reads alone"));
+    return {
+      dialect: this.dialect,
+      where: this.where,
+      get: async <T extends object>(sql: string, ...params: SqliteValue[]) => (await this.#single({ sql, params }, this.#readyPool)).rows[0] as T | undefined,
+      all: async <T extends object>(sql: string, ...params: SqliteValue[]) => (await this.#single({ sql, params }, this.#readyPool)).rows as T[],
+      write: readsOnly,
+      transaction: readsOnly,
+      // This connection's close ends it.
+      close: async () => undefined,
+    };
+  }
+
   /** The database's clock (ms): the runner compares its own with it at its start. */
   async clock(): Promise<number> {
     return Number((await this.get<{ now: string | number }>("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now"))!.now);
@@ -785,6 +817,7 @@ export class PgConnection implements StoreConnection {
     await Promise.allSettled([...this.#inFlight]);
     await this.#pool.end().catch(() => undefined);
     await this.#leasePool.end().catch(() => undefined);
+    await this.#readyPool.end().catch(() => undefined);
     await this.#owner?.client.end().catch(() => undefined);
   }
 }

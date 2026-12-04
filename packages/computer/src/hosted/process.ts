@@ -299,13 +299,16 @@ export function rootOf(host: MachineHost, id: string, name: string): ArchilRoot 
 	};
 }
 
-/** A connection the bridge opened, with why it could not be: notListening when no daemon listens yet (try again). */
-export type Opened = Result<ComputerConnection> & { notListening?: true };
+/**
+ * A connection the bridge opened, with why it could not be: notListening when no daemon listens yet (try again). ended,
+ * on a bridge's connection, settles when the bridge's stream ends, for any reason (its close, or the vendor's end).
+ */
+export type Opened = Result<ComputerConnection> & { notListening?: true; ended?: Promise<void> };
 
 /**
  * One connection to the daemon over a process the stdio command runs: its stdout is what the client reads, writes go to
  * its stdin in order, and close kills it. Hello is asked within helloMs; a bridge that ended before hello, with no
- * daemon to reach, is notListening.
+ * daemon to reach, is notListening. ended settles once its stdout has ended or failed.
  */
 export async function openBridge(
 	host: MachineHost,
@@ -323,7 +326,7 @@ export async function openBridge(
 	const proc = started.value;
 	const readable = new PassThrough();
 	let stderr = "";
-	void (async () => {
+	const ended = (async () => {
 		try {
 			for await (const chunk of proc.stdout) if (!readable.destroyed) readable.write(Buffer.from(chunk));
 		} catch {
@@ -363,5 +366,5 @@ export async function openBridge(
 		await pause(20);
 		return { ...fail("vendor", `cannot reach the daemon in ${name}: ${stderr.trim() || hello.error.message}`), notListening: true };
 	}
-	return ok({ client, hello: hello.value as HelloResult, close });
+	return { ...ok({ client, hello: hello.value as HelloResult, close }), ended };
 }

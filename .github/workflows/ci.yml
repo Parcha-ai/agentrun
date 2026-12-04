@@ -38,7 +38,7 @@ jobs:
     name: build (${{ matrix.node }})
     # On Blacksmith for a merge-queue candidate and for a pull request from a branch of this repository, as the test
     # shards that wait for it. A fork's pull request, and main, run on GitHub's runners: a fork's code is not the
-    # project's, and it gets neither the paid runners nor the caches they keep between runs. The other five jobs on
+    # project's, and it gets neither the paid runners nor the caches they keep between runs. The other jobs on
     # this runner alias the value (`*own-runner`), so it is written once.
     runs-on: &own-runner ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 15
@@ -77,6 +77,65 @@ jobs:
           # A re-run of this job replaces its output instead of failing on the name.
           overwrite: true
 
+  plan:
+    # Whether the change is release-only (scripts/release-only.mjs): a release's version moves and changelog folds and
+    # nothing else, as a release's version-sync pull request is. Such a change moves no code, so the jobs that test code
+    # are left out: the any pool's shards (excluded from the test job's matrix), the store's suite on Postgres, the console
+    # and the import scanner's rebuild. build, the checks, packages and source shards, the lean shards and the lean job
+    # still run. A skipped job never counts as passing by itself: verify classifies the same diff again in its own job
+    # before it accounts for one. The diff is a pull request's merge commit's from its first parent, or a merge-queue
+    # group's from its base; on main nothing is left out. Reading every file takes the yaml package (the lockfile), so the
+    # install runs only when every changed path is one a release changes.
+    name: plan
+    # The build job's runner, which starts sooner and keeps pnpm's store between runs.
+    runs-on: *own-runner
+    timeout-minutes: 10
+    outputs:
+      release_only: ${{ steps.classify.outputs.release_only == 'true' && 'true' || 'false' }}
+      test_exclude: ${{ steps.classify.outputs.test_exclude || '[]' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          fetch-depth: 2
+      - name: The base the change is read from
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        id: base
+        env:
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ -n "$GROUP_BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$GROUP_BASE"
+            echo "sha=$GROUP_BASE" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.base.outputs.sha
+        with:
+          node-version: '24.22.3'
+      - name: Is every changed path one a release changes?
+        if: steps.base.outputs.sha
+        id: paths
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: node scripts/release-only.mjs --base "$BASE" --paths
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.paths.outputs.candidate == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.candidate == 'true'
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - if: steps.paths.outputs.candidate == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Is the change release-only, file by file?
+        if: steps.paths.outputs.candidate == 'true'
+        id: classify
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: node scripts/release-only.mjs --base "$BASE"
+
   test:
     # The checks and suites `verify` gates, in jobs that run at once on the build job's output. `checks` keeps the
     # generated-file and type checks and the version-specific steps; `packages` and `source` are the two package
@@ -89,23 +148,25 @@ jobs:
     # (scripts/ci-affected.mjs), or every test when it changes a shared root such as scripts/ or this file; the merge queue
     # and main run every test, so a test that selection misses fails there.
     name: test (${{ matrix.node }}, ${{ matrix.shard }})
-    needs: [build]
+    needs: [build, plan]
     # The build job's runner (a shard takes about half as long on Blacksmith as on GitHub's).
     runs-on: *own-runner
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # Every shard of the any pool when the plan finds the change release-only, else none; verify accounts for them.
+        exclude: ${{ fromJSON(needs.plan.outputs.test_exclude) }}
         # One Node: the supported floor (engines, .nvmrc) is the current pin, 24.22.3, the November 2026 security
         # release. An older 24 is not supported, so no leg tests one.
         node: ['24.22.3']
-        shard: [checks, packages, source, any-1, any-2, any-3, any-4, any-5, any-6, any-7, any-8, any-9, any-10, any-11, any-12, any-13, any-14]
+        shard: [checks, packages, source, any-1, any-2, any-3, any-4, any-5, any-6, any-7, any-8, any-9, any-10, any-11, any-12, any-13, any-14, any-15, any-16, any-17, any-18, any-19, any-20]
     steps: &test-steps
       - uses: actions/checkout@v4
         with:
           # A pull request's any shards also fetch the merge commit's parents: the first is the base its changes are
-          # read from.
-          fetch-depth: ${{ matrix.shard == 'checks' && '0' || (github.event_name == 'pull_request' && startsWith(matrix.shard, 'any-')) && '2' || '1' }}
+          # read from. So does the packages shard of a pull request or merge-queue candidate (its audit mode).
+          fetch-depth: ${{ matrix.shard == 'checks' && '0' || ((github.event_name == 'pull_request' && startsWith(matrix.shard, 'any-')) || (github.event_name != 'push' && matrix.shard == 'packages')) && '2' || '1' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
@@ -165,8 +226,43 @@ jobs:
       # TypeScript 5.4.5, the consumers' TypeScript floor.
       - if: matrix.shard == 'checks'
         run: node scripts/check-typescript-floor.mjs
+      # A release cut (scripts/release-cut.mjs) of the main commits beta.80 and beta.81 were released from gives their release
+      # commits' trees, byte for byte. It reads the release history, which only this shard's checkout has: the other shards
+      # skip the test, and here a missing history fails it.
+      - name: A cut of beta.80's and beta.81's main commits is their release trees
+        if: matrix.shard == 'checks'
+        env:
+          AGENTRUN_RELEASE_GOLDEN_REQUIRED: '1'
+        run: node --test --test-name-pattern="release commit, tree" scripts/release-cut.test.mjs
+      # The Codex pins for every platform, not only this runner's: each platform package fetched from the registry at its
+      # pinned integrity, and its binary and code-mode host hashed against the pins. The adapter checks both at every Codex
+      # start, so a wrong pin refuses every Codex start on its platform. Run when a change reaches the pins or the check;
+      # the release runs it on every tag.
+      - name: Does this change reach the Codex pins?
+        if: matrix.shard == 'checks'
+        id: codex-pins
+        uses: ./.github/actions/changed-paths
+        with:
+          paths: packages/run-adapters-codex/src/versions.ts packages/run-adapters-codex/src/binary.ts scripts/check-codex-pins.mjs scripts/check-codex-pins.test.mjs scripts/is-main.mjs
+          what: Codex pin
+      - name: The Codex pins are the published packages' builds, on every platform
+        if: matrix.shard == 'checks' && steps.codex-pins.outputs.run == 'true'
+        run: node scripts/check-codex-pins.mjs
       # verify-packages --console then checks the packed server carries the console, its files scanned like every packed file.
+      # The audit blocks only a change to the dependencies: a pull request or merge-queue candidate whose merge commit
+      # changes a package.json, pnpm-lock.yaml or pnpm-workspace.yaml against its first parent (the base). Everything else,
+      # and main, runs it report only: an advisory published today is not the change's to fix, and the nightly release
+      # audit files it in its issue.
       - if: matrix.shard == 'packages'
+        id: audit-mode
+        run: |
+          mode=report
+          if [ "$GITHUB_EVENT_NAME" != push ] && git diff --name-only HEAD^1 HEAD | grep -qE '(^|/)package\.json$|^pnpm-lock\.yaml$|^pnpm-workspace\.yaml$'; then mode=block; fi
+          echo "The dependency audit: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - if: matrix.shard == 'packages'
+        env:
+          AGENTRUN_AUDIT: ${{ steps.audit-mode.outputs.mode }}
         run: node scripts/verify-packages.mjs --console
       - if: matrix.shard == 'source'
         run: pnpm run verify:source
@@ -217,7 +313,7 @@ jobs:
     # job, never one matrix instance, so the lean job, which reads only these shards' captures, would otherwise wait
     # for every shard of `test`. verify needs this job as it needs `test`.
     name: test (${{ matrix.node }}, ${{ matrix.shard }})
-    needs: [build]
+    needs: [build, plan]
     runs-on: *own-runner
     timeout-minutes: 30
     strategy:
@@ -234,6 +330,9 @@ jobs:
     # how long a job's tests take, so a fifth job would not shorten them. The count here and in the step below must
     # agree (scripts/ci-plan.test.mjs).
     name: serve store on Postgres (${{ matrix.shard }}/4)
+    # Left out of a release-only change (the plan job).
+    needs: [plan]
+    if: needs.plan.outputs.release_only != 'true'
     # The build job's runner, so the required path is not set by a GitHub-hosted leg.
     runs-on: *own-runner
     timeout-minutes: 30
@@ -300,6 +399,8 @@ jobs:
     # apps/console, the server's console: a private app with its own lockfile (React, Vite, Storybook), outside the
     # workspaces. Its typecheck, tests, build and Storybook build run here; verify needs it like the test shards.
     name: console
+    needs: [plan]
+    if: needs.plan.outputs.release_only != 'true'
     # The build job's runner, so the required path is not set by a GitHub-hosted leg.
     runs-on: *own-runner
     timeout-minutes: 15
@@ -363,6 +464,8 @@ jobs:
     # of difference fails: the module shipped is the one its source builds. The build job's runner, as every job verify
     # needs (rustup is on both).
     name: import-wasm
+    needs: [plan]
+    if: needs.plan.outputs.release_only != 'true'
     runs-on: *own-runner
     timeout-minutes: 10
     steps:
@@ -382,21 +485,64 @@ jobs:
     # console passed. It reads `needs`, not the jobs API, so an API error cannot fail a required check.
     # `needs.test.result` is the result of every matrix instance of `test`, `needs.test-lean.result` of every lean
     # shard and `needs.serve-postgres.result` of every Postgres share, so a red one fails this job. import-wasm is the
-    # import package's scanner rebuilt from its source, byte for byte.
+    # import package's scanner rebuilt from its source, byte for byte. A skipped job fails it, and so does a test matrix
+    # the plan cut, unless the plan found the change release-only: then this job checks the change out, classifies it
+    # again (scripts/release-only.mjs --verify) and passes only when its own classification agrees, the plan cut the any
+    # pool's shards and nothing more, the plan, test and lean shards passed, and each job left out was skipped or passed.
     name: verify
-    needs: [test, test-lean, serve-postgres, console, import-wasm]
+    needs: [plan, test, test-lean, serve-postgres, console, import-wasm]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Every test shard, the store's suite on Postgres, the console and the import scanner's rebuild passed
+        if: needs.plan.outputs.release_only != 'true'
         env:
+          PLAN: ${{ needs.plan.result }}
+          EXCLUDE: ${{ needs.plan.outputs.test_exclude }}
           RESULT: ${{ needs.test.result }}
           LEAN_SHARDS: ${{ needs.test-lean.result }}
           POSTGRES: ${{ needs.serve-postgres.result }}
           CONSOLE: ${{ needs.console.result }}
           IMPORT_WASM: ${{ needs.import-wasm.result }}
-        run: test "$RESULT" = success && test "$LEAN_SHARDS" = success && test "$POSTGRES" = success && test "$CONSOLE" = success && test "$IMPORT_WASM" = success
+        run: test "$PLAN" = success && test "$EXCLUDE" = '[]' && test "$RESULT" = success && test "$LEAN_SHARDS" = success && test "$POSTGRES" = success && test "$CONSOLE" = success && test "$IMPORT_WASM" = success
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.release_only == 'true'
+        with:
+          fetch-depth: 2
+      - name: The base the change is read from, as the plan read it
+        if: needs.plan.outputs.release_only == 'true'
+        id: base
+        env:
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ -n "$GROUP_BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$GROUP_BASE"
+            echo "sha=$GROUP_BASE" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: needs.plan.outputs.release_only == 'true'
+      - uses: actions/setup-node@v4
+        if: needs.plan.outputs.release_only == 'true'
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - if: needs.plan.outputs.release_only == 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Release-only by this job's own classification, and every job left running passed
+        if: needs.plan.outputs.release_only == 'true'
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          PLAN: ${{ needs.plan.result }}
+          EXCLUDE: ${{ needs.plan.outputs.test_exclude }}
+          RESULT: ${{ needs.test.result }}
+          LEAN_SHARDS: ${{ needs.test-lean.result }}
+          POSTGRES: ${{ needs.serve-postgres.result }}
+          CONSOLE: ${{ needs.console.result }}
+          IMPORT_WASM: ${{ needs.import-wasm.result }}
+        run: node scripts/release-only.mjs --base "$BASE" --verify
 
   computer-docker:
     # @parcha/agentrun-computer on real Docker: the daemon's vet and Go tests, then the live demo of a command run in a
@@ -460,10 +606,16 @@ jobs:
           AGENTRUN_IMAGE: agentrun-walk:ci
 
   runas:
-    # The run helper's own Go tests (packages/serve/runas), the unprivileged ones and, as root, the privileged ones, on
-    # real files. A job of its own beside image-custody, which they used to run before its image build: they need Go and
-    # sudo, not the image. It runs when image-custody does (.github/actions/changed-paths).
-    runs-on: ubuntu-latest
+    # The run helper's and the script jail's own Go tests (packages/serve/runas and its jail/), the unprivileged ones and,
+    # as root, the privileged ones, on real files. A job of its own beside image-custody, which they used to run before
+    # its image build: they need Go and sudo, not the image. On an x64 and an arm64 runner: the jail's seccomp filter has a
+    # table per architecture, and Node runs WebAssembly in the jail on each. It runs when image-custody does
+    # (.github/actions/changed-paths).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -481,6 +633,11 @@ jobs:
         with:
           go-version-file: packages/serve/runas/go.mod
           cache: false
+      # The Node the image runs: the jail's test runs it under every layer, WebAssembly and all.
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: '24.22.3'
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
@@ -524,6 +681,13 @@ jobs:
         id: image
         if: steps.paths.outputs.run == 'true'
         run: docker build -f packages/serve/docker/Dockerfile -t agentrun-custody:ci .
+      # The script jail in the image as built, as the server's user, under no_new_privs and Docker's default seccomp
+      # profile: every layer holds and every reach of its probe is blocked, aimed at a process of the same uid.
+      - name: The script jail holds in the image
+        if: steps.paths.outputs.run == 'true'
+        run: >-
+          docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci
+          -c 'sleep 600 & exec /usr/local/bin/agentrun-jail probe --victim $!'
       - name: Postgres for the two-process shape
         if: steps.paths.outputs.run == 'true'
         run: docker pull postgres:17-alpine

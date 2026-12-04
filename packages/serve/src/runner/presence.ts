@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError } from "../errors.js";
 import { RUNNER_STALE_MS, type RunnerRow, type Runners } from "../store/store.js";
+import { serveFile } from "../serve-file.js";
 
 /** How often a runner says again that it is there. */
 export const PRESENCE_RENEW_MS = 10_000;
@@ -31,7 +32,7 @@ export async function liveRelays(runners: Pick<Runners, "live">): Promise<RelayR
 
 /** This build's version (the serve package's), which every runner says on its row (runners.version) for the server's
  *  capacity read (GET /v2/capacity). */
-export const RUNNER_VERSION: string = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+export const RUNNER_VERSION: string = (JSON.parse(readFileSync(serveFile("package.json"), "utf8")) as { version: string }).version;
 
 /** Where a runner's relay takes the dials the server relays to it (dial-relay.ts). */
 export interface RelayAt {

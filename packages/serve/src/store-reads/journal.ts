@@ -3,9 +3,10 @@
 // its own database file ("SELECT record FROM entries ORDER BY id") and fed the same pure renderer; these read the one store instead.
 // The renderer and the hearing keep their words; only where the entries come from changes.
 import { createHash } from "node:crypto";
+import { inspect } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOf, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -22,6 +23,7 @@ import type { RunRow, Store } from "../store/store.js";
 import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
+import { ByteLru } from "../byte-lru.js";
 
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
  *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. */
@@ -237,13 +239,14 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
   // as a CLI's calls do. A grade's feedback round's words read as the reviewer's message (withFeedback), marked as no
   // message of the job's (feedbackMarked).
-  const render = (catalog?: ReadonlyMap<string, string>) => feedbackMarked(timelineOf(withPaidCosts(withFeedback(piShaped(entries))), catalog ? { ...read, catalog } : read), entries);
-  const first = render();
+  timelineRenders.seen?.(runId);
+  const render = async (catalog?: ReadonlyMap<string, string>) => feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(entries))), catalog ? { ...read, catalog } : read), entries);
+  const first = await render();
   const catalog = await runCatalog(store, runId, first);
   // An MCP tool whose `mcp__<server>__<tool>` is too long is called by its hashed wire name, which reads as no tool's own:
   // the run's rows are rendered again with those names' catalog names, so each is labelled by its own.
   const hashed = hashedMcp(catalog?.values() ?? []);
-  const rendered = hashed.size ? render(hashed) : first;
+  const rendered = hashed.size ? await render(hashed) : first;
   const priced = booked ? bookedUsage(rendered, entries, options) : withFreeUsage(rendered, entries, options);
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
@@ -443,9 +446,10 @@ export const wholeAnswerFor = (values: readonly string[]): WholeAnswer => ({
 
 /** What each store's readers last served of a cut answer row, by run, row and held value set: a console polls a run's
  *  view and its Timeline, and an answer a run was made to write can be large (main's runs.ts servedOnce). A row is an
- *  entry's, whose words never change. Kept by store, the newest ANSWERS_KEPT of each. */
-const answersServed = new WeakMap<Store, Map<string, string>>();
-const ANSWERS_KEPT = 32;
+ *  entry's, whose words never change. Kept by store, bounded in bytes (answerBudget), the least recently used first:
+ *  every reader of a store reads its runs in turn, so a bound by count would drop each run's answer before it came
+ *  round again once more runs were read than it counted. */
+const answersServed = new WeakMap<Store, ByteLru<string>>();
 
 /** How many times the readers of each store were told to forget a run's text (forgetServedAnswers). A read takes it
  *  before it reads anything (servedSince) and keeps what it made only while it is the same, so a read begun before a
@@ -480,19 +484,42 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
  *  whole text (a tool output of megabytes, and any held value in it past the cut's window) alive with it.
  *
  *  Bounded in bytes, per store: each kept text costs CUT_ENTRY plus 2 bytes per UTF-16 unit of its slot and of what was
- *  made of it, and once a store's texts cost more than CUT_BYTES the least recently used go first (the run and value set
- *  read or written longest ago, its text read or written longest ago first). A text that alone costs more than CUT_BYTES is not kept. At most CUT_SETS run
- *  and value set pairs a store. So the worst case is CUT_BYTES (32 MiB) of kept cuts per open store, whatever a run
+ *  made of it, each kept run and value set its own entry (setCost), and once a store's texts cost more than their bound (cutBudget) the least recently used go first (the run and value set
+ *  read or written longest ago, its text read or written longest ago first). A text that alone costs more than the bound is
+ *  not kept. Bounded by bytes alone, never by a count of runs: every reader of a store (a request, the run lister, a
+ *  webhook follower) reads its runs in turn, and a bound of n runs would drop each run's cuts before it came round again
+ *  once more than n were read, so every read would cut every text again. So the worst case is the bound
+ *  (AGENTRUN_CUT_CACHE_MB, CUT_CACHE_MIB by default) of kept cuts per open store (a server opens one), whatever a run
  *  wrote: a made text is at most redacted's head (SHOWN plus 6 times the longest held value, and 16), most rows far
  *  less, and a run of 60 web searches keeps about 280 KB. */
 type CutsOf = { readonly sets: Map<string, { readonly texts: Map<string, string | boolean>; bytes: number }>; bytes: number };
 const cutsKept = new WeakMap<Store, CutsOf>();
-const CUT_SETS = 16;
-const CUT_BYTES = 32 * 1024 * 1024;
-/** The bound in force (CUT_BYTES): a test sets a smaller one to see the oldest go. */
-export const cutBudget = { bytes: CUT_BYTES };
+/** The cut memo's bound when AGENTRUN_CUT_CACHE_MB does not say, in MiB: a run of 60 web searches of five results each
+ *  keeps about 300 KiB (scripts/cut-memo-bench.mjs), so 128 MiB keeps about 440 such runs, read in turn, each cut once. */
+export const CUT_CACHE_MIB = 128;
+/** The most AGENTRUN_CUT_CACHE_MB sets, in MiB: a larger value reads as this. */
+export const MAX_CUT_CACHE_MIB = 4096;
+/** The cut memo's bound in bytes from `env`: AGENTRUN_CUT_CACHE_MB in MiB (a fraction allowed), clamped to 0 (keep
+ *  nothing) through MAX_CUT_CACHE_MIB; unset, empty or not a number, CUT_CACHE_MIB. */
+export function cutCacheBytesOf(env: NodeJS.ProcessEnv): number {
+  const said = env.AGENTRUN_CUT_CACHE_MB?.trim();
+  const mib = said ? Number(said) : Number.NaN;
+  const clamped = Number.isNaN(mib) ? CUT_CACHE_MIB : Math.min(Math.max(mib, 0), MAX_CUT_CACHE_MIB);
+  return Math.floor(clamped * 1024 * 1024);
+}
+/** The bound in force, read from this process's environment at start (cutCacheBytesOf): a test sets a smaller one to
+ *  see the oldest go. */
+export const cutBudget = { bytes: cutCacheBytesOf(process.env) };
+/** The bound of each whole-answer memo (answersServed here, store-view.ts keptOnce): an eighth of the cut memo's, read
+ *  at start. A served answer costs 2 bytes per UTF-16 unit of it and of its key, and CUT_ENTRY. */
+export const answerBudget = { bytes: Math.floor(cutBudget.bytes / 8) };
 /** What one kept text costs beyond its characters: the Map entry and the boolean or string header, as counted. */
-const CUT_ENTRY = 64;
+export const CUT_ENTRY = 64;
+/** What one kept run and value set costs beyond its texts: its Map entry, its own Map of texts and its record, as
+ *  counted, and 2 bytes per UTF-16 unit of its key. Charged while the set is kept, so many sets of few texts are bounded
+ *  too. */
+const CUT_SET_ENTRY = 256;
+const setCost = (set: string): number => CUT_SET_ENTRY + 2 * set.length;
 const cutCost = (slot: string, made: string | boolean): number => CUT_ENTRY + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
 /** A cut as kept: a string copied into one of its own, unit for unit (lone surrogates as written), so it holds no
  *  reference to the text it was sliced from; a boolean as it is. */
@@ -537,25 +564,22 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
     }
     const made = cut();
     const cost = cutCost(slot, made);
-    if (servedSince(store) !== since || cost > cutBudget.bytes) return made;
+    // A set not kept yet costs its own entry too (setCost).
+    const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set);
+    if (servedSince(store) !== since || cost + opened > cutBudget.bytes) return made;
     const keep = cutCopy(made);
     let cuts = cutsKept.get(origin);
     if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
-    const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: 0 };
+    const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: opened };
     cuts.sets.delete(set);
     cuts.sets.set(set, texts);
     texts.texts.set(slot, keep);
     texts.bytes += cost;
-    cuts.bytes += cost;
+    cuts.bytes += cost + opened;
     // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
-    // a set left empty with them, and a set past CUT_SETS whole.
+    // and a set left empty with them, its own entry's cost given back.
     for (const [oldSet, old] of cuts.sets) {
-      if (cuts.bytes <= cutBudget.bytes && cuts.sets.size <= CUT_SETS) break;
-      if (cuts.sets.size > CUT_SETS) {
-        cuts.sets.delete(oldSet);
-        cuts.bytes -= old.bytes;
-        continue;
-      }
+      if (cuts.bytes <= cutBudget.bytes) break;
       for (const [oldSlot, oldMade] of old.texts) {
         if (cuts.bytes <= cutBudget.bytes) break;
         const freed = cutCost(oldSlot, oldMade);
@@ -563,7 +587,10 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
         old.bytes -= freed;
         cuts.bytes -= freed;
       }
-      if (old.texts.size === 0) cuts.sets.delete(oldSet);
+      if (old.texts.size === 0) {
+        cuts.sets.delete(oldSet);
+        cuts.bytes -= old.bytes;
+      }
     }
     return made;
   };
@@ -581,6 +608,69 @@ export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: 
   return { bytes: cuts?.bytes ?? 0, texts: kept.length, sets: cuts?.sets.size ?? 0, kept };
 }
 
+/** For tests: told each time a run's timeline is rendered (runTimeline), with the run's id. */
+export const timelineRenders: { seen?: (runId: string) => void } = {};
+
+/** Refused: a Whole served, logged or turned into text. */
+export class WholeRefused extends Error {
+  constructor(how: string) {
+    super(`a run's whole timeline is never ${how}: it is unredacted; serve its rows through the run's redactor`);
+    this.name = "WholeRefused";
+  }
+}
+
+/** A run's timeline rendered whole: settled as asked, no text cap and no redactor, so every held value and secret the run
+ *  wrote is in it. It is never served or logged: JSON, text and inspection of it throw (WholeRefused), and it is no row
+ *  list to the type checker. Two readers take from it, each through its own redactor or schema: answerOfWhole (a
+ *  structured answer's raw text) and wholeAnswers (a cut final answer's text, served through `whole.serve`). */
+export class Whole {
+  readonly #rows: readonly TimelineEvent[];
+  /** Each id's last row's text, indexed in one pass the first time a text is asked for. */
+  #textById: Map<string, string | null> | undefined;
+  constructor(rows: readonly TimelineEvent[]) {
+    this.#rows = rows;
+  }
+  /** The text of row `id` (its last row of that id), else undefined (no such row) or null (no text). */
+  textOf(id: string): string | null | undefined {
+    if (!this.#textById) {
+      this.#textById = new Map();
+      for (const row of this.#rows) this.#textById.set(row.id, row.text);
+    }
+    return this.#textById.get(id);
+  }
+  /** The rows to `read`, a reader that gives back no row of them. */
+  readWith<T extends string | null>(read: (rows: readonly TimelineEvent[]) => T): T {
+    return read(this.#rows);
+  }
+  toJSON(): never {
+    throw new WholeRefused("serialized");
+  }
+  toString(): never {
+    throw new WholeRefused("made text");
+  }
+  [Symbol.toPrimitive](): never {
+    throw new WholeRefused("made text");
+  }
+  [inspect.custom](): never {
+    throw new WholeRefused("logged");
+  }
+}
+
+/** How a view renders its run's Whole, once per rendering asked (settled or not, text caps): `wholeOf(options)` renders it
+ *  over `records` (the records the view read, so the journal is read once) the first time those options are asked for,
+ *  and gives the same Whole after. Nothing is rendered until a reader asks. */
+export type WholeOf = (options: Pick<TimelineOptions, "settled" | "caps">) => Promise<Whole>;
+export function wholeOfRecords(store: Store, runId: string, context: Context, records?: Records): WholeOf {
+  const made = new Map<string, Promise<Whole>>();
+  return (options) => {
+    const read = { settled: options.settled, caps: { ...options.caps, text: Number.POSITIVE_INFINITY } };
+    const key = JSON.stringify([options.settled ?? "unset", read.caps]);
+    let whole = made.get(key);
+    if (!whole) made.set(key, (whole = runTimeline(store, runId, context, read, records).then((rows) => new Whole(rows))));
+    return whole;
+  };
+}
+
 /** `rows` (runTimeline's, rendered with `options`) with each final answer whole, as main served a run's answer: the renderer
  *  cuts a row's text at CAPS.text, and its redactor (`options.redact`, key-refusal.ts redacted) reads only the head a row
  *  shows and cuts the rest, ending what it cut in "..." (short of the cap when it replaced a held value there), or giving
@@ -589,16 +679,16 @@ export function cutsKeptOf(store: Store): { bytes: number; texts: number; sets: 
  *  of the rows' redactor, the same row by its id (its entry's), and given through `whole.serve`, which reads every byte
  *  of it and never cuts. Every other row is as it was. What it read is kept only while no run's text was forgotten since
  *  `since` (servedSince, taken before the read began). */
-export async function wholeAnswers(store: Store, runId: string, context: Context, rows: TimelineEvent[], options: TimelineOptions, whole: WholeAnswer, since: number): Promise<TimelineEvent[]> {
+export async function wholeAnswers(store: Store, runId: string, context: Context, rows: TimelineEvent[], options: TimelineOptions, whole: WholeAnswer, since: number, wholeOf: WholeOf = wholeOfRecords(store, runId, context)): Promise<TimelineEvent[]> {
   // The rows' redactor gives exactly "[redacted]" for a text whose head it read was all held or secret-shaped values: the
   // rest of the answer is past what it read, so that row is read again too.
   const cut = (row: TimelineEvent) => row.kind === "final_answer" && row.text !== null && (row.text.length >= CAPS.text || row.text.endsWith("...") || row.text === "[redacted]");
   if (!rows.some(cut)) return rows;
   // Kept by the store a snapshot was taken of: each snapshot's own store is a new object, and would never hit.
   let kept = answersServed.get(store.origin);
-  if (!kept) answersServed.set(store.origin, (kept = new Map()));
+  if (!kept) answersServed.set(store.origin, (kept = new ByteLru<string>(() => answerBudget.bytes, (key, served) => CUT_ENTRY + 2 * (key.length + served.length))));
   const keyOf = (row: TimelineEvent) => `${runId}\0${row.id}\0${whole.key}`;
-  let uncut: Map<string, string | null> | undefined;
+  let uncut: Whole | undefined;
   const out: TimelineEvent[] = [];
   for (const row of rows) {
     if (!cut(row)) {
@@ -608,21 +698,14 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
     const key = keyOf(row);
     let served = kept.get(key);
     if (served === undefined) {
-      uncut ??= new Map((await runTimeline(store, runId, context, { settled: options.settled, caps: { ...options.caps, text: Number.POSITIVE_INFINITY } })).map((one) => [one.id, one.text]));
-      const text = uncut.get(row.id);
+      uncut ??= await wholeOf(options);
+      const text = uncut.textOf(row.id);
       if (text === undefined || text === null) {
         out.push(row);
         continue;
       }
       served = whole.serve(text);
-      if (servedSince(store) === since) {
-        kept.delete(key);
-        kept.set(key, served);
-        for (const oldest of kept.keys()) {
-          if (kept.size <= ANSWERS_KEPT) break;
-          kept.delete(oldest);
-        }
-      }
+      if (servedSince(store) === since) kept.set(key, served);
     }
     out.push({ ...row, text: served });
   }

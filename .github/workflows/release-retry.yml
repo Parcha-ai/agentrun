@@ -7,38 +7,70 @@ name: Re-run a failed release or main check
 # or a cancel whose cause cannot be read, is never re-run. A second attempt is never re-run: it is the one that says the
 # fault is real. Only runs of this repository's own code reach the re-run: a release run dispatched at a beta tag, and a
 # checks run of a push to main, each with its head in this repository. Pull requests (a fork's included) and the merge
-# queue are never re-run here.
+# queue are never re-run here. A run the watchdog cancels with GITHUB_TOKEN starts no workflow_run workflow (GitHub starts
+# none for that token's events but a dispatch), so the watchdog dispatches this workflow with the run's id before it
+# cancels: it waits for that run to stop, then re-runs it only when it is what the workflow_run path would re-run as a
+# watchdog's cancel.
 on:
   workflow_run:
     workflows: [Package checks, Publish verified beta]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The release run pypi-watchdog cancelled
+        required: true
+        type: string
 
 permissions: {}
 
 jobs:
   rerun:
     if: >-
-      github.repository == 'Parcha-ai/agentrun' &&
+      github.repository == 'Parcha-ai/agentrun' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.run_attempt == 1 &&
       (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
       ((github.event.workflow_run.path == '.github/workflows/release.yml' && github.event.workflow_run.event == 'workflow_dispatch' &&
       startsWith(github.event.workflow_run.head_branch, 'v') && contains(github.event.workflow_run.head_branch, '-beta.')) ||
-      (github.event.workflow_run.path == '.github/workflows/ci.yml' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))
+      (github.event.workflow_run.path == '.github/workflows/ci.yml' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'))))
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       actions: write
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
+          EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WATCH_STEP: Watch pypi until it starts
           CANCEL_STEP: Cancel the run, pypi alone left in it
+          POLL_SECONDS: 15
+          WAIT_SECONDS: 600
         run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            case "$RUN_ID" in ''|*[!0-9]*) echo "::notice::not re-run: '$RUN_ID' is not a run id"; exit 0 ;; esac
+            start=$(date +%s)
+            while :; do
+              run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID") || run=
+              [ "$(jq -r '.status // ""' <<<"$run" 2>/dev/null)" = completed ] && break
+              if [ $(( $(date +%s) - start )) -ge "$WAIT_SECONDS" ]; then
+                echo "::notice::not re-run: run $RUN_ID did not stop within ${WAIT_SECONDS}s, or could not be read"
+                exit 0
+              fi
+              sleep "$POLL_SECONDS"
+            done
+            ours=$(jq -r --arg repo "$GH_REPO" '.path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and ((.head_branch // "") | startswith("v") and contains("-beta.")) and .head_repository.full_name? == $repo and .run_attempt == 1 and .conclusion == "cancelled"' <<<"$run") || ours=
+            if [ "$ours" != true ]; then
+              echo "::notice::not re-run: run $RUN_ID is not a cancelled first attempt of a release dispatched at a beta tag in this repository"
+              exit 0
+            fi
+            RUN_ATTEMPT=1
+            CONCLUSION=cancelled
+          fi
           if [ "$CONCLUSION" = cancelled ]; then
             jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100") || jobs=
             by_watchdog=$(jq -r --arg watch "$WATCH_STEP" --arg cancel "$CANCEL_STEP" '[.jobs[]? | select(.name == "pypi-watchdog") | .steps // [] | ((map(select(.name == $watch))[0].conclusion == "success") and (map(select(.name == $cancel))[0].conclusion | IN("success", "cancelled")))] | length == 1 and all' <<<"$jobs") || by_watchdog=

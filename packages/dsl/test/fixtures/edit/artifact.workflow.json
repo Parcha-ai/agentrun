@@ -1,0 +1,11 @@
+{
+  "v": 2,
+  "name": "artifact",
+  "schemas": { "In": { "type": "object", "required": ["topic"], "properties": { "topic": { "type": "string" } } }, "Any": { "type": "object" } },
+  "input": { "schemaId": "In" },
+  "output": { "schemaId": "Any", "path": "seed" },
+  "root": { "node": "chain", "steps": [
+    { "node": "code", "label": "seed", "code": "s => ({ seed: { topic: s.topic } })" },
+    { "node": "artifact", "label": "deliver", "type": "markdown", "instructions": "Write {topic} as a file." }
+  ] }
+}

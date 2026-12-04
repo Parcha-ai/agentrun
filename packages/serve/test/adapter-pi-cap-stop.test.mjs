@@ -23,6 +23,7 @@ const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { runUsageOverStore } = await import("../dist/run-usage.js");
 after(closeOpenSessions);
 
 /** The faux model as the cap prices it, in this test only: free input, output at $100 a million, 16,384 at most. */
@@ -77,8 +78,9 @@ async function spendFromRecords(store) {
   }
 }
 
-/** A pi run under `capUsd`, `spentUsd` spent before it, whose first request streams `text` and is stopped by a person. */
-async function stoppedRun(t, { capUsd, spentUsd = 0, text, journalOf, abortAfter }) {
+/** A pi run under `capUsd`, `spentUsd` spent before it, whose first request streams `text` and is stopped by a person
+ *  (`kind`: the command that ends it, a stop or a cancel). */
+async function stoppedRun(t, { capUsd, spentUsd = 0, text, journalOf, abortAfter, kind = "stop" }) {
   let origin;
   const specOf = (sent) => {
     origin = stallingOrigin(sent, text, abortAfter);
@@ -98,10 +100,10 @@ async function stoppedRun(t, { capUsd, spentUsd = 0, text, journalOf, abortAfter
     runCap: ({ capUsd: () => capUsd, modelOf: () => PRICED, ...(spentUsd ? { spentUsd: () => spentUsd } : {}) }),
     during: async (server) => {
       await origin.streamed;
-      await sendCommand(server, "run-1", { kind: "stop", body: {} });
+      await sendCommand(server, "run-1", { kind, body: {} });
     },
   });
-  assert.equal(result.row.state, "stopped", `the person's stop ends the run: ${JSON.stringify(result.row)}`);
+  assert.equal(result.row.state, "stopped", `the person's ${kind} ends the run: ${JSON.stringify(result.row)}`);
   assert.equal(result.sent.length, 1, "one request reached the provider");
   return { ...result, spent: eight(await spendFromRecords(result.store)) };
 }
@@ -165,3 +167,21 @@ test("a stopped request whose stream and allowance pass what it was held for cou
   assert.ok(sent[0].max_tokens < 500 + ALLOWANCE, `clamped to what $0.11 buys: ${sent[0].max_tokens} tokens`);
   assert.equal(spent, eight(asked[0].answer.holdUsd), "500 bytes and 1,024 tokens pass its limit: at its hold");
 });
+
+for (const kind of ["cancel", "stop"]) {
+  test(`a request in flight at a person's ${kind} is billed at what it streamed and 1,024 tokens: its tokens line on /usage and the usage total say that figure, never unknown`, async (t) => {
+    // A run cancelled while its one request streamed read its cost unknown, its tokens line unpriced, so a host
+    // that bills a run by its usage billed it $0. The request's figure for the cap is what it streamed and the stop's
+    // allowance, at its price, never past its hold: that is what it is billed at, an estimate.
+    const { server, spent } = await stoppedRun(t, { capUsd: 1, text: "Half of one.md", kind });
+    const figure = eight((14 + ALLOWANCE) * PER_TOKEN);
+    assert.equal(spent, figure, "the cap counts it at $0.1038");
+    const usage = await runUsageOverStore(server, "run-1");
+    const tokens = usage?.lines.filter((line) => line.meter === "tokens") ?? [];
+    assert.equal(tokens.length, 1, `one tokens line: ${JSON.stringify(usage)}`);
+    assert.deepEqual({ usd: eight(tokens[0].usd ?? NaN), unpriced: tokens[0].unpriced, requests: tokens[0].requests, billable: tokens[0].billable }, { usd: figure, unpriced: undefined, requests: 1, billable: true }, `the line bills the stopped request: ${JSON.stringify(tokens[0])}`);
+    assert.equal(tokens[0].basis, "estimate", "its figure is an estimate, not the provider's");
+    assert.deepEqual({ requests: tokens[0].stopped_requests, usd: eight(tokens[0].stopped_usd ?? NaN) }, { requests: 1, usd: figure }, "the line names the stopped request and its figure, for a host whose meter lacks it");
+    assert.equal(eight(usage.total?.usd ?? NaN), figure, `the run's usage total: ${JSON.stringify(usage.total)}`);
+  });
+}

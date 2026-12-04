@@ -131,5 +131,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   // nor the store's close, which waits for every call in flight.
   const schemaState = async () => ({ ...(await connection.withClient((client) => runnerFloorOf(client, schema), SCHEMA_STATE_MS)), known });
   if (role !== "server") return Object.assign(store, { schemaState });
-  return Object.assign(store, { schemaState, rerecordReopened: rerecord! });
+  // The server's readiness reads (GET /v2/health) on the connection's readiness connection, never behind its pool.
+  const ready = storeOver(connection.readiness, now, known);
+  return Object.assign(store, { schemaState, rerecordReopened: rerecord!, readiness: { agents: ready.agents, runners: ready.runners } });
 }

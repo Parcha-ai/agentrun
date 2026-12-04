@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import { serve, follow } from './support.mjs';
+import { serve, follow, SELF_HOST_FACTS } from './support.mjs';
 import { nativeFixture } from './native-fixtures/setup.mjs';
 import { openSqliteStore } from '../dist/store/index.js';
 import { createDispatchLoop } from '../dist/runner/dispatch.js';
@@ -39,7 +39,7 @@ for (const runtime of ['claude-code', 'codex']) for (const redactor of ['held-va
     runner = startRunner({
       store, name: 'native-journal-redact', redact: redactor === 'held-values' ? secretRedactor([secret, numeric]) : text => text.replaceAll(secret, '[redacted]'),
       leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30,
-      createLoop: createDispatchLoop({ launchOf: runId => store.runs.launch(runId), resolve: (_name, launch) => createNativeLoop(launch, { store, data, sealKey }) }),
+      createLoop: createDispatchLoop({ launchOf: runId => store.runs.launch(runId), resolve: (_name, launch) => createNativeLoop(launch, { store, data, sealKey, serverFacts: SELF_HOST_FACTS }) }),
     });
     const start = await api('POST', `/agents/${agentId}/runs`, { input: { content: 'Answer once and report the tool result.' } });
     assert.equal(start.status, 202, JSON.stringify(start.body));

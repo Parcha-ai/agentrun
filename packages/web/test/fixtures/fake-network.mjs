@@ -32,6 +32,8 @@ export function network(onDial = () => undefined) {
       if (url.href === "http://public.example/notes.txt") return new Response("Plain notes.", { status: 200, headers: { "content-type": "text/plain" } });
       if (url.href === "http://public.example/image.png") return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { "content-type": "image/png" } });
       if (url.href === "http://redirect.example/") return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:9421/v1/models" } });
+      // A public redirect to another public host: a budget counts the host it lands on as well as this one.
+      if (url.href === "http://redirect.example/notes") return new Response(null, { status: 302, headers: { location: "http://public.example/notes.txt" } });
       if (url.href === "http://renamed.example/") return new Response(null, { status: 301, headers: { location: "http://evil.example/" } });
       return new Response("Not here.", { status: 404, headers: { "content-type": "text/plain" } });
     },

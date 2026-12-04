@@ -1,5 +1,6 @@
 // A files.read past one chunk on a host with download (src/host.ts): the daemon answers the first chunk, as it answers
-// every read, and the rest comes from one copy of the file, made as the daemon's user (read-stage) and downloaded whole.
+// every read, and the rest comes from one copy of the file, made as the daemon's user (read-stage, held to the size the
+// daemon read and one byte) and downloaded whole, held to that size as it comes.
 // On Daytona the bridge is a session command's log, read at about 0.3 MB/s (the sandbox bench, 11-25); its toolbox's
 // files/download is not. The daemon's read is the check: a file it refuses is never copied, and the copy, opened as its
 // user, holds what that user can read and nothing more, whatever the path names by the time it is copied. A tar.pull
@@ -42,6 +43,13 @@ const COPIES_BYTES = 2 * MAX_READ_BYTES;
  * connection's close, so a pull read once and left holds its room until then.
  */
 export const TREE_COPY_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The most bytes one download may bring into memory: the largest copy this adapter ever asks for (a pull's tar, at most
+ * TREE_COPY_BYTES; a file's copy is at most MAX_READ_BYTES). Each download is held to its own copy's size below it; this
+ * is the bound of a host's download given none.
+ */
+export const MAX_DOWNLOAD_BYTES = Math.max(TREE_COPY_BYTES, MAX_READ_BYTES);
 
 /** A pull the daemon began: the copy of its tar starts at its first read, and stop ends it; read is how far it was read. */
 interface TreeCopy {
@@ -114,19 +122,23 @@ export function downloadingConnection(
 			return undefined;
 		})());
 
-	/** path's copy, downloaded until signal aborts: its bytes when they are size long, else undefined. */
+	/**
+	 * path's copy, downloaded until signal aborts: its bytes when they are size long, else undefined. The copy holds at
+	 * most size and one byte of the file, so a file grown since the daemon read its size shows as one byte too many, never
+	 * as all it has grown; the download stops past size, so no more of it than that comes into memory.
+	 */
 	const copyOf = async (path: string, size: number, signal: AbortSignal): Promise<Uint8Array | undefined> => {
 		const who = await userOf();
 		if (who === undefined) return undefined;
 		const copy = `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
 		const unstage = () => void runToExit(host, id, readUnstage(copy), { ms: bounds.execMs, what: `removing the copy of ${path}` });
-		const staged = await runToExit(host, id, readStage(who[0], who[1], path, copy), { ms: bounds.execMs, signal, what: `copying ${path} as the daemon's user` });
+		const staged = await runToExit(host, id, readStage(who[0], who[1], path, copy, size + 1), { ms: bounds.execMs, signal, what: `copying ${path} as the daemon's user` });
 		if (!staged.ok || staged.value.exitCode !== 0) {
 			// One that never answered may yet write its copy.
 			if (!staged.ok) unstage();
 			return undefined;
 		}
-		const got = await hostCall(host, `downloading the copy of ${path}`, (ctx) => download(id, copy, ctx), bounds.downloadMs, signal);
+		const got = await hostCall(host, `downloading the copy of ${path}`, (ctx) => download(id, copy, ctx, size), bounds.downloadMs, signal);
 		unstage();
 		return got.ok && got.value.length === size ? got.value : undefined;
 	};
@@ -143,7 +155,7 @@ export function downloadingConnection(
 			if (!staged.ok) unstage();
 			return undefined;
 		}
-		const got = await hostCall(host, `downloading the tar of ${path}`, (ctx) => download(id, copy, ctx), bounds.downloadMs, signal);
+		const got = await hostCall(host, `downloading the tar of ${path}`, (ctx) => download(id, copy, ctx, blocks * 512), bounds.downloadMs, signal);
 		unstage();
 		return got.ok ? got.value : undefined;
 	};

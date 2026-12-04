@@ -66,6 +66,20 @@ test("the ended graph reads a stored workflow run's completed node from A's jour
   await harness.close(BACKGROUND_CONTEXT);
 });
 
+test("a run still going reads its nodes from A's journal, as the runner saved them, not only once it ended", async (t) => {
+  const { store, claim, workflow } = await claimedWorkflow(t);
+  const { harness, outcome } = await runWorkflowOnJournal(store, claim, { workflow, input: { question: "What is six times seven?" } });
+  assert.equal(outcome.status, "complete", JSON.stringify(outcome));
+  const now = new Date().toISOString();
+  const result = await runGraph({
+    run: { id: "run-1", agent: "agent-1", revision: "rev-1", status: "working", paused: false, startedAt: now, endedAt: null },
+    ended: false, workflow, input: { question: "What is six times seven?" }, modelCost: undefined, llmRead: 0, store, context: BACKGROUND_CONTEXT,
+  });
+  const node = workflow.root.steps?.[0] ? "/root/steps/0" : "/root";
+  assert.equal(result.nodes[node].status, "done", "the node the runner finished reads done before the run's end is read");
+  await harness.close(BACKGROUND_CONTEXT);
+});
+
 // Review on #2513: a model node's model is the one its own execution ran on, kept with that execution (KINDS.nodeModel,
 // by execution path). A run resumed under another fast model never rewrites what its earlier fast nodes ran on.
 test("the graph names each model node's own execution's model: a later claim's other fast model never rewrites an earlier fast node's", async (t) => {

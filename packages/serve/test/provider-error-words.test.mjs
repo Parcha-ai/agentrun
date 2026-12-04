@@ -1,9 +1,9 @@
 // A person sees serve's words, never a provider's raw text. A provider's error carrying a host path, a Docker engine's
 // JSON and a key-shaped string is driven through each site class at serve's own level (loopback fakes, no Docker, no
-// network): a run's failure words at its claim, a tool result that reports its computer's loss or its new one's failed
+// network): a run's failure words at its sandbox's start (the run's first tool call that uses it), a tool result that reports its computer's loss or its new one's failed
 // start, a run's end once its sandbox is lost past the claim's bound, a read of the run's folder on its Archil disk
 // (what the agent's file tools and the console's file routes read through), and the mount of that folder that Archil's
-// control API refuses at a Mode 2 start. None of the path, the JSON or the key reaches those words; the class's one
+// control API refuses at a Mode 2 sandbox's start. None of the path, the JSON or the key reaches those words; the class's one
 // fixed sentence does; and the provider's words are on exactly one runner log line, with the run's id and the site, the
 // key cut from it.
 import assert from "node:assert/strict";
@@ -24,6 +24,10 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+
+/** A log that keeps `lines`, but the claim's step marks (step-marks.ts: a step's name and length, never a provider's
+ *  words): what is read here is what the provider said. */
+const saidTo = (lines) => (line) => void (/(?:^|\s)event=step(?:\s|$)/.test(line) || lines.push(line));
 
 /** A key-shaped dummy, built here so no literal of its shape is in the source. */
 const KEY = ["ghp_", "z".repeat(36)].join("");
@@ -150,9 +154,11 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     spec,
     workspace: localWorkspace(root),
     check: { readBackOf, epoch: 3 },
-    log: (line) => void record.lines.push(line),
+    log: saidTo(record.lines),
     stopRun: async (words) => void record.stopped.push(words),
     ...(recreates === undefined ? {} : { recreates }),
+    // Each start is tried once: a provider not reached tried again is workspace-computer-launch-retry.test.mjs's.
+    launchRetry: { pausesMs: [], withinMs: 0, totalMs: 0 },
   });
   return { record, run };
 }
@@ -160,17 +166,24 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
 const STAT = ["files.stat", { path: "/workspace" }];
 /** One call of the computer's inside a tool call of the run's. */
 const inCall = (client, method, params) => bookedIn({ call: "toolu_1", pause: async () => {} }, () => client.call(method, params));
+/** The claim's sandbox started as the run's first tool call that uses it starts it: what that start throws, or
+ *  undefined. The claim itself makes none. */
+const firstStart = (answer) => bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()).then(() => undefined, (thrown) => thrown);
 
 // Each error's own words begin with a marker that names the row by its number, never its class, so no row's text tells
 // the classifier its class.
 for (const [n, row] of ROWS.entries()) {
-  test(`a claim whose provider fails (${row.name}) fails the run in serve's words: the ${atCapacity(row) ? "capacity" : row.cls} sentence, no path, JSON or key; the provider's words on one runner log line`, async () => {
+  test(`a claim whose provider fails (${row.name}) at its sandbox's first start fails the run in serve's words: the ${atCapacity(row) ? "capacity" : row.cls} sentence, no path, JSON or key; the provider's words on one runner log line`, async () => {
     const { record, run } = await claim();
     const lead = `claim-row${n}`;
     record.createFails = row.error(lead);
-    const error = await run().then(() => undefined, (thrown) => thrown);
-    assert.ok(error, "the claim fails");
+    const answer = await run();
+    assert.deepEqual(record.lines, [], "the claim asked the provider for nothing");
+    const error = await firstStart(answer);
+    assert.ok(error, "the first start fails");
     assert.equal(error.code, "computer_unavailable");
+    assert.equal(record.stopped.length, 1, "the run is stopped once");
+    assert.ok(record.stopped[0].includes(error.message.replace(/^computer_unavailable: /, "")), `the run ends in the same words: ${record.stopped[0]}`);
     if (atCapacity(row)) {
       assert.equal(error.message, `computer_unavailable: Docker could not start a sandbox computer: ${CAPACITY}.`);
       capacityOnly(error.message, "the run's failure words");
@@ -230,6 +243,8 @@ test("a call outside the run's tool calls (the owner's computer channel) gets th
   const { record, run } = await claim();
   const answer = await run();
   const client = answer.computer.computer.client;
+  // Made at the run's first tool call; a call outside one before that starts nothing.
+  assert.equal((await inCall(client, ...STAT)).ok, true);
   const why = "lost-outside";
   record.lostAnswer = { code: "gone", message: RAW(why) };
   record.lost.add("c1");
@@ -244,7 +259,7 @@ test("a call outside the run's tool calls (the owner's computer channel) gets th
 test("a provider error told by its text alone (the vendor's own code) reads its class from the one table: a Docker engine not running is down", async () => {
   const { record, run } = await claim();
   record.createFails = { code: "vendor", vendor: "docker", message: `Cannot connect to the Docker daemon at unix:///tmp/wsb/x/docker.sock. Is the docker daemon running? auth ${KEY}` };
-  const error = await run().then(() => undefined, (thrown) => thrown);
+  const error = await firstStart(await run());
   assert.ok(error);
   sayOnly(error.message, "down", "Docker", "sandbox", "the run's failure words");
   assert.equal(record.lines.filter((line) => line.startsWith("run run-1 claim: down: Cannot connect to the Docker daemon")).length, 1, JSON.stringify(record.lines));
@@ -285,7 +300,7 @@ test("serve's own refusal at the claim passes as it is, never as a provider's 'o
   // one): its words stand.
   const own = Object.assign(new Error("This agent's computer needs a network: pick one in Settings → Computers."), { code: "computer_unavailable" });
   const { record, run } = await claim({ spec: () => { throw own; } });
-  const error = await run().then(() => undefined, (thrown) => thrown);
+  const error = await firstStart(await run());
   assert.ok(error);
   assert.equal(error.code, "computer_unavailable");
   assert.match(error.message, /This agent's computer needs a network: pick one in Settings → Computers\./);
@@ -334,13 +349,15 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
     };
     const lines = [];
     const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
-    const error = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),
-      log: (line) => void lines.push(line),
-    }).then(() => undefined, (thrown) => thrown);
-    assert.ok(error, "the claim fails");
+      log: saidTo(lines),
+    });
+    assert.deepEqual(lines, [], "the claim asked Archil for no mount");
+    const error = await firstStart(answer);
+    assert.ok(error, "the first start fails");
     assert.deepEqual(created, [], "no computer was made without its mount");
     assert.equal(error.code, "computer_unavailable", `the claim's own failure, not Archil's: ${error.message}`);
     assert.ok(error.message.startsWith("E2B could not start a sandbox computer: the run's folder can't be mounted in it: "), error.message);

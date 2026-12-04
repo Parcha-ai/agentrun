@@ -23,6 +23,7 @@ const reviewed = new Map([
   ['packages/computer/test/fake-computerd.mjs', realpathForm],
   ['packages/serve/test/secret-custody.test.mjs', childScript],
   ['packages/computer/test/phone-provider.test.mjs', childScript],
+  ['packages/computer/test/hosted-bake.test.mjs', childScript],
   ['packages/serve/test/launcher-worker.test.mjs', childScript],
   ['packages/import/test/pool-oom.test.mjs', childScript],
   ['examples/eve-learning/workflow.test.mjs', childScript],

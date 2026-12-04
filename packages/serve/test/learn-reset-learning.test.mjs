@@ -43,6 +43,9 @@ after(closeOpenSessions);
 const { ROUTES } = await import("../dist/server.js");
 const { API_ONLY_ROUTES } = await import("../dist/api-only.js");
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 /** The faux model at $100 per million output tokens: a served workflow's model node and the agent's turns both cost. */
 const PRICED = new URL("./fixtures/faux-workflow-priced.mjs", import.meta.url).pathname;
 /** A learned workflow on the agent's own input (`content`): one model node answers a number (learn-audit-api.test.mjs). */
@@ -180,7 +183,7 @@ test("a served run's cost keeps its share of its revision's paid check after the
   const { api, store } = await serve(t, { learning: "on", runner: false });
   assert.equal((await api("POST", "/agents", agent("paid", { learning: true }))).status, 201);
   const revisionId = (await store.agents.get("paid")).currentRevision;
-  const LEARNS = { input: ASK, title: "t", place: { mode: "runner" }, learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0 } };
+  const LEARNS = { input: ASK, title: "t", place: { mode: "runner" }, caller: CALLER, learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0 } };
   // The check: two replays of `answer` at its digest, $0.30 each; then two runs it served at $0.10, K = 2.
   const ended = async (id, cost, metrics, body = LEARNS) => {
     await store.runs.create({ id, agentId: "paid", revisionId }, { body });
@@ -242,7 +245,7 @@ test("a grade of a run served before the reset is kept, and writes no audit row:
   const revisionId = (await store.agents.get("regraded")).currentRevision;
   const before = ["served-1", "served-2", "served-3"];
   for (const id of before) {
-    await store.runs.create({ id, agentId: "regraded", revisionId }, { body: { input: ASK, title: "t", place: { mode: "runner" } } });
+    await store.runs.create({ id, agentId: "regraded", revisionId }, { body: { input: ASK, title: "t", place: { mode: "runner" }, caller: CALLER } });
     const claim = await store.claim(id, "runner-grade", { leaseMs: 60_000 });
     await store.runs.update(claim, { state: "ended", costUsd: 0.1, metrics: { path: "workflow", workflow: "answer", workflow_digest: DIGEST } });
   }
@@ -298,7 +301,7 @@ test("a grade of a run on a named disk is kept, and writes no audit row: its ans
   await putPromotions(store, "customer-graded", [promoted]);
   const named = ["named-1", "named-2", "named-3"];
   for (const id of named) {
-    await store.runs.create({ id, agentId: "customer-graded", revisionId }, { body: { input: ASK, title: "t", place: { mode: "runner" } } });
+    await store.runs.create({ id, agentId: "customer-graded", revisionId }, { body: { input: ASK, title: "t", place: { mode: "runner" }, caller: CALLER } });
     const claim = await store.claim(id, "runner-grade", { leaseMs: 60_000 });
     await store.runs.update(claim, { state: "ended", costUsd: 0.1, metrics: { path: "workflow", workflow: "answer", workflow_digest: DIGEST } });
     await launchOnDisk(data, id, "customer-disk");
@@ -414,7 +417,7 @@ test("a check's replay in flight is cancelled and waited for, then the learning 
   const { api, store } = await serve(t, { learning: "on", runner: false });
   assert.equal((await api("POST", "/agents", agent("checking", { learning: true }))).status, 201);
   const main = await learned(store, "checking");
-  const replay = await storedRun(store, "checking", "replay-1", { input: ASK, title: "t", place: { mode: "runner" }, replay: { of: "run-of-before", workflow: "answer", digest: DIGEST } });
+  const replay = await storedRun(store, "checking", "replay-1", { input: ASK, title: "t", place: { mode: "runner" }, caller: CALLER, replay: { of: "run-of-before", workflow: "answer", digest: DIGEST } });
 
   const reset = api("DELETE", "/agents/checking/learning");
   // The cancel is the run's command; while the run has not ended, nothing of the learning is deleted. The runner takes
@@ -436,7 +439,7 @@ test("a check's replay that has not ended by the wait's end: 409 learning_busy n
   const { api, store } = await serve(t, { learning: "on", runner: false, agentDeleteWaitMs: 300 });
   assert.equal((await api("POST", "/agents", agent("stuck", { learning: true }))).status, 201);
   const main = await learned(store, "stuck");
-  const replay = await storedRun(store, "stuck", "replay-2", { input: ASK, title: "t", place: { mode: "runner" }, replay: { of: "run-of-before", workflow: "answer", digest: DIGEST } });
+  const replay = await storedRun(store, "stuck", "replay-2", { input: ASK, title: "t", place: { mode: "runner" }, caller: CALLER, replay: { of: "run-of-before", workflow: "answer", digest: DIGEST } });
   // A runner holds it: its cancel stands, but only the runner ends it, and none is here.
   const claim = await store.claim(replay, "runner-a", { leaseMs: 60_000 });
   assert.ok(claim, "claimed");
@@ -554,7 +557,7 @@ async function runnerFor(w, runId, launch, { script, feedback, wrap = (step) => 
 test("(a) a run whose job turn ended and whose end-of-run step is still at work (its compile held open): 409 learning_busy naming it, nothing deleted; released, its compile commits and it ends; then 204, and nothing that compile wrote is left", { timeout: 120_000 }, async (t) => {
   const w = await storeWorld(t);
   await corrected(w);
-  const launch = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, learning: { seed: (await seedOf(w.dir, w.server, "agent-1")).sha, section: "" } };
+  const launch = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, caller: CALLER, learning: { seed: (await seedOf(w.dir, w.server, "agent-1")).sha, section: "" } };
   await w.server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   let entered;
   const inStep = new Promise((resolve) => (entered = resolve));
@@ -613,7 +616,7 @@ test("(b) a run whose claim started a check's replays, then ended: the reset can
   const specOf = async (claim, run) => adapterRunSpecFromLaunch(readLaunchBody((await store.runs.launch(claim.runId)).body), run, deps, claim);
   const runner = startRunner({ store, name: "runner-a", ...TIMING, renewEveryMs: 1_000, createLoop: createAdapterLoop(specOf) });
   w.closing.push(() => store.close(), () => runner.close());
-  const launchOf = (question, at) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...(at ? { learning: startAt(at) } : {}) });
+  const launchOf = (question, at) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(at ? { learning: startAt(at) } : {}) });
   // The agent's own earlier runs, the inputs its check replays.
   for (let i = 0; i < 3; i++) {
     await w.server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
@@ -646,7 +649,7 @@ test("(c) a run whose start read its seed before the reset, its row made after i
   const w = await storeWorld(t);
   await corrected(w);
   // Its start read the seed (as the server's seedFor does, in the agent's learning queue) before the reset's step 2.
-  const launch = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, learning: startOf(await seedOf(w.dir, w.server, "agent-1"), CORRECTION) };
+  const launch = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, caller: CALLER, learning: startOf(await seedOf(w.dir, w.server, "agent-1"), CORRECTION) };
   assert.equal(await w.reset(), 204, "no run of the agent's yet");
   await w.server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   const first = await runnerFor(w, "run-1", launch, { feedback: FEEDBACK, script: [{ say: "The job's answer." }, { say: "Noted." }, { say: compiledBlock() }] });
@@ -660,7 +663,7 @@ test("(c) a run whose start read its seed before the reset, its row made after i
   assert.ok(!corrections.includes(FEEDBACK) && !corrections.includes(CORRECTION.trim()), `no correction landed: ${JSON.stringify(corrections)}`);
 
   // The next run, seeded after the reset: its compile is the agent's first on the new history, its draft landed.
-  const next = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, learning: startOf(await seedOf(w.dir, w.server, "agent-1")) };
+  const next = { input: { content: "What is six times seven?" }, title: "t", place: { mode: "runner" }, caller: CALLER, learning: startOf(await seedOf(w.dir, w.server, "agent-1")) };
   await w.server.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: next });
   await runnerFor(w, "run-2", next, { feedback: FEEDBACK, script: [{ say: "The job's answer." }, { say: "Noted." }, { say: compiledBlock() }] });
   assert.equal((await w.ended("run-2")).state, "ended");
@@ -709,7 +712,7 @@ test("the watermark: runs before the reset never reach a later compile, even pas
   const specOf = async (claim, run) => adapterRunSpecFromLaunch(readLaunchBody((await store.runs.launch(claim.runId)).body), run, deps, claim);
   const runner = startRunner({ store, name: "runner-w", ...TIMING, createLoop: createAdapterLoop(specOf) });
   w.closing.push(() => store.close(), () => runner.close());
-  const launchOf = async (content) => ({ input: { content }, title: content, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, learning: startOf(await seedOf(w.dir, w.server, "agent-1")) });
+  const launchOf = async (content) => ({ input: { content }, title: content, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, learning: startOf(await seedOf(w.dir, w.server, "agent-1")) });
   const run = async (id, content) => {
     await w.server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: await launchOf(content) });
     assert.equal((await w.ended(id)).state, "ended", id);
@@ -771,7 +774,7 @@ test("the watermark's readers: a run before the reset, or one whose seed was rea
     await w.server.runs.update(claim, { state: "ended", costUsd: 0.01, metrics });
   };
   const SERVED = { path: "workflow", workflow: "answer", workflow_digest: FLOW_DIGEST, not_auditable: true };
-  const ask = (question, seed) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, learning: startOf(seed) });
+  const ask = (question, seed) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, learning: startOf(seed) });
   const before = await seedOf(w.dir, w.server, "agent-1");
   for (let i = 0; i < 3; i++) await ended(`pre-${i}`, ask(`Question ${i}`, before));
   for (let i = 0; i < 2; i++) await ended(`pre-served-${i}`, ask(`Served ${i}`, before), SERVED);
@@ -784,7 +787,7 @@ test("the watermark's readers: a run before the reset, or one whose seed was rea
   while (Date.now() <= at) await new Promise((resolve) => setTimeout(resolve, 1));
   await ended("late-seed", ask("Late", late));
   const after = await seedOf(w.dir, w.server, "agent-1");
-  await ended("post-0", { input: { content: "After?" }, title: "after", place: { mode: "runner" }, learning: startOf(after) });
+  await ended("post-0", { input: { content: "After?" }, title: "after", place: { mode: "runner" }, caller: CALLER, learning: startOf(after) });
   await ended("post-served-0", ask("Served after", after), SERVED);
 
   // The one store read the watermark adds: only runs started after it whose seed was read at or before it, by id.
@@ -805,7 +808,7 @@ test("runs purged by DELETE /runs/{id} (their kept learning cut to its state alo
   const { api, data, store } = await serve(t, { learning: "on", runner: false });
   assert.equal((await api("POST", "/agents", agent("cut", { learning: true }))).status, 201);
   const revisionId = (await store.agents.get("cut")).currentRevision;
-  const LEARNS = { input: ASK, title: "t", place: { mode: "runner" }, learning: { seed: "a".repeat(40), section: "" } };
+  const LEARNS = { input: ASK, title: "t", place: { mode: "runner" }, caller: CALLER, learning: { seed: "a".repeat(40), section: "" } };
   const TEXT = "What the purged run learned";
   for (const [id, proposal] of [["cut-1", { state: "merged", detail: `${TEXT}: merged.` }], ["cut-2", { detail: `${TEXT}: proposed.` }], ["kept-1", { state: "merged", detail: "What the kept run learned." }]]) {
     await store.runs.create({ id, agentId: "cut", revisionId }, { body: LEARNS });

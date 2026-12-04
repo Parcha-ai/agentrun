@@ -51,9 +51,9 @@ function searchRun(env, now = Date.now, bounds) {
   return (query) => tool.execute({ query }, { callId: `call-${(n += 1)}` }, {});
 }
 
-test("with no key, web_search and web_fetch resolve to keyless Firecrawl on every harness that has no native search; a Parallel key wins for both, Parallel first with the guarded direct fetch behind it for web_fetch; explicit picks keep their meaning", () => {
-  assert.deepEqual(PROVIDERS.web_fetch, ["auto", "firecrawl-keyless", "kernel", "parallel"]);
-  assert.ok(PROVIDERS.web_search.includes("firecrawl-keyless"));
+test("with no key, web_search and web_fetch resolve to keyless Firecrawl on every harness that has no native search; a Firecrawl key wins for both, then a Parallel key, each with the guarded direct fetch behind it for web_fetch; explicit picks keep their meaning", () => {
+  assert.deepEqual(PROVIDERS.web_fetch, ["auto", "firecrawl", "firecrawl-keyless", "parallel", "kernel"], "Firecrawl's options first after auto");
+  assert.deepEqual(PROVIDERS.web_search.slice(0, 3), ["auto", "firecrawl", "firecrawl-keyless"], "Firecrawl's options first after auto");
   for (const harness of ["pi", "opencode"]) {
     assert.equal(explainCapability("web_search", { ...base, harness }).resolves, "firecrawl-keyless", harness);
     assert.equal(explainCapability("web_fetch", { ...base, harness }).resolves, "firecrawl-keyless", harness);
@@ -61,6 +61,9 @@ test("with no key, web_search and web_fetch resolve to keyless Firecrawl on ever
   assert.deepEqual(planeFor({}, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" }, "a run's plane on a server with no key");
   const keyed = { PARALLEL_API_KEY: "not-a-secret" };
   assert.deepEqual(planeFor(keyed, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "parallel", web_fetch: "parallel" }, "the Parallel key wins for both: search and fetch on it, and no URL goes to a keyless service");
+  assert.deepEqual(planeFor({ FIRECRAWL_API_KEY: "not-a-secret" }, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl", web_fetch: "firecrawl" }, "a Firecrawl key: both on it");
+  assert.deepEqual(planeFor({ ...keyed, FIRECRAWL_API_KEY: "not-a-secret" }, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl", web_fetch: "firecrawl" }, "Firecrawl's key wins over Parallel's for both");
+  assert.deepEqual(planeFor({ FIRECRAWL_API_KEY: "  " }, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" }, "a blank Firecrawl key is no key");
   // The privacy line, where the resolution is shown.
   const fetchWhy = explainCapability("web_fetch", { ...base, harness: "pi" }).why;
   assert.match(fetchWhy, /web_fetch sends each URL to Firecrawl's keyless service/);
@@ -71,6 +74,14 @@ test("with no key, web_search and web_fetch resolve to keyless Firecrawl on ever
   assert.equal(explainCapability("web_fetch", { ...base, harness: "pi", parallelKey: true, pick: "firecrawl-keyless" }).resolves, "firecrawl-keyless", "a pick of Firecrawl is Firecrawl, key or not");
   assert.equal(explainCapability("web_search", { ...base, harness: "pi", parallelKey: true, pick: "exa-keyless" }).resolves, "exa-keyless");
   assert.equal(explainCapability("web_search", { ...base, harness: "pi", pick: "firecrawl-keyless", parallelKey: true }).resolves, "firecrawl-keyless");
+  assert.equal(explainCapability("web_search", { ...base, harness: "pi", pick: "firecrawl-keyless", firecrawlKey: true }).resolves, "firecrawl-keyless", "a pick of keyless Firecrawl stays keyless with a Firecrawl key");
+  assert.equal(explainCapability("web_search", { ...base, harness: "pi", pick: "parallel", parallelKey: true, firecrawlKey: true }).resolves, "parallel", "a pick of Parallel is Parallel with Firecrawl's key held too");
+  assert.equal(explainCapability("web_search", { ...base, harness: "pi", pick: "firecrawl" }).resolves, "unavailable: firecrawl picked, no FIRECRAWL_API_KEY", "a pick of keyed Firecrawl with no key is unavailable, never keyless");
+  assert.match(explainCapability("web_fetch", { ...base, harness: "pi", pick: "firecrawl" }).why, /Firecrawl is picked, and it needs a Firecrawl key: save one in Settings → API Keys \(or set FIRECRAWL_API_KEY where the server starts\)/);
+  const keyedFetch = explainCapability("web_fetch", { ...base, harness: "pi", firecrawlKey: true, firecrawlKeyFrom: "saved" });
+  assert.equal(keyedFetch.resolves, "firecrawl");
+  assert.match(keyedFetch.why, /Firecrawl's scrape on your Firecrawl key \(saved\), the guarded direct fetch behind it/);
+  assert.match(keyedFetch.why, /choose kernel to fetch directly/);
 });
 
 test("a search is one tools/call of firecrawl_search with {query, limit, objective, scrapeOptions}, no key and no header of ours, and no session where Firecrawl names none; its results read into the hit shape every provider answers", async (t) => {

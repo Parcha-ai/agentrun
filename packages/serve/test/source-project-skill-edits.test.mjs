@@ -85,9 +85,12 @@ test('owner skill saves keep nested authored paths discoverable by the moved har
   const f = await fixture(t), files = { ...owned, 'group/added/SKILL.md': 'Nested owner guidance.' };
   assert.equal((await f.save(files)).status, 200);
   const started = await f.start(), current = await f.read();
-  const { movedSkillFiles } = await import('../dist/source-sync/claim.js');
+  const { movedSkills } = await import('../dist/source-sync/claim.js');
   const { localWorkspace } = await import('../dist/workspace/local.js');
-  assert.deepEqual(await movedSkillFiles(localWorkspace(started.folder), current.body.skills), ['continuity/SKILL.md', 'group/added/SKILL.md']);
+  const texts = await movedSkills(f.store, { agentId: 'skill-edits' }, { sourceProject: { digest: current.body.sourceSync.project } }, localWorkspace(started.folder), { data: f.data, sealKey: undefined, env: {} });
+  assert.deepEqual(Object.keys(texts).sort(), ['continuity/SKILL.md', 'continuity/asset.bin', 'continuity/script.sh', 'group/added/SKILL.md'], 'the pinned project names both, with every file under its skills: the run\'s read answers each from them');
+  assert.deepEqual(Buffer.from(texts['continuity/asset.bin']), binary, 'an asset as its bytes');
+  assert.equal(texts['group/added/SKILL.md'], 'Nested owner guidance.');
   assert.equal(await readFile(join(started.folder, '.agents/skills/group/added/SKILL.md'), 'utf8'), 'Nested owner guidance.');
 });
 
@@ -209,6 +212,7 @@ for (const guidance of [true, false]) test(`owner-added ${guidance ? 'skills' : 
     git: (work, options) => captureGit(work, scratch, options) });
   for (const path of [...(guidance ? ['project/.agents/skills/group/added/SKILL.md'] : []), 'project/.agents/skills/group/added/reference.json'])
     assert.ok(captured.entries.some(entry => entry.path === path), 'Git ignore rules cannot discard an explicitly saved owner skill');
-  for (const [path, mode] of Object.entries(parentModes))
-    assert.equal(captured.entries.find(entry => entry.path === `project/${path}`)?.mode, mode, 'retained ignored parent directories keep their exact modes');
+  // The owner's save is the one way .agents/ changes: the run's chmod of its directories is not carried.
+  for (const path of Object.keys(parentModes))
+    assert.deepEqual(captured.entries.find(entry => entry.path === `project/${path}`), baseline.entries.find(entry => entry.path === `project/${path}`), 'ignored parent directories are the baseline\'s');
 });
