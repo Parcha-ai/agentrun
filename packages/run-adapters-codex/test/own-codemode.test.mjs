@@ -27,6 +27,8 @@ after(() => rmSync(ROOT, { recursive: true, force: true }));
 
 const provider = { origin: 'https://provider.invalid', credential: () => 'provider-secret' };
 const spec = (tier) => ({ key: 'step:own', label: 'own', system: [], tools: [], context: 'fresh', ...(tier ? { tier } : {}) });
+/** A stand-in for the binary, so the unit tests construct the adapter without Codex: they start no session. */
+const standIn = { command: process.execPath };
 
 test('Codex runs its own code mode only for a model its catalog marks code-mode only: the ChatGPT plan default and the newest models are not', () => {
   for (const [model, own] of [
@@ -40,7 +42,7 @@ test('Codex runs its own code mode only for a model its catalog marks code-mode 
     ['claude-sonnet-5-5', false],
   ]) {
     assert.equal(codexRunsCodeMode(model), own, model);
-    assert.equal(codexAdapter({ model, provider, sessionsDir: ROOT }).ownCodemode(spec()), own, `the adapter on ${model}`);
+    assert.equal(codexAdapter({ model, provider, sessionsDir: ROOT, standIn }).ownCodemode(spec()), own, `the adapter on ${model}`);
   }
 });
 
@@ -64,7 +66,7 @@ test('an id is found as Codex finds it: the longest catalog id it starts with, e
 });
 
 test("a session of another tier is answered for that tier's model", () => {
-  const codex = codexAdapter({ model: { default: 'gpt-6-luna', fast: 'gpt-6.2-sol' }, provider, sessionsDir: ROOT });
+  const codex = codexAdapter({ model: { default: 'gpt-6-luna', fast: 'gpt-6.2-sol' }, provider, sessionsDir: ROOT, standIn });
   assert.equal(codex.ownCodemode(spec()), true, 'the default tier runs code mode');
   assert.equal(codex.ownCodemode(spec('fast')), false, 'the fast tier is a classic model');
   assert.equal(codex.ownCodemode(spec('strong')), true, 'a tier with no model of its own is the default');
