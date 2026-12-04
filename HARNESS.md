@@ -632,8 +632,13 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
 - **Its proxy**: agy gets the proxy's address in `GOOGLE_GEMINI_BASE_URL` and a key that only opens the proxy in
   `GEMINI_API_KEY`. The proxy forwards the run's model's `streamGenerateContent` and `generateContent` alone. agy's title
   call, on `gemini-3.1-flash-lite-preview`, is refused (403): agy ends its turns without a title, so the run pays for none.
-  Its compaction goes on the run's model, with tools. Every request is booked against the run's cap. A hosted tool (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a
-  cached context are refused.
+  Its compaction goes on the run's model, with tools. Every request is booked against the run's cap. A hosted tool
+  (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a cached context are refused.
+- **A failed model request fails the run**: agy writes a gateway's error on its turn's request up as its answer and
+  ends the turn as if it had answered. The proxy ends the run instead, with `model_request_failed`, where agy gives up:
+  at once on a status agy does not ask again (400, 401, 403, 404, 409, 422, 500, 501, 524, 529, measured), and on the
+  9th failure in a row of one it does (408, 429, 502, 503, 504). The run's words carry the status, never the gateway's
+  own. An error a gateway sends inside a stream that began 200 still completes the run.
 - **Its own tools are never offered**: agy declares its own tools (`run_command`, `write_file`, `edit_file`,
   `invoke_subagent`, `swarm`, `run_workflow`, ...) beside AgentRun's. The proxy takes out every function declaration
   but AgentRun's, by the name agy gives them at that start (`mcp_<server>_<tool>`). With none of AgentRun's left, it

@@ -8,7 +8,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_SIDE_MODEL, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput } from '@parcha/agentrun-harness-acp';
+import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
@@ -55,7 +55,9 @@ const reservationOf = (body) => {
   return input * NEON_GATEWAY.input + NEON_GATEWAY.outputFallback * NEON_GATEWAY.output;
 };
 
-async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget } = {}) {
+/** `fail`: the statuses the origin answers its next requests with, one each in order (null: answered as usual), with a
+ *  Gemini error body whose words name the gateway's user, which must never reach the run's words. */
+async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget, fail = [] } = {}) {
   const requests = [];
   /** `budget`: the gateway's reservation on the run key (reservationOf): what it holds now, and the requests it refused. */
   const gate = { held: 0, refused: 0 };
@@ -75,6 +77,12 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
         return;
       }
       requests.push({ method: req.method, path: req.url, headers: { ...req.headers }, body });
+      const failing = fail.shift();
+      if (failing) {
+        res.writeHead(failing, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: failing, message: `upstream failed for user=gateway-user-41 (${failing})`, status: 'UNAVAILABLE' } }));
+        return;
+      }
       if (budget !== undefined) {
         const left = budget - gate.held;
         if (left <= 1e-12) {
@@ -485,16 +493,60 @@ test("a side call the gateway refuses for the spent budget ends nothing: agy get
   assert.equal(halted.length, 0, 'the turn is not ended for its side call');
 });
 
-test("only a gateway's spent-budget refusal ends the run: another error answer goes to agy as it came, and Google's own API has no gateway rules", () => {
+// agy 1.5.14 on an error answer to its turn's request (measured on the binary against a recording origin, every status
+// tried): it asks 408, 429, 502, 503 and 504 again, 9 requests in all over about 2.5 minutes, and any other status not at
+// all; then it ends the turn (end_turn) with the error written up as its answer ("⚠ agent executor error: ... Error 500,
+// ..."), which the run would book as completed. The proxy ends the run where agy gives up, in its own words.
+test("a turn's request failed with a status agy does not retry ends the run in the proxy's words, the provider's never in them", async (t) => {
+  for (const status of [400, 401, 403, 404, 409, 422, 500, 501, 524, 529]) {
+    const { origin, post, turn, halted, ends } = await started(t, { origin: { fail: [status] } });
+    const answer = await post(turn, agyBody());
+    assert.equal(origin.requests.length, 1, `${status}: sent once`);
+    assert.equal(answer.status, 400, `${status}: agy is answered at a status it gives up on`);
+    assert.match(answer.text, /model_request_failed/);
+    assert.equal(halted.length, 1, `${status}: the run ends`);
+    assert.match(String(halted[0]?.message), new RegExp(`\\(${status}\\)`));
+    assert.doesNotMatch(String(halted[0]?.message) + answer.text, /gateway-user-41/, `${status}: the provider's words stay out`);
+    assert.deepEqual(ends.map((e) => e.usd), [0], `${status}: an error answer costs nothing`);
+  }
+});
+
+test(`a status agy retries goes to agy as it came until the ${AGY_TRIES}th failure in a row, which ends the run; an answer between starts the count again`, async (t) => {
+  assert.deepEqual([...AGY_RETRIED_STATUSES].sort(), [408, 429, 502, 503, 504]);
+  for (const status of AGY_RETRIED_STATUSES) {
+    const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill(status) } });
+    for (let i = 1; i < AGY_TRIES; i++) {
+      const answer = await post(turn, agyBody());
+      assert.equal(answer.status, status, `${status} #${i}: as it came`);
+      assert.equal(halted.length, 0, `${status} #${i}: agy retries it`);
+    }
+    const last = await post(turn, agyBody());
+    assert.equal(last.status, 400, `${status}: the ${AGY_TRIES}th is final`);
+    assert.equal(halted.length, 1);
+    assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(${status}\\)`));
+  }
+  const fails = Array(AGY_TRIES - 1).fill(503);
+  const { post, turn, halted } = await started(t, { origin: { fail: [...fails, null, ...fails] } });
+  for (let i = 0; i < 2 * AGY_TRIES - 1; i++) await post(turn, agyBody());
+  assert.equal(halted.length, 0, 'an answer between two runs of failures resets the count');
+});
+
+test("an error on a side call (no tools) ends nothing: agy gets it as it came", async (t) => {
+  const { post, turn, halted } = await started(t, { origin: { fail: [500, ...Array(AGY_TRIES).fill(503)] } });
+  assert.equal((await post(turn, sideBody())).status, 500);
+  for (let i = 0; i < AGY_TRIES; i++) assert.equal((await post(turn, sideBody())).status, 503);
+  assert.equal(halted.length, 0);
+});
+
+test("a gateway's spent budget ends the run in its own words; an error agy retries goes to agy as it came; Google's own API has no gateway rules", () => {
   const gateway = geminiPolicy({ model: MODEL, tools: ['echo'] });
   const spent = JSON.stringify({ error: { message: 'Budget has been exceeded!', type: 'budget_exceeded', code: '422' } });
   assert.equal(gateway.finalError(422, spent)?.code, 'model_budget_spent');
   assert.equal(gateway.finalError(422, spent, { answering: true })?.code, 'model_budget_spent');
   assert.equal(gateway.finalError(422, spent, { answering: false }), undefined, 'a side call is not the turn');
   assert.equal(gateway.finalError(429, JSON.stringify({ error: { type: 'rate_limit_error' } })), undefined, 'a rate limit is retried');
-  assert.equal(gateway.finalError(400, JSON.stringify({ error: { type: 'invalid_request_error' } })), undefined);
-  assert.equal(gateway.finalError(500, spent), undefined, 'a 5xx is the provider failing, not the budget');
-  assert.equal(gateway.finalError(422, 'not json'), undefined);
+  assert.equal(gateway.finalError(500, spent)?.code, 'model_request_failed', 'a 5xx agy does not retry fails the turn, not as the budget');
+  assert.equal(gateway.finalError(400, 'not json', { answering: false }), undefined, 'a side call is not the turn');
   const google = geminiPolicy({ model: MODEL, tools: ['echo'], auth: 'x-goog-api-key' });
   assert.equal(google.finalError, undefined);
   assert.equal(google.gatewayFields, undefined);

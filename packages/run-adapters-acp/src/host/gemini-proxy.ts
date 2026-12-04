@@ -426,6 +426,24 @@ export function gatewayInputOf(body: Record<string, unknown>): string {
   return out.join("\n");
 }
 
+/** The statuses agy 1.5.14 asks its turn's request again on: AGY_TRIES requests in all, over about 2.5 minutes. Measured
+ *  on the binary against a recording origin: 408, 429, 502, 503 and 504 are asked again; 400, 401, 403, 404, 409, 422,
+ *  500, 501, 524, 529 and an error inside a stream are not. Either way it then ends its turn (`end_turn`) with the error
+ *  written up as its answer, so the run would complete on it. */
+export const AGY_RETRIED_STATUSES: ReadonlySet<number> = new Set([408, 429, 502, 503, 504]);
+/** How many requests agy sends for a turn's request that keeps failing with a status it retries. */
+export const AGY_TRIES = 9;
+
+/** The words and code the run ends in where agy gives up on its turn's request: at once on a status it does not retry,
+ *  on the AGY_TRIES-th failure in a row on one it does (`failedInARow`, this one counted). The status alone: the
+ *  provider's words (a gateway's, which can name its user) stay out of the run's. */
+export function agyGivesUp(status: number, failedInARow: number): { message: string; code: string } | undefined {
+  if (status < 400) return undefined;
+  if (!AGY_RETRIED_STATUSES.has(status)) return { message: `The model gateway failed the turn's request (${status}), and agy does not ask it again.`, code: "model_request_failed" };
+  if (failedInARow < AGY_TRIES) return undefined;
+  return { message: `The model gateway failed the turn's request ${AGY_TRIES} times in a row (${status}), where agy stops asking.`, code: "model_request_failed" };
+}
+
 /** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
  *  No retry mends it while the run's requests hold the key, and agy would write the error up as its answer. Only on the
  *  turn's own request: a side call (one with no tools) refused beside a turn whose hold took most of the key goes to agy
@@ -443,9 +461,21 @@ export function gatewayFinal(status: number, text: string, request: { answering:
   return { message: "The model gateway refused the run's request: the run's model budget there is spent.", code: "model_budget_spent" };
 }
 
-/** agy's provider policy for one session. */
-export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
+/** agy's provider policy for one session. Behind a gateway, an error answer to the turn's request that agy would write up
+ *  as its answer ends the run instead (gatewayFinal, agyGivesUp): the failures in a row are counted here, and an answer
+ *  the provider gave (`answered`, the proxy's onResponse) starts the count again. */
+export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy & { answered(status: number): void } {
+  let failedInARow = 0;
+  const finalError = (status: number, text: string, request: { answering: boolean } = { answering: true }) => {
+    const spent = gatewayFinal(status, text, request);
+    if (spent || !request.answering) return spent;
+    failedInARow += 1;
+    return agyGivesUp(status, failedInARow);
+  };
   return {
+    answered: (status) => {
+      if (status < 400) failedInARow = 0;
+    },
     id: "agy-gemini",
     routes: geminiRoutes(options.model),
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
@@ -466,7 +496,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     filtered,
     cut,
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
-    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
+    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError }),
   };
 }
 
@@ -499,8 +529,9 @@ export interface GeminiProxyOptions {
  *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
+    const policy = geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
     const proxy = await startModelProxy({
-      policy: geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) }),
+      policy,
       hooks: session.models,
       ...(session.turn ? { turn: session.turn } : {}),
       model: options.model,
@@ -512,6 +543,7 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.fetch ? { fetch: options.fetch } : {}),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
+      onResponse: ({ status }) => policy.answered(status),
       // The key is in agy's environment, which every process of its user can read: the proxy checks that it comes from
       // the agy process (admit), never from its children (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
