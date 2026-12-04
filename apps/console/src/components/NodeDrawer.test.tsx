@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { workflowGraph } from "@dsl/graph";
-import { NodeDrawer, ToolCard } from "@/components/NodeDrawer";
-import type { Decision, Effect, RunGraph } from "@/lib/runGraph";
+import { NodeDrawer, ToolCard } from "@/workflow-ui/components/NodeDrawer";
+import type { Decision, Effect, RunGraph } from "@/workflow-ui/lib/runGraph";
 
 const effect = (over: Partial<Effect>): Effect => ({ node: "/root", executionPath: "/root", item: null, tool: "check", status: "done", input: {}, output: null, startedAt: "2026-11-01T00:00:00Z", endedAt: "2026-11-01T00:00:01Z", ...over });
 const html = (e: Effect) => renderToStaticMarkup(<ToolCard e={e} fileUrl={(r) => r} zoom={() => {}} />);

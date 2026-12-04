@@ -7,7 +7,7 @@ import { cost, planOf, soFar, runTitle } from "@/lib/format";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { waitingWords } from "@/lib/learning";
 import { ago, choicesOf, failureCount, failureGroups } from "@/lib/needs";
-import { elapsed } from "@/lib/runGraph";
+import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { NO_MESSAGES, runState } from "@/lib/runState";
 import { cn } from "@/lib/utils";
 import { pausedWords } from "@/components/NeedsYou";
