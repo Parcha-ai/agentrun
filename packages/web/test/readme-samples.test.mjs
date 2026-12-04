@@ -2,19 +2,23 @@
 // child process with no network (fixtures/readme-preload.mjs), its `@parcha/agentrun-web` pointed at the build with
 // createWeb and jevWebDecider on fakes (fixtures/readme-fakes.mjs), and every key it reads from the environment a fake
 // one. Each search and fetch a sample makes must answer: a search its results, a fetch its page, and none fails unless
-// the sample shows the words it fails with. The receipt the README shows must have a real receipt's shape.
+// the sample shows the words it fails with. The README shows the setup AgentRun's server ships (Jev ranking search
+// results, a fetch that finds an objective), and the receipt it shows must have a real receipt's shape.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
 
-const README = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+const README_FILE = new URL("../README.md", import.meta.url);
+/** None in a copy of the package without its README: every test here is then skipped. */
+const README = existsSync(README_FILE) ? readFileSync(README_FILE, "utf8") : undefined;
+const NO_README = README === undefined && "no README beside this copy of the package";
 const PRELOAD = new URL("./fixtures/readme-preload.mjs", import.meta.url).href;
 const FAKES = new URL("./fixtures/readme-fakes.mjs", import.meta.url).href;
-const blocks = (lang) => [...README.matchAll(new RegExp(`^\`\`\`${lang}\\n([\\s\\S]*?)^\`\`\`$`, "gm"))].map((match) => match[1]);
+const blocks = (lang) => [...(README ?? "").matchAll(new RegExp(`^\`\`\`${lang}\\n([\\s\\S]*?)^\`\`\`$`, "gm"))].map((match) => match[1]);
 const samples = blocks("js");
 /** Keys no one holds, for each key a sample may read; nothing a sample sends leaves the machine. */
 const KEYS = { TYPESAFE_API_KEY: "fake-test-key", PARALLEL_API_KEY: CANARY, EXA_API_KEY: "fake-test-key", FIRECRAWL_API_KEY: "fake-test-key" };
@@ -54,9 +58,12 @@ for (const [i, code] of samples.entries()) {
   });
 }
 
-test("the README has a sample of a search and of a fetch", () => {
+test("the README has a search and a fetch, and shows the shipped setup: Jev ranking search results, a fetch that finds an objective", { skip: NO_README }, () => {
   assert.ok(samples.some((code) => /\.search\(/.test(code)), "a search sample");
   assert.ok(samples.some((code) => /\.fetch\(/.test(code)), "a fetch sample");
+  assert.ok(samples.some((code) => /jevWebDecider\(/.test(code) && /judge: \{ decider: jev\.decider \}/.test(code)), "a sample builds Jev's web decider and judges with it");
+  assert.ok(samples.some((code) => /\.fetch\([^)]*find:/s.test(code)), "a sample fetches to find an objective");
+  assert.doesNotMatch(README, /"drop"`?,? (?:is )?the default/i, "ranking, not drop, is the default");
 });
 
 /** Where `shown` (the README's) has a key `real` lacks, or a shape `real` does not have: its path; none when it fits. */
@@ -70,7 +77,7 @@ function misfits(shown, real, path = "receipt") {
   return Object.keys(shown).flatMap((key) => (key in real ? misfits(shown[key], real[key], `${path}.${key}`) : [`${path}.${key} is in no real receipt`]));
 }
 
-test("the receipt the README shows is a real receipt's shape: the same fields, each where a real one has it", () => {
+test("the receipt the README shows is a real receipt's shape: the same fields, each where a real one has it", { skip: NO_README }, () => {
   const shown = blocks("json").map((text) => JSON.parse(text)).filter((one) => one && typeof one === "object" && "op" in one && "tries" in one);
   assert.equal(shown.length, 1, "the README shows one receipt");
   const [receipt] = shown;
