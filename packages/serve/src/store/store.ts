@@ -881,14 +881,24 @@ export interface FiringHooked {
   readonly under_default?: true;
 }
 /** A trigger's conversation (trigger_conversations): a sender's thread, by the key the sender gives it, and the run its
- *  events reach. `runId`: null until a run is kept for it. `createdAt` and `lastAt` are the triggers' clock: when it was
- *  first kept, and when it was last written. */
+ *  events reach. `runId`: null until a run is kept for it. `opener`: the key of the firing opening it, whose run has not
+ *  started (its start writes `runId` and clears this in one write); null otherwise. `createdAt` and `lastAt` are the
+ *  triggers' clock: when it was first kept, and when it was last written. */
 export interface ConversationRow {
   readonly triggerId: string;
   readonly key: string;
   readonly runId: string | null;
+  readonly opener: string | null;
   readonly createdAt: number;
   readonly lastAt: number;
+}
+/** A write of conversation `key` guarded on its row as it was read: `was`, that row's run and opener, null for no row.
+ *  `opener`: the firing that opens it now; `at`, the triggers' clock. */
+export interface ConversationClaim {
+  readonly key: string;
+  readonly was: { readonly runId: string | null; readonly opener: string | null } | null;
+  readonly opener?: string;
+  readonly at: number;
 }
 /** A firing recorded: due (to be driven), or settled at once (skipped, missed, ignored). */
 export interface NewFiring {
@@ -1131,8 +1141,11 @@ export interface Triggers {
   scoped(kind: string, scope: string): Promise<string[]>;
   /** `firings` recorded and the trigger's `patch` applied, in one transaction; a key already there is not recorded again
    *  (`created` false for it). With `room`, a due firing is refused (TriggerFull, nothing written) while the trigger holds
-   *  `room` due already. Undefined when there is no such trigger. */
-  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number }): Promise<{ created: boolean[] } | undefined>;
+   *  `room` due already. Undefined when there is no such trigger. With `conversation` (a conversation's event, its one
+   *  firing): when that firing is recorded now, the conversation's row must still be as the claim read it, else
+   *  ConversationMoved and nothing is written; with the claim's `opener`, the row names that firing as its opener, in the
+   *  same transaction (claimConversation). */
+  record(triggerId: string, firings: readonly NewFiring[], options?: { patch?: TriggerPatch; room?: number; conversation?: ConversationClaim }): Promise<{ created: boolean[] } | undefined>;
   /** The firing's row, shown or kept for its day. */
   firing(triggerId: string, key: string): Promise<FiringRow | undefined>;
   /** The trigger's history, newest first: its shown firings. */
@@ -1174,9 +1187,14 @@ export interface Triggers {
   /** The trigger's conversation `key`, or undefined when it has none (never kept, pruned, its trigger or its run gone). */
   conversation(triggerId: string, key: string): Promise<ConversationRow | undefined>;
   /** Conversation `key` of the trigger kept, in one statement: made at `at` when it is new; its `lastAt` moved to `at`
-   *  (never back); with `runId`, its run is that one from now on (a new run for a conversation whose run ended), and
-   *  without, its run stays. A trigger that is gone is a StoreConstraint, nothing written. */
+   *  (never back); with `runId`, its run is that one from now on (a new run for a conversation whose run ended) and it
+   *  has no opener, and without, its run and opener stay. A trigger that is gone writes nothing. */
   keepConversation(conversation: { triggerId: string; key: string; runId?: string; at: number }): Promise<void>;
+  /** Conversation `claim.key` of the trigger opened by firing `claim.opener`, under the trigger's row lock, only while its
+   *  row is as the claim read it (`was`): the row then names that firing as its opener, with no run, its lastAt moved to
+   *  `at`. Whether it was written. A firing starting with a run (fire, settle, a host's start) clears the opener in the
+   *  run's own write, so a row's opener is a firing whose run has not started. */
+  claimConversation(triggerId: string, claim: ConversationClaim & { readonly opener: string }): Promise<boolean>;
   /** The trigger's conversations past keeping, in one statement: each last written more than `keptMs` before `now` (the
    *  triggers' clock; the store's when absent), and each past its newest `kept` by `lastAt`. How many went. */
   pruneConversations(triggerId: string, options: { keptMs: number; kept: number; now?: number }): Promise<number>;
@@ -2532,6 +2550,14 @@ export class FiringMoved extends Error {
   constructor(readonly triggerId: string, readonly key: string) {
     super(`firing ${key} of trigger ${triggerId} no longer takes a run: nothing was written`);
     this.name = "FiringMoved";
+  }
+}
+
+/** A conversation's row changed since it was read (Triggers.record `conversation`): nothing was written. */
+export class ConversationMoved extends Error {
+  constructor(readonly triggerId: string, readonly key: string) {
+    super(`conversation ${key} of trigger ${triggerId} changed since it was read: nothing was written`);
+    this.name = "ConversationMoved";
   }
 }
 

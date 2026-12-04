@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Cron } from "croner";
 import { ApiError } from "../dist/errors.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { BEHIND_OPENER, firingKey, Triggers } from "../dist/triggers.js";
+import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
 import { storeOn } from "./store-helpers.mjs";
 import { fakeClock } from "./trigger-support.mjs";
 
@@ -1966,13 +1966,17 @@ test("a drive whose overlap check skipped its firing, its write landing after th
 });
 
 /** A webhook trigger with conversations, its runs started as run-1, run-2, ... (their states in `states`), and every
- *  message the engine sends kept in `sent`. */
-async function talking(t, { message, cap } = {}) {
-  const states = new Map();
-  const sent = [];
-  let n = 0;
+ *  message the engine sends kept in `sent`. `before()`: awaited by each start before it makes its run (a start that
+ *  throws starts none). `deps`: the engine's others. A restart's engine: `again`, the first one's, whose store, trigger,
+ *  states and messages it takes over. */
+async function talking(t, { message, cap, before, deps = {}, again } = {}) {
+  const states = again?.states ?? new Map();
+  const sent = again?.sent ?? [];
+  let n = states.size;
   const on = await engine(t, {
+    ...deps,
     start: async () => {
+      await before?.();
       const runId = `run-${++n}`;
       states.set(runId, "working");
       return { run_id: runId };
@@ -1982,8 +1986,8 @@ async function talking(t, { message, cap } = {}) {
       sent.push(args);
       return message?.(...args);
     },
-  });
-  const hook = await on.triggers.create({ name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "a", input: { content: "Answer the thread." }, max_cost_usd: 0.5 }, ...(cap ? { max_active_runs: cap } : {}) });
+  }, again ? { on: again } : {});
+  const hook = again?.hook ?? await on.triggers.create({ name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "a", input: { content: "Answer the thread." }, max_cost_usd: 0.5 }, ...(cap ? { max_active_runs: cap } : {}) });
   const settledFiring = async (key) => {
     await until(async () => (await on.store.triggers.firing(hook.id, key))?.status !== "due", `firing ${key} settled`);
     return on.store.triggers.firing(hook.id, key);
@@ -2121,4 +2125,127 @@ test("a trigger moved to another agent forgets its conversations: the next event
   const row = await settledFiring(next.firing.key);
   assert.deepEqual([row.status, row.runId, sent.length], ["started", "run-2", 0]);
   assert.equal((await store.runs.get("run-2")).agentId, "b");
+});
+
+test("a reply received while its conversation's opener is starting its run is held by the row's opener, not skipped, and reaches that run", async (t) => {
+  const starting = held();
+  const entered = held();
+  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => (entered.resolve(), starting.promise) });
+  const opener = await triggers.receive(hook.id, "msg_1", "Deploy?", undefined, { key: "C10:1.0", opens: true });
+  await entered.promise;
+  // The opener's run is being written: the conversation is opening, by its row alone.
+  const row = await store.triggers.conversation(hook.id, "C10:1.0");
+  assert.deepEqual([row.opener, row.runId], [opener.firing.key, null]);
+  const reply = await triggers.receive(hook.id, "msg_2", "Also the rollback", undefined, { key: "C10:1.0", opens: false });
+  assert.deepEqual([reply.created, reply.settled, reply.firing.status, reply.firing.run_id], [true, undefined, "due", null], "a follower, not skipped");
+  starting.resolve();
+  assert.deepEqual([(await settledFiring(opener.firing.key)).runId, (await settledFiring(reply.firing.key)).status, (await settledFiring(reply.firing.key)).runId], ["run-1", "sent", "run-1"]);
+  assert.deepEqual([sent.length, sent[0][0].run_id], [1, "run-1"]);
+  assert.deepEqual([(await store.triggers.conversation(hook.id, "C10:1.0")).runId, (await store.triggers.conversation(hook.id, "C10:1.0")).opener], ["run-1", null], "the run's write set its run and cleared its opener");
+});
+
+test("a conversation whose opener failed with no run is none: a reply that may not open it is skipped, and a mention opens it again over the failed opener", async (t) => {
+  let starts = 0;
+  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => { if (++starts === 1) throw new ApiError("not_found", "no agent a"); } });
+  const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C11:1.0", opens: true });
+  const failed = await settledFiring(opener.firing.key);
+  assert.deepEqual([failed.status, failed.runId], ["failed", null]);
+  assert.equal((await store.triggers.conversation(hook.id, "C11:1.0")).opener, opener.firing.key, "the row still names the failed opener: its state is none by that firing");
+  const reply = await triggers.receive(hook.id, "msg_2", "Thanks", undefined, { key: "C11:1.0", opens: false });
+  assert.deepEqual([reply.settled, reply.firing.status, reply.firing.reason], [true, "skipped", "no conversation"]);
+  const mention = await triggers.receive(hook.id, "msg_3", "Try again", undefined, { key: "C11:1.0", opens: true });
+  assert.equal((await store.triggers.conversation(hook.id, "C11:1.0")).opener, mention.firing.key, "the mention is its opener now");
+  const started = await settledFiring(mention.firing.key);
+  assert.deepEqual([started.status, started.runId, sent.length], ["started", "run-1", 0]);
+  assert.deepEqual([(await store.triggers.conversation(hook.id, "C11:1.0")).runId, (await store.triggers.conversation(hook.id, "C11:1.0")).opener], ["run-1", null]);
+});
+
+test("a follower whose opener ended with no run takes its place, on the row as read: one that may open starts the conversation's run, and the conversation has one run", async (t) => {
+  const starting = held();
+  const entered = held();
+  let starts = 0;
+  const { triggers, store, hook, settledFiring } = await talking(t, { before: async () => { if (++starts === 1) { entered.resolve(); await starting.promise; throw new ApiError("not_found", "no agent a"); } } });
+  const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C12:1.0", opens: true });
+  await entered.promise;
+  const second = await triggers.receive(hook.id, "msg_2", "Hello?", undefined, { key: "C12:1.0", opens: true });
+  assert.equal((await store.triggers.conversation(hook.id, "C12:1.0")).opener, opener.firing.key, "the second waits as a follower");
+  starting.resolve();
+  assert.equal((await settledFiring(opener.firing.key)).status, "failed");
+  const took = await settledFiring(second.firing.key);
+  assert.deepEqual([took.status, took.runId, starts], ["started", "run-1", 2]);
+  assert.deepEqual([(await store.triggers.conversation(hook.id, "C12:1.0")).runId, (await store.triggers.conversation(hook.id, "C12:1.0")).opener], ["run-1", null]);
+});
+
+test("after a restart with a conversation's opener still due, a reply waits behind it by the store's row and reaches the run the opener starts", async (t) => {
+  const first = await talking(t, { before: async () => { throw new ApiError("unavailable", "busy"); } });
+  const opener = await first.triggers.receive(first.hook.id, "msg_1", "Hi", undefined, { key: "C13:1.0", opens: true });
+  await until(async () => (await first.store.triggers.firing(first.hook.id, opener.firing.key)).attempts === 1, "the opener's try failed, due on its retry");
+  first.triggers.close();
+  const second = await talking(t, { again: first });
+  const reply = await second.triggers.receive(first.hook.id, "msg_2", "Still there?", undefined, { key: "C13:1.0", opens: false });
+  assert.notEqual(reply.settled, true, "the opener, due across the restart, holds it");
+  await until(async () => (await second.store.triggers.firing(first.hook.id, reply.firing.key)).reason === BEHIND_OPENER, "the reply waits behind its opener");
+  const done = async () => (await second.store.triggers.firing(first.hook.id, reply.firing.key)).status !== "due";
+  await second.ticks(done, "the opener started and the reply sent");
+  const [o, r] = await Promise.all([opener, reply].map((f) => second.store.triggers.firing(first.hook.id, f.firing.key)));
+  assert.deepEqual([o.status, o.runId, r.status, r.runId, second.sent.length], ["started", "run-1", "sent", "run-1", 1]);
+});
+
+test("with a launch hook, an opener its host took with no run yet holds its conversation: a reply waits and a second opener starts no second run; both reach the run the host starts", async (t) => {
+  const posts = [];
+  const host = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => (posts.push(req.url), res.writeHead(req.method === "POST" ? 200 : 404).end()));
+  });
+  await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    host.closeAllConnections();
+    host.close(() => resolve());
+  }));
+  const { triggers, store, hook, states, sent, ticks } = await talking(t, { deps: { launchHook: { url: `http://127.0.0.1:${host.address().port}/agentrun/firings`, secret: mintSecret() } } });
+  const firing = (key) => store.triggers.firing(hook.id, key);
+  const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C14:1.0", opens: true });
+  await until(async () => (await firing(opener.firing.key)).status === "sent", "the host took it with no run");
+  const reply = await triggers.receive(hook.id, "msg_2", "Also", undefined, { key: "C14:1.0", opens: false });
+  const again = await triggers.receive(hook.id, "msg_3", "Hello?", undefined, { key: "C14:1.0", opens: true });
+  assert.notEqual(reply.settled, true, "not skipped: the handed opener holds the conversation");
+  const behind = async (key) => (await firing(key))?.reason === BEHIND_OPENER;
+  await until(async () => (await behind(reply.firing.key)) && (await behind(again.firing.key)), "both wait behind the handed opener");
+  assert.equal(posts.length, 1, "the second opener was never handed: no second run");
+  assert.equal((await store.triggers.conversation(hook.id, "C14:1.0")).opener, opener.firing.key);
+  // The host starts the opener's run: its write sets the conversation's run.
+  states.set("run-host", "working");
+  const ran = await triggers.handedStart({ trigger_id: hook.id, firing_id: opener.firing.key }, "a", hostRun(store, opener.firing.key, "run-host"));
+  assert.deepEqual(ran, { run_id: "run-host", replayed: false });
+  assert.deepEqual([(await store.triggers.conversation(hook.id, "C14:1.0")).runId, (await store.triggers.conversation(hook.id, "C14:1.0")).opener], ["run-host", null]);
+  const done = async () => (await firing(reply.firing.key)).status !== "due" && (await firing(again.firing.key)).status !== "due";
+  await ticks(done, "both followers settled");
+  const [r, a] = await Promise.all([reply, again].map((f) => firing(f.firing.key)));
+  assert.deepEqual([r.status, r.runId, a.status, a.runId, posts.length], ["sent", "run-host", "sent", "run-host", 1]);
+  assert.deepEqual(sent.map((args) => args[0].run_id), ["run-host", "run-host"]);
+});
+
+test("conversationState: none, opening or open from the row, its opener firing and its run's status alone", () => {
+  const now = Date.parse("2026-06-01T00:00:00Z");
+  const row = (fields) => ({ triggerId: "trg", key: "C", runId: null, opener: null, createdAt: now, lastAt: now, ...fields });
+  const firing = (fields) => ({ key: "fir_1", status: "due", runId: null, startBy: null, ...fields });
+  const day = 86_400_000;
+  const cases = [
+    ["no row", undefined, undefined, undefined, "none"],
+    ["a row with neither run nor opener", row({}), undefined, undefined, "none"],
+    ["past its keep", row({ runId: "run-1", lastAt: now - 31 * day }), undefined, "working", "none"],
+    ["opener due", row({ opener: "fir_1" }), firing({}), undefined, "opening"],
+    ["opener handed, its host may still start it", row({ opener: "fir_1" }), firing({ status: "sent", startBy: now + 60_000 }), undefined, "opening"],
+    ["opener handed, its start_by passed", row({ opener: "fir_1" }), firing({ status: "sent", startBy: now - 1 }), undefined, "none"],
+    ["opener failed", row({ opener: "fir_1" }), firing({ status: "failed" }), undefined, "none"],
+    ["opener skipped", row({ opener: "fir_1" }), firing({ status: "skipped" }), undefined, "none"],
+    ["opener gone from the history", row({ opener: "fir_1" }), undefined, undefined, "none"],
+    ["run working", row({ runId: "run-1" }), undefined, "working", "open"],
+    ["run waiting for a person", row({ runId: "run-1" }), undefined, "input_required", "open"],
+    ["run completed: followed up", row({ runId: "run-1" }), undefined, "completed", "open"],
+    ["run failed", row({ runId: "run-1" }), undefined, "failed", "none"],
+    ["run cancelled", row({ runId: "run-1" }), undefined, "cancelled", "none"],
+    ["run gone", row({ runId: "run-1" }), undefined, null, "none"],
+  ];
+  for (const [what, r, opener, status, want] of cases) assert.equal(conversationState(r, opener, status, now), want, what);
 });

@@ -33,7 +33,7 @@ import { agentDeleting, purgedAgent } from "./agents.js";
 import { ownedElsewhere } from "./agents-store.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { EFFORTS } from "./model.js";
-import { AgentArchived, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
+import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
@@ -124,15 +124,28 @@ export const CONVERSATION_KEPT_MS = 30 * 86_400_000;
 export const CONVERSATIONS_KEPT = 1_000;
 /** Why an event that may not open a conversation (`opens` false) is skipped when its conversation has no run to reach. */
 export const NO_CONVERSATION = "no conversation";
-/** Why a conversation's event is still due: an earlier event of its conversation that may open it has not started the
- *  conversation's run yet (Triggers behind). */
+/** Why a conversation's event is still due: the firing opening its conversation has not started its run yet. */
 export const BEHIND_OPENER = "An earlier event of this conversation has not started its run yet.";
+/** How long a conversation's event waits behind its opener before it reads the conversation again: no try counted. */
+export const BEHIND_OPENER_MS = 1_000;
 /** The ends of a conversation's run after which the conversation's next event starts a new run. A completed run is
  *  followed up instead (a message opens it again), as a person's message would. */
 const CONVERSATION_ENDED = new Set(["failed", "cancelled"]);
 /** The conversation a firing's event is in, as its attrs keep it (receive): its key, and whether it may open one. */
 function talkOf(attrs: unknown): EventConversation | undefined {
   return isObject(attrs) && typeof attrs.conversation === "string" ? { key: attrs.conversation, opens: attrs.opens !== "false" } : undefined;
+}
+
+/** Where a conversation stands at `now` (the triggers' clock), from its row (`row`), the firing that row names as its
+ *  opener (`opener`) and its run's status (`runStatus`, null for a run that is gone), and nothing else:
+ *  - none: no row, a row past its keep, a row whose opener ended with no run, or whose run failed or was cancelled;
+ *  - opening: its opener is still due, or handed to the launch hook's host, which may still start its run;
+ *  - open: its run neither failed nor was cancelled (a completed one is followed up). */
+export type ConversationState = "none" | "opening" | "open";
+export function conversationState(row: ConversationRow | undefined, opener: FiringRow | undefined, runStatus: string | null | undefined, now: number): ConversationState {
+  if (!row || now - row.lastAt > CONVERSATION_KEPT_MS) return "none";
+  if (row.opener !== null) return opener?.status === "due" || (opener && tookWithNoRun(opener) && opener.startBy! >= now) ? "opening" : "none";
+  return row.runId !== null && typeof runStatus === "string" && !CONVERSATION_ENDED.has(runStatus) ? "open" : "none";
 }
 
 /** Why a trigger of `source` and `target` is refused for its conversations, if it is: a conversation's first event starts
@@ -421,9 +434,6 @@ export class Triggers {
    *  when it wrote none. Another start of the firing meanwhile answers that run (handedStart), and its drive waits for it
    *  rather than handing it again. */
   private readonly starting = new Map<string, Promise<{ run_id: string } | undefined>>();
-  /** Each conversation (`trigger\nkey`) whose opener drive holds now: from its room check until its run is kept as the
-   *  conversation's (receive's opening). */
-  private readonly openers = new Set<string>();
   /** Each trigger's removals and the edits that name a target (the one way it moves to another agent), one after another
    *  on this server: a move never lands between a template update's delete of its Composio instance and its conditional
    *  delete of the row (remove), so a moved trigger never stands on an instance that delete took. One server holds a
@@ -683,9 +693,10 @@ export class Triggers {
    *  sender's own id for it (a webhook's `webhook-id`), with what its source says of it (`attrs`), recorded due in one
    *  write and driven after the answer. `created` false: that id's firing, as it stands, or `{ok: "duplicate"}` for a
    *  request ignored within its day. An event of a conversation trigger (`conversation`, its adapter's) keeps its
-   *  conversation on the firing's attrs, for its drive (converse), and is answered with it and the run it reaches
-   *  (`run_id`, known at once when the conversation has a run to message). One that may not open a conversation, in one
-   *  with no run and none being opened, is recorded `skipped` (NO_CONVERSATION) and `settled`: nothing follows. */
+   *  conversation on the firing's attrs and is answered with it and the run it reaches (`run_id`, known at once when the
+   *  conversation is open). By the conversation's state (conversationState): on none, one that may open it is recorded
+   *  due as its opener, the row naming it in the same write, and one that may not is recorded `skipped`
+   *  (NO_CONVERSATION) and `settled`: nothing follows. On opening or open, it is recorded due, and its drive follows. */
   async receive(id: string, eventId: string, payload: string, attrs?: Record<string, string>, conversation?: EventConversation): Promise<{ created: boolean; firing: ReturnType<typeof firingView> | { ok: "duplicate" }; settled?: boolean }> {
     const trigger = await this.need(id);
     const by = trigger.source.kind;
@@ -693,81 +704,53 @@ export class Triggers {
     const now = this.clock.now();
     const talk = conversation && this.adapter(trigger.source).conversation?.(trigger.source) ? conversation : undefined;
     const kept = talk ? { ...attrs, conversation: talk.key, ...(talk.opens ? {} : { opens: "false" }) } : attrs;
-    // Read before the conversation's run: an opener done between the two reads is found by the second.
-    const waits = talk !== undefined && !talk.opens && (await this.opening(id, talk.key));
-    const reach = talk ? await this.reachOf(id, talk.key) : undefined;
-    const settled = talk !== undefined && reach === undefined && !talk.opens && !waits;
-    const recorded = await this.record(trigger, { key, by, nominalAt: Math.floor(now / 1000) * 1000, ...(settled ? { status: "skipped" as const, reason: NO_CONVERSATION } : { status: "due" as const, payload: cut(payload) }), ...(kept && Object.keys(kept).length ? { attrs: kept } : {}) }, { room: !settled });
-    if (recorded.created && !settled) void this.inTurn(id, key);
-    if (!recorded.created && recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
-    const view = firingView(recorded.firing);
-    return { created: recorded.created, firing: talk ? { ...view, conversation: talk.key, run_id: view.run_id ?? reach?.runId ?? null } : view, ...(settled ? { settled } : {}) };
-  }
-
-  /** The run conversation `key` of trigger `triggerId` reaches now, if any: its kept run, while the conversation is within
-   *  its keep (CONVERSATION_KEPT_MS) and that run is there and has not failed or been cancelled. `ended`: it completed (a
-   *  message opens it again). */
-  private async reachOf(triggerId: string, key: string): Promise<{ runId: string; ended: boolean } | undefined> {
-    const kept = await this.store.triggers.conversation(triggerId, key);
-    if (!kept?.runId || this.clock.now() - kept.lastAt > CONVERSATION_KEPT_MS) return undefined;
-    const status = await this.deps.statusOf(kept.runId);
-    return status === null || CONVERSATION_ENDED.has(status) ? undefined : { runId: kept.runId, ended: ENDED.has(status) };
-  }
-
-  /** Whether a firing of trigger `triggerId` still due may open conversation `key`: an event after it that may not open
-   *  one waits its turn behind it, and reaches the run it opens. */
-  private async opening(triggerId: string, key: string): Promise<boolean> {
-    if (this.openers.has(`${triggerId}\n${key}`)) return true;
-    return (await this.store.triggers.pending()).some((f) => f.triggerId === triggerId && f.status === "due" && talkOf(f.attrs)?.key === key && talkOf(f.attrs)?.opens === true);
-  }
-
-  /** Whether another event of conversation `key` that may open it is still due, or one is being driven: `firing` then
-   *  waits behind it (behind). For `firing` that may open the conversation itself, only one recorded before it counts
-   *  (the store's order, oldest first), so two openers never wait on each other. */
-  private async openerBefore(triggerId: string, firing: FiringRow, key: string): Promise<boolean> {
-    if (this.openers.has(`${triggerId}\n${key}`)) return true;
-    const pending = await this.store.triggers.pending();
-    const mine = pending.findIndex((f) => f.triggerId === triggerId && f.key === firing.key);
-    const opens = talkOf(firing.attrs)?.opens === true;
-    return pending.some((f, at) => {
-      const talk = talkOf(f.attrs);
-      return f.triggerId === triggerId && f.status === "due" && f.key !== firing.key && talk?.key === key && talk.opens && (!opens || (mine !== -1 && at < mine));
-    });
-  }
-
-  /** A conversation's event kept due behind the earlier event that opens its conversation (openerBefore): driven again
-   *  when a firing of its trigger starts its run (started), or at the backoff table's first wait, whichever comes first.
-   *  No try is counted: it has not been tried. */
-  private async behind(triggerId: string, key: string): Promise<void> {
-    await this.store.triggers.settle(triggerId, key, { retryAt: this.clock.now() + BACKOFF_MS[0], reason: BEHIND_OPENER, waitsOn: null, from: "due" });
-  }
-
-  /** Each due firing of trigger `triggerId` waiting behind its conversation's opener (behind), driven again now: an opener
-   *  just started its run. A read that fails leaves them to their retry time. */
-  private async wakeBehind(triggerId: string): Promise<void> {
-    try {
-      for (const f of await this.store.triggers.pending()) {
-        if (f.triggerId === triggerId && f.status === "due" && f.reason === BEHIND_OPENER && f.waitsOn === null && !this.driving.has(f.key) && !this.starting.has(f.key)) void this.inTurn(triggerId, f.key);
+    const firing = { key, by, nominalAt: Math.floor(now / 1000) * 1000, ...(kept && Object.keys(kept).length ? { attrs: kept } : {}) };
+    // The row the state was read from is the one written on, or the state is read again (ConversationMoved).
+    for (;;) {
+      const read = talk ? await this.conversationOf(id, talk.key) : undefined;
+      const claim: ConversationClaim | undefined = talk && read?.state === "none" ? { key: talk.key, was: read.row ? { runId: read.row.runId, opener: read.row.opener } : null, ...(talk.opens ? { opener: key } : {}), at: now } : undefined;
+      const settled = claim !== undefined && claim.opener === undefined;
+      let recorded: { created: boolean; firing: FiringRow };
+      try {
+        recorded = await this.record(trigger, { ...firing, ...(settled ? { status: "skipped" as const, reason: NO_CONVERSATION } : { status: "due" as const, payload: cut(payload) }) }, { room: !settled, ...(claim ? { conversation: claim } : {}) });
+      } catch (error) {
+        if (error instanceof ConversationMoved) continue;
+        throw error;
       }
-    } catch (error) {
-      this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error) });
+      if (recorded.created && claim?.opener) await this.keptConversation(id, talk!.key);
+      if (recorded.created && !settled) void this.inTurn(id, key);
+      if (!recorded.created && recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
+      const view = firingView(recorded.firing);
+      const reaches = read?.state === "open" ? read.row!.runId : null;
+      return { created: recorded.created, firing: talk ? { ...view, conversation: talk.key, run_id: view.run_id ?? reaches } : view, ...(settled ? { settled } : {}) };
     }
   }
 
-  /** Conversation `key` of trigger `triggerId` written now: made, its run set when `runId` is given (a run started for
-   *  it), its last event moved to now; then the trigger's conversations kept to CONVERSATION_KEPT_MS and
-   *  CONVERSATIONS_KEPT. A write that fails is said, never the firing's failure: its run started, or its message went.
-   *  The run's own write already kept it with its run (the store's start of a conversation's firing): this moves its
-   *  last event on the triggers' clock. A run started wakes the events waiting behind their opener (behind). */
-  private async keptConversation(triggerId: string, key: string, runId?: string): Promise<void> {
+  /** Conversation `key` of trigger `triggerId` as the store holds it now: its row, its run's status (an open row's) and
+   *  its state (conversationState). */
+  private async conversationOf(triggerId: string, key: string): Promise<{ row: ConversationRow | undefined; runStatus: string | null | undefined; state: ConversationState }> {
+    const row = await this.store.triggers.conversation(triggerId, key);
+    const opener = row?.opener ? await this.store.triggers.firing(triggerId, row.opener) : undefined;
+    const runStatus = row?.runId && row.opener === null ? await this.deps.statusOf(row.runId) : undefined;
+    return { row, runStatus, state: conversationState(row, opener, runStatus, this.clock.now()) };
+  }
+
+  /** A conversation's event kept due behind the firing opening its conversation, read again after BEHIND_OPENER_MS. No
+   *  try is counted: it has not been tried. */
+  private async behind(triggerId: string, key: string): Promise<void> {
+    await this.store.triggers.settle(triggerId, key, { retryAt: this.clock.now() + BEHIND_OPENER_MS, reason: BEHIND_OPENER, waitsOn: null, from: "due" });
+  }
+
+  /** Conversation `key` of trigger `triggerId` written now: its last event moved to now, then the trigger's conversations
+   *  kept to CONVERSATION_KEPT_MS and CONVERSATIONS_KEPT. A write that fails is said, never the firing's failure. */
+  private async keptConversation(triggerId: string, key: string): Promise<void> {
     const now = this.clock.now();
     try {
-      await this.store.triggers.keepConversation({ triggerId, key, ...(runId ? { runId } : {}), at: now });
+      await this.store.triggers.keepConversation({ triggerId, key, at: now });
       await this.store.triggers.pruneConversations(triggerId, { keptMs: CONVERSATION_KEPT_MS, kept: CONVERSATIONS_KEPT, now });
     } catch (error) {
       this.deps.say({ condition: "trigger_conversation_unkept", trigger: triggerId, error: String((error as Error)?.message ?? error) });
     }
-    if (runId) await this.wakeBehind(triggerId);
   }
 
   /** PATCH: any of name, enabled, source, target, catchup_window_s and max_active_runs. Enabled again, or its source changed, a trigger goes on from now: a
@@ -1261,47 +1244,41 @@ export class Triggers {
       if (this.starting.has(key)) return;
       if (archived) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived, from: "due" }));
       if (trigger.target.kind === "message_run") return void (await this.send(trigger, firing));
-      // An event of a conversation: a message to the run the conversation reaches, read now (an earlier event of it may
-      // have opened one since this was recorded); with none, one that may not open is skipped, and one that may goes on
-      // to start its run as any firing does (started keeps it as the conversation's).
+      // An event of a conversation, by its conversation's state read now: the row's opener starts its run as any firing
+      // does (the run's write links it); on open, it is a message to the conversation's run; on opening, it waits behind
+      // the opener; on none, one that may open takes the opener's place (only on the row as read), and one that may not is
+      // skipped.
       const talk = this.adapter(trigger.source).conversation?.(trigger.source) ? talkOf(firing.attrs) : undefined;
-      const reach = talk ? await this.reachOf(triggerId, talk.key) : undefined;
+      const read = talk ? await this.conversationOf(triggerId, talk.key) : undefined;
       if (this.closed) return;
+      const reach = read?.state === "open" ? { runId: read.row!.runId!, ended: ENDED.has(read.runStatus!) } : undefined;
+      if (talk && read && read.row?.opener !== key && !reach) {
+        if (read.state === "opening") return void (await this.behind(triggerId, key));
+        if (!talk.opens) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: NO_CONVERSATION, from: "due" }));
+        const was = read.row ? { runId: read.row.runId, opener: read.row.opener } : null;
+        if (!(await this.store.triggers.claimConversation(triggerId, { key: talk.key, was, opener: key, at: this.clock.now() }))) return void (await this.behind(triggerId, key));
+      }
       // A message to a run that has not ended takes no room. One that completed opens again with it, so with
       // max_active_runs it takes the room check below, as a start would.
       if (reach && !(reach.ended && trigger.maxActiveRuns !== null)) return void (await this.send(trigger, firing, reach.runId));
-      if (talk && !reach) {
-        // An earlier event of the conversation that may open it has not started its run yet (it waits for room, or for its
-        // retry): this one waits behind it, and reaches the run it opens, never skipped nor a second run meanwhile.
-        if (await this.openerBefore(triggerId, firing, talk.key)) return void (await this.behind(triggerId, key));
-        if (!talk.opens) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: NO_CONVERSATION, from: "due" }));
+      // Room found is held (handing) until what came of it is written: a host start meanwhile counts this firing. The
+      // firing is read again in the check: a host start may have started it since, or be writing its run. One being
+      // written is left as it is (its retry kept, no wait written): that start starts it, or, writing no run, arms the
+      // timer again for its retry (startHold).
+      const claimed = await this.checked(triggerId, async () => {
+        const now = await this.store.triggers.firing(triggerId, key);
+        if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
+        return (await this.busy(trigger, now)) ?? this.hold(triggerId, key);
+      });
+      if (typeof claimed !== "function") {
+        if (this.closed || "gone" in claimed) return;
+        if ("skipped" in claimed) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: claimed.skipped, from: "due" }));
+        return void (await this.wait(triggerId, key, claimed.waitsOn, claimed.reason));
       }
-      // An opener being driven: an event of its conversation received meanwhile waits for it (opening), not skipped in
-      // the moment between its run's write, which takes it out of due, and the conversation kept with that run.
-      const opener = talk && !reach ? `${triggerId}\n${talk.key}` : undefined;
-      if (opener) this.openers.add(opener);
       try {
-        // Room found is held (handing) until what came of it is written: a host start meanwhile counts this firing. The
-        // firing is read again in the check: a host start may have started it since, or be writing its run. One being
-        // written is left as it is (its retry kept, no wait written): that start starts it, or, writing no run, arms
-        // the timer again for its retry (startHold).
-        const claimed = await this.checked(triggerId, async () => {
-          const now = await this.store.triggers.firing(triggerId, key);
-          if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
-          return (await this.busy(trigger, now)) ?? this.hold(triggerId, key);
-        });
-        if (typeof claimed !== "function") {
-          if (this.closed || "gone" in claimed) return;
-          if ("skipped" in claimed) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: claimed.skipped, from: "due" }));
-          return void (await this.wait(triggerId, key, claimed.waitsOn, claimed.reason));
-        }
-        try {
-          await (reach ? this.send(trigger, firing, reach.runId) : this.roomFound(triggerId, firing));
-        } finally {
-          claimed();
-        }
+        await (reach ? this.send(trigger, firing, reach.runId) : this.roomFound(triggerId, firing));
       } finally {
-        if (opener) this.openers.delete(opener);
+        claimed();
       }
     } catch (error) {
       if (this.closed) return;
@@ -1336,10 +1313,6 @@ export class Triggers {
       return void (await this.answered(triggerId, key, error));
     }
     if (this.closed) return;
-    // A conversation's opener: its run is the conversation's. The run's write took the firing out of due and cleared its
-    // attrs, so the conversation is read from the firing as drive found it.
-    const talk = talkOf(firing.attrs);
-    if (talk && this.adapter(now.source).conversation?.(now.source)) await this.keptConversation(triggerId, talk.key, started.run_id);
     await this.started(triggerId, key, started.run_id);
   }
 
@@ -1571,10 +1544,6 @@ export class Triggers {
           throw error;
         }
         room.ran(run);
-        // A conversation's firing: its run is the conversation's. The run's write cleared the firing's attrs when it
-        // started it, so they are read from the firing as the room check found it.
-        const talk = talkOf(room.firing.attrs);
-        if (talk) await this.keptConversation(triggerId, talk.key, run.run_id);
         try {
           // A run this start's write linked started the firing in that write: said here. `start` can also answer a
           // run its write never linked (startRun's re-delivery of the run under the origin key, or another writer's
@@ -1778,12 +1747,9 @@ export class Triggers {
   }
 
   /** Firing `key` started with run `runId`, as `only` allows (FiringChange's guards); said when written. Whether it was.
-   *  A firing of a conversation (its attrs, read before the write clears them) keeps its run as the conversation's,
-   *  whichever way it started (here, by its host, or found after a restart). */
+   *  A conversation's firing is linked to its run in that write (store.triggers.settle). */
   private async started(triggerId: string, key: string, runId: string, only: Pick<FiringChange, "from" | "noRun"> = {}): Promise<boolean> {
-    const talk = talkOf((await this.store.triggers.firing(triggerId, key))?.attrs);
     if (!(await this.store.triggers.settle(triggerId, key, { status: "started", runId, ...only }, { reset: true }))) return false;
-    if (talk) await this.keptConversation(triggerId, talk.key, runId);
     this.deps.say({ condition: "trigger_fired", trigger: triggerId, firing: key, run: runId });
     return true;
   }
@@ -1842,12 +1808,13 @@ export class Triggers {
 
   /** `firing` recorded for `trigger` (pruned first, so a key past its day is no longer known): `created` false and the
    *  key's firing as it stands when it is known. `room`: refused (429, retryable, nothing written) while the trigger holds
-   *  DUE_KEPT firings due. */
-  private async record(trigger: Trigger, firing: NewFiring, { room = false } = {}): Promise<{ created: boolean; firing: FiringRow }> {
+   *  DUE_KEPT firings due. `conversation`: the claim written with it (store.triggers.record), ConversationMoved when its
+   *  row moved since it was read. */
+  private async record(trigger: Trigger, firing: NewFiring, { room = false, conversation }: { room?: boolean; conversation?: ConversationClaim } = {}): Promise<{ created: boolean; firing: FiringRow }> {
     await this.prune(trigger);
     let recorded: { created: boolean[] } | undefined;
     try {
-      recorded = await this.store.triggers.record(trigger.id, [firing], room ? { room: DUE_KEPT } : {});
+      recorded = await this.store.triggers.record(trigger.id, [firing], { ...(room ? { room: DUE_KEPT } : {}), ...(conversation ? { conversation } : {}) });
     } catch (error) {
       if (!(error instanceof TriggerFull)) throw error;
       // The same key again answers its firing, full or not.
