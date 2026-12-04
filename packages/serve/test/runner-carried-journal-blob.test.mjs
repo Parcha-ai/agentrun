@@ -4,10 +4,13 @@
 // next drive reads them back against that name: a follow-up turn's drive, or one rebuilt after a lost link. A Codex
 // rollout line holding a tool's compact JSON output runs 8,192 characters and more with no whitespace. The cut used to put
 // such a run as "[redacted]" whole, so the pieces no longer hashed to their name and the next drive failed with "journal
-// blob ... is missing" on a run that carried no key in that line at all. A line that does hold a carried key is still cut.
+// blob ... is missing" on a run that carried no key in that line at all, and a line kept inline lost the same run with
+// no error at all. A line that does hold a carried key is still cut, and no carried key reaches the store.
 // Keys are made at run time, never real.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -15,6 +18,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openDrive } from "@parcha/agentrun-kernel/kernel";
 import { NativeJournal, readJournal } from "@parcha/agentrun-kernel/process";
 import { queue, release, stores } from "./runner-support.mjs";
+import { onPostgres } from "./store-target.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
@@ -33,29 +37,25 @@ const outputLine = (rows, extra = "") =>
     payload: { type: "function_call_output", call_id: "call_1", output: JSON.stringify(Array.from({ length: rows }, (_, i) => ({ id: i, url: `https://example.com/item/${i}`, title: `item-${i}` }))) + extra },
   });
 
-test("a run carrying its own key: a native journal record kept as a blob reads back whole on the next drive, and a record holding the key is still cut", async (t) => {
+/** Runs one claim of RUN, which carries `carried`, whose loop writes `lines` to a native journal and reads them back on a
+ *  fresh drive: what it saw (how many lines are blobs, the lines read back or the read's error), and whether any of the
+ *  store's files holds `carried` or `control` as written (SQLite only: on Postgres, undefined). */
+async function writeThenRead(t, carried, lines, control) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, RUN);
-  const carried = ["not-a-secret", "carried", randomBytes(6).toString("hex")].join("-");
   const redact = heldRedactor(secretRedactor([]));
   // As the claim carries a run's own tool keys before its loop starts (claim-secrets.ts).
   redact.carry(RUN, [carried]);
-  // Over 32 KiB, so the journal keeps it as a blob; no whitespace from its output's start to its end.
-  const big = outputLine(500);
-  // Under 32 KiB, so it stays inline, with the carried key in its output.
-  const keyed = outputLine(20, ` key=${carried}`);
-  assert.ok(JSON.stringify(big).length > 32 * 1024 && JSON.stringify(keyed).length < 32 * 1024);
   const seen = {};
   const createLoop = (deps) => ({
     async start(claim) {
       const harness = await Harness.open(deps.journal(claim), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
       try {
         const sessions = journalSessions(harness, ctx, { flush: () => deps.flush() });
-        // The turn that mirrors the rollout: its drive's journal writes both lines.
+        // The turn that mirrors the rollout: its drive's journal writes each line.
         const first = await openDrive({ writer: await sessions.open(KEY), signal: deps.signal });
         const journal = new NativeJournal(first);
-        journal.append(STREAM, big);
-        journal.append(STREAM, keyed);
+        for (const line of lines) journal.append(STREAM, line);
         await journal.flush();
         seen.blobs = journal.records(STREAM).filter((record) => record.blob).length;
         // The next turn's drive, opened again on the session as the store holds it: the rollout it resumes Codex from.
@@ -83,9 +83,66 @@ test("a run carrying its own key: a native journal record kept as a blob reads b
     await release(opened);
   });
   await releasedNow;
+  if (!opened.file.startsWith("pg:")) {
+    const dir = dirname(opened.file);
+    const bytes = readdirSync(dir).map((name) => readFileSync(join(dir, name)).toString("latin1")).join("\n");
+    seen.stored = { carried: bytes.includes(carried), control: bytes.includes(control) };
+  }
+  assert.ok(seen.stored || onPostgres, "the store's files were read");
+  return seen;
+}
+
+/** A key made at run time, never real. */
+const madeKey = () => ["not-a-secret", "carried", randomBytes(6).toString("hex")].join("-");
+
+test("a run carrying its own key: a native journal record kept as a blob reads back whole on the next drive, and a record holding the key is still cut", async (t) => {
+  const carried = madeKey();
+  // Over 32 KiB, so the journal keeps it as a blob; no whitespace from its output's start to its end.
+  const big = outputLine(500);
+  // Under 32 KiB, so it stays inline, with the carried key in its output.
+  const keyed = outputLine(20, ` key=${carried}`);
+  assert.ok(JSON.stringify(big).length > 32 * 1024 && JSON.stringify(keyed).length < 32 * 1024);
+  const seen = await writeThenRead(t, carried, [big, keyed], "item-499");
   assert.equal(seen.blobs, 1, "the long line is kept as a blob, the short one inline");
   assert.equal(seen.error, undefined, `the next drive reads the rollout back: ${seen.error}`);
   assert.equal(seen.read?.[0], big, "the blob's line as the CLI wrote it, byte for byte");
   assert.ok(!seen.read[1].includes(carried), "the carried key is cut from the line that held it");
   assert.equal(seen.read[1], keyed.replace(carried, "[redacted]"), "in place: the rest of that line as it was");
+  if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: true }, "the store holds the blob's text as written, and the key nowhere");
+});
+
+test("a run carrying its own key: a line kept inline with a run of 8,192 characters and more and no whitespace reads back byte for byte", async (t) => {
+  const carried = madeKey();
+  const long = outputLine(150);
+  const run = long.slice(long.indexOf('"output"')).search(/\s/);
+  assert.ok(run === -1 && long.length > 9000 && JSON.stringify(long).length < 32 * 1024, "one unbroken run over 8,192 characters, kept inline");
+  const seen = await writeThenRead(t, carried, [long], "item-149");
+  assert.equal(seen.blobs, 0, "the line stays inline");
+  assert.equal(seen.error, undefined, `the next drive reads the rollout back: ${seen.error}`);
+  assert.equal(seen.read?.[0], long, "the line as the CLI wrote it, byte for byte");
+  if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: true });
+});
+
+test("a run carrying its own key: a line kept as a blob that holds the key is cut before the store, and its read says the pieces changed", async (t) => {
+  const carried = madeKey();
+  // A tool's error that echoes the URL it called, the key in its query string, after a long output.
+  const big = outputLine(500, ` GET https://api.example.com/search?q=x&key=${carried} 403`);
+  assert.ok(JSON.stringify(big).length > 32 * 1024);
+  const seen = await writeThenRead(t, carried, [big], "item-499");
+  assert.equal(seen.blobs, 1);
+  if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: true }, "no piece in the store holds the key");
+  // The cut changed the pieces after the journal named them by their text's hash, so they no longer join to that name.
+  assert.match(seen.error ?? "", /pieces no longer join to text with that hash: they were changed after the journal wrote them/);
+});
+
+test("a run carrying its own key: a line past the cut's read bound (more percent escapes than it reads) is withheld whole, key or not, and its read says the pieces changed", async (t) => {
+  const carried = madeKey();
+  const { PERCENT_CAP } = await import("../dist/runner/redact.js");
+  // No carried key in it; the cut cannot read that many escapes, so it cannot show none of them spells the key.
+  const marker = `marker-${randomBytes(6).toString("hex")}`;
+  const escaped = outputLine(1, ` ${marker} ${"%41".repeat(PERCENT_CAP + 1)}`);
+  const seen = await writeThenRead(t, carried, [escaped], marker);
+  assert.equal(seen.blobs, 1);
+  if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: false }, "none of the line reaches the store");
+  assert.match(seen.error ?? "", /pieces no longer join to text with that hash: they were changed after the journal wrote them/);
 });
