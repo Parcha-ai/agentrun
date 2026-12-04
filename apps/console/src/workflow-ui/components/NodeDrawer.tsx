@@ -1,17 +1,17 @@
 import { ChevronRight, ExternalLink, X } from "lucide-react";
 import { useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Chip } from "@/components/ui/chip";
-import { Dialog } from "@/components/ui/dialog";
-import { type Answer, type Decision, type Effect, type Evidence, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, usd, verdictOf } from "@/lib/runGraph";
-import { cn } from "@/lib/utils";
-import { kindWithModel } from "@/lib/nodeModel";
-import { nodesWord } from "@/lib/wfGraph";
-import { at, nodeMeta } from "@/lib/workflowDoc";
-import { httpHref } from "@/lib/safeUrl";
-import { mcpCallTool } from "@/lib/mcp";
+import { Button } from "../ui/button";
+import { Chip } from "../ui/chip";
+import { Dialog } from "../ui/dialog";
+import { type Answer, type Decision, type Effect, type Evidence, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, usd, verdictOf } from "../lib/runGraph";
+import { cn } from "../lib/cn";
+import { kindWithModel } from "../lib/nodeModel";
+import { nodesWord } from "../lib/wfGraph";
+import { at, nodeMeta } from "../lib/workflowDoc";
+import { httpHref } from "../lib/safeUrl";
+import { mcpCallTool } from "../lib/mcpTool";
+import type { FileUrl } from "../client";
 
-type FileUrl = (ref: string) => string;
 const CONTAINERS = new Set(["chain", "parallel", "route", "map", "loop", "workflow"]);
 const STATE_TONE: Record<string, "success" | "active" | "error" | "warning" | "muted" | "plain"> = { done: "success", working: "active", failed: "error", review: "warning", escalated: "warning", stopped: "muted", "not-run": "muted", pending: "plain" };
 const stateWord = (s: string) => (s === "review" ? "needs review" : s.replace("-", " "));
