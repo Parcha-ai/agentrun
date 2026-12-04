@@ -5,7 +5,7 @@
 // figures are the run's (main's holdPaid reads the whole run), and a claim taken again after a lost one rebuilds the
 // spend of both from the journal: a decision held and never answered counts at its hold, as any request.
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
-import { runBooking, type RunSessions } from "../../run-booking.js";
+import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
 import { type BeforeRequest, modelPortFor, RUNNER_RECORDS, sessionSpendOf } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
@@ -73,6 +73,12 @@ export interface RunCapOptions {
   /** How the run's model requests are priced (BeforeRequestOptions.capPricing): "expected", the input expected read
    *  from the cache at the cache-read rate. Absent: the worst case. */
   readonly capPricing?: "expected";
+  /** On a run with rates (serve's `limits.rates`), the host's dollars one of a provider's dollars counts at, by the
+   *  provider a charge names (undefined: one naming none; BeforeRequestOptions.rateOf): the cap, its allowances and its
+   *  model key are the host's dollars. Its booking reads the run's records at their providers' rates (ratedSessions), and
+   *  each step is booked with its provider, so its rate is known. What is held and booked stays the providers' dollars.
+   *  Undefined: every figure is the provider's, as ever. */
+  rateOf?: RateOf;
   /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
    *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
   absorbs?(provider: string): boolean;
@@ -89,6 +95,11 @@ export interface RunDecisions {
   /** What its decisions under way hold. `flying`: the figure they count at together, given their holds (default: their
    *  sum), as ModelBooking.heldUsd takes it. */
   heldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
+  /** `spentUsd` as the run's cap reads it: on a run with rates (RunCapOptions.rateOf), each decision at its provider's
+   *  rate (ModelBooking.capSpentUsd); else `spentUsd`. */
+  capSpentUsd(): number | null;
+  /** `heldUsd` as the run's cap reads it: each hold at its provider's rate. */
+  capHeldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
 }
 
 export interface RunCap {
@@ -132,6 +143,10 @@ export interface RunTools {
    *  holds (default: their sum), as ModelBooking.heldUsd takes it; a step that stays held (a hold-only or pending step)
    *  counts at its hold whatever `flying` says. */
   heldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
+  /** `spentUsd` as the run's cap reads it: on a run with rates, each step at its provider's rate (its `chargedBy`). */
+  capSpentUsd(): number | null;
+  /** `heldUsd` as the run's cap reads it: each hold at its provider's rate. */
+  capHeldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
 }
 
 /** The session a run's paid tool calls book under. */
@@ -153,7 +168,7 @@ export function runCap(options: RunCapOptions): RunCap {
   // model it is admitted at (`deciding`) or, with no cap, by none. The run's reader may answer the run's model for any
   // id (a CLI session's one model), which would mark an uncapped decision the plan's or a free model's: $0 to the run
   // whatever its provider charged, or a known $0 for one whose charge was lost.
-  const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)), ...(options.capPricing ? { capPricing: options.capPricing } : {}) };
+  const pricing = { modelOf: (id: string, route?: string) => deciding.get(id) ?? (id.startsWith(DECISION_KEY) ? undefined : options.modelOf(id, route)), ...(options.capPricing ? { capPricing: options.capPricing } : {}), ...(options.rateOf ? { rateOf: options.rateOf } : {}) };
   const rule = beforeRequestOf({
     capUsd: options.capUsd,
     ...pricing,
@@ -168,7 +183,7 @@ export function runCap(options: RunCapOptions): RunCap {
   });
   /** Whether the run's charges are told apart by provider: on a run with allowances, with providers the host absorbs, or
    *  with providers billed off its model key (offModelKey), whose spend and holds the key's check leaves out by name. */
-  const charges = () => options.absorbs !== undefined || options.offModelKey !== undefined || (options.allowances?.()?.length ?? 0) > 0;
+  const charges = () => options.rateOf !== undefined || options.absorbs !== undefined || options.offModelKey !== undefined || (options.allowances?.()?.length ?? 0) > 0;
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
   // dollar rule; one within it goes to the rule, and its admission says it counts (`freeRequest`, written on its
@@ -179,7 +194,8 @@ export function runCap(options: RunCapOptions): RunCap {
   // freeModel refuses a plan model (its listing's price is no price), so `free` is false for every plan request, and the
   // plan mark is returned before the free one is looked at. One the rule refused stays refused.
   // With only absorbed providers told apart (no allowances), a model request names its provider only when absorbed.
-  const chargerOf = (by: string | undefined) => (by === undefined || (options.allowances?.()?.length ?? 0) > 0 || options.absorbs?.(by) ? by : undefined);
+  // On a run with rates, every request names its provider: its rate is read by it.
+  const chargerOf = (by: string | undefined) => (by === undefined || options.rateOf !== undefined || (options.allowances?.()?.length ?? 0) > 0 || options.absorbs?.(by) ? by : undefined);
   const limit = options.freeRequests;
   const own = options.maxRequests;
   const judge: BeforeRequest = async (request) => {
@@ -221,19 +237,23 @@ export function runCap(options: RunCapOptions): RunCap {
     if (figures.allowance) return { ...alone, figures };
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
-  const before = runBooking(options.sessions, options.judged ? async (request) => {
+  // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
+  const sessions = options.rateOf ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  const before = runBooking(sessions, options.judged ? async (request) => {
     const answer = await judge(request);
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey ? { charges } : {}), ...(options.allowances && options.servedBy ? { servedBy: options.servedBy } : {}) });
+  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
+  // On a run with rates, its decisions' and paid calls' bookings keep the cap's reading of their spend beside their own.
+  const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : undefined;
   return {
     before,
     asked: (request) => capRequestOf("asked", request, pricing),
     async decisions(writer, decisionOptions = {}) {
-      const steps = await stepsOn(writer, before, decisionOptions.flush, "decision", forget);
+      const steps = await stepsOn(writer, before, decisionOptions.flush, "decision", forget, rating);
       return {
         async admit(request) {
           const capUsd = options.capUsd();
@@ -247,17 +267,19 @@ export function runCap(options: RunCapOptions): RunCap {
         settle: (id, settled) => steps.settle(id, "usd" in settled ? settled.usd : null),
         spentUsd: steps.spentUsd,
         heldUsd: steps.heldUsd,
+        capSpentUsd: steps.capSpentUsd,
+        capHeldUsd: steps.capHeldUsd,
       };
     },
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, toolOptions),
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, ...(rating ? { rating } : {}) }),
   };
 }
 
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
  *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void> } = {}): Promise<RunTools> {
-  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {});
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating } = {}): Promise<RunTools> {
+  const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating);
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
   let refs: Promise<Set<string>> | undefined;
@@ -281,12 +303,17 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),
     spentUsd: steps.spentUsd,
     heldUsd: steps.heldUsd,
+    capSpentUsd: steps.capSpentUsd,
+    capHeldUsd: steps.capHeldUsd,
   };
 }
 
+/** On a run with rates, how its steps' bookings read their figures for the cap (ModelPortOptions.rateOf, servedBy). */
+type StepRating = { readonly rateOf: RateOf; readonly servedBy?: (host: string) => string | undefined };
+
 /** Steps that are no model request of the run's own (its decisions, its paid tool calls) booked on `writer` under `before`:
  *  each a runner.request before it is sent (flushed when `flush` is given) and a runner.turn once settled. */
-async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void) {
+async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() => Promise<void>) | undefined, what: string, forget: (key: string) => void, rating?: StepRating) {
   {
     /** The verdict of the step being admitted (admissions run one at a time on the booking), for its hold or refusal: set
      *  as its check begins and ends, and taken by its book once its admission ends, before the next one's check begins. A
@@ -308,6 +335,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
       },
       // Its hold durable before it leaves: the booking awaits request_start once its runner.request is written.
       ...(flush ? { onEvent: async (event: { type: string }) => { if (event.type === "request_start") await flush(); } } : {}),
+      ...(rating ? { rateOf: rating.rateOf, ...(rating.servedBy ? { servedBy: rating.servedBy } : {}) } : {}),
     });
     // A step an earlier claim admitted and that never answered: booked cut, counted at its hold.
     await booking.bookCut();
@@ -315,6 +343,13 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
     // then on (afterRequest counts it before it writes), so it holds nothing (`settled`). It leaves only once its
     // runner.turn is written: one whose write failed stays, settled again on the same ticket (afterRequest books it once).
     const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number; stays?: true; settled?: true; settling?: Promise<number | null> }>();
+    /** What the steps under way hold, each at its hold times `rate` of it (heldUsd; capHeldUsd at its provider's rate). */
+    const heldAt = (rate: (step: { ticket: ModelTicket }) => number, flying?: (holdsUsd: readonly number[]) => number): number => {
+      const under = [...open.values()].filter((step) => !step.settled);
+      const stays = under.filter((step) => step.stays).reduce((sum, step) => sum + step.heldUsd * rate(step), 0);
+      const holds = under.filter((step) => !step.stays).map((step) => step.heldUsd * rate(step));
+      return stays + (flying ? flying(holds) : holds.reduce((sum, hold) => sum + hold, 0));
+    };
     return {
       /** Books step `id`, asked as `asked` (its model key a decision's priced model, or a paid call's name). */
       async book(id: string, asked: ModelRequest): Promise<Admission> {
@@ -353,12 +388,9 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         return settling.finally(() => (step.settling = undefined));
       },
       spentUsd: () => booking.spentUsd(),
-      heldUsd: (flying?: (holdsUsd: readonly number[]) => number) => {
-        const under = [...open.values()].filter((step) => !step.settled);
-        const stays = under.filter((step) => step.stays).reduce((sum, step) => sum + step.heldUsd, 0);
-        const holds = under.filter((step) => !step.stays).map((step) => step.heldUsd);
-        return stays + (flying ? flying(holds) : holds.reduce((sum, hold) => sum + hold, 0));
-      },
+      heldUsd: (flying?: (holdsUsd: readonly number[]) => number) => heldAt(() => 1, flying),
+      capSpentUsd: () => booking.capSpentUsd(),
+      capHeldUsd: (flying?: (holdsUsd: readonly number[]) => number) => heldAt((step) => booking.capRate(step.ticket.turn), flying),
     };
   }
 }

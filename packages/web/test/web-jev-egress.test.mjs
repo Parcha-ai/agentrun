@@ -14,7 +14,7 @@ test("a search sends Jev each result's url, title and snippet, and its published
   const { asked, provider } = scoringProvider(SCORES);
   const jevProvider = () => ({ ...provider, id: "jev", needs: ["TYPESAFE_API_KEY"] });
   const { decider, policy } = web.jevWebDecider({ key: "fake-test-key", jevProvider, price: { requestUsd: 0.0002 } });
-  const { answer } = await decideWeb({ decider, policy }).search("widgets delaware", { n: 4, task: TASK });
+  const { answer } = await decideWeb({ decider, policy }).search({ objective: "widgets delaware" }, { n: 4, task: TASK });
   assert.equal(answer.error, undefined, `the search ran: ${JSON.stringify(answer).slice(0, 300)}`);
   assert.equal(asked.length, 1, "one sift request");
   const sent = Object.values(asked[0].request.state.results);

@@ -24,6 +24,7 @@ import { CAP_CUT, cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-cont
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
+import { forgetGraphReceipts } from "./graph-view.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
   momentOf,
@@ -163,15 +164,17 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   served.set(slot, { input, key, out });
   return out;
 }
-/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's)
- *  and its whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no
- *  memory of this process (agent-delete.ts). What it dropped, by slot and key. */
+/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
+ *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts) and its whole answer rows
+ *  (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of this process
+ *  (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
-  return [...dropped, ...person, ...forgetServedAnswers(store, runId)];
+  const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
+  return [...dropped, ...person, ...receipts, ...forgetServedAnswers(store, runId)];
 }
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
@@ -652,6 +655,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(budget?.kind === "budget" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
     ...(budget?.kind === "budget" && pause !== undefined ? { pause } : {}),
+    ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     meta,
   };
   // A completed workflow run's output, from its end (the workflow loop keeps it there, as main kept it on the run).
@@ -671,7 +675,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // its state: its so-far figures beside a stored unknown (costOfView reads the figure itself from the stored column). A
   // workflow's end stores it by the same rule (workflow-spec.ts); a native run's end reads its own, so it keeps the
   // reading below.
-  const bookedCost = bookedCostOf(row, native !== undefined, records.entries);
+  // A pane's too while it goes on: its turns are its session's, so it has no usage row to read its cost from.
+  const bookedCost = bookedCostOf(row, native !== undefined, records.entries, launch?.pane !== undefined);
   const endCost = bookedCost?.requests ? bookedCost : undefined;
   const endSaid = (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.costUsd;
   // A run looking back has no end of its own stored yet (its job's is kept apart): its cost is its booking so far, by the
@@ -872,9 +877,9 @@ function tokensOfView(run: StoreRun): Record<string, number> | undefined {
 }
 
 /** An ended run's booking by the one rule its end stored its cost by (metrics.ts runCostOf). Undefined for a run still
- *  going, a native run (its end reads its own), or an imported one. */
-function bookedCostOf(row: { readonly state: string; readonly kind: string; readonly importedFrom?: unknown }, native: boolean, entries: readonly unknown[]): RunCost | undefined {
-  if (row.state === "running" || !(row.kind === "workflow" || (row.kind === "agentic" && !native)) || row.importedFrom) return undefined;
+ *  going (a pane's, `pane`, read all along), a native run (its end reads its own), or an imported one. */
+function bookedCostOf(row: { readonly state: string; readonly kind: string; readonly importedFrom?: unknown }, native: boolean, entries: readonly unknown[], pane = false): RunCost | undefined {
+  if ((row.state === "running" && !pane) || !(row.kind === "workflow" || (row.kind === "agentic" && !native)) || row.importedFrom) return undefined;
   return runCostOf(entries as never, { unbooked: isCliRecord(entries as never) && cliModelWorked(entries as never) });
 }
 

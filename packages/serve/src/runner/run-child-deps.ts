@@ -9,7 +9,7 @@ import type { Claim, Journal } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
 import { remoteSaveSlots } from "./save-slots.js";
-import { runEnv } from "./main.js";
+import { runEnv } from "./run-env.js";
 import { heldHands, type ComputerHold, type HoldAsk, type HoldEvent, type HoldState } from "../workspace/computer-hold.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";

@@ -3,7 +3,8 @@
 // starts with them (webOf; a run's own process gets them in its spawn environment, holdsEnv: hold data alone, never a
 // key), and GET /capabilities reads them live. A run's own process hands each hold it meets back over its channel
 // (reportHold, run-child.ts); the server is their one writer. A keyed provider's hold stays the run's own.
-import { type Hold, holdingWords, isProviderId, providerOf, type ProviderId } from "@parcha/agentrun-web";
+import type { Hold, ProviderId } from "@parcha/agentrun-web";
+import { holdingWords, isProviderId, providerOf } from "@parcha/agentrun-web/server";
 
 /** A hold as the server keeps it: always with an end. */
 export type WebHold = Hold;

@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PUBLIC_MAX_BYTES, READ_MAX_CHARS, readPage } from "@parcha/pi-browser";
-import { HTML_READ_CHARS, PAGE_MAX_BYTES, webFetchText } from "../dist/index.js";
+import { HTML_READ_CHARS, PAGE_MAX_BYTES, Pages } from "../dist/server.js";
+import { webFetchText } from "../dist/index.js";
 import { guard, webFetch } from "./support.mjs";
 
 const URL_ = "http://public.example/big";
@@ -62,7 +63,7 @@ test("a cut page read in parts from the run's pages: fetched once, every part gi
   let fetched = 0;
   const { lookup, fetchImpl } = net(html);
   const counted = async (...args) => (fetched++, fetchImpl(...args));
-  const pages = new Map();
+  const pages = new Pages();
   const parts = [];
   for (let offset = 0, i = 0; i < 100; i += 1) {
     const page = await webFetch(URL_, { guard: unhurried, lookup, fetchImpl: counted, pages, offset, maxChars: 50_000 });

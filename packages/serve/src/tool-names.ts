@@ -86,24 +86,33 @@ export function monidNameOf(name: string): { provider: string; endpoint: string 
 
 /** A built-in web tool, and what a monid provider or endpoint that does its work does, in words. */
 export type MonidWebRow = { readonly tool: "web_search" | "web_fetch"; readonly does: string };
+/** One MONID_WEB row, frozen as the table is: the served OpenAPI document hands out the same objects. */
+const webRow = (tool: MonidWebRow["tool"], does: string): MonidWebRow => Object.freeze({ tool, does });
 /** The monid providers and endpoints that do what the built-in web_search and web_fetch do, each with the tool it does
  *  the work of. A run with that tool on is not offered them (runner/monid-run.ts besideBuiltInWeb), and a save granting
  *  one beside that tool is warned (builtInWebWords). A provider's row (`exa`) covers every endpoint monid lists for it,
  *  today's and later ones: the provider sells web search and page reads only. An endpoint's row (`<provider>/<endpoint>`)
- *  covers that endpoint, of a provider that sells other data too, and comes before its provider's row. Monid's listing
- *  says what an endpoint does only in free text, so this table is the one place that says it: the served OpenAPI
- *  document carries it beside the `built_in_web` reason, for a host that grants monid endpoints by name. */
+ *  covers that endpoint and comes before its provider's row: a search provider's page reader (`exa/contents`,
+ *  `parallel/extract`, `keenable/v1/fetch`, as monid lists them), or a web endpoint of a provider that sells other data
+ *  too. An endpoint that searches but answers with data web_search does not return has no row: dataforseo's
+ *  serp/google-organic gives Google's ranking for a location, which a run granted it for rank data keeps beside
+ *  web_search. Monid's listing says what an endpoint does only in free text, so this table is the one place that says
+ *  it: the served OpenAPI document carries it beside the `built_in_web` reason, for a host that grants monid endpoints
+ *  by name. */
 export const MONID_WEB: Readonly<Record<string, MonidWebRow>> = Object.freeze({
-  exa: { tool: "web_search", does: "searches the web" },
-  "exa/contents": { tool: "web_fetch", does: "reads web pages" },
-  keenable: { tool: "web_search", does: "searches the web" },
-  parallel: { tool: "web_search", does: "searches the web" },
-  serpapi: { tool: "web_search", does: "returns search engine results" },
-  "dataforseo/onpage/content-parsing": { tool: "web_fetch", does: "reads web pages" },
-  "dataforseo/serp/google-organic": { tool: "web_search", does: "returns Google's search results" },
+  exa: webRow("web_search", "searches the web"),
+  "exa/contents": webRow("web_fetch", "reads web pages"),
+  keenable: webRow("web_search", "searches the web"),
+  "keenable/v1/fetch": webRow("web_fetch", "reads web pages"),
+  parallel: webRow("web_search", "searches the web"),
+  "parallel/extract": webRow("web_fetch", "reads web pages"),
+  serpapi: webRow("web_search", "returns search engine results"),
+  "dataforseo/onpage/content-parsing": webRow("web_fetch", "reads web pages"),
 });
+/** MONID_WEB's own row `key`, never a property every object has (`constructor`). */
+const webRowOf = (key: string): MonidWebRow | undefined => (Object.hasOwn(MONID_WEB, key) ? MONID_WEB[key] : undefined);
 /** The MONID_WEB row of one monid endpoint: its own, else its provider's; undefined for an endpoint that does neither. */
-export const monidWebOf = (provider: string, endpoint: string): MonidWebRow | undefined => MONID_WEB[`${provider}/${endpoint}`] ?? MONID_WEB[provider];
+export const monidWebOf = (provider: string, endpoint: string): MonidWebRow | undefined => webRowOf(`${provider}/${endpoint}`) ?? webRowOf(provider);
 /** The built-in web tools a MONID_WEB row can name. */
 const BUILT_IN_WEB = ["web_search", "web_fetch"] as const;
 /** The reason of a save's warning for such an endpoint (builtInWebWords). */
@@ -124,7 +133,7 @@ export function builtInWebWords(grant: string, tools: readonly string[]): string
     return row && tools.includes(row.tool) ? `${grant} ${row.does}; ${builtIn([row.tool])}, so the agent doesn't need it.` : undefined;
   }
   if (parsed?.kind !== "monid-provider") return undefined;
-  const whole = MONID_WEB[parsed.provider];
+  const whole = webRowOf(parsed.provider);
   const rows = Object.entries(MONID_WEB).filter(([key]) => key.startsWith(`${parsed.provider}/`));
   const held = rows.filter(([, row]) => tools.includes(row.tool));
   if (whole && tools.includes(whole.tool)) {

@@ -56,6 +56,11 @@ export type DecisionModelPrice = { promptUsd: number; completionUsd: number; req
  *  with the catalog; null when the catalog lists no price for it. A catalog that cannot be read (no answer in 10 s, an
  *  answer not 2xx, one that does not parse or lists no models) throws CatalogUnreadable, never a price or null, and is read again next time. */
 export interface PricedModels { priceOf(model: string): Promise<DecisionModelPrice | null> }
+/** What the provider adds for a host that lists the models a node may name: the catalog's Decisions models by id, in
+ *  its order, from the same read priceOf takes. `listedModels()` answers from that read alone and never waits or sends:
+ *  undefined while none has been kept (none started, one under way, or the last one failed). `readCatalog()` starts the
+ *  read, or joins the one under way, and answers the ids, or null when the catalog cannot be read (read again next time). */
+export interface ListedModels { listedModels(): readonly string[] | undefined; readCatalog(): Promise<readonly string[] | null> }
 /** OpenRouter's catalog could not be read, so no model's price is known from it now. */
 export class CatalogUnreadable extends Error {
   override readonly name = "CatalogUnreadable";
@@ -179,12 +184,13 @@ function priceOfEntry(entry: Record<string, unknown>): DecisionModelPrice | null
   const most = isRecord(entry.top_provider) ? entry.top_provider.max_completion_tokens : undefined;
   return { promptUsd: prompt, completionUsd: completion, requestUsd: request, imageUsd: image, maxCompletionTokens: isCount(most) && most > 0 ? most : null };
 }
-type Catalog = { images: Set<string>; prices: Map<string, DecisionModelPrice> };
-/** The public catalog's Decisions models, read once: the image-capable ones and each one's price; null when it cannot
- *  be read (and read again next time). */
-function catalogReader(fetcher: typeof fetch, root: string): () => Promise<Catalog | null> {
+type Catalog = { ids: readonly string[]; images: Set<string>; prices: Map<string, DecisionModelPrice> };
+/** The public catalog's Decisions models, read once: their ids, the image-capable ones and each one's price; null when
+ *  it cannot be read (and read again next time). `kept` is the read that succeeded, undefined until one has. */
+function catalogReader(fetcher: typeof fetch, root: string): { read: () => Promise<Catalog | null>; kept: () => Catalog | undefined } {
   let read: Promise<Catalog | null> | undefined;
-  return () => (read ??= (async () => {
+  let kept: Catalog | undefined;
+  return { kept: () => kept, read: () => (read ??= (async () => {
     try {
       const response = await fetcher(`${root}/v1/models?output_modalities=decisions`, { signal: AbortSignal.timeout(10_000) });
       if (!response.ok) return null;
@@ -195,12 +201,13 @@ function catalogReader(fetcher: typeof fetch, root: string): () => Promise<Catal
       const models = body.data.filter(isRecord);
       const images = new Set(models.filter((m) => isRecord(m.architecture) && Array.isArray(m.architecture.input_modalities) && m.architecture.input_modalities.includes("image")).map((m) => String(m.id)));
       const prices = new Map(models.flatMap((m) => { const price = priceOfEntry(m); return price ? [[String(m.id), price] as const] : []; }));
-      return { images, prices };
+      const ids = [...new Set(models.flatMap((m) => (typeof m.id === "string" && m.id !== "" ? [m.id] : [])))];
+      return { ids, images, prices };
     } catch { return null; }
-  })().then((catalog) => { if (catalog === null) read = undefined; return catalog; }));
+  })().then((catalog) => { if (catalog === null) read = undefined; else kept = catalog; return catalog; })) };
 }
 
-export function openrouterProvider(options: OpenRouterOptions = {}): DecisionProvider & ExperimentalInputs & PricedModels {
+export function openrouterProvider(options: OpenRouterOptions = {}): DecisionProvider & ExperimentalInputs & PricedModels & ListedModels {
   const capabilities: DecisionCapabilities = {
     types: ["noul", "choice", "score"], inputs: ["text", "json", "image"], evidence: "citations", probability: "model", grounding: false,
     replay: "never", maxQuestions: null, maxStateBytes: null,
@@ -212,7 +219,7 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
   const root = (options.baseURL ?? BASE_URL).replace(/\/+$/, "");
   const url = `${root}/v1/systemone`;
   const fetcher = options.fetch ?? fetch;
-  const catalog = catalogReader(fetcher, root);
+  const { read: catalog, kept } = catalogReader(fetcher, root);
   const takesImages = options.takesImages ?? (async (model: string) => (await catalog())?.images.has(model) ?? true);
   return {
     id: "openrouter", needs: [KEY_VARIABLE], capabilities,
@@ -222,6 +229,8 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
       if (!read) throw new CatalogUnreadable();
       return read.prices.get(model) ?? null;
     },
+    listedModels: () => kept()?.ids,
+    readCatalog: async () => (await catalog())?.ids ?? null,
     experimental: { inputs: ["image"], note: "Images to OpenRouter's Decisions models go as base64 JSON assets, an alpha OpenRouter feature; for other models each token is a whole top-level state value, sent as an item of an array state." },
     async decide(request: DecisionRequest, ctx: DecisionContext): Promise<DecisionOutcome> {
       checkCapabilities(capabilities, request);

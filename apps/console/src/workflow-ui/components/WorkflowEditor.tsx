@@ -1,16 +1,27 @@
+import { type EditResult, insert, type RenameResult, type WorkflowDocument } from "@dsl/edit";
 import { graphDiff, workflowGraph } from "@dsl/graph";
-import { CircleAlert, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { parsePointerWarning } from "@dsl/pointer-warning";
+import { CircleAlert, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
+import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
+import { NodePalette } from "./NodePalette";
+import { WorkflowInputForm } from "./WorkflowInputForm";
+import { WorkflowOutputForm } from "./WorkflowOutputForm";
 import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/field";
 import type { ValidateWorkflow, WorkflowCheck } from "../client";
+import { docText, issueMarks, nodeAt, selectionAfter, tryEdit } from "../lib/canvas";
 import { metaOf } from "../lib/runGraph";
 import { cn } from "../lib/cn";
+import { useHistory } from "../lib/useHistory";
 import { drawnNodeCount, type GraphMarks, nodesWord } from "../lib/wfGraph";
 import { type Issue, type Json, lineCol, lintWorkflow, nodeAtOffset, parseWithSpans, spanOf } from "../lib/workflowDoc";
 
 const LINE_PX = 20;
+/** Whether JSON that parsed is a workflow object at all: the workflow panel reads its fields. */
+const isWorkflowObject = (value: unknown): value is WorkflowDocument => typeof value === "object" && value !== null && !Array.isArray(value);
 const CHECK_MS = 400;
 
 type Check = { text: string; check: WorkflowCheck } | { text: string; failed: string } | "unsupported" | null;
@@ -46,9 +57,23 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
 /** A workflow's JSON beside its graph. The graph is drawn again as you type (the last text that parsed stays drawn while
  *  the JSON is broken), marked NEW and EDITED against the saved revision, with its removed nodes listed; the problems the
  *  console can see are listed under the text by line, and the server's own refusal of a save beside them. Clicking a node
- *  selects its JSON; the node the cursor is in is outlined in the graph. `readOnly` (a past revision) shows the JSON and
- *  the marked graph only: the text takes no edit, and nothing is checked, by the server or the console. */
-export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools }: {
+ *  selects its JSON (on the canvas, the text scrolls to it and the focus stays on the canvas); the node the cursor is in
+ *  is outlined in the graph. `readOnly` (a past revision) shows the JSON and
+ *  the marked graph only: the text takes no edit, and nothing is checked, by the server or the console.
+ *
+ *  The graph is also a canvas the workflow is edited on (CanvasLayer): insert a node from the palette, delete, duplicate,
+ *  wrap, unwrap, add and remove branches, and move nodes, by dragging or from a node's menu. Each is one of the DSL's
+ *  pure edits (`@dsl/edit`) on the document the text holds, and the text becomes its document as JSON; the text stays
+ *  the one source, so an edit typed there redraws the canvas. An edit the DSL refuses is named and changes nothing.
+ *  The canvas's undo and redo (Ctrl or Cmd+Z, Shift+Ctrl or Cmd+Z, while the focus is on the canvas) step over its
+ *  edits and the typing between them, giving back the exact text; the text keeps its own undo. Each issue is marked on
+ *  its node. Nothing is edited on the canvas while the text does not parse.
+ *
+ *  Beside the canvas, the selected node's properties are a form (NodeForm): each change is the DSL's edit (a new label
+ *  carries the keys that read it), one step of the canvas's undo, and the errors found on the node are on their fields.
+ *  `nodeForm={false}` leaves the form to the host, which hears the selection through `onSelectNode`; a text the host
+ *  sets is then a step of the undo of its own, apart from the typing. */
+export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions }: {
   text: string;
   onText: (text: string) => void;
   /** The current revision's workflow: the diff is against it. None for a new agent. */
@@ -62,6 +87,15 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   validate?: ValidateWorkflow;
   /** The definition's tools, for the server's check of call nodes. */
   tools?: string[];
+  /** The selected node's path, each time it changes: picked on the canvas, the one an edit left selected, or the one the
+   *  text's cursor is in. Null for none. */
+  onSelectNode?: (path: string | null) => void;
+  /** The node kinds the palette offers: the ones the host's server runs. All of the vocabulary's when not given. */
+  kinds?: readonly string[];
+  /** Whether the editor draws the selected node's form beside the canvas. False when the host draws its own. */
+  nodeForm?: boolean;
+  /** What the form offers beyond the document: the host's GET /v2/capabilities answer, as it is (NodeForm's `options`). */
+  nodeFormOptions?: NodeFormOptions;
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLDivElement>(null);
@@ -78,9 +112,71 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   // The server's answer for this text is the one that counts; the lint shows while it is asked, or when it cannot be.
   const issues = useMemo<Issue[]>(() => (server.mode !== "server" ? lint : [
     ...server.check.issues.map((i) => ({ path: i.path, message: i.message, severity: "error" as const })),
-    ...server.check.warnings.map((w) => (typeof w === "string" ? { path: "", message: w, severity: "warning" as const } : { path: w.path ?? "", message: w.message, severity: "warning" as const })),
+    ...server.check.warnings.map((w) => {
+      if (typeof w !== "string") return { path: w.path ?? "", message: w.message, severity: "warning" as const };
+      // `CODE at <pointer>: <message>` is about the node at its pointer; any other text is about the whole workflow.
+      const at = parsePointerWarning(w);
+      return at?.pointer ? { path: at.pointer, message: at.message, severity: "warning" as const } : { path: "", message: w, severity: "warning" as const };
+    }),
   ]), [server.mode, server.mode === "server" ? server.check : null, lint]); // eslint-disable-line react-hooks/exhaustive-deps
-  const selectedPath = parsed.ok ? nodeAtOffset(parsed.spans, graph.nodes.map((n) => n.path), cursor) : null;
+  // The canvas edits the document the text holds, and only while it parses: the last one that parsed is not the text.
+  const editable = !readOnly && parsed.ok;
+  // The last text typed in the text: the history joins a run of it into one step, and takes any other text the host
+  // sets as a step of its own.
+  const typed = useRef<string | null>(null);
+  const history = useHistory(text, onText, text === typed.current);
+  const canvas = useRef<HTMLDivElement>(null);
+  const [picked, setPicked] = useState<string | null>(null);
+  // The workflow's input and output, asked for from the header while a node is selected: picking a node gives its form back.
+  const [io, setIo] = useState(false);
+  const pick = (path: string | null) => { setIo(false); setPicked(path); };
+  const [refusal, setRefusal] = useState<string | null>(null);
+  // The code an edit left naming a key it renamed (a copy's, whose keys are new): no edit rewrites code. Shown while the
+  // text is the one that edit wrote.
+  const [unrewritten, setUnrewritten] = useState<{ text: string; paths: string[] } | null>(null);
+  const [rootPalette, setRootPalette] = useState(false);
+  const [moving, setMoving] = useState<string | null>(null);
+  const paths = useMemo(() => graph.nodes.map((n) => n.path), [graph]);
+  // A node picked on the canvas (or left selected by an edit) is the selection until the text's cursor is used again.
+  const chosen = editable && picked && paths.includes(picked) ? picked : null;
+  const selectedPath = chosen ?? (parsed.ok ? nodeAtOffset(parsed.spans, paths, cursor) : null);
+  useEffect(() => { onSelectNode?.(selectedPath); }, [selectedPath]); // eslint-disable-line react-hooks/exhaustive-deps
+  const apply: CanvasEdit = (run, how = {}) => {
+    if (!editable) return;
+    const tried = tryEdit(parsed.value as WorkflowDocument, run);
+    if ("refused" in tried) { setRefusal(tried.refused.message); return; }
+    setRefusal(null);
+    const next = docText(tried.result.doc);
+    history.commit(next);
+    const mentions = "mentions" in tried.result && Array.isArray(tried.result.mentions) ? tried.result.mentions as string[] : [];
+    setUnrewritten(mentions.length ? { text: next, paths: mentions } : null);
+    setPicked(selectionAfter(tried.result, how.subject ?? selectedPath, how.adds));
+    if (!how.keepFocus) canvas.current?.focus({ preventScroll: true });
+  };
+  const step = (go: () => boolean) => { if (editable && go()) setRefusal(null); };
+  // The node the form is drawn for, as JSON. A node at its path that the form did not write is another node to the form
+  // (one a delete, move or wrap brought there, or one typed or undone), and the form starts again on it: the last one's
+  // drafts and refusals are not this one's.
+  const formNode = (doc: WorkflowDocument, path: string | null) => (path ? JSON.stringify(nodeAt(doc, path) ?? null) : "");
+  const formSeen = useRef({ path: "", node: "", key: 0 });
+  if (editable) {
+    const node = formNode(parsed.value as WorkflowDocument, selectedPath);
+    if (formSeen.current.path !== (selectedPath ?? "") || formSeen.current.node !== node) formSeen.current = { path: selectedPath ?? "", node, key: formSeen.current.key + 1 };
+  }
+  // The form's edit is a canvas edit, through the same path: one step of the history each, and the node keeps the
+  // selection. The keyboard stays in the form, and the form stays as it is on the node it wrote.
+  const formEdit = (next: WorkflowDocument, result: EditResult | RenameResult) => {
+    if (!editable) return;
+    const path = selectionAfter(result, selectedPath);
+    formSeen.current = { ...formSeen.current, path: path ?? "", node: formNode(next, path) };
+    apply(() => result, { keepFocus: true });
+    // A rename's code that still names the old key is shown by the form, on the field it renamed.
+    setUnrewritten(null);
+  };
+  // The workflow panel's edit, through the same path: one step of the history, the selection kept.
+  const workflowEdit = (_next: WorkflowDocument, result: EditResult) => { if (editable) apply(() => result, { keepFocus: true }); };
+  const formIssues = useMemo<NodeFormIssue[]>(() => [...issues.filter((i) => i.severity === "error"), ...(serverIssues ?? [])]
+    .map((i) => ({ path: i.path, message: i.message })), [issues, serverIssues]);
   const marks = useMemo<GraphMarks>(() => ({
     meta: metaOf(doc, graph),
     diff: diff ? { added: diff.added.map((n) => n.path), edited: [...diff.changed, ...diff.rewritten].map((n) => n.next), moved: diff.moved.map((n) => n.next), removed: diff.removed.map(({ label, kind }) => ({ label, kind })) } : undefined,
@@ -112,6 +208,15 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     t.scrollTop = Math.max(0, (located(start).line - 4) * LINE_PX);
     setCursor(start);
   };
+  // A node picked on the canvas shows its JSON in the text, which keeps no focus from the canvas.
+  useEffect(() => {
+    const s = chosen && parsed.ok ? parsed.spans.get(`${chosen}/label`) ?? parsed.spans.get(chosen) : undefined;
+    const t = area.current;
+    if (!s || !t) return;
+    t.setSelectionRange(s.start, s.end);
+    t.scrollTop = Math.max(0, (located(s.start).line - 4) * LINE_PX);
+  }, [chosen, text]); // eslint-disable-line react-hooks/exhaustive-deps
+  const marksOnNodes = useMemo(() => issueMarks([...issues, ...(serverIssues ?? []).map((e) => ({ path: e.path, message: e.message, severity: "error" as const }))], paths), [issues, serverIssues, paths]);
   // The nodes are what an editor opens on: the text starts scrolled to the root, past the schemas.
   useEffect(() => {
     const s = parsed.ok ? parsed.spans.get("/root") : undefined;
@@ -121,20 +226,37 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const rewired = diff ? diff.edges.added.length + diff.edges.removed.length : 0;
   const changes = diff ? diff.added.length + diff.changed.length + diff.rewritten.length + diff.removed.length + diff.moved.length + rewired : 0;
   const errors = rows.filter((r) => r.severity === "error").length;
+  const warnings = rows.length - errors;
+  // The graph's change against the base, in words. A narrow header cuts it short; its title keeps the whole.
+  const against = baseLabel ?? "the current revision";
+  const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
+  const checkWords = server.mode === "pending" ? "checking..." : "checked by the server";
+  const movingWords = moving ? `Moving ${graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.` : "";
 
   return (
-    <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_7fr]">
-      <div className="flex min-h-0 flex-col border-b xl:border-b-0 xl:border-r">
-        <div className="flex items-center gap-3 border-b px-4 py-2">
-          <span className="caps text-label font-semibold">workflow.json</span>
-          <span className="font-mono text-label text-muted-foreground">{lines} lines</span>
+    // Each column may be narrower than its content: the headers' words do not wrap, and a bare fr track (or a column's
+    // automatic least width) would grow to them and push the page past the view. They are cut short instead.
+    <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]">
+      <div className="flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r">
+        {/* One row, as high as the graph's header beside it: the file's name, its line count and the check's words give way,
+            cut short with the whole in their title, and the counts keep their place on a phone's width. */}
+        <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+          <span className="caps min-w-0 truncate text-label font-semibold" title="workflow.json">workflow.json</span>
+          <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`${lines} lines`}>{lines} lines</span>
           <span className="flex-1" />
-          {readOnly ? <span className="caps text-label text-muted-foreground">Read-only</span> : <>
+          {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">Read-only</span> : <>
           {server.mode === "failed" && parsed.ok
-            ? <span className="font-mono text-label text-warning-text" title={server.failed}>server check failed, showing local checks <Button type="button" onClick={server.retry} size="xs" className="ml-1">Retry</Button></span>
-            : server.mode !== "lint" && parsed.ok && <span className="font-mono text-label text-muted-foreground">{server.mode === "pending" ? "checking..." : "checked by the server"}</span>}
-          {errors ? <span className="caps inline-flex items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
-            : <span className="caps text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+            ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">server check failed, showing local checks</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">Retry</Button></span>
+            : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
+          {/* Problems and warnings counted apart, as the problems list and the canvas's marks tell them apart. */}
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            {errors ? <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
+              : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+            {warnings > 0 && <>
+              <span aria-hidden className="text-label text-muted-foreground">{" · "}</span>
+              <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-warning-text"><TriangleAlert className="size-3.5" aria-hidden />{warnings} {warnings === 1 ? "warning" : "warnings"}</span>
+            </>}
+          </span>
           </>}
         </div>
         <div className="relative flex h-[560px] min-h-0 xl:h-[calc(100vh-390px)] xl:min-h-[440px]">
@@ -144,14 +266,16 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             ))}
           </div>
           <Textarea bare ref={area} value={text} readOnly={readOnly} spellCheck={false} wrap="off" aria-label="Workflow JSON"
-            onChange={(e) => { if (!readOnly) onText(e.target.value); setCursor(e.target.selectionStart); }}
+            onChange={(e) => { if (!readOnly) { typed.current = e.target.value; onText(e.target.value); } setCursor(e.target.selectionStart); }}
+            onFocus={() => setPicked(null)}
             onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
             onScroll={(e) => { if (gutter.current) gutter.current.scrollTop = (e.target as HTMLTextAreaElement).scrollTop; }}
             onKeyDown={(e) => {
               if (e.key !== "Tab" || readOnly) return;
               e.preventDefault();
               const t = e.currentTarget, a = t.selectionStart, b = t.selectionEnd;
-              onText(`${text.slice(0, a)}  ${text.slice(b)}`);
+              typed.current = `${text.slice(0, a)}  ${text.slice(b)}`;
+              onText(typed.current);
               requestAnimationFrame(() => t.setSelectionRange(a + 2, a + 2));
             }}
             className="flex-1 resize-none overflow-auto bg-background px-3 py-3 text-small selection:bg-primary/[0.28] selection:text-foreground focus-visible:outline focus-visible:outline-focus focus-visible:-outline-offset-2 focus-visible:outline-ring"
@@ -170,24 +294,71 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           ))}
         </ul>}
       </div>
-      <div className="flex min-h-0 flex-col">
-        <div className="flex flex-wrap items-center gap-3 border-b px-4 py-2">
-          <span className="caps text-label font-semibold">Graph</span>
-          <span className="font-mono text-label text-muted-foreground">{nodesWord(drawnNodeCount(graph))}</span>
-          {diff && (changes
-            ? <span className="font-mono text-label">{[diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ")} <span className="text-muted-foreground">against {baseLabel ?? "the current revision"}</span></span>
-            : <span className="font-mono text-label text-muted-foreground">Same as {baseLabel ?? "the current revision"}</span>)}
+      <div className="flex min-h-0 min-w-0 flex-col">
+        {/* One row, so undo and redo stay on it: the words give way, cut short with the whole in their title. */}
+        <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+          <span className="caps shrink-0 text-label font-semibold">Graph</span>
+          <span className="shrink-0 font-mono text-label text-muted-foreground">{nodesWord(drawnNodeCount(graph))}</span>
+          {diff && (summary
+            ? <span className="min-w-0 truncate font-mono text-label" title={`${summary} against ${against}`}>{summary} <span className="text-muted-foreground">against {against}</span></span>
+            : <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`Same as ${against}`}>Same as {against}</span>)}
           <span className="flex-1" />
-          {!parsed.ok && good.current && <span className="caps text-label text-warning-text">Showing the last JSON that parsed</span>}
+          {!parsed.ok && good.current && <span className="caps min-w-0 truncate text-label text-warning-text" title="Showing the last JSON that parsed">Showing the last JSON that parsed</span>}
+          {editable && moving && <span role="status" className="flex min-w-0 items-center gap-2 font-mono text-label">
+            <span className="truncate" title={movingWords}>{movingWords}</span>
+            <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
+          </span>}
+          {!readOnly && <span className="flex shrink-0 gap-1">
+            {nodeForm && <Button type="button" variant={io ? "outline" : "ghost"} size="xs" aria-pressed={io} disabled={!editable} onClick={() => setIo((on) => !on)}>Input and output</Button>}
+            <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
+            <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
+          </span>}
         </div>
-        <div className={cn("min-h-[360px] flex-1 overflow-auto bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-5 xl:h-[calc(100vh-330px)] xl:min-h-[480px]", !parsed.ok && "opacity-60")}>
+        {refusal && <p role="alert" className="border-b px-4 py-2 font-mono text-label text-destructive-text">Not changed: {refusal}</p>}
+        {editable && unrewritten?.text === text && <p role="status" data-unrewritten="" className="border-b px-4 py-2 font-mono text-label text-warning-text">
+          Check this code: it still names a key the edit renamed, and no edit rewrites code.{" "}
+          {unrewritten.paths.map((path, i) => {
+            const label = graph.nodes.find((n) => n.path === path)?.label;
+            return <Fragment key={path}>{i > 0 && ", "}<Button type="button" variant="ghost" size="xs" data-mention={path} title={path} onClick={() => pick(path)}>{label ?? path}</Button></Fragment>;
+          })}
+        </p>}
+        <div className="flex min-h-0 flex-1 flex-col 2xl:h-[calc(100vh-330px)] 2xl:min-h-[480px] 2xl:flex-none 2xl:flex-row">
+        <div ref={canvas} data-canvas tabIndex={editable ? -1 : undefined} aria-label={editable ? "The workflow's canvas" : undefined}
+          className={cn("min-h-[360px] min-w-0 flex-1 overflow-auto bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-5 xl:h-[calc(100vh-330px)] xl:min-h-[480px] 2xl:h-auto", !parsed.ok && "opacity-60")}
+          onKeyDown={(e) => {
+            // The canvas's own undo: only for keys pressed on it, never the text's.
+            if (!editable || !(e.metaKey || e.ctrlKey) || e.altKey) return;
+            const key = e.key.toLowerCase();
+            if (key === "z" || key === "y") { e.preventDefault(); step(key === "z" && !e.shiftKey ? history.undo : history.redo); }
+          }}>
           {graph.nodes.length ? (
-            <WorkflowGraph graph={graph} marks={marks} label="The workflow's graph" minScale={0.55} onSelect={(hit) => {
+            <WorkflowGraph graph={graph} marks={marks} label="The workflow's graph" minScale={0.55} roomy={!readOnly} onSelect={(hit) => {
+              if (editable) { pick(hit.path); return; }
               // A node's label is what selects it in the text: a container's whole span would select its body too.
               const s = parsed.ok ? parsed.spans.get(`${hit.path}/label`) ?? parsed.spans.get(hit.path) : undefined;
               if (s) jump(s.start, s.end);
-            }} />
-          ) : <p className="p-6 text-center font-mono text-body text-muted-foreground">No root node to draw yet.</p>}
+            }} overlay={readOnly ? undefined : (layout, scale) => editable && (
+              <CanvasLayer layout={layout} scale={scale} doc={parsed.value as WorkflowDocument} nodes={graph.nodes} selected={selectedPath}
+                onSelect={pick} onEdit={apply} issues={marksOnNodes} kinds={kinds} moving={moving} onMoving={setMoving} />
+            )} />
+          ) : <div className="p-6 text-center">
+            <p className="font-mono text-body text-muted-foreground">No root node to draw yet.</p>
+            {editable && <Button type="button" size="sm" className="mt-3" onClick={() => setRootPalette((o) => !o)}><Plus aria-hidden />Add the first node</Button>}
+            {editable && rootPalette && <NodePalette doc={parsed.value as WorkflowDocument} kinds={kinds} className="mx-auto mt-2 text-left"
+              place={(node) => (d) => insert(d, "", "root", 0, node)} onPick={(run) => { setRootPalette(false); apply(run, { adds: true }); }} onClose={() => setRootPalette(false)} />}
+          </div>}
+        </div>
+        {!readOnly && nodeForm && <aside aria-label="Node properties" className="max-h-[70vh] min-w-0 overflow-auto border-t p-4 2xl:max-h-none 2xl:w-96 2xl:shrink-0 2xl:border-l 2xl:border-t-0">
+          {!parsed.ok ? <p role="status" className="font-mono text-small text-muted-foreground">Fix the JSON to edit a node's properties.</p>
+            : selectedPath && !io ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
+              : <div className="space-y-5">
+                {!selectedPath && <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
+                {isWorkflowObject(parsed.value) && <>
+                  <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />
+                  <WorkflowOutputForm doc={parsed.value} onDoc={workflowEdit} />
+                </>}
+              </div>}
+        </aside>}
         </div>
         <div className="border-t px-4 py-2"><GraphLegend /></div>
       </div>

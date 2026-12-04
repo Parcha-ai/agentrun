@@ -57,6 +57,15 @@ export interface BeforeRequestOptions {
    *  miss can book past the cap, by what it missed (the host bills no more than the cap and absorbs that). Absent: the
    *  worst case, every input token uncached, and no request passes the cap. */
   capPricing?: "expected";
+  /** On a run with rates (serve's `limits.rates`), the host's dollars one of a provider's dollars counts at, by the
+   *  provider a charge names (undefined: one that names none): the cap, its allowances and its model key (modelKeyUsd)
+   *  are the host's dollars, and so is everything judged against them. The request's `spentUsd` and `spentByUsd` are
+   *  then already the host's (runCap's booking reads the run's records at their rates, ratedSessions); this multiplies
+   *  what it prices itself: a model request's price (ModelCapRequest.rate), a paid step's fee and least, each step in
+   *  flight's hold by its provider's rate, and the spentUsd and heldUsd hooks' figures at the rate of a charge naming no
+   *  provider. What it answers to be held, booked and recorded (`holdUsd`, `stoppedUsd`) is the provider's dollars; its
+   *  refusals' words and figures are the host's. Undefined: every figure is the provider's, as ever. */
+  rateOf?(provider: string | undefined): number;
   /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
    *  allowance. It is booked as ever, under its provider. Undefined: none. */
@@ -103,14 +112,15 @@ export type PricedRequest = Pick<Parameters<BeforeRequest>[0], "model" | "route"
  *  back to answer (requestFigures) price it alike: its whole input bound uncached, or on a run that prices "expected"
  *  (`capPricing`) the part its provider is expected to read from its cache at the cache-read rate, until that cache goes
  *  cold (`inputTokensCachedUntil`): runBooking asks again for a request that waits for room, and one that waited past it
- *  is priced uncached. */
-export function capRequestOf(id: string, request: PricedRequest, options: Pick<BeforeRequestOptions, "modelOf" | "capPricing">): ModelCapRequest {
+ *  is priced uncached. On a run with rates (`rateOf`), at its model's provider's rate (ModelCapRequest.rate). */
+export function capRequestOf(id: string, request: PricedRequest, options: Pick<BeforeRequestOptions, "modelOf" | "capPricing" | "rateOf">): ModelCapRequest {
   const model = options.modelOf(request.model, request.route) ?? unpriced(request.model);
   return {
     kind: "model",
     id,
     model,
     inputTokens: request.inputTokensMax,
+    ...(options.rateOf ? { rate: options.rateOf(model.chargedBy) } : {}),
     ...(options.capPricing === "expected" && isFigure(request.inputTokensCached) && request.inputTokensCached > 0 && !(isFigure(request.inputTokensCachedUntil) && Date.now() >= request.inputTokensCachedUntil) ? { cachedInputTokens: request.inputTokensCached } : {}),
     ...(request.outputTokensAsked === undefined ? {} : { outputAsked: request.outputTokensAsked }),
     ...(request.outputTokensLeast === undefined ? {} : { outputTokensLeast: request.outputTokensLeast }),
@@ -133,14 +143,21 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // A step the host absorbs is never asked of the rule: held at its fee when it has one, else at nothing.
     const provider = request.paid ? request.paid.charged_by : asked.model.chargedBy;
     if (absorbed(provider)) return isFigure(request.feeUsd ?? 0) ? { holdUsd: request.feeUsd ?? 0 } : undefined;
+    // On a run with rates, what the step's provider's dollars count at (its model's, as `asked` is priced; a paid call's
+    // charged_by), and a figure the host gives that names no provider at the rate of one that names none.
+    const rateOf = options.rateOf;
+    const rate = rateOf ? rateOf(provider) : undefined;
+    const unnamed = (usd: number | null): number | null => (rateOf && isFigure(usd) ? usd * rateOf(undefined) : usd);
     // Each request in flight at what the host held for it, else its worst case at the limit it was admitted with; one with
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
+    // On a run with rates, at its provider's rate.
     let inFlight = 0;
     const flights: { chargedBy?: string; figure: number }[] = [];
     for (const flight of request.inFlight) {
       if (absorbed(flight.chargedBy)) continue;
-      const figure = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
-      if (figure === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
+      const held = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
+      if (held === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
+      const figure = rateOf ? held * rateOf(flight.chargedBy) : held;
       inFlight += figure;
       flights.push({ ...(flight.chargedBy === undefined ? {} : { chargedBy: flight.chargedBy }), figure });
     }
@@ -148,12 +165,12 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // $0 only with no hook: a figure that is not one (null, undefined, NaN, Infinity, below 0), the runner's or a hook's,
     // makes the run's spend or holds unknown, refused by the rule, never free and never room. Each part is checked before
     // it is summed: a positive part would hide a negative one in the sum ($1 and -$0.50 read as a valid $0.50).
-    const toolSpent = options.spentUsd ? options.spentUsd() : 0;
+    const toolSpent = unnamed(options.spentUsd ? options.spentUsd() : 0);
     // What the providers the host absorbs spent is not the run's to cap.
     const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
     const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !absorbed(by)));
     const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
-    const toolHeld = options.heldUsd ? options.heldUsd() : 0;
+    const toolHeld = unnamed(options.heldUsd ? options.heldUsd() : 0);
     const heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
     // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
@@ -164,8 +181,13 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // paidCall), its words naming it, beside the run's spend and holds.
     if (request.paid) {
       try {
-        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: request.feeUsd ?? 0, basis: request.paid.basis, ...(request.paid.least ? { least: request.paid.least } : {}) }, { capUsd, spentUsd, heldUsd, ...within });
-        return { holdUsd: judged.heldUsd };
+        // On a run with rates, judged in the host's dollars (its price and least at its provider's rate), and held in its
+        // provider's: its price as given when the rule holds all of it.
+        const fee = request.feeUsd ?? 0;
+        const least = request.paid.least;
+        const toolHold = rate === undefined ? fee : fee * rate;
+        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: toolHold, basis: request.paid.basis, ...(least ? { least: rate === undefined ? least : { ...least, usd: least.usd * rate } } : {}) }, { capUsd, spentUsd, heldUsd, ...within });
+        return { holdUsd: rate === undefined ? judged.heldUsd : judged.heldUsd === toolHold ? fee : judged.heldUsd / rate };
       } catch (error) {
         if (error instanceof CapRefused) return refusalOf(error);
         throw error;
@@ -211,7 +233,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         const capCut = shareWhole !== undefined
           ? besideShare !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, besideShare + shareWhole + keepBack) } : undefined
           : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
-        return { holdUsd: judged.heldUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: judged.stoppedUsd, ...(capCut ? { capCut } : {}) };
+        // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
+        const modelRate = sized.rate;
+        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number) => judged.stoppedUsd(streamed) / modelRate };
+        return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.
         if (error instanceof CapRefused) return refusalOf(error);

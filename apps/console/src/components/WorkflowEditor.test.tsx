@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import { ClientError } from "@/lib/client";
+import type { WorkflowCheck } from "@/workflow-ui/client";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -23,6 +24,49 @@ describe("WorkflowEditor", () => {
     await mount({ text: JSON.stringify(wf(["b", "a", "c"]), null, 2), onText: () => {}, base: wf(["a", "b", "c"]), baseLabel: "rev 1" });
     expect(box.textContent).not.toContain("Same as rev 1");
     expect(box.textContent).toMatch(/moved|connections? changed/);
+  });
+  it("keeps each header to one row: the change summary and the check's words are cut short, with the whole in a title", async () => {
+    vi.useFakeTimers();
+    const validate = vi.fn(async () => ({ ok: true, issues: [], warnings: [] }));
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, base: wf(["a"]), baseLabel: "revision 1, the saved one", validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    const summary = box.querySelector<HTMLElement>("[title^='1 new']")!;
+    expect(summary.title).toBe("1 new · 1 connection changed against revision 1, the saved one");
+    expect(summary.className).toMatch(/\btruncate\b/);
+    const checked = box.querySelector<HTMLElement>("[title='checked by the server']")!;
+    expect(checked.className).toMatch(/\btruncate\b/);
+    // Undo and redo sit in the summary's row, which does not wrap.
+    const row = summary.parentElement!;
+    expect(row.querySelector("[aria-label='Undo']")).toBeTruthy();
+    expect(row.className).not.toMatch(/flex-wrap/);
+    expect(checked.parentElement!.className).not.toMatch(/flex-wrap/);
+  });
+  it("lets the graph's column be narrower than its header's words, so the words give way and nothing runs off the page", async () => {
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, base: wf(["a"]), baseLabel: "revision 1, the saved one" });
+    const grid = box.firstElementChild as HTMLElement;
+    // A bare fr track is at least as wide as its content's min-content; the header's words do not wrap, so they would set it.
+    expect(grid.className).toMatch(/xl:grid-cols-\[minmax\(420px,5fr\)_minmax\(0,7fr\)\]/);
+    for (const column of grid.children) expect((column as HTMLElement).className).toMatch(/\bmin-w-0\b/);
+    const summary = box.querySelector<HTMLElement>("[title^='1 new']")!;
+    expect(summary.className).toMatch(/\bmin-w-0\b/);
+    expect(summary.className).toMatch(/\btruncate\b/);
+  });
+  it("counts the warnings in its header beside the problems, as the canvas and the problems list tell them apart", async () => {
+    vi.useFakeTimers();
+    const header = () => [...box.querySelectorAll("span")].find((s) => s.textContent === "workflow.json")!.parentElement!;
+    const answer: WorkflowCheck = { ok: false, issues: [{ path: "/root/steps/0", code: "NODE_FIELD_INVALID", message: "Step a is wrong." }], warnings: [{ path: "/root/steps/1", message: "Step b may be wrong." }] };
+    const validate = vi.fn(async () => answer);
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    // One of each: the list holds both, and the header says both.
+    expect(box.querySelectorAll("[aria-label='Problems'] li")).toHaveLength(2);
+    expect(header().textContent).toContain("1 problem · 1 warning");
+    // Warnings alone: the server takes the workflow, and the header says so and counts them.
+    answer.ok = true; answer.issues = []; answer.warnings.push({ path: "", message: "The workflow may be slow." });
+    await act(async () => { root!.render(createElement(WorkflowEditor, { text: JSON.stringify(wf(["a", "c"]), null, 2), onText: () => {}, validate })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(header().textContent).toContain("Valid · 2 warnings");
+    expect(header().textContent).not.toContain("problem");
   });
   it("names a failed server check, shows the local checks, and asks again on Retry", async () => {
     vi.useFakeTimers();

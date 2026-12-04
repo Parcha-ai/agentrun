@@ -8,18 +8,24 @@
 // On one locked thread it refuses uid 0 and mixed ids, has the kernel kill it when its caller goes (--parent, the
 // caller's own pid: if that is no longer its parent, the caller is gone and nothing runs), drops every capability, caps
 // the uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, 1 to 65536), starts a session of its own, marks
-// every descriptor above 2 close-on-exec, sets its limits (CPU time always: --cpu, 900 s by default, 1 to 86400), sets
-// no_new_privs, confines the file system with Landlock (read and execute beneath the --read paths, nothing else), loads
-// a seccomp filter (filter.go), and then execs PROGRAM with an empty environment. It refuses, in words and with exit
-// 126, when any layer fails: nothing runs half-confined. What stays reachable: a path's metadata (stat: names, sizes
-// and times, never contents), and the program's own stdio. The parent-death signal holds for a program inside its
-// engine; one past it can drop it (an exec from another thread), and its CPU limit then ends it if it loops.
+// every descriptor above 2 close-on-exec, sets its limits (CPU time always: --cpu, 900 s by default, 1 to 86400; no
+// core, file writes, locked memory, real-time or raised priority, or POSIX message queues), sets no_new_privs, confines
+// the file system with Landlock (read and execute beneath the --read paths, nothing else), loads a seccomp filter
+// (filter.go), and then execs PROGRAM with an empty environment. It refuses, in words and with exit 126, when any layer
+// fails: nothing runs half-confined. What stays reachable: a path's metadata (stat: names, sizes and times, never
+// contents), and the program's own stdio. The parent-death signal holds for a program inside its engine; one past it
+// can drop it (an exec from another thread), and its CPU limit then ends it if it loops.
 //
 //	agentrun-jail probe [--victim PID] [--secret PATH] [--scratch DIR]
 //
 // applies the same layers to itself, execs itself as exec execs a program, tries each reach a script must not have
 // (rows.go) against the victim (by default its parent: the server that asks), and prints what held as JSON; it exits
-// 0 only if every layer held and every reach was blocked.
+// 0 only if every layer held, every reach was blocked, and its report was written (to a pipe or a terminal).
+//
+//	agentrun-jail pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... -- PROGRAM [ARGS...]
+//
+// confines a coding CLI that runs for hours, starts its own processes, writes its folders and reaches its own ports:
+// pane.go. pane-rows is its probe, run as the program of a pane; pane-tty, its probe of a terminal made outside it.
 //
 // Unlike agentrun-runas beside it, this binary has no file capabilities and every uid may run it: a run's process
 // starts it, whatever uid that run has. Build with CGO_ENABLED=0.
@@ -56,7 +62,9 @@ const (
 )
 
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N]" +
-	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]"
+	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]" +
+	" | pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
+	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
 
 // Every layer is per thread until the exec: everything runs on the main thread.
 func init() { runtime.LockOSThread() }
@@ -81,6 +89,14 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		return cmdProbe(args[1:], stdout, stderr)
 	case "probe-rows":
 		return cmdProbeRows(args[1:], stdout, stderr)
+	case "pane":
+		return cmdPane(args[1:], stderr)
+	case "pane-child":
+		return cmdPaneChild(args[1:], stderr)
+	case "pane-rows":
+		return cmdPaneRows(args[1:], stdout, stderr)
+	case "pane-tty":
+		return cmdPaneTty(args[1:], stdout, stderr)
 	}
 	return usage(stderr)
 }
@@ -229,7 +245,7 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 	layers, err := confine(policy{parent: caller, reads: []string{self}, cpu: defaultCPU, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
 	said, _ := json.Marshal(layers)
 	if err != nil {
-		return printReport(stdout, report{Arch: native.name, Layers: layers})
+		return printReport(stdout, stderr, report{Arch: native.name, Layers: layers})
 	}
 	err = syscall.Exec(self, []string{self, "probe-rows", strconv.Itoa(t.victim), t.secret, t.scratch, string(said)}, []string{})
 	say(stderr, "probe: exec %s: %v", self, err)
@@ -327,12 +343,17 @@ func cmdProbeRows(args []string, stdout, stderr io.Writer) int {
 	for _, l := range layers {
 		ok = ok && l.OK
 	}
-	return printReport(stdout, report{Arch: native.name, OK: ok, Layers: layers, Rows: rows})
+	return printReport(stdout, stderr, report{Arch: native.name, OK: ok, Layers: layers, Rows: rows})
 }
 
-func printReport(stdout io.Writer, r report) int {
+func printReport(stdout, stderr io.Writer, r report) int {
 	out, _ := json.Marshal(r)
-	fmt.Fprintf(stdout, "%s\n", out)
+	// A report not written is a failed probe: its status is what a caller that reads none of it goes by. Past the
+	// jail's layers, stdout takes it only as a pipe or a terminal (a regular file can't grow under RLIMIT_FSIZE 0).
+	if _, err := fmt.Fprintf(stdout, "%s\n", out); err != nil {
+		say(stderr, "probe: its report was not written (%v): give it a pipe", err)
+		return 1
+	}
 	if !r.OK {
 		return 1
 	}

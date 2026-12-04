@@ -140,7 +140,7 @@ func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			want("ioprio_set(WHO_PROCESS, 0)", run(t, ins, a.audit, n("ioprio_set"), 1, 0, 0), retAllow)
 			want("ioprio_set(WHO_PROCESS, another)", run(t, ins, a.audit, n("ioprio_set"), 1, 77, 0), retEPERM)
 			want("ioprio_set(WHO_USER, 0)", run(t, ins, a.audit, n("ioprio_set"), 3, 0, 0), retEPERM)
-			for cmd, answer := range map[uint64]uint32{8: retEPERM, 15: retEPERM, 10: retEPERM, 1: retAllow, 2: retAllow, 3: retAllow, 4: retAllow, 1030: retAllow} {
+			for cmd, answer := range map[uint64]uint32{8: retEPERM, 15: retEPERM, 10: retEPERM, 1024: retEPERM, 1026: retEPERM, 1: retAllow, 2: retAllow, 3: retAllow, 4: retAllow, 1025: retAllow, 1030: retAllow} {
 				want("fcntl cmd "+strconv.Itoa(int(cmd)), run(t, ins, a.audit, n("fcntl"), 0, cmd), answer)
 			}
 			for cmd, answer := range map[uint64]uint32{0x8901: retEPERM, 0x8902: retEPERM, 0x5421: retAllow, 0x541b: retAllow} {

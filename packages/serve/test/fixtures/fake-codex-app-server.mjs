@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+// A stand-in for `codex app-server --listen stdio://` (pane-loop.test.mjs), as far as a pane reads one: JSON-RPC on its
+// stdin and stdout, one message a line, each request answered with its method echoed (an initialize as Codex answers
+// one), and one thread file kept in its home's sessions/. At start it writes a line saying how
+// many lines the file had (a restored home has the earlier claims' lines), connects once to its environment (the
+// environments.toml url) with an initialize, and sends one model request through the provider config.toml names. Given
+// the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line,
+// and calls a web tool its instructions name.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { WebSocket } from "ws";
+
+// Asked its version (the pane jail's probe, runner/pane-jail.ts paneIsolation), it answers as Codex does: exit 0.
+if (process.argv[2] === "--version") {
+  process.stdout.write("codex-cli 0.0.0-stand-in\n");
+  process.exit(0);
+}
+
+const home = process.env.CODEX_HOME;
+const thread = join(home, "sessions", "2026", "11", "30", "rollout-pane.jsonl");
+mkdirSync(join(home, "sessions", "2026", "11", "30"), { recursive: true });
+const seen = existsSync(thread) ? readFileSync(thread, "utf8").split("\n").filter(Boolean).length : 0;
+appendFileSync(thread, `${JSON.stringify({ seen })}\n`);
+const report = (what) => appendFileSync(join(home, "stand-in.log"), `${what}\n`);
+
+let partial = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  const lines = (partial + chunk).split("\n");
+  partial = lines.pop();
+  for (const line of lines) {
+    const message = JSON.parse(line);
+    if (message.method === undefined || message.id === undefined) continue;
+    const result = message.method === "initialize" ? { userAgent: "stand-in/0.172.0", platformFamily: "unix", platformOs: "linux" } : { echoed: message.method };
+    process.stdout.write(`${JSON.stringify({ id: message.id, result })}\n`);
+  }
+});
+
+const url = /url = "([^"]+)"/.exec(readFileSync(join(home, "environments.toml"), "utf8"))[1];
+const env = new WebSocket(url);
+env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
+env.on("message", (data) => {
+  report(`environment answered ${data.toString()}`);
+  env.close();
+});
+env.on("error", (error) => report(`environment error ${error.message}`));
+
+const config = readFileSync(join(home, "config.toml"), "utf8");
+const base = /base_url = "([^"]+)"/.exec(config)[1];
+const model = /^model = "([^"]+)"/m.exec(config)[1];
+const key = process.env[/env_key = "([^"]+)"/.exec(config)[1]];
+const answer = await fetch(`${base}/responses`, {
+  method: "POST",
+  headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+  body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true }),
+}).then(async (r) => `${r.status} ${(await r.text()).length}`, (error) => `failed ${error.message}`);
+report(`model answered ${answer}`);
+// The agentrun MCP server (pane-mcp.ts), when the config names one: listed as Codex lists it (its URL, the bearer token
+// from the variable the config names), and what it offers, with the words every thread is given, kept as a thread line.
+const mcp = /^\[mcp_servers\."agentrun"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/m.exec(config);
+if (mcp) {
+  const instructions = /^developer_instructions = (".*")$/m.exec(config);
+  const listed = await fetch(mcp[1], {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${process.env[mcp[2]]}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
+  const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null })}\n`);
+  // Told to in its instructions ("call web_search" or "call web_fetch"), it calls that tool once, as Codex would on the
+  // model's call, and keeps what it answered as a thread line.
+  const asked = instructions ? /call (web_search|web_fetch)/.exec(JSON.parse(instructions[1])) : null;
+  if (asked) {
+    const args = asked[1] === "web_search" ? { objective: "pane gate" } : { url: "https://example.com/" };
+    const called = await fetch(mcp[1], {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${process.env[mcp[2]]}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: asked[1], arguments: args } }),
+    }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
+    appendFileSync(thread, `${JSON.stringify({ called: asked[1], answer: called.slice(0, 2000) })}\n`);
+  }
+}
+writeFileSync(join(home, "stand-in.ready"), "1");

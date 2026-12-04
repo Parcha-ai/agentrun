@@ -1,5 +1,5 @@
 // What every step shares: its record, its bounds (deadline, signal, pay) and the scores' arithmetic.
-import { type Fee, type Pay, PaidRefused } from "../fees.js";
+import { type Fee, type FeeLedger, type Pay, PaidRefused } from "../fees.js";
 import { type Cost, DecideError, type DecisionPay, type Temperature, type Tokens, type Trimmed, type Verdicts, type WebDecider } from "./decider.js";
 import { codeOf, costOf, unbilled } from "./failure.js";
 
@@ -32,6 +32,8 @@ export type DecisionRecord = {
   /** The snippets cut so a search's state fits STATE_BUDGET_BYTES; the model still reads them whole. */
   trimmed?: Trimmed;
   error?: { code: string; message: string };
+  /** Why nothing was asked: a search with no results; a fetch with no page, or one that asked for a part ("no task":
+   *  nothing to judge the page against). */
   skipped?: "no results" | "no page" | "no task";
   scored: Scored[];
 };
@@ -76,33 +78,24 @@ const chargedLine = (fee: Fee, cost: Cost | undefined): Fee => {
   return cost.usd <= fee.usd ? { ...fee, usd: cost.usd, basis: said } : { ...fee, basis: `the hold; ${said} was $${cost.usd}` };
 };
 
-/** `pay` as a decider's: each request's fee goes on `lines` once it is sent; one answered is charged at the cost its
- *  answer reports (`costOf`), capped at its hold, or at the hold when it reports none, as Pay's `charged` tells the
- *  cap; one refused unbilled settles at $0 (answered as a 4xx, which a cap books at nothing). Its line becomes that
- *  charge (chargedLine; a $0 line) only once the cap's settle is written, so the receipt says what the cap booked: a
- *  settle that failed (Pay's `settled`) leaves the line at the hold, as the cap keeps it. */
-export const decisionPay = (pay: Pay, lines: Fee[]): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost): Promise<T> => {
+/** `pay` as a decider's, each request's line on `fees` (FeeLedger) once it is sent: one answered is charged at the cost
+ *  its answer reports (`costOf`; chargedLine), capped at its hold, or at the hold when it reports none; one refused
+ *  unbilled is never billed, its line $0 saying why. The line says what the cap booked once its settle is written; a
+ *  settle that failed leaves it at the hold, saying the charge it would have had. */
+export const decisionPay = (pay: Pay, fees: FeeLedger): DecisionPay => async <T>(fee: Fee, send: () => Promise<T>, costOf?: (answer: T) => Cost): Promise<T> => {
   let done: { value: T } | undefined;
   let failed: { error: unknown } | undefined;
-  let charge = fee.usd;
-  let at = -1;
-  let line: Fee | undefined;
-  let booked = true;
-  await pay(fee, async () => {
-    at = lines.push(fee) - 1;
+  await fees.pay(pay, fee, async () => {
     try {
       done = { value: await send() };
-      line = chargedLine(fee, costOf?.(done.value));
-      charge = line.usd;
-      return new Response(null, { status: 200 });
     } catch (error) {
       if (!unbilled(error)) throw error;
       failed = { error };
-      line = { ...fee, usd: 0, basis: `not billed (${codeOf(error)})` };
-      return new Response(null, { status: 400 });
+      return { unbilled: codeOf(error) };
     }
-  }, () => charge, (landed) => { booked = landed; });
-  if (line) lines[at] = booked ? line : { ...fee, basis: `${fee.basis}; its settle failed, so the hold stands, not $${line.usd} (${line.basis})` };
+    const line = chargedLine(fee, costOf?.(done.value));
+    return line === fee ? { billed: true } : { billed: true, cost: { usd: line.usd, basis: line.basis } };
+  }, "decision");
   if (done) return done.value;
   throw failed ? failed.error : new PaidRefused(`${fee.name} was not sent`);
 };
@@ -156,9 +149,14 @@ export async function bounded<T>(ask: (ctx: { signal: AbortSignal; deadlineMs: n
 export const skipped = (decider: WebDecider, op: DecisionRecord["op"], why: NonNullable<DecisionRecord["skipped"]>, n = 0): DecisionRecord =>
   recordOf({ status: "skipped", provider: decider.id, op, items: { in: n, kept: n }, why });
 
-export function failed(decider: WebDecider, op: DecisionRecord["op"], n: number, ms: number, requests: number, failure: Failure): DecisionRecord {
+/** The record of a step that failed: it ran nothing, and says why. */
+export type FailedRecord = DecisionRecord & { ran: false; error: { code: string; message: string } };
+
+export function failed(decider: WebDecider, op: DecisionRecord["op"], n: number, ms: number, requests: number, failure: Failure): FailedRecord {
   const { code, message, cost } = failure;
-  return recordOf({ status: "failed", provider: decider.id, op, items: { in: n, kept: n }, latency_ms: ms, cost, requests, error: { code, message } });
+  const error = { code, message };
+  // recordOf sets both already; restating them keeps each key where it is and types the record as failed.
+  return { ...recordOf({ status: "failed", provider: decider.id, op, items: { in: n, kept: n }, latency_ms: ms, cost, requests, error }), ran: false, error };
 }
 
 export function ran(decider: WebDecider, op: DecisionRecord["op"], got: Verdicts, ms: number, requests: number, scored: Scored[], dropped: DecisionRecord["dropped"], kept = got.verdicts.length - dropped.length): DecisionRecord {
@@ -171,7 +169,7 @@ export const threePlaces = (p: number) => String(Math.round(p * 1000) / 1000);
 export const twoPlaces = (p: number) => Math.round(p * 100) / 100;
 /** Highest score first, a refused one (null) after every scored one; ties are left to the sort's stability. */
 export const byScore = (a: number | null, b: number | null) => (b ?? -1) - (a ?? -1);
-/** An item's label under label, rerank+label and looking_for: `relevance`, its score to two places; none where refused. */
+/** An item's label under ranking and in a find's chunks: `relevance`, its score to two places; none where refused. */
 export const relevanceOf = (score: number | null): { relevance?: number } => (score === null ? {} : { relevance: twoPlaces(score) });
 /** Whether drop leaves out an item scored `score`: never a refused one. */
 export const drops = (score: number | null) => score !== null && 1 - score >= THRESHOLD;

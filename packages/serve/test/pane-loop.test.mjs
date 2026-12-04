@@ -1,0 +1,854 @@
+// A pane (runner/pane-loop.ts): a run that is a person's Codex session, its loop on the runner, its commands in a
+// sandbox made when needed. Its threads outlive each claim in the journal; it parks when nothing uses it and an attach
+// wakes it; a stop ends it.
+//
+// The integration tests run the real runner and store with a stand-in app-server (fixtures/fake-codex-app-server.mjs)
+// and a stand-in sandbox: a computer client whose processes run on this machine. Nothing is rented or downloaded.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { EventEmitter } from "node:events";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { parse as parseToml } from "smol-toml";
+import { fileURLToPath } from "node:url";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
+const { activityClock } = await import("../dist/runner/activity-clock.js");
+const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
+const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { localFolderOf } = await import("../dist/workspace/local.js");
+const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { saveToolSettings } = await import("../dist/tool-plane.js");
+const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+const { archilControlFetch } = await import("./archil-control-fake.mjs");
+
+const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
+const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
+const SEAL_KEY = Buffer.alloc(32, 7);
+const RUN = "run-pane";
+
+const scratch = (t, name) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+const until = async (done, what, ms = 20_000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
+test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an agent whose computer is a sandbox", () => {
+  const on = { [CODEX_TUI_FLAG]: "1" };
+  assert.deepEqual(paneIssues({}, {}), [], "no pane asked");
+  assert.deepEqual(paneIssues({ pane: "codex" }, {}).map((i) => [i.field, i.reason]), [["pane", "not_allowed"]]);
+  assert.deepEqual(paneIssues({ pane: "codex" }, on), []);
+  assert.deepEqual(paneIssues({ pane: "claude" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  assert.deepEqual(paneIssues({ pane: "codex", hold: true }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
+  assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");
+  assert.equal(paneOf({}, "sandbox"), undefined);
+});
+
+// A pane's session works in the agent's workspace, and its one budget is its cap, which every model request is judged by:
+// what its loop never applies is refused at the start in words, never taken and ignored.
+test("a pane start refuses what a pane never applies: uploads (file_ids), budgets beside the cap (limits), cap_pricing and ceiling_usd", () => {
+  const on = { [CODEX_TUI_FLAG]: "1" };
+  const refused = (body) => paneIssues({ pane: "codex", max_cost_usd: 5, ...body }, on).map((i) => [i.field, i.reason]);
+  assert.deepEqual(refused({ file_ids: ["file_1"] }), [["file_ids", "not_an_option"]], "an upload is never put in the agent's workspace");
+  assert.deepEqual(refused({ file_ids: [] }), [], "no file asked");
+  assert.deepEqual(refused({ limits: { time_usd: 1, other_usd: 2, allowances: [{ provider: "openrouter", usd: 2 }] } }), [["limits", "not_an_option"]], "allowances");
+  assert.deepEqual(refused({ limits: { time_usd: 4, other_usd: 1, rates: { openrouter: 1.5 } } }), [["limits", "not_an_option"]], "rates");
+  assert.deepEqual(refused({ cap_pricing: "expected" }), [["cap_pricing", "not_an_option"]]);
+  assert.deepEqual(refused({ ceiling_usd: 10 }), [["ceiling_usd", "not_an_option"]]);
+  assert.deepEqual(refused({}), [], "the cap alone");
+  for (const issue of paneIssues({ pane: "codex", file_ids: ["file_1"], limits: {}, cap_pricing: "expected", ceiling_usd: 10 }, on)) assert.ok(issue.fix, `${issue.field} says what to do`);
+  assert.deepEqual(paneIssues({ file_ids: ["file_1"], limits: {}, cap_pricing: "expected" }, on), [], "a run that is no pane is not judged here");
+});
+
+test("a pane's model goes where a Codex run's goes: on OpenRouter's key alone, OpenRouter's own Responses API, priced by its catalog entry", async () => {
+  const asked = [];
+  const price = () => 0.5;
+  const model = await paneModel({ provider: "openrouter", modelId: "openai/gpt-6.1-sol" }, undefined, { OPENROUTER_API_KEY: "or-test" }, async (named) => (asked.push(named), price));
+  assert.equal(new URL(model.origin).hostname, "openrouter.ai", "sent to OpenRouter itself, never through a translation");
+  assert.equal(model.model, "openai/gpt-6.1-sol");
+  assert.equal(await model.credential(), "or-test");
+  assert.equal(model.fetch, undefined, "no route translation in between");
+  assert.deepEqual(asked, ["openrouter/openai/gpt-6.1-sol"]);
+  assert.equal(model.price, price);
+  await assert.rejects(paneModel({ provider: "anthropic", modelId: "claude-sonnet-5-5" }, undefined, { OPENROUTER_API_KEY: "or-test" }, async () => price), /OpenAI models/, "a model Codex does not run is refused in providerFor's words");
+});
+
+test("threads: what was mirrored is restored as it was; a partial last line waits for its end; a path that leaves sessions/ is never read or written", async (t) => {
+  const a = scratch(t, "pane-threads-a");
+  const files = join(a, "sessions", "2026", "11", "30");
+  mkdirSync(files, { recursive: true });
+  writeFileSync(join(files, "rollout-1.jsonl"), '{"n":1}\n{"n":2}\n{"par');
+  const pieces = [];
+  const sizes = new Map();
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  await mirrorThreads(a, sizes, put);
+  assert.deepEqual(pieces.map((p) => p.data), [{ path: "2026/11/30/rollout-1.jsonl", text: '{"n":1}\n{"n":2}\n' }]);
+  await mirrorThreads(a, sizes, put);
+  assert.equal(pieces.length, 1, "nothing new: nothing mirrored");
+  appendFileSync(join(files, "rollout-1.jsonl"), 'tial":3}\n');
+  await mirrorThreads(a, sizes, put);
+  assert.deepEqual(pieces.map((p) => p.data.text), ['{"n":1}\n{"n":2}\n', '{"partial":3}\n']);
+
+  const b = scratch(t, "pane-threads-b");
+  const restored = await restoreThreads(b, [...pieces, { kind: ROLLOUT, data: { path: "../escape.jsonl", text: "x\n" } }, { kind: "other", data: { path: "o.jsonl", text: "o\n" } }]);
+  assert.equal(readFileSync(join(b, "sessions", "2026", "11", "30", "rollout-1.jsonl"), "utf8"), '{"n":1}\n{"n":2}\n{"partial":3}\n');
+  assert.deepEqual([...restored], [["2026/11/30/rollout-1.jsonl", 30]]);
+  assert.throws(() => readFileSync(join(b, "escape.jsonl")), "a path out of sessions/ is never written");
+  // A restored home mirrors only what grows past what it was given.
+  const again = [];
+  await mirrorThreads(b, restored, async (path, text) => void again.push(text));
+  assert.deepEqual(again, []);
+});
+
+test("threads: the mirror reads, as the runner, only regular files beneath Codex's own sessions/: a link the CLI makes there (sessions/ itself moved aside for one, a file, a folder, a hard link) mirrors nothing it names", async (t) => {
+  // The CLI writes its home (pane-jail.ts) and the runner mirrors what it finds there: whatever the CLI links in would
+  // go to the journal and come back where the CLI reads it at the next claim.
+  const outside = scratch(t, "pane-threads-runner");
+  writeFileSync(join(outside, "rollout-secret.jsonl"), '{"runner":"secret"}\n');
+  mkdirSync(join(outside, "keys"));
+  writeFileSync(join(outside, "keys", "k.jsonl"), '{"runner":"key"}\n');
+  const home = scratch(t, "pane-threads-links");
+  const sessions = join(home, "sessions");
+  mkdirSync(join(sessions, "2026"), { recursive: true });
+  writeFileSync(join(sessions, "2026", "own.jsonl"), '{"own":1}\n');
+  const mirrored = async () => {
+    const out = [];
+    await mirrorThreads(home, new Map(), async (path, text) => void out.push({ path, text }));
+    return out;
+  };
+  assert.deepEqual(await mirrored(), [{ path: "2026/own.jsonl", text: '{"own":1}\n' }], "its own thread, mirrored");
+  symlinkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "file-link.jsonl"));
+  symlinkSync(join(outside, "keys"), join(sessions, "dir-link"));
+  linkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "hard.jsonl"));
+  assert.deepEqual((await mirrored()).map((m) => m.path), ["2026/own.jsonl"], "a linked file, a linked folder and a hard link: none read");
+  // A folder on the way that is a link (what a folder swapped mid-walk is): the handle's path is not the one looked up.
+  const via = join(scratch(t, "pane-threads-via"), "home-link");
+  symlinkSync(home, via);
+  const through = [];
+  await mirrorThreads(via, new Map(), async (path) => void through.push(path));
+  assert.deepEqual(through, [], "a file reached through a link on the way: none read");
+  renameSync(sessions, join(home, "moved"));
+  symlinkSync(outside, sessions);
+  assert.deepEqual(await mirrored(), [], "sessions/ itself a link: nothing read");
+});
+
+test("threads: on a host with no /proc/self/fd (macOS) a thread file is still read, and still only the one at its own path", async (t) => {
+  const outside = scratch(t, "pane-own-runner");
+  writeFileSync(join(outside, "secret.jsonl"), '{"runner":"secret"}\n');
+  // Its real path: a Mac's TMPDIR is under /var, a link to /private/var.
+  const home = realpathSync(scratch(t, "pane-own-home"));
+  writeFileSync(join(home, "own.jsonl"), '{"own":1}\n');
+  const noProc = (at) => ownGrowth(at, 0, false);
+  assert.equal((await noProc(join(home, "own.jsonl")))?.toString("utf8"), '{"own":1}\n', "its own thread, read without /proc");
+  symlinkSync(join(outside, "secret.jsonl"), join(home, "file-link.jsonl"));
+  assert.equal(await noProc(join(home, "file-link.jsonl")), undefined, "a link: not read");
+  linkSync(join(outside, "secret.jsonl"), join(home, "hard.jsonl"));
+  assert.equal(await noProc(join(home, "hard.jsonl")), undefined, "a hard link: not read");
+  const via = join(scratch(t, "pane-own-via"), "home-link");
+  symlinkSync(home, via);
+  assert.equal(await noProc(join(via, "own.jsonl")), undefined, "a file reached through a link on the way: not read");
+});
+
+test("threads: a draining mirror (after the session stopped) reads a file to its last whole line, however far past one read it grew; a tick reads once", async (t) => {
+  const home = scratch(t, "pane-threads-drain");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // 40 lines of 512 KiB: 20 MiB, past one read's 16 MiB; then half a line, which waits for its end.
+  const line = (n) => `{"n":${String(n).padStart(4, "0")},"pad":"${"y".repeat(512 * 1024 - 22)}"}\n`;
+  const whole = Array.from({ length: 40 }, (_, n) => line(n)).join("");
+  writeFileSync(join(home, "sessions", "rollout-drain.jsonl"), `${whole}{"half":`);
+  const tick = [];
+  await mirrorThreads(home, new Map(), async (path, text) => void tick.push(text));
+  assert.equal(tick.length, 1, "a tick reads once");
+  assert.ok(tick[0].length <= 16 * 1024 * 1024 && whole.startsWith(tick[0]), "a tick takes one read's whole lines, the rest left for the next");
+  const out = [];
+  await mirrorThreads(home, new Map(), async (path, text) => void out.push(text), { drain: true });
+  assert.equal(out.join(""), whole, "every whole line in one draining mirror, the half line left");
+});
+
+test("threads: a tick mirror reads each file once, so a live CLI that keeps a line's end just past it holds no tick", async (t) => {
+  const home = scratch(t, "pane-threads-tick");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // 20 MiB with no line's end but its first byte: every read is a full one whose last line's end is its first byte.
+  const file = join(home, "sessions", "rollout-live.jsonl");
+  writeFileSync(file, `\n${"a".repeat(20 * 1024 * 1024)}`);
+  const fd = openSync(file, "r+");
+  t.after(() => closeSync(fd));
+  let puts = 0;
+  // The CLI, live: each time the mirror takes a line, one more line's end just past it, in place.
+  const put = async () => {
+    puts += 1;
+    if (puts > 3) throw new Error("a tick mirror is still reading what a live CLI keeps writing");
+    writeSync(fd, "\n", puts);
+  };
+  await mirrorThreads(home, new Map(), put);
+  assert.equal(puts, 1, "one read of the file, one line mirrored; the rest waits for the next tick");
+});
+
+test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
+  const home = scratch(t, "pane-threads-long");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // Past 16 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
+  const long = `{"a":"${"x".repeat(16 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
+  const file = join(home, "sessions", "rollout-long.jsonl");
+  writeFileSync(file, long);
+  const sizes = new Map();
+  const pieces = [];
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  for (let pass = 0; pass < 3; pass++) await mirrorThreads(home, sizes, put);
+  appendFileSync(file, '{"after":1}\n');
+  for (let pass = 0; pass < 2; pass++) await mirrorThreads(home, sizes, put);
+  assert.ok(pieces.length >= 2, "the long line went in more than one piece");
+  assert.ok(pieces.every((p) => !p.data.text.includes("\uFFFD")), "no piece cut inside a character");
+  assert.equal(pieces.map((p) => p.data.text).join(""), `${long}{"after":1}\n`, "every byte, in order, the line after it too");
+  const back = scratch(t, "pane-threads-long-back");
+  await restoreThreads(back, pieces);
+  assert.ok(readFileSync(join(back, "sessions", "rollout-long.jsonl")).equals(readFileSync(file)), "restored byte for byte");
+});
+
+test("the shared sandbox: made once for every need, let go only once nothing has worked on the clock for its idle time, each user told; a failed make is made again at the next need", async () => {
+  const clock = activityClock();
+  let makes = 0;
+  const released = [];
+  let fail = false;
+  const box = sharedBox(async () => {
+    makes += 1;
+    if (fail) throw new Error("no box");
+    const n = makes;
+    return { client: { n }, codex: "/c", release: async () => void released.push(n) };
+  }, 60, clock);
+  const told = [];
+  const [one, two] = await Promise.all([box.get(() => told.push("a")), box.get(() => told.push("b"))]);
+  assert.equal(one, two);
+  assert.equal(makes, 1);
+  clock.work.start();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.deepEqual(released, [], "kept while a request is in flight");
+  clock.work.end(Date.now());
+  await until(() => released.length === 1, "let go once idle", 2_000);
+  assert.deepEqual(told.sort(), ["a", "b"]);
+  fail = true;
+  await assert.rejects(box.get(() => {}), /no box/);
+  fail = false;
+  const three = await box.get(() => {});
+  assert.equal(three.client.n, 3, "the failed make was not kept: the next need made one");
+  await box.drop("test");
+  assert.deepEqual(released, [1, 3]);
+});
+
+test("the shared sandbox: a need that comes while the last one is still being let go waits for its release before a new one is made, so the claim never has two at once", async () => {
+  // A pane's sandboxes are one claim's, at one epoch: a create while the last still holds the folder finds it held by a
+  // computer of its own epoch, which a create never forces off, and is refused.
+  const events = [];
+  let finish;
+  let makes = 0;
+  const box = sharedBox(async () => {
+    makes += 1;
+    const n = makes;
+    events.push(`make ${n}`);
+    return {
+      client: { n },
+      codex: "/c",
+      release: () => (events.push(`release ${n} begins`), n === 1 ? new Promise((resolve) => { finish = () => (events.push("release 1 ends"), resolve()); }) : Promise.resolve()),
+    };
+  }, 60_000, activityClock());
+  await box.get(() => {});
+  const dropping = box.drop("idle");
+  await until(() => finish !== undefined, "the first release began", 2_000);
+  const next = box.get(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(events, ["make 1", "release 1 begins"], "no sandbox is made while the last is being let go");
+  finish();
+  const two = await next;
+  await dropping;
+  assert.equal(two.client.n, 2);
+  assert.deepEqual(events, ["make 1", "release 1 begins", "release 1 ends", "make 2"]);
+  await box.drop("test");
+});
+
+test("the shared sandbox: a drop for one sandbox (`only`) lets it go while it is the current one, and the next need makes a new one; for one already let go it drops nothing", async () => {
+  let makes = 0;
+  const released = [];
+  const box = sharedBox(async () => {
+    makes += 1;
+    const n = makes;
+    return { client: { n }, codex: "/c", release: async () => void released.push(n) };
+  }, 60_000, activityClock());
+  const told = [];
+  const first = await box.get(() => told.push("gone"));
+  await box.drop("lost", first);
+  assert.deepEqual(released, [1], "the lost one let go");
+  assert.deepEqual(told, ["gone"], "its user told");
+  const second = await box.get(() => {});
+  assert.equal(second.client.n, 2, "the next need made a new one");
+  await box.drop("lost again", first);
+  assert.deepEqual(released, [1], "a loss of the one already let go drops nothing");
+  assert.equal(await box.get(() => {}), second, "the new one serves on");
+  await box.drop("test");
+  assert.deepEqual(released, [1, 2]);
+});
+
+test("a push through the session's sandbox is work on its clock from before it picks where to read until it ends: the sandbox's idle time passing under a slow copy lets nothing go; once the push ends, it goes at its idle time", async () => {
+  const clock = activityClock();
+  const released = [];
+  let live;
+  const box = sharedBox(async () => {
+    live = "box 1";
+    return { client: {}, codex: "/c", release: async () => void (live = undefined, released.push(1)) };
+  }, 40, clock);
+  await box.get(() => {});
+  let copied;
+  const read = async (held) => (await new Promise((resolve) => (copied = resolve)), { workspace: held, where: "copy" });
+  const pushFrom = pushThroughBox(() => clock, () => live, () => undefined, read);
+  const pushing = pushFrom(async (from) => (await new Promise((resolve) => setTimeout(resolve, 150)), { from, releasedBeforeItEnded: [...released] }));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(released, [], "kept while the push copies the workspace through it, past its idle time");
+  copied();
+  assert.deepEqual(await pushing, { from: { workspace: "box 1", where: "copy" }, releasedBeforeItEnded: [] }, "read through the live sandbox, kept until the push ended");
+  assert.equal(clock.busy(), false, "the push's work ended with it");
+  await until(() => released.length === 1, "let go at its idle time once the push ended", 2_000);
+  await assert.rejects(pushThroughBox(() => clock, () => undefined, () => undefined, read)(async () => { throw new Error("no push"); }), /no push/);
+  assert.equal(clock.busy(), false, "a push that threw ended its work too");
+  await box.drop("test");
+});
+
+test("a push while the last sandbox is still being let go waits for that release before it picks where to read: the disk, once its mount is gone, never a push queued behind the mount", async () => {
+  const events = [];
+  let finish;
+  const going = new Promise((resolve) => (finish = () => (events.push("release ends"), resolve())));
+  const pushFrom = pushThroughBox(() => activityClock(), () => undefined, () => going, async () => assert.fail("no sandbox is live"));
+  const pushing = pushFrom(async (from) => (events.push(`push from ${from === undefined ? "the disk" : "a sandbox"}`), "pushed"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(events, [], "nothing is pushed while the release runs");
+  finish();
+  assert.equal(await pushing, "pushed");
+  assert.deepEqual(events, ["release ends", "push from the disk"]);
+});
+
+/** A WebSocket's stand-in for the bridge: frames in by emit, out into `sent`. */
+const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, sent: [], send(frame) { this.sent.push(frame); }, close() { this.readyState = 3; this.emit("close"); } });
+
+test("the bridge: Codex's resume of an exec-server that went with its sandbox is closed with no sandbox made", async () => {
+  let asked = 0;
+  const box = { get: async () => (asked += 1, assert.fail("no sandbox for a resume")), drop: async () => {} };
+  const ws = fakeSocket();
+  bridgeConnection(ws, box, new Set(), { clock: activityClock() });
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "c", resumeSessionId: "s-1" } })));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ws.readyState, 3, "closed");
+  assert.equal(asked, 0);
+});
+
+test("the bridge sends the frames that came while a write was on its way in one write, in their order, work on the clock until each request is answered", async () => {
+  // Each process.write is a round trip to the sandbox (over E2B an HTTP request to envd).
+  const writes = [];
+  let release;
+  const answered = new Promise((resolve) => (release = resolve));
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") return { ok: true, value: { id: "p1" } };
+      if (method === "process.write") {
+        writes.push(Buffer.from(params.data, "base64").toString("utf8"));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { ok: true, value: {} };
+      }
+      if (method === "process.read") return answered.then(() => ({ ok: true, value: { data: Buffer.from('{"id":1,"result":{}}\n').toString("base64"), nextOffset: 21, exited: true } }));
+      return { ok: true, value: {} };
+    },
+  };
+  const counts = { busy: 0, idle: 0 };
+  const box = { get: async () => ({ client, codex: "/opt/codex" }), drop: async () => {} };
+  const clock = { work: { start: () => void (counts.busy += 1), end: () => void (counts.idle += 1) }, attach: { start() {}, end() {} } };
+  const ws = fakeSocket();
+  bridgeConnection(ws, box, new Set(), { clock });
+  for (const frame of ['{"id":1,"method":"initialize","params":{}}', "b2", "c3", "d4"]) ws.emit("message", Buffer.from(frame));
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.equal(writes.join(""), '{"id":1,"method":"initialize","params":{}}\nb2\nc3\nd4\n', "every frame, once, in order");
+  assert.ok(writes.length <= 2, `${writes.length} writes for 4 frames sent at once`);
+  assert.deepEqual(counts, { busy: 1, idle: 0 }, "busy while its request waits");
+  release();
+  await until(() => ws.sent.length === 1, "the answer relayed", 2_000);
+  assert.deepEqual(counts, { busy: 1, idle: 1 });
+});
+
+/** A sandbox's computer client whose processes run here (process.* and exec.run as the computer protocol has them). */
+function localSandbox() {
+  const procs = new Map();
+  let next = 0;
+  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
+  const client = {
+    async call(method, params) {
+      if (method === "process.start") {
+        const id = `p${++next}`;
+        made.started.push(params.argv.slice(1).join(" "));
+        const child = spawn(process.execPath, [EXEC_SERVER], { stdio: ["pipe", "pipe", "ignore"] });
+        const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
+        const wakeAll = () => p.waiters.splice(0).forEach((w) => w());
+        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wakeAll()));
+        child.on("exit", () => ((p.exited = true), wakeAll()));
+        procs.set(id, p);
+        return { ok: true, value: { id } };
+      }
+      const p = procs.get(params?.id);
+      if (method === "process.write") return p.child.stdin.write(Buffer.from(params.data, "base64")), { ok: true, value: {} };
+      if (method === "process.signal") return p?.child.kill("SIGKILL"), { ok: true, value: {} };
+      if (method === "process.read") {
+        if (p.out.length <= params.offset && !p.exited) await new Promise((resolve) => { p.waiters.push(resolve); setTimeout(resolve, Math.min(params.waitMs ?? 1000, 1000)); });
+        const data = p.out.subarray(params.offset);
+        return { ok: true, value: { data: data.toString("base64"), nextOffset: params.offset + data.length, exited: p.exited && p.out.length <= params.offset + data.length } };
+      }
+      if (method === "exec.run") return { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } };
+      return { ok: false, error: { code: "unknown_method", method } };
+    },
+  };
+  const computerForClaim = async (_claim, _store, deps) => {
+    made.count += 1;
+    // How the pane asked for it: a sandbox not started now is made at the run's first tool call of it
+    // (computer-for-claim.ts lazyLaunch), and a pane's commands come from its Codex session, never from a tool call.
+    made.startNow.push(deps.startNow === true);
+    // The folder the sandbox mounts.
+    made.workspaces.push(localFolderOf(deps.workspace));
+    // The provider settings it was made with (Archil's region among them in Mode 2).
+    made.settings.push(deps.settings);
+    // What the claim tells when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
+    made.lost.push(deps.onLost);
+    // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
+    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+  };
+  return { computerForClaim, made };
+}
+
+/** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code." } = {}) {
+  const dir = scratch(t, "pane-run");
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" } } });
+  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  // What the server keeps before the claim (a Mode 2 server's Archil settings and key).
+  await setup?.(server);
+
+  const requests = [];
+  const gw = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    // Only the Responses requests count: something else on the machine may probe a new loopback port.
+    if (req.method !== "POST" || !req.url.endsWith("/responses")) return void res.writeHead(404).end();
+    requests.push(`${req.method} ${req.url} ${body.length}`);
+    const events = [
+      { type: "response.created", response: { id: "r1", object: "response", status: "in_progress" } },
+      { type: "response.completed", response: { id: "r1", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gw.close(resolve)));
+  const origin = `http://127.0.0.1:${gw.address().port}`;
+  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling: 4096, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+
+  const sandbox = localSandbox();
+  const logged = [];
+  const host = {
+    // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
+    env: { PATH: process.env.PATH, AGENT_MODEL_BASE_URL: origin },
+    data: dir,
+    journal: (claim) => store.journal(claim),
+    store,
+    sealKey: SEAL_KEY,
+    routeOf: async () => route,
+    computerForClaim: sandbox.computerForClaim,
+    computerDeps: {},
+    log: (line) => logged.push(line),
+    paneTimes: { idleMs, mirrorMs },
+    paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL },
+    ...hosted,
+  };
+  // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
+  const claimed = new Proxy(store, { get: (target, key) => (key === "journal" ? (claim) => journalOf(target.journal(claim)) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+  const runner = startRunner({
+    store: claimed, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
+  });
+  t.after(() => runner.close().catch(() => {}));
+  const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
+  return { server, store, sandbox, logged, requests, entries, runner, dir };
+}
+
+test("a pane: claimed, its session handed over and its first thread mirrored into the run's journal; idle, it parks; an attach wakes it, its thread restored; a stop ends it for good", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500 });
+  const said = () => logged.join("\n");
+  const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
+  // The thread's lines as mirrored, in order, whatever the mirror's batches: the stand-in's count of what it found at
+  // start, then the agentrun MCP server's tools it listed.
+  const lines = async () => (await rollouts()).map((r) => r.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  // A pane has no messages of its own (they are its session's): its status is its session's, live or parked.
+  const view = () => viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  const status = async () => {
+    const now = await view();
+    return `${now.status}/${now.state}`;
+  };
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over"));
+  assert.equal(await status(), "working/idle", "a live pane reads working, waiting on its person");
+  await until(async () => (await lines()).length === 2, `its first thread lines mirrored: ${said()}`);
+  assert.deepEqual((await rollouts()).map((r) => r.path), (await rollouts()).map(() => "2026/11/30/rollout-pane.jsonl"));
+  assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "a pane with no repository is given the agentrun MCP server for its web tools alone");
+  assert.match((await lines())[1].instructions, /^Code\.\n\n.*names no repository/s, "every thread is given its agent's instructions, then what the claim made of the repository");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
+  assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
+  assert.deepEqual(sandbox.made.startNow, [true], "the pane's sandbox is started when it is asked for, never left to a tool call of the run's");
+  assert.deepEqual(sandbox.made.workspaces, [join(dir, "disk", "agents", agentDirName("agent-1"), "workspace")], "the pane mounts its agent's workspace, not its run's folder");
+  assert.notEqual(sandbox.made.workspaces[0], runFolder(dir, "agent-1", RUN));
+  assert.equal(sandbox.made.released, 1, "the park let it go");
+  assert.equal(requests.length, 1, `its model request reached the run's model: ${requests.join(" | ")} ${said()}`);
+  const parked = await server.runs.get(RUN);
+  assert.ok(parked.costUsd > 0, `the session's model request was booked: ${JSON.stringify((await entries()).filter((e) => e.kind.startsWith("runner.")).map((e) => e.data))} ${said()}`);
+  const kinds = (await entries()).map((e) => e.kind);
+  assert.deepEqual(kinds.filter((k) => k.startsWith("runner.")), ["runner.request", "runner.turn"]);
+  assert.equal(await status(), "input_required/idle", "a parked pane waits for its person to attach");
+  // Its cost is its booking (it has no usage row of its own: its turns are its session's), as its end's will be.
+  assert.equal((await view()).cost.usd, parked.costUsd, "a parked pane reads the cost it booked");
+
+  // An attach wakes it: a new claim, its home restored from the journal (the stand-in counts the lines it found).
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 });
+  assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
+  await until(async () => (await lines()).length === 4, `the woken session's lines mirrored: ${said()}`);
+  assert.deepEqual((await lines()).slice(2).map((line) => line.seen ?? line.mcp), [2, ["web_fetch", "web_search"]], "the woken session found its thread as it was");
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now.runner === null && now;
+  }, `the stop ends the pane: ${said()}`);
+  assert.deepEqual([row.outcome, row.summary], ["cancelled", "stopped by a person"], "a pane takes no message that could reopen it: its stop ends it for good");
+  assert.equal(await status(), "cancelled/idle", "a stopped pane reads as a stopped run does");
+  assert.ok(row.costUsd > parked.costUsd, "the woken claim's request booked on the same run");
+  assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
+  const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
+  assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
+  const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(async () => (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) !== undefined, `the pane is handed over: ${said()}`);
+  assert.match(said(), /codex-attach: pane_isolation: none \(gate: a pane's CLI must signal its own processes and no other.*nothing ran\)/, said());
+  assert.notEqual((await server.runs.get(RUN)).state, "failed");
+
+  // A jail that fails for anything else (here a layer, on a host that has the tiers) fails the pane: it never runs bare.
+  const broken = join(scratch(t, "pane-broken-jail"), "jail");
+  writeFileSync(broken, `#!/bin/sh\necho "agentrun-jail: files: landlock_add_rule /opt: permission denied; nothing ran" >&2\nexit 126\n`, { mode: 0o755 });
+  const failing = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: broken } } });
+  await until(async () => (await failing.server.runs.get(RUN)).state === "failed", `the pane fails: ${failing.logged.join("\n")}`);
+  assert.match((await failing.server.runs.get(RUN)).summary, /the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule/);
+  assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
+
+  const jailed = await paneRun(t, {});
+  await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
+  assert.match(jailed.logged.join("\n"), /codex-attach: pane_isolation: B\b/);
+});
+
+test("a mirror whose journal write failed is tried again at the next tick: the thread's lines land once, none lost or doubled", { timeout: 120_000 }, async (t) => {
+  let failed = 0;
+  // The first write of a thread's lines refused, as a store's blip would; every other write goes through.
+  const journalOf = (real) => new Proxy(real, {
+    get(target, key) {
+      if (key === "commit") {
+        return async (batches, ...rest) => {
+          if (failed === 0 && batches.flat().some((w) => w.type === "entry" && w.value.kind === ROLLOUT)) {
+            failed += 1;
+            throw new Error("the store refused the write");
+          }
+          return target.commit(batches, ...rest);
+        };
+      }
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const { server, entries, logged } = await paneRun(t, { journalOf });
+  const said = () => logged.join("\n");
+  const lines = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  await until(async () => (await lines()).length === 2, `the thread's lines mirrored after the failed write: ${said()}`);
+  assert.equal(failed, 1, "one write was refused");
+  assert.match(said(), /its threads could not be mirrored: the store refused the write/);
+  assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch", "web_search"]], "each line once, in order");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a pane's sandbox found lost is let go, so the session's next need makes a new one rather than every command answering the loss; a loss told again for the one let go drops nothing", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged } = await paneRun(t);
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  assert.equal(typeof sandbox.made.lost[0], "function", "the pane's claim is told of a loss");
+  sandbox.made.lost[0]("the sandbox was lost");
+  await until(() => sandbox.made.released === 1, `the lost sandbox let go: ${said()}`);
+  assert.match(said(), /the sandbox goes \(it was lost: the sandbox was lost\)/);
+  sandbox.made.lost[0]("the sandbox was lost");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(sandbox.made.released, 1, "a loss told again for the one already let go drops nothing");
+  assert.equal((await server.runs.get(RUN)).state, "running", "the pane goes on");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
+  const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
+  const envs = [];
+  const { logged, entries } = await paneRun(t, { launched: { plane }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
+  assert.equal(envs.length, 1);
+  assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), plane, "the launch's plane is the web tools' env's");
+});
+
+test("a pane's web tools get the web keys saved in Settings, as a headless run's web tools do", { timeout: 120_000 }, async (t) => {
+  const envs = [];
+  const setup = async (server) => {
+    await putSealedKey(server, SEAL_KEY, "FIRECRAWL_API_KEY", "fc-saved-not-a-secret");
+    await putSealedKey(server, SEAL_KEY, "PARALLEL_API_KEY", "parallel-saved-not-a-secret");
+  };
+  const { logged, entries } = await paneRun(t, { setup, launched: { plane: { web_search: "parallel", web_fetch: "firecrawl" } }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
+  assert.equal(envs.length, 1);
+  assert.equal(envs[0].FIRECRAWL_API_KEY, "fc-saved-not-a-secret", "the Firecrawl key saved in Settings reaches web_search and web_fetch");
+  assert.equal(envs[0].PARALLEL_API_KEY, "parallel-saved-not-a-secret", "and Parallel's, where the plane hands it a tool, as a headless claim lays it");
+  assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), { web_search: "parallel", web_fetch: "firecrawl" });
+});
+
+/** A pane whose stand-in calls `tool` once through the agentrun MCP server, the server's settings `settings` and the
+ *  launch's `quotas`: what the call answered, the web stub's calls, and the call's journal records. */
+async function gatedCall(t, tool, { settings, quotas } = {}) {
+  const ran = [];
+  const stub = { web_search: async () => (ran.push("web_search"), { ok: true, text: "found" }), web_fetch: async () => (ran.push("web_fetch"), { ok: true, text: "page" }) };
+  const { server, entries, logged } = await paneRun(t, {
+    instructions: `Code. Then call ${tool}.`,
+    setup: async (store) => void (settings && (await saveToolSettings(store, settings))),
+    ...(quotas ? { launched: { tool_quotas: quotas } } : {}),
+    hosted: { paneWeb: () => stub },
+  });
+  const said = () => logged.join("\n");
+  const line = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((one) => JSON.parse(one)).find((one) => one.called), `the stand-in's call answered: ${said()}`);
+  const records = (await entries()).filter((e) => e.kind === KINDS.callStart || e.kind === KINDS.callEnd).map((e) => e.data);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  return { answer: line.answer, ran, records };
+}
+
+test("a pane's web call runs when the run's settings allow it, journaled done", { timeout: 120_000 }, async (t) => {
+  const { answer, ran, records } = await gatedCall(t, "web_search");
+  assert.deepEqual(ran, ["web_search"]);
+  assert.match(answer, /found/);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "done"]);
+});
+
+test("a pane's web call the server's settings deny is refused in the gate's words and never sent", { timeout: 120_000 }, async (t) => {
+  const { answer, ran, records } = await gatedCall(t, "web_fetch", { settings: { web_fetch: { permission: "deny" } } });
+  assert.deepEqual(ran, [], "the page was never read");
+  assert.match(answer, /isError/);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_fetch", "refused"]);
+  assert.match(records[1].output, /web_fetch/);
+});
+
+test("a pane's web call a setting puts to a person is refused, nothing sent: a pane's call has no one to ask", { timeout: 120_000 }, async (t) => {
+  const { ran, records } = await gatedCall(t, "web_search", { settings: { web_search: { permission: "ask" } } });
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "refused"]);
+  assert.match(records[1].output, /no one to ask/);
+});
+
+test("a pane's web call past the run's tool quota is refused in the quota's words, never sent", { timeout: 120_000 }, async (t) => {
+  const { ran, records } = await gatedCall(t, "web_search", { quotas: [{ tools: ["web_search"], most: 0 }] });
+  assert.deepEqual(ran, []);
+  assert.deepEqual(records.map((r) => r.status ?? r.tool), ["agentrun.web_search", "refused"]);
+  assert.match(records[1].output, /tool quota of at most/);
+});
+
+test("a pane of an agent with a repository: cloned into the agent's workspace at the claim, every thread told so, and Codex given the agentrun MCP server with its tools", { timeout: 120_000 }, async (t) => {
+  const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const gh = join(scratch(t, "pane-gh"), "gh");
+  const pull = pullRepo(gh, "acme/widgets");
+  git(pull.bare, "config", "uploadpack.allowFilter", "true");
+  // A public repository: this server has no GitHub App, so the clone is anonymous.
+  const site = await gitHttp(t, gh);
+  const { server, entries, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url } });
+  const said = () => logged.join("\n");
+  const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
+  assert.deepEqual(told.mcp, ["open_pull_request", "push_branch", "web_fetch", "web_search"], "Codex reached the server with the token its environment holds");
+  assert.ok(told.instructions.startsWith("Code.\n\n"), `every thread is given the agent's own instructions first: ${JSON.stringify(told.instructions).slice(0, 120)}`);
+  assert.match(told.instructions, /cloned the repository acme\/widgets/, "every thread is told what the claim made of the repository");
+  assert.match(told.instructions, /push_branch/);
+  const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
+  assert.equal(git(workspace, "symbolic-ref", "HEAD"), "refs/heads/main");
+  assert.equal(git(workspace, "rev-parse", "HEAD"), pull.base);
+  assert.equal(git(workspace, "remote", "get-url", "origin"), `${site.url}/acme/widgets.git`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("the runner's Codex is fetched into the server's data directory while the agent's repository is cloned, not after", { timeout: 120_000 }, async (t) => {
+  const { existsSync } = await import("node:fs");
+  const { gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const gh = join(scratch(t, "pane-gh"), "gh");
+  pullRepo(gh, "acme/widgets");
+  const site = await gitHttp(t, gh);
+  const fetched = [];
+  let workspace;
+  const fetch = async (cache) => {
+    fetched.push({ cache, cloned: existsSync(join(workspace, ".git")) });
+    return APP_SERVER;
+  };
+  const { server, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url, paneCodex: { fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  assert.ok(existsSync(join(workspace, ".git")), "the repository was cloned");
+  assert.deepEqual(fetched, [{ cache: join(dir, "cache", "codex"), cloned: false }], "fetched once, into the data directory, before the clone was done");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a stop to a parked pane ends it with no session started and no sandbox made", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged } = await paneRun(t, { idleMs: 1_500 });
+  const said = () => logged.join("\n");
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks: ${said()}`);
+  const made = sandbox.made.count;
+  const started = logged.filter((line) => /Codex session for run/.test(line)).length;
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now.runner === null && now;
+  }, `the stop ends the parked pane: ${said()}`);
+  assert.equal(row.outcome, "cancelled");
+  assert.equal(sandbox.made.count, made, `no sandbox made for a stop: ${said()}`);
+  assert.equal(logged.filter((line) => /Codex session for run/.test(line)).length, started, `no session started for a stop: ${said()}`);
+});
+
+test("a runner's stop lets the pane's sandbox go before what the claim holds (its Archil keys) is dropped", { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged, runner } = await paneRun(t);
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over");
+  await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${said()}`);
+  await runner.close();
+  assert.equal(sandbox.made.released, 1, `the stop let the sandbox go: ${said()}`);
+  assert.equal(sandbox.made.heldAtRelease, true, `the sandbox was let go while the claim still held its keys, so its folder's modes and links are recorded: ${said()}`);
+});
+
+test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as every run's claim does, so an Archil computer can be made", { timeout: 120_000 }, async (t) => {
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+  };
+  const { server, sandbox, logged } = await paneRun(t, { setup, hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${logged.join("\n")}`);
+  await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
+  assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
+});
+
+test("the session's environments.toml names the box alone: default = \"box\", include_local = false, its one environment the bridge on loopback, so Codex's model shell never runs on the runner", { timeout: 120_000 }, async (t) => {
+  // With the pinned Codex's unified exec on, this file is what keeps the model's commands off the runner: Codex offers a
+  // "local" environment (app-server's own host) unless include_local is false. The front drops every environment a TUI
+  // names (codex-front-methods.test.mjs, "a turn's overrides that name a place").
+  const { server, dir, logged } = await paneRun(t);
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  const panes = join(scratchFolder(dir, "agent-1", RUN), "pane");
+  const file = await until(() => existsSync(panes) && readdirSync(panes).map((epoch) => join(panes, epoch, "codex-home", "environments.toml")).find((one) => existsSync(one)), `the session's environments.toml written: ${said()}`);
+  const environments = parseToml(readFileSync(file, "utf8"));
+  assert.equal(environments.default, "box");
+  assert.equal(environments.include_local, false, "no environment on the runner's own host");
+  assert.deepEqual(environments.environments.map((one) => one.id), ["box"], "the box alone");
+  assert.match(environments.environments[0].url, /^ws:\/\/127\.0\.0\.1:\d+$/, "the bridge to the sandbox's exec-server, on loopback");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a runner's stop mirrors what the thread gained since the last mirror before the home goes, so the next claim restores it whole", { timeout: 120_000 }, async (t) => {
+  // No mirror on the session's timer before the stop: every line the thread has reaches the journal at the stop alone.
+  const { server, dir, logged, runner, entries } = await paneRun(t, { mirrorMs: 600_000 });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  const panes = join(scratchFolder(dir, "agent-1", RUN), "pane");
+  await until(() => existsSync(panes) && readdirSync(panes).some((epoch) => existsSync(join(panes, epoch, "codex-home", "stand-in.ready"))), `the stand-in wrote its thread: ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === ROLLOUT).length, 0, "nothing mirrored before the stop");
+  await runner.close();
+  const text = (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("");
+  assert.equal(text.split("\n").filter(Boolean).length, 2, `the thread's lines mirrored at the stop: ${said()}`);
+});
+
+test("a pane's model request is judged by the cap's rule before it is sent: one whose input and output could pass the cap is refused unsent; a raise is taken by the cap's rule", { timeout: 120_000 }, async (t) => {
+  // $0.000001: under $1 per million input tokens, any request's input bound alone passes it.
+  const { server, requests, logged, entries } = await paneRun(t, { launched: { max_cost_usd: 0.000001 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the stand-in went on past its refused request: ${said()}`);
+  assert.equal(requests.length, 0, `no request reached the model: ${requests.join(" | ")}`);
+  assert.deepEqual((await entries()).filter((e) => e.kind.startsWith("runner.")), [], "nothing booked for a request never sent");
+  await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 0.0000001 } });
+  await until(async () => (await server.commands(RUN, 0)).find((one) => one.kind === "raise")?.refused, `a lower cap is refused: ${said()}`);
+  await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
+  await until(async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "raise").at(-1)?.takenAt, `the raise is taken: ${said()}`);
+  assert.deepEqual((await entries()).filter((e) => e.kind === "agentrun.raise").map((e) => e.data.capUsd), [5], "its entry says the raised cap");
+});
+
+test("a pane whose earlier claim was lost mid-request books that request cut at its hold, in the run's conversation, and a capped pane goes on sending: the cut answers the request it books", { timeout: 120_000 }, async (t) => {
+  const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+  // What an earlier claim left: its request booked in the run's conversation, its answer never (the claim lost as it streamed).
+  const setup = async (server) => {
+    const seed = await server.claim(RUN, "earlier-claim", { leaseMs: 30_000 });
+    const journal = server.journal(seed);
+    const id = await journal.mintId();
+    const result = await journal.commit([[
+      { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+      { type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "runner.request", data: { turn: 1, model: "gpt-5.4-mini", aggregate: true, heldUsd: 0.001 } } },
+    ]], () => {}, BACKGROUND_CONTEXT);
+    assert.ok(result.stored, `the earlier claim's request is in the journal: ${result.refused}`);
+    await server.release(seed);
+  };
+  const { server, requests, logged, entries } = await paneRun(t, { setup, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length > 0, `the capped pane's request reached the model, its earlier request's cost known at most its hold: ${said()}`);
+  const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+  const cut = turns.find((e) => e.data.cut === true);
+  assert.equal(cut?.data.turn, 1, "the earlier request is booked cut");
+  assert.equal(cut?.data.bookedUsd, 0.001, "at its hold");
+  assert.equal(String(cut?.conversationId), String(ROOT_CONVERSATION_ID), "in the run's conversation, where its request is");
+});

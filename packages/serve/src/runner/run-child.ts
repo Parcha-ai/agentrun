@@ -21,10 +21,14 @@ import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
 import type { JournalReads, Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
+import { startSecretlint } from "../secret-cut.js";
 
 /** When this module's body began, after every import (secrets.js's too), on the process's own clock from its start
  *  (performance.timeOrigin): its `child.import` step, said at the claim's start, once the run's id is known. */
 const importedMs = performance.now();
+// The key scan a checkpoint runs (secret-cut.ts secretsIn) loads secretlint apart: started now, once the imports are done,
+// and not waited for, so it loads while the claim starts; the first checkpoint waits for it, and refuses if it failed.
+startSecretlint();
 
 /** How often the run's process reads its loop's held state (LoopDeps.live) and posts it to its runner when it moved: the
  *  runner's live ticker reads the newest it was posted. */
@@ -41,6 +45,9 @@ const channel = new Channel(socket, {
   // Each call carries the ledger of the tool call it is made in: what the runner does for it (an MCP tool's call, a
   // computer's) books on the run's one ledger, as it would in the run's own process.
   context: carriedLedger,
+  // A handed object the runner calls back while it serves one of this process's calls (a computer client given to a
+  // Workspace) runs in that call's context: its own calls are still the tool call's.
+  reenters: true,
 });
 // A keyless hold the run meets is the server's (web-holds.ts): handed to the runner, whose server keeps it. An end JSON
 // cannot carry (none named) goes as null.

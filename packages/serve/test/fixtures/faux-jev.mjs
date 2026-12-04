@@ -30,6 +30,8 @@ export default async function fakeJev(url, init = {}) {
   if (auth !== `Bearer ${CANARY}`) return new Response(JSON.stringify({ detail: "invalid key" }), { status: 401, headers: { "content-type": "application/json" } });
   if (new URL(String(url)).pathname === "/v1/models") return new Response(JSON.stringify({ models: [{ name: "jev-latest", description: "General-purpose system one model.", release_date: "2026-09-15" }] }), { status: 200, headers: { "content-type": "application/json" } });
   const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([id, q]) => {
+    // AGENTRUN_TEST_FAUX_JEV_REFUSE: every question is answered with a refusal.
+    if (process.env.AGENTRUN_TEST_FAUX_JEV_REFUSE) return [id, { type: "refusal" }];
     if (q.type === "choice") {
       const options = Object.keys(q.criteria);
       return [id, { type: "choice", choice: options[0], confidence: 0.8, probabilities: Object.fromEntries(options.map((o, i) => [o, i === 0 ? 0.85 : 0.15 / Math.max(1, options.length - 1)])) }];

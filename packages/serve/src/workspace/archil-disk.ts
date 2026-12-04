@@ -43,6 +43,7 @@
 //   somewhere below 14 MB, measured live) and the exit code. The SDK retries it only when the connection failed, so a
 //   line never runs twice. With no image, Archil's default exec image (measured live: git 2.34.1); serve's claim names
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
+import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
@@ -217,6 +218,12 @@ const ONE_PUT_MAX = 16 * 1024 * 1024;
 const PUT_TRIES = 3;
 /** How long one try of a create's PUT or complete may take. */
 const WRITE_TIMEOUT_MS = 300_000;
+/** The owner every write that can make an object gives it, and any folder the gateway makes above it: the tool user a
+ *  mount's commands run as (mount-archil.ts). Without it the gateway makes them root's (0:0), and an overwrite without it
+ *  turns the tool user's file into root's. No mode: a new file is 0644, a folder 0755, as without it (an overwrite sets
+ *  0644 either way). */
+const OWNER = { uid: ARCHIL_TOOL_UID, gid: ARCHIL_TOOL_UID } as const;
+const OWNER_HEADERS = { "x-archil-uid": String(ARCHIL_TOOL_UID), "x-archil-gid": String(ARCHIL_TOOL_UID) } as const;
 const transient = (status: number): boolean => status === 429 || status >= 500;
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 /** A fetch failure's words when it was a redirect, which is never followed (the key would go with it). */
@@ -436,17 +443,17 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async putObject(key: string, body: Uint8Array): Promise<void> {
-    await this.#call(({ disk }) => disk.putObject(key, body));
+    await this.#call(({ disk }) => disk.putObject(key, body, OWNER));
   }
 
   async createObject(key: string, body: Uint8Array): Promise<boolean> {
     return body.length <= ONE_PUT_MAX ? this.#putNew(key, body) : this.#putNewInParts(key, body);
   }
 
-  /** A conditional call of this module's own to `url` (`method`, `body`, `contentType`). A redirect is never followed:
-   *  it fails RedirectRefused, which no caller tries again. */
-  async #conditional(url: string, method: "PUT" | "POST", body: Uint8Array<ArrayBuffer> | string, contentType: string): Promise<Response> {
-    const headers = { Authorization: `Bearer ${await this.#key()}`, "Content-Type": contentType, "If-None-Match": "*" };
+  /** A conditional call of this module's own to `url` (`method`, `body`, `contentType`, and `extra` headers). A redirect
+   *  is never followed: it fails RedirectRefused, which no caller tries again. */
+  async #conditional(url: string, method: "PUT" | "POST", body: Uint8Array<ArrayBuffer> | string, contentType: string, extra: Readonly<Record<string, string>> = {}): Promise<Response> {
+    const headers = { ...extra, Authorization: `Bearer ${await this.#key()}`, "Content-Type": contentType, "If-None-Match": "*" };
     try {
       return await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.timeout(WRITE_TIMEOUT_MS) });
     } catch (error) {
@@ -467,7 +474,7 @@ class SdkArchilDisk implements ArchilDisk {
     for (let attempt = 1; ; attempt++) {
       let response: Response;
       try {
-        response = await this.#conditional(url, "PUT", sent, "application/octet-stream");
+        response = await this.#conditional(url, "PUT", sent, "application/octet-stream", OWNER_HEADERS);
       } catch (error) {
         if (error instanceof RedirectRefused) throw error;
         if (attempt >= PUT_TRIES) {
@@ -492,7 +499,7 @@ class SdkArchilDisk implements ArchilDisk {
   /** The SDK's multipart upload of `body` in parts of ONE_PUT_MAX, finished by a conditional complete (#completeNew); an
    *  upload that made nothing is aborted. */
   async #putNewInParts(key: string, body: Uint8Array): Promise<boolean> {
-    const { uploadId } = await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream"));
+    const { uploadId } = await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream", OWNER));
     let made = false;
     try {
       const parts: { readonly partNumber: number; readonly etag: string }[] = [];
@@ -542,11 +549,11 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async appendObject(key: string, body: Uint8Array): Promise<void> {
-    await this.#call(({ disk }) => disk.appendObject(key, body));
+    await this.#call(({ disk }) => disk.appendObject(key, body, OWNER));
   }
 
   async createUpload(key: string): Promise<string> {
-    return (await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream"))).uploadId;
+    return (await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream", OWNER))).uploadId;
   }
 
   async uploadPart(key: string, uploadId: string, partNumber: number, body: Uint8Array): Promise<UploadedPart> {
