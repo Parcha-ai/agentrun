@@ -119,12 +119,13 @@ function ValueText({ label, value, complete, focus = false, onCommit }: {
 }
 
 /** Rows keyed by their key are drawn anew on a rename. The keyboard goes to the same control of the new row when it was
- *  in the old one (the key after Enter, where Tab took it, or `next` from the new key's row); a focus that left stays. */
-function useRowFocus(changed: unknown) {
-  const box = React.useRef<HTMLDivElement>(null);
+ *  in the old one (the key after Enter, where Tab took it, or `next` from the new key's row); a focus that left stays.
+ *  `attribute` holds each row's key, among the rows in `box`. */
+export function useRowFocus<Box extends HTMLElement = HTMLDivElement>(changed: unknown, attribute = "data-state-key") {
+  const box = React.useRef<Box>(null);
   const leaving = React.useRef<EventTarget | null>(null);
   const follow = React.useRef<{ key: string; at: number }>();
-  const controls = (key: string) => [...[...box.current?.querySelectorAll("[data-state-key]") ?? []].find((row) => row.getAttribute("data-state-key") === key)?.querySelectorAll<HTMLElement>("input, textarea, button") ?? []];
+  const controls = (key: string) => [...[...box.current?.querySelectorAll(`[${attribute}]`) ?? []].find((row) => row.getAttribute(attribute) === key)?.querySelectorAll<HTMLElement>("input, textarea, button") ?? []];
   React.useEffect(() => {
     const to = follow.current;
     follow.current = undefined;
@@ -132,7 +133,7 @@ function useRowFocus(changed: unknown) {
   }, [changed]);
   return {
     box,
-    row: (key: string) => ({ "data-state-key": key, onBlurCapture: (event: React.FocusEvent) => { leaving.current = event.relatedTarget; } }),
+    row: (key: string) => ({ [attribute]: key, onBlurCapture: (event: React.FocusEvent) => { leaving.current = event.relatedTarget; } }),
     renamed: (from: string, to: string, next?: number) => {
       const row = controls(from);
       const on = row.indexOf(document.activeElement as HTMLElement);
