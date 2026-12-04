@@ -5777,7 +5777,8 @@ cut also has `cut`: `{reason: "output_limit", output_tokens, message}` (`output_
 count; `message` says it, e.g. "The answer was cut at the model's output limit (32000 tokens)."). `final_answer` is then
 the text the model wrote before the cut, never with the note in it. `cut` is absent on every other run, never null; its
 `reason` is a closed set, `output_limit` alone today. An answer cut at the output the run's spend cap left still fails
-the run (`run_failed`, in the cap's words).
+the run (`run_failed`, in the cap's words, with `details.reason` `cap_cut`, read from the answer's stop on every harness
+AgentRun caps: pi, Claude Agents, Codex, Goose and agy).
 
 ## Learning
 
