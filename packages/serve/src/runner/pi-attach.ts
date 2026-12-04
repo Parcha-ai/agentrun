@@ -150,18 +150,35 @@ export function clientCommand(command: unknown): { send: Record<string, unknown>
   const { id, type } = command as { id?: unknown; type?: unknown };
   if (typeof id === "string" && id.startsWith(OWN)) return undefined;
   if (typeof type !== "string" || !PI_CLIENT_COMMANDS.has(type)) return { refuse: `${typeof type === "string" ? type : "a command with no type"} is not taken from a pane's client` };
+  // pi answers under the id it was sent: only a string is one a client can tell its answer by.
+  if (id !== undefined && typeof id !== "string") return { refuse: "a command whose id is not a string is not taken from a pane's client" };
   const { parentSession: _dropped, ...send } = command as Record<string, unknown>;
   return { send: type === "new_session" ? send : (command as Record<string, unknown>) };
 }
 
 /** A line of pi's, as a client gets it: get_state's answer without the session file's path, a runner path no client
- *  needs. Any other line as pi wrote it. */
-export function clientLine(line: string): string {
+ *  needs. Any other line as pi wrote it. A line that names a session file and cannot be read (not JSON, or too deep to
+ *  write again) is withheld (undefined): it may hold that path, and pi's own lines are JSON. Never throws. */
+export function clientLine(line: string): string | undefined {
   if (!line.includes('"sessionFile"')) return line;
-  const message = JSON.parse(line) as { type?: unknown; data?: { sessionFile?: unknown } };
-  if (message.type !== "response" || message.data === null || typeof message.data !== "object") return line;
-  delete message.data.sessionFile;
-  return JSON.stringify(message);
+  try {
+    const message = JSON.parse(line) as { type?: unknown; data?: { sessionFile?: unknown } };
+    if (message === null || typeof message !== "object" || message.type !== "response" || message.data === null || typeof message.data !== "object") return line;
+    delete message.data.sessionFile;
+    return JSON.stringify(message);
+  } catch {
+    return undefined;
+  }
+}
+
+/** `line` parsed as a JSON object, or undefined where it is none (a stray line of pi's): never throws. */
+function objectOf(line: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(line);
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The pinned pi's CLI: the bundle of this package's pi-coding-agent. */
@@ -430,20 +447,23 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         const line = out.slice(0, at).replace(/\r$/, "");
         out = out.slice(at + 1);
         if (!line) continue;
+        // A line that is no JSON object (something pi's process printed besides its RPC) is relayed as any other, or
+        // withheld by clientLine; it never throws out of this callback, which would take the runner down.
         if (line.includes('"extension_ui_request"')) {
-          const request = JSON.parse(line) as { type?: unknown; id?: unknown; method?: unknown };
-          if (request.type === "extension_ui_request" && typeof request.id === "string" && DIALOGS.has(request.method as string)) asking.set(request.id, line);
+          const request = objectOf(line);
+          if (request?.type === "extension_ui_request" && typeof request.id === "string" && DIALOGS.has(request.method as string)) asking.set(request.id, line);
         }
         if (line.includes(`"${OWN}`)) {
-          const message = JSON.parse(line) as Record<string, unknown>;
-          const waiter = typeof message.id === "string" ? waiting.get(message.id) : undefined;
-          if (waiter) {
+          const message = objectOf(line);
+          const waiter = typeof message?.id === "string" ? waiting.get(message.id) : undefined;
+          if (message && waiter) {
             waiting.delete(message.id as string);
             waiter(message);
             continue;
           }
         }
         const sent = clientLine(line);
+        if (sent === undefined) continue;
         for (const client of clients) if (client.readyState === client.OPEN) client.send(sent);
       }
     });
@@ -480,7 +500,8 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         client.on("close", close).on("error", close);
         client.on("message", (data, binary) => {
           if (binary) return;
-          // One command a frame, written as one line: whatever it held, re-serialised, so no frame can split into two.
+          // Nothing a client sends throws out of this callback, which would take the runner down: a frame that is no JSON
+          // is dropped, and one the front cannot write again as one line (too deep) is refused under its id.
           let command: unknown;
           try {
             command = JSON.parse(data.toString());
@@ -490,9 +511,23 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
           const taken = clientCommand(command);
           if (!taken) return;
           const { id, type } = command as { id?: unknown; type?: unknown };
-          if ("refuse" in taken) return void client.send(JSON.stringify({ type: "response", ...(typeof id === "string" ? { id } : {}), command: type, success: false, error: taken.refuse }));
+          const refuse = (error: string) => {
+            try {
+              client.send(JSON.stringify({ type: "response", ...(typeof id === "string" ? { id } : {}), ...(typeof type === "string" ? { command: type } : {}), success: false, error }));
+            } catch {
+              // A client gone as it was answered: nothing to tell it.
+            }
+          };
+          if ("refuse" in taken) return refuse(taken.refuse);
+          // One command a frame, written as one line: whatever it held, re-serialised, so no frame can split into two.
+          let line: string;
+          try {
+            line = JSON.stringify(taken.send);
+          } catch {
+            return refuse(`${type as string} could not be read: it is nested too deep`);
+          }
           if (type === "extension_ui_response" && typeof id === "string") asking.delete(id);
-          pi.stdin!.write(`${JSON.stringify(taken.send)}\n`);
+          pi.stdin!.write(`${line}\n`);
         });
       });
     });

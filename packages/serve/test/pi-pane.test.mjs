@@ -557,6 +557,17 @@ test("the front's commands: deny by default, read against the pinned pi; a new R
   assert.deepEqual(JSON.parse(state), { type: "response", id: "s", command: "get_state", success: true, data: { sessionId: "x" } });
   const other = JSON.stringify({ type: "message_update", text: "a sessionFile mentioned" });
   assert.equal(clientLine(other), other);
+
+  // Nothing pi or a client sends throws out of the front. A line of pi's that names a session file and cannot be read
+  // (not JSON, or too deep to write again) is withheld, never relayed: it may hold the runner path the front takes out.
+  assert.equal(clientLine('stray "sessionFile": /runner/agents/a/sessions/x.jsonl'), undefined);
+  const deep = `{"type":"response","data":{"sessionFile":"/runner/x.jsonl","n":${"[".repeat(200_000)}${"]".repeat(200_000)}}}`;
+  assert.equal(clientLine(deep), undefined);
+  assert.equal(clientLine("not JSON at all"), "not JSON at all", "a line that names no session file goes as pi wrote it");
+  assert.deepEqual(clientCommand({ type: 5, id: "c6" }), { refuse: "a command with no type is not taken from a pane's client" });
+  assert.deepEqual(clientCommand({ type: {}, id: "c7" }), { refuse: "a command with no type is not taken from a pane's client" });
+  assert.deepEqual(clientCommand({ type: "get_state", id: {} }), { refuse: "a command whose id is not a string is not taken from a pane's client" });
+  assert.equal(clientCommand(5), undefined);
 });
 
 test("a pi pane's client reaches nothing of the runner's: a runner-only file and the runner's environment never reach a model request, a client, or a path it names", { timeout: 120_000 }, async (t) => {
@@ -593,6 +604,15 @@ test("a pi pane's client reaches nothing of the runner's: a runner-only file and
     assert.match(answer.error, /is not taken from a pane's client/);
   }
   assert.equal(existsSync(join(outside, "out.html")), false, "no file written where a client said");
+
+  // Frames the front cannot take: none throws out of it, and the front and pi stay up. One with an id is answered.
+  const deep = (n) => `${"[".repeat(n)}${"]".repeat(n)}`;
+  for (const frame of ["not JSON", "[1,2]", "5", '{"type":5}', '{"type":{}}', '{"id":{},"type":"get_state"}', deep(200_000), `{"type":"prompt","message":"x","extra":${deep(200_000)}}`]) client.ws.send(frame);
+  client.ws.send(`{"id":"deep-1","type":"prompt","message":"x","extra":${deep(200_000)}}`);
+  const deepAnswer = await until(() => client.seen.find((m) => m.type === "response" && m.id === "deep-1"), "the deep frame's answer");
+  assert.equal(deepAnswer.success, false, JSON.stringify(deepAnswer));
+  assert.match(deepAnswer.error, /could not be read/);
+  assert.equal((await client.send({ type: "get_state" })).success, true, "the front and pi are still up");
 
   // A prompt's @path, an @ of the runner's environment, and a slash command naming a runner path go to the model as words.
   for (const message of [`read @${secretText}`, `read @/proc/${process.pid}/environ`, `/export ${join(outside, "out2.html")}`]) {
