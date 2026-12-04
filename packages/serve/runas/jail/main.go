@@ -22,6 +22,11 @@
 // (rows.go) against the victim (by default its parent: the server that asks), and prints what held as JSON; it exits
 // 0 only if every layer held, every reach was blocked, and its report was written (to a pipe or a terminal).
 //
+//	agentrun-jail pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... -- PROGRAM [ARGS...]
+//
+// confines a coding CLI that runs for hours, starts its own processes, writes its folders and reaches its own ports:
+// pane.go. pane-rows is its probe, run as the program of a pane.
+//
 // Unlike agentrun-runas beside it, this binary has no file capabilities and every uid may run it: a run's process
 // starts it, whatever uid that run has. Build with CGO_ENABLED=0.
 package main
@@ -57,7 +62,9 @@ const (
 )
 
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N]" +
-	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]"
+	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]" +
+	" | pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
+	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
 
 // Every layer is per thread until the exec: everything runs on the main thread.
 func init() { runtime.LockOSThread() }
@@ -82,6 +89,12 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		return cmdProbe(args[1:], stdout, stderr)
 	case "probe-rows":
 		return cmdProbeRows(args[1:], stdout, stderr)
+	case "pane":
+		return cmdPane(args[1:], stderr)
+	case "pane-child":
+		return cmdPaneChild(args[1:], stderr)
+	case "pane-rows":
+		return cmdPaneRows(args[1:], stdout, stderr)
 	}
 	return usage(stderr)
 }
