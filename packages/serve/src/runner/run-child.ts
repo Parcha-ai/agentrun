@@ -13,13 +13,14 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
 import { heldRedactor, processSecretRedactor } from "./redact.js";
+import { journalReaderOf as readerOf } from "./big-reads.js";
 import { Channel } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
-import type { JournalReads, Store } from "../store/store.js";
+import type { Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
 import { startSecretlint } from "../secret-cut.js";
 
@@ -52,30 +53,6 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // web_fetch's budget of new pages from one host is the runner's to keep (fetch-budget.ts): it counts this run and its
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
-
-/** A journal's reads for run `runId`, each `call(read, args)` to the runner with the arguments the caller gave but its
- *  context (the runner reads with its own: run-child-host.ts readOf). */
-function readerOf(runId: string, call: (read: string, args: unknown[]) => Promise<unknown>): JournalReads {
-  const read = (method: string, ...args: unknown[]) => call(method, args) as Promise<never>;
-  return {
-    runId,
-    conversation: (id) => read("conversation", id),
-    scanConversations: (query, limit, cursor) => read("scanConversations", query, limit, cursor),
-    entry: ((...args: unknown[]) => (args.length >= 3 ? read("entry", args[0], args[1]) : read("entry", args[0]))) as JournalReads["entry"],
-    findLatestHeadMarker: (conversation, at) => read("findLatestHeadMarker", conversation, at),
-    scanEntries: (query, limit, cursor) => read("scanEntries", query, limit, cursor),
-    task: (id) => read("task", id),
-    scanTasks: (query, limit, cursor) => read("scanTasks", query, limit, cursor),
-    submission: (id) => read("submission", id),
-    scanSubmissions: (query, limit, cursor) => read("scanSubmissions", query, limit, cursor),
-    submissionByRequest: (conversation, request) => read("submissionByRequest", conversation, request),
-    findDocument: (address, at) => read("findDocument", address, at),
-    document: ((address: unknown, at: unknown) => read("document", address, at)) as JournalReads["document"],
-    scanDocuments: ((query: unknown, limit: unknown, cursor: unknown) => read("scanDocuments", query, limit, cursor)) as JournalReads["scanDocuments"],
-    commitsAfter: (after, limit) => read("commitsAfter", after, limit),
-    close: async () => {},
-  };
-}
 
 /** The run's journal, the runner's of the claim: every write and read made there, under its fence. */
 function remoteJournal(claim: Claim): Journal {
