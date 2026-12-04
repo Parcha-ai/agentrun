@@ -3,8 +3,10 @@
 // and the connector, parcha-agentrun-connector (connector/). Each has a version line of its own, as @parcha/agentrun has
 // (docs/releasing.md): a plain x.y.z, the client's above 0.2.1, the old hosted SDK PyPI already holds under its name. pip
 // installs the highest final release, so a pre-release (0.3.0b1) would leave `pip install parcha-agentrun` on 0.2.1: no line
-// has one. The release builds each sdist and wheel with `python -m build`, and this script checks them before anything is
-// uploaded:
+// has one. Between its releases the connector may sit at a development or pre-release version (0.1.11.dev0): nothing at such a
+// version is published, so the release leaves the connector out (a notice, publish=false) and publishes the client alone. The
+// client has no such state: its version is always a release. The release builds each sdist and wheel with `python -m build`, and
+// this script checks them before anything is uploaded:
 //   node scripts/python-release.mjs [--project python|connector] --check DIST [--python PYTHON]
 //       the project (its name, version, classifiers, LICENSE and NOTICE), DIST's sdist and wheel against this tree's project
 //       directory, file for file, and `twine check --strict`; writes .release/<project>-plan.json, the files' SHA-256, as
@@ -16,7 +18,9 @@
 //       whether this version is on PyPI already: publish=true on PyPI's 404; publish=false when its wheel there carries DIST's
 //       wheel's package files byte for byte (a re-run publishes nothing twice); a version there with other contents, any
 //       other answer and any network failure stop the release. Written to $GITHUB_OUTPUT when it is set
-// --project defaults to python. PYTHON (default python3) needs twine for --check and --verify (scripts/python-release/build-requirements.txt pins it). The script uploads nothing: the release
+// For a project that may wait (the connector) at a development or pre-release version, each says so, writes publish=false and
+// exits 0. --project defaults to python. PYTHON (default python3) needs twine for --check and --verify
+// (scripts/python-release/build-requirements.txt pins it). The script uploads nothing: the release
 // workflow's trusted-publishing step does.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -40,10 +44,11 @@ export const PYPI_FLOOR = '0.2.1';
  *  package sits under the directory (`src`), the files its sdist carries beside the package and the Python sources of the
  *  directories it carries whole (`sdistTrees`: the connector's in-tree build backend and its tests), the licence files that must be
  *  the repository root's (the rest are the project's own), and the version its line starts above (`floor`, or none). Each one's
- *  clean-venv smoke is scripts/python-release-smoke.mjs's. */
+ *  clean-venv smoke is scripts/python-release-smoke.mjs's. A project that `waits` may sit at a development or pre-release
+ *  version between its releases, and is then not released (unreleased()). */
 export const PROJECTS = {
   python: { key: 'python', dir: 'python', name: PYTHON_NAME, module: 'agentrun', src: '', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'], sdistTrees: [], rootLicences: ['LICENSE', 'NOTICE'], floor: PYPI_FLOOR },
-  connector: { key: 'connector', dir: 'connector', name: 'parcha-agentrun-connector', module: 'agentrun_connector', src: 'src', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'], sdistTrees: ['build_support', 'tests'], rootLicences: ['LICENSE'], floor: null },
+  connector: { key: 'connector', dir: 'connector', name: 'parcha-agentrun-connector', module: 'agentrun_connector', src: 'src', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'], sdistTrees: ['build_support', 'tests'], rootLicences: ['LICENSE'], floor: null, waits: true },
 };
 /** A project's normalized file name stem (PEP 625 and the wheel spec), and where its package sits under its directory. */
 const stem = project => project.name.replace(/-/g, '_');
@@ -51,6 +56,8 @@ const packagePath = project => (project.src ? `${project.src}/${project.module}`
 const DO_NOT_UPLOAD = 'Private :: Do Not Upload';
 // A canonical PEP 440 public release of three parts, with no pre-, post-, dev- or local segment.
 const PLAIN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+// A canonical PEP 440 development or pre-release of an x.y.z: a pre segment (a, b or rc and a number), a .dev segment, or both.
+const WAITING = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:(?:a|b|rc)(0|[1-9]\d*)(?:\.dev(0|[1-9]\d*))?|\.dev(0|[1-9]\d*))$/;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 /** Refuses a version off a project's line: not a canonical x.y.z, or not above its floor. */
@@ -62,16 +69,22 @@ export function checkPythonVersion(version, project = PROJECTS.python) {
   assert.ok(above, `${project.name}'s version ${version} must be above ${project.floor}, the old hosted SDK PyPI already holds: pip installs the highest`);
 }
 
+/** Whether a project's version means it is not released this run: true for a project that `waits` at a canonical development or
+ *  pre-release version (0.1.11.dev0, 0.2.0rc1), false otherwise. Any other version is for checkPythonVersion to judge. */
+export const unreleased = (version, project = PROJECTS.python) => Boolean(project.waits) && typeof version === 'string' && WAITING.test(version);
+
 const optional = path => readFile(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
 
 /** The project the release publishes, checked: its name, its version line, no Do-Not-Upload classifier, the version its package
- *  says, and the root's LICENSE (and the client's NOTICE) beside it (they go into the sdist and the wheel). */
+ *  says, and the root's LICENSE (and the client's NOTICE) beside it (they go into the sdist and the wheel). A project not
+ *  released this run (unreleased()) is checked for its name alone and comes back with `released: false`. */
 export async function checkPythonProject(root, project = PROJECTS.python) {
   const { dir } = project;
   const text = await readFile(join(root, dir, 'pyproject.toml'), 'utf8');
   const name = /^\[project\][\s\S]*?^name\s*=\s*"([^"]*)"/m.exec(text)?.[1];
   assert.equal(name, project.name, `${dir}/pyproject.toml names ${name}, not ${project.name}`);
   const version = pythonVersionOf(text);
+  if (unreleased(version, project)) return { name, version, released: false };
   checkPythonVersion(version, project);
   assert.ok(!text.includes(DO_NOT_UPLOAD), `${dir}/pyproject.toml still holds the classifier "${DO_NOT_UPLOAD}": PyPI refuses it, and it said the package was held`);
   const initPath = `${dir}/${packagePath(project)}/__init__.py`;
@@ -85,7 +98,7 @@ export async function checkPythonProject(root, project = PROJECTS.python) {
     assert.ok(beside !== null && beside.equals(rooted), `${dir}/${file} is not the root ${file}: the sdist and the wheel carry it`);
   }
   for (const file of ['LICENSE', 'NOTICE']) assert.ok(await optional(join(root, dir, file)) !== null, `${dir}/${file} is missing: the sdist and the wheel carry it`);
-  return { name, version };
+  return { name, version, released: true };
 }
 
 /** Every file under `directory`, by its path relative to `base`, with its SHA-256; bytecode left out. */
@@ -123,7 +136,8 @@ print(json.dumps(members))
  *  carrying every file of its package byte for byte and no other, the sdist its project files (pyproject, README, LICENSE,
  *  NOTICE) too. Returns the plan: the version and each file's SHA-256. */
 export async function checkPythonDist(root, dist, python = 'python3', project = PROJECTS.python) {
-  const { name, version } = await checkPythonProject(root, project);
+  const { name, version, released } = await checkPythonProject(root, project);
+  assert.ok(released, `${name} ${version} is not released this run: there is nothing of it to check`);
   const { dir, module } = project;
   const base = `${stem(project)}-${version}`;
   const sdist = `${base}.tar.gz`;
@@ -224,6 +238,15 @@ async function main() {
   const project = Object.hasOwn(PROJECTS, values.project) ? PROJECTS[values.project] : null;
   if (!project) throw new Error(`--project ${values.project} is not one of ${Object.keys(PROJECTS).join(', ')}\n${usage}`);
   const planFile = `.release/${project.key}-plan.json`;
+  if (values.check || values.verify || values['on-pypi']) {
+    const { name, version, released } = await checkPythonProject(root, project);
+    if (!released) {
+      const say = `${name} ${version} is a development or pre-release version: it is not released this run, and nothing of it is checked or uploaded.`;
+      console.log(process.env.GITHUB_ACTIONS === 'true' ? `::notice title=${name} not released::${say}` : say);
+      if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'publish=false\n');
+      return;
+    }
+  }
   if (values.check || values.verify) {
     const dist = resolve(values.check ?? values.verify);
     const plan = await checkPythonDist(root, dist, python, project);

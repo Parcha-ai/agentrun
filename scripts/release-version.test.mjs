@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { BURST } from './release-ci-gate.mjs';
 import { compareVersions, manifestVersions, newestRelease, NPM_PACKAGE, readPublished, versionVerdict } from './release-version.mjs';
 
 test('versions order as semver does: numbers by value, a prerelease below its release, beta.9 below beta.10', () => {
@@ -115,4 +116,16 @@ test('the reader asks npm for the dist-tags and GitHub for every page of release
   assert.deepEqual(none, { npmLatest: null, githubLatest: null }, 'a package npm does not know has no latest');
   await assert.rejects(readPublished({ repository: 'o/r', token: 't', wait: async () => {}, fetchImpl: fake([[/dist-tags$/, [503]], [/releases/, [[]]]]) }), /503/);
   await assert.rejects(readPublished({ repository: 'o/r', token: 't', wait: async () => {}, fetchImpl: fake([[/dist-tags$/, [{ latest: '0.1.0-beta.43' }]], [/releases/, [404]]]) }), /404/, 'a release list that cannot be read is no pass');
+});
+
+test('the cut reads what is out through a burst of 5xx answers, from npm and from GitHub', async () => {
+  const waited = [];
+  const queue = { npm: [502, 503, 502, 504, 502, 502, { latest: '0.1.0-beta.43' }], github: [429, 502, 502, 500, 502, 502, [{ tag_name: 'v0.1.0-beta.44', draft: false }]] };
+  const fetchImpl = async url => {
+    const next = queue[/registry\.npmjs\.org/.test(url) ? 'npm' : 'github'].shift();
+    return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next };
+  };
+  const read = await readPublished({ repository: 'o/r', token: 't', fetchImpl, wait: async ms => { waited.push(ms); } });
+  assert.deepEqual(read, { npmLatest: '0.1.0-beta.43', githubLatest: 'v0.1.0-beta.44' });
+  assert.deepEqual(waited, [...BURST, ...BURST]);
 });

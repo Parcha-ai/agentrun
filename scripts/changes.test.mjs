@@ -893,7 +893,7 @@ test('a pull request that moves the Python client\'s version is refused; one tha
   assert.equal(local().status, 0, local().stderr);
 }));
 
-test('the connector is held to the same two rules on its own line: its package, backend, tests and provenance are published, other files are not, and its development version starts the line', () => repo(async (root, git) => {
+test('the connector is held to the same two rules on its own line: its package, backend, tests and provenance are published, other files are not, its development version is never stale, and it starts the line', () => repo(async (root, git) => {
   await withVersion(root, git);
   const setConnector = async (version) => writeFile(join(root, 'connector/pyproject.toml'), `[project]\nname = "parcha-agentrun-connector"\nversion = "${version}"\n`);
   await mkdir(join(root, 'connector/src/agentrun_connector'), { recursive: true });
@@ -905,14 +905,26 @@ test('the connector is held to the same two rules on its own line: its package, 
   const started = (await git('rev-parse', 'HEAD')).stdout.trim();
   await git('tag', 'v0.1.0-beta.13');
   await writeFile(join(root, 'connector/src/agentrun_connector/cli.py'), 'START = 2\n');
-  assert.equal(await stalePython(root, started, 'connector'), true, 'its package changed since the release and its version did not');
+  assert.equal(await stalePython(root, started, 'connector'), false, 'its package changed since the release, but nothing at its development version is published');
   assert.equal(await stalePython(root, started), false, 'the client is another project');
+  // A release that leaves it at its development version passes --check: the release publishes the client alone.
+  await mkdir(join(root, 'scripts'));
+  await copyScript(root);
+  await bump(root, '0.1.0-beta.14');
+  const held = spawnSync(process.execPath, [join(root, 'scripts/changes.mjs'), '--check', '--base', started], { cwd: root, encoding: 'utf8' });
+  assert.equal(held.status, 0, held.stderr);
+  // Nor at a pre-release a release left it at: the tag has 0.1.11rc1, a shipped file changed since, and the version did not move.
+  await setConnector('0.1.11rc1');
+  await commitAll(git, 'release: the connector at a release candidate');
+  await git('tag', 'v0.1.0-beta.14');
+  await writeFile(join(root, 'connector/src/agentrun_connector/cli.py'), 'START = 3\n');
+  assert.equal(await stalePython(root, started, 'connector'), false, 'nothing at its pre-release is published, whatever changed since');
   await setConnector('0.1.11');
   assert.equal(await stalePython(root, started, 'connector'), false, 'the release bumped it');
   assert.equal(await movedPython(root, started, 'connector'), null, 'a base on its development version had no line yet');
   await commitAll(git, 'release: the connector\'s first version');
   const base = (await git('rev-parse', 'HEAD')).stdout.trim();
-  await git('tag', 'v0.1.0-beta.14');
+  await git('tag', 'v0.1.0-beta.15');
   await writeFile(join(root, 'connector/notes.txt'), 'local\n');
   assert.equal(await stalePython(root, base, 'connector'), false, 'a file its sdist leaves out is not published');
   await rm(join(root, 'connector/notes.txt'));
@@ -1072,4 +1084,40 @@ test("--check passes a late fragment the tag carried only where that release's s
       assert.equal(section.split('\n').filter(line => line.replace(/ <!-- changes\/[a-z0-9-]+\.md -->/g, '') === '- Late.').length, lates, section);
     });
   }
+});
+
+/** What `--check` (no base) says on a fixture holding the one fragment `file` with `text`. */
+const checkFragment = async (file, text) => {
+  let run;
+  await repo(async root => {
+    await writeFile(join(root, 'changes', file), text);
+    run = await checkAt(root);
+  });
+  return run;
+};
+const refusedAsBreaking = (run, file) => {
+  assert.equal(run.status, 1, run.stdout);
+  assert.match(run.stderr, new RegExp(`^changes/${file.replace('.', '\\.')}: .*set kind: breaking`, 'm'));
+};
+
+test('--check refuses a kind: fix fragment whose nested bullet opens with "- Breaking:", and names the file', async () => {
+  const file = 'fix-with-breaking.md';
+  refusedAsBreaking(await checkFragment(file, fragment('repo', 'fix', 'Skills are refused on a shared server.\n  - Breaking: an agent with skills stops running there.')), file);
+});
+
+test('--check refuses a kind: feature fragment with a top-level "Breaking:" line', async () => {
+  const file = 'feature-with-breaking.md';
+  refusedAsBreaking(await checkFragment(file, fragment('repo', 'feature', 'A new setting.\n\nBreaking: the old default is gone.')), file);
+});
+
+test('--check passes a kind: breaking fragment with a "- Breaking:" line', async () => {
+  const run = await checkFragment('breaking-with-breaking.md', fragment('repo', 'breaking', 'A server drops four harnesses.\n- Breaking: set the list to keep them.'));
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /1 fragment\(s\) valid/);
+});
+
+test('--check passes a fragment that only mentions breaking mid-sentence', async () => {
+  const run = await checkFragment('mentions-breaking.md', fragment('repo', 'fix', 'A non-breaking fix: nothing here is Breaking: for anyone.\n- Callers see no breaking change.'));
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /1 fragment\(s\) valid/);
 });

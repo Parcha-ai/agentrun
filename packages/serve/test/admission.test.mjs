@@ -36,21 +36,21 @@ function withMemory(t, mib) {
 }
 
 test("the memory math: what runs may hold is the host's memory less the server's own, and each harness fits by its own size", () => {
-  assert.deepEqual(RUN_MIB, { pi: 128, "claude-agent": 288, codex: 192, opencode: 704 }, "the measured sizes (harness-table.ts, each adapter's facts)");
+  assert.deepEqual(RUN_MIB, { pi: 128, "claude-agent": 288, codex: 256, opencode: 704 }, "the measured sizes (harness-table.ts, each adapter's facts)");
   assert.equal(SERVER_MIB, 128);
   const fit = (mib) => ["pi", "codex", "claude-agent"].map((id) => runsThatFit(id, mib * MiB));
   assert.equal(runsMemoryMib(512 * MiB), 384);
   assert.deepEqual(fit(384), [2, 1, 0], "384 MB: no claude-agent run");
-  assert.deepEqual(fit(512), [3, 2, 1], "a 512 MB instance: one claude-agent run");
-  assert.deepEqual(fit(1024), [7, 4, 3]);
-  assert.deepEqual(fit(2048), [15, 10, 6]);
-  assert.deepEqual(fit(8192), [63, 42, 28]);
+  assert.deepEqual(fit(512), [3, 1, 1], "a 512 MB instance: one claude-agent run");
+  assert.deepEqual(fit(1024), [7, 3, 3]);
+  assert.deepEqual(fit(2048), [15, 7, 6]);
+  assert.deepEqual(fit(8192), [63, 31, 28]);
   assert.deepEqual(fit(200), [1, 0, 0], "pi, the default, always has one place");
   for (const mib of [200, 512, 1024, 8192]) assert.equal(defaultMaxRuns(mib * MiB), runsThatFit("pi", mib * MiB), "the default cap on the count is pi's");
   assert.equal(neverFits("pi", 200 * MiB), undefined);
   assert.equal(neverFits("claude-agent", 512 * MiB), undefined);
   assert.equal(neverFits("claude-agent", 384 * MiB), "This server has 384 MB of memory and keeps 128 MB for itself; a claude-agent run needs about 288 MB more, so it can't start here. pi and codex runs fit.");
-  assert.equal(neverFits("codex", 300 * MiB), "This server has 300 MB of memory and keeps 128 MB for itself; a codex run needs about 192 MB more, so it can't start here. pi runs fit.");
+  assert.equal(neverFits("codex", 300 * MiB), "This server has 300 MB of memory and keeps 128 MB for itself; a codex run needs about 256 MB more, so it can't start here. pi runs fit.");
 });
 
 test("the memory words name Goose among the runs that fit only once it is installed: not before", { skip: needsGoose }, async (t) => {
@@ -58,7 +58,7 @@ test("the memory words name Goose among the runs that fit only once it is instal
   const bare = { [DATA_ENV]: join(await scratch(t), "agents") };
   assert.match(neverFits("claude-agent", 384 * MiB, bare), / pi and codex runs fit\.$/, "not installed: not named");
   const installed = { [DATA_ENV]: installGoose(join(await scratch(t), "agents")) };
-  // 384 MB keeps 256 for runs: one Goose run (256) fits, as one codex run (192) does.
+  // 384 MB keeps 256 for runs: one Goose run (256) fits, as one codex run (256) does.
   assert.match(neverFits("claude-agent", 384 * MiB, installed), / pi, codex and goose runs fit\.$/);
 });
 

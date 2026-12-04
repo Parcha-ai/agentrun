@@ -276,7 +276,8 @@ test("a kept computer whose folder's listing Archil fails (401, 503) fails the c
     disk.files.set(`${ROOT}/notes.md`, Buffer.from("kept"));
     disk.listPage = async () => { throw new FakeDiskError(status, code, `listing ${ROOT} refused for this account; auth ${KEY}`); };
     const lines = [];
-    const tell = { runId: "r1", log: (line) => void lines.push(line) };
+    // The claim's step marks (step-marks.ts: its computer's launch, before the folder fails) are no failure's line.
+    const tell = { runId: "r1", log: (line) => void (/ event=step /.test(line) || lines.push(line)) };
     const workspace = archilWorkspace(disk, ROOT, { tell });
     const computer = loopback(scratch());
     const released = [];

@@ -7,20 +7,28 @@ import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
 import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
 import type { HeldRedact } from "./redact.js";
+import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
 // set once, by the loop's journal commit that applies it or by the runner's refusal, with `refused` its reason).
 export type { AlsoRow, Claim, Command, Journal };
 
-/** Why a run ends failed when the answer it would end on was cut at the model's output limit (stopReason "length"): the
- *  answer is unfinished, so the run never reads ended. `tokens`: what the cut answer used, when its harness says. */
+/** The words a subagent's cut answer is refused to its caller in (subagent.ts), and that a run cut at the model's output
+ *  limit failed in before such a run ended on its answer (cutNote): the answer is unfinished. `tokens`: what the cut
+ *  answer used, when its harness says. */
 export const cutAtLimit = (tokens?: number): string =>
   `the model stopped at its output limit${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` (${tokens} tokens)` : ""} before finishing its answer`;
 
-/** Why a run failed, kept on its end (EndData.stop) and served as its error's `details.reason`: the answer it would end on
- *  was cut at the model's output limit (loop.ts cutOf `limit`), read from the answer's stop, never from the words. */
+/** That the answer a run ended on was cut at the model's output limit (loop.ts cutOf `limit`), read from the answer's stop,
+ *  never from words: kept on its end (EndData.stop) and served as its result's `cut.reason`. A run that failed on such an
+ *  answer before cut answers ended runs serves it as its error's `details.reason`. */
 export const OUTPUT_LIMIT = "output_limit";
+
+/** What a run's read says of the answer it ended on when the model's output limit cut it (result.cut's message):
+ *  `tokens`, what the cut answer used, when its harness says. */
+export const cutNote = (tokens?: number): string =>
+  `The answer was cut at the model's output limit${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` (${tokens} tokens)` : ""}.`;
 
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
@@ -113,6 +121,13 @@ export class ClaimRefused extends Error {
   override name = "ClaimRefused";
 }
 
+/** A run its runner ended itself for a cause of the machine's, not the run's (its container near its memory limit:
+ *  memory-pressure.ts memoryEnder): its loop throws this once its processes are gone, and the run ends failed in these
+ *  words, for good (never a parked run's resume to try again). Its message is the run's timeline's words. */
+export class PlatformEnded extends Error {
+  override name = "PlatformEnded";
+}
+
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
 export function endedBy(cancel: boolean | undefined): string {
   return cancel ? "cancelled" : "stopped by a person";
@@ -155,6 +170,14 @@ export interface Loop {
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
+  /** Where this run's own processes are, the ones its kill ends (run-child-host.ts: the tree under its process, or every
+   *  process of its slot's uid while it holds the slot): what its runner sums for the run's memory (memory-pressure.ts
+   *  memoryEnder). Undefined while it has none (not started, or exited). Absent from a loop that runs in the runner's own
+   *  process, whose memory is not the run's alone. */
+  processes?(): RunProcesses | undefined;
+  /** Ends the run for a cause of the machine's (`cause`, its timeline's words): its processes killed, and its start()
+   *  throws PlatformEnded in those words. Resolves once the kill is sent. Absent where `processes` is. */
+  endFor?(cause: string): Promise<void>;
   /** The runner's close set LoopDeps.releaseBy while this loop was already stopping (a person's stop, which stays its
    *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
    *  the loop reads releaseBy only when its release begins. */

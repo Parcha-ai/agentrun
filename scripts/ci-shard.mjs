@@ -10,10 +10,11 @@
 // merge queue and main set none and run every test.
 //
 // Two limits make a stall fail by name, its log kept, before the test job's 30 minutes (ci.yml) cancel it:
-// - A `node --test` a shard runs gets --test-timeout, 10 min (CI_SHARD_TEST_TIMEOUT_MS), unless its script sets its own.
-//   On Node 24 a test still running then fails, named; Node 22 applies the flag to each test file instead, and names the
-//   file. On main's CI the slowest test takes 45 s and the slowest file (serve's recovery.test.mjs) 4 min. A test's own
-//   `timeout` holds on Node 24. The kill below names no test: on SIGTERM node --test 24 names the file still running, and
+// - A `node --test` a shard runs gets --test-timeout, 3 min (CI_SHARD_TEST_TIMEOUT_MS), unless its script sets its own.
+//   Node 24 applies it to each test, not to a suite or a file: a test still running then fails, named. A test that hangs
+//   (a child process that never exits) cost 10 min a shard at the old limit, and a rerun. Without their own `timeout` the
+//   slowest tests on main's CI and the queue take up to 96 s, on GitHub's slower runners included; a test that needs
+//   more says so with its own `timeout`, which holds (serve's key-refusal and redact work parts: up to 161 s, 10 min). The kill below names no test: on SIGTERM node --test 24 names the file still running, and
 //   22 nothing.
 // - A shard's suites get 24 min in all (CI_SHARD_TIMEOUT_MS): the suite still running then is killed with every process it
 //   started, those after it are not run, and an ::error:: line names each. This catches a suite whose tests all end but
@@ -28,7 +29,7 @@ const limit = (name, fallback) => {
   if (!/^[1-9]\d*$/.test(value)) { console.error(`${name} is a whole number of milliseconds, not "${value}"`); process.exit(2); }
   return Number(value);
 };
-const TEST_TIMEOUT_MS = limit('CI_SHARD_TEST_TIMEOUT_MS', 10 * 60_000);
+const TEST_TIMEOUT_MS = limit('CI_SHARD_TEST_TIMEOUT_MS', 3 * 60_000);
 const SHARD_TIMEOUT_MS = limit('CI_SHARD_TIMEOUT_MS', 24 * 60_000);
 
 const root = process.cwd();

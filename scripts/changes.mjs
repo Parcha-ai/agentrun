@@ -56,6 +56,14 @@ export function parseFragment(raw, name, known) {
   return { packages: [...new Set(packages)], kind: fields.kind, body };
 }
 
+/**
+ * The fragments whose text states a breaking change but whose kind is not `breaking`: a line that opens, after its indentation, with
+ * exactly "Breaking:" or "- Breaking:". Only a breaking fragment goes under a changelog's **Breaking:** list, which the release notes
+ * carry. This is the one exact prefix on purpose: a phrasing it misses is for review to catch, not for another pattern here.
+ */
+export const breakingStatedNotKind = fragments => fragments.filter(({ kind, body }) => kind !== 'breaking'
+  && body.split('\n').some(line => { const text = line.trimStart(); return text.startsWith('Breaking:') || text.startsWith('- Breaking:'); }));
+
 /** Every fragment under changes/, sorted by name. The directory's README is not one. */
 export async function loadFragments(root = defaultRoot) {
   const known = new Set((await workspacePackages(root)).values());
@@ -198,8 +206,8 @@ const sectionEnd = (lines, heading) => {
 };
 
 /** A block's heading inside a section, as a release pull request writes them: "**Breaking:**", "**Changes:**" (release-notes.mjs reads them alike). */
-const blockLabel = /^\*\*([^*]+?):?\*\*:?\s*$/;
-const isBreakingLabel = line => /^breaking$/i.test(blockLabel.exec(line)?.[1]?.trim() ?? '');
+export const blockLabel = /^\*\*([^*]+?):?\*\*:?\s*$/;
+export const isBreakingLabel = line => /^breaking$/i.test(blockLabel.exec(line)?.[1]?.trim() ?? '');
 
 /**
  * Puts the bullets of `fragments` (in the fold's order) into the section headed at `lines[heading]`, in place: the one place every fold
@@ -264,6 +272,11 @@ export async function previousRelease(root, version) {
   const exclude = version === undefined ? [] : ['--exclude', `v${version}`];
   try { tag = (await git(root, ['describe', '--tags', '--abbrev=0', '--match', 'v*', ...exclude, 'HEAD'])).trim(); } catch { return null; }
   if (!tag) return null;
+  return releaseAtTag(root, tag);
+}
+
+/** The release `tag` in `previousRelease`'s shape: its version, what changes/ held at it, and the package directories held at it. */
+export async function releaseAtTag(root, tag) {
   const carried = new Map();
   for (const path of (await git(root, ['ls-tree', '--name-only', tag, 'changes/'])).split('\n')) {
     const file = path.replace(/^changes\//, '');
@@ -585,7 +598,8 @@ export async function checkBase(root, base) {
  *  reachable from HEAD) while its version does not: the release would find that version on PyPI already and publish nothing,
  *  or stop on it. Against the last release, not the pull request's base, so a change merged in an earlier pull request still
  *  needs the release to bump it. With no release tag, or a release that had no such project, nothing has been published to go
- *  stale. `base` is the caller's. */
+ *  stale; nor at a development or pre-release version (0.1.11.dev0: the release does not publish it, scripts/python-release.mjs),
+ *  whatever changed. `base` is the caller's. */
 export async function stalePython(root, base, dir = 'python') {
   void base;
   const tag = await lastReleaseTag(root);
@@ -594,6 +608,7 @@ export async function stalePython(root, base, dir = 'python') {
   const was = await gitShow(root, tag, project);
   const now = await readOptional(join(root, project));
   if (was === null || now === null || pythonVersionOf(was) !== pythonVersionOf(now)) return false;
+  if (!/^\d+\.\d+\.\d+$/.test(pythonVersionOf(now) ?? '')) return false;
   const under = list => list.split('\n').filter(Boolean).map(path => path.slice(`${dir}/`.length));
   const changed = under(await git(root, ['diff', '--name-only', tag, '--', dir]));
   const added = under(await git(root, ['ls-files', '--others', '--exclude-standard', '--', dir]));
@@ -620,6 +635,8 @@ async function main() {
   const root = defaultRoot;
   if (args[0] === '--check') {
     const fragments = await loadFragments(root);
+    const misKinded = breakingStatedNotKind(fragments);
+    if (misKinded.length) throw new Error(misKinded.map(({ file, kind }) => `changes/${file}: its text states a breaking change (a line opening with "Breaking:"), but its kind is ${kind}; set kind: breaking so the changelogs and the release notes list it as breaking`).join('\n'));
     const released = await releasedFragments(root, fragments);
     if (released.length) throw new Error(released.map(({ file, changelog, version, by }) => `changes/${file}: ${changelog} has it in its ${version} section (its ${by}); this fragment was released in ${version}; delete it (git rm changes/${file})`).join('\n'));
     const given = option('--base');

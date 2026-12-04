@@ -4,7 +4,7 @@ import { ToolCard } from "@/components/ToolCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
 import { matchesFilter } from "@/lib/filter";
-import { isMonidName, monidGrantOf, monidGrantText, monidNameProblem } from "@/lib/monid";
+import { builtInWebWords, isMonidName, monidGrantOf, monidGrantText, monidNameProblem } from "@/lib/monid";
 
 /** What a grant's card says it is: one endpoint, or every endpoint of its provider that monid prices per call. */
 const cardLine = (grant: string): string => {
@@ -26,7 +26,8 @@ export const monidCards = (tools: readonly string[], listed: readonly string[], 
  *  to show unticked too, which the editor keeps (every grant its form has shown), so a card outlives a save and a step
  *  change. `notes`: what the last save's
  *  answer said of a grant (each endpoint monid prices by usage), in the server's words; `refused`: why the last save was
- *  refused at a grant, in the server's words. */
+ *  refused at a grant, in the server's words. A ticked grant of an endpoint that searches the web or reads its pages,
+ *  beside web_search or web_fetch, says on its card that those are built in (builtInWebWords, the save's own words). */
 export function MonidGrants({ tools, listed = [], filter, notes = [], refused = [], onChange }: {
   tools: readonly string[]; listed?: readonly string[]; filter: string;
   notes?: readonly { grant: string; message: string }[]; refused?: readonly { grant: string; message: string }[];
@@ -52,7 +53,10 @@ export function MonidGrants({ tools, listed = [], filter, notes = [], refused = 
         <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] items-start gap-2">
           {grants.map((g) => {
             const no = refused.filter((r) => r.grant === g);
-            return <li key={g} className="min-w-0"><ToolCard value={g} name={g} description={cardLine(g)} alert={no.length ? "The save was refused here: see below." : undefined} warn={no.length > 0} on={tools.includes(g)} disabled={false} onToggle={() => toggle(g)} /></li>;
+            const on = tools.includes(g);
+            // A ticked endpoint the built-in web tools already cover, in the save's own words: a warning, never a refusal.
+            const builtIn = on ? builtInWebWords(g, tools) : undefined;
+            return <li key={g} className="min-w-0"><ToolCard value={g} name={g} description={cardLine(g)} alert={no.length ? "The save was refused here: see below." : builtIn} warn={no.length > 0} on={on} disabled={false} onToggle={() => toggle(g)} /></li>;
           })}
         </ul>
       )}

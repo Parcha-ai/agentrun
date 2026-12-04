@@ -9,6 +9,7 @@
 // node log's node.start/node.end lines (onEvent); and the `createWorkflowExtension` wiring — the effect-admission flush,
 // `withRecovery` over the driver with runNode/runEffect/runJudge/recordDecision, and the cap's wrappers around them. The
 // per-run process's pause gate is gone: a cap hold parks the run through the loop (workflow-loop.ts), not a file gate.
+import type { RunCode } from "./code-wasm.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Extension } from "@earendil-works/pi-durable";
 import { type WorkflowTaskHost } from "../workflow/task.js";
@@ -68,6 +69,19 @@ export interface WorkflowCap {
   admitted?<F>(fn: F): F;
   /** A call node's wait on a raise (deps.held), left out of its deadline. */
   held?(path: string): number;
+  /** Told the driver of each task invocation the host runs, before any step: what a person's pause waits at (its seam)
+   *  and what it counts in flight (its holds). */
+  opened?(driver: PauseDriver): void;
+  /** A model node's runner once the driver has admitted its step and passed its seam: the node is counted in flight while
+   *  it runs, so a pause waits for its request in flight to end. Absent: the node runs as given. */
+  running?<F>(fn: F): F;
+}
+
+/** What a person's pause asks of the DSL driver (dsl recovery/driver.ts): its seam, where new work waits for a pause to
+ *  be taken and is refused by it, and a hold on it for work the host runs outside its records. */
+export interface PauseDriver {
+  seam(): Promise<void>;
+  hold(): () => void;
 }
 
 /** What one workflow run's host needs, the run infrastructure injected (the model proxy via `modelOf`, the node-tool
@@ -92,6 +106,10 @@ export interface WorkflowHostDeps {
   readonly loadImage?: unknown;
   /** The run's work folder (the DSL's file reads are rooted here: workspaceFiles). */
   readonly workRoot: string;
+  /** Where the workflow's `code` nodes run: each in an engine of its own (runner/code-wasm.ts), its value merged as the
+   *  DSL merges one. Its presence keeps the interpreter's own checks from compiling or calling one in this process
+   *  (validateWorkflow runs with executeCode false). */
+  readonly runCode: RunCode;
   /** A workflow effect's admission made durable before it is dispatched (the loop's flush over A's journal). */
   readonly flush: () => Promise<void>;
   /** The node log's node.start/node.end lines; absent: no log. */
@@ -107,6 +125,7 @@ export interface WorkflowHostDeps {
 
 const identityCap: WorkflowCap = { node: (fn) => fn, effect: (fn) => fn, judge: (fn) => fn };
 
+
 /** `runNode` that tells `told` of each model node's execution (its path and tier) before it runs it. */
 function withModelNode<P extends { executionPath?: string; tier?: unknown }, R>(runNode: (params: P) => Promise<R>, told: WorkflowHostDeps["onModelNode"]): (params: P) => Promise<R> {
   if (!told) return runNode;
@@ -114,6 +133,21 @@ function withModelNode<P extends { executionPath?: string; tier?: unknown }, R>(
     if (typeof params.executionPath === "string") await told({ executionPath: params.executionPath, ...(typeof params.tier === "string" ? { tier: params.tier } : {}) });
     return runNode(params);
   };
+}
+
+/** `runJudge` that keeps the id of each request the engine's pause ended (FROZEN_PAUSED) in `unsent`: the driver refuses
+ *  work at its seam and at its admission, so that request was never admitted nor sent, and the host records no receipt of
+ *  it (the interpreter would keep it as cancelled). The resume's claim asks it as new. */
+function unsentAtPause<F>(runJudge: F, unsent: Set<string>): F {
+  const judge = runJudge as unknown as (params: { decisionId?: unknown }) => Promise<unknown>;
+  return (async (params: { decisionId?: unknown }) => {
+    try {
+      return await judge(params);
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === "FROZEN_PAUSED" && typeof params.decisionId === "string") unsent.add(params.decisionId);
+      throw error;
+    }
+  }) as unknown as F;
 }
 
 /** The workflow task's host and the extensions to install before the Harness opens, as the per-run process built them.
@@ -157,13 +191,19 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
     options: () => ({ files: workspaceFiles(deps.workRoot) as never, afterAdmit: async () => void (await deps.flush()) }),
     run: ({ key, runtime, context, driver }: { key: string; runtime: unknown; context: Context; driver: unknown }) => {
       const decisions = decisionRecovery({ key, runtime: runtime as never, context });
+      // The decisions a pause stopped before the driver admitted them, by id: never sent, they leave no receipt (unsentAtPause).
+      const unsent = new Set<string>();
+      cap.opened?.(driver as PauseDriver);
+      const runNode = withModelNode(nodes.on(taskScope(runtime as never), context).runNode, deps.onModelNode);
       const recovered = withRecovery(driver as never, {
-        runNode: withModelNode(nodes.on(taskScope(runtime as never), context).runNode, deps.onModelNode),
+        // Inside the driver's step: a model node running is counted in flight past its seam, never before it.
+        runNode: cap.running ? cap.running(runNode) : runNode,
         // The effect the driver runs once it has admitted it: the cap holds and settles a paid call there (admittedEffect).
         runEffect: (cap.admittedEffect ? cap.admittedEffect(deps.runEffect) : deps.runEffect) as never,
         // The judge the driver asks once it has admitted a request: the cap holds, sends and settles it there (admitted).
         ...(deps.decisionProviders ? { runJudge: admitted(judgeFromProviders({ ...deps.decisionProviders, loadImage: deps.loadImage } as never)) as never, decisionProviders: deps.decisionProviders as never } : {}),
         recordDecision: async (receipt: Parameters<typeof decisions.recordDecision>[0], exchange: Parameters<typeof decisions.recordDecision>[1]) => {
+          if (unsent.delete(String((receipt as { id?: unknown }).id))) return;
           await decisions.recordDecision(receipt, exchange);
           deps.onReceipt?.(receipt as unknown as Record<string, unknown>);
         },
@@ -176,9 +216,11 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         ...recovered,
         runNode: cap.node(recovered.runNode),
         runEffect: cap.effect(recovered.runEffect, driver as PollDriver),
-        ...(recovered.runJudge ? { runJudge: cap.judge(recovered.runJudge, driver as DecisionDriver) } : {}),
+        ...(recovered.runJudge ? { runJudge: unsentAtPause(cap.judge(recovered.runJudge, driver as DecisionDriver), unsent) } : {}),
         onEvent,
         ...(cap.held ? { held: (path: string) => cap.held!(path) } : {}),
+        // The host's executor runs each code node, and its presence keeps the DSL from compiling or probing one here.
+        runCode: deps.runCode,
         recovery: { ...recovery, decision: decisions.decision },
       } };
     },

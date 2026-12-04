@@ -14,19 +14,23 @@
 // estimate: a charge above the hold (a call priced by usage that used more, or one monid re-priced by usage since the
 // save or between the read and the run) is booked as charged and logged; the run's cap is the one rule for it, as for
 // any paid call's (adapter-loop.ts paidUnder): the run goes on while its charges stay within the cap, and stops at once
-// in the cap's words when they pass it. With no run's ledger to book it on, it is never sent. Its key is the claim's (claim-secrets.ts: a run that grants a monid endpoint, and no other, is handed
-// MONID_API_KEY), read at the call and sent to monid alone: never in the tool's input, its answer, or the run's computer.
+// in the cap's words when they pass it. With no run's ledger to book it on, it is never sent. Its key is the claim's
+// (claim-secrets.ts: a claim that grants a monid endpoint, and no other, reads MONID_API_KEY), read at the call and sent
+// to monid alone: never in the tool's input, its answer, or the run's computer. A run in a process of its own is never
+// handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
+// own read of the pin, and the run's process files the answer (monidWhereHeld).
 import type { HostTool } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
-import { chargeOf, estimateOf, FAUX_MONID_ENV, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
+import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
-import { monidNameOf } from "../tool-names.js";
+import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
 import type { MonidPinBody } from "../store/index.js";
 import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
+import { held } from "./held.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
 export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf">;
@@ -39,15 +43,106 @@ const UNREACHABLE: typeof fetch = async () => {
   throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
 };
 
+/** The built-in web tools on for a run: each of web_search and web_fetch `granted` that the run's resolved plane does not
+ *  leave unavailable (tool-plane.ts Resolution: turned off in settings, no key for the provider picked) and its permission
+ *  does not deny (`policy`, the run gate's: the plane resolves a denied tool as an ask, but the gate refuses each call). A
+ *  run whose web_search is the harness's own search still has one. */
+export function builtInWebOn(granted: readonly string[], plane: Readonly<Record<string, string | undefined>> | undefined, policy?: (tool: string) => string): ("web_search" | "web_fetch")[] {
+  return (["web_search", "web_fetch"] as const).filter((tool) => granted.includes(tool) && !(plane?.[tool] ?? "").startsWith("unavailable") && policy?.(tool) !== "deny");
+}
+
+/** The run's pin without the monid endpoints a built-in web tool that is `on` does the work of (tool-names.ts
+ *  MONID_WEB), so a run is never handed two searches or two page reads and left to
+ *  pick the one it pays a third party for. Every other endpoint is kept; with none of those tools on, `pin` as it is. */
+export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly string[]): MonidPinBody | undefined {
+  if (!pin || !on.length) return pin;
+  const kept = Object.entries(pin).filter(([name]) => {
+    const at = monidNameOf(name);
+    const row = at && monidWebOf(at.provider, at.endpoint);
+    return !(row && on.includes(row.tool));
+  });
+  return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
+}
+
 /** One host tool per endpoint of `pin`, on the claim's environment `env` (its key, and the tests' fake under faux), an
  *  answer too long for the model filed in `work()`; undefined when the pin holds none. `runId` names the run in the log;
  *  `capped`, whether the run has a spend cap now (its launch's, read at each call). `fake`: a template eval case's monid
  *  fake (AdapterSpecDeps.evalFakes), `unavailable`: each call goes as it does with monid unreachable, its price read
  *  first and failing, so it is never sent, and nothing is held or booked. */
 export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): ClaimMonid | undefined {
+  const call = monidCaller(pin, env, runId, capped, fake);
+  return call && monidTools(pin, work, call);
+}
+
+/** One call of a pinned endpoint, by its catalog name, with the tool's input, inside the tool call `context` names (its
+ *  ledger is the current one: paid-calls.ts paidLedger): monid's answer, or `{ error }` saying why it was not sent. */
+/** `sending`: run once, right before the first request that may run the call leaves (its estimate's read, which monid
+ *  runs at an estimate of $0, or the call itself), after it is held; a text it answers keeps the call from leaving, and
+ *  is the call's error (the runner's: a person's approval, spent only then). */
+/** `unsent`: told when `sending` ran but the call is known not to have run (its estimate's read refused unrun, then the
+ *  call refused for room): what `sending` spent may be given back. */
+export type MonidCall = (name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string; readonly sending?: () => Promise<string | undefined>; readonly unsent?: () => Promise<void> }) => Promise<MonidAnswer>;
+
+/** The claim's monid tools in the run's own process (run-child.ts): each call made by its runner, which holds the monid
+ *  key and its own read of the pin (held.ts monidCall), and its answer filed here, in the run's own files, as
+ *  monidForClaim files it. With a seal key (a runner, a test's in-process runner) or no runner seam, monidForClaim. */
+export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake }): ClaimMonid | undefined {
+  const seam = options.sealKey ? undefined : held();
+  if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake);
+  return monidTools(pin, work, async (name, input, context) => {
+    const given = await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) });
+    if ("json" in given) return JSON.parse(given.json) as MonidAnswer;
+    // A long answer, in its pieces, in order (held.ts MONID_PART_CHARS).
+    let text = "";
+    for (let index = 0; index < given.parts; index++) text += await given.part(index);
+    return JSON.parse(text) as MonidAnswer;
+  });
+}
+
+/** One host tool per endpoint of `pin`, each call made by `call` and its answer read as monidText reads it (an answer
+ *  too long for the model filed in `work()`); undefined when the pin holds none. */
+function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: MonidCall): ClaimMonid | undefined {
   const names = Object.keys(pin ?? {});
   if (!pin || !names.length) return undefined;
   const catalog = new Map<string, string>();
+  const tools: HostTool[] = names.flatMap((name) => {
+    const at = monidNameOf(name);
+    if (!at) return [];
+    const pinned = pin[name]!;
+    const wire = wireName(name);
+    catalog.set(wire, name);
+    return [{
+      name: wire,
+      description: pinned.description,
+      inputSchema: pinned.input as Record<string, unknown>,
+      // Never sent twice: a call a crash cut off is answered interrupted, never run again.
+      replay: "never" as const,
+      call: async (args, context) => {
+        const answer = await call(name, args ?? {}, { signal: context.signal, callId: context.callId });
+        // The run's files are read only for an answer too long for the model (monidText), never for a refusal.
+        const whole = JSON.stringify(answer);
+        return { text: whole.length <= CLIP ? whole : await monidText(answer, work(), at.provider), ...(answer.error !== undefined ? { isError: true } : {}) };
+      },
+    } satisfies HostTool];
+  });
+  return {
+    tools,
+    catalogOf: (tool) => catalog.get(tool),
+    // Its card shows its pinned price (the most monid may estimate it at and still run it), or for one priced by usage
+    // "priced by usage": its estimate is never read for the card, since that read can run the call before the person
+    // answers.
+    priceOf: (name) => {
+      if (!Object.hasOwn(pin, name)) return undefined;
+      const usd = pin[name]!.usd;
+      return usd === null ? "priced by usage" : usd;
+    },
+  };
+}
+
+/** The calls of `pin`'s endpoints on the claim's environment `env` (its key, and the tests' fake under faux), each a paid
+ *  step on the run's one ledger (above); undefined when the pin holds none. A name `pin` does not hold is refused unsent. */
+export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, runId?: string, capped: () => boolean = () => false, fake?: MonidFake): MonidCall | undefined {
+  if (!pin || !Object.keys(pin).length) return undefined;
   const clientOf = async () => {
     if (fake === "unavailable") return monidClient({ key: "", fetch: UNREACHABLE });
     const faux = await fauxFetch(env, FAUX_MONID_ENV);
@@ -67,9 +162,12 @@ export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.Process
   // at what monid charged, a charge above $0 left to the run's cap as any charge above its hold is. One whose charge is unknown (no answer, FAILED with no
   // cost) stops a capped run too: its $0 hold bounds nothing, so the cap can't be kept. One its call's signal cut off is
   // left as a crash leaves it: the run is stopping or its claim is going.
-  const estimated = async (ledger: PaidBooking, callId: string, name: string, at: Endpoint, input: Json, signal: AbortSignal): Promise<Estimated> => {
+  const estimated = async (ledger: PaidBooking, callId: string | undefined, name: string, at: Endpoint, input: Json, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<Estimated> => {
     const client = await clientOf();
-    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: "monid", reported: true }, () => client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal), (outcome) => {
+    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: MONID_PROVIDER, reported: true }, async () => {
+      const refused = await going();
+      return refused === undefined ? client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal) : uncharged({ error: refused });
+    }, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);
       return usd === undefined ? GIVEN_BACK : usd;
@@ -90,25 +188,28 @@ export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.Process
    *  (an inspect monid does not charge; one whose price cannot be read is not sent), then sent with that pinned price as
    *  maxCost, so monid refuses it unrun when it now estimates it higher, whether monid has raised its price or moved it
    *  to usage pricing since the save. */
-  const fixedThenRun = async (name: string, at: Endpoint, input: Json, usd: number, signal: AbortSignal): Promise<MonidAnswer> => {
+  const fixedThenRun = async (name: string, at: Endpoint, input: Json, usd: number, signal: AbortSignal, going: () => Promise<string | undefined> = async () => undefined): Promise<MonidAnswer> => {
     const client = await clientOf();
     const now = await client.inspect({ provider: at.provider, endpoint: `/${at.endpoint}` }, signal);
     if (now.error !== undefined) return uncharged({ error: `${name} was not sent: monid's price for it could not be read before the call (${String(now.error)}).` });
+    // Right before the call leaves, its price read: a call refused before this never spends what `going` spends.
+    const refused = await going();
+    if (refused !== undefined) return uncharged({ error: refused });
     return client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: usd }, signal);
   };
   /** What the call `callId` of the endpoint `at` (`name`) priced by usage with `input` is held at, and why: monid's
    *  estimate for its input. Or the call's answer when it is not sent again: its estimate could not be read, monid refused
    *  its estimate's read unrun (its input, the key, the wallet), or monid ran it at that read (an estimate of $0, a free
    *  run, which maxCost 0 lets through), booked there (estimated). */
-  const usageHeld = async (ledger: PaidBooking, name: string, at: Endpoint, input: Json, callId: string, signal: AbortSignal): Promise<Held | { answer: MonidAnswer }> => {
-    const read = await estimated(ledger, callId, name, at, input, signal);
+  const usageHeld = async (ledger: PaidBooking, name: string, at: Endpoint, input: Json, callId: string | undefined, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<Held | { answer: MonidAnswer }> => {
+    const read = await estimated(ledger, callId, name, at, input, signal, going);
     if ("usd" in read) return { usd: read.usd, basis: "monid's estimate for this call's input (priced by usage: its charge can pass it)" };
     return { answer: read.answer };
   };
   /** One paid step for the call `callId` of `name` on the run's ledger `ledger`: held at `held.usd`, `send` run, settled at
    *  what monid says it charged; a charge above the hold is logged (overHold) and left to the run's cap. */
-  const paidCall = async (ledger: PaidBooking, callId: string, name: string, held: Held, send: () => Promise<MonidAnswer>) => {
-    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: "monid", reported: true }, send, (outcome) => {
+  const paidCall = async (ledger: PaidBooking, callId: string | undefined, name: string, held: Held, send: () => Promise<MonidAnswer>) => {
+    const paid = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: held.usd, basis: held.basis, by: MONID_PROVIDER, reported: true }, send, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);
       return usd === undefined ? 0 : usd;
@@ -117,48 +218,42 @@ export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.Process
     overHold(name, chargeOf(paid.result), held.usd);
     return paid;
   };
-  const tools: HostTool[] = names.flatMap((name) => {
-    const at = monidNameOf(name);
-    if (!at) return [];
+  return async (name, args, context) => {
+    const at = Object.hasOwn(pin, name) ? monidNameOf(name) : undefined;
+    if (!at) return uncharged({ error: `${name} is not a monid endpoint this run was granted; nothing was sent.` });
     const pinned = pin[name]!;
-    const wire = wireName(name);
-    catalog.set(wire, name);
-    return [{
-      name: wire,
-      description: pinned.description,
-      inputSchema: pinned.input as Record<string, unknown>,
-      // Never sent twice: a call a crash cut off is answered interrupted, never run again.
-      replay: "never" as const,
-      call: async (args, context) => {
-        const ledger = paidLedger();
-        if (!ledger) return { text: JSON.stringify({ error: unbookedRefusal(name) }), isError: true };
-        const input = (args ?? {}) as Json;
-        // monid unreachable (a template eval's fake): the call goes as a fixed price's does, its price read first, which
-        // fails, so it is never sent; with nothing sent, nothing is held or booked.
-        if (fake === "unavailable") return { text: await monidText(await fixedThenRun(name, at, input, 0, context.signal), work(), at.provider), isError: true };
-        // A fixed price is held as pinned, the cap asked before monid is; one priced by usage at monid's estimate.
-        const fixedUsd = pinned.usd;
-        const held = fixedUsd !== null ? { usd: fixedUsd, basis: "the price monid listed for it when the agent was saved" } : await usageHeld(ledger, name, at, input, context.callId, context.signal);
-        if ("answer" in held) return { text: await monidText(held.answer, work(), at.provider), ...(held.answer.error !== undefined ? { isError: true } : {}) };
-        // Sent with its hold as maxCost: monid refuses it unrun when it estimates it higher.
-        const send = async () => (fixedUsd !== null ? fixedThenRun(name, at, input, fixedUsd, context.signal) : (await clientOf()).run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: held.usd }, context.signal));
-        const paid = await paidCall(ledger, context.callId, name, held, send);
-        if ("refused" in paid) return { text: JSON.stringify({ error: paid.refused }), isError: true };
-        return { text: await monidText(paid.result, work(), at.provider), ...(paid.result.error !== undefined ? { isError: true } : {}) };
-      },
-    } satisfies HostTool];
-  });
-  return {
-    tools,
-    catalogOf: (tool) => catalog.get(tool),
-    // Its card shows its pinned price (the most monid may estimate it at and still run it), or for one priced by usage
-    // "priced by usage": its estimate is never read for the card, since that read can run the call before the person
-    // answers.
-    priceOf: (name) => {
-      if (!Object.hasOwn(pin, name)) return undefined;
-      const usd = pin[name]!.usd;
-      return usd === null ? "priced by usage" : usd;
-    },
+    const signal = context.signal ?? new AbortController().signal;
+    const callId = context.callId;
+    const ledger = paidLedger();
+    if (!ledger) return { error: unbookedRefusal(name) };
+    const input = (args ?? {}) as Json;
+    // The caller's `sending`, run once, before the first request that may run the call.
+    let went: Promise<string | undefined> | undefined;
+    const going = () => (went ??= context.sending ? context.sending() : Promise.resolve(undefined));
+    // monid unreachable (a template eval's fake): the call goes as a fixed price's does, its price read first, which
+    // fails, so it is never sent; with nothing sent, nothing is held or booked.
+    if (fake === "unavailable") return fixedThenRun(name, at, input, 0, signal);
+    // A fixed price is held as pinned, the cap asked before monid is; one priced by usage at monid's estimate.
+    const fixedUsd = pinned.usd;
+    const hold = fixedUsd !== null ? { usd: fixedUsd, basis: "the price monid listed for it when the agent was saved" } : await usageHeld(ledger, name, at, input, callId, signal, going);
+    if ("answer" in hold) return hold.answer;
+    // Sent with its hold as maxCost: monid refuses it unrun when it estimates it higher.
+    const send = async () => {
+      // A fixed price's call spends at its run, once its price is read (fixedThenRun); one priced by usage spent at its
+      // estimate's read already (going runs once), so this answers that.
+      if (fixedUsd !== null) return fixedThenRun(name, at, input, fixedUsd, signal, going);
+      const refused = await going();
+      if (refused !== undefined) return uncharged({ error: refused });
+      return (await clientOf()).run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: hold.usd }, signal);
+    };
+    const paid = await paidCall(ledger, callId, name, hold, send);
+    if ("refused" in paid) {
+      // Refused unsent after its estimate's read, which monid refused unrun (it named an estimate): the call never ran,
+      // so what `sending` spent for it is given back. A fixed price's call refused here never ran `sending` at all.
+      if (fixedUsd === null && went !== undefined && (await went) === undefined) await context.unsent?.();
+      return { error: paid.refused };
+    }
+    return paid.result;
   };
 }
 

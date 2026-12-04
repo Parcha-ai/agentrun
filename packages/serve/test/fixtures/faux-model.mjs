@@ -186,6 +186,10 @@ function replyTo(context, faux) {
     process.getBuiltinModule("node:fs").writeFileSync(record[1], first);
     return faux.message("Recorded.");
   }
+  // Answers in words, then the JSON a file the test names holds as its last fenced json block: a structured answer that
+  // quotes values its request never carried (a held value the run's model requests are cut of; agent-output-schema.test.mjs).
+  const fromFile = /^Answer with the json in (\S+)$/.exec(first);
+  if (fromFile) return faux.message(`Here is the answer.\n\n\`\`\`json\n${process.getBuiltinModule("node:fs").readFileSync(fromFile[1], "utf8")}\n\`\`\``);
   // Answers in words, then the given JSON as its last fenced json block: an agent's structured answer
   // (agent-output-schema.test.mjs). Read off the message's first line; what a trigger appends after it is quoted back
   // first, as "Handed: ...", so a test reads what the run was handed.

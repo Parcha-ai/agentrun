@@ -92,7 +92,10 @@ test('MCP selection: a prototype-shaped server name remains an own configuration
 });
 const file = (snapshot, path) => snapshot.entries.find(x => x.path === path);
 const content = (snapshot, path) => Buffer.from(snapshot.blobs[file(snapshot, path).sha256], 'base64');
-const command = (cwd, ...args) => execFileSync('git', args, { cwd, env: { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+// No automatic maintenance after a fixture's commit: newer Git runs it detached by default (maintenance.autoDetach), and
+// it may still be writing under .git/objects while an export reads and re-checks them, which the export
+// rightly refuses as "Git objects changed during export".
+const command = (cwd, ...args) => execFileSync('git', args, { cwd, env: { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'maintenance.auto', GIT_CONFIG_VALUE_0: 'false', GIT_CONFIG_KEY_1: 'gc.auto', GIT_CONFIG_VALUE_1: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
 
 for (const runtime of ['codex', 'claude-code']) test(`${runtime}: full authored assets, exact modes, deterministic no-op and references-only digest`, async t => {
   const f = await fixture(t, runtime), dir = runtime === 'codex' ? '.codex' : '.claude';

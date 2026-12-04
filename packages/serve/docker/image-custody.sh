@@ -10,7 +10,7 @@
 # user the Docker socket's. It fails, one line for each, when:
 #   - the capabilities do not say run_isolation "uid";
 #   - the server's user is in more than 4 groups, or in any slot's group;
-#   - the run's process holds any secret but its tool's (Parallel's: the agent, on an OpenAI model, is granted web_search;
+#   - the run's process holds any secret but its tool's (Firecrawl's, ahead of Parallel's: the agent, on an OpenAI model, is granted web_search;
 #     the faux model sends no key, so no model provider's), as its own secrets module answers secret(name), or has one in
 #     its environment;
 #   - the run's process, or a program it starts, runs as the uid that owns the data directory (the server's) or one
@@ -102,6 +102,9 @@ for n in $names; do
     AGENTRUN_TOKENS) value="custody:$canary-tokens-0123456789abcdef0123456789" ;;
     AGENTRUN_SEAL_KEY) [ -n "$seal" ] || continue; value=$seal ;;
     AGENTRUN_STORE_URL) [ -n "$store" ] || continue; value=$store ;;
+    # None: the server takes only an Ed25519 PEM, which has spaces and newlines this word list cannot carry, and starts
+    # without one (no signed proofs). Its custody under the launcher is run-custody.test.mjs's and secret-custody.test.mjs's.
+    AGENTRUN_RELAY_SIGNING_KEY) continue ;;
     # A whsec_ secret the server takes (a 32-byte key: 43 base64url characters) that still holds its canary, and the hook's
     # URL it needs beside it (a port nothing answers: no trigger fires here).
     AGENTRUN_LAUNCH_HOOK_SECRET) value="whsec_$(printf '%-43s' "$canary-$i" | tr ' ' k)"; secrets="$secrets -e AGENTRUN_LAUNCH_HOOK_URL=http://127.0.0.1:9/firings" ;; # key-gate: loopback-rule the hook URL the server needs beside its secret, a port nothing answers inside its container

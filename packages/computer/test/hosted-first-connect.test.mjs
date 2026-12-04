@@ -1,0 +1,369 @@
+// A hosted create's own connection, kept for the computer's first connect (src/hosted/provider.ts): the connection
+// create opened and checked from inside (hello, the daemon's report, the network gate) is the one the first connect
+// answers, with no read of the machine, no new bridge and no new hello. It is bound to the computer's ref (its machine id
+// and its name), shared with network none's tripwire while its probe runs, and closed when the computer is released or
+// deleted, or once the caller and the probe are both done with it. Against the one fake host (test/fake-host.mjs).
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { deferred, fakeHost, NETWORK_DESCRIPTOR, VERSION } from "./fake-host.mjs";
+
+const { HostedProvider } = await import("../dist/hosted/provider.js");
+
+const SPEC = { image: "img", lifetimeMs: 600_000, network: "none" };
+const OPEN = { ...SPEC, network: "open" };
+const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, listedStableMs: 0, mountMs: 2_000 };
+const dir = mkdtempSync(join(tmpdir(), "computer-first-connect-"));
+const DAEMON_PATH = join(dir, "computerd");
+writeFileSync(DAEMON_PATH, Buffer.from("a stand-in for computerd, linux/amd64\n"));
+test.after(() => rmSync(dir, { recursive: true, force: true }));
+
+function setup(fakeOptions = {}) {
+	const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, ...fakeOptions });
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	return { fake, provider };
+}
+let requests = 0;
+const create = (provider, spec = SPEC) => provider.create(spec, { requestId: `first-${++requests}`, ...{} });
+const made = (result) => {
+	assert.equal(result.ok, true, result.ok ? "" : `${result.error.code}: ${result.error.message}`);
+	return result.value;
+};
+/** The bridges killed in machine id: each connection's close kills its bridge. */
+const kills = (fake, id) => fake.events.filter(({ machine, what }) => machine === id && what === "kill stdio").length;
+/** What connect asked of the host and the daemon: the machine reads, the bridges and the hellos. */
+async function connectCounted(fake, provider, ref) {
+	const [calls, bridges, hellos] = [fake.calls.length, fake.bridges ?? 0, fake.requests.filter(({ method }) => method === "hello").length];
+	const connected = await provider.connect(ref);
+	return {
+		connected,
+		gets: fake.calls.slice(calls).filter(([name, id]) => name === "get" && id === ref.id).length,
+		bridges: (fake.bridges ?? 0) - bridges,
+		hellos: fake.requests.filter(({ method }) => method === "hello").length - hellos,
+	};
+}
+const turn = () => new Promise((done) => setImmediate(done));
+
+test("the first connect after create answers create's own connection, its daemon checked there: no read of the machine, no new bridge, no new hello; it works, its close kills its bridge, and a second connect opens its own", async () => {
+	for (const facts of [{}, { daemon: "pid1" }]) {
+		const on = facts.daemon ?? "child";
+		const { fake, provider } = setup({ facts });
+		const ref = made(await create(provider, OPEN));
+		const first = await connectCounted(fake, provider, ref);
+		const connection = made(first.connected);
+		assert.deepEqual([first.gets, first.bridges, first.hellos], [0, 0, 0], `${on}: no read, no bridge, no hello`);
+		assert.equal(connection.hello.version, VERSION, on);
+		assert.equal((await connection.client.call("ping", {})).ok, true, `${on}: it answers`);
+		assert.equal(kills(fake, ref.id), 0, `${on}: open until its caller closes it`);
+		await connection.close();
+		assert.equal(kills(fake, ref.id), 1, `${on}: its close kills create's bridge`);
+		const second = await connectCounted(fake, provider, ref);
+		const again = made(second.connected);
+		assert.deepEqual([second.gets, second.bridges, second.hellos], [1, 1, 1], `${on}: a second connect reads the machine and opens its own`);
+		await again.close();
+		made(await provider.release(ref, "delete"));
+	}
+});
+
+test("network none: the first connect shares create's connection with the tripwire's probe still running; the caller's close leaves the probe its bridge, which is killed once both are done", async () => {
+	const probing = deferred();
+	let runs = 0;
+	// The second exec.run is the tripwire's probe (the first is the gate's, inside create): held until the caller is done.
+	const { fake, provider } = setup({
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await probing.promise;
+		},
+	});
+	const ref = made(await create(provider));
+	assert.notEqual(ref.tripwire, undefined);
+	const first = await connectCounted(fake, provider, ref);
+	const connection = made(first.connected);
+	assert.deepEqual([first.gets, first.bridges, first.hellos], [0, 0, 0], "no read, no bridge, no hello");
+	assert.equal((await connection.client.call("ping", {})).ok, true, "a call beside the probe");
+	await connection.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 0, "the probe still holds the bridge");
+	probing.resolve();
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined }, "the tripwire passes on the shared connection");
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "killed once, when both are done");
+	made(await provider.release(ref, "delete"));
+	assert.equal(kills(fake, ref.id), 1, "never twice");
+});
+
+test("create's connection is bound to its ref: a connect naming its machine id under another name never takes it, and is refused as before; the computer's own connect then does", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	const stranger = await connectCounted(fake, provider, { id: ref.id, name: "computer-0123456789ab" });
+	assert.equal(stranger.connected.ok, false);
+	assert.equal(stranger.connected.error.code, "not_found");
+	assert.equal(stranger.gets, 1, "read as any connect is, and refused for the name");
+	assert.equal(kills(fake, ref.id), 0, "create's connection untouched");
+	const own = await connectCounted(fake, provider, ref);
+	assert.deepEqual([own.gets, own.bridges], [0, 0], "the computer's own connect takes it");
+	await made(own.connected).close();
+	made(await provider.release(ref, "delete"));
+});
+
+test("a desktop's first connect answers the hello read once its display answered: a desktop, never the linux hello read before it", async () => {
+	const fake = fakeHost();
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "desktop" });
+	const ref = made(await create(provider));
+	const first = await connectCounted(fake, provider, ref);
+	const connection = made(first.connected);
+	assert.deepEqual([first.gets, first.bridges, first.hellos], [0, 0, 0], "create's own connection");
+	assert.equal(connection.hello.kind, "desktop");
+	assert.ok(connection.hello.groups.includes("screen"), `the desktop's groups: ${connection.hello.groups}`);
+	await connection.close();
+	made(await provider.release(ref, "delete"));
+});
+
+test("create's connection goes to one connect alone: a second connect while the first is still open opens its own, and the first's close leaves it working", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	const first = made((await connectCounted(fake, provider, ref)).connected);
+	const second = await connectCounted(fake, provider, ref);
+	const other = made(second.connected);
+	assert.deepEqual([second.gets, second.bridges], [1, 1], "the second reads the machine and opens its own bridge");
+	await first.close();
+	assert.equal(kills(fake, ref.id), 1, "the first's close kills create's bridge alone");
+	assert.equal((await other.client.call("ping", {})).ok, true, "the second still answers");
+	await other.close();
+	assert.equal(kills(fake, ref.id), 2);
+	made(await provider.release(ref, "delete"));
+});
+
+test("network none: the caller closing create's connection twice counts once; the probe keeps its bridge until it ends", async () => {
+	const probing = deferred();
+	let runs = 0;
+	const { fake, provider } = setup({
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await probing.promise;
+		},
+	});
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	await connection.close();
+	await connection.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 0, "the probe still holds the bridge");
+	probing.resolve();
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
+	await turn();
+	assert.equal(kills(fake, ref.id), 1);
+	made(await provider.release(ref, "delete"));
+});
+
+test("network none: the caller closing create's connection by its client leaves the probe its bridge: the tripwire passes, the computer is not deleted, the bridge is killed once both are done; the client's close and the connection's count once", async () => {
+	const probing = deferred();
+	let runs = 0;
+	const { fake, provider } = setup({
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await probing.promise;
+		},
+	});
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	assert.equal((await connection.client.call("ping", {})).ok, true);
+	connection.client.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 0, "the client's close leaves the probe its bridge");
+	await connection.close();
+	connection.client.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 0, "the client's close and the connection's count once: the probe still holds the bridge");
+	probing.resolve();
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined }, "the tripwire passes on its own lease");
+	assert.notEqual(fake.machines.get(ref.id).deleted, true, "the computer is not deleted");
+	assert.equal(fake.calls.filter(([name, id]) => name === "delete" && id === ref.id).length, 0, "no delete sent");
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "killed once, when both are done");
+	made(await provider.release(ref, "delete"));
+	assert.equal(kills(fake, ref.id), 1, "never twice");
+});
+
+test("network none: a caller's lease, closed by its client or its connection while the probe holds the bridge, keeps the close's promise: its call in flight answers gone at once, and a later call answers gone without reaching the daemon; the probe still passes on the bridge", async () => {
+	for (const by of ["client", "connection"]) {
+		const probing = deferred();
+		const pinging = deferred();
+		let [runs, holdPing] = [0, false];
+		const { fake, provider } = setup({
+			onStep: async (method) => {
+				if (method === "exec.run" && ++runs === 2) await probing.promise;
+				if (method === "ping" && holdPing) await pinging.promise;
+			},
+		});
+		const ref = made(await create(provider));
+		const connection = made(await provider.connect(ref));
+		holdPing = true;
+		const pending = connection.client.call("ping", {});
+		await turn();
+		const closedAt = Date.now();
+		if (by === "client") connection.client.close();
+		else await connection.close();
+		const inFlight = await pending;
+		assert.ok(Date.now() - closedAt < 500, `${by}: the call in flight answers at the close, not at a timeout`);
+		await turn();
+		assert.deepEqual(fake.notices.filter(({ machine, method }) => machine === ref.id && method === "$/cancelRequest").length, 1, `${by}: the daemon is told to cancel the call in flight`);
+		assert.equal(inFlight.ok, false, `${by}: the call in flight fails`);
+		assert.equal(inFlight.error.code, "gone", `${by}: as gone`);
+		const pings = fake.requests.filter(({ method }) => method === "ping").length;
+		const later = await connection.client.call("ping", {});
+		assert.equal(later.ok, false, `${by}: a later call fails`);
+		assert.equal(later.error.code, "gone", `${by}: as gone`);
+		assert.equal(fake.requests.filter(({ method }) => method === "ping").length, pings, `${by}: the later call never reached the daemon`);
+		assert.equal(kills(fake, ref.id), 0, `${by}: the probe still holds the bridge`);
+		holdPing = false;
+		pinging.resolve();
+		probing.resolve();
+		assert.deepEqual(await ref.tripwire, { ok: true, value: undefined }, `${by}: the tripwire passes on its own lease`);
+		await turn();
+		assert.equal(kills(fake, ref.id), 1, `${by}: killed once, when both are done`);
+		made(await provider.release(ref, "delete"));
+	}
+});
+
+test("network none: a lease holds none of its finished calls: their answers can be collected while the lease stays open", async () => {
+	setFlagsFromString("--expose-gc");
+	const gc = runInNewContext("gc");
+	const probing = deferred();
+	let runs = 0;
+	const { provider } = setup({ onStep: async (method) => method === "exec.run" && ++runs === 2 && (await probing.promise) });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	const answers = [];
+	for (let i = 0; i < 50; i++) {
+		const answer = await connection.client.call("ping", {});
+		assert.equal(answer.ok, true, "the call answers");
+		answers.push(new WeakRef(answer));
+	}
+	for (let i = 0; i < 10; i++) {
+		gc();
+		await new Promise((done) => setImmediate(done));
+	}
+	// What the lease keeps grows with its calls; a constant few (the first and the latest) may be held elsewhere.
+	const kept = answers.filter((held) => held.deref() !== undefined).length;
+	assert.ok(kept <= 2, `no finished call's answer is kept by the open lease: ${kept} of 50 still reachable`);
+	probing.resolve();
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
+	await connection.close();
+	made(await provider.release(ref, "delete"));
+});
+
+test("the first connect's client close is its connection's close: with no probe beside it, it kills the bridge, once, and the connection's close after it adds nothing", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	const connection = made(await provider.connect(ref));
+	connection.client.close();
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "the client's close kills create's bridge");
+	await connection.close();
+	assert.equal(kills(fake, ref.id), 1, "once");
+	made(await provider.release(ref, "delete"));
+});
+
+test("a kept connection never outlives its bridge: when the vendor ends the machine (its bridge's stream ends, or fails), nothing is kept; a later connect reads the machine and answers gone, as before, and the dead bridge's connection is closed", async () => {
+	for (const spec of [OPEN, SPEC]) {
+		for (const stream of ["end", "error"]) {
+			const on = `${spec.network}, ${stream}`;
+			const { fake, provider } = setup();
+			const ref = made(await create(provider, spec));
+			if (spec.network === "none") assert.deepEqual(await ref.tripwire, { ok: true, value: undefined }, on);
+			// The vendor ended it past its deadline: it reads it going (gone, no why) while it deletes it, and its bridges end.
+			fake.vanish(ref.id, stream);
+			fake.machines.get(ref.id).lingering = { reads: 100, state: "gone" };
+			await turn();
+			await turn();
+			const after = await connectCounted(fake, provider, ref);
+			assert.equal(after.gets, 1, `${on}: the full read`);
+			assert.equal(after.connected.ok, false, `${on}: nothing kept for a machine whose bridge ended`);
+			assert.equal(after.connected.error.code, "gone", on);
+			assert.equal(after.bridges, 0, on);
+			assert.equal(kills(fake, ref.id), 1, `${on}: the dead bridge's connection closed, never taken`);
+		}
+	}
+});
+
+test("a kept connection already taken keeps its caller's answers when its bridge ends: the caller's calls say the computer was deleted, and a later connect reads the machine", async () => {
+	for (const stream of ["end", "error"]) {
+		const { fake, provider } = setup();
+		const ref = made(await create(provider, OPEN));
+		const connection = made(await provider.connect(ref));
+		fake.vanish(ref.id, stream);
+		await turn();
+		const call = await connection.client.call("ping", {});
+		assert.equal(call.ok, false, stream);
+		assert.equal(call.error.code, "not_found", stream);
+		assert.match(call.error.message, /was deleted/, stream);
+		const after = await connectCounted(fake, provider, ref);
+		assert.equal(after.gets, 1, stream);
+		assert.equal(after.connected.ok, false, stream);
+		await connection.close();
+	}
+});
+
+test("a release naming the computer's machine id under another name is refused and leaves create's connection to the computer's own connect", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	const stranger = await provider.release({ id: ref.id, name: "computer-0123456789ab" }, "delete");
+	assert.equal(stranger.ok, false);
+	assert.equal(stranger.error.code, "not_found");
+	assert.equal(kills(fake, ref.id), 0, "create's connection untouched");
+	const own = await connectCounted(fake, provider, ref);
+	assert.deepEqual([own.gets, own.bridges], [0, 0], "still the computer's own connect's");
+	await made(own.connected).close();
+	made(await provider.release(ref, "delete"));
+});
+
+test("create's connection, never taken, is closed when the computer is released: its bridge killed before the delete", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	assert.equal(kills(fake, ref.id), 0, "kept for the first connect");
+	made(await provider.release(ref, "delete"));
+	assert.equal(kills(fake, ref.id), 1, "killed with the release");
+	const after = await connectCounted(fake, provider, ref);
+	assert.equal(after.connected.ok, false, "nothing kept for a computer released");
+	assert.equal(after.gets, 1);
+});
+
+test("create's connection, never taken, is closed by a release that finds the machine gone already (the vendor's own delete, its bridge left hung): no delete is sent, the bridge is killed all the same", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	fake.vanish(ref.id, "hang");
+	const deletes = fake.calls.filter(([name, id]) => name === "delete" && id === ref.id).length;
+	made(await provider.release(ref, "delete"));
+	assert.equal(fake.calls.filter(([name, id]) => name === "delete" && id === ref.id).length, deletes, "gone already: no delete sent");
+	assert.equal(kills(fake, ref.id), 1, "create's hung bridge killed with the release");
+});
+
+test("create's connection is closed when the computer is deleted another way: network none's tripwire that finds an answer deletes it, and kills the bridge it shared; no connect after takes it", async () => {
+	const { fake, provider } = setup({ box: { reached: ["1.1.1.1:443"] } });
+	const ref = made(await create(provider));
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "the bridge killed with the delete");
+	const after = await connectCounted(fake, provider, ref);
+	assert.equal(after.connected.ok, false, "the deleted computer's connection is not answered");
+	assert.equal(after.gets, 1);
+	assert.equal(after.bridges, 0);
+});
+
+test("a create that fails after its daemon answered leaves no connection kept: the computer deleted, its bridge killed", async () => {
+	const { fake, provider } = setup({
+		onStep: (method) => {
+			// The read of the name after the daemon answered (converge.last) fails: create gives the computer up.
+			if (method === "list" && fake.events.some(({ what }) => what === "daemon exec.run")) throw new Error("503: the listing is down");
+		},
+	});
+	const refused = await create(provider, OPEN);
+	assert.equal(refused.ok, false, "create failed after its daemon answered");
+	const [m] = [...fake.machines.values()];
+	assert.equal(m.deleted, true);
+	assert.equal(kills(fake, m.id), 1, "its bridge killed");
+});

@@ -156,7 +156,8 @@ async function worldWith(t, { capUsd, doc = "Certificate of incorporation of Exa
   const providers = deciders ?? { providers: { openrouter: decider }, default: "openrouter" };
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: flow } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: input ?? { doc }, title: "t", place: { mode: "runner" }, ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}) } });
-  const specOf = workflowSpecOf({ store, providerOf, decisionProvidersOf: () => providers });
+  // A runner that runs code nodes, as the server that started these runs would be: mapFlow's tally is one.
+  const specOf = workflowSpecOf({ store, providerOf, decisionProvidersOf: () => providers, env: { ...process.env, AGENTRUN_SERVE_CODE_NODES: "1" } });
   runner = startRunner({ store, createLoop: createWorkflowLoop(specOf), name: "runner-a", ...TIMING });
   return { server, store };
 }

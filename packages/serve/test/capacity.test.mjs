@@ -153,15 +153,36 @@ test("GET /v2/health, with no credential: 200 when the store reads and the disk 
   const res = await fetch(`${baseUrl}/health`);
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.deepEqual(body, { status: "ok", checks: { store: "ok", disk: "ok" } });
+  assert.deepEqual(body, { status: "ok", checks: { store: "ok", disk: "ok" }, read_ahead: { missed: 0, failed: 0 } });
   assert.ok(!JSON.stringify(body).includes(data), "no path");
+});
+
+test("GET /v2/health counts the read-aheads that went wrong since the start, counts alone: what the image's exporter reports and an alert reads", async (t) => {
+  const { baseUrl } = await serve(t);
+  const { readAheadSaid, readAheadFallbacks } = await import("../dist/read-ahead.js");
+  const before = { ...readAheadFallbacks };
+  t.after(() => Object.assign(readAheadFallbacks, before));
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    readAheadSaid("view", "run-9")("StoreDeadline", "failed");
+    readAheadSaid("timeline", "run-9")("StoreDeadline", "failed");
+  } finally {
+    console.warn = warn;
+  }
+  const body = await (await fetch(`${baseUrl}/health`)).json();
+  assert.deepEqual(body.read_ahead, { missed: before.missed, failed: before.failed + 2 });
+  readAheadFallbacks.missed += 1;
+  const missed = await (await fetch(`${baseUrl}/health`)).json();
+  readAheadFallbacks.missed -= 1;
+  assert.deepEqual(missed.read_ahead, { missed: before.missed + 1, failed: before.failed + 2 }, "a miss is counted apart from a failure");
 });
 
 test("health is 503 with the reason when the free disk is under its floor", async (t) => {
   const { baseUrl } = await serve(t, { minFreeBytes: Number.MAX_SAFE_INTEGER });
   const low = await fetch(`${baseUrl}/health`);
   assert.equal(low.status, 503);
-  assert.deepEqual(await low.json(), { status: "failing", checks: { store: "ok", disk: "below_floor" } });
+  assert.deepEqual(await low.json(), { status: "failing", checks: { store: "ok", disk: "below_floor" }, read_ahead: { missed: 0, failed: 0 } });
 });
 
 test("health reads the server's own store: a store whose read fails, or never answers within HEALTH_STORE_MS, is does_not_open; one that answers is ok", async (t) => {

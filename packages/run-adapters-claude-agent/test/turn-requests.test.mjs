@@ -1,8 +1,9 @@
 // The pinned Claude Agent CLI, through the adapter and the real Agent SDK, with the spend cap's wrap-up note due before a
-// turn: the CLI ends each turn's first request with a system message of its own ([..., user, system]), and the provider
+// turn: the CLI ends a session's first request with a system message of its own ([user, system]), and the provider
 // takes a system message only before an assistant message or at the end. So the note goes as the last block of the last
 // user message and the system message stays last; a user message of its own after it is refused (400) and fails the
-// turn. Both the first turn and a follow-up turn start so. With no small model set, every main-model request the CLI
+// turn. A follow-up turn's first request ends with its user message (each message is client-composed, so the CLI adds
+// nothing at a turn's start), and the note is that message's last block. With no small model set, every main-model request the CLI
 // makes is a turn's own. No network: the provider is a scripted Anthropic API on the loopback interface, which refuses
 // what the real API refuses here.
 //
@@ -28,7 +29,7 @@ const shapeOf = (body) => (body?.messages ?? []).map((m) => `${m.role}:${typeof 
 
 for (const withTools of [false, true]) {
   for (const dueOn of [1, 2]) {
-    test(`the real CLI, ${withTools ? 'a session with a tool' : 'a session with no tools'}, the note due on turn ${dueOn}'s first request: it goes as the last block of the last user message, the CLI's system message stays last, and the turn completes`, { skip, timeout: 180_000 }, async (t) => {
+    test(`the real CLI, ${withTools ? 'a session with a tool' : 'a session with no tools'}, the note due on turn ${dueOn}'s first request: it goes as the last block of the last user message, a system message of the CLI's stays last, and the turn completes`, { skip, timeout: 180_000 }, async (t) => {
       const provider = await fakeAnthropic({ reply: () => ({ text: 'done' }) });
       t.after(() => provider.close());
       const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: 'found' }) };
@@ -50,7 +51,9 @@ for (const withTools of [false, true]) {
       const main = provider.messages().filter((request) => request.model === MODEL).map((request) => request.body ?? {});
       t.diagnostic(`main-model requests: ${JSON.stringify(main.map(shapeOf))}`);
       assert.equal(main.length, 2, 'one main-model request per turn, and no other: no title or summary call on the session model');
-      assert.deepEqual(main.map((body) => body.messages?.at(-1)?.role), ['system', 'system'], 'each turn\'s first request ends with the CLI\'s system message, the first turn\'s and the follow-up\'s');
+      // The first turn's request ends with the CLI's environment note (a system message). A follow-up is client-composed
+      // (verbatim-input.test), so the CLI adds no system message at its start: its request ends with the user message.
+      assert.deepEqual(main.map((body) => body.messages?.at(-1)?.role), ['system', 'user'], 'the first turn\'s first request ends with the CLI\'s system message, the follow-up\'s with its user message');
       const carries = (body) => JSON.stringify(body.messages?.findLast((message) => message.role === 'user')?.content?.at?.(-1) ?? '').includes(NOTE);
       assert.deepEqual(main.map(carries), [dueOn === 1, dueOn === 2], `the note is the last block of turn ${dueOn}'s last user message, once`);
     });

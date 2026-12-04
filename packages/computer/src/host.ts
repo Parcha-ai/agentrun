@@ -96,9 +96,10 @@ export interface MachineHost {
 	 * output is slow has it (Daytona's: its toolbox's files/download, where exec's stdout is a log read at about 0.3 MB/s).
 	 * A files.read past one chunk then takes its first chunk from the daemon and the rest from one copy of the file the
 	 * adapter makes as the daemon's user (./hosted/download.ts), so root's read never shows what that user cannot read. A
-	 * path that is not there throws.
+	 * path that is not there throws. maxBytes is the most the file may hold: one past it throws a HostError of code
+	 * limit, and no more of it than maxBytes and the piece that crossed it is ever held in memory.
 	 */
-	download?(id: string, path: string, ctx: HostCall): Promise<Uint8Array>;
+	download?(id: string, path: string, ctx: HostCall, maxBytes: number): Promise<Uint8Array>;
 	/**
 	 * What agentrun-dial wrote in a dial machine, for a create whose machine never dialed: the adapter adds its last lines
 	 * to the timeout's words. undefined when agentrun-dial never started there. A host that started agentrun-dial itself
@@ -141,6 +142,46 @@ export interface MachineHost {
 	 * spec is an object, as the caller gave it: its fields are not checked yet (an image may be a number).
 	 */
 	check?(spec: Partial<ComputerSpec>): Refusal[];
+	/**
+	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
+	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
+	 * Optional: a host without it installs the daemon in every machine.
+	 */
+	readonly bake?: MachineBake;
+}
+
+/** An image a bake made or found: its ref, as create takes it, and when the vendor drops it, if it does. */
+export interface BakedImage {
+	image: string;
+	expiresAt?: Date;
+}
+
+/**
+ * A vendor's image of a machine. snapshot makes one of a running machine's whole state as it is (the daemon installed,
+ * nothing started), named name where the vendor names them. find answers the image a bake of that name made before, in
+ * this process or another, where the vendor keeps images past a process and finds them by name; none when it has none
+ * whole (it may delete what a bake left half made, so the next bake of the name is made). forget deletes one. scope is
+ * the account the images are of (a hash, never a key): one account's image is never named by another's create.
+ * images lists this account's images whose names start with a prefix, where the vendor keeps images until they are
+ * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes).
+ */
+export interface MachineBake {
+	readonly scope: string;
+	snapshot(id: string, name: string, ctx: HostCall): Promise<BakedImage>;
+	find?(name: string, ctx: HostCall): Promise<BakedImage | undefined>;
+	forget(image: string, ctx: HostCall): Promise<void>;
+	images?(prefix: string, ctx: HostCall): Promise<ListedBake[]>;
+}
+
+/**
+ * One image in a vendor's listing (MachineBake.images): its id as the listing answered it, which forget takes; its name
+ * without the vendor's team or tag; and its last use as the vendor keeps it (its last start, else its creation), or none
+ * when the vendor gave none.
+ */
+export interface ListedBake {
+	image: string;
+	name: string;
+	lastUsedAt?: Date;
 }
 
 /**

@@ -16,7 +16,7 @@ import { LoopFeed } from "@/components/LoopFeed";
 import { LoopStory } from "@/components/LoopStory";
 import { compileAfterOf, storyOf } from "@/lib/learningLoop";
 import { LearningSwitch } from "@/components/LearningSwitch";
-import { GraphLegend, WorkflowGraph } from "@/components/WorkflowGraph";
+import { GraphLegend, WorkflowGraph } from "@/workflow-ui/components/WorkflowGraph";
 import { Banner } from "@/components/ui/banner";
 import { Textarea } from "@/components/ui/field";
 import { type Agent, editBody, learningOn, learningWriteError } from "@/lib/agentForm";
@@ -30,7 +30,7 @@ import { learningPerRun } from "@/lib/learningBill";
 import { usd } from "@/lib/costPerRun";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { LearningModelSetup } from "./LearningModelSetup";
-import { metaOf } from "@/lib/runGraph";
+import { metaOf } from "@/workflow-ui/lib/runGraph";
 import { cn } from "@/lib/utils";
 import type { LearningCost, LearningLoop, Promotion, Run, Serving } from "@/lib/v2";
 
