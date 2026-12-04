@@ -218,7 +218,15 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         else log?.(`codex-front: the TUI's ${method.slice(0, 80)} notification is not offered in a pane: dropped`);
         return;
       }
-      const screened = screen(method, message.params, { root: opts.cwd, ...(opts.home ? { home: opts.home } : {}) });
+      // A rule that throws on a shape it never expected refuses that request: this callback runs on the runner, where an
+      // exception left uncaught ends the process and every run it holds.
+      let screened: ReturnType<typeof screen>;
+      try {
+        screened = screen(method, message.params, { root: opts.cwd, ...(opts.home ? { home: opts.home } : {}) });
+      } catch (error) {
+        log?.(`codex-front: the TUI's ${method.slice(0, 80)} could not be screened, refused: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+        return void toClient({ id, error: { code: -32602, message: `agentrun: ${method.slice(0, 80)}'s params could not be read` } });
+      }
       if (screened === "front") {
         if (method === "thread/shellCommand") void userShell(id, (message.params ?? {}) as { threadId?: unknown; command?: unknown; timeoutMs?: unknown });
         else void viewCommand(id, (message.params ?? {}) as ExecParams);

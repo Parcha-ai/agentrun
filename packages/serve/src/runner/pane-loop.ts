@@ -148,8 +148,11 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           if (!run) throw new Error("The pane's run no longer exists.");
           const revision = await host.store.agents.revision(run.revisionId);
           if (!revision) throw new Error("The pane's revision no longer exists.");
-          // What the run booked, this claim's requests added as they are: its spend for the cap and its end.
-          const booked: { kind: string; data?: unknown }[] = [...previous];
+          // What the run booked, this claim's requests added as they are: its spend for the cap and its end. Each added one
+          // carries the conversation it is written in (the run's), as bookedSpend pairs a request with its answer by
+          // conversation and turn: one without it never answers an earlier claim's request, leaving the spend unknown.
+          const booked: { kind: string; conversationId?: unknown; data?: unknown }[] = [...previous];
+          const bookedOne = (kind: string, data: unknown) => booked.push({ kind, conversationId: ROOT, data });
           const spend = () => bookedSpend(booked as never, "model").usd;
           const turnOf = (data: unknown) => (data as { turn?: unknown } | undefined)?.turn;
           // A request an earlier claim sent and never booked (its claim lost while it streamed) is booked cut now, at the
@@ -159,7 +162,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             const { turn: cutTurn, heldUsd } = cutOne.data as { turn?: unknown; heldUsd?: unknown };
             const data = { turn: cutTurn, usd: null, cut: true, aggregate: true, ...(typeof heldUsd === "number" ? { bookedUsd: heldUsd, rule: CUT_AT_HOLD, atMost: true } : {}) };
             await append(RUNNER_RECORDS.turn, data);
-            booked.push({ kind: RUNNER_RECORDS.turn, data });
+            bookedOne(RUNNER_RECORDS.turn, data);
           }
           // The run's cap: its launch's, else the last raise taken (each claim's raise entries).
           const lastRaise = previous.filter((e) => e.kind === KINDS.raise).map((e) => (e.data as { capUsd?: unknown }).capUsd).filter((usd): usd is number => typeof usd === "number" && usd > 0).at(-1);
@@ -322,7 +325,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // take room only one fits; a refusal is the request's, in the rule's words, and a raise sends the next.
             let turn = previous.filter((e) => e.kind === RUNNER_RECORDS.request).length;
             const book = async (kind: string, data: Record<string, unknown>) => {
-              booked.push({ kind, data });
+              bookedOne(kind, data);
               await append(kind, data);
             };
             const rule = beforeRequestOf({ capUsd: () => capUsd, modelOf: () => capModel });

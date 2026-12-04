@@ -291,7 +291,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
   await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => gw.close(resolve)));
   const origin = `http://127.0.0.1:${gw.address().port}`;
-  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+  const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling: 4096, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
   const sandbox = localSandbox();
   const logged = [];
@@ -488,4 +488,29 @@ test("a pane's model request is judged by the cap's rule before it is sent: one 
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
   await until(async () => (await server.commands(RUN, 0)).filter((one) => one.kind === "raise").at(-1)?.takenAt, `the raise is taken: ${said()}`);
   assert.deepEqual((await entries()).filter((e) => e.kind === "agentrun.raise").map((e) => e.data.capUsd), [5], "its entry says the raised cap");
+});
+
+test("a pane whose earlier claim was lost mid-request books that request cut at its hold, in the run's conversation, and a capped pane goes on sending: the cut answers the request it books", { timeout: 120_000 }, async (t) => {
+  const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+  // What an earlier claim left: its request booked in the run's conversation, its answer never (the claim lost as it streamed).
+  const setup = async (server) => {
+    const seed = await server.claim(RUN, "earlier-claim", { leaseMs: 30_000 });
+    const journal = server.journal(seed);
+    const id = await journal.mintId();
+    const result = await journal.commit([[
+      { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+      { type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "runner.request", data: { turn: 1, model: "gpt-5.4-mini", aggregate: true, heldUsd: 0.001 } } },
+    ]], () => {}, BACKGROUND_CONTEXT);
+    assert.ok(result.stored, `the earlier claim's request is in the journal: ${result.refused}`);
+    await server.release(seed);
+  };
+  const { server, requests, logged, entries } = await paneRun(t, { setup, launched: { max_cost_usd: 5 } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  await until(() => requests.length > 0, `the capped pane's request reached the model, its earlier request's cost known at most its hold: ${said()}`);
+  const turns = (await entries()).filter((e) => e.kind === "runner.turn");
+  const cut = turns.find((e) => e.data.cut === true);
+  assert.equal(cut?.data.turn, 1, "the earlier request is booked cut");
+  assert.equal(cut?.data.bookedUsd, 0.001, "at its hold");
+  assert.equal(String(cut?.conversationId), String(ROOT_CONVERSATION_ID), "in the run's conversation, where its request is");
 });

@@ -294,3 +294,47 @@ test("a feature may be turned off, never on: in a thread's config, in a config w
     assert.ok(params("config/value/write", { keyPath: `features.${feature}`, value: false, mergeStrategy: "replace" }));
   }
 });
+
+test("a malformed request is refused, never thrown on: each screened method, given any shape JSON holds where its fields go, answers with params or a refusal", () => {
+  const shapes = [null, undefined, 0, 1.5, -1, true, false, "", "x", "/etc/passwd", [], [null], [1], ["x"], [[]], [{}], {}, { a: null }, { type: null }, { "": {} }, { __proto__: null, x: 1 }];
+  const items = [null, 0, "x", true, [], {}, { type: "mention" }, { type: "skill" }, { type: "mention", path: null }, { type: "skill", path: 7 }, { type: "image" }, { type: "audio", url: 7 }, { type: undefined }, { type: {} }, { type: ["text"] }];
+  const fields = new Set(["input", "cwd", "cwds", "config", "path", "modelProvider", "runtimeWorkspaceRoots", "sandboxPolicy", "edits", "keyPath", "value", "filePath", "threadId"]);
+  for (const [method, rule] of Object.entries(PANE_METHODS)) {
+    if (typeof rule !== "function") continue;
+    for (const field of [...fields, ...(SURFACE.requests[method] ?? [])]) {
+      for (const shape of shapes) {
+        const out = screen(method, { [field]: shape }, CTX);
+        assert.ok(out === "front" || "params" in out || "refuse" in out, `${method} ${field}=${JSON.stringify(shape)}`);
+      }
+    }
+    for (const config of shapes) screen(method, { config: { nested: config, "a.b": config } }, CTX);
+    for (const sandboxPolicy of shapes) screen(method, { sandboxPolicy: { writableRoots: sandboxPolicy, nested: { readableRoots: [sandboxPolicy] } } }, CTX);
+  }
+  for (const method of ["turn/start", "turn/steer"]) {
+    for (const item of items) {
+      const why = refused(method, { threadId: "t", input: [item] });
+      assert.equal(why.code, -32602, `${method} input [${JSON.stringify(item)}]`);
+      assert.match(why.message, /^agentrun: /);
+    }
+  }
+});
+
+test("the front answers a request it cannot read with an error and goes on: a turn whose input holds null, or a mention with no path, never ends the runner's process", { timeout: 30_000 }, async (t) => {
+  const app = await standIn(t);
+  const lines = [];
+  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run"), log: (line) => lines.push(line) });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${randomBytes(8).toString("hex")}` } });
+  const got = [];
+  ws.on("message", (data) => got.push(JSON.parse(data.toString())));
+  await once(ws, "open");
+  t.after(() => ws.terminate());
+  ws.send(JSON.stringify({ id: 1, method: "turn/start", params: { threadId: "t", input: [null] } }));
+  ws.send(JSON.stringify({ id: 2, method: "turn/steer", params: { threadId: "t", input: [{ type: "mention", name: "x" }] } }));
+  ws.send(JSON.stringify({ id: 3, method: "turn/start", params: { threadId: "t", input: [{ type: "skill" }, { type: "text", text: "hi" }] } }));
+  ws.send(JSON.stringify({ id: 4, method: "turn/start", params: { threadId: "t", input: [{ type: "text", text: "hi", text_elements: [] }] } }));
+  for (let i = 0; i < 250 && ![1, 2, 3, 4].every((id) => got.some((m) => m.id === id)); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  for (const id of [1, 2, 3]) assert.equal(got.find((m) => m.id === id)?.error?.code, -32602, `request ${id} refused: ${JSON.stringify(got)}`);
+  assert.equal(got.find((m) => m.id === 4)?.result?.echoed, "turn/start", "the next request goes on");
+  assert.deepEqual(app.got.map((m) => m.id), [4], "only the well-formed turn reaches app-server");
+});

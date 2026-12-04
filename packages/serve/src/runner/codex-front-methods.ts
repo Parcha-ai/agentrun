@@ -87,7 +87,7 @@ function threadConfig(config: unknown, dropped: string[]): Record<string, unknow
 /** A thread's folder: the box's folder or one inside it, else the box's folder. */
 const folder = (cwd: unknown, ctx: ScreenContext, dropped: string[]): string => {
   if (inside(cwd, ctx.root)) return posix.normalize(cwd);
-  if (cwd !== null && cwd !== undefined) dropped.push(`cwd ${JSON.stringify(cwd).slice(0, 120)}`);
+  if (cwd !== null && cwd !== undefined) dropped.push(`cwd ${quoted(cwd, 120)}`);
   return ctx.root;
 };
 
@@ -106,7 +106,7 @@ function thread(method: string): (params: Record<string, unknown>, ctx: ScreenCo
       else out.config = config;
     }
     if ("modelProvider" in out && out.modelProvider !== null && out.modelProvider !== "agentrun") {
-      dropped.push(`modelProvider ${JSON.stringify(out.modelProvider).slice(0, 60)}`);
+      dropped.push(`modelProvider ${quoted(out.modelProvider, 60)}`);
       delete out.modelProvider;
     }
     if (Array.isArray(out.runtimeWorkspaceRoots)) {
@@ -123,13 +123,21 @@ function thread(method: string): (params: Record<string, unknown>, ctx: ScreenCo
   };
 }
 
+/** A value as a reason quotes it, at most `max` characters: what a TUI sent may be anything JSON holds, or nothing at all
+ *  (an item with no `path`), which JSON.stringify gives back as undefined. */
+function quoted(value: unknown, max: number): string {
+  return (JSON.stringify(value) ?? String(value)).slice(0, max);
+}
+
 /** A turn's input: text, an image or audio by its data, URL or uploaded file, or a skill or mention that names the box's folder, Codex's own skills, or
  *  an app or plugin by its URL. An image or audio by its path is read by app-server where it runs, on the runner: refused. */
 function input(items: unknown, ctx: ScreenContext): Refusal | undefined {
   if (items === undefined || items === null) return undefined;
   if (!Array.isArray(items)) return { code: INVALID_PARAMS, message: "agentrun: a turn's input is a list" };
-  for (const item of items as Record<string, unknown>[]) {
-    const type = item?.type;
+  for (const one of items as unknown[]) {
+    if (!one || typeof one !== "object" || Array.isArray(one)) return { code: INVALID_PARAMS, message: "agentrun: each item of a turn's input is an object" };
+    const item = one as Record<string, unknown>;
+    const type = item.type;
     if (type === "text") continue;
     if (type === "image" || type === "audio") {
       if (typeof item.fileId === "string" || (typeof item.url === "string" && /^(data:|https?:\/\/)/i.test(item.url))) continue;
@@ -138,12 +146,12 @@ function input(items: unknown, ctx: ScreenContext): Refusal | undefined {
     if (type === "skill" || type === "mention") {
       const path = item.path;
       if (typeof path === "string" && (URL_SCHEME.test(path) || inside(path, ctx.root) || (type === "skill" && inside(path, ctx.home ? posix.join(ctx.home, "skills") : undefined)))) continue;
-      return { code: INVALID_PARAMS, message: `agentrun: a ${type} in a pane's turn names a file in the sandbox's ${ctx.root}, not ${JSON.stringify(path).slice(0, 120)}` };
+      return { code: INVALID_PARAMS, message: `agentrun: a ${type} in a pane's turn names a file in the sandbox's ${ctx.root}, not ${quoted(path, 120)}` };
     }
     if (type === "localImage" || type === "localAudio") {
       return { code: INVALID_PARAMS, message: `agentrun: a ${type} names a file where Codex runs, not in the sandbox: attach it by its data, or put it in ${ctx.root} and name it` };
     }
-    return { code: INVALID_PARAMS, message: `agentrun: a pane's turn takes no ${JSON.stringify(type).slice(0, 60)} input` };
+    return { code: INVALID_PARAMS, message: `agentrun: a pane's turn takes no ${quoted(type, 60)} input` };
   }
   return undefined;
 }
@@ -194,7 +202,7 @@ function configWrite(edits: { keyPath?: unknown; value?: unknown }[], filePath: 
     const all: [string, unknown][] = [];
     leaves(edit.keyPath, edit.value, all);
     const bad = all.find(([key, value]) => !configKeyAllowed(key, value));
-    if (bad) return { code: INVALID_PARAMS, message: `agentrun: a pane's config key ${JSON.stringify(bad[0]).slice(0, 120)} is the session's own; a TUI may set the model's settings, turn a feature off, and set its own view` };
+    if (bad) return { code: INVALID_PARAMS, message: `agentrun: a pane's config key ${quoted(bad[0], 120)} is the session's own; a TUI may set the model's settings, turn a feature off, and set its own view` };
   }
   return undefined;
 }
