@@ -7,6 +7,7 @@ import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
 import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
 import { WorkflowInputForm } from "./WorkflowInputForm";
+import { WorkflowOutputForm } from "./WorkflowOutputForm";
 import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/field";
@@ -126,7 +127,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const history = useHistory(text, onText, text === typed.current);
   const canvas = useRef<HTMLDivElement>(null);
   const [picked, setPicked] = useState<string | null>(null);
-  // The workflow's own panel, asked for from the header while a node is selected: picking a node gives its form back.
+  // The workflow's input and output, asked for from the header while a node is selected: picking a node gives its form back.
   const [io, setIo] = useState(false);
   const pick = (path: string | null) => { setIo(false); setPicked(path); };
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -300,7 +301,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
           {!readOnly && <span className="flex shrink-0 gap-1">
-            {nodeForm && <Button type="button" variant={io ? "outline" : "ghost"} size="xs" aria-pressed={io} disabled={!editable} onClick={() => setIo((on) => !on)}>Input</Button>}
+            {nodeForm && <Button type="button" variant={io ? "outline" : "ghost"} size="xs" aria-pressed={io} disabled={!editable} onClick={() => setIo((on) => !on)}>Input and output</Button>}
             <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
             <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
           </span>}
@@ -344,7 +345,10 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             : selectedPath && !io ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
               : <div className="space-y-5">
                 {!selectedPath && <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
-                {isWorkflowObject(parsed.value) && <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />}
+                {isWorkflowObject(parsed.value) && <>
+                  <WorkflowInputForm doc={parsed.value} onDoc={workflowEdit} />
+                  <WorkflowOutputForm doc={parsed.value} onDoc={workflowEdit} />
+                </>}
               </div>}
         </aside>}
         </div>
