@@ -276,9 +276,13 @@ test("codex: an agent whose desktop's surface is code is handed every computer t
   assert.doesNotMatch(answer, /not available|Permission denied|error|refused/i, `computer_op ran: ${answer}`);
 });
 
-test("codex: on a classic model, whose scripts Codex does not run, an agent whose desktop's surface is code is handed the host's codemode and computer_request_handoff, and the desktop tools a script reaches through codemode are not listed", { timeout: 120_000 }, async (t) => {
-  const { handed, calls, answer } = await codexCall(t, "read", { path: "AGENTS.md" }, undefined, { ...FAUX_DESKTOP, surface: "code" }, fauxComposer, CLASSIC_MODEL);
+test("codex: on a classic model, whose scripts Codex does not run, an agent whose desktop's surface is code is handed the host's codemode and computer_request_handoff, and the desktop tools a script reaches through codemode are not listed; its desktop skill sends it to codemode", { timeout: 120_000 }, async (t) => {
+  const { handed, calls, answer, skills } = await codexCall(t, "read", { path: "AGENTS.md" }, undefined, { ...FAUX_DESKTOP, surface: "code" }, fauxComposer, CLASSIC_MODEL);
   assert.ok(handed.includes("codemode"), `the host's codemode is handed: ${JSON.stringify(handed)}`);
+  // The desktop skill this Codex session lists sends it to codemode: computer_op only for a session with no codemode.
+  const skill = skills["desktop-computer"] ?? "";
+  assert.match(skill.replace(/\s+/g, " "), /Codex on any other model has `codemode`/, "the skill tells this session it has codemode");
+  for (const part of skill.split("\n\n").filter((part) => /\bcomputer_op\b/.test(part))) assert.ok(part.startsWith("**When your tools have no `codemode`**"), `computer_op is named only for a session with no codemode: ${part.slice(0, 80)}`);
   assert.deepEqual(handed.filter((name) => DESKTOP.includes(name) || name === "computer_script"), ["computer_request_handoff"], `only the handoff is listed: ${JSON.stringify(handed)}`);
   assert.deepEqual(calls, ["read"], "the model's read reached Codex");
   assert.ok(answer !== undefined, "the read answered");

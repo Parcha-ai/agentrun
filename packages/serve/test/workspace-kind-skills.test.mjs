@@ -32,19 +32,41 @@ test("the kind skills are the repo's own SKILL.md files, by the names their fron
   for (const skill of Object.values(KIND_SKILLS)) assert.match(skill.text, new RegExp(`^---\\nname: ${skill.name}\\ndescription: `));
 });
 
+/** How a kind skill opens its part for a session whose tools have no codemode: Codex on a model it runs its own code mode for. */
+const NO_CODEMODE = "**When your tools have no `codemode`**";
+
+test("a kind skill sends a session to computer_op only when its tools have no codemode: Codex on a model it runs its own code mode for, never Codex on another model", () => {
+  for (const skill of Object.values(KIND_SKILLS)) {
+    const parts = skill.text.split("\n\n");
+    const opParts = parts.filter((part) => /\bcomputer_op\b/.test(part));
+    assert.ok(opParts.length > 0, `${skill.name} names computer_op`);
+    for (const part of opParts) assert.ok(part.startsWith(NO_CODEMODE), `${skill.name}: computer_op is named only in the part for a session with no codemode: ${part.slice(0, 80)}`);
+    assert.doesNotMatch(skill.text, /On Codex\*\* there is no `codemode`/, `${skill.name} does not tell every Codex session it has no codemode`);
+    // Codex on a model whose scripts it does not run (the ChatGPT plan's default, say) is offered the host's codemode.
+    assert.match(skill.text.replace(/\s+/g, " "), /Codex on any other model has `codemode`/, `${skill.name} tells Codex on another model it has codemode`);
+  }
+});
+
+test("the API's description of a desktop's code surface hands the step tools to Codex only on a model it runs its own code mode for", async () => {
+  const { openapiDocument } = await import("../dist/openapi.js");
+  const text = JSON.stringify(openapiDocument(() => undefined));
+  assert.doesNotMatch(text, /a harness with its own code mode, Codex, is still handed them/, "not every Codex run keeps the step tools");
+  assert.match(text, /a harness that runs its own code mode for the run's model \(Codex on such a model\) is still handed them/, "only Codex on a code-mode model keeps them");
+});
+
 test("the kind skills teach the registry's computer tools by name and scripting through codemode's `computer`, with no other tool and no computer_script", () => {
   for (const skill of Object.values(KIND_SKILLS)) {
     const named = new Set(skill.text.match(/\b(?:computer|desktop|phone)_[a-z_]+\b/g));
     assert.deepEqual([...named].filter((name) => !COMPUTER_TOOLS.includes(name)), [], skill.name);
     for (const tool of ["computer_observe", "computer_act", "computer_screenshot"]) assert.ok(named.has(tool), `${skill.name} teaches ${tool}`);
     assert.ok(!named.has("computer_script"), `${skill.name} names no computer_script`);
-    // computer_op is how a script reaches the computer's other ops: codemode's `computer` calls it, and Codex, whose own
-    // code mode has no `computer`, calls it by name. The skill names it in its Codex part alone.
-    const codex = skill.text.split("**On Codex**")[1]?.split("\n\n")[0] ?? "";
+    // computer_op is how a script reaches the computer's other ops: codemode's `computer` calls it, and Codex's own code
+    // mode, which has no `computer`, calls it by name. The skill names it in that part alone.
+    const codex = skill.text.split(NO_CODEMODE)[1]?.split("\n\n")[0] ?? "";
     assert.match(codex, /\bcomputer_op\(\{op: "apps\.open"/, `${skill.name} tells Codex how to reach the apps`);
     // Live (11-15): a model wrote a top-level `return` in 5 of 9 Codex scripts, a SyntaxError that ran nothing; told this, it did not.
     assert.match(codex.replace(/\s+/g, " "), /has no top-level `return`.*a script's output goes through `text\(\.\.\.\)`/, `${skill.name} tells Codex a script's output goes through text()`);
-    assert.equal(skill.text.replace(codex, "").match(/\bcomputer_op\b/g), null, `${skill.name} names computer_op only for Codex`);
+    assert.equal(skill.text.replace(codex, "").match(/\bcomputer_op\b/g), null, `${skill.name} names computer_op only for a session with no codemode`);
     assert.match(skill.text, /\bcodemode\b/, `${skill.name} teaches codemode`);
     assert.equal((skill.text.match(/```(?:js|javascript)\n/g) ?? []).length, 1, `${skill.name} has one short script example`);
     assert.match(skill.text, /observe again before you act/, `${skill.name} says what the hand-back's refusal says`);

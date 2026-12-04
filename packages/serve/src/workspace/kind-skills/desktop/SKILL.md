@@ -71,15 +71,16 @@ return { saved: saved.expect, state: saved.state };
 The tools are there too, as `tools.computer_observe(...)` and `tools.computer_act(...)`. A screenshot comes with its
 pixels: `image(shot)` shows it to you, as returning it does.
 
-**On Codex** there is no `codemode` and no `computer`: Codex runs scripts in its own code mode, which calls the tools in
-your list. Codex's exec has no top-level `return` (it is a SyntaxError there, and nothing runs): a script's output goes
-through `text(...)`. The desktop's apps, shell and files are `computer_op` there, one call per op with its arguments, named as
-`computer`'s methods are: `computer_op({op: "shell.run", args: {command: "hostname"}})`, `computer_op({op: "apps.open",
-args: {id: "firefox-esr", url: "https://example.com/"}})`. Every answer is text, and a failed op never throws: an op that
-ran answers JSON, so `JSON.parse` it (shell.run's has `exitCode`, `stdout`, `stderr`). A refused op answers the gate's
-words, which open with `Permission denied:` or `The user denied this`, or give the tool's name then `is read-only for this
-agent, so this call was refused:` or `can't be called:`. A failed op answers its error's words. Neither is JSON: check
-before you parse.
+**When your tools have no `codemode`** (Codex on a model it runs its own code mode for), there is no `computer` either:
+Codex runs scripts in its own code mode, which calls the tools in your list. Codex's exec has no top-level `return` (it
+is a SyntaxError there, and nothing runs): a script's output goes through `text(...)`. The desktop's apps, shell and
+files are `computer_op` there, one call per op with its arguments, named as `computer`'s methods are:
+`computer_op({op: "shell.run", args: {command: "hostname"}})`,
+`computer_op({op: "apps.open", args: {id: "firefox-esr", url: "https://example.com/"}})`. Every answer is text, and a
+failed op never throws: an op that ran answers JSON, so `JSON.parse` it (shell.run's has `exitCode`, `stdout`,
+`stderr`). A refused op answers the gate's words, which open with `Permission denied:` or `The user denied this`, or
+give the tool's name then `is read-only for this agent, so this call was refused:` or `can't be called:`. A failed op
+answers its error's words. Neither is JSON: check before you parse. Codex on any other model has `codemode`, as above.
 
 **The screen itself.** Prefer an app's steps. A script's `computer.input.act([...])` is the screen-level way out, at
 screenshot pixels (`computer.screen.shot()`), for what one app's window can't reach: a drag from one app to another (a
