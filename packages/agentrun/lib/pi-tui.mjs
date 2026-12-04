@@ -10,7 +10,7 @@
 // machine's: while the session is away (reconnecting), what is typed stays in it. The first attach opens what the
 // command asked for (`open`): a new session, pi's pick of an earlier one, or the session as it was left.
 // pi's components and terminal UI, from the server package (this package's one dependency), at the pinned pi's version.
-import { P, T } from "@parcha/agentrun-serve/pi-tui";
+import { P, SESSION_STATUS, T } from "@parcha/agentrun-serve/pi-tui";
 
 /** The folder the session's tools work in (the sandbox's, pi-pane-extension.ts). */
 export const CWD = "/workspace";
@@ -189,6 +189,7 @@ export class PiScreen {
     this.syncing = undefined;
     this.lastClear = 0;
     this.n = 0;
+    this.tag = crypto.randomUUID().slice(0, 8);
 
     this.editor.onSubmit = (text) => this.submit(text, false);
     this.editor.onAction("app.message.followUp", () => {
@@ -227,8 +228,10 @@ export class PiScreen {
   }
 
   /** A command's id: this screen's own, so another client's answers are never taken for this one's. */
+  /** A command's id, this TUI's alone: every TUI attached reads every answer pi sends, so another's (on another machine,
+   *  or another process of the same id) must never be taken for this one's. */
   id() {
-    return `tui-${process.pid}-${++this.n}`;
+    return `tui-${this.tag}-${++this.n}`;
   }
 
   /** Sends `command`; its answer's data to `then`, a failure said in the chat. */
@@ -280,6 +283,12 @@ export class PiScreen {
     this.setLink("attached");
     for (const dialog of this.dialogs.splice(0)) dialog.component.dispose?.();
     this.showDialog();
+    this.resync();
+  }
+
+  /** The screen drawn anew from the session as it is now: its state, then its messages (events until they are answered
+   *  are dropped: the messages hold them). */
+  resync() {
     const cut = this.id();
     this.syncing = cut;
     this.send({ type: "get_state" }).then((answer) => {
@@ -409,6 +418,8 @@ export class PiScreen {
         this.editor.setText(request.text ?? "");
         return this.ui.requestRender();
       case "setStatus":
+        // A session switch, this TUI's or another's (the pane's extension says each one): the session drawn anew.
+        if (request.statusKey === SESSION_STATUS) return void this.resync();
         if (request.statusText) this.statuses.set(request.statusKey, request.statusText);
         else this.statuses.delete(request.statusKey);
         return this.drawFooter();

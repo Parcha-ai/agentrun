@@ -223,7 +223,19 @@ function treeLines(roots: SessionTreeNode[], onBranch: ReadonlySet<string>): { l
   return out;
 }
 
+/** The status a session switch is said on (ctx.ui.setStatus, an RPC extension_ui_request every attached client gets):
+ *  pi's RPC answers a new_session, a switch or a fork to the client that asked alone, and an extension's /resume or
+ *  /tree to none, so a TUI reads this key, whatever its text, as "the session changed" and draws it anew. */
+export const SESSION_STATUS = "agentrun.session";
+
 export default function piPane(pi: ExtensionAPI): void {
+  // Each switch, whoever made it (a TUI's /new, another's /resume, a /tree), said to every TUI attached.
+  let switches = 0;
+  const switched = (ctx: { ui: { setStatus(key: string, text: string | undefined): void } }) => ctx.ui.setStatus(SESSION_STATUS, String(++switches));
+  pi.on("session_start", (event, ctx) => {
+    if (event.reason !== "startup" && event.reason !== "reload") switched(ctx);
+  });
+  pi.on("session_tree", (_event, ctx) => switched(ctx));
   // Each call's operations are its own: a path probed once per call, the call's signal stopping its programs.
   const tools = [
     inSandbox(createReadToolDefinition(CWD), (signal) => createReadToolDefinition(CWD, { operations: sandboxOperations(signal, "r") })),

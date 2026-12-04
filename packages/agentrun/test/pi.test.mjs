@@ -20,6 +20,8 @@ import { cli, scratch } from "./support.mjs";
 
 const TOKEN = "pi-test-token-0123456789";
 const PI_CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
+/** AgentRun's own extension of a pane's pi (serve's runner/pi-pane-extension.ts), beside the TUI's modules. */
+const PANE_EXTENSION = join(dirname(fileURLToPath(import.meta.resolve("@parcha/agentrun-serve/pi-tui"))), "runner", "pi-pane-extension.js");
 
 async function until(check, what, ms = 30_000) {
   const end = Date.now() + ms;
@@ -59,15 +61,17 @@ function terminal() {
 }
 
 /** A loopback Responses gateway: a bash call for the last user text's `RUN:<command>`; for `SLOW`, nothing until the
- *  request is aborted; else "Answer N.". Each request's last user text is kept. */
+ *  request is aborted; else "Answer N.". Each request's last user text is kept, and in `bodies` its whole body. */
 async function gateway(t) {
   const asked = [];
+  const bodies = [];
   const gw = createServer(async (req, res) => {
     // Only a model request is one: a GET of another process's (a probe of new loopback listeners) is not kept.
     if (req.method !== "POST") return void res.writeHead(404).end();
     let text = "";
     for await (const chunk of req) text += chunk;
     const body = JSON.parse(text || "{}");
+    bodies.push(text);
     const input = Array.isArray(body.input) ? body.input : [];
     const last = input.at(-1);
     asked.push(JSON.stringify(last ?? ""));
@@ -101,7 +105,7 @@ async function gateway(t) {
   });
   await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
   t.after(() => (gw.closeAllConnections(), new Promise((resolve) => gw.close(resolve))));
-  return { origin: `http://127.0.0.1:${gw.address().port}`, asked };
+  return { origin: `http://127.0.0.1:${gw.address().port}`, asked, bodies };
 }
 
 /** An extension with a command that asks a pick and says the answer. */
@@ -116,7 +120,7 @@ const PICK_EXTENSION = `export default function (pi) {
 /** The attach route's stand-in: GET /v2/runs/run-7/attach/pi, a WebSocket behind TOKEN, each frame a line to a real
  *  pi's stdin and each line of its stdout a frame to every client. `drop()` closes every client and refuses the next
  *  attaches for `ms`. The commands clients sent and the attaches it took are kept. */
-async function pane(t, dir) {
+async function pane(t, dir, { extensions = [] } = {}) {
   const { origin } = t.gw;
   const agent = join(dir, "agent");
   const work = join(dir, "work");
@@ -126,11 +130,12 @@ async function pane(t, dir) {
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "agentrun", defaultModel: "fake-model", quietStartup: true, enableInstallTelemetry: false }));
   const extension = join(dir, "pick.mjs");
   writeFileSync(extension, PICK_EXTENSION);
-  const pi = spawn(process.execPath, [PI_CLI, "--mode", "rpc", "-ne", "-e", extension, "--no-mcp", "--no-skills", "-np", "--no-themes", "-nc", "--offline", "--no-session"], { cwd: work, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_TELEMETRY: "0" }, stdio: ["pipe", "pipe", "pipe"] });
+  const pi = spawn(process.execPath, [PI_CLI, "--mode", "rpc", "-ne", "-e", extension, ...extensions.flatMap((one) => ["-e", one]), "--no-mcp", "--no-skills", "-np", "--no-themes", "-nc", "--offline", "--no-session"], { cwd: work, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_TELEMETRY: "0" }, stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => pi.kill("SIGKILL"));
   let piErr = "";
   pi.stderr.on("data", (chunk) => (piErr += chunk));
-  const seen = { commands: [], attaches: 0, refusedUntil: 0, authorizations: [] };
+  // `from`: the attach (1, 2, ...) each of `commands` came on.
+  const seen = { commands: [], from: [], attaches: 0, refusedUntil: 0, authorizations: [] };
   const clients = new Set();
   let out = "";
   pi.stdout.on("data", (chunk) => {
@@ -150,11 +155,13 @@ async function pane(t, dir) {
     if (Date.now() < seen.refusedUntil) return socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     wss.handleUpgrade(req, socket, head, (client) => {
       seen.attaches += 1;
+      const n = seen.attaches;
       clients.add(client);
       client.on("close", () => clients.delete(client));
       client.on("message", (data) => {
         const command = JSON.parse(data.toString());
         seen.commands.push(command);
+        seen.from.push(n);
         pi.stdin.write(`${JSON.stringify(command)}\n`);
       });
     });
@@ -402,6 +409,38 @@ test("the TUI's first attach opens what the command asked: a new session before 
   await resumed.result;
 });
 
+test("a session switch on a pane, made by any TUI attached (/new here), is drawn on every TUI: each reads the session anew, and the next prompt from the one that did not switch goes to the session it shows", { timeout: 120_000 }, async (t) => {
+  t.gw = await gateway(t);
+  const { dir } = scratch("pi-switch");
+  const stand = await pane(t, dir, { extensions: [PANE_EXTENSION] });
+  const from = (n, at = 0) => stand.seen.commands.slice(at).filter((_c, i) => stand.seen.from[at + i] === n).map((c) => c.type);
+
+  const a = tui(t, stand);
+  await until(() => a.term.text().includes("fake-model"), "the first TUI drawn");
+  await typed(a.term, "before the switch");
+  await typed(a.term, "\r");
+  await until(() => a.term.text().includes("Answer 1."), "the first turn's answer");
+  const b = tui(t, stand);
+  await until(() => stand.seen.attaches === 2 && from(2).includes("get_messages"), "the second TUI drawn");
+
+  const at = stand.seen.commands.length;
+  await typed(b.term, "/new");
+  await typed(b.term, "\r");
+  await until(() => from(2, at).includes("new_session"), "the second TUI's /new");
+  await until(() => from(1, at).includes("get_messages"), "the first TUI, which did not switch, draws the session anew");
+  assert.ok(!from(1, at).includes("new_session"), "the first TUI made no switch of its own");
+  // Its next prompt goes to the session both now show, which holds none of the old one's turns.
+  const asked = t.gw.bodies.length;
+  await typed(a.term, "after the switch");
+  await typed(a.term, "\r");
+  await until(() => t.gw.bodies.length > asked, "the first TUI's prompt asked of the model");
+  assert.match(t.gw.bodies[asked], /after the switch/);
+  assert.doesNotMatch(t.gw.bodies[asked], /before the switch/, "asked in the new session");
+  await typed(a.term, "\x04");
+  await typed(b.term, "\x04");
+  await Promise.all([a.result, b.result]);
+});
+
 /** A server with `agents` (one page), their creation, and a pane's start (answered `existing: true` when `existing`).
  *  `seen.requests` in order; the bodies of `seen.agents` and `seen.runs`. */
 async function projectServer(t, { agents = [], existing = false } = {}) {
@@ -479,12 +518,14 @@ test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever C
   assert.deepEqual(bare.seen.runs, [{ agent: "widget", body: { input: { content: "pi session" }, pane: "pi", effort: "high" } }]);
   assert.match(made.said, /agentrun pi: made agent widget for acme\/widget\n/);
 
-  // The agent's pane live: joined, in a new session or resume's pick.
+  // The agent's pane live: joined in the session it is in (a new one would fork it from the TUIs already attached), or
+  // resume's pick.
   const live = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true });
-  const joined = await piPaneOf(live.base, ["resume"], env, git);
+  const joined = await piPaneOf(live.base, [], env, git);
   assert.equal(joined.code, 0, joined.said);
-  assert.deepEqual(joined.pane, { runId: "run-7", open: "resume" });
+  assert.deepEqual(joined.pane, { runId: "run-7", open: undefined }, "no new session for a join");
   assert.match(joined.said, /agentrun pi: joining run run-7, the agent's live pi\n/);
+  assert.deepEqual((await piPaneOf(live.base, ["resume"], env, git)).pane, { runId: "run-7", open: "resume" });
 
   // --run: no request; the session as it was left, or resume's pick.
   const quiet = await projectServer(t);
