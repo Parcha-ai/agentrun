@@ -31,9 +31,10 @@ test("judge: { decider, drop: true } leaves out the results scored unlikely, the
 });
 
 test("judge: { decider, rank: { trim } } keeps the first keepWhole results whole and cuts each later snippet to chars", async () => {
-  const { answer } = await judged({ rank: { trim: { keepWhole: 1, chars: 10, pick: "start" } } }).search("widgets delaware", { n: 4 });
+  // Each later result's snippet is "Excerpt N." (10 characters): cut to 5 on no word, it ends with "…".
+  const { answer } = await judged({ rank: { trim: { keepWhole: 1, chars: 5, pick: "start" } } }).search("widgets delaware", { n: 4 });
   assert.match(answer.sift, /past the first 1, a result shows only the start of its text: web_fetch its url to read it$/);
-  for (const hit of answer.results.slice(1)) assert.ok(hit.snippet.length <= 11, hit.snippet);
+  assert.deepEqual(answer.results.slice(1).map((hit) => hit.snippet), ["Excer…", "Excer…", "Excer…"]);
 });
 
 test("judge: { decider, find: { chunks } } shows that many chunks for an objective", async () => {

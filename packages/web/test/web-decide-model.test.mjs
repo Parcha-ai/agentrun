@@ -21,8 +21,8 @@ test("a Jev decider on TypeSafe's route sends JEV_MODEL with every request, neve
   const typesafe = jevOn("TYPESAFE_API_KEY");
   const w = decideWeb({ decider: web.deciderFrom(typesafe.provider, PRICE), pageGuard: true });
   await w.search("widgets delaware", { n: 4, task: TASK });
-  await w.fetch(PUBLIC, { task: TASK });
-  await w.fetch(PUBLIC, { task: TASK, lookingFor: "the registry entry" });
+  await w.fetch(PUBLIC);
+  await w.fetch(PUBLIC, { find: "the registry entry" });
   const kinds = typesafe.asked.map(({ request }) => request.label);
   assert.deepEqual([...new Set(kinds)].sort(), ["web_fetch page guard", "web_fetch passages", "web_search sift"], "a sift, a judge and a page guard were asked");
   assert.deepEqual(typesafe.asked.map(({ request }) => request.model), kinds.map(() => "jev-1.14.0"), "a Jev request went out on the jev-latest alias, or naming no model, which is the alias");

@@ -155,7 +155,7 @@ export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fe
   return { search: searchChainOf(search).filter(faked), fetch: fetchChainOf(fetch).filter(faked) };
 }
 
-/** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0, rerank+label): on the TypeSafe key the claim handed
+/** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0; the Web ranks what it scores): on the TypeSafe key the claim handed
  *  it (handedKeyOf: in `env`, the claim's own environment, never process.env), else, on the gateway route, through the
  *  model gateway's TypeSafe route on the run's own model key the claim laid (decisions.ts jevRunKeyOf): a decider the Web
  *  asks for at each call, none while the run holds no key of its own, so a run a message hands its first key has its
@@ -163,7 +163,7 @@ export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fe
  *  Jev is off, in the run's plane (the server's switch at launch, tool-plane.ts planeFor) or by AGENTRUN_WEB_JEV_OFF in
  *  `env`. None on an OpenRouter key: the web decider runs on TypeSafe's API alone. Its requests go through `env`'s
  *  faux Jev under --faux, priced at Jev's published price for the run's cap. */
-export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() => WebDecider | undefined); policy: "rerank+label"; model: typeof JEV_MODEL } | undefined {
+export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() => WebDecider | undefined); model: typeof JEV_MODEL } | undefined {
   if (planeOf(env).jev === "off" || webJevOff(env)) return undefined;
   // Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
   const send = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
@@ -180,7 +180,7 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
     made ??= jevWebDecider({ key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send })!.decider;
     return made;
   };
-  return { decider, policy: "rerank+label", model: JEV_MODEL };
+  return { decider, model: JEV_MODEL };
 }
 
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
@@ -209,7 +209,7 @@ export function robotsOf(env: NodeJS.ProcessEnv): Robots {
  *  (robotsOf), then counted against web_fetch's budget for its host (fetch-budget.ts: the run's and its workspace's,
  *  kept by its runner; where the run's tools run in the server, by the server, for the run its claim named,
  *  fetchRunOf); a page robots.txt refuses is never counted. Made, it writes the run's one start line, web_destinations: each tool's order, keyed or
- *  keyless, any hold known then, and its classifier (Jev's model and policy, or off); never a key. A search's deadlines
+ *  keyless, any hold known then, and its classifier (Jev's model and that it ranks, or off); never a key. A search's deadlines
  *  are its call's (web-search.ts), never the Web's. */
 export function webOf(env: NodeJS.ProcessEnv): Web {
   const made = webs.get(env);
@@ -231,7 +231,8 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
   const web = createWeb({
     order,
-    ...(jev ? { decider: jev.decider, policy: jev.policy } : {}),
+    // Jev's scores rank each search's results, the most relevant first (judge's default).
+    ...(jev ? { judge: { decider: jev.decider } } : {}),
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(firecrawlProxy ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
@@ -257,6 +258,6 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     },
   });
   webs.set(env, web);
-  serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
+  serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} rerank+label` : "off" }));
   return web;
 }

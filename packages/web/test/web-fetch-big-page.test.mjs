@@ -28,7 +28,7 @@ const SAVES = /save it as a file with web_save \(its url, and a path whose exten
 async function allParts(w, url, fetchImpl) {
   const parts = [];
   for (let offset = 0; parts.length < 200; ) {
-    const { answer } = await w.fetch(url, { lookup, fetchImpl, maxChars: 50_000, ...(offset ? { offset } : {}) });
+    const { answer } = await w.fetch(url, { lookup, fetchImpl, part: { maxChars: 50_000, ...(offset ? { offset } : {}) } });
     parts.push(answer);
     if (answer.next_offset === undefined) return parts;
     offset = answer.next_offset;
@@ -38,7 +38,7 @@ async function allParts(w, url, fetchImpl) {
 
 test("a body over 5 MiB, its length stated, answers its first part, cut at 5 MiB and saying so, not an empty refusal", async () => {
   const body = lines(6 * MIB);
-  const { answer } = await web().fetch("http://public.example/huge", { lookup, fetchImpl: served(body, { "content-length": String(body.length) }), maxChars: 50_000 });
+  const { answer } = await web().fetch("http://public.example/huge", { lookup, fetchImpl: served(body, { "content-length": String(body.length) }), part: { maxChars: 50_000 } });
   assert.equal(answer.ok, true, webFetchText(answer).slice(0, 300));
   assert.equal(answer.via, "direct");
   assert.equal(answer.cut_bytes, PAGE_MAX_BYTES);
@@ -54,7 +54,7 @@ test("a body that never ends answers its first part, cut at 5 MiB, the rest neve
   const chunk = new TextEncoder().encode(lines(64 * 1024));
   let pulled = 0;
   const endless = async () => new Response(new ReadableStream({ pull: (c) => { pulled += 1; c.enqueue(chunk); } }), { status: 200, headers: { "content-type": "text/plain" } });
-  const { answer } = await web().fetch("http://public.example/endless", { lookup, fetchImpl: endless, maxChars: 50_000 });
+  const { answer } = await web().fetch("http://public.example/endless", { lookup, fetchImpl: endless, part: { maxChars: 50_000 } });
   assert.equal(answer.ok, true, webFetchText(answer).slice(0, 300));
   assert.equal(answer.cut_bytes, PAGE_MAX_BYTES);
   assert.ok(answer.text.length > 0);
@@ -115,14 +115,14 @@ test("an objective's answer for a page cut before it was read says only its star
   const objective = "the line numbered 00000042";
   // A body cut at 5 MiB, whose text is still inside paging's reach (three bytes a character, through a lower cap).
   const small = { ...guard, fetch: (url, options) => publicFetch(url, { ...options, maxBytes: 120_000 }) };
-  const cut = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard: small, decider: decider() }).fetch("http://public.example/euros", { lookup, fetchImpl: served("€".repeat(3 * MIB)), objective })).answer;
+  const cut = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard: small, judge: { decider: decider() } }).fetch("http://public.example/euros", { lookup, fetchImpl: served("€".repeat(3 * MIB)), find: objective })).answer;
   assert.ok(Array.isArray(cut.found), JSON.stringify(cut).slice(0, 300));
   assert.equal(cut.cut_bytes, PAGE_MAX_BYTES);
   const line = "These chunks are from the start of the page alone: web_fetch didn't read the rest, so it wasn't searched.";
   assert.equal(lastLine(webFetchText(cut)), line);
   assert.equal(lastLine(webFetchText(cut, "web_fetch", "web_save")), `${line} To keep the whole page, save it as a file with web_save (its url, and a path whose extension names its type, such as page.txt or page.html), then read that file.`);
   // A page read whole: its found answer says nothing more, given a save tool or not.
-  const whole = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard, decider: decider() }).fetch("http://public.example/mid", { lookup, fetchImpl: served(lines(120_000)), objective })).answer;
+  const whole = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard, judge: { decider: decider() } }).fetch("http://public.example/mid", { lookup, fetchImpl: served(lines(120_000)), find: objective })).answer;
   assert.ok(Array.isArray(whole.found));
   assert.equal(webFetchText(whole, "web_fetch", "web_save").split("\n").length, 1);
 });

@@ -32,6 +32,8 @@ export type DecisionRecord = {
   /** The snippets cut so a search's state fits STATE_BUDGET_BYTES; the model still reads them whole. */
   trimmed?: Trimmed;
   error?: { code: string; message: string };
+  /** Why nothing was asked: a search with no results; a fetch with no page, or one that asked for a part ("no task":
+   *  nothing to judge the page against). */
   skipped?: "no results" | "no page" | "no task";
   scored: Scored[];
 };
@@ -156,9 +158,14 @@ export async function bounded<T>(ask: (ctx: { signal: AbortSignal; deadlineMs: n
 export const skipped = (decider: WebDecider, op: DecisionRecord["op"], why: NonNullable<DecisionRecord["skipped"]>, n = 0): DecisionRecord =>
   recordOf({ status: "skipped", provider: decider.id, op, items: { in: n, kept: n }, why });
 
-export function failed(decider: WebDecider, op: DecisionRecord["op"], n: number, ms: number, requests: number, failure: Failure): DecisionRecord {
+/** The record of a step that failed: it ran nothing, and says why. */
+export type FailedRecord = DecisionRecord & { ran: false; error: { code: string; message: string } };
+
+export function failed(decider: WebDecider, op: DecisionRecord["op"], n: number, ms: number, requests: number, failure: Failure): FailedRecord {
   const { code, message, cost } = failure;
-  return recordOf({ status: "failed", provider: decider.id, op, items: { in: n, kept: n }, latency_ms: ms, cost, requests, error: { code, message } });
+  const error = { code, message };
+  // recordOf sets both already; restating them keeps each key where it is and types the record as failed.
+  return { ...recordOf({ status: "failed", provider: decider.id, op, items: { in: n, kept: n }, latency_ms: ms, cost, requests, error }), ran: false, error };
 }
 
 export function ran(decider: WebDecider, op: DecisionRecord["op"], got: Verdicts, ms: number, requests: number, scored: Scored[], dropped: DecisionRecord["dropped"], kept = got.verdicts.length - dropped.length): DecisionRecord {
@@ -171,7 +178,7 @@ export const threePlaces = (p: number) => String(Math.round(p * 1000) / 1000);
 export const twoPlaces = (p: number) => Math.round(p * 100) / 100;
 /** Highest score first, a refused one (null) after every scored one; ties are left to the sort's stability. */
 export const byScore = (a: number | null, b: number | null) => (b ?? -1) - (a ?? -1);
-/** An item's label under label, rerank+label and looking_for: `relevance`, its score to two places; none where refused. */
+/** An item's label under ranking and in a find's chunks: `relevance`, its score to two places; none where refused. */
 export const relevanceOf = (score: number | null): { relevance?: number } => (score === null ? {} : { relevance: twoPlaces(score) });
 /** Whether drop leaves out an item scored `score`: never a refused one. */
 export const drops = (score: number | null) => score !== null && 1 - score >= THRESHOLD;
