@@ -1,7 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A pi run through the model gateway no longer sends a request that leaves its model almost nothing to answer in. pi sizes each request's output to what the model's context window leaves past the conversation. Every gateway model had a stand-in 128,000-token window, so about 124,000 tokens of input on gpt-6.1-sol was sent asking for 16 tokens: it was charged for its whole input, stopped at 16 tokens, and the run failed at "its output limit (16 tokens)".
-- OpenAI's gpt-6.1 and gpt-6.2 gateway models now have their OpenAI catalog window, never past the input where their price rises: 272,000. Every other gateway model keeps 128,000, Claude's included. Each request's output ceiling (32,000) is unchanged. pi compacts those models' conversations later, so a long run's requests carry more input before it does.
-- On any window, a pi request whose context leaves its model fewer than the 1,024 tokens an answer needs (or fewer than it asks, when it asks less) is not sent. It ends as a context overflow, which pi compacts the conversation on where it can. A run with nothing left to compact fails with "Not sent: the input fills <model>'s context window of <window> tokens: it leaves <n> tokens for the answer, under the least of 1,024, so the request exceeds the context window. Send a shorter input or pick a model with a larger window." Nothing is sent, held or charged.
