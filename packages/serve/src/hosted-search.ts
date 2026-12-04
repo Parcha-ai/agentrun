@@ -110,11 +110,17 @@ export async function hostedSearch(query: string, n: number, ref: string | undef
   return (await hostedSearched(query, n, ref, signal, models)).answer;
 }
 
-/** hostedSearch, and the limit the provider answered for the run's key, if any (QUOTA, RATE). */
+/** hostedSearch, and the limit the provider answered for the run's key, if any (QUOTA, RATE). A search that `signal`
+ *  ended is typed by its reason: the call's deadline running out (a TimeoutError) is TIMEOUT, any other end STOPPED. */
 export async function hostedSearched(query: string, n: number, ref: string | undefined, signal: AbortSignal | undefined, models: SearchModels | undefined): Promise<Searched> {
   const failed = (error: string, said = "", thrown?: unknown): Searched => {
     const limit = limitOf(said, thrown);
     return { answer: { error }, ...(limit ? { limit } : {}) };
+  };
+  const ended = (): Searched => {
+    const timedOut = (signal?.reason as Error | undefined)?.name === "TimeoutError";
+    const message = timedOut ? "the provider's search did not answer before the search's time ran out" : "the search was stopped";
+    return { answer: { error: message }, failure: { class: "infra", code: timedOut ? "TIMEOUT" : "STOPPED", message } };
   };
   const slash = ref?.indexOf("/") ?? -1;
   const provider = ref && slash > 0 ? ref.slice(0, slash) : undefined;
@@ -142,10 +148,11 @@ export async function hostedSearched(query: string, n: number, ref: string | und
       onProviderStreamEvent: (event) => read.event(event),
     });
   } catch (error) {
+    if (signal?.aborted) return ended();
     const said = String((error as Error)?.message ?? error);
     return failed(`the provider's search failed: ${said.slice(0, 300)}`, `${(error as { status?: unknown })?.status ?? ""} ${said}`, error);
   }
-  if (answer.stopReason === "aborted") return failed("the search was stopped");
+  if (answer.stopReason === "aborted") return ended();
   if (answer.stopReason === "error") return failed(`the provider's search failed: ${(answer.errorMessage ?? "no detail").slice(0, 300)}`, answer.errorMessage);
   const refused = read.failed();
   if (refused) return failed(`the provider's search failed: ${refused}`, refused);

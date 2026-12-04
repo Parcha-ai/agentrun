@@ -16,7 +16,7 @@ import * as kernel from "@parcha/agentrun-kernel";
 import * as web from "@parcha/agentrun-web";
 import { PARALLEL_EXTRACT_USD, PARALLEL_SEARCH_URL, PARALLEL_SEARCH_USD, parallelSearched } from "@parcha/agentrun-web";
 import * as keyless from "../dist/web-run.js";
-import { hostedSearch } from "../dist/hosted-search.js";
+import { hostedSearch, hostedSearched } from "../dist/hosted-search.js";
 import { runModels } from "../dist/model.js";
 import { TOOLS } from "../dist/tools.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
@@ -399,6 +399,21 @@ test("keyless Exa past its free limit (a 429, or Exa's own notice in a 200): tri
   const stopped = await search("limited", stop.signal);
   assert.deepEqual([stopped.answer, stopped.searches], [{ error: "the search was stopped" }, 1]);
   assert.ok(Date.now() - started < 900, `ended ${Date.now() - started} ms after it started, inside the shortest wait`);
+});
+
+test("pi's hosted search ended by its signal: the call's deadline running out is TIMEOUT, the caller's stop STOPPED", async (t) => {
+  withEnv(t, { AGENTRUN_TEST_FAUX_UPSTREAM: "hang" });
+  const env = { AGENTRUN_SERVE_FAUX: FAUX, AGENTRUN_SERVE_FAUX_UPSTREAM: new URL("./fixtures/faux-upstream.mjs", import.meta.url).pathname, ANTHROPIC_API_KEY: "not-a-secret" };
+  const { models } = await runModels(env, undefined);
+  // The deadline as web.search builds it: its own bound, joined with the caller's signal.
+  const caller = new AbortController();
+  const timedOut = await hostedSearched("widgets", 5, "anthropic/claude-sonnet-5-5", AbortSignal.any([AbortSignal.timeout(50), caller.signal]), models);
+  const late = "the provider's search did not answer before the search's time ran out";
+  assert.deepEqual(timedOut, { answer: { error: late }, failure: { class: "infra", code: "TIMEOUT", message: late } });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 50);
+  const stopped = await hostedSearched("widgets", 5, "anthropic/claude-sonnet-5-5", AbortSignal.any([AbortSignal.timeout(60_000), stop.signal]), models);
+  assert.deepEqual(stopped, { answer: { error: "the search was stopped" }, failure: { class: "infra", code: "STOPPED", message: "the search was stopped" } });
 });
 
 test("pi's hosted search: Anthropic's pause_turn answers the results it has and no text, sent once; a model with no hosted search is an error, sent nowhere", async (t) => {
