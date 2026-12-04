@@ -107,19 +107,24 @@ export function claudeMcpConfig(sandbox: { readonly name: string; readonly url: 
   return { mcpServers: Object.fromEntries([[sandbox.name, server(sandbox.url, sandbox.token)], ...claudeMcpServers(mcp).map((one) => [one.name, server(one.url, mcp!.token)])]) };
 }
 
+/** The folder of the shell prefix's program (the `pane-sh` its configure writes): beside the pane's private folder, in
+ *  the claim's own (gone with it), and beneath none of the folders the CLI may write, which are never executable where
+ *  the jail holds. The jail lets the CLI read and execute it (claudeJailed). */
+export const claudeBinOf = (dir: string) => join(dirname(dir), "pane-bin");
+
 /** What the CLI reads beside its install where the pane's jail holds: the system's programs and libraries (the CLI is a
  *  dynamically linked binary, its Bash runs the system's shell), never /etc or a home; /proc only under tier A
  *  (pty-pane.ts ptyIsolation). */
 const CLAUDE_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
 
-/** What the pane's jail lets Claude Code reach: its install, the system's programs and libraries, node and the shell
- *  prefix's own folder (pane-sh.js, which its Bash runs); its home and its working directory to write; the pane's MCP
- *  server's port. */
-export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" | "cwd" | "path" | "mcp">): PtyPaneJailed {
+/** What the pane's jail lets Claude Code reach: its install, the system's programs and libraries, node, the shell
+ *  prefix's program (claudeBinOf) and its script's folder (pane-sh.js); its home and its working directory to write; the
+ *  pane's MCP server's port. */
+export function claudeJailed(opts: Pick<ClaudeAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp">): PtyPaneJailed {
   return {
     probe: opts.binary,
     path: opts.path ?? "/usr/bin:/bin",
-    read: [installOf(opts.binary), ...CLAUDE_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH)],
+    read: [installOf(opts.binary), ...CLAUDE_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
     // Bun, under it, aborts at its start without its own /proc/self/maps (glibc's stack bounds), statm and cgroup.
     proc: "Claude Code reads its own /proc/self at its start",
     write: [opts.home, opts.cwd],
@@ -211,9 +216,14 @@ export async function startClaudeAttach(opts: ClaudeAttachOptions): Promise<Clau
         ...(opts.instructions ? [opts.instructions] : []),
       ].join("\n\n");
       await writeFile(instructions, told, { mode: 0o600 });
-      // The shell prefix: one program, a word Claude Code's shell runs before each command (its whole text as one argument).
-      const prefix = join(opts.dir, "pane-sh");
-      await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o700 });
+      // The shell prefix: one program, which Claude Code's shell runs before each command (its whole text as one argument),
+      // in claudeBinOf's folder: the jail lets the CLI read and execute it, never a folder it may write (the private one
+      // too). Not secret (two paths), so readable to a pane of another user.
+      const bin = claudeBinOf(opts.dir);
+      if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The shell prefix's folder ${bin} is beneath one the CLI may write.`);
+      await mkdir(bin, { recursive: true, mode: 0o755 });
+      const prefix = join(bin, "pane-sh");
+      await writeFile(prefix, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
 
       const env: Record<string, string> = {
         PATH: opts.path ?? "/usr/bin:/bin",

@@ -209,6 +209,17 @@ test("the stop ends a CLI that ignores TERM, and what it started, with KILL; let
   assert.match(error.message, /ECONNREFUSED/);
 });
 
+test("a CLI the stop ends is not told as its end: its viewers are let go as the session stops (1001, no exit), so a client attaches again to the pane that goes on", async (t) => {
+  const { h } = await host(t, "echo UP; exec cat");
+  const v = await viewer(h);
+  await v.sees("UP");
+  await h.stop();
+  await v.until((s) => s.closed, "the close");
+  assert.deepEqual(v.controls.filter((c) => c.t === "exit"), [], "no exit frame: the conversation did not end");
+  assert.equal(v.closed.code, 1001);
+  assert.equal(h.stats().exited, 1);
+});
+
 test("what a new terminal's program is asked: `last` with none running goes on with the CLI's latest conversation; `new` starts one; `pick` asks the CLI's own picker; a resume names one", async (t) => {
   const { h, asks } = await host(t, "echo UP; exec cat");
   const first = await viewer(h);

@@ -16,8 +16,8 @@
 //     conversation; the default) or a terminal's id; `resume` a conversation id of the CLI's own, or `pick` (true) for
 //     its own picker, for the program of a new terminal. The host answers `ready`
 //     {pty, cols, rows, viewers}, then the screen as it is now (one binary frame), then the live stream. Later:
-//     `resize` {cols, rows} and `ping` {n} from the viewer; `pong` {n} and `exit` {code, signal} (the CLI ended) from the
-//     host.
+//     `resize` {cols, rows} and `ping` {n} from the viewer; `pong` {n} and `exit` {code, signal} (the CLI ended on its
+//     own) from the host. A CLI the host's stop ends is no `exit`: its viewers are closed 1001 and attach again.
 //
 // The screen at an attach comes from a headless terminal fed every byte the CLI wrote (@xterm/headless, serialized), so
 // a viewer who attaches sees the screen in one frame, as tmux and mosh redraw, without waiting for the CLI to repaint.
@@ -245,6 +245,12 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       terms.delete(id);
       log?.(`pty-host: terminal ${id}'s CLI ended (${signal ? `signal ${signal}` : `exit ${exitCode}`})`);
       for (const viewer of t.viewers) {
+        // A CLI the stop ended (the pane parking, the runner restarting) is not its conversation's end: its viewers are
+        // let go as the session stops, with no `exit`, and a client attaches again to the pane that goes on.
+        if (stopping) {
+          viewer.ws.close(1001, "the session is stopping");
+          continue;
+        }
         control(viewer, { t: "exit", code: exitCode, ...(signal ? { signal } : {}) }, t);
         viewer.ws.close(1000, "the CLI ended");
       }

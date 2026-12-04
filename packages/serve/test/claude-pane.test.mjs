@@ -93,7 +93,7 @@ test("a Claude pane of an agent with its own MCP server: the driver hands it on,
   t.after(() => rmSync(home, { recursive: true, force: true }));
   await claudeHomeFiles(home, "/srv/data/pane-workspace", ["sandbox", "agentrun", "calc"]);
   assert.ok(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).permissions.allow.includes("mcp__calc"));
-  assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", mcp }).connect, [4100], "its port, once");
+  assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", dir: "/srv/data/pane/1/private", mcp }).connect, [4100], "its port, once");
 });
 
 test("the conversation a new terminal goes on with: the newest that grew on this claim, else the journal's last", async (t) => {
@@ -189,6 +189,13 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // PWD is node-pty's, the terminal's working folder (`cwd`).
   const given = /^(PATH|PWD|HOME|LANG|SHELL|TMPDIR|TERM|COLORTERM|ANTHROPIC_[A-Z_]+|CLAUDE_[A-Z_]+|DISABLE_[A-Z_]+|ENABLE_TOOL_SEARCH|MCP_TOOL_TIMEOUT|AGENTRUN_PANE_[A-Z_]+)$/;
   assert.deepEqual(names.filter((name) => !given.test(name)), [], `only the setup's names: ${names.join(" ")}`);
+  // Its Bash's prefix: one program beneath a path the jail lets the CLI read and execute, and beneath none it may write
+  // (its home, its working folder, the private folder), which are never executable where the jail holds.
+  const prefix = environ.find((entry) => entry.startsWith("CLAUDE_CODE_SHELL_PREFIX="))?.slice("CLAUDE_CODE_SHELL_PREFIX=".length) ?? "";
+  const beneath = (path, folders) => folders.some((folder) => path === folder || path.startsWith(`${folder}/`));
+  const dir = join(base, "private");
+  assert.ok(beneath(prefix, claudeJailed({ binary: cli, home, cwd, dir, path: process.env.PATH }).read), `the prefix ${prefix} is beneath a read path`);
+  assert.ok(!beneath(prefix, [home, cwd, dir]), `the prefix ${prefix} is beneath no folder the CLI may write`);
   // Typed as a person types, then sent.
   for (const ch of "RUN-IT please") term.type(ch);
   await new Promise((resolve) => setTimeout(resolve, 300));
