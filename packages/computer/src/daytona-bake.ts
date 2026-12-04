@@ -228,6 +228,12 @@ export function daytonaBake({ rest, fetch, scope, target, pause, warmPool = 0, o
 			else if ((found.state === "error" || found.state === "build_failed") && BAKE_NAME.test(found.name ?? "")) await drop(found.id as string, ctx.signal);
 			return undefined;
 		},
+		/** This provider's pool on a bake the process holds already (another provider's build or find): warmPool 0 calls nothing. */
+		async warm(image: string, ctx: HostCall): Promise<void> {
+			if (warmPool === 0 || target === undefined) return;
+			const found = await read(image, ctx.signal);
+			if (found?.state === "active" && typeof found.id === "string") await keepPool({ id: found.id, name: image }, ctx.signal);
+		},
 		async images(prefix: string, ctx: HostCall): Promise<ListedBake[]> {
 			const listed: ListedBake[] = [];
 			for (let page = 1; page <= MAX_PAGES; page++) {

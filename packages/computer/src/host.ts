@@ -194,13 +194,16 @@ export interface BakedImage {
  * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes). build, in snapshot's place, has
  * the vendor build the image itself (BakeBuild): no seed machine; a create of it starts as one of a snapshot does, with
  * ready. A host may keep more of the vendor's on a bake's image (Daytona's warm pool) in build and find, and let it go in
- * forget: only ever on the image of the name it was given.
+ * forget: only ever on the image of the name it was given. warm keeps that at this host's own settings on an image the
+ * process baked already: the bake is the process's, shared by every provider of its key, while each host's settings
+ * are its own, so the adapter calls warm once per provider for an image it did not bake itself.
  */
 export interface MachineBake {
 	readonly scope: string;
 	snapshot?(id: string, name: string, ctx: HostCall): Promise<BakedImage>;
 	build?(req: BakeBuild, ctx: HostCall): Promise<BakedImage>;
 	find?(name: string, ctx: HostCall): Promise<BakedImage | undefined>;
+	warm?(image: string, ctx: HostCall): Promise<void>;
 	forget(image: string, ctx: HostCall): Promise<void>;
 	images?(prefix: string, ctx: HostCall): Promise<ListedBake[]>;
 }

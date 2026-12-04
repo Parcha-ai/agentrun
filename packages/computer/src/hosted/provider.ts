@@ -433,6 +433,8 @@ export class HostedProvider implements ComputerProvider {
 	/** What the vendor said a machine this create made was given (Machine.resources), by machine id, from its read once it
 	 *  ran (#prepare) until the create answers with it (#createOnce). */
 	readonly #given = new Map<string, ComputerResources>();
+	/** The baked images this provider kept at its own settings (MachineBake.warm, or its own build or find), once each. */
+	readonly #warmed = new Set<string>();
 	/**
 	 * The connection a create opened and checked from inside (#start), by machine id, on a host reached by bridges: bound
 	 * to the computer's name, its first lease for the computer's first connect (#takeKept), shared with network none's
@@ -1139,6 +1141,8 @@ export class HostedProvider implements ComputerProvider {
 		// An image with this daemon baked in, where one is made: the machine starts from it, and nothing is installed.
 		const key = this.#bakeKeyOf(spec, sha256);
 		const image = key === undefined ? undefined : bakedOf(key);
+		// Not waited for: a pool of this provider's size serves the creates after this one.
+		if (image !== undefined) void this.#warm(image).catch(() => {});
 		const run = spec.labels?.[RUN_LABEL];
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
@@ -1223,16 +1227,36 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** bakeOnce of key, its failure said on onNote; once it has its image, the old builds' images go (#sweepBakes). */
-	#bake(key: string, image: string, daemon: Buffer, sha256: string) {
-		return bakeOnce(
+	async #bake(key: string, image: string, daemon: Buffer, sha256: string) {
+		let made: string | undefined;
+		const baked = await bakeOnce(
 			key,
 			async () => {
 				const baked = await this.#seed(key, image, daemon, sha256);
+				made = baked.image;
 				await this.#sweepBakes(image, this.#bakeName(image, sha256), baked.image);
 				return baked;
 			},
 			(error) => this.#onNote?.({ computer: image, note: `baking the daemon (sha256 ${sha256.slice(0, 12)}) into ${image} failed, so computers install it as before: ${error.message}` }),
 		);
+		// Its own build or find kept the host's settings on it; another provider's bake did at that one's (#warm).
+		if (baked.ok && made === baked.image) this.#warmed.add(baked.image);
+		else if (baked.ok) await this.#warm(baked.image);
+		return baked;
+	}
+
+	/**
+	 * The host's own settings on a baked image another provider of the process made or found (MachineBake.warm: Daytona's
+	 * warm pool of this provider's size), once per image: the bake cache is the process's, a pool's size the provider's.
+	 * A failure is said on onNote; creates from the image go on either way.
+	 */
+	async #warm(image: string): Promise<void> {
+		const bake = this.host.bake;
+		const warm = bake?.warm;
+		if (bake === undefined || warm === undefined || this.#warmed.has(image)) return;
+		this.#warmed.add(image);
+		const kept = await this.#call(`the warm pool of the baked image ${image}`, (ctx) => warm.call(bake, image, ctx), this.#timeouts.requestMs);
+		if (!kept.ok) this.#onNote?.({ computer: image, note: `${kept.error.message}; creates from ${image} start cold` });
 	}
 
 	/**
