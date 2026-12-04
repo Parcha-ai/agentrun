@@ -76,9 +76,10 @@ export function audienceOf(operationId: string): Audience | undefined {
   return AUDIENCE[operationId] ?? (operationId.startsWith("receiveHook_") ? "machine" : undefined);
 }
 
-/** The owner's operations that only the console's password session may make, each with why: the server refuses every
- *  token on them, so no client method or command is made for one (x-agentrun-browser-only), and each stays in the
- *  clients' tables, so a raw call to one is still sent as the document says. */
+/** The owner's operations that only the console's password session may make, each with why: a server with an owner
+ *  refuses every token on them, so no client method or command is made for one (x-agentrun-browser-only), and each stays
+ *  in the clients' tables, so a raw call to one is still sent as the document says. One an API-only server serves
+ *  (api-only.ts API_ONLY_ROUTES) says so in its reason: that server has no owner, and its backend's token makes the call. */
 export const BROWSER_ONLY: Readonly<Record<string, string>> = {
   getAuthSession: "The console reads it for its own browser: whether it is signed in and may save a secret. With the token, the CLI's only credential, it says only that the token can't.",
   putMcpPrivateHosts: "Allowing private-network hosts for MCP servers' sign-ins takes the owner's password session in the console; the server refuses every token on it.",
@@ -87,6 +88,6 @@ export const BROWSER_ONLY: Readonly<Record<string, string>> = {
   restoreLearningFile: "Restoring a retired learning file takes the owner's password session in the console, as an approval does; the server refuses every token on it.",
   startLearnedWorkflowReplay: "Replaying a learned workflow's revision takes the owner's password session, as an approval does; the server refuses every token on it.",
   getRunBrowser: "A run's live browser view is a full-control credential for its session; only the owner's password session reads it, in the console. The server refuses every token on it.",
-  getRunComputer: "A run's live computer view is a full-control credential for its session; only the owner's password session reads it, in the console. The server refuses every token on it.",
+  getRunComputer: "A run's live computer view is a full-control credential for its session; only the owner's password session reads it, in the console, and a server with an owner refuses every token on it. An API-only server has no owner: there its backend's own token reads it, for the backend's user.",
   handBackRunBrowser: "Handing a run's browser back answers its agent's ask; only the owner's password session does it, in the console. The server refuses every token on it.",
 };

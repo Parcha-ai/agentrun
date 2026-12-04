@@ -12,6 +12,7 @@ import { ROUTES } from "../dist/server.js";
 import { CONSOLE_MOVED, PRE_ROUTES, preRouteOf, UNPUBLISHED } from "../dist/pre-routes.js";
 import { MCP_PATH } from "../dist/mcp.js";
 import { AUDIENCE, AUDIENCES, BROWSER_ONLY } from "../dist/audience.js";
+import { API_ONLY_ROUTES } from "../dist/api-only.js";
 import { DEFINITION_FIELDS } from "../dist/validate.js";
 import { AGENT_FIELDS_SENT, CAPABILITIES_SENT, DEFINITION_INPUT_OPTIONAL, DEFINITION_OPTIONAL, MCP_PREVIEW_SCOPE, NOT_SERVED, REQUEST_EXAMPLES, RUN_FIELDS_SENT, SIGN_IN_FIELDS_SENT, UNSUPPORTED } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
@@ -973,6 +974,10 @@ test("every operation says who it is for, from one table that names no other; on
     const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
     assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);
     assert.equal(op?.["x-agentrun-browser-only"], reason, `${id} says why only the console's session makes it`);
+    // An API-only server has no owner and takes its backend's token on the routes it serves: a browser-only reason that
+    // said every token is refused would hide a call that server's backend makes.
+    if (API_ONLY_ROUTES.has(id)) assert.match(reason, /An API-only server has no owner: there its backend's own token/, `${id} says an API-only server's backend makes it`);
+    else assert.doesNotMatch(reason, /API-only/, `${id} is not an API-only server's route`);
   }
   // The browser-only marks: the table's, and the four written on their own operations (an MCP sign-in's start, Connect
   // GitHub and its two returns).
