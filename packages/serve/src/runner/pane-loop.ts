@@ -612,6 +612,9 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
             deps.signal.removeEventListener("abort", cut);
             await paneMcp?.close().catch(() => undefined);
+            // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App
+            // token revoked and its refresh stopped, on a park, a stop, a failure and a start that threw alike.
+            holds.releasePassed();
             await holds.release();
             drop();
             await rm(home, { recursive: true, force: true }).catch(() => undefined);

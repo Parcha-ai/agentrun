@@ -702,6 +702,99 @@ test("a Codex pane's calls of an agent's MCP tool count against the run's tool q
   assert.deepEqual(statuses, ["started", "refused"]);
 });
 
+/** A fake GitHub: installation 777 covers acme/widgets, a token minted for it at each ask, and each revoke kept. */
+async function fakeGitHubApp(t) {
+  const minted = [];
+  const revoked = [];
+  const gh = createServer((req, res) => {
+    req.resume().on("end", () => {
+      const answer = (status, doc) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(doc));
+      if (req.url === "/repos/acme/widgets/installation") return answer(200, { id: 777 });
+      if (req.method === "POST" && req.url === "/app/installations/777/access_tokens") {
+        const token = `not-a-secret-ghs-pane-${minted.length + 1}`;
+        minted.push(token);
+        return answer(201, { token, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+      }
+      if (req.method === "DELETE" && req.url === "/installation/token") return revoked.push(String(req.headers.authorization).replace(/^Bearer /, "")), res.writeHead(204).end();
+      return answer(404, { message: "Not Found" });
+    });
+  });
+  await new Promise((resolve) => gh.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gh.close(resolve)));
+  return { api: `http://127.0.0.1:${gh.address().port}`, minted, revoked };
+}
+
+/** A Codex pane of an agent granted a GitHub App MCP server's tool: the server's token is minted for each claim (the
+ *  claim's MCP, passed to the pane loop to hold), and revoked at GitHub when the claim lets it go. `binary`: the
+ *  app-server the pane runs (the stand-in by default). */
+async function githubAppPane(t, { idleMs = 60_000, binary } = {}) {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { seal } = await import("../dist/sealing.js");
+  const { registryPin } = await import("./store-helpers.mjs");
+  const { startFakeMcp } = await import("./fixtures/fake-mcp-server.mjs");
+  const github = await fakeGitHubApp(t);
+  const fake = await startFakeMcp({ token: (authorization) => /^Bearer not-a-secret-ghs-pane-/.test(authorization ?? "") });
+  t.after(() => fake.close());
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+  const add = { name: "add", title: "Add", description: "Add two numbers.", input_schema: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } }, required: ["a", "b"] }, annotations: { readOnlyHint: true } };
+  const revised = async (server) => {
+    for (const [field, value] of [["app_id", "4242"], ["private_key", privateKey], ["slug", "agentrun-test-app"]]) {
+      await server.triggerSettings.put({ adapter: "github", scope: "server", field, sealed: seal(SEAL_KEY, Buffer.from(value, "utf8"), `trigger_settings|github|server|${field}`).toString("base64") });
+    }
+    await server.mcp.put({ name: "gh", url: fake.url, auth: "github_app", tools: [add], sealed: null });
+    return { body: { tools: ["mcp:gh/add"], approvals: "never" }, mcpPin: await registryPin(server) };
+  };
+  const run = await paneRun(t, {
+    idleMs,
+    revised,
+    launched: { input: { content: "Fix https://github.com/acme/widgets" } },
+    hosted: { mcpLoopback: true, githubApi: github.api, githubMcpOrigin: new URL(fake.url).origin, ...(binary ? { paneCodex: { binary, boxBinary: "/fake/codex" } } : {}) },
+  });
+  const state = async (want) => until(async () => {
+    const row = await run.server.runs.get(RUN);
+    return row.state === want && row.runner === null && row;
+  }, `the pane ${want}: ${run.logged.join("\n")}`, 60_000);
+  // The revoke is sent as the token is let go, best effort: it lands with the claim's end, or soon after.
+  const revokedAll = async (what) => until(() => github.minted.length > 0 && github.minted.every((token) => github.revoked.includes(token)), `${what}: minted ${JSON.stringify(github.minted)}, revoked ${JSON.stringify(github.revoked)}`, 10_000);
+  return { ...run, github, state, revokedAll };
+}
+
+/** An app-server for `paneCodex.binary`: the stand-in, ended with `code` after `ms` (0: ended before it says where it
+ *  listens, so the session's start throws). */
+function endingAppServer(t, ms, code) {
+  const file = join(scratch(t, "ending-app-server"), "app-server.mjs");
+  writeFileSync(file, ms === 0 ? `#!/usr/bin/env node\nprocess.exit(${code});\n` : `#!/usr/bin/env node\nawait import(${JSON.stringify(APP_SERVER)});\nsetTimeout(() => process.exit(${code}), ${ms});\n`, { mode: 0o755 });
+  return file;
+}
+
+test("a pane's GitHub App MCP token is let go at every claim's end: a park revokes it, the woken claim mints its own, and a stop revokes that one", { timeout: 120_000 }, async (t) => {
+  const { server, github, state, revokedAll, logged } = await githubAppPane(t, { idleMs: 1_500 });
+  await state("parked");
+  assert.equal(github.minted.length, 1, `the claim minted the server's token: ${logged.join("\n")}`);
+  await revokedAll("the park revoked the claim's token");
+  const woken = await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 });
+  assert.ok(woken, `the attach woke it: ${logged.join("\n")}`);
+  await until(() => github.minted.length === 2, "the woken claim minted its own token");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await state("stopped");
+  await revokedAll("the stop revoked the woken claim's token");
+});
+
+test("a pane's GitHub App MCP token is let go when its session ends on its own (the pane fails)", { timeout: 120_000 }, async (t) => {
+  const { github, state, revokedAll } = await githubAppPane(t, { binary: endingAppServer(t, 1_500, 3) });
+  const row = await state("failed");
+  assert.match(row.summary ?? "", /session ended/, JSON.stringify(row));
+  assert.equal(github.minted.length, 1);
+  await revokedAll("the failed pane revoked its token");
+});
+
+test("a pane's GitHub App MCP token is let go when its session's start throws", { timeout: 120_000 }, async (t) => {
+  const { github, state, revokedAll } = await githubAppPane(t, { binary: endingAppServer(t, 0, 1) });
+  await state("failed");
+  assert.equal(github.minted.length, 1, "the claim's MCP was made before the session's start threw");
+  await revokedAll("the start's throw revoked the claim's token");
+});
+
 test("the runner's Codex is fetched into the server's data directory while the agent's repository is cloned, not after", { timeout: 120_000 }, async (t) => {
   const { existsSync } = await import("node:fs");
   const { gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
