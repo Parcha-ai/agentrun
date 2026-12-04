@@ -46,6 +46,48 @@ func TestHelper(t *testing.T) {
 				f.Close()
 			}
 		}
+	case "fds":
+		// Each descriptor above 2 it holds, as a JSON array.
+		fds := []int{}
+		for fd := 3; fd < 1024; fd++ {
+			if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); e == 0 {
+				fds = append(fds, fd)
+			}
+		}
+		out, _ := json.Marshal(fds)
+		fmt.Printf("%s\n", out)
+	case "outer":
+		// `-- outer JAIL SELF filter|noproc`: starts the jail running `fds` as a caller whose kernel answers ENOSYS for
+		// close_range, holding descriptor 100 above an RLIMIT_NOFILE of 64, soft and hard (Go's os package raises the
+		// soft one to the hard one at start); with noproc, under a Landlock that hides /proc as well.
+		runtime.LockOSThread()
+		jail, self := args[1], args[2]
+		null, err := syscall.Open("/dev/null", syscall.O_RDONLY, 0)
+		if err == nil {
+			err = syscall.Dup3(null, 100, 0)
+		}
+		var lim syscall.Rlimit
+		if err == nil {
+			err = syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim)
+		}
+		if err == nil {
+			lim.Cur, lim.Max = 64, 64
+			err = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim)
+		}
+		if err == nil {
+			err = prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
+		}
+		if err == nil && args[3] == "noproc" {
+			_, err = landlock([]string{jail, self})
+		}
+		if err == nil {
+			err = installFilter([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(sysno("close_range"))}, {Code: bpfRet, K: retENOSYS}, {Code: bpfRet, K: retAllow}})
+		}
+		if err == nil {
+			err = syscall.Exec(jail, []string{jail, "exec", "--read", self, "--", self, "-test.run=^TestHelper$", "--", "fds"}, []string{})
+		}
+		fmt.Fprintf(os.Stderr, "outer: %v\n", err)
+		os.Exit(3)
 	case "threads":
 		// Each goroutine holds an OS thread of its own; the runtime throws when clone fails.
 		var wg sync.WaitGroup
@@ -363,6 +405,44 @@ process.stdout.write(JSON.stringify({ bytes: ms.reduce((n, m) => n + m.buffer.by
 	}
 	if got, want := string(out), `{"bytes":67108864,"sum":"19999900000","env":0}`; got != want {
 		t.Errorf("node in the jail: %s, want %s", got, want)
+	}
+}
+
+// Where close_range has no CLOSE_RANGE_CLOEXEC (before Linux 5.11, or an outer filter that answers ENOSYS), every
+// descriptor the caller holds is still closed at the exec: one above the caller's RLIMIT_NOFILE too, which a loop up
+// to that limit never reaches. With no /proc to list them, the jail refuses and nothing runs.
+func TestDescriptorsCloseWithoutCloseRange(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer := func(mode string) (string, string, int) {
+		cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "outer", jailBinary(t), self, mode)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		code := 0
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			code = exit.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(stdout.String()), stderr.String(), code
+	}
+	out, stderr, code := outer("filter")
+	var fds []int
+	if code != 0 || json.Unmarshal([]byte(out), &fds) != nil {
+		t.Fatalf("jailed fds: exit %d, %q\n%s", code, out, stderr)
+	}
+	for _, fd := range fds {
+		if fd == 100 {
+			t.Errorf("descriptor 100, above the caller's RLIMIT_NOFILE of 64, reached the jailed program: %v", fds)
+		}
+	}
+	out, stderr, code = outer("noproc")
+	if code != exitRefused || out != "" || !strings.Contains(stderr, "/proc/self/fd") || !strings.Contains(stderr, "nothing ran") {
+		t.Errorf("no close_range and no /proc: exit %d, stdout %q, stderr %q; want %d, nothing run, refused in words", code, out, stderr, exitRefused)
 	}
 }
 

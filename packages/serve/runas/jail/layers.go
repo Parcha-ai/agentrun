@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -179,14 +181,53 @@ func closeAbove2() (string, error) {
 	if e != syscall.ENOSYS && e != syscall.EINVAL {
 		return "", e
 	}
-	var lim syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
-		return "", err
+	// Without it, each descriptor /proc/self/fd lists, whatever its number: a caller may hold one above the
+	// RLIMIT_NOFILE it then lowered, which a loop up to that limit never reaches. No /proc to list them: no jail.
+	n, err := markListed()
+	if err != nil {
+		return "", fmt.Errorf("close_range has no CLOSE_RANGE_CLOEXEC here, and /proc/self/fd: %w", err)
 	}
-	for fd := 3; uint64(fd) < lim.Cur; fd++ {
-		syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, syscall.FD_CLOEXEC)
+	return fmt.Sprintf("close-on-exec on the %d descriptors above 2 /proc/self/fd lists (no CLOSE_RANGE_CLOEXEC)", n), nil
+}
+
+// markListed marks close-on-exec each descriptor above 2 that /proc/self/fd lists, and says how many.
+func markListed() (int, error) {
+	dir, err := syscall.Open("/proc/self/fd", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
 	}
-	return fmt.Sprintf("close-on-exec 3..%d (fcntl: no CLOSE_RANGE_CLOEXEC)", lim.Cur-1), nil
+	defer syscall.Close(dir)
+	buf := make([]byte, 8192)
+	marked := 0
+	for {
+		n, err := syscall.Getdents(dir, buf)
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			return marked, nil
+		}
+		// struct linux_dirent64: d_ino 8, d_off 8, d_reclen 2, d_type 1, then the name, NUL-terminated.
+		for off := 0; off+19 <= n; {
+			reclen := int(binary.LittleEndian.Uint16(buf[off+16:]))
+			if reclen < 19 || off+reclen > n {
+				return 0, fmt.Errorf("a directory entry of %d bytes", reclen)
+			}
+			name := buf[off+19 : off+reclen]
+			off += reclen
+			if i := bytes.IndexByte(name, 0); i >= 0 {
+				name = name[:i]
+			}
+			fd, err := strconv.Atoi(string(name))
+			if err != nil || fd <= 2 || fd == dir {
+				continue
+			}
+			if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, syscall.FD_CLOEXEC); e != 0 && e != syscall.EBADF {
+				return 0, fmt.Errorf("descriptor %d: %w", fd, e)
+			}
+			marked++
+		}
+	}
 }
 
 // CLOSE_RANGE_CLOEXEC (Linux 5.11).
