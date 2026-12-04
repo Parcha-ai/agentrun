@@ -14,14 +14,18 @@ const { MONID_WEB, monidWebOf } = await import("../dist/tool-names.js");
 const { serve } = await import("./support.mjs");
 
 const endpoint = (description) => ({ description, input: { type: "object", properties: {} }, usd: 0.005 });
-/** A pin as a save stamps one for `monid:exa/*`, keenable's search, dataforseo's page read and two of its data endpoints
- *  (Google's ranking for a location, on-page checks), a SerpAPI engine and an Apollo endpoint. */
+/** A pin as a save stamps one for `monid:exa/*`, keenable's and Parallel's search and page read, dataforseo's page read
+ *  and two of its data endpoints (Google's ranking for a location, on-page checks), a SerpAPI engine and an Apollo
+ *  endpoint. */
 const PIN = Object.freeze({
   "monid:exa/search": endpoint("Search the web with Exa."),
   "monid:exa/answer": endpoint("Answer a question from an Exa search."),
   "monid:exa/contents": endpoint("Read pages with Exa."),
   "monid:exa/find_similar": endpoint("Find pages like a page."),
   "monid:keenable/v1/search": endpoint("Search the web."),
+  "monid:keenable/v1/fetch": endpoint("Read a page."),
+  "monid:parallel/search": endpoint("Search the web with Parallel."),
+  "monid:parallel/extract": endpoint("Read pages with Parallel."),
   "monid:dataforseo/onpage/content-parsing": endpoint("Parse a page's content."),
   "monid:dataforseo/serp/google-organic": endpoint("Google's organic results."),
   "monid:dataforseo/onpage/instant-pages": endpoint("A page's on-page SEO checks."),
@@ -31,7 +35,7 @@ const PIN = Object.freeze({
 
 test("MONID_WEB is the one table: a web provider's row covers every endpoint it lists, an endpoint's row one endpoint of a provider that sells data too", () => {
   assert.deepEqual(Object.fromEntries(Object.entries(MONID_WEB).map(([key, row]) => [key, row.tool])), {
-    exa: "web_search", "exa/contents": "web_fetch", keenable: "web_search", parallel: "web_search", serpapi: "web_search",
+    exa: "web_search", "exa/contents": "web_fetch", keenable: "web_search", "keenable/v1/fetch": "web_fetch", parallel: "web_search", "parallel/extract": "web_fetch", serpapi: "web_search",
     "dataforseo/onpage/content-parsing": "web_fetch",
   });
   assert.equal(monidWebOf("exa", "agent/runs")?.tool, "web_search", "an Exa endpoint no row names is Exa's: its provider's row");
@@ -39,12 +43,25 @@ test("MONID_WEB is the one table: a web provider's row covers every endpoint it 
   assert.equal(monidWebOf("dataforseo", "onpage/instant-pages"), undefined, "a data endpoint of a provider with web rows");
   assert.equal(monidWebOf("dataforseo", "serp/google-organic"), undefined, "Google's ranking by location: data web_search does not return");
   assert.equal(monidWebOf("apollo", "people"), undefined);
+  // The page readers monid lists for Parallel (/extract) and keenable (/v1/fetch) do web_fetch's work, as exa/contents does.
+  assert.deepEqual(monidWebOf("parallel", "extract"), { tool: "web_fetch", does: "reads web pages" });
+  assert.deepEqual(monidWebOf("keenable", "v1/fetch"), { tool: "web_fetch", does: "reads web pages" });
+  assert.equal(monidWebOf("parallel", "search")?.tool, "web_search");
+});
+
+test("monidWebOf reads the table's own rows only: a provider named for a property every object has is no row, and every row is frozen", () => {
+  for (const provider of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"]) {
+    assert.equal(monidWebOf(provider, "x"), undefined, provider);
+    assert.equal(monidWebOf("apollo", provider), undefined, `apollo/${provider}`);
+  }
+  assert.ok(Object.isFrozen(MONID_WEB), "the table");
+  for (const [key, row] of Object.entries(MONID_WEB)) assert.ok(Object.isFrozen(row), key);
 });
 
 test("besideBuiltInWeb drops the monid endpoints a built-in web tool that is on already does, and keeps every other", () => {
   assert.deepEqual(Object.keys(besideBuiltInWeb(PIN, ["web_search", "web_fetch"])), ["monid:dataforseo/serp/google-organic", "monid:dataforseo/onpage/instant-pages", "monid:apollo/people"]);
-  assert.deepEqual(Object.keys(besideBuiltInWeb(PIN, ["web_fetch"])), ["monid:exa/search", "monid:exa/answer", "monid:exa/find_similar", "monid:keenable/v1/search", "monid:dataforseo/serp/google-organic", "monid:dataforseo/onpage/instant-pages", "monid:serpapi/google/news", "monid:apollo/people"], "only the page reads go beside web_fetch alone");
-  assert.deepEqual(Object.keys(besideBuiltInWeb(PIN, ["web_search"])), ["monid:exa/contents", "monid:dataforseo/onpage/content-parsing", "monid:dataforseo/serp/google-organic", "monid:dataforseo/onpage/instant-pages", "monid:apollo/people"], "only the searches go beside web_search alone");
+  assert.deepEqual(Object.keys(besideBuiltInWeb(PIN, ["web_fetch"])), ["monid:exa/search", "monid:exa/answer", "monid:exa/find_similar", "monid:keenable/v1/search", "monid:parallel/search", "monid:dataforseo/serp/google-organic", "monid:dataforseo/onpage/instant-pages", "monid:serpapi/google/news", "monid:apollo/people"], "only the page reads go beside web_fetch alone");
+  assert.deepEqual(Object.keys(besideBuiltInWeb(PIN, ["web_search"])), ["monid:exa/contents", "monid:keenable/v1/fetch", "monid:parallel/extract", "monid:dataforseo/onpage/content-parsing", "monid:dataforseo/serp/google-organic", "monid:dataforseo/onpage/instant-pages", "monid:apollo/people"], "only the searches go beside web_search alone");
   assert.equal(besideBuiltInWeb(PIN, []), PIN, "no built-in web tool on: the pin as it is");
   assert.equal(besideBuiltInWeb(undefined, ["web_search"]), undefined);
 });
@@ -111,7 +128,7 @@ for (const [name, given] of [["pi", PI], ["Codex", CODEX], ["Claude Agents", CLA
     const { spec } = await specFor(t, { ...given, body: { ...given.body, tools: ["read", "web_search", "web_fetch", "monid:exa/*", "monid:apollo/people"] }, monidPin: PIN, settings: { web_search: { permission: "deny" } } });
     t.after(() => spec.release?.());
     const monid = (spec.mcp?.tools.map((tool) => tool.name) ?? []).toSorted();
-    assert.deepEqual(monid, ["monid__apollo__people", "monid__dataforseo__onpage__instant-pages", "monid__dataforseo__serp__google-organic", "monid__exa__answer", "monid__exa__find_similar", "monid__exa__search", "monid__keenable__v1__search", "monid__serpapi__google__news"], `a denied web_search leaves the searches it was granted: ${JSON.stringify(monid)}`);
+    assert.deepEqual(monid, ["monid__apollo__people", "monid__dataforseo__onpage__instant-pages", "monid__dataforseo__serp__google-organic", "monid__exa__answer", "monid__exa__find_similar", "monid__exa__search", "monid__keenable__v1__search", "monid__parallel__search", "monid__serpapi__google__news"], `a denied web_search leaves the searches it was granted, never Parallel's or keenable's page reader: ${JSON.stringify(monid)}`);
     const system = systemText(spec);
     assert.match(system, /web_fetch is this platform's own web page reader/);
     assert.doesNotMatch(system, /web_search is|Use web_search/, "a denied tool is not the one to use");
