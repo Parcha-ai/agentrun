@@ -153,6 +153,7 @@ export interface components {
     limits: components["Limits"];
     budgets: {
       limits: boolean;
+      cap_pricing?: boolean;
       raises?: boolean;
       tool_providers?: string[];
       allowances: boolean;
@@ -1051,6 +1052,7 @@ export interface components {
       reason?: string;
       used: number;
     }[];
+    cap_pricing?: "expected";
     raises?: "never";
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
@@ -1202,6 +1204,7 @@ export interface components {
         usd: number;
       }[];
     };
+    cap_pricing?: "expected";
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
@@ -1263,6 +1266,7 @@ export interface components {
         usd: number;
       }[];
     };
+    cap_pricing?: "expected";
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;

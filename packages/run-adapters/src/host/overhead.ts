@@ -444,11 +444,29 @@ export async function messagesLocalInputTokens(body: Record<string, unknown>): P
 }
 
 /** An earlier request of a session and the input tokens its provider billed for it (input, cache reads and cache writes
- *  together), as its answer reported them. */
+ *  together), as its answer reported them. `cacheRead` and `cacheWrite`: the parts of them its answer reported read from
+ *  and written to its provider's cache; `at`: when its answer was read, in ms since the epoch (the proxy's clock). Each
+ *  absent where it was not kept: a later request reads no cache from it (`messagesCachedAfter`, `responsesCachedAfter`). */
 export interface BilledRequest {
   readonly body: Record<string, unknown>;
   readonly inputTokens: number;
+  readonly cacheRead?: number;
+  readonly cacheWrite?: number;
+  readonly at?: number;
+  /** The body as its client sent it, where the host placed a note in it (the cap's wrap-up): what a later request of the
+   *  client's carries, never the note. Absent: `body` is the client's own. */
+  readonly clientBody?: Record<string, unknown>;
 }
+
+/** How long after an earlier request's answer a later one is expected to read what it left in its provider's cache: 4
+ *  minutes, inside the 5 that Anthropic keeps a cache entry unread by default and the 5 to 10 that OpenAI keeps one
+ *  (Anthropic's prompt caching guide; OpenAI's prompt caching guide). The same window the cap's earlier "expected" mode
+ *  read. Past it, a request is priced as if its provider cached none of it. */
+export const CACHE_WARM_MS = 4 * 60_000;
+
+/** The shortest prefix OpenAI caches, and the steps a cached prefix grows by past it (OpenAI's prompt caching guide). */
+const OPENAI_CACHE_LEAST_TOKENS = 1_024;
+const OPENAI_CACHE_STEP_TOKENS = 128;
 
 /** The fields of a Messages body that bill no input: how much it may answer, whether it streams, and who asks. */
 const UNBILLED_FIELDS: ReadonlySet<string> = new Set(["messages", "max_tokens", "stream", "metadata"]);
@@ -507,13 +525,9 @@ const readOf = (name: string | undefined, value: unknown): string => {
  */
 export function messagesInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
-  const fields = new Set([...Object.keys(earlier.body), ...Object.keys(body)].filter((name) => !UNBILLED_FIELDS.has(name)));
-  for (const name of fields) if (readOf(name, earlier.body[name]) !== readOf(name, body[name])) return undefined;
-  const before = list(earlier.body.messages);
-  const after = list(body.messages);
-  let shared = 0;
-  while (shared < before.length && shared < after.length && readOf(undefined, before[shared]) === readOf(undefined, after[shared])) shared += 1;
-  const added = after.slice(shared);
+  const shared = messagesShared(earlier.body, body);
+  if (shared === undefined) return undefined;
+  const added = list(body.messages).slice(shared);
   if (messagesBlocks(added).some((block) => block.type === "document")) return undefined;
   const model = typeof body.model === "string" ? body.model : undefined;
   // Each image's data is part of the added bytes, so the sum is never below the earlier figure.
@@ -521,9 +535,91 @@ export function messagesInputAfter(earlier: BilledRequest, body: Record<string, 
   return earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + images;
 }
 
+/** How many of `before`'s messages `after` carries unchanged from its first, as the model reads them (`readOf`): undefined
+ *  when the two differ in anything but their messages and the fields that bill no input (`UNBILLED_FIELDS`). */
+function messagesShared(before: Record<string, unknown>, after: Record<string, unknown>): number | undefined {
+  const fields = new Set([...Object.keys(before), ...Object.keys(after)].filter((name) => !UNBILLED_FIELDS.has(name)));
+  for (const name of fields) if (readOf(name, before[name]) !== readOf(name, after[name])) return undefined;
+  const earlier = list(before.messages);
+  const later = list(after.messages);
+  let shared = 0;
+  while (shared < earlier.length && shared < later.length && readOf(undefined, earlier[shared]) === readOf(undefined, later[shared])) shared += 1;
+  return shared;
+}
+
+/** Whether `count` is a token count above 0. */
+const tokens = (count: unknown): count is number => Number.isSafeInteger(count) && (count as number) > 0;
+
+/**
+ * Of a Messages `body`'s input, the tokens Anthropic is expected to read from its cache after `earlier`, the session's
+ * last request on the same model that the provider billed: what `earlier` read from and wrote to the cache, when `body`
+ * carries all of `earlier` (its system prompt, tools and every one of its messages, unchanged, as the model reads them,
+ * then messages of its own). Where `earlier` carried the host's note (`clientBody`) and `body` carries the client's own
+ * body whole, what `earlier` read alone. Undefined (none of it priced as cached) when `body` drops or edits any other of
+ * `earlier`'s messages, or when `earlier` reported no cache read or write (no cache marker, or one the provider ignored).
+ *
+ * Why that figure: Anthropic caches a request's prefix up to each of its cache markers, and a later request whose prefix
+ * matches reads it back (Anthropic's prompt caching guide). What `earlier` read and wrote is what its markers covered, so
+ * after it the cache holds that much of `body`'s prefix. It is an expectation, never a bound: the entry may have been
+ * evicted, or `body`'s markers may sit too far past `earlier`'s for the provider to look back to them. Such a miss costs
+ * more than the cap held for the request, and a host that prices "expected" absorbs the difference (kernel/cap price.ts).
+ */
+export function messagesCachedAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
+  if (!plain(earlier?.body) || !plain(body)) return undefined;
+  const read = tokens(earlier.cacheRead) ? earlier.cacheRead : 0;
+  const cached = read + (tokens(earlier.cacheWrite) ? earlier.cacheWrite : 0);
+  const carries = (before: Record<string, unknown>) => messagesShared(before, body) === list(before.messages).length;
+  if (cached > 0 && carries(earlier.body)) return cached;
+  // The earlier request carried the host's note in its last user message (clientBody): its cache write ends past the
+  // note, which this one does not carry. What it read came from the request before it, ending before its own last
+  // message, so this one reads that.
+  if (read > 0 && plain(earlier.clientBody) && carries(earlier.clientBody)) return read;
+  return undefined;
+}
+
+/**
+ * Of a Responses `body`'s input, the tokens OpenAI is expected to read from its cache after `earlier`, the session's last
+ * request on the same model that the provider billed: `earlier`'s whole billed input, rounded down to OpenAI's 128-token
+ * steps, when `body` is `earlier` with input items appended (as `responsesInputAfter` reads it) and that input is at least
+ * the 1,024 tokens OpenAI caches. Undefined otherwise (none of it priced as cached).
+ *
+ * Why that figure: OpenAI caches every request's prefix of 1,024 tokens or more on its own, with no marker, and a later
+ * request that begins with it reads the cached part, in steps of 128 tokens (OpenAI's prompt caching guide). An answer
+ * reports what it read, never what it wrote, so the figure is `earlier`'s whole input. It is an expectation, never a
+ * bound: the entry may have been evicted, or the request routed to a machine without it. Such a miss costs more than
+ * the cap held for the request, and a host that prices "expected" absorbs the difference (kernel/cap price.ts).
+ */
+export function responsesCachedAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
+  if (!plain(earlier?.body) || !plain(body) || !tokens(earlier.inputTokens)) return undefined;
+  let prefix: number | undefined;
+  if (responsesAppended(earlier.body, body) !== undefined) prefix = earlier.inputTokens;
+  // The earlier request carried the host's note (clientBody), appended after its client's items: this one carries those
+  // items, never the note, so its prefix is the earlier input less the note's items, at their bytes (never fewer than
+  // their tokens).
+  else if (plain(earlier.clientBody) && responsesAppended(earlier.clientBody, body) !== undefined) {
+    const note = Buffer.byteLength(JSON.stringify(list(earlier.body.input).slice(list(earlier.clientBody.input).length)), "utf8");
+    prefix = earlier.inputTokens - note;
+  }
+  if (prefix === undefined || prefix < OPENAI_CACHE_LEAST_TOKENS) return undefined;
+  return Math.floor(prefix / OPENAI_CACHE_STEP_TOKENS) * OPENAI_CACHE_STEP_TOKENS;
+}
+
 /** The fields of a Responses body that bill no input, as `UNBILLED_FIELDS` for a Messages body: how much it may answer,
  *  whether it streams, and who asks. Its `input` is compared item by item (`responsesInputAfter`). */
 const RESPONSES_UNBILLED_FIELDS: ReadonlySet<string> = new Set(["input", "max_output_tokens", "stream", "metadata"]);
+
+/** The input items `after` appends to `before`'s whole input: undefined when the two differ in any field but their input
+ *  and the fields that bill no input (`RESPONSES_UNBILLED_FIELDS`), when either input is not a list, or when `after`'s
+ *  does not begin with every item of `before`'s, unchanged. */
+function responsesAppended(before: Record<string, unknown>, after: Record<string, unknown>): unknown[] | undefined {
+  const fields = new Set([...Object.keys(before), ...Object.keys(after)].filter((name) => !RESPONSES_UNBILLED_FIELDS.has(name)));
+  for (const name of fields) if (JSON.stringify(before[name]) !== JSON.stringify(after[name])) return undefined;
+  const earlier = before.input;
+  const later = after.input;
+  if (!Array.isArray(earlier) || !Array.isArray(later) || later.length < earlier.length) return undefined;
+  for (let i = 0; i < earlier.length; i++) if (JSON.stringify(earlier[i]) !== JSON.stringify(later[i])) return undefined;
+  return later.slice(earlier.length);
+}
 
 /**
  * The most input tokens a Responses `body` can be billed for, from an earlier request of its session that the provider
@@ -550,13 +646,8 @@ const RESPONSES_UNBILLED_FIELDS: ReadonlySet<string> = new Set(["input", "max_ou
  */
 export function responsesInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
-  const fields = new Set([...Object.keys(earlier.body), ...Object.keys(body)].filter((name) => !RESPONSES_UNBILLED_FIELDS.has(name)));
-  for (const name of fields) if (JSON.stringify(earlier.body[name]) !== JSON.stringify(body[name])) return undefined;
-  const before = earlier.body.input;
-  const after = body.input;
-  if (!Array.isArray(before) || !Array.isArray(after) || after.length < before.length) return undefined;
-  for (let i = 0; i < before.length; i++) if (JSON.stringify(before[i]) !== JSON.stringify(after[i])) return undefined;
-  const added = after.slice(before.length);
+  const added = responsesAppended(earlier.body, body);
+  if (added === undefined) return undefined;
   if (itemsIn(added, "input_file") > 0) return undefined;
   const model = typeof body.model === "string" ? body.model : undefined;
   // Each image's data is part of the added bytes, so the sum is never below the earlier figure.

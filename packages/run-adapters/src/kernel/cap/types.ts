@@ -51,6 +51,11 @@ export interface ModelCapRequest {
   readonly model: CapModel;
   /** Its input bound: one token per UTF-8 byte of what is sent. Undefined: not measured. */
   readonly inputTokens: number | undefined;
+  /** Of its input bound, the tokens its provider is expected to read from its cache (the model proxy's `cachedAfter`: the
+   *  session's last billed request on its model, which it carries whole, within CACHE_WARM_MS): priced at the cache-read
+   *  rate (price.ts pricingOf). Set only on a run that prices "expected" (BeforeRequestOptions.capPricing). Absent: its
+   *  whole input priced uncached, the worst case. */
+  readonly cachedInputTokens?: number;
   /** What its provider adds server-side, by what it carries (tools, images). */
   readonly shape?: InputShape;
   /** What its hosted tools read into its input that its body does not hold (a native search's allowance). */
