@@ -86,4 +86,6 @@ async function main(): Promise<void> {
   process.stdout.write("", () => process.exit(code));
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) void main();
+// The package requires Node >=24.22.3, which sets import.meta.main; served as a file of its own, it imports nothing
+// (not even scripts/is-main.mjs). scripts/entry-points.test.mjs lists the site.
+if (import.meta.main) void main();
