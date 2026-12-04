@@ -184,6 +184,45 @@ test("network none: the caller closing create's connection by its client leaves 
 	assert.equal(kills(fake, ref.id), 1, "never twice");
 });
 
+test("network none: a caller's lease, closed by its client or its connection while the probe holds the bridge, keeps the close's promise: its call in flight answers gone at once, and a later call answers gone without reaching the daemon; the probe still passes on the bridge", async () => {
+	for (const by of ["client", "connection"]) {
+		const probing = deferred();
+		const pinging = deferred();
+		let [runs, holdPing] = [0, false];
+		const { fake, provider } = setup({
+			onStep: async (method) => {
+				if (method === "exec.run" && ++runs === 2) await probing.promise;
+				if (method === "ping" && holdPing) await pinging.promise;
+			},
+		});
+		const ref = made(await create(provider));
+		const connection = made(await provider.connect(ref));
+		holdPing = true;
+		const pending = connection.client.call("ping", {});
+		await turn();
+		const closedAt = Date.now();
+		if (by === "client") connection.client.close();
+		else await connection.close();
+		const inFlight = await pending;
+		assert.ok(Date.now() - closedAt < 500, `${by}: the call in flight answers at the close, not at a timeout`);
+		assert.equal(inFlight.ok, false, `${by}: the call in flight fails`);
+		assert.equal(inFlight.error.code, "gone", `${by}: as gone`);
+		const pings = fake.requests.filter(({ method }) => method === "ping").length;
+		const later = await connection.client.call("ping", {});
+		assert.equal(later.ok, false, `${by}: a later call fails`);
+		assert.equal(later.error.code, "gone", `${by}: as gone`);
+		assert.equal(fake.requests.filter(({ method }) => method === "ping").length, pings, `${by}: the later call never reached the daemon`);
+		assert.equal(kills(fake, ref.id), 0, `${by}: the probe still holds the bridge`);
+		holdPing = false;
+		pinging.resolve();
+		probing.resolve();
+		assert.deepEqual(await ref.tripwire, { ok: true, value: undefined }, `${by}: the tripwire passes on its own lease`);
+		await turn();
+		assert.equal(kills(fake, ref.id), 1, `${by}: killed once, when both are done`);
+		made(await provider.release(ref, "delete"));
+	}
+});
+
 test("the first connect's client close is its connection's close: with no probe beside it, it kills the bridge, once, and the connection's close after it adds nothing", async () => {
 	const { fake, provider } = setup();
 	const ref = made(await create(provider, OPEN));
