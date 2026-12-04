@@ -5,7 +5,7 @@
 // bridge reads it (GET /v2/triggers/{id}/conversations/{key}) and keeps no copy.
 import { createHmac } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
-import { AgentRun, AgentRunRefused, AgentRunTimeout, AgentRunUnreachable, type GetTriggerConversationResponse } from "@parcha/agentrun-client";
+import { AgentRun, AgentRunRefused, AgentRunTimeout, AgentRunUnreachable, type GetRunResponse, type GetTriggerConversationResponse } from "@parcha/agentrun-client";
 import type { Inbound } from "./inbound.js";
 
 /** A thread's conversation, as the trigger keeps it: `open` with its run, `opening`, or `none`. */
@@ -136,16 +136,22 @@ export class AgentRunLink {
     return current.run_id ? { runId: current.run_id, firing: current } : { firing: current };
   }
 
-  /** When run `runId` was made, read through an unreachable, late, busy or failing server on runOf's backoff (a message
-   *  AgentRun took has a run to show, so an outage is waited out until `signal` aborts); any other failure is thrown. */
-  async runCreatedAt(runId: string, signal?: AbortSignal): Promise<number> {
+  /** Run `runId`, read through an unreachable, late, busy or failing server on runOf's backoff (the run has something
+   *  to show: a message AgentRun took, a question it waits on, so an outage is waited out until `signal` aborts); any
+   *  other failure is thrown. */
+  async run(runId: string, signal?: AbortSignal): Promise<GetRunResponse> {
     for (let tries = 0; ; tries++) {
       try {
-        return Date.parse((await this.client.runs.get(runId, signal ? { signal } : undefined)).created_at);
+        return await this.client.runs.get(runId, signal ? { signal } : undefined);
       } catch (error) {
         if (signal?.aborted || !passing(error)) throw error;
       }
       await pause(Math.min(200 * 2 ** tries, 5_000), signal);
     }
+  }
+
+  /** When run `runId` was made, read as run() reads it. */
+  async runCreatedAt(runId: string, signal?: AbortSignal): Promise<number> {
+    return Date.parse((await this.run(runId, signal)).created_at);
   }
 }

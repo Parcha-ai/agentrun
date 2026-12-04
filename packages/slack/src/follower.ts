@@ -172,14 +172,14 @@ export class Followers {
       return this.#wait(run);
     }
     if (action.status === "completed") {
-      const view = await this.#link.client.runs.get(run.runId);
+      const view = await this.#link.run(run.runId, this.#stop.signal);
       const more = rest(action.streamed, action.answer, view.result?.final_answer);
       if (more) this.#push(run, more);
       return this.#close(run);
     }
     await this.#close(run);
     if (action.status === "cancelled") return this.#post(run, "The run was stopped.");
-    const view = await this.#link.client.runs.get(run.runId);
+    const view = await this.#link.run(run.runId, this.#stop.signal);
     const why = view.error?.message ? `: ${slackSafe(oneLine(view.error.message, 300))}` : ".";
     return this.#post(run, `The run failed${why} <${this.#link.consoleUrl(run.runId)}|Open it in the console>.`);
   }
@@ -217,7 +217,16 @@ export class Followers {
   /** What the run waits on, posted once: a question to answer in the thread, or a card that opens the run in the console
    *  (an approval, its spend cap, a browser hand-over). */
   async #wait(run: Followed): Promise<void> {
-    const view = await this.#link.client.runs.get(run.runId);
+    // The projection has counted this wait as shown, so no later page brings it again: the read rides out an outage,
+    // and one it cannot ride out is said, with the run's link, rather than leaving the run waiting unseen.
+    let view;
+    try {
+      view = await this.#link.run(run.runId, this.#stop.signal);
+    } catch (error) {
+      if (this.#stop.signal.aborted) return;
+      this.#log(`run ${run.runId}: reading what it waits on failed: ${(error as Error).message}`);
+      return this.#post(run, `The run waits on you, but I could not read on what (${slackSafe(oneLine((error as Error).message, 300))}). <${this.#link.consoleUrl(run.runId)}|Open it in the console>.`);
+    }
     if (view.status !== "input_required") return;
     const pending = view.pending;
     const key = pending ? `${pending.kind}:${"id" in pending ? pending.id : "asked_at" in pending ? pending.asked_at : "at" in pending ? pending.at : ""}` : `stopped:${view.updated_at}`;
