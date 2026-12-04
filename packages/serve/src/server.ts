@@ -909,6 +909,8 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/stats$/, name: "getStats" },
   // Who opened this request (caller/1): read from its credential each time, never kept.
   { method: "GET", pattern: /^\/caller$/, name: "getCaller" },
+  // The credential that carries this request revoked (caller/1): a key made in the console opens nothing from then on.
+  { method: "DELETE", pattern: /^\/caller$/, name: "revokeCaller" },
   // The runs waiting and held, the live runners and their free slots, and the recent hand-backs (capacity.ts).
   { method: "GET", pattern: /^\/capacity$/, name: "getCapacity" },
   // A year of the work under this machine's home (wrapped.ts), on a server on the person's own machine alone.
@@ -1319,6 +1321,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       tool_quotas: true,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
+      /** DELETE /caller (caller/1): the key that carries the request revokes itself, as `agentrun logout` does. */
+      caller_revoke: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer
        *  their Idempotency-Key holds, which starts nothing (replayOnly). */
       replay_only: true,
@@ -7138,6 +7142,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
         const tokenId = tokenUsed.get(req);
         return send(res, 200, { kind: "server_token", key: tokenId === undefined ? null : { id: tokenId, name: tokenId }, workspace }, fresh);
+      }
+      case "revokeCaller": {
+        // caller/1's revoke: the credential this request carries opens nothing from now on, as its owner's revoke in the
+        // console (revokeApiKey) makes it; the next request with it is 401. Only a key made in the console is revoked so:
+        // a page session ends when its person signs out, and a server token is set where the server is started. Either
+        // is refused in words, nothing changed.
+        if (byOwnerSession(req) || byConsoleSession(req)) throw new ApiError("forbidden", "A signed-in session is not revoked here: sign out to end it. DELETE /caller revokes an API key, sent as the request's bearer.");
+        const keyId = keyUsed.get(req);
+        if (keyId === undefined) throw new ApiError("key_set_by_server", "This request carries the server's own token (AGENTRUN_TOKEN or AGENTRUN_TOKENS), which is not revoked here: change it where the server is started.");
+        await apiKeys.revoke(keyId);
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "getStats": {
         const filter = analyticsFilter(url);
