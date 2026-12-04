@@ -606,10 +606,16 @@ jobs:
           AGENTRUN_IMAGE: agentrun-walk:ci
 
   runas:
-    # The run helper's own Go tests (packages/serve/runas), the unprivileged ones and, as root, the privileged ones, on
-    # real files. A job of its own beside image-custody, which they used to run before its image build: they need Go and
-    # sudo, not the image. It runs when image-custody does (.github/actions/changed-paths).
-    runs-on: ubuntu-latest
+    # The run helper's and the script jail's own Go tests (packages/serve/runas and its jail/), the unprivileged ones and,
+    # as root, the privileged ones, on real files. A job of its own beside image-custody, which they used to run before
+    # its image build: they need Go and sudo, not the image. On an x64 and an arm64 runner: the jail's seccomp filter has a
+    # table per architecture, and Node runs WebAssembly in the jail on each. It runs when image-custody does
+    # (.github/actions/changed-paths).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -627,6 +633,11 @@ jobs:
         with:
           go-version-file: packages/serve/runas/go.mod
           cache: false
+      # The Node the image runs: the jail's test runs it under every layer, WebAssembly and all.
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: '24.22.3'
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/serve/runas
@@ -670,6 +681,13 @@ jobs:
         id: image
         if: steps.paths.outputs.run == 'true'
         run: docker build -f packages/serve/docker/Dockerfile -t agentrun-custody:ci .
+      # The script jail in the image as built, as the server's user, under no_new_privs and Docker's default seccomp
+      # profile: every layer holds and every reach of its probe is blocked, aimed at a process of the same uid.
+      - name: The script jail holds in the image
+        if: steps.paths.outputs.run == 'true'
+        run: >-
+          docker run --rm --user node --security-opt no-new-privileges --entrypoint sh agentrun-custody:ci
+          -c 'sleep 600 & exec /usr/local/bin/agentrun-jail probe --victim $!'
       - name: Postgres for the two-process shape
         if: steps.paths.outputs.run == 'true'
         run: docker pull postgres:17-alpine

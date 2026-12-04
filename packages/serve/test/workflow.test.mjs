@@ -16,8 +16,9 @@ test("a workflow run executes its model node and completes with the workflow's o
   const { api, data } = await serve(t);
   const started = await start(api, "flow", { question: "What is six times seven?" });
   assert.deepEqual([started.kind, started.agent_version], ["workflow", 1]);
-  // The 202 reads the run from the store after its start, and the server's own runner may claim it in between.
-  assert.ok(["queued", "working"].includes(started.status), `the 202's status: ${started.status}`);
+  // Its start reads it as it stands: queued, or working once a runner holds it (a workflow run takes no turns, so a
+  // runner holding it is its work going), which the runner may do before the start answers.
+  assert.ok(["queued", "working"].includes(started.status), `a run just started: ${started.status}`);
   const { rows, last } = await follow(api, started.run_id, ["completed"]);
   assert.equal(last.final, true);
   assert.ok(rows.some((r) => r.kind === "tool_use" && r.tool_name === "submit"), "the node's submit call is a row");

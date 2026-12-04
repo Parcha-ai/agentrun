@@ -6080,6 +6080,7 @@ class Run(_RunRequired, total=False):
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
+    cap_pricing: Literal["expected"]
     raises: Literal["never"]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
@@ -8071,6 +8072,8 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     max_cost_usd: float
     quote_id: str
     limits: RunCreateInlineLimits
+    cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -8517,6 +8520,7 @@ class PauseRunResponse(TypedDict):
 
 
 class RaiseRunCapBody(TypedDict, total=False):
+    ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
 
@@ -8579,6 +8583,8 @@ class RunCreate(_RunCreateRequired, total=False):
     max_cost_usd: float
     quote_id: str
     limits: RunCreateLimits
+    cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -8833,6 +8839,7 @@ class _TimelinePageInFlightItemRequired(TypedDict):
 class TimelinePageInFlightItem(_TimelinePageInFlightItemRequired, total=False):
     tool_use_id: str
     for_tool: str
+    execution_path: str
     input_tokens_max: int
 
 
@@ -8931,6 +8938,8 @@ class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=
     requests: int
     tokens: GetRunUsageResponseLinesItemTokens
     unmetered_requests: int
+    stopped_requests: int
+    stopped_usd: float
     not_metered_calls: int
     resource: Literal["vcpu", "memory", "gpu", "disk"]
     gpu_type: str | None
@@ -9441,6 +9450,8 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    ceiling: bool
+    cap_pricing: bool
     raises: bool
     tool_providers: list[str]
 

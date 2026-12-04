@@ -94,7 +94,8 @@ import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
 import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
-import { Channel, ChannelClosed } from "./run-channel.js";
+import { Channel, ChannelClosed, FrameTooLarge } from "./run-channel.js";
+import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
 import { type RunBigWrites, runBigWrites } from "./big-writes.js";
@@ -564,13 +565,13 @@ const answerBound = (method: string, answer: unknown, bound: Bound): boolean => 
 };
 
 /** The store target: a call of `method` (`a.b`) with `args`, bound to the claim. */
-export async function storeCall(store: object, method: string, args: unknown[], bound: Bound, log: (line: string) => void): Promise<unknown> {
+export async function storeCall(store: object, method: string, args: unknown[], bound: Bound, log: (line: string) => void, cap?: PageCap): Promise<unknown> {
   const check = STORE_CALLS.get(method);
   if (!check || !check(args, bound)) {
     log(`run ${bound.claim.runId}: its process asked the store for ${method}, which a run's process may not`);
     throw new ClaimRefused(`a run's process may not call the store's ${method}${check ? " of another run or agent" : ""}`);
   }
-  if (method === "readJournal") return journalRead(store as Store, args);
+  if (method === "readJournal") return journalRead(store as Store, args, cap);
   if (method === "settings.remove") return removeOwnRow((store as Store).settings, args[0] as string, bound, log);
   const path = method.split(".");
   let target: unknown = store;
@@ -589,12 +590,12 @@ export async function storeCall(store: object, method: string, args: unknown[], 
 /** One read of the run's own journal (Store.readJournal of the claim's run, checked above), as the run's process asks
  *  it: `[runId, read, args]`. Store.readJournal is synchronous, so the process's reader (run-child.ts readerOf) is its
  *  own, each read of it one call here, on a reader opened for it and closed after. */
-async function journalRead(store: Store, args: readonly unknown[]): Promise<unknown> {
+async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap): Promise<unknown> {
   const [runId, read, rest] = args;
   if (typeof runId !== "string" || !Array.isArray(rest)) throw new ClaimRefused("a run's process reads its journal by a run, a read and its arguments");
   const reads = store.readJournal(runId);
   try {
-    return await readOf(reads, read, rest);
+    return await readOf(reads, read, rest, cap);
   } finally {
     await reads.close(BACKGROUND_CONTEXT);
   }
@@ -608,7 +609,7 @@ async function journalRead(store: Store, args: readonly unknown[]): Promise<unkn
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: (text: string) => string) {
+function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: (text: string) => string, cap?: PageCap) {
   let staged: unknown;
   return async (method: string, args: unknown[]): Promise<unknown> => {
     switch (method) {
@@ -634,14 +635,72 @@ function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: (text: str
       case "close":
         return undefined;
       default:
-        return readOf(journal, method, args);
+        return readOf(journal, method, args, cap);
     }
   };
 }
 
+/** How the answers to a run's process's reads of its journal are kept within the channel's frame (pagedWithin). */
+export interface PageCap {
+  /** The most bytes one page may hold: half the channel's frame, so a page and its envelope always cross. */
+  readonly bytes: number;
+  /** The channel's frame: a page of one record larger than it fails, in words naming that record's size. */
+  readonly frame: number;
+  /** Each read's last page cut to fit, its records and bytes: the next page starts there, not at the caller's whole
+   *  limit, so a run of big records is not read whole and serialized again at every page. */
+  readonly fitted: Map<string, { readonly given: number; readonly bytes: number }>;
+  /** Told when a page was read with fewer records than asked to fit: its read, the records asked, those given, and the
+   *  bytes the page asked for held. */
+  readonly shrunk: (read: string, asked: number, given: number, bytes: number) => void;
+}
+
+/** The page cap of a claim's reads over a channel whose frame is `frame` bytes: a page cut to fit is logged once a run. */
+export function pageCapOf(frame: number, runId: string, log: (line: string) => void): PageCap {
+  let told = false;
+  return {
+    bytes: Math.floor(frame / 2),
+    frame,
+    fitted: new Map(),
+    shrunk(read, asked, given, bytes) {
+      if (told) return;
+      told = true;
+      log(`run ${runId}: a page of its journal (${read}) of ${asked} records was ${bytes} bytes, past the ${Math.floor(frame / 2)} a page may hold; read again as pages of ${given} (logged once a run)`);
+    },
+  };
+}
+
+/** A paged read's answer (`read` at a limit), within `cap`: a page past `cap.bytes` is read again with half its records
+ *  until it fits, or holds one record. Its cursor is the shorter page's own, so the next page starts after the last
+ *  record this one holds: none read twice, none skipped (every reader of a page follows its cursor, never its length).
+ *  What a page holds grows with its records' sizes, never with how many the journal holds. A read whose last page was
+ *  cut starts its next at what that one held (cap.fitted), or at twice that when it held under half a page's bytes, so
+ *  it grows back to the caller's limit as its records shrink.
+ *  One record larger than the channel's frame cannot cross at all: that fails in words naming its size. A read with no
+ *  cap, or a limit that is not a count, is answered as it is. */
+async function pagedWithin(cap: PageCap | undefined, method: string, limit: unknown, read: (limit: unknown) => Promise<unknown>): Promise<unknown> {
+  if (!cap || typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return dataOnly(await read(limit));
+  const fitted = cap.fitted.get(method);
+  let given = fitted === undefined ? limit : Math.min(limit, fitted.bytes * 2 <= cap.bytes ? fitted.given * 2 : fitted.given);
+  let answer = dataOnly(await read(given));
+  let bytes = serialize(answer).length;
+  const whole = given === limit ? bytes : undefined;
+  while (bytes > cap.bytes && given > 1) {
+    given = Math.max(1, Math.floor(given / 2));
+    answer = dataOnly(await read(given));
+    bytes = serialize(answer).length;
+  }
+  if (bytes > cap.frame) throw new FrameTooLarge(`one record of ${bytes} bytes is larger than the channel's ${cap.frame}`);
+  // Where the next page of this read starts from: a page of fewer records than asked, or one that held more than the
+  // last such page. Once that is twice any limit asked, a page starts at its caller's limit again.
+  if (given < limit || (fitted !== undefined && given > fitted.given)) cap.fitted.set(method, { given, bytes });
+  if (given < limit && whole !== undefined) cap.shrunk(method, limit, given, whole);
+  return answer;
+}
+
 /** One of a journal's reads, `method` with the arguments the run's process passed (it passes no context: the read is made
- *  with the runner's own), its answer data alone. Anything but a read is refused. */
-async function readOf(reads: JournalReads, method: unknown, args: readonly unknown[]): Promise<unknown> {
+ *  with the runner's own), its answer data alone. Anything but a read is refused. A paged read's page is kept within
+ *  `cap` (pagedWithin). */
+async function readOf(reads: JournalReads, method: unknown, args: readonly unknown[], cap?: PageCap): Promise<unknown> {
   switch (method) {
     case "conversation":
     case "task":
@@ -656,14 +715,14 @@ async function readOf(reads: JournalReads, method: unknown, args: readonly unkno
     case "scanTasks":
     case "scanSubmissions":
     case "scanDocuments":
-      return dataOnly(await (reads[method] as (q: unknown, l: unknown, c: unknown, x: unknown) => Promise<unknown>)(args[0], args[1], args[2], BACKGROUND_CONTEXT));
+      return pagedWithin(cap, method, args[1], (limit) => (reads[method] as (q: unknown, l: unknown, c: unknown, x: unknown) => Promise<unknown>)(args[0], limit, args[2], BACKGROUND_CONTEXT));
     case "submissionByRequest":
       return dataOnly(await reads.submissionByRequest(args[0] as never, args[1] as never, BACKGROUND_CONTEXT));
     case "findDocument":
     case "document":
       return dataOnly(await (reads[method] as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(args[0], args[1], BACKGROUND_CONTEXT));
     case "commitsAfter":
-      return dataOnly(await reads.commitsAfter(args[0] as never, args[1] as never, BACKGROUND_CONTEXT));
+      return pagedWithin(cap, method, args[1], (limit) => reads.commitsAfter(args[0] as never, limit as never, BACKGROUND_CONTEXT));
     default:
       throw new ClaimRefused(`a run's journal has no read ${String(method)}`);
   }
@@ -1787,8 +1846,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           let broke: Error | undefined;
           channel = runChannel(socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
           const bound: Bound = { claim, agentId: runRow.agentId, revisionId: runRow.revisionId };
-          channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut));
+          // Each page the run's process reads of its journal fits the channel, however long the run: a resume reads all of it.
+          const pages = pageCapOf(channel.maxFrame, claim.runId, log);
+          channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, pages));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {

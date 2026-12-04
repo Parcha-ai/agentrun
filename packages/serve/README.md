@@ -292,6 +292,18 @@ lines as a trace export's (`[otel] a log export to ... failed at ...; its record
 minute), and an endpoint the rule refuses leaves logs off with one line (`[otel] logs are off: ...`). Unset, nothing of
 OpenTelemetry loads for them.
 
+A second endpoint takes every record as well: set `AGENTRUN_OTLP_LOGS_ENDPOINT` to a collector of your own
+(`http://collector.example:4318`; records go to its `/v1/logs`) and the records also go there, beside the backend the
+`OTEL_EXPORTER_OTLP_*` variables or `SENTRY_DSN` name, which keeps its records, its headers and the traces. It turns
+logs on by itself too, and `OTEL_LOGS_EXPORTER=none` and `OTEL_SDK_DISABLED=true` keep it off as well. It takes the
+same endpoint rule and no header: no `OTEL_EXPORTER_OTLP_*HEADERS` value and no DSN key is sent to it. Because the
+OpenTelemetry exporter sends `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_LOGS_HEADERS` from the process's
+environment to every endpoint, the second endpoint is off while either is set, said once (`[otel] logs are off at
+AGENTRUN_OTLP_LOGS_ENDPOINT: it takes no header, and ... is set`); a DSN's key is never in the environment, so
+`SENTRY_DSN` and the second endpoint go together. Each endpoint says on its own that logs are on and where they go, and
+a refused one names its variable when both are set. A run's environment never holds the variable, as it holds no
+`OTEL_` or `SENTRY_` one.
+
 ## Traces (OpenTelemetry)
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and each run on a pi or CLI harness, each

@@ -836,6 +836,7 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  cap_pricing?: "expected";
   raises?: "never";
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
@@ -1010,6 +1011,8 @@ export type RunCreateInline = {
       usd: number;
     }>;
   };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1097,6 +1100,8 @@ export type RunCreate = {
       usd: number;
     }>;
   };
+  cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1167,6 +1172,7 @@ export type TimelinePage = {
     started_at: string | null;
     tool_use_id?: string;
     for_tool?: string;
+    execution_path?: string;
     input_tokens_max?: number;
   }>;
 };
@@ -1276,6 +1282,8 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    ceiling?: boolean;
+    cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
     allowances: boolean;
@@ -5524,6 +5532,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;
@@ -5674,6 +5683,8 @@ export type GetRunUsageResponse = {
       cache_write: number;
     };
     unmetered_requests?: number;
+    stopped_requests?: number;
+    stopped_usd?: number;
     not_metered_calls?: number;
     resource?: "vcpu" | "memory" | "gpu" | "disk";
     gpu_type?: string | null;

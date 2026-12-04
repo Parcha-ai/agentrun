@@ -1,6 +1,6 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { workflowGraph } from "@dsl/graph";
 import { NodeDrawer } from "@/workflow-ui/components/NodeDrawer";
 import type { Decision, RunGraph } from "@/workflow-ui/lib/runGraph";
@@ -11,7 +11,9 @@ const BAD = ["javascript:alert(1)", " JaVaScRiPt:alert(1)", "java\tscript:alert(
 const GOOD = ["https://example.com/refunds", "http://example.com/terms"];
 
 let root: Root | undefined;
-afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; });
+afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; vi.restoreAllMocks(); });
+/** The host's read of a run file: a Blob, drawn from an object URL that names the file here (jsdom has no object URLs). */
+const readFile = vi.fn(async (ref: string) => new Blob([ref], { type: "image/png" }));
 
 const drawer = (d: Partial<Decision>, shared = false, effects: unknown[] = []) => {
   const workflow = { v: 2, name: "t", root: { node: "route", label: "triage", provider: "jev", state: {}, instructions: "Which?",
@@ -27,7 +29,10 @@ const drawer = (d: Partial<Decision>, shared = false, effects: unknown[] = []) =
   } as RunGraph;
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(createElement(NodeDrawer, { data: g, selected: { path: "/root" }, onSelect: () => {}, onClose: () => {}, fileUrl: (r: string) => (shared ? "" : `/v2/runs/r/files/${r}`), shared } as never)));
+  vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:${readFile.mock.calls.at(-1)?.[0]}`);
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  readFile.mockClear();
+  act(() => root!.render(createElement(NodeDrawer, { data: g, selected: { path: "/root" }, onSelect: () => {}, onClose: () => {}, readFile, shared } as never)));
   return host;
 };
 
@@ -40,10 +45,12 @@ describe("NodeDrawer, links from a decision's sources", () => {
     expect([...sources.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(GOOD);
     expect([...host.querySelectorAll("a[href]")].filter((a) => !/^https?:\/\//.test(a.getAttribute("href")!))).toHaveLength(0);
   });
-  it("shows only an http or https image a provider saw; any other is no image and no button", () => {
+  it("shows only an http or https image a provider saw; any other is no image and no button; the run's own file is read through the host", async () => {
     const host = drawer({ images: [...BAD.map((url, k) => ({ token: `bad${k}`, ref: "", url })), { token: "good", ref: "", url: "https://example.com/shot.png" }, { token: "kept", ref: "pages/1.png" }] });
+    await act(async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); });
     expect(host.textContent).toContain("Which branch fits?");
-    expect([...host.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual(["https://example.com/shot.png", "/v2/runs/r/files/pages/1.png"]);
+    expect(readFile.mock.calls.map(([ref]) => ref)).toEqual(["pages/1.png"]);
+    expect([...host.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual(["https://example.com/shot.png", "blob:pages/1.png"]);
   });
   it("shared (the share page): no image at all, neither the run's file nor a provider's URL; each is named by its token and page", () => {
     const host = drawer({ images: [{ token: "seen", ref: "", url: "https://example.com/shot.png" }, { token: "kept", ref: "pages/1.png", url: "https://example.com/two.png" }] }, true);
@@ -51,11 +58,13 @@ describe("NodeDrawer, links from a decision's sources", () => {
     expect(host.textContent).toContain("seen");
     expect(host.textContent).toContain("pages/1.png");
     expect(host.innerHTML).not.toContain("example.com");
+    expect(readFile).not.toHaveBeenCalled();
   });
   it("shared: a document's pages are named, never drawn", () => {
     const effect = { node: "/root", executionPath: "/root", item: null, tool: "read_document", status: "done", input: { file: "in.pdf" }, output: { pages: [{ page: 1, image: "pages/1.png" }, { page: 2, image: "pages/2.png" }] } };
     const host = drawer({}, true, [effect]);
     expect(host.querySelectorAll("img")).toHaveLength(0);
     expect(host.textContent).toContain("Page 2");
+    expect(readFile).not.toHaveBeenCalled();
   });
 });
