@@ -49,7 +49,8 @@ function angledEnd(text: string, from: number, to: number): number {
   return end < to && text[end] === ">" ? end : -1;
 }
 
-/** The string as one whole URL, or undefined. A JSON field holding a link means all of it, so nothing is trimmed. */
+/** The string as one whole URL, or undefined. A JSON field holding a link means all of it: only surrounding whitespace
+ *  is removed, and trailing punctuation stays part of the URL. */
 export function wholeUrl(text: string): string | undefined {
   const whole = text.trim();
   return /^https?:\/\//i.test(whole) && !/\s/.test(whole) ? whole : undefined;
