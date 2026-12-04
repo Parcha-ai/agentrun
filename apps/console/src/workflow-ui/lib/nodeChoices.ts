@@ -4,7 +4,7 @@
 // call. The schemas come from the document; the rest from what the host hands on of the server's capabilities, and a
 // field with no such set, or a host that hands on none, keeps its plain input.
 
-import { type EditResult, locate, setField, setSchema, type WorkflowDocument } from "@dsl/edit";
+import { type EditResult, locate, schemaUsers, setField, setSchema, type WorkflowDocument } from "@dsl/edit";
 import { workflowGraph } from "@dsl/graph";
 import { type NodeField, nodeAt } from "./nodeFields";
 
@@ -60,14 +60,15 @@ const schemasAround = (doc: WorkflowDocument, path: string): string[] => Object.
 /** A schema with nothing in it yet, as the workflows write theirs: closed, each property listed as required. */
 export const EMPTY_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({ type: "object", additionalProperties: false, required: [], properties: {} });
 
-/** `schema` made the schema of the node at `path`, whose out names none its workflow has: under the id the out names,
- *  or, where it names none, under a new id from the node's key (its `as`, else its label), with the out then set to it.
- *  The two edits come as one result, so the host takes one document, one undo step. */
+/** `schema` made the schema of the node at `path`, whose out names none its workflow has: under the id the out names
+ *  where nothing else names it, or else under a new id from the node's key (its `as`, else its label), with the out then
+ *  set to it, so the schema is the node's own to edit. The two edits come as one result, so the host takes one document,
+ *  one undo step. */
 export function giveOutSchema(doc: WorkflowDocument, path: string, schema: Record<string, unknown>): EditResult {
   const node = nodeAt(doc, path);
   const scope = schemaScope(doc, path);
   const named = typeof node?.out === "string" && node.out.trim() !== "" ? node.out : undefined;
-  if (named) return setSchema(doc, named, schema, scope);
+  if (named && schemaUsers(doc, named, scope).every((user) => user === `${path}/out`)) return setSchema(doc, named, schema, scope);
   const key = [node?.as, node?.label].find((name): name is string => typeof name === "string" && /\w/.test(name)) ?? "out";
   const base = key.replace(/\W/g, "").replace(/^./, (first) => first.toUpperCase());
   const taken = schemasOf(doc, scope);

@@ -936,6 +936,35 @@ describe("NodeForm, a schema for an out that names none", () => {
     expect(onDoc.mock.calls).toEqual([[expected.doc, expected]]);
     expect(questionsShown(host, "Kept")).toEqual(["question"]);
   });
+  it("takes a new id where another node names the missing one too, so the schema is this node's own to edit", async () => {
+    const doc = setField(setField(allKinds, "/root/steps/6", "out", "Kept").doc, "/root/steps/4", "out", "Kept").doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root/steps/4", { onDoc });
+    await click(buttonOf(host, "Add a question")!);
+    expect(onDoc.mock.calls[0]![0]).toEqual(setField(setSchema(doc, "Verdict_2", QUESTION).doc, "/root/steps/4", "out", "Verdict_2").doc);
+    expect(questionsShown(host, "Verdict_2")).toEqual(["question"]);
+  });
+  it("makes the schema among a child workflow's own for a node inside it", async () => {
+    const CHILD = "/root/steps/10/body";
+    const doc = insert(allKinds, `${CHILD}/workflow/root`, "steps", 1, placeholderNode(allKinds, "judge")).doc;
+    const path = `${CHILD}/workflow/root/steps/1`;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, path, { onDoc });
+    await click(buttonOf(host, "Add a question")!);
+    expect(onDoc.mock.calls[0]![0]).toEqual(setField(setSchema(doc, "Judge", QUESTION, CHILD).doc, path, "out", "Judge").doc);
+    expect(questionsShown(host, "Judge")).toEqual(["question"]);
+  });
+  it("shows the edit's refusal on the out field and writes nothing", async () => {
+    const doc = setField(allKinds, "/root/steps/4", "out", "__proto__").doc;
+    let refused = "";
+    try { setSchema(doc, "__proto__", QUESTION); } catch (error) { refused = (error as EditError).message; }
+    expect(refused).not.toBe("");
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, "/root/steps/4", { onDoc });
+    await click(buttonOf(host, "Add a question")!);
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(errorOf(host, "out")).toBe(refused);
+  });
   it("gives a node that asks no questions an empty schema, then edits it as JSON", async () => {
     const doc = placed("agent");
     const onDoc = vi.fn<Edit>();
