@@ -131,7 +131,7 @@ async function claimsAgain(api, port) {
   const caps = await until(() => api("GET", "/capabilities"), (r) => r.body.runner_refused === null);
   assert.equal(caps.body.runner_refused, null, `no stale refusal: ${JSON.stringify(caps.body.runner_refused)}`);
   const health = await (await fetch(`http://127.0.0.1:${port}/v2/health`)).json();
-  assert.deepEqual(health, { status: "ok", checks: { store: "ok", disk: "ok" } });
+  assert.deepEqual(health, { status: "ok", checks: { store: "ok", disk: "ok" }, read_ahead: { missed: 0, failed: 0 } });
   const launched = await api("POST", "/agents/waits/runs", { input: { content: "Answer." } });
   assert.equal(launched.status, 202, JSON.stringify(launched.body));
 }
@@ -146,7 +146,7 @@ test("a runner in a process of its own that refuses to claim: launches 503 in it
   const queued = await api("POST", "/agents/waits/runs", { input: { content: "Answer." } });
   assert.equal(queued.status, 202, JSON.stringify(queued.body));
   assert.equal((await api("GET", "/capabilities")).body.runner_refused ?? null, null);
-  assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/v2/health`)).json(), { status: "ok", checks: { store: "ok", disk: "ok" } });
+  assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/v2/health`)).json(), { status: "ok", checks: { store: "ok", disk: "ok" }, read_ahead: { missed: 0, failed: 0 } });
   const refusing = cli(t, ["runner", "--data", data, "--name", "refuses-1"], { AGENTRUN_RUN_USER: "bogus" });
   await line(refusing, "err", REFUSED);
   await refusedEverywhere(api, port, queued.body.run_id);

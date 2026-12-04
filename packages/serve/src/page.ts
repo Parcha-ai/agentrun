@@ -11,11 +11,15 @@ import { extname, join, sep } from "node:path";
 import type { Owner } from "./owner.js";
 import { fileURLToPath } from "node:url";
 import { ApiError } from "./errors.js";
+import { CONSOLE_MOVED, preRouteOf } from "./pre-routes.js";
 import { hostPort, hostRefusedPage, movedPage } from "./host-check.js";
+import { serveFile } from "./serve-file.js";
 
 // img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
-// icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. Everything else is this origin's.
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
+// icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. `blob:` is the page's own object
+// URLs: a workflow run's page images, which the console reads with its client and draws from the bytes
+// (apps/console/src/workflow-ui/components/NodeDrawer.tsx RunImage). Everything else is this origin's.
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
 const SECURITY = { "content-security-policy": CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" };
 /** The share page's CSP (share.html at /share/<run>): this origin's scripts, styles, data and images, and nothing from
  *  anywhere else. It is the page a share host serves, under the same policy; no favicon host, so a URL in a run's answer
@@ -33,14 +37,14 @@ export function hstsHeaders(publicUrl: string | undefined): Record<string, strin
   }
 }
 /** The console's build, beside the server. */
-const CONSOLE_DIR = fileURLToPath(new URL("./console/", import.meta.url));
+const CONSOLE_DIR = fileURLToPath(serveFile("dist/console/"));
 /** The kinds of file Vite builds the console into; any other is not served. */
 const CONSOLE_TYPES: Record<string, string> = { ".html": HTML, ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2", ".woff": "font/woff" };
 /** A segment of an asset's path as sent: no dot segment, no hidden file, no percent-encoding, no separator. */
 const CONSOLE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 /** Addresses the console had before it took "/", and the old page's setup and sign-in, which the printed setup link
  *  still names: each sends the browser to "/", which keeps the link's #code. */
-const MOVED = new Set(["/console", "/console/", "/setup", "/sign-in"]);
+const MOVED = new Set(CONSOLE_MOVED);
 /** The share preview's addresses (the console's second entry, share.html): the page at /share/<run>, and the console's
  *  assets under /share/assets/, where the page's relative URLs land. */
 const SHARE = "/share/";
@@ -261,7 +265,7 @@ export function answerPage(req: IncomingMessage, res: ServerResponse, raw: strin
     }
     return false;
   }
-  if (raw !== "/" && !raw.startsWith("/assets/") && !MOVED.has(raw) && !raw.startsWith(SHARE)) return false;
+  if (preRouteOf(raw) !== "page") return false;
   // Every page answer (the console, its assets, its redirects) at an https public address: HSTS.
   for (const [name, value] of Object.entries(hstsHeaders(server.publicUrl))) res.setHeader(name, value);
   answer(req, res, raw, server, held).catch(() => {

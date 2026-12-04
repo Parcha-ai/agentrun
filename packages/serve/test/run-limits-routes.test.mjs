@@ -1,6 +1,7 @@
 // A run's budgets (`limits`) through the API: a run create (an agent's, and an inline one) and a trigger's target take
 // them, the run's launch keeps them beside its cap, the run read shows them as given, and PATCH /runs/{run_id} raises
-// them, never lowers them. This server enforces only the cap they add up to, and its capabilities say so.
+// them, never lowers them. This server enforces each provider's allowance and the cap; the split of the rest between
+// time_usd and other_usd is one pool it does not enforce, and its capabilities say so.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { launchOf } from "../dist/handed-values.js";
@@ -102,10 +103,40 @@ test("a trigger's target takes limits: its runs start with them, capped at their
   await follow(api, first.run_id, ["completed"]);
 });
 
-test("capabilities say this server keeps a run's budgets and enforces none of them yet", async (t) => {
+test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split, which paid tools' providers an allowance may name, and that a run may be started never to be raised, priced expected or given a ceiling", async (t) => {
   const { api } = await serve(t, { runner: false });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.budgets, { limits: false });
+  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal", "monid"], raises: true, cap_pricing: true, ceiling: true });
+});
+
+test("an inline run takes an allowance for fal, the paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  const limits = { time_usd: 0, other_usd: 0.5, allowances: [{ provider: "fal", usd: 0.25 }] };
+  const created = await api("POST", "/runs", INLINE({ limits }, "limits-fal"));
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.deepEqual(created.body.cost.limits, limits);
+  assert.deepEqual((await launchOf(store, created.body.run_id)).limits.allowances, [{ provider: "fal", usd: 0.25 }]);
+  await follow(api, created.body.run_id, ["completed"]);
+});
+
+test("an inline run takes an allowance for monid, the other paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  const limits = { time_usd: 0, other_usd: 0.5, allowances: [{ provider: "monid", usd: 0.25 }] };
+  const created = await api("POST", "/runs", INLINE({ limits }, "limits-monid"));
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.deepEqual(created.body.cost.limits, limits);
+  assert.deepEqual((await launchOf(store, created.body.run_id)).limits.allowances, [{ provider: "monid", usd: 0.25 }]);
+  await follow(api, created.body.run_id, ["completed"]);
+});
+
+test("the OpenAPI document's capabilities describe budgets.allowances as a required boolean", async (t) => {
+  const { api } = await serve(t, { runner: false });
+  const doc = (await api("GET", "/openapi.json")).body;
+  const budgets = doc.components.schemas.Capabilities.properties.budgets;
+  assert.deepEqual(budgets.required, ["limits", "allowances"]);
+  assert.equal(budgets.properties.allowances.type, "boolean");
+  assert.equal(budgets.properties.tool_providers.type, "array", "optional: a server before it takes an allowance for no paid tool");
+  assert.equal(budgets.properties.limits.type, "boolean");
 });
 
 /** A run of `id` under budgets of $0.05 in all, paused at that cap: its first request (least $0.1024) is refused. */
@@ -121,6 +152,9 @@ async function pausedWith(api, id, limits = { time_usd: 0.01, other_usd: 0.04 })
 test("PATCH raises a run's budgets: a figure left out keeps its own, a new provider is added, the cap is the new sum, and a paused run goes on", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t, { faux: OUTPUT_PRICED });
   const runId = await pausedWith(api, "raised", { time_usd: 0.01, other_usd: 0.03, allowances: [{ provider: "daytona", usd: 0.01 }] });
+  // Judged under its launch's allowances: the faux model's charge names no provider, so it draws the $0.04 pool alone.
+  const paused = (await api("GET", `/runs/${runId}`)).body.pending;
+  assert.match(paused.said ?? "", /^Not sent: the run's remaining budget can't cover this request: it has \$0\.04 left/, JSON.stringify(paused));
   const raised = await api("PATCH", `/runs/${runId}`, { limits: { other_usd: 1, allowances: [{ provider: "e2b", usd: 0.5 }] } });
   const expected = { time_usd: 0.01, other_usd: 1, allowances: [{ provider: "daytona", usd: 0.01 }, { provider: "e2b", usd: 0.5 }] };
   assert.deepEqual([raised.status, raised.body.max_cost_usd, raised.body.limits, raised.body.resumed], [200, 1.52, expected, true], JSON.stringify(raised.body));

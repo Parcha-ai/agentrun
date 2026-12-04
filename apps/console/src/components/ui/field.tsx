@@ -1,6 +1,9 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
+// The workflow views keep a reduced copy of this field (src/workflow-ui/ui/field.tsx), so they import nothing of the
+// console's: a change here that their text field should share goes there too.
+
 /** What a Field tells the control inside it: its id (the label points at it), what describes it, and whether it is
  *  refused. A control outside a Field gets nothing and takes its own props. */
 type FieldWiring = { id: string; describedBy?: string; invalid: boolean; required: boolean };

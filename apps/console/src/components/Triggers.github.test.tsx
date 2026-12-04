@@ -104,10 +104,10 @@ describe("Triggers: GitHub", () => {
     expect(t.went).toEqual(["#/triggers/trg_new"]);
   });
 
-  it("marks Agent, Each run is asked and the cap (no agent default) with *, as the save refuses them empty", async () => {
+  it("marks Agent and Each run is asked with *, as the save refuses them empty; the cap is optional", async () => {
     const t = await open(server().v2, { trigger: null, kind: "github" });
     const labels = [...t.host.querySelectorAll("label, span.caps")].map((l) => (l.textContent ?? "").trim());
-    for (const label of ["Agent *", "Each run is asked *", "Cost cap, US dollars a run *"]) expect(labels, label).toContain(label);
+    for (const label of ["Agent *", "Each run is asked *", "Cost cap, US dollars a run"]) expect(labels, label).toContain(label);
   });
 
   it("with no event picked, says so at the events and sends nothing", async () => {

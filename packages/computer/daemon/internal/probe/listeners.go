@@ -49,12 +49,23 @@ const (
 // tied to the process that holds it by its inode among the descriptors of proc's processes the caller may read, sorted by
 // protocol and port.
 func Listeners(proc string) ListenerSearch {
+	return listenersOn(proc, 0, socketOwners(proc))
+}
+
+// PortListeners lists the sockets that listen on port in the network namespace whose /proc is proc, as Listeners does,
+// with no owner looked up (no walk of every process's descriptors): what network none's gate reads of port 53. The IPv4
+// tables (tcp, udp) are every kernel's, so one missing is incomplete, never no listener.
+func PortListeners(proc string, port int) ListenerSearch {
+	return listenersOn(proc, port, map[string]owner{})
+}
+
+// listenersOn is Listeners on port alone (0: every port), each tied to its holder by owners.
+func listenersOn(proc string, port int, owners map[string]owner) ListenerSearch {
 	search := ListenerSearch{Listeners: []Listener{}, Incomplete: []string{}}
-	owners := socketOwners(proc)
 	for _, table := range ListenerTables {
 		path := filepath.Join(proc, "net", table)
 		text, err := os.ReadFile(path)
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) && !(port != 0 && (table == "tcp" || table == "udp")) {
 			continue
 		}
 		if err != nil {
@@ -63,7 +74,7 @@ func Listeners(proc string) ListenerSearch {
 		}
 		for _, line := range strings.Split(string(text), "\n")[1:] {
 			listener, inode, ok := listening(table, line)
-			if !ok {
+			if !ok || (port != 0 && listener.Port != port) {
 				continue
 			}
 			if owner, found := owners[inode]; found {

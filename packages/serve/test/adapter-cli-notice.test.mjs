@@ -62,10 +62,12 @@ test("an adapter's notice is a phase row on the run's record, in its words, afte
   }, "the run settled and released", 5_000);
   assert.equal(row.state, "ended", row.summary);
   const records = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
-  const steps = records.entries
+  // The claim's own row naming its runner (adapter-loop noteClaimedBy) is no notice of the CLI's: left out.
+  const notices = records.entries.filter((entry) => !(entry.kind === HOST_PHASE && typeof entry.data?.runner === "string"));
+  const steps = notices
     .filter((entry) => entry.kind === HOST_PHASE || (entry.kind === "agentrun.message" && entry.data?.role === "model"))
     .map((entry) => (entry.kind === HOST_PHASE ? ["phase", entry.data.summary] : ["model", entry.data.text]));
   assert.deepEqual(steps, [["model", "Working on it."], ["phase", WORDS], ["model", "Done."]]);
-  const phase = records.entries.find((entry) => entry.kind === HOST_PHASE);
+  const phase = notices.find((entry) => entry.kind === HOST_PHASE);
   assert.equal(typeof phase.data.at, "number", "stamped when written");
 });

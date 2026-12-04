@@ -386,7 +386,7 @@ test("a grader with no fast tier routes the run's own model and reads no saved k
   const { store } = await storeOn(t);
   await savedThree(store);
   const reads = [];
-  const counted = { ...store, sealedKeys: { get: (name) => (reads.push(name), store.sealedKeys.get(name)) } };
+  const counted = { ...store, sealedKeys: { get: (name) => (reads.push(name), store.sealedKeys.get(name)), getMany: (names) => (reads.push(...names), store.sealedKeys.getMany(names)) } };
   const routed = [];
   const graderOf = (env, keyed) => spec.graderRouteOf({}, keyed, undefined, {}, heldRedactor((text) => text), () => {}, { store: counted, sealKey: KEY, env, routeOf: async (ref, _env, tier) => (routed.push([tier, ref]), { model: { id: "grader" } }) }, undefined, undefined, env.AGENT_MODEL);
   // A host with a strong tier and no fast one: the grader is the run's own model, on the claim's keys: no saved key read.
@@ -942,6 +942,30 @@ test("a run's process is handed its runner's live address with its own run's pro
   assert.equal(live.provenFor(req(live.liveProof(reach, "viewer-1")), { key }, "viewer-1"), false, "a proof under the runners' shared key");
   assert.notDeepEqual(key, reach.key, "the run's process never holds the runners' shared key");
   assert.equal(await heldOf(store).liveAt(), undefined, "a runner on its server's machine: none");
+});
+
+test("a run's process on a runner with the server's public key is handed that key alone: it takes the server's signed proof for its run's viewers, refuses another run's and any HMAC proof, and holds no proof key", async (t) => {
+  const { store } = await storeOn(t);
+  const pair = generateKeyPairSync("ed25519");
+  const publicPem = pair.publicKey.export({ type: "spki", format: "pem" });
+  const held = heldOf(store, { env: { AGENTRUN_RUNNER_LIVE_HOST: "127.0.0.2", [live.RELAY_PUBLIC_KEY_ENV]: publicPem } });
+  const given = await held.liveAt();
+  assert.equal(given.host, "127.0.0.2");
+  assert.equal(given.key, undefined, "no HMAC key crosses to the run's process");
+  assert.equal(given.publicKey, publicPem);
+  // As in the run's own process: no seal key, its runner's seam (held.ts) set.
+  const { setHeld } = await import("../dist/runner/held.js");
+  const { claimLiveAt } = await import("../dist/runner/adapter-run-spec.js");
+  setHeld(held);
+  t.after(() => setHeld(undefined));
+  const own = await claimLiveAt({ env: {} }, "run-own");
+  assert.equal(own.key, undefined, "the run's process holds no proof key");
+  assert.equal(own.publicKey.type, "public");
+  const reach = live.liveReachOf({ AGENTRUN_RUNNER_HOSTS: "127.0.0.2", [live.RELAY_SIGNING_KEY_ENV]: pair.privateKey.export({ type: "pkcs8", format: "pem" }) }, KEY);
+  const req = (headers) => ({ headers });
+  assert.equal(live.provenFor(req(live.liveProofHeaders(live.reachForRun(reach, "run-own"), "viewer-1")), own, "viewer-1"), true, "the server's signed proof for this run's viewer");
+  assert.equal(live.provenFor(req(live.liveProofHeaders(live.reachForRun(reach, "run-other"), "viewer-1")), own, "viewer-1"), false, "another run's");
+  assert.equal(live.provenFor(req({ [live.LIVE_PROOF_HEADER]: live.liveProof(live.reachForRun(reach, "run-own"), "viewer-1") }), own, "viewer-1"), false, "an HMAC proof alone");
 });
 
 test("a function handed across the channel is let go by its sender once the receiver's stand-in for it is gone", async () => {

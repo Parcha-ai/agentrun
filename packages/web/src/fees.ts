@@ -17,7 +17,9 @@ export const PARALLEL_EXTRACT_USD = 0.001;
  *  for a request that can be sent smaller to fit a cap (a Firecrawl scrape, its PDF pages capped): the least it can be
  *  sent at and why; a cap that does not hold `usd` but holds that may hold what it has left, and the request is then
  *  sent at no more than that buys (Pay). */
-export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string } };
+/** `unpriced`: the request has no price here (keyed.ts), so it is handed over at $0; its Pay sends it only when the host
+ *  pays its provider itself, and refuses it unsent otherwise (unpricedRefusal). */
+export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string }; unpriced?: true };
 
 /** In whole millionths of a dollar, so a sum of prices is the price. */
 const usd = (dollars: number) => Math.round(dollars * 1e6) / 1e6;
@@ -215,6 +217,27 @@ export function firecrawlChargeOf(fee: Fee, path: string, json: unknown, status 
   return { usd: charged, basis: `Firecrawl reported ${plural(reported)} (hold ${plural(hold)}), at the key's plan price` };
 }
 
+/** Where a Firecrawl request on the run owner's own key is paid: Firecrawl bills that account, never the workspace. */
+export const OWNER_PAID = "paid on the run owner's Firecrawl account";
+
+/** The fee of a request to Firecrawl's `path` with `body` on the run owner's own key (WebConfig.ownerPaid): $0, booked
+ *  `by` firecrawl, its basis naming what Firecrawl's most for it would be in credits; no `least`, so no cap fits it
+ *  smaller. Undefined where firecrawlFeeOf is: an endpoint or proxy priced nowhere here is still never sent. */
+export function firecrawlOwnerFeeOf(path: string, body: unknown): Fee | undefined {
+  const fee = firecrawlFeeOf(path, body);
+  if (!fee) return undefined;
+  const credits = Math.round(fee.usd / FIRECRAWL_CREDIT_USD);
+  return { name: fee.name, by: "firecrawl", usd: 0, basis: `${OWNER_PAID}: up to ${credits} credit${credits === 1 ? "" : "s"}` };
+}
+
+/** What an answer to `path` on the run owner's own key is charged: $0, saying the credits Firecrawl reported (none
+ *  where it reported no count) and that they are paid on the run owner's Firecrawl account. */
+export function firecrawlOwnerChargeOf(_fee: Fee, path: string, json: unknown, status = 200): { usd: number; basis: string } {
+  const reported = firecrawlCreditsOf(path, json);
+  const said = reported === undefined ? `Firecrawl answered ${status} and reported no credit count` : `Firecrawl reported ${reported} credit${reported === 1 ? "" : "s"}`;
+  return { usd: 0, basis: `${said}, ${OWNER_PAID}` };
+}
+
 /** The words a Pay's `charged` carries for the receipt's line (chargedSaying): what a request was charged, and why. */
 const chargedWords = new WeakMap<() => number, () => string | undefined>();
 /** `charged`, carrying `said`, the receipt's words for its charge (undefined until there is one). */
@@ -240,8 +263,10 @@ export class PaidRefused extends Error {
  *  settle of an answered request was written (true) or failed, its hold standing (false); a Pay with no cap never
  *  calls it. */
 export type Pay = (fee: Fee, send: (heldUsd?: number) => Promise<Response>, charged?: () => number, settled?: (booked: boolean) => void) => Promise<Response>;
-/** No cap: the request is sent as it is. */
-export const unmetered: Pay = (_fee, send) => send();
+/** What a request with no price here (Fee.unpriced) tells the model when its Pay does not send it. */
+export const unpricedRefusal = (name: string): string => `${name} was not sent: it has no price here`;
+/** No cap: the request is sent as it is; one with no price here (Fee.unpriced) is refused unsent. */
+export const unmetered: Pay = (fee, send) => (fee.unpriced ? Promise.reject(new PaidRefused(unpricedRefusal(fee.name))) : send());
 
 /** What a paid request's send gives its Pay when the request never left this process (keyed.ts paidSend): a 400, which
  *  a cap settles at $0 (a 4xx is booked at nothing), marked with why, so the receipt's line for it says so (unsentOf). */

@@ -76,7 +76,9 @@ export function acpRecipeFor(recipe: Recipe, binary: string, release: RecipeArch
     billing: recipe.model.billing === "proxy" ? { kind: "proxy" } : { kind: "plan", maxTurns: recipe.model.maxTurns, maxToolCalls: recipe.model.maxToolCalls },
     ...(recipe.allowFile ? { allowFile: { path: recipe.allowFile.path, form: recipe.allowFile.form as NonNullable<AcpRecipe["allowFile"]>["form"] } } : {}),
     ...(recipe.announces ? { announces: recipe.announces } : {}),
-    ...(recipe.quirks.mcpCall || recipe.quirks.permissionTie ? { quirks: { ...(recipe.quirks.mcpCall ? { mcpCall: recipe.quirks.mcpCall } : {}), ...(recipe.quirks.permissionTie ? { permissionTie: recipe.quirks.permissionTie } : {}) } } : {}),
+    ...(recipe.ownTools ? { ownTools: recipe.ownTools } : {}),
+    ...(recipe.work ? { work: recipe.work } : {}),
+    ...(recipe.quirks.mcpCall || recipe.quirks.permissionTie || recipe.quirks.mcpHttp ? { quirks: { ...(recipe.quirks.mcpCall ? { mcpCall: recipe.quirks.mcpCall } : {}), ...(recipe.quirks.permissionTie ? { permissionTie: recipe.quirks.permissionTie } : {}), ...(recipe.quirks.mcpHttp ? { mcpHttp: recipe.quirks.mcpHttp } : {}) } } : {}),
   };
 }
 
@@ -125,7 +127,7 @@ export function recipeEntryOf(options: RecipeEntryOptions): HarnessEntry {
             // The proxy's own address, under the recipe's variable, beside the key that opens it alone (never a provider's).
             const started = await messagesProxy(session);
             const { ANTHROPIC_HOST: address, ...opens } = started.env;
-            return { env: { ...opens, [hostEnv]: address! }, close: started.close };
+            return { ...started, env: { ...opens, [hostEnv]: address! } };
           };
         },
         beforeStart: options.beforeStart,

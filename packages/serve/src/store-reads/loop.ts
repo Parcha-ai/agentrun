@@ -28,10 +28,11 @@ const texts = (list: unknown): string[] => (Array.isArray(list) ? list.filter((o
 
 /** The agent's compile turns (every round of each run, roundsOf: newest first, LOOP_COMPILES_MAX), over its ended runs
  *  (not imported, not archived) since its learning's reset (sinceReset: a compile before it wrote what the reset
- *  deleted), and how many completed runs of its own count toward its compile. A compile's `promoted` is its revision's
+ *  deleted), and how many completed runs of its own count toward its compile (`caller`'s alone, when given: a run
+ *  compiles on its own caller's runs). A compile's `promoted` is its revision's
  *  promotion as the records say now (null while undecided): whether it serves now is the promotions read's `serving`.
  *  Runs on no named disk alone: one on a named disk learns nothing (learn/learning-of.ts). */
-export async function agentLoopOverStore(store: Store, agentId: string): Promise<{ compiles: LoopCompile[]; completed_runs: number }> {
+export async function agentLoopOverStore(store: Store, agentId: string, caller?: string | null): Promise<{ compiles: LoopCompile[]; completed_runs: number }> {
   const since = await sinceReset(store, agentId);
   const ended = (await store.runs.list({ agentId, disk: null })).filter((run) => run.agentId === agentId && FINAL_STATES.includes(run.state) && !run.importedFrom && run.archivedAt === null && since(run)).sort((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1));
   // The completed runs of the agent's own toward its compile (what compileDue counts), at most compile_after: the tab
@@ -39,7 +40,8 @@ export async function agentLoopOverStore(store: Store, agentId: string): Promise
   // readers take it (agent-run-learning.ts): the newer of its newest asking run's and its current revision's.
   const current = (await store.agents.get(agentId))?.currentRevision;
   const revision = current ? await store.agents.revision(current) : undefined;
-  const completed_runs = (await lastOwnRuns(store, agentId, loopOf(await learningOfAgentNow(store, agentId, revision)).compile_after)).length;
+  // Of `caller`'s runs (run-caller.ts) when given, as a run of theirs counts them; none for null, a reader with no caller.
+  const completed_runs = (await lastOwnRuns(store, agentId, loopOf(await learningOfAgentNow(store, agentId, revision)).compile_after, undefined, caller)).length;
   const promotions = await promotionsOf(store.learning, agentId).catch(() => []);
   const compiles: (LoopCompile & { createdAt: number })[] = [];
   for (const run of ended) {

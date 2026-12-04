@@ -95,6 +95,35 @@ test("each pinned endpoint is one host tool of its own; a call books under its o
   assert.deepEqual(sent().map((call) => call.path), ["/v1/run"], "sent once");
 });
 
+test("a monid allowance pays a pinned endpoint's calls: each is held and booked on monid's allowance, charged by monid; once it is spent the next is refused unsent naming monid, never paid by anthropic's allowance", async (t) => {
+  const sent = callLog(t);
+  const { spec } = await specFor(t, { body: { tools: [MATCH] }, monidPin: { [MATCH]: PIN[MATCH] }, keys: { MONID_API_KEY: KEY }, env: env() });
+  const [match] = spec.mcp.tools;
+  const call = (paid, id) => bookedIn({ call: id, paid }, () => match.call(ARGS, { callId: id, signal: new AbortController().signal, attempt: 0 }));
+  // A $1.03 cap that is all allowances: monid's $0.03 and anthropic's $1, no pool. A $0.026 call fits monid's alone.
+  const paid = await toolLedger(1.03, { allowances: [{ provider: "monid", usd: 0.03 }, { provider: "anthropic", usd: 1 }] });
+  const first = await call(paid, "c1");
+  assert.equal(first.isError, undefined, first.text);
+  const booked = paidBookings(await paid.records()).filter((row) => row.call === "c1");
+  assert.deepEqual(booked.map((row) => [row.kind, row.tool, row.charged_by, row.heldUsd ?? row.usd]), [["agentrun.tool_started", MATCH, "monid", 0.026], ["agentrun.tool_cost", MATCH, "monid", 0.026]], JSON.stringify(booked));
+  // $0.004 of monid's allowance left and no pool: refused before it is sent, anthropic's $1 untouched.
+  const second = await call(paid, "c2");
+  assert.equal(second.isError, true);
+  assert.match(second.text, /monid's allowance and the run's remaining budget can't cover this request: monid's allowance has \$0(\.00)? left/, second.text);
+  assert.deepEqual(sent().map((call) => call.path), ["/v1/run"], "the second never sent");
+});
+
+test("with no monid allowance, a pinned endpoint's call draws only the run's pool: a cap that is all anthropic's allowance refuses it unsent, saying monid has no allowance", async (t) => {
+  const sent = callLog(t);
+  const { spec } = await specFor(t, { body: { tools: [MATCH] }, monidPin: { [MATCH]: PIN[MATCH] }, keys: { MONID_API_KEY: KEY }, env: env() });
+  const [match] = spec.mcp.tools;
+  const paid = await toolLedger(1, { allowances: [{ provider: "anthropic", usd: 1 }] });
+  const answer = await bookedIn({ call: "c1", paid }, () => match.call(ARGS, { callId: "c1", signal: new AbortController().signal, attempt: 0 }));
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /Not sent: monid has no allowance, and the run's remaining budget can't cover this request: it has \$0 left/, answer.text);
+  assert.deepEqual(sent(), [], "never sent");
+});
+
 test("a pinned endpoint's call that does not fit the cap is refused unsent, in the cap's words naming it", async (t) => {
   const sent = callLog(t);
   const { spec } = await specFor(t, { body: { tools: [MATCH] }, monidPin: { [MATCH]: PIN[MATCH] }, keys: { MONID_API_KEY: KEY }, env: env() });
@@ -458,6 +487,26 @@ test("a monid charge at its call's hold is booked and the run goes on, as before
 test("a pinned endpoint's call over the run's cap parks the run on its cap, the call unsent", async (t) => {
   const sent = callLog(t);
   const run = await monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN[MATCH] }, toolSettings: { [MATCH]: { permission: "allow" } }, launch: { max_cost_usd: 0.01 }, script: [{ call: "monid__apollo__people__match", args: ARGS }, { say: "done" }] });
+  assert.equal(run.row.state, "parked", JSON.stringify(run.row));
+  assert.deepEqual(sent(), [], "never sent");
+});
+
+test("a run launched with a monid allowance pays its pinned endpoint's calls from it: the first call is sent and booked charged by monid, the second, past monid's allowance with no pool, parks the run unsent", async (t) => {
+  const sent = callLog(t);
+  const call = { call: "monid__apollo__people__match", args: ARGS };
+  // A $1.03 cap that is all allowances: monid's $0.03 and anthropic's $1, no pool. One $0.026 call fits monid's alone.
+  const limits = { time_usd: 0, other_usd: 0, allowances: [{ provider: "monid", usd: 0.03 }, { provider: "anthropic", usd: 1 }] };
+  const run = await monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN[MATCH] }, toolSettings: { [MATCH]: { permission: "allow" } }, launch: { max_cost_usd: 1.03, limits }, script: [call, call, { say: "done" }] });
+  assert.equal(run.row.state, "parked", JSON.stringify(run.row));
+  assert.deepEqual(sent().map((one) => one.path), ["/v1/run"], "the first sent, the second never");
+  const costs = paidBookings(run.records.entries).filter((row) => row.kind === "agentrun.tool_cost" && row.tool === MATCH).map((row) => [row.charged_by, row.usd]);
+  assert.deepEqual(costs, [["monid", 0.026]], JSON.stringify(costs));
+});
+
+test("a run launched with no monid allowance and no pool parks on its first pinned endpoint's call, unsent: monid's calls never draw another provider's allowance", async (t) => {
+  const sent = callLog(t);
+  const limits = { time_usd: 0, other_usd: 0, allowances: [{ provider: "anthropic", usd: 1 }] };
+  const run = await monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN[MATCH] }, toolSettings: { [MATCH]: { permission: "allow" } }, launch: { max_cost_usd: 1, limits }, script: [{ call: "monid__apollo__people__match", args: ARGS }, { say: "done" }] });
   assert.equal(run.row.state, "parked", JSON.stringify(run.row));
   assert.deepEqual(sent(), [], "never sent");
 });

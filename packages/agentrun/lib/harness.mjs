@@ -1,6 +1,6 @@
-// `agentrun harness install goose|cursor|antigravity` and `agentrun harness install --recipe FILE`: the harness its owner
-// installs, never a run (Goose; Cursor, on the owner's own Cursor API key; Google Antigravity, by the recipe AgentRun
-// ships; or an ACP agent a recipe file names: HARNESS.md#a-recipe). The server installed with this command does it (agentrun-serve install-harness), as it runs
+// `agentrun harness install goose|cursor|agy|antigravity` and `agentrun harness install --recipe FILE`: the harness its owner
+// installs, never a run (Goose; Cursor, on the owner's own Cursor API key; agy, Antigravity's CLI on the server's model
+// gateway; Google Antigravity, by the recipe AgentRun ships; or an ACP agent a recipe file names: HARNESS.md#a-recipe). The server installed with this command does it (agentrun-serve install-harness), as it runs
 // validate-template: the pinned archive downloaded, its sha256 checked, unpacked into DATA/harnesses/<id>, the binary's
 // sha256 checked (for Cursor, every file's too; for a recipe that pins none, the first one recorded), then put in place
 // read-only. DATA is this command's (~/.agentrun unless --data names one), the store `npx @parcha/agentrun` starts the
@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 /** The harnesses this command installs by name: antigravity by the recipe AgentRun ships (the ACP package's). */
-const INSTALLABLE = ["goose", "cursor", "antigravity"];
+const INSTALLABLE = ["goose", "cursor", "agy", "antigravity"];
 
 /** A variable named like a credential (a KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL(S) segment). */
 const KEY_NAMED = /(?:^|_)(?:KEY|TOKEN|TOKENS|SECRET|PASSWORD|CREDENTIALS?)(?:_|$)/i;
@@ -37,7 +37,7 @@ export const HARNESS_INSTALL = {
   command: ["harness", "install"],
   pathParams: ["harness"],
   argsOptional: true,
-  summary: "Install a harness AgentRun runs only once its owner installs it (goose, cursor, antigravity, or a recipe file's), then restart AgentRun",
+  summary: "Install a harness AgentRun runs only once its owner installs it (goose, cursor, agy, antigravity, or a recipe file's), then restart AgentRun",
   help: [
     ["HARNESS", `the harness: ${INSTALLABLE.join(", ")}. Its pinned release is downloaded and checked by sha256 into DATA/harnesses/HARNESS; run again, it downloads nothing`],
     ["--recipe FILE", "in place of HARNESS: a recipe file (HARNESS.md#a-recipe), checked against its five rules before anything is downloaded; a recipe AgentRun ships by its name (antigravity), unless a file of that name is here (./NAME names it)"],

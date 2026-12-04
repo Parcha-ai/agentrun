@@ -36,8 +36,11 @@ const value = (v: string | number) => {
 };
 
 /** One log line. */
-export const logLine = (event: string, fields: Record<string, string | number> = {}): string =>
-  [`at=${new Date().toISOString()}`, `event=${event}`, ...Object.entries(fields).map(([k, v]) => `${k}=${value(v)}`)].join(" ");
+export const logLine = (event: string, fields: Record<string, string | number> = {}): string => logLineAt(new Date(), event, fields);
+
+/** One log line whose `at` is `at`, not now: a line said after the moment it is about (step-marks.ts stepLine). */
+export const logLineAt = (at: Date, event: string, fields: Record<string, string | number> = {}): string =>
+  [`at=${at.toISOString()}`, `event=${event}`, ...Object.entries(fields).map(([k, v]) => `${k}=${value(v)}`)].join(" ");
 
 /** The warn line of a paid request whose answer billed more input than the bound its hold was priced on (the kernel's
  *  HoldShort), the cap's tripwire for a hold that was too small: `cap_hold_short` with the run, the request's session and

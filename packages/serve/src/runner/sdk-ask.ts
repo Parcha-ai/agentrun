@@ -20,7 +20,10 @@ import { anthropicModelId, openRouterOnly, providerFor } from "../provider.js";
 import { capModelOf } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import type { RouteCost } from "./model-route.js";
+import { type Redact, requestCut } from "./redact.js";
 import { journalSessions } from "./sessions.js";
+import type { RunTrace } from "../otel/tracer.js";
+import { chatTraced } from "./loop-trace.js";
 
 /** How long the ask waits, once it answered, for the proxy to book its request: the proxy books a request after its
  *  client has the whole answer, so the spend is read once it is booked. One booked later than this reads unknown. */
@@ -78,8 +81,9 @@ function unclosed<T extends object>(journal: T): T {
 
 type Answer = { content: { type: string; text?: string }[]; stopReason?: string; errorMessage?: string };
 
-/** One booked ask on `route`, held to the run's `cap`: its text, and what it spent (null: unknown). */
-export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: string; maxTokens: number }, signal: AbortSignal, run: { journal(): Journal; flush(): Promise<void> }) => Promise<{ text: string; usd: number | null }> {
+/** One booked ask on `route`, held to the run's `cap`: its text, and what it spent (null: unknown). Its request is cut
+ *  of every secret the run's redactor (`run.redact`) holds before it leaves (requestCut). */
+export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: string; maxTokens: number }, signal: AbortSignal, run: { journal(): Journal; flush(): Promise<void>; redact?: Redact; trace?: RunTrace }) => Promise<{ text: string; usd: number | null }> {
   const { model } = route;
   const capModel = capModelOf(route);
   return async (request, signal, run) => {
@@ -101,6 +105,7 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
       const booking = await modelPortFor(writer, {
         key: SDK_ASK_SESSION,
         label: "learning",
+        ...(run.redact ? { cutRequest: requestCut(run.redact) } : {}),
         // Its whole output bound is the least it is sent with: refused, never cut.
         beforeRequest: async (asked) => {
           const answer = await held.before(asked.outputTokensAsked === undefined ? asked : { ...asked, outputTokensLeast: asked.outputTokensAsked });
@@ -119,7 +124,8 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
       const bookedOnce = new Promise<true>((resolve) => (booked = () => resolve(true)));
       const proxy = await startModelProxy({
         policy: await policyFor(route.provider, model, []),
-        hooks: booking.models,
+        // Its request a chat span of the claim's trace (`run.trace`), named by the ask's model.
+        hooks: run.trace ? chatTraced(booking.models, () => run.trace, () => ({ trace: { model }, ...(run.redact ? { redact: run.redact } : {}) })) : booking.models,
         model,
         origin: route.provider.origin,
         credential: async () => (await route.provider.credential()) ?? "",

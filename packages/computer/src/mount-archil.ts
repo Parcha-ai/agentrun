@@ -322,6 +322,10 @@ export function archilSync(client: ComputerClient): () => Promise<Result<void>> 
 	};
 }
 
+/** What asked a sync of syncingClient's: the first call that asked it (`why`, its computerd method), and how many calls
+ *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it). */
+export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
+
 /** The computerd calls that may change the folder: each syncs before it answers. */
 const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "exec.run", "process.start", "process.write", "process.signal", "process.wait"]);
 
@@ -335,35 +339,37 @@ const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remo
  * failed still syncs, and answers its own error (one the client timed out with no answer from the daemon does so at
  * once, not waiting for the sync, which rides the same transport; a timeout the daemon answered waits). A caller whose signal fires stops waiting, answered "aborted" in words
  * (or its own error), while the shared sync goes on for every other caller. A tar.push.begin answered with such an error
- * instead of its id first ends the push it began, so no push slot is held by a push its caller cannot name.
+ * instead of its id first ends the push it began, so no push slot is held by a push its caller cannot name. Each sync is
+ * told what asked it (SyncAsked), for its step mark alone.
  */
-export function syncingClient(client: ComputerClient, once: () => Promise<Result<void>>): ComputerClient {
+export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
 	// run to its follower happens in one step, inside the run's own settling, so no call can land between them.
 	let running: Promise<Result<void>> | undefined;
-	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void } | undefined;
-	const start = (): Promise<Result<void>> => {
-		const now = once()
+	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void; why: DaemonMethod; calls: number } | undefined;
+	const start = (asked: SyncAsked): Promise<Result<void>> => {
+		const now = once(asked)
 			.catch((error: unknown) => fail("refused", `the run's folder's sync could not be asked: ${error instanceof Error ? error.message : String(error)}`))
 			.then((result) => {
 				const next = follower;
 				follower = undefined;
-				running = next === undefined ? undefined : start();
+				running = next === undefined ? undefined : start({ why: next.why, calls: next.calls });
 				if (next !== undefined && running !== undefined) next.resolve(running);
 				return result;
 			});
 		running = now;
 		return now;
 	};
-	const sync = (): Promise<Result<void>> => {
-		if (running === undefined) return start();
+	const sync = (why: DaemonMethod): Promise<Result<void>> => {
+		if (running === undefined) return start({ why, calls: 1 });
 		if (follower === undefined) {
 			let resolve: (run: Promise<Result<void>>) => void = () => {};
 			const promise = new Promise<Result<void>>((settle) => {
 				resolve = settle;
 			});
-			follower = { promise, resolve };
+			follower = { promise, resolve, why, calls: 0 };
 		}
+		follower.calls += 1;
 		return follower.promise;
 	};
 	return {
@@ -375,7 +381,7 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
 			const pushEnded = method === "tar.push.write" && !result.ok;
 			if (!MUTATING.has(method) && !ended && !pushEnded) return result;
 			// The sync is shared and goes on whatever this caller does; a caller whose signal fires stops waiting for it.
-			const shared = sync();
+			const shared = sync(method);
 			const signal = options?.signal;
 			// A push begun whose caller gets an error instead of its id could never be ended, and would hold one of the
 			// connection's push slots for good: it is ended here, by its id, on the client beneath (no sync of its own), with

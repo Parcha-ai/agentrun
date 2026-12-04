@@ -9,6 +9,8 @@ import { isDeepStrictEqual } from "node:util";
 import { decisionRows } from "../dist/decision-rows.js";
 import { agentHomeFolder } from "../dist/workspace/index.js";
 import { ROUTES } from "../dist/server.js";
+import { CONSOLE_MOVED, PRE_ROUTES, preRouteOf, UNPUBLISHED } from "../dist/pre-routes.js";
+import { MCP_PATH } from "../dist/mcp.js";
 import { DEFINITION_FIELDS } from "../dist/validate.js";
 import { AGENT_FIELDS_SENT, CAPABILITIES_SENT, DEFINITION_INPUT_OPTIONAL, DEFINITION_OPTIONAL, MCP_PREVIEW_SCOPE, NOT_SERVED, REQUEST_EXAMPLES, RUN_FIELDS_SENT, SIGN_IN_FIELDS_SENT, UNSUPPORTED } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
@@ -108,6 +110,33 @@ test("every route the server serves is in the document, and every operation in i
   assert.match(said, /not_served are left out of this document, and answer 501 unsupported_here naming their capability/);
   assert.doesNotMatch(said, /404/, "no operation of this document is said to answer 404 for being unserved");
   for (const id of ["exportHome", "importHome", "killRun"]) assert.ok(!ops.some(({ op }) => op.operationId === id), `${id} is not in the document`);
+});
+
+// The addresses the listener answers before its route table (pre-routes.ts): each path an operation of the document, or
+// unpublished with its reason, never both; the table takes each of its own paths, and no other operation's but the two
+// that are both (the MCP endpoint, and the owner's session read under the owner's sign-in routes).
+test("every address answered before the route table is an operation of the served document, or in UNPUBLISHED with why; the table takes its own paths and no other operation's", async (t) => {
+  const { doc } = await served(t);
+  const shape = (path) => path.replace(/\{[^}]+\}/g, "{}");
+  const documented = new Set(Object.keys(doc.paths).map((path) => shape(`/v2${path}`)));
+  const paths = PRE_ROUTES.flatMap(({ name, paths }) => paths.map((path) => ({ name, path })));
+  assert.equal(new Set(paths.map(({ path }) => path)).size, paths.length, "each path is one pre-route's");
+  for (const { name, path } of paths) {
+    const inDocument = documented.has(shape(path));
+    const reason = UNPUBLISHED[path];
+    assert.ok(inDocument !== (reason !== undefined), `${name} ${path}: ${inDocument ? "in the document and in UNPUBLISHED" : "neither in the document nor in UNPUBLISHED"}`);
+    if (reason !== undefined) assert.ok(reason.length > 20, `${path}: UNPUBLISHED says why`);
+    const example = path.replace(/\{\.\.\.[^}]+\}/g, "a/b").replace(/\{[^}]+\}/g, "x-1");
+    assert.equal(preRouteOf(example), name, `${example} goes to ${name}`);
+  }
+  for (const path of Object.keys(UNPUBLISHED)) assert.ok(paths.some((entry) => entry.path === path), `UNPUBLISHED ${path} is a pre-route's path`);
+  assert.ok(paths.some(({ name, path }) => name === "mcp" && path === MCP_PATH), "the MCP endpoint's path");
+  for (const path of CONSOLE_MOVED) assert.equal(preRouteOf(path), "page", `${path} is the console's`);
+  const taken = Object.keys(doc.paths).flatMap((path) => {
+    const pre = preRouteOf(`/v2${sample(path)}`);
+    return pre === undefined ? [] : [`${path} ${pre}`];
+  });
+  assert.deepEqual(taken.sort(), ["/auth/session owner", "/mcp mcp"], "no other operation is answered before the route table");
 });
 
 test("the contract's operations are as vendored; this server's own are added and marked x-agentrun-serve", async (t) => {
@@ -597,7 +626,7 @@ test("learning is this server's own addition, learning/1: the definition's switc
   assert.equal(schemas.DefinitionInput.properties.learning.default, false, "off unless an agent says so");
   const caps = (await api("GET", "/capabilities")).body;
   assert.equal(caps.features.learning, "on", "the server's switch is on by default");
-  assert.deepEqual(caps.learning, { pending: true, approve: false, approve_needs: "password" }, "a draft that calls an unpriced tool waits; approving needs the owner's password session");
+  assert.deepEqual(caps.learning, { pending: true, approve: false, approve_needs: "password", kept: true, judged_by: null }, "a draft that calls an unpriced tool waits; approving needs the owner's password session");
   assert.deepEqual(caps.features.usage.meters, ["tokens", "tools", "browser_time", "learning"]);
   assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, caps), []);
   // A run with nothing to keep (no correction, its compile not due), one whose learning cannot be read (a row of it is

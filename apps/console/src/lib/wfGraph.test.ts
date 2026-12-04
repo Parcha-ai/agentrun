@@ -2,9 +2,9 @@ import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchRunAt } from "@/demo/dwf/runs";
 import { kybWorkflow } from "@/demo/dwf/workflows";
-import { runMarks } from "./runGraph";
-import { drawWorkflowGraph, hitOf } from "./wfGraph";
-import { nodeMeta } from "./workflowDoc";
+import { runMarks } from "@/workflow-ui/lib/runGraph";
+import { drawWorkflowGraph, hitOf } from "@/workflow-ui/lib/wfGraph";
+import { nodeMeta } from "@/workflow-ui/lib/workflowDoc";
 
 const svg = () => document.createElementNS("http://www.w3.org/2000/svg", "svg") as SVGSVGElement;
 
@@ -76,7 +76,7 @@ describe("drawWorkflowGraph", () => {
 // (runMarks reads the run's nodes[path].model and .tier); a call node does not.
 describe("drawWorkflowGraph, a run's model nodes and their models", () => {
   it("a model node's card reads its kind, tier and model; one of no tier its kind and model; a call node as before", async () => {
-    const { runMarks } = await import("./runGraph");
+    const { runMarks } = await import("@/workflow-ui/lib/runGraph");
     const flow = { v: 2, name: "t", root: { node: "chain", steps: [
       { node: "extract", label: "quick look", tier: "fast", instructions: "Look.", out: "Out", as: "a" },
       { node: "extract", label: "final answer", instructions: "Answer.", out: "Out", as: "b" },
@@ -118,7 +118,7 @@ describe("drawWorkflowGraph, a decision's hover", () => {
 // The count a page prints beside a graph is the boxes the drawing shows: on a workflow with a fan, frames and nesting too.
 describe("drawnNodeCount", () => {
   it("counts the boxes the drawing shows, not the root chain the steps sit on", async () => {
-    const { drawnNodeCount, nodesWord } = await import("./wfGraph");
+    const { drawnNodeCount, nodesWord } = await import("@/workflow-ui/lib/wfGraph");
     const g = workflowGraph(kybWorkflow);
     const s = svg();
     drawWorkflowGraph(s, g);

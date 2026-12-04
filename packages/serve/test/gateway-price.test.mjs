@@ -136,7 +136,7 @@ test("max_cost_usd applies to a gateway model the catalog prices: its response p
   assert.equal((await api("POST", "/agents", agent("unpriced", { model: "agent-model/not-a-catalog-model" }))).status, 201);
   const refused = await api("POST", "/agents/unpriced/runs", { input: { content: "What is six times seven?" }, max_cost_usd: 1 });
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.match(JSON.stringify(refused.body), /The model agent-model\/not-a-catalog-model has no price here, so a run's spend cap cannot be kept on it/);
+  assert.match(JSON.stringify(refused.body), /The model not-a-catalog-model has no price here, so a run's spend cap cannot be kept on it/, "named as the gateway is asked for it, as under bare ids");
   assert.equal(endpoint.models.length, asked, "the gateway was asked nothing for it");
   // With no cap the same model runs, and its answer has no price: the run's cost is unknown, never $0.
   const free = await run("free", "agent-model/not-a-catalog-model", {});
@@ -217,6 +217,47 @@ test("a plan's $0 listing never prices a metered model (a stub catalog): the bar
   // A paid entry for the bare id beside the plan's $0: that paid entry prices it.
   const paidToo = new Map([...STUB, ["deepseek-v4-flash", [{ provider: "qwen-token-plan", cost: ZERO }, { provider: "deepseek", cost: METERED }]]]);
   assert.deepEqual(catalogPrice(paidToo, "deepseek-v4-flash", undefined), METERED);
+});
+
+// A gateway id with a namespace, on the gateway's route prefix (agent-model/fireworks/kimi-k3): the prefix names no vendor,
+// so the id is priced as its vendor's model, as the bare id (agent-model/kimi-k3) is. Unpriced, a capped run on it was
+// refused ("has no price here, so a run's spend cap cannot be kept on it") while the bare id ran.
+test("a namespaced gateway id on the route prefix (agent-model/fireworks/kimi-k3) is priced as its vendor's model, as the bare id is", async () => {
+  const { catalogPrice, unpricedModels, MODEL_PROVIDER } = modelModule;
+  // Two providers list kimi-k3: the namespaced id takes its vendor's (fireworks, the lower price), the bare id the
+  // highest, as an id that names no vendor always has. A fix that dropped the vendor would price both the same.
+  const stub = new Map([["kimi-k3", [{ provider: "moonshotai", cost: METERED_HIGH }, { provider: "fireworks", cost: METERED }]]]);
+  for (const id of ["agent-model/fireworks/kimi-k3", "fireworks/kimi-k3"]) assert.deepEqual(catalogPrice(stub, id, MODEL_PROVIDER), METERED, `${id}: its vendor's price`);
+  for (const id of ["agent-model/kimi-k3", "kimi-k3"]) assert.deepEqual(catalogPrice(stub, id, MODEL_PROVIDER), METERED_HIGH, `${id}: the highest, as before`);
+  assert.deepEqual(catalogPrice(stub, "agent-model/cerebras/kimi-k3", MODEL_PROVIDER), METERED_HIGH, "a vendor with no entry of its own: the highest");
+  assert.equal(catalogPrice(stub, "agent-model/fireworks/not-listed", MODEL_PROVIDER), undefined, "an id the catalog does not list stays unpriced");
+  // Through a gateway, on each harness that sends the run there (claude-agent's Messages where ANTHROPIC_BASE_URL names it).
+  const env = { ...GATEWAY, AGENT_MODEL: "gpt-6-luna", AGENT_MODEL_API_KEY: "test", ANTHROPIC_BASE_URL: GATEWAY.AGENT_MODEL_BASE_URL, ANTHROPIC_API_KEY: "test" };
+  for (const harness of ["claude-agent", "pi"]) {
+    for (const ref of ["agent-model/fireworks/kimi-k3", "agent-model/cerebras/qwen-3.8-27b", "agent-model/kimi-k3"]) {
+      assert.deepEqual(await unpricedModels(env, ref, ["default"], harness), [], `${harness} on ${ref}: priced`);
+    }
+    assert.deepEqual(await unpricedModels(env, "agent-model/fireworks/not-a-catalog-model", ["default"], harness), ["fireworks/not-a-catalog-model"], `${harness}: an unlisted id stays unpriced, named as the gateway is asked for it`);
+  }
+});
+
+test("a run pinned to a namespaced gateway id (agent-model/fireworks/kimi-k3) is priced as the ref that chose it was", async () => {
+  const { catalogPrice, MODEL_PROVIDER } = modelModule;
+  // A claimed run's model is its pin, which carries no named provider (pinnedChoice when no ref chooses it back, as
+  // claude-agent's wire model is resolved: wireModels). Its prefix is the gateway's route, not a vendor: priced as named.
+  const stub = new Map([["kimi-k3", [{ provider: "moonshotai", cost: METERED_HIGH }, { provider: "fireworks", cost: METERED }]]]);
+  assert.deepEqual(catalogPrice(stub, "agent-model/fireworks/kimi-k3", undefined), METERED, "its vendor's price, as with the prefix named");
+  assert.deepEqual(catalogPrice(stub, "agent-model/kimi-k3", undefined), METERED_HIGH, "a bare id: the highest, as before");
+  assert.equal(catalogPrice(stub, "agent-model/fireworks/not-listed", undefined), undefined, "an unlisted id stays unpriced");
+  const env = { ...GATEWAY, AGENT_MODEL: "gpt-6-luna", AGENT_MODEL_API_KEY: "test", ANTHROPIC_BASE_URL: GATEWAY.AGENT_MODEL_BASE_URL, ANTHROPIC_API_KEY: "test" };
+  for (const harness of ["claude-agent", "pi"]) {
+    for (const modelId of ["agent-model/fireworks/kimi-k3", "agent-model/cerebras/qwen-3.8-27b", "fireworks/kimi-k3", "agent-model/kimi-k3"]) {
+      const { unpriced } = await runModels(env, { pinned: { provider: MODEL_PROVIDER, modelId } }, ["default"], harness);
+      assert.deepEqual([...unpriced], [], `${harness} pinned to ${modelId}: priced, as its ref is`);
+    }
+    const unlisted = "agent-model/fireworks/not-a-catalog-model";
+    assert.deepEqual([...(await runModels(env, { pinned: { provider: MODEL_PROVIDER, modelId: unlisted } }, ["default"], harness)).unpriced], [unlisted], `${harness}: an unlisted pin stays unpriced`);
+  }
 });
 
 test("pi-ai's own catalog, read through a gateway: deepseek-v4-flash is never priced $0, and an id it lists only at $0 has no price", async () => {

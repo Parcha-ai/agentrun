@@ -2,6 +2,11 @@
 // measured bytes, what its provider adds, what its hosted tools read) is priced uncached, every token at the dearer of the
 // input and cache-write prices, so a cache miss costs no more than it was held at; its output at what it is sent with,
 // its thinking budget included. No request can pass the cap.
+// On a run whose host prices "expected" (BeforeRequestOptions.capPricing), a request's input its provider is expected to
+// read from its cache (ModelCapRequest.cachedInputTokens) is priced at the cache-read rate instead, and only the rest
+// at the dearer of the two. A step then fits what its cache makes it cost, never what it would cost with none. The price
+// is an expectation: a miss can cost more than it was held at, and a booked spend can pass the cap by what the steps in
+// flight at the cap missed. A host that prices so bills no more than the cap and absorbs the difference.
 import { providerInputOverhead } from "../../host/overhead.js";
 import type { ModelCapRequest, ModelPrice, PriceRates } from "./types.js";
 
@@ -18,8 +23,9 @@ export const CAP_TOLERANCE = 1e-9;
 /** The APIs whose thinking takes a token budget added to the request's own output limit. */
 const BUDGET_APIS: ReadonlySet<string> = new Set(["anthropic-messages", "bedrock-converse-stream"]);
 
-/** A price as a function of its input tokens (all uncached) and its output tokens, in USD. */
-export type Pricing = (inputTokens: number, output: number) => number;
+/** A price as a function of its input tokens, its output tokens and, of its input, the tokens read from the cache
+ *  (none: all uncached), in USD. */
+export type Pricing = (inputTokens: number, output: number, cachedTokens?: number) => number;
 
 /** The rates of `price` for a request of `inputTokens` in all (fresh and cached): its tier with the highest threshold
  *  that input is above, else its base rates. pi-ai's calculateCost picks them so, on the same table (the catalog's), and
@@ -39,19 +45,32 @@ export function ratesFor(price: ModelPrice, inputTokens: number): PriceRates {
 /** `price` as the cap prices with it: every input token uncached, at the dearer of the input and cache-write rates (a
  *  cache read is cheaper and a cache write is the dearest an input token bills at), and its output at the output rate,
  *  each at the rates of the tier its whole input passes (ratesFor). A hold the cap prices is so never under what the
- *  provider bills for the same tokens, whatever the cache did. */
+ *  provider bills for the same tokens, whatever the cache did. `cachedTokens` of the input (from 0 to all of it): at the
+ *  cache-read rate (the input rate when the price has none), never dearer than uncached; the tier is still read from the
+ *  whole input, as pi-ai's calculateCost reads it. With none, the worst case to the bit. */
 export function pricingOf(price: ModelPrice): Pricing {
-  return (inputTokens, output) => {
+  return (inputTokens, output, cachedTokens = 0) => {
     const rates = ratesFor(price, inputTokens);
     const fresh = Math.max(rates.input, rates.cacheWrite ?? rates.input);
-    return (inputTokens * fresh + output * rates.output) / 1e6;
+    const cached = Math.min(Math.max(0, cachedTokens), inputTokens);
+    if (!(cached > 0)) return (inputTokens * fresh + output * rates.output) / 1e6;
+    const read = Math.min(rates.cacheRead ?? rates.input, fresh);
+    return ((inputTokens - cached) * fresh + cached * read + output * rates.output) / 1e6;
   };
 }
 
 /** A request of `bound` input tokens at its worst case: what it costs at `output` tokens, its hosted tools' most fee
- *  included. It is held at this, so it is booked at no more, answered, missed or cut. */
-export function requestPrice(pricing: Pricing, bound: number, feeUsd = 0): (output: number) => number {
-  return (output) => pricing(bound, output) + feeUsd;
+ *  included. It is held at this, so it is booked at no more, answered, missed or cut. With `cachedTokens` of it expected
+ *  read from the cache (a run that prices "expected"): those at the cache-read rate, so a miss can cost more. */
+export function requestPrice(pricing: Pricing, bound: number, feeUsd = 0, cachedTokens = 0): (output: number) => number {
+  return (output) => pricing(bound, output, cachedTokens) + feeUsd;
+}
+
+/** Of a request's input bound `bound`, the tokens its cap prices as read from the cache: its `cachedInputTokens` when it
+ *  is a count above 0, never more than the bound; else 0. */
+export function cachedOf(request: ModelCapRequest, bound: number): number {
+  const cached = request.cachedInputTokens;
+  return typeof cached === "number" && Number.isFinite(cached) && cached > 0 ? Math.min(cached, bound) : 0;
 }
 
 /** A request's whole input bound: its measured bytes, what its provider adds for what it carries, and what its hosted tools

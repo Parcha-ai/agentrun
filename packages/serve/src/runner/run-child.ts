@@ -18,7 +18,17 @@ import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
+import { askBudgetsVia } from "../fetch-budget.js";
 import type { JournalReads, Store } from "../store/store.js";
+import { stepLine } from "../step-marks.js";
+import { startSecretlint } from "../secret-cut.js";
+
+/** When this module's body began, after every import (secrets.js's too), on the process's own clock from its start
+ *  (performance.timeOrigin): its `child.import` step, said at the claim's start, once the run's id is known. */
+const importedMs = performance.now();
+// The key scan a checkpoint runs (secret-cut.ts secretsIn) loads secretlint apart: started now, once the imports are done,
+// and not waited for, so it loads while the claim starts; the first checkpoint waits for it, and refuses if it failed.
+startSecretlint();
 
 /** How often the run's process reads its loop's held state (LoopDeps.live) and posts it to its runner when it moved: the
  *  runner's live ticker reads the newest it was posted. */
@@ -39,6 +49,9 @@ const channel = new Channel(socket, {
 // A keyless hold the run meets is the server's (web-holds.ts): handed to the runner, whose server keeps it. An end JSON
 // cannot carry (none named) goes as null.
 reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Number.isFinite(hold.until) ? hold.until : null }]));
+// web_fetch's budget of new pages from one host is the runner's to keep (fetch-budget.ts): it counts this run and its
+// workspace, which it reads itself, and answers whether the read may go.
+askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
 
 /** A journal's reads for run `runId`, each `call(read, args)` to the runner with the arguments the caller gave but its
  *  context (the runner reads with its own: run-child-host.ts readOf). */
@@ -102,6 +115,9 @@ channel.expose("loop", async (method, args) => {
       const store = channel.remote<Store>("store", { where: init.where, readJournal });
       const journal = remoteJournal(init.claim);
       const deps = childDeps(init, store, journal, held, channel);
+      // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
+      const importedAt = Math.round(performance.timeOrigin + importedMs);
+      deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
       let read: (() => HeldState | undefined) | undefined;
       const loopDeps: LoopDeps = {
         journal: () => journal,
