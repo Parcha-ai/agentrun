@@ -13,7 +13,7 @@
 // What crosses is the agent CLI's own protocol (Codex's app-server JSON-RPC, pi's RPC), unread: the server checks who dials and
 // where to, nothing else. The socket ends with the run (watched like a live viewer's) or the session's stop.
 import type { IncomingMessage } from "node:http";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dialHost, isLiveHost, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
@@ -94,14 +94,18 @@ const refuse = (socket: Duplex, status: string): void => {
 /** The person's WebSocket handshake, checked by the caller (the owner's bearer), re-sent to the session with its own token
  *  in place of the bearer and no Origin, then piped both ways unread. A session on a runner on another host is dialled
  *  only when `reach` counts that host among this server's runners' (live-reach.ts dialHost); else 404. `onPiping`: once
- *  the session's bytes may be on the socket, so a later failure only ends it. */
-export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, reach: LiveReach | undefined, onPiping?: () => void): void {
+ *  the session's bytes may be on the socket, so a later failure only ends it. Both sockets go with Nagle off: what crosses
+ *  is a person's keystrokes and a terminal's frames, each small, and one held back for the last one's ACK is a
+ *  round trip of lag on every keystroke typed fast. `dial`: the session's socket (tests).
+ */
+export function proxyAgentAttach(req: IncomingMessage, socket: Duplex, head: Buffer, handover: AttachHandover, reach: LiveReach | undefined, onPiping?: () => void, dial: (options: { host: string; port: number; noDelay: boolean }) => Socket = (options) => connect(options)): void {
   const key = String(req.headers["sec-websocket-key"] ?? "");
   const version = String(req.headers["sec-websocket-version"] ?? "");
   if (!/^[A-Za-z0-9+/]{22}==$/.test(key) || version !== "13") return refuse(socket, "400 Bad Request");
   const host = dialHost(handover.host, reach);
   if (host === undefined) return refuse(socket, "404 Not Found");
-  const upstream = connect({ host, port: handover.port });
+  (socket as Partial<Socket>).setNoDelay?.(true);
+  const upstream = dial({ host, port: handover.port, noDelay: true });
   let piping = false;
   upstream.once("connect", () => {
     const protocol = req.headers["sec-websocket-protocol"];
