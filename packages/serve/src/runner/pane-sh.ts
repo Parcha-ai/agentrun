@@ -86,4 +86,6 @@ async function main(): Promise<void> {
   process.stdout.write("", () => process.exit(code));
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) void main();
+// import.meta.main, not argv[1] against this module's URL: through a symlinked path those differ, and the command would
+// exit 0 having run nothing. Serve requires a Node that sets it (>=24.22.3).
+if (import.meta.main) void main();
