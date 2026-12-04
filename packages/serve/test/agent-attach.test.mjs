@@ -369,10 +369,10 @@ test("the session's front runs a person's !command in the box, shows it as Codex
 
 test("a person's interrupt of their own !command stops it in the box: the front answers it, app-server never sees it, and the turn ends interrupted; an interrupt of a model turn goes to app-server", { timeout: 30_000 }, async (t) => {
   const sessionToken = token();
-  const app = await standInAppServer(t, sessionToken);
+  const app = await standInAppServer(t);
   const signals = [];
   const front = await startCodexFront({
-    upstream: app.port, bind: "127.0.0.1", cwd: "/workspace",
+    upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace",
     // A command that runs until its signal stops it, as the computer's exec.run does when its call is cancelled.
     run: (command) => new Promise((resolve, reject) => {
       signals.push(command.signal);
