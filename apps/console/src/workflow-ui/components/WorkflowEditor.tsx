@@ -216,8 +216,10 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const movingWords = moving ? `Moving ${graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.` : "";
 
   return (
-    <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_7fr]">
-      <div className="flex min-h-0 flex-col border-b xl:border-b-0 xl:border-r">
+    // Each column may be narrower than its content: the headers' words do not wrap, and a bare fr track (or a column's
+    // automatic least width) would grow to them and push the page past the view. They are cut short instead.
+    <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_minmax(0,7fr)]">
+      <div className="flex min-h-0 min-w-0 flex-col border-b xl:border-b-0 xl:border-r">
         {/* One row, as high as the graph's header beside it: the check's words give way first, cut short with the whole in
             their title. */}
         <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
@@ -267,7 +269,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           ))}
         </ul>}
       </div>
-      <div className="flex min-h-0 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-col">
         {/* One row, so undo and redo stay on it: the words give way, cut short with the whole in their title. */}
         <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
           <span className="caps shrink-0 text-label font-semibold">Graph</span>

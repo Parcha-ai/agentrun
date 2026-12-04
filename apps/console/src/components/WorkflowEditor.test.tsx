@@ -40,6 +40,16 @@ describe("WorkflowEditor", () => {
     expect(row.className).not.toMatch(/flex-wrap/);
     expect(checked.parentElement!.className).not.toMatch(/flex-wrap/);
   });
+  it("lets the graph's column be narrower than its header's words, so the words give way and nothing runs off the page", async () => {
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, base: wf(["a"]), baseLabel: "revision 1, the saved one" });
+    const grid = box.firstElementChild as HTMLElement;
+    // A bare fr track is at least as wide as its content's min-content; the header's words do not wrap, so they would set it.
+    expect(grid.className).toMatch(/xl:grid-cols-\[minmax\(420px,5fr\)_minmax\(0,7fr\)\]/);
+    for (const column of grid.children) expect((column as HTMLElement).className).toMatch(/\bmin-w-0\b/);
+    const summary = box.querySelector<HTMLElement>("[title^='1 new']")!;
+    expect(summary.className).toMatch(/\bmin-w-0\b/);
+    expect(summary.className).toMatch(/\btruncate\b/);
+  });
   it("names a failed server check, shows the local checks, and asks again on Retry", async () => {
     vi.useFakeTimers();
     const validate = vi.fn(async () => { throw new ClientError(500, "internal", "boom"); });
