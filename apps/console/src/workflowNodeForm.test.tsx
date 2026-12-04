@@ -518,11 +518,34 @@ describe("NodeForm, choices from the server", () => {
     const tool = picker(fieldOf(host, "tool"), "tool")!;
     expect(tool.getAttribute("data-value")).toBe("lookup");
     const options = await optionsOf(tool);
-    expect(options.map((option) => [option.value, option.disabled])).toEqual([["", false], ["web_fetch", false], ["llm", false], ["pdf_pages", true], ["lookup", false]]);
+    expect(options.map((option) => [option.value, option.disabled])).toEqual([["", false], ["web_fetch", false], ["llm", false], ["pdf_pages", true], ["lookup", false], ["*", false]]);
     expect(options.find((option) => option.value === "pdf_pages")!.text).toContain("Needs pdftoppm.");
     await pick(tool, "llm");
     const expected = setField(allKinds, path, "tool", "llm");
     expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
+  it("lets a call node name a tool the server does not list, as the agent editor's Custom model does", async () => {
+    const onDoc = vi.fn<Edit>();
+    const path = "/root/steps/9/branches/0";
+    const host = mount(allKinds, path, { onDoc, options: { capabilities } });
+    expect(fieldOf(host, "tool").querySelector("input")).toBeNull();
+    await pick(picker(fieldOf(host, "tool"), "tool")!, "*");
+    const own = fieldOf(host, "tool").querySelector<HTMLInputElement>("input")!;
+    expect(own.value).toBe("lookup");
+    await type(own, "mcp:crm/find");
+    await enter(own);
+    const expected = setField(allKinds, path, "tool", "mcp:crm/find");
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+    expect(picker(fieldOf(host, "tool"), "tool")!.getAttribute("data-value")).toBe("mcp:crm/find");
+  });
+  it("keeps the plain field where the server offers nothing to choose", () => {
+    const none: NonNullable<NodeFormOptions["capabilities"]> = { tools: [{ name: "read", available: true, calls: false }], workflows: { node_tools: [], decisions: { providers: [] } } };
+    for (const [path, name] of [["/root/steps/4", "provider"], ["/root/steps/1", "tools"], ["/root/steps/9/branches/0", "tool"]] as const) {
+      const host = mount(allKinds, path, { options: { capabilities: none } });
+      expect(fieldOf(host, name).hasAttribute("data-choice"), name).toBe(false);
+      expect(fieldOf(host, name).querySelector("input, textarea"), name).toBeTruthy();
+      drop(host);
+    }
   });
   it("keeps a decision node's model a text field: the server lists no models for a decision provider", () => {
     const host = mount(allKinds, "/root/steps/4", { options: { capabilities } });
@@ -569,6 +592,12 @@ describe("NodeForm, a node's schema among its workflow's", () => {
     const node = mount(child, "/root/steps/10/body");
     expect((await optionsOf(picker(fieldOf(node, "out"), "out")!)).map((option) => option.value)).toEqual(OWN);
   });
+  it("keeps the out a text field in a workflow with no schemas", () => {
+    const bare = { ...allKinds, schemas: {} } as WorkflowDocument;
+    const host = mount(bare, "/root/steps/1");
+    expect(fieldOf(host, "out").hasAttribute("data-choice")).toBe(false);
+    expect(textControl(host, "out").value).toBe("Notes");
+  });
   it("keeps an out that names no schema of the workflow, picked", async () => {
     const doc = setField(allKinds, "/root/steps/1", "out", "Gone").doc;
     const out = picker(fieldOf(mount(doc, "/root/steps/1"), "out"), "out")!;
@@ -613,6 +642,16 @@ describe("NodeForm, a decision node's rule on its answers", () => {
     await leave(gteOf(host, "unsure"));
     expect(errorOf(host, "unsure")).toBe("gte takes a number.");
     expect(onDoc).not.toHaveBeenCalled();
+  });
+  it("writes unsure with a gte typed before its branch is picked", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, ROUTE, { onDoc });
+    await type(gteOf(host, "unsure"), "0.4");
+    await leave(gteOf(host, "unsure"));
+    await pick(picker(fieldOf(host, "unsure"), "unsure branch")!, "deep");
+    const written = setField(allKinds, ROUTE, "unsure", { branch: "deep", gte: 0.4 });
+    expect(onDoc.mock.calls).toEqual([[written.doc, written]]);
+    expect(errorOf(host, "unsure")).toBeNull();
   });
   it("edits a sift's keep as the question it keeps on, among its schema's, and the least answer kept", async () => {
     const onDoc = vi.fn<Edit>();

@@ -26,8 +26,9 @@ export type NodeFormCapabilities = {
 
 /** One choice: the value it writes, its words, what it says under them, and whether it cannot be picked. */
 export type Choice = { value: string; label: string; description?: string; disabled?: boolean };
-/** A field's choices: its value is one of `options`, or with `many` a list of some of them. */
-export type FieldChoices = { many: boolean; options: Choice[] };
+/** A field's choices: its value is one of `options`, or with `many` a list of some of them. `other`: the words of a
+ *  choice that lets a value off the list be typed, for a field whose set the server cannot know whole. */
+export type FieldChoices = { many: boolean; options: Choice[]; other?: string };
 
 const TIERS = ["fast", "default", "strong"] as const;
 const isTier = (value: string): value is typeof TIERS[number] => (TIERS as readonly string[]).includes(value);
@@ -44,23 +45,27 @@ function schemasAround(doc: WorkflowDocument, path: string): string[] {
   return isObject(workflow) && isObject(workflow.schemas) ? Object.keys(workflow.schemas) : [];
 }
 
-/** The choices of `field` of the node at `path`, valued `value`, or undefined for a field the form keeps plain. A value
- *  the document holds that the set lacks is kept among them, and so is one the server does not run: the form never
- *  drops or shuts what the document says. */
+/** The choices of `field` of the node at `path`, valued `value`, or undefined for a field the form keeps plain, one with
+ *  nothing to choose among. A value the document holds that the set lacks is kept among them, and so is one the server
+ *  does not run: the form never drops or shuts what the document says. */
 export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeField, value: unknown, capabilities: NodeFormCapabilities | undefined): FieldChoices | undefined {
-  if (field.name === "out") return keep(value, schemasAround(doc, path).map((id) => ({ value: id, label: id })), "No schema of this workflow has this id.");
+  const schemas = field.name === "out" ? schemasAround(doc, path) : [];
+  if (schemas.length) return keep(value, schemas.map((id) => ({ value: id, label: id })), "No schema of this workflow has this id.");
   const tools = capabilities?.tools ?? [];
-  const nodeTools = capabilities?.workflows?.node_tools;
-  if (field.name === "tools" && nodeTools) {
+  const nodeTools = capabilities?.workflows?.node_tools ?? [];
+  if (field.name === "tools" && nodeTools.length) {
     const named = Array.isArray(value) ? value.filter((name): name is string => typeof name === "string") : [];
     const offers = nodeTools.map((name) => tools.find((tool) => tool.name === name) ?? { name, available: true });
     return keepAll(named, offers.map((offer) => toolChoice(offer, named.includes(offer.name))), "Not a tool this server lets a node name.");
   }
-  if (field.name === "tool" && capabilities?.tools) {
-    return keep(value, tools.filter((tool) => tool.calls && !tool.meta).map((tool) => toolChoice(tool, tool.name === value)), "Not a tool this server's call nodes call.");
+  // A call node calls a host's tool by its address: one the server lists, or another it binds (an MCP tool a revision
+  // grants), so one off the list may be typed.
+  const calls = tools.filter((tool) => tool.calls && !tool.meta);
+  if (field.name === "tool" && calls.length) {
+    return { ...keep(value, calls.map((tool) => toolChoice(tool, tool.name === value)), "Not a tool this server's call nodes call."), other: "Another tool…" };
   }
-  const providers = capabilities?.workflows?.decisions?.providers;
-  if (field.name === "provider" && providers) {
+  const providers = capabilities?.workflows?.decisions?.providers ?? [];
+  if (field.name === "provider" && providers.length) {
     return keep(value, providers.map((offer) => ({
       value: offer.id, label: offer.id,
       ...(offer.available ? (offer.note ? { description: offer.note } : {}) : { description: offer.reason ?? "Does not run on this server.", ...(offer.id === value ? {} : { disabled: true }) }),
@@ -111,13 +116,13 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
   const named = isObject(value) ? value[pick] : undefined;
   if (pick === "branch") {
     const branches = questions.find((question) => question.id === "branch")?.options ?? [];
-    return { pick, gteNeeded: true, options: keep(named, branches.map((branch) => ({ value: branch, label: branch })), "Not a branch of this route.").options };
+    return branches.length ? { pick, gteNeeded: true, options: keep(named, branches.map((branch) => ({ value: branch, label: branch })), "Not a branch of this route.").options } : undefined;
   }
-  return {
+  return questions.length ? {
     pick, gteNeeded: false,
     options: keep(named, questions.flatMap((question) => [
       ...(question.type === "noul" || question.type === "score" ? [{ value: question.id, label: question.id, ...(question.instructions ? { description: question.instructions } : {}) }] : []),
       { value: `${question.id}.confidence`, label: `${question.id}.confidence`, description: `How sure the answer to ${question.id} is.` },
     ]), "Not a question of this sift's schema.").options,
-  };
+  } : undefined;
 }

@@ -140,8 +140,8 @@ function NodeFormAt({ doc, path, onDoc, readOnly = false, issues = [], options, 
                       ? <RuleControl field={field} rule={rule} value={value} onValue={(next) => write(field, next)}
                         onError={(message) => setErrors(message ? (all) => ({ ...all, [field.name]: message }) : without(field.name))} />
                       : <FieldControl field={field} input={input} value={value} draft={drafts[field.name]}
-                      onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
-                      onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
+                        onDraft={(text) => setDrafts((all) => ({ ...all, [field.name]: text }))}
+                        onCommit={() => commit(field, input)} onRevert={() => revert(field.name)} onValue={(next) => write(field, next)} />}
               </Field>
             </div>
           );
@@ -185,10 +185,15 @@ function FieldControl({ field, input, value, draft, onDraft, onCommit, onRevert,
   }
 }
 
+/** The picker's value for the choice that lets a value off the list be typed: no tool is named so. */
+const OTHER = "*";
+
 /** A field whose value is one of a known set: a picker of the set, with Not set first for a field the node may leave
- *  out; or some of one: a box for each, a new one ticked going last, and none ticked removing the field. It writes at
- *  once. */
+ *  out, and where the set may lack a value, a last choice that opens a text field for it, which writes once the focus
+ *  leaves it or Enter is pressed; or some of one: a box for each, a new one ticked going last, and none ticked removing
+ *  the field. A choice writes at once. */
 function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; choices: FieldChoices; value: unknown; onValue: (value: unknown) => void }) {
+  const [typed, setTyped] = React.useState<string>();
   if (choices.many) {
     const ticked = Array.isArray(value) ? (value as string[]) : [];
     return (
@@ -204,8 +209,21 @@ function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; c
       </div>
     );
   }
-  return <Picker label={field.name} value={typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
-    options={field.required ? choices.options : [{ value: "", label: "Not set" }, ...choices.options]} onChange={(next) => onValue(next === "" ? undefined : next)} />;
+  const done = () => { if (typed !== undefined) { setTyped(undefined); onValue(typed.trim() === "" ? undefined : typed.trim()); } };
+  return (
+    <div className="space-y-2">
+      <Picker label={field.name} value={typed !== undefined ? OTHER : typeof value === "string" ? value : ""} placeholder="Not set" className="w-full"
+        options={[...(field.required ? [] : [{ value: "", label: "Not set" }]), ...choices.options, ...(choices.other ? [{ value: OTHER, label: choices.other }] : [])]}
+        onChange={(next) => next === OTHER ? setTyped(typeof value === "string" ? value : "") : onValue(next === "" ? undefined : next)} />
+      {typed !== undefined && (
+        <Input aria-label={`${field.name}, typed`} value={typed} spellCheck={false} autoFocus onChange={(event) => setTyped(event.target.value)} onBlur={done}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") { event.preventDefault(); setTyped(undefined); }
+            else if (event.key === "Enter") { event.preventDefault(); done(); }
+          }} />
+      )}
+    </div>
+  );
 }
 
 /** A decision node's rule on its answers: a picker of its part among what the node has, and its gte. A part picked
@@ -222,8 +240,12 @@ function RuleControl({ field, rule, value, onValue, onError }: {
   const done = (next: unknown) => { setHeld(undefined); setText(undefined); onValue(next); };
   const choose = (part: string) => {
     if (part === "") return done(undefined);
-    if (rule.gteNeeded && current?.gte === undefined) { setHeld(part); return onError(); }
-    done({ [rule.pick]: part, ...(current?.gte !== undefined ? { gte: current.gte } : {}) });
+    // A gte typed and not yet written goes with the part, when it is a number.
+    const read = text === undefined ? undefined : readDraft("gte", { kind: "number", integer: false }, text);
+    const gte = read?.ok && typeof read.value === "number" ? read.value : current?.gte;
+    if (rule.gteNeeded && gte === undefined) { setHeld(part); return onError(); }
+    onError();
+    done({ [rule.pick]: part, ...(gte !== undefined ? { gte } : {}) });
   };
   const commit = () => {
     if (text === undefined) return;
