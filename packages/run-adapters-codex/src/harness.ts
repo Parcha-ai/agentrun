@@ -385,6 +385,10 @@ export interface CodexHarness extends Harness {
   warm(ctx: DriveContext): () => Promise<void>;
 }
 
+/** Marks the abort listener a session's start at open puts on its drive's signal, so a test can tell it from others
+ *  without reading stacks (which a bundle renames): it goes once the drive takes the start, or once the session lets it go. */
+const EARLY_START_LISTENER: unique symbol = Symbol.for('agentrun.codex.early-start-listener');
+
 export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   const builtinsOn = options.builtins ?? false;
   if (options.sandboxMode !== undefined) {
@@ -443,7 +447,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       });
       // A drive stopped before it took its start (the session closed, its host's signal) leaves nothing running. The
       // listener goes once the drive takes the start or the session lets it go: the host's signal outlives both.
-      const onAbort = () => void letGo();
+      const onAbort = Object.assign(() => void letGo(), { [EARLY_START_LISTENER]: true });
       const unlisten = () => ctx.signal.removeEventListener('abort', onAbort);
       const letGo = async () => {
         unlisten();
@@ -742,12 +746,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         });
       }
       let sandboxMode: SandboxMode = 'read-only';
-      if (early) proc = early.proc;
+      // An early start's process is `proc` already (above, for the finally); a start of the drive's own becomes it here.
+      let child: SessionProcess;
+      if (early) child = early.proc;
       else {
         const verdict = async (): Promise<SandboxMode> => (builtinsOn ? (options.sandboxMode ?? (await sandboxVerdict(ctx, spec, machine, journal))) : 'read-only');
-        ({ proc, sandboxMode } = await startAppServer(ctx, spec, machine, verdict, resume ? { path: resume.path, bytes: rolloutFile } : undefined));
+        ({ proc: child, sandboxMode } = await startAppServer(ctx, spec, machine, verdict, resume ? { path: resume.path, bytes: rolloutFile } : undefined));
+        proc = child;
       }
-      const child = proc;
 
       // Everything the drive waits on also ends when the child dies, the link is lost or the drive stops.
       const stopped = new Promise<never>((_, reject) => {
