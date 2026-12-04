@@ -227,31 +227,33 @@ function upLike(ctx, like, at) {
 	return m;
 }
 
-test("the later read decides even where the first read's kept machine is still there: the last read, its listing leaving the middle one out, keeps the oldest, which is answered", async () => {
+test("the oldest kept machine no read deleted is answered, whichever read kept it: the first read keeps the oldest, the last read, its listing leaving the oldest out, keeps a newer one", async () => {
 	const requestId = requestOf();
 	const marks = [];
 	let ctx;
-	let middle;
 	let oldest;
+	let newer;
 	ctx = await setup({
 		onStep: async (step) => {
 			if (step !== "list") return;
-			if (ctx.listed() === 2 && middle === undefined) {
-				middle = racer(ctx.fake, ctx.donor, requestId);
-				middle.createdAt = new Date(1_000);
+			if (ctx.listed() === 2 && oldest === undefined) {
+				// The first read lists another instance's machine, the oldest: it keeps it and deletes this create's.
+				oldest = racer(ctx.fake, ctx.donor, requestId);
+				oldest.createdAt = new Date(0);
 			}
-			if (ctx.listed() === 3 && oldest === undefined) {
-				// The last read, once the first has kept the middle one, lists the oldest, and its listing leaves the middle out.
+			if (ctx.listed() === 3 && newer === undefined) {
+				// The last read, once the first has ended, lists a third instance's newer machine, and leaves the oldest out.
 				await whenOr(() => marks.includes("converge"), 1_000);
-				oldest = upLike(ctx, middle, 0);
-				middle.hidden = 1;
+				newer = upLike(ctx, oldest, 1_000);
+				oldest.hidden = 1;
 			}
 		},
 	});
 	const answer = made(await ctx.provider.create(SPEC, { requestId, mark: (step) => marks.push(step) }));
-	assert.equal(answer.id, oldest.id, "the oldest machine, the later read's, is the request's computer");
-	const mine = ofRequest(ctx.fake, requestId).find((m) => m !== middle && m !== oldest);
-	assert.equal(mine.deleted, true, "this create's machine deleted");
+	assert.equal(answer.id, oldest.id, "the oldest machine is the request's computer, never the newer the last read kept");
+	const deletes = (id) => ctx.fake.calls.filter(([name, of]) => name === "delete" && of === id).length;
+	const mine = ofRequest(ctx.fake, requestId).find((m) => m !== oldest && m !== newer);
+	assert.deepEqual([deletes(mine.id), deletes(oldest.id)], [1, 0], "this create's machine deleted once, the oldest never");
 	made(await ctx.provider.release(answer, "delete"));
 });
 
