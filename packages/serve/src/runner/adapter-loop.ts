@@ -2185,6 +2185,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // decision and paid call settles. A read that fails keeps the last figure.
         let absorbedDecided = await absorbedSpendOf(DECISION_SESSION);
         let absorbedPaid = await absorbedSpendOf(TOOL_SESSION);
+        /** The decisions and paid steps under way that a provider the server absorbs charges for, by id, at their holds
+         *  (`stays`: a hold-only or pending step, counted at its hold whatever the flights count at). The note leaves them
+         *  out of what the run holds, as the tools' gate leaves them out (wrapUpTaken reads each session withoutAbsorbed)
+         *  and the cap's admission never counts them. */
+        const absorbedOpen = { decisions: new Map<string, { usd: number; stays: boolean }>(), paid: new Map<string, { usd: number; stays: boolean }>() };
+        const absorbedBy = (provider: string | undefined): boolean => provider !== undefined && absorbedProviders(process.env).has(provider);
         let decisionsReady: RunDecisions | undefined;
         let decisionsOpen: Promise<RunDecisions> | undefined;
         const decisionsOf = () => (decisionsOpen ??= sessions.open(DECISION_SESSION).then((w) => theCap().decisions(w, flushed)).then((d) => (decisionsReady = d)));
@@ -2203,9 +2209,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let pauseFor: ((refusal: Refusal) => Promise<void>) | undefined;
         const ledger: RunLedger = {
           decisions: {
-            admit: async (request) => (await decisionsOf()).admit(request),
+            admit: async (request) => {
+              const admission = await (await decisionsOf()).admit(request);
+              if (request.model !== "unreadable" && absorbedBy(request.model.chargedBy)) absorbedOpen.decisions.set(admission.id, { usd: admission.heldUsd, stays: false });
+              return admission;
+            },
             settle: async (id, settled) => {
-              const usd = await (await decisionsOf()).settle(id, settled);
+              const decisions = await decisionsOf();
+              // Out of the note's holds as the cap lets go of it (its settle marks it at once).
+              absorbedOpen.decisions.delete(id);
+              const usd = await decisions.settle(id, settled);
               absorbedDecided = await absorbedSpendOf(DECISION_SESSION).catch(() => absorbedDecided);
               return usd;
             },
@@ -2213,9 +2226,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             heldUsd: (flying) => decisionsReady?.heldUsd(flying) ?? 0,
           },
           paid: {
-            admit: async (request) => (await paidOf()).admit(request),
+            admit: async (request) => {
+              const admission = await (await paidOf()).admit(request);
+              if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: admission.heldUsd, stays: request.hold === true || request.pending === true });
+              return admission;
+            },
             settle: async (id, usd, options) => {
-              const settled = await (await paidOf()).settle(id, usd, options);
+              const paid = await paidOf();
+              absorbedOpen.paid.delete(id);
+              const settled = await paid.settle(id, usd, options);
               absorbedPaid = await absorbedSpendOf(TOOL_SESSION).catch(() => absorbedPaid);
               return settled;
             },
@@ -2716,8 +2735,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // held (hold-only or pending) at its hold. Unknown gives none.
           const pool: number[] = [];
           const into = (holdsUsd: readonly number[]): number => (pool.push(...holdsUsd), 0);
+          // A step an absorbed provider charges for is left out (absorbedOpen): its stay off the sum, its flight's hold off
+          // the pool, so it neither counts nor brings on a reserve, as the gate reads it.
+          const ownHeld = (held: RunTools["heldUsd"], out: ReadonlyMap<string, { usd: number; stays: boolean }>): number => {
+            const holds: number[] = [];
+            let stayed = held((flying) => (holds.push(...flying), 0));
+            for (const step of out.values()) {
+              if (step.stays) stayed -= step.usd;
+              else if (holds.includes(step.usd)) holds.splice(holds.indexOf(step.usd), 1);
+            }
+            into(holds);
+            return Math.max(0, stayed);
+          };
           const stays = bookingNow?.heldUsd(into);
-          const inFlight = stays == null ? stays : stays + ledger.decisions.heldUsd(into) + ledger.paid.heldUsd(into) + inFlightAt(pool, reserveUsd);
+          const inFlight = stays == null ? stays : stays + ownHeld(ledger.decisions.heldUsd, absorbedOpen.decisions) + ownHeld(ledger.paid.heldUsd, absorbedOpen.paid) + inFlightAt(pool, reserveUsd);
           // The free-model limit's wrap-up (free.ts): the same note and offer, one per run and limit, on a request of a free
           // model. The dollar cap's note, when it is due on this request, goes first: one note per request, and it is told
           // once, so the free one waits for the next request (or never comes, the run having answered).
