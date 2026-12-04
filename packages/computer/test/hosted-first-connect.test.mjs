@@ -474,8 +474,10 @@ const TWICE_BOUND_MS = 2 * (PROBE_MS + CALL_SLACK_MS);
 test("network none: the probe tried again on a bridge of its own whose open hangs ends within twice the probe's bound, its hello included, and deletes the computer in words that say both", { timeout: 30_000 }, async () => {
 	const asked = deferred();
 	let [runs, hellos] = [0, 0];
+	// The open that gives up on its hello kills its bridge, and that kill hangs too.
 	const fake = fakeHost({
 		descriptor: NETWORK_DESCRIPTOR,
+		killHangs: true,
 		onStep: async (method) => {
 			if (method === "exec.run" && ++runs === 2) await asked.promise;
 			if (method === "hello" && ++hellos === 2) await new Promise(() => {});
