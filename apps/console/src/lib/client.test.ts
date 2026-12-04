@@ -278,7 +278,7 @@ describe("review fixes", () => {
     expect(onSignedOut).toHaveBeenCalledTimes(1);
   });
 
-  it("refuses a file ref with a . or .. segment, which the URL would climb out of the run's files with", async () => {
+  it("refuses a file ref with a . or .. segment, which the URL would climb out of the run's files with, and gives it no URL", async () => {
     // Encoded or not, a URL drops "." and climbs "..": /v2/runs/r1/files/../../r2/files/x is r2's file, read under the
     // reader's own credentials. A tool's output names its pages, so a ref is not the server's own word.
     const { fn, calls } = fakeFetch(() => new Response(new Uint8Array([1]), { status: 200, headers: { "content-type": "image/png" } }));
@@ -286,7 +286,8 @@ describe("review fixes", () => {
     for (const ref of ["../../r2/files/x.png", "pages/../../../r2/files/x.png", "./x.png", "pages/.", "..", "pages/./1.png"]) {
       await expect(client.readFileBlob("r1", ref), ref).rejects.toThrow(`Not a run file's path: ${ref}`);
       await expect(client.readFile("r1", ref), ref).rejects.toThrow(`Not a run file's path: ${ref}`);
-      expect(() => client.fileUrl("r1", ref), ref).toThrow(`Not a run file's path: ${ref}`);
+      // A URL is asked for as a page draws: none, so the page leaves that file's link out rather than fail.
+      expect(client.fileUrl("r1", ref), ref).toBeUndefined();
     }
     expect(calls).toEqual([]);
     // A name that only starts or ends with dots is a name.

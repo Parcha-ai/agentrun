@@ -131,12 +131,17 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
   }
   const agent = (id: string) => `/agents/${encodeURIComponent(id)}`;
   const run = (id: string) => `/runs/${encodeURIComponent(id)}`;
-  // A run file's route, each segment of its path encoded. A "." or ".." segment is refused: encoded or not, a URL drops
-  // or climbs it, and the request would reach another route (another run's files) under the reader's own credentials.
-  const runFile = (id: string, path: string) => {
+  // A run file's route, each segment of its path encoded; none for a path with a "." or ".." segment: encoded or not, a
+  // URL drops or climbs it, and the request would reach another route (another run's files) under the reader's own
+  // credentials. A read refuses such a path (runFile); a URL for one is none (fileUrl).
+  const runFileRoute = (id: string, path: string): string | undefined => {
     const segments = path.split("/");
-    if (segments.some((s) => s === "." || s === "..")) throw new Error(`Not a run file's path: ${path}`);
-    return `${run(id)}/files/${segments.map(encodeURIComponent).join("/")}`;
+    return segments.some((s) => s === "." || s === "..") ? undefined : `${run(id)}/files/${segments.map(encodeURIComponent).join("/")}`;
+  };
+  const runFile = (id: string, path: string): string => {
+    const route = runFileRoute(id, path);
+    if (route === undefined) throw new Error(`Not a run file's path: ${path}`);
+    return route;
   };
   const replays = (id: string, name: string, digest: string) => `${agent(id)}/learning/workflows/${encodeURIComponent(name)}/revisions/${encodeURIComponent(digest)}/replays`;
   const mcpServer = (name: string) => `/settings/mcp-servers/${encodeURIComponent(name)}`;
@@ -342,8 +347,12 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       return call<Stats>("GET", `/stats${q.size ? `?${q}` : ""}`);
     },
     /** A run file's URL on this origin, for a download's link or a recording's player: the session cookie goes with it.
-     *  Its paths are the server's own listing; a "." or ".." segment throws, as it refuses the reads above and below. */
-    fileUrl: (id: string, path: string) => `${base}${runFile(id, path)}`,
+     *  None for a path with a "." or ".." segment, which the reads above and below refuse: it is called as a page draws,
+     *  so a page leaves that file's link or player out rather than fail. */
+    fileUrl: (id: string, path: string): string | undefined => {
+      const route = runFileRoute(id, path);
+      return route === undefined ? undefined : `${base}${route}`;
+    },
     /** A run file's bytes as a Blob (a page image the workflow views draw), read as every other request is: the same
      *  credentials, a 401 ending the session, a restart ridden out. */
     readFileBlob: async (id: string, path: string, signal?: AbortSignal) => call<Blob>("GET", runFile(id, path), { blob: true, signal, headers: { accept: "*/*" } }),
