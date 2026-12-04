@@ -25,6 +25,7 @@ const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 
 const MODEL = "claude-sonnet-5-5";
 const required = process.env.AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY === "1";
+const JAIL = process.env.AGENTRUN_PANE_JAIL;
 const cli = claudeAgentExecutable();
 const checked = cli ? verifyClaudeAgentCli(cli) : undefined;
 const problem = !cli ? "no pinned Claude Code CLI on this machine" : checked instanceof Error ? checked.message : undefined;
@@ -104,6 +105,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const handed = [];
   const booked = [];
   const lines = [];
+  // A runner-only variable in the server's environment: never the CLI's.
+  process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
+  t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
   const session = await startClaudeAttach({
     runId: "run-claude-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -115,9 +119,13 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary: cli,
     path: process.env.PATH,
+    // The real jail where AGENTRUN_PANE_JAIL names one (CI's pane-jail job); else the image's, missing here: none.
+    ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
   t.after(() => session.stop());
+  assert.ok(lines.some((line) => /^claude-attach: pane_isolation: (A|B|A\+B|none)\b/.test(line)), "the session logs its pane_isolation");
+  if (JAIL && process.env.AGENTRUN_JAIL_TIER_B === "required") assert.equal(session.isolation.tier === "none", false, `the jail holds here: ${JSON.stringify(session.isolation)}`);
   assert.equal(handed.length, 1);
   assert.deepEqual(Object.keys(handed[0]).sort(), ["cli", "port", "token"]);
   assert.equal(handed[0].cli, "claude");
@@ -139,6 +147,14 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   } catch (error) {
     throw new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-2000))}\nlog: ${lines.slice(-20).join("\n")}`);
   }
+  // The CLI's own environment (its process's, read as its parent may): the names its setup gives and the terminal's,
+  // never one of the runner's. Where the jail holds, that process is the jail, which keeps the same names.
+  const environ = readFileSync(`/proc/${screen().pid}/environ`, "utf8").split("\0").filter(Boolean);
+  const names = environ.map((entry) => entry.slice(0, entry.indexOf("=")));
+  assert.ok(!environ.some((entry) => entry.includes("runner-only-value")) && !names.includes("AGENTRUN_RUNNER_ONLY_MARK"), "no runner variable in the CLI's environment");
+  // PWD is node-pty's, the terminal's working folder (`cwd`).
+  const given = /^(PATH|PWD|HOME|LANG|SHELL|TMPDIR|TERM|COLORTERM|ANTHROPIC_[A-Z_]+|CLAUDE_[A-Z_]+|DISABLE_[A-Z_]+|ENABLE_TOOL_SEARCH|MCP_TOOL_TIMEOUT|AGENTRUN_PANE_[A-Z_]+)$/;
+  assert.deepEqual(names.filter((name) => !given.test(name)), [], `only the setup's names: ${names.join(" ")}`);
   // Typed as a person types, then sent.
   for (const ch of "RUN-IT please") term.type(ch);
   await new Promise((resolve) => setTimeout(resolve, 300));
@@ -211,3 +227,5 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const picker = session.host.terminals().find((view) => view.id !== third.id);
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
 });
+
+test("a runner file the CLI names itself (an @path in a prompt) stays out of its reach", { todo: "known-open: Claude Code reads an @path on the runner itself, as the server's user; closed where the pane's jail holds (tier A), which Render doesn't give" }, () => {});
