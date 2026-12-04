@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { FIRECRAWL_PDF_PAGES_IN_TIME } from "../dist/providers/firecrawl.js";
 import { FIRECRAWL_CANARY, FIRECRAWL_HITS, firecrawlPage, firecrawlResults, keyedServer } from "./fixtures/fake-keyed.mjs";
 import { network } from "./fixtures/fake-network.mjs";
@@ -39,7 +39,7 @@ test("on the owner's key: each request goes to the endpoint's /v2 paths with the
   const fc = await keyedServer(t, ownKeyed);
   const cap = capOf();
   const w = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl", "direct"] }, keys: { firecrawl: FIRECRAWL_CANARY }, ownerPaid: ["firecrawl"], endpoints: { firecrawl: fc.url }, guard: guardOf(network()), pay: cap.pay, now: () => START });
-  const found = await w.search("widgets");
+  const found = await w.search({ objective: "widgets" });
   assert.equal(found.answer.provider, "firecrawl");
   assert.deepEqual(found.receipt.cost, { usd: 0, lines: [{ name: "Firecrawl's search", by: "firecrawl", usd: 0, basis: "Firecrawl reported 2 credits, paid on the run owner's Firecrawl account" }] });
   const read = await w.fetch(PUBLIC);
@@ -60,7 +60,7 @@ test("on the owner's key: a cap with nothing left still sends the scrape as aske
 
   const priced = capOf();
   const host = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl", "direct"] }, keys: { firecrawl: FIRECRAWL_CANARY }, endpoints: { firecrawl: fc.url }, guard: guardOf(network()), pay: priced.pay, now: () => START });
-  const found = await host.search("widgets");
+  const found = await host.search({ objective: "widgets" });
   assert.equal(found.receipt.cost.usd, Math.round(2 * web.FIRECRAWL_CREDIT_USD * 1e6) / 1e6);
   assert.match(found.receipt.cost.lines[0].basis, /at the key's plan price/);
   assert.ok(priced.fees[0].usd > 0);

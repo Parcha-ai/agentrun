@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as web from "../dist/index.js";
-import { createWeb, deciderFrom } from "../dist/index.js";
+import { createWeb } from "../dist/index.js";
+import { deciderFrom } from "../dist/server.js";
 import { A, LONG, pagesOf, PUBLIC, scoringProvider } from "./fixtures/decide-runs.mjs";
 import { fakeWeb } from "./fixtures/web-runs.mjs";
 
@@ -19,20 +20,20 @@ const judged = (judge = {}, scores) => fakeWeb({ send: { parallel: pagesOf(LONG)
 const ORDERED = "fake ordered 4 results by relevance, how likely each holds what the search asks for (0 to 1)";
 
 test("judge: { decider } ranks a search's results, the most relevant first, each labelled", async () => {
-  const { answer, receipt } = await judged().search("widgets delaware", { n: 4 });
+  const { answer, receipt } = await judged().search({ objective: "widgets delaware" }, { n: 4 });
   assert.equal(answer.sift, ORDERED);
   assert.deepEqual(answer.results.map((hit) => hit.relevance), [0.9, 0.21, 0.2, 0.05]);
   assert.equal(receipt.classifier.ran, true);
 });
 
 test("judge: { decider, drop: true } leaves out the results scored unlikely, the rest in the provider's order", async () => {
-  const { answer } = await judged({ drop: true }).search("widgets delaware", { n: 4 });
+  const { answer } = await judged({ drop: true }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.equal(answer.sift, "fake kept 2 of 4 results");
 });
 
 test("judge: { decider, rank: { trim } } keeps the first keepWhole results whole and cuts each later snippet to chars", async () => {
   // Each later result's snippet is "Excerpt N." (10 characters): cut to 5 on no word, it ends with "…".
-  const { answer } = await judged({ rank: { trim: { keepWhole: 1, chars: 5, pick: "start" } } }).search("widgets delaware", { n: 4 });
+  const { answer } = await judged({ rank: { trim: { keepWhole: 1, chars: 5, pick: "start" } } }).search({ objective: "widgets delaware" }, { n: 4 });
   assert.match(answer.sift, /past the first 1, a result shows only the start of its text: web_fetch its url to read it$/);
   assert.deepEqual(answer.results.slice(1).map((hit) => hit.snippet), ["Excer…", "Excer…", "Excer…"]);
 });

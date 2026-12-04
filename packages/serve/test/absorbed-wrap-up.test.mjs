@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PARALLEL_EXTRACT_USD } from "@parcha/agentrun-web";
+import { PARALLEL_EXTRACT_USD } from "@parcha/agentrun-web/server";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 

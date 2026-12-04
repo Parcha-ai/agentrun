@@ -540,7 +540,8 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     if (filed) throw new Error(filed);
     // Its paid requests booked under the tool's call, as a call of its own: the node, its execution path, its item in a map.
     const booked = ledger ? { ledger: { ...ledger, call: callId } } : {};
-    return effect(given, { signal: own, env: run.env, work: run.work, ...(run.complete ? { complete: run.complete } : {}), ...(run.search ? { search: run.search } : {}), ...booked });
+    // The run's files through its Workspace (Mode 2: its folder on the run's disk), as its decisions' images are read.
+    return effect(given, { signal: own, env: run.env, work: run.work, ...(run.workspace ? { workspace: run.workspace } : {}), ...(run.complete ? { complete: run.complete } : {}), ...(run.search ? { search: run.search } : {}), ...booked });
   };
   // A replay run's call nodes through the replay's rules (learn/replay-calls.ts); a live one runs as above, gate and all.
   const replay = run.replay;

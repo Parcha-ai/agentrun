@@ -35,6 +35,8 @@ func TestHelper(t *testing.T) {
 	switch args[0] {
 	case "panelayers":
 		os.Exit(paneLayersHelper(args[1:]))
+	case "panetty":
+		os.Exit(paneTtyHelper(args[1:]))
 	case "rows":
 		// Never as root or with a capability: unjailed, a row that holds nothing back acts with that reach.
 		if caps, err := effectiveCaps(); os.Geteuid() == 0 || os.Getuid() == 0 || err != nil || caps != 0 {
