@@ -354,6 +354,97 @@ test("create's connection is closed when the computer is deleted another way: ne
 	assert.equal(after.bridges, 0);
 });
 
+// The tripwire's probe shares create's connection with the caller's first traffic. A big answer draining through the
+// vendor's stream holds every frame behind it, the probe's answer too, past the probe's bound (probeMs and the call's
+// slack, CALL_SLACK_MS in src/hosted/process.ts): such a probe is tried once more on a bridge of its own.
+const CALL_SLACK_MS = 5_000;
+const PROBE_MS = 300;
+const STALL_MS = PROBE_MS + CALL_SLACK_MS + 500;
+/** A provider whose probe (the second exec.run) answers once asked.resolve() is called: after the test stalls the bridge. */
+function probeHeld(box = {}) {
+	const asked = deferred();
+	let runs = 0;
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		box,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+		},
+	});
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+	return { fake, provider, asked };
+}
+const probesTried = (fake, id) => fake.requests.filter(({ machine, method, params }) => machine === id && method === "exec.run" && params.argv[1] === "probe" && params.argv.includes("--connect")).length;
+const deletesOf = (fake, id) => fake.calls.filter(([name, at]) => name === "delete" && at === id).length;
+
+test("network none: a probe whose answer is held behind the caller's traffic on create's connection past its bound is tried once more on a bridge of its own: the tripwire passes, the computer is kept, the daemon is told to cancel the first, and the second bridge is killed once its probe ends", async () => {
+	const { fake, provider, asked } = probeHeld();
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	const call = connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await ref.tripwire;
+	assert.deepEqual(wire, { ok: true, value: undefined }, "a healthy computer passes");
+	assert.notEqual(fake.machines.get(ref.id).deleted, true, "and is kept");
+	assert.equal(deletesOf(fake, ref.id), 0, "no delete sent");
+	assert.equal(probesTried(fake, ref.id), 2, "the outside addresses tried twice: on create's connection, then on a bridge of its own");
+	assert.equal(fake.bridges, 2, "create's bridge and the probe's own");
+	assert.ok(fake.notices.some(({ machine, method }) => machine === ref.id && method === "$/cancelRequest"), "the daemon is told to cancel the first probe");
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "the probe's own bridge killed once its probe ended; create's still the caller's");
+	assert.equal((await call).ok, true, "the caller's call answers once the stream drains");
+	await connection.close();
+	assert.equal(kills(fake, ref.id), 2);
+	made(await provider.release(ref, "delete"));
+});
+
+test("network none: the probe tried again on a bridge of its own still deletes a computer that reaches an outside address, in the probe's words", async () => {
+	const { fake, provider, asked } = probeHeld({ reached: ["1.1.1.1:443"] });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /was deleted: network: declared none, read back an answer from 1\.1\.1\.1:443/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	assert.equal(probesTried(fake, ref.id), 2);
+	await connection.close();
+});
+
+test("network none: a probe that never answers, on create's connection or on a bridge of its own, deletes the computer, in words that say both", async () => {
+	const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, box: { tripwire: "hang" } });
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+	const ref = made(await create(provider));
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /could not try the outside addresses, so it proves nothing: the probe in computer-[0-9a-f]{12} did not answer within 0\.3 s on create's connection, nor on a bridge of its own/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	assert.equal(probesTried(fake, ref.id), 2);
+	assert.equal(fake.bridges, 2);
+});
+
+test("network none: a probe the daemon answers is never tried again, whatever it says: one that ran out its own time, or reached an outside address, deletes the computer with no second bridge", async () => {
+	for (const [box, words] of [
+		[{ tripwire: "timed out" }, /the probe in computer-[0-9a-f]{12} did not end within 0\.3 s$/],
+		[{ reached: ["1.1.1.1:443"] }, /read back an answer from 1\.1\.1\.1:443/],
+	]) {
+		const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, box });
+		const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+		const ref = made(await create(provider));
+		const wire = await ref.tripwire;
+		assert.equal(wire.ok, false, JSON.stringify(box));
+		assert.match(wire.error.message, words, JSON.stringify(box));
+		assert.equal(fake.machines.get(ref.id).deleted, true, JSON.stringify(box));
+		assert.equal(probesTried(fake, ref.id), 1, `${JSON.stringify(box)}: tried once`);
+		assert.equal(fake.bridges, 1, `${JSON.stringify(box)}: no second bridge`);
+	}
+});
+
 test("a create that fails after its daemon answered leaves no connection kept: the computer deleted, its bridge killed", async () => {
 	const { fake, provider } = setup({
 		onStep: (method) => {
