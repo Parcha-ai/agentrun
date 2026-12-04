@@ -137,6 +137,52 @@ test("a racing instance's older machine the first read lists cuts the start shor
 	made(await provider.release(answer, "delete"));
 });
 
+test("the first read's verdict alone cuts a start that never reaches hello: with this machine's upload hung, the older machine the first read lists is answered well inside uploadMs", async () => {
+	const requestId = requestOf();
+	let ctx;
+	let other;
+	ctx = await setup({
+		timeouts: { uploadMs: 10_000 },
+		onStep: async (step, machine) => {
+			const ours = machine !== undefined && machine.labels?.[NAME] === nameOf(requestId) && machine !== other;
+			// This machine's upload never ends: only the first read's verdict can end the start before uploadMs.
+			if (step === "upload" && ours) return new Promise(() => {});
+			if (step === "list" && ctx.listed() === 2 && other === undefined) other = racer(ctx.fake, ctx.donor, requestId);
+		},
+	});
+	const began = Date.now();
+	const answer = made(await ctx.provider.create(SPEC, { requestId }));
+	const took = Date.now() - began;
+	assert.equal(answer.id, other.id, "the older machine is the request's computer");
+	assert.ok(took < 3_000, `answered in ${took} ms, not at uploadMs`);
+	assert.deepEqual(ctx.fake.live().map((m) => m.id), [other.id], "one machine of the request left");
+	made(await ctx.provider.release(answer, "delete"));
+});
+
+test("a read that keeps the older machine without having read this one (left out of the listing, its read by id failing) still sees this one deleted, by create's own delete", async () => {
+	const requestId = requestOf();
+	let ctx;
+	let other;
+	ctx = await setup({
+		onStep: (step, machine) => {
+			const ours = machine !== undefined && machine.labels?.[NAME] === nameOf(requestId) && machine !== other;
+			if (step === "list" && ctx.listed() === 2 && other === undefined) {
+				other = racer(ctx.fake, ctx.donor, requestId);
+				// This machine is not listed yet.
+				for (const m of ofRequest(ctx.fake, requestId)) if (m !== other) m.hidden = 10;
+			}
+			// And no read of it by id answers once the older is there.
+			if (step === "get" && ours && other !== undefined) throw new Error("503: the vendor's read is down");
+		},
+	});
+	const answer = made(await ctx.provider.create(SPEC, { requestId }));
+	assert.equal(answer.id, other.id, "the older machine is the request's computer");
+	const mine = ofRequest(ctx.fake, requestId).filter((m) => m.id !== other.id);
+	assert.equal(mine.length, 1, "this create made one machine");
+	assert.equal(mine[0].deleted, true, "and it was deleted");
+	made(await ctx.provider.release(answer, "delete"));
+});
+
 test("a start that fails after hello because an older instance deleted this machine, with the reads beside it listing neither, reads the name once more and answers the older", async () => {
 	const requestId = requestOf();
 	const marks = [];
