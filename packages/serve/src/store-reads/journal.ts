@@ -633,10 +633,20 @@ const cutOfRedactor = new WeakMap<object, { readonly set: string; readonly since
 const rendersKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly rows: readonly TimelineEvent[] }>>();
 /** The bound of the render memo (rendersKept): half the cut memo's, read at start. */
 export const renderBudget = { bytes: Math.floor(cutBudget.bytes / 2) };
-/** What one kept row costs beyond its texts (2 bytes per UTF-16 unit of each): the object and its other fields, as counted. */
-const RENDER_ROW = 512;
+/** What one kept row costs beyond its strings: the object and its numbers and flags, as counted. */
+const RENDER_ROW = 128;
+/** 2 bytes per UTF-16 unit of every string `value` holds at any depth, its objects' keys among them: a row's own fields
+ *  and its nested ones (its usage, a call's arguments, a trigger), however long a writer made them. */
+function stringBytesOf(value: unknown): number {
+  if (typeof value === "string") return 2 * value.length;
+  if (value === null || typeof value !== "object") return 0;
+  let sum = 0;
+  if (Array.isArray(value)) for (const item of value) sum += stringBytesOf(item);
+  else for (const [key, item] of Object.entries(value)) sum += 2 * key.length + stringBytesOf(item);
+  return sum;
+}
 const rowsCost = (key: string, kept: { readonly at: string; readonly rows: readonly TimelineEvent[] }): number =>
-  2 * (key.length + kept.at.length) + kept.rows.reduce((sum, row) => sum + RENDER_ROW + 2 * ((row.text?.length ?? 0) + (row.summary?.length ?? 0) + (row.tool_input_preview?.length ?? 0) + (row.tool_result_preview?.length ?? 0)), 0);
+  2 * (key.length + kept.at.length) + kept.rows.reduce((sum, row) => sum + RENDER_ROW + stringBytesOf(row), 0);
 
 /** The journal revision `entries` (a run's, in log order) are at: how many, the last id, and a hash of every id in order.
  *  A journal only grows, so a read with any entry more or other reads another revision. */

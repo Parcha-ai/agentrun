@@ -112,3 +112,24 @@ test("rows read from the memo are byte-equal to rows rendered fresh", async (t) 
   const { store: other } = await runningRun(t);
   assert.equal(JSON.stringify(await servedTimelineRows(deps, other, "run-1", context)), JSON.stringify(fresh), "the same as another store's first render");
 });
+
+test("what a kept render costs counts every string its rows hold, a long tool name and call id among them", async (t) => {
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "First agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Memo", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 600_000 });
+  const journal = store.journal(claim);
+  // A writer's own names, uncapped by the renderer: the bound has to see them.
+  const name = "t".repeat(60_000);
+  const callId = "c".repeat(60_000);
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "pi.user", model: [{ role: "user", content: "Go.", timestamp: T0 }] } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: callId, name, arguments: {} }], usage: { cost: { total: 0.01 } }, timestamp: T0 + 1_000 }] } },
+  ], context);
+  const rows = await servedTimelineRows(served().deps, store, "run-1", context);
+  const held = rows.filter((row) => row.tool_name === name && row.tool_use_id === callId).length;
+  assert.ok(held >= 1, "a row keeps the name and the call id whole");
+  const { bytes } = rendersKeptOf(store);
+  assert.ok(bytes >= held * 2 * (name.length + callId.length), `counted ${bytes} bytes for ${held} such rows`);
+});
