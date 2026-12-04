@@ -1,7 +1,7 @@
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { addBranch, duplicate, insert, move, remove, removeBranch, unwrap, wrap } from "@dsl/edit";
+import { addBranch, duplicate, insert, move, remove, removeBranch, rename, unwrap, wrap } from "@dsl/edit";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import type { WorkflowCheck } from "@/workflow-ui/client";
 import { minimalNode } from "@/workflow-ui/lib/palette";
@@ -55,6 +55,13 @@ const selectedPath = () => box.querySelector("[data-node-path][aria-pressed=true
 const keyOn = async (el: Element, init: KeyboardEventInit) => { await act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init })); }); };
 const canvas = () => box.querySelector<HTMLElement>("[data-canvas]")!;
 const fire = async (el: Element, type: string) => { await act(async () => { el.dispatchEvent(new Event(type, { bubbles: true, cancelable: true })); }); };
+/** Types into a text control as a person does, so React hears it; `leave` moves the focus off it. */
+const typeInto = async (control: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+  const proto = control instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(control, value);
+  await act(async () => { control.dispatchEvent(new Event("input", { bubbles: true })); });
+};
+const leave = async (control: Element) => { await act(async () => { control.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); }); };
 
 describe("the canvas: inserting from the palette", () => {
   it("writes exactly insert's document, a node of the picked kind with its required fields, and selects it", async () => {
@@ -215,6 +222,60 @@ describe("the canvas: undo and redo", () => {
   });
 });
 
+describe("the canvas: undo over what the host and the text write", () => {
+  it("takes each text the host sets as a step of its own, and a run of typing in the text as one", async () => {
+    const { text, retype } = await mount(json(chain("a")));
+    await retype(json(chain("a", "b")));
+    await retype(json(chain("a", "b", "c")));
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(json(chain("a", "b")));
+    const area = box.querySelector("textarea")!;
+    await typeInto(area, json(chain("a", "x")));
+    await typeInto(area, json(chain("a", "xy")));
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(json(chain("a", "b")));
+  });
+});
+
+describe("the canvas: the selected node's form", () => {
+  // The agent writes under its label, and the judge reads that key in its state.
+  const keyed = flow({ node: "chain", steps: [
+    { node: "agent", label: "draft", instructions: "Write it.", out: "o" },
+    { node: "judge", label: "check", state: { text: "{draft}" }, out: "o", as: "verdict" },
+  ] });
+  it("edits the node picked on the canvas: a new label carries its readers, and an undo gives the text back", async () => {
+    const onSelectNode = vi.fn();
+    const { texts, text } = await mount(json(keyed), { onSelectNode });
+    await select("draft");
+    const form = box.querySelector("[data-node-form='/root/steps/0']");
+    expect(form).toBeTruthy();
+    const label = form!.querySelector<HTMLInputElement>("[data-field='label'] input")!;
+    await typeInto(label, "summary");
+    await leave(label);
+    expect(texts).toEqual([json(rename(keyed, "/root/steps/0", "summary").doc)]);
+    expect(JSON.parse(text()).root.steps[1].state.text).toBe("{summary}");
+    expect(selectedPath()).toBe("/root/steps/0");
+    expect(onSelectNode).toHaveBeenLastCalledWith("/root/steps/0");
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(json(keyed));
+    await keyOn(canvas(), { key: "z", ctrlKey: true, shiftKey: true });
+    expect(text()).toBe(texts[0]);
+  });
+  it("shows the server's issue on the field its path is in", async () => {
+    vi.useFakeTimers();
+    const validate = vi.fn(async (): Promise<WorkflowCheck> => ({ ok: false, issues: [{ path: "/root/steps/1/out", code: "schema_unknown", message: "out names no schema" }], warnings: [] }));
+    await mount(json(keyed), { validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await select("check");
+    expect(box.querySelector("[data-node-form='/root/steps/1'] [data-field='out']")?.textContent).toContain("out names no schema");
+  });
+  it("is left to the host when it draws the form itself", async () => {
+    await mount(json(keyed), { nodeForm: false });
+    await select("draft");
+    expect(box.querySelector("[data-node-form]")).toBeNull();
+  });
+});
+
 describe("the canvas: the server's issues", () => {
   it("draws each issue on the node its path is in, and the refusal of a save too", async () => {
     vi.useFakeTimers();
@@ -236,6 +297,7 @@ describe("the canvas, read-only and while the JSON is broken", () => {
     expect(box.querySelector("[aria-label^='Insert']")).toBeNull();
     expect(box.querySelector("[aria-label^='Actions for']")).toBeNull();
     expect(named("Undo")).toBeNull();
+    expect(box.querySelector("[data-node-form]")).toBeNull();
     const graph = box.querySelector("svg")!;
     await keyOn(graph, { key: "z", ctrlKey: true });
     expect(texts).toEqual([]);

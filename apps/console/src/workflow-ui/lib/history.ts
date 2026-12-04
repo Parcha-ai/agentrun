@@ -1,13 +1,13 @@
 // The canvas's undo and redo, over the workflow's text: each step is the exact text it was, so going back gives the
-// same bytes, however the text was written. A canvas edit is one step. The text also changes outside the canvas (typed
-// in the editor, or set by the host); a run of those changes between two canvas edits is one step too, so an undo on
-// the canvas goes back over the typing as a whole and never drops it. The text editor keeps its own undo for keystrokes.
+// same bytes, however the text was written. A canvas edit is one step, and so is a text the host sets (a property
+// form's edit, say). A run of typing in the text between two of those is one step too, so an undo on the canvas goes
+// back over the typing as a whole and never drops it. The text editor keeps its own undo for keystrokes.
 
 export type History = {
   past: string[];
   present: string;
   future: string[];
-  /** Whether the present came from outside the canvas, so the next outside change joins its step. */
+  /** Whether the present was typed in the text, so the next typing joins its step. */
   typing: boolean;
 };
 
@@ -24,11 +24,11 @@ export function commit(h: History, next: string, limit = HISTORY_LIMIT): History
   return next === h.present ? h : push(h, next, false, limit);
 }
 
-/** The text as it is now, changed outside the canvas: the first change after a canvas edit (or an undo) opens a step,
- *  and the changes after it join that step. */
-export function observe(h: History, text: string, limit = HISTORY_LIMIT): History {
+/** The text as it is now, changed outside the canvas. Typed in the text (`typed`), the first change after any other
+ *  step (or an undo) opens a step and the typing after it joins that step; set by the host, it is a step of its own. */
+export function observe(h: History, text: string, typed = true, limit = HISTORY_LIMIT): History {
   if (text === h.present) return h;
-  return h.typing ? { ...h, present: text } : push(h, text, true, limit);
+  return typed && h.typing ? { ...h, present: text } : push(h, text, typed, limit);
 }
 
 export function undo(h: History): History {

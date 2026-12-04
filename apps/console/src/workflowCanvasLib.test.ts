@@ -42,6 +42,13 @@ describe("the canvas's history", () => {
     expect(undo(undo(undo(h))).present).toBe("a");
     expect(observe(h, "c")).toBe(h);
   });
+  it("takes a change the host makes, not typed in the text, as a step of its own", () => {
+    let h = commit(startHistory("a"), "b");
+    h = observe(h, "c", false);
+    h = observe(h, "d", false);
+    expect(undo(h).present).toBe("c");
+    expect(undo(undo(h)).present).toBe("b");
+  });
   it("forgets the oldest steps past its limit", () => {
     let h = startHistory("0");
     for (let i = 1; i <= 5; i++) h = commit(h, String(i), 3);
