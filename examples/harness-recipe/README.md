@@ -12,7 +12,7 @@ What each part does:
 - `release`: Google's own release of the CLI, one `.tar.gz` per platform holding the single binary `./antigravity`,
   each pinned by the sha512 its manifest lists. No digest of the unpacked binary is published, so the first install
   records the binary's and the whole tree's (rule 2).
-- `args` and `env`: `acp --disable-telemetry`, with the CLI's self-update off (`AGY_CLI_DISABLE_AUTO_UPDATE`) and its
+- `args` and `env`: `acp --disable-telemetry`, with the CLI's self-update off (`AGY_CLI_DISABLE_AUTO_UPDATE=true`, the one value agy reads) and its
   sign-in kept in files (`AGY_ACP_FORCE_FILE_STORAGE`), as T3 Code sets them.
 - `keys` and `keyMethod`: a Gemini API key from Google AI Studio, saved for this harness alone as
   `ANTIGRAVITY_GEMINI_API_KEY`, handed to the agent as `GEMINI_API_KEY`, and the adapter tells it ACP `authenticate`

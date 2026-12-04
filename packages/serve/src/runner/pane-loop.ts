@@ -51,7 +51,7 @@ import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
-import { paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
+import { PANE_STATE, PANE_STATE_BUDGET, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -108,13 +108,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let writeCtx = ctx;
           let rooted = false;
           let sequence = Promise.resolve();
-          const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => {
+          // Entries of `kind`, each of `datas`, in one commit: all of them or none (a state take's pieces and its files'
+          // records). The patch and the command taken are the last entry's.
+          const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => {
             const write = async () => {
               const writes: StorageWrite[] = [];
               if (!rooted && !(await journal.conversation(ROOT, writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
-              const id = await journal.mintId();
+              let id: Awaited<ReturnType<typeof journal.mintId>> | undefined;
+              for (const data of datas) {
+                id = await journal.mintId();
               writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
-              if (patch || take !== undefined) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
+              }
+              if (id !== undefined && (patch || take !== undefined)) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
               const result = await journal.commit([writes], () => {}, writeCtx);
               if (!result.stored) throw result.refused;
               rooted = true;
@@ -123,6 +128,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             sequence = written.catch(() => undefined);
             return written;
           };
+          const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
           const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
           if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
@@ -199,8 +205,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await rm(home, { recursive: true, force: true });
             const sessionHome = join(home, driver.home);
             const sessions = driver.sessionsOf?.(host) ?? driver.sessions;
-            const sizes = await restoreThreads(sessionHome, previous, sessions);
+            const sizes = sessions !== undefined ? await restoreThreads(sessionHome, previous, sessions) : new Map<string, number>();
+            // The files the CLI rewrites in place (agy's SQLite conversations), written back whole from the journal's newest
+            // snapshot of each.
+            const stateRecords = previous.filter((entry) => entry.kind === PANE_STATE).map((entry) => (entry.data ?? {}) as Record<string, unknown>);
+            const acp = driver.state ? await import("@parcha/agentrun-harness-acp") : undefined;
+            if (driver.state && acp) acp.restoreState(sessionHome, stateRecords);
             // Its real path, taken now, before the CLI starts: the mirror reads beneath it alone (mirrorThreads).
+            await mkdir(sessionHome, { recursive: true, mode: 0o700 });
             const sessionHomeReal = await realpath(sessionHome);
             // What the CLI needs before its start (Codex's runner binary), made now, while the workspace is mounted and
             // the repository cloned (it needs neither).
@@ -500,8 +512,33 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The threads mirrored as they grow; one read at a time. A mirror that failed (its caller said why) holds up none
             // after it: `sizes` moves only past what was written, so the next one writes what it did not.
             let mirroring = Promise.resolve();
+            // The state's mirror knows what the journal holds: what it held at the start and each take since that was
+            // stored. A take whose append failed is forgotten (the mirror made again from what was stored), so the next
+            // take sends its pieces again.
+            const stored = [...stateRecords];
+            const stateMirror = () =>
+              driver.state && acp
+                ? new acp.StateMirror(sessionHomeReal, driver.state.paths, new Set(driver.state.skip ?? []), stored, (message) => host.log?.(`pane ${claim.runId}: ${message}`), (words) => host.log?.(`pane ${claim.runId}: ${words}`), PANE_STATE_BUDGET)
+                : undefined;
+            let snapshot = stateMirror();
+            const snap = async () => {
+              if (!snapshot) return;
+              const taken: Record<string, unknown>[] = [];
+              snapshot.take({ append: (_stream: string, data: unknown) => taken.push(data as Record<string, unknown>) > 0 });
+              if (!taken.length) return;
+              try {
+                await appendAll(PANE_STATE, taken);
+                stored.push(...taken);
+              } catch (error) {
+                snapshot = stateMirror();
+                throw error;
+              }
+            };
             mirror = () => {
-              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), sessions, driver.keep));
+              const attempt = mirroring.catch(() => undefined).then(async () => {
+                if (sessions !== undefined) await mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), sessions, driver.keep);
+                await snap();
+              });
               mirroring = attempt;
               return attempt;
             };

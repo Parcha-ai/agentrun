@@ -193,8 +193,9 @@ export class StateMirror {
     for (const [path, record] of foldFiles(records)) this.known.set(path, record.sha256);
   }
 
-  /** Append what changed to `journal` (the caller flushes). Returns how many records it appended. */
-  take(journal: NativeJournal, stream = STATE_STREAM): number {
+  /** Append what changed to `journal` (the caller flushes): a run's NativeJournal, or anything that takes records in
+   *  order (a pane's loop, which appends them to its run's journal itself). Returns how many records it appended. */
+  take(journal: Pick<NativeJournal, "append">, stream = STATE_STREAM): number {
     if (this.paths.length === 0 || this.dropped) return 0;
     const now = filesUnder(this.home, this.paths, this.skip, this.log);
     // The take's records, written only once all of them are known to fit: one batch, never part of a take.

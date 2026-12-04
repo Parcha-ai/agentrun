@@ -138,7 +138,7 @@ const allowedExtraFiles = {
   // which an operator builds for a Docker box that renders video, and the documents image's (documents/Dockerfile and its
   // layer documents.sh, which build-daytona.py --documents runs on the box image too), for one that writes Office files.
   computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md'],
-  agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/install.sh'],
+  agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/lib/agy.mjs', 'package/lib/pty-cli.mjs', 'package/install.sh'],
 };
 /** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
  *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
@@ -228,6 +228,10 @@ const allowedEndpoints = {
     // The OpenCode adapter's MCP server listens on the loopback interface, on the free port it chose, and gives OpenCode that address.
     ['dist/harness-opencode/host/mcp.js',
       'http://127.0.0.1/mcp'], // key-gate: loopback-rule declares the MCP address of the OpenCode adapter, which listens on 127.0.0.1 only
+    // An agy pane points agy's proxy variables at a closed loopback port, as agy's recipe does, so a request of agy's own
+    // that skips the model proxy (an update, telemetry) fails at once.
+    ['dist/runner/agy-attach.js',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
   ],
 };
 

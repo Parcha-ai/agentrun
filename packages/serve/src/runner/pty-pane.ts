@@ -50,8 +50,8 @@ export type PtyPaneCommon = {
   readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** A private folder of this claim's: the bridge's token, the CLI's MCP config and the like. Removed at the stop. */
   readonly dir: string;
-  /** The run's model route. */
-  readonly route: Pick<ModelRoute, "provider" | "model" | "price" | "fetch">;
+  /** The run's model route: what its proxy forwards to (its provider's wire is the CLI's policy's to know). */
+  readonly route: Pick<ModelRoute, "model" | "price" | "fetch"> & { readonly provider: Omit<ModelRoute["provider"], "api"> };
   readonly hooks: ModelProxyHooks;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
@@ -82,6 +82,9 @@ export type PtyPaneParts = {
 export type PtyPaneJailed = {
   readonly probe: string;
   readonly proc?: string;
+  /** Its words when the jail can't hold it at any tier (agy's language server listens on loopback, and the jail takes no
+   *  listening socket): it runs without the jail then, saying why, wherever the jail holds. */
+  readonly unjailed?: string;
   readonly path: string;
   readonly read: readonly string[];
   readonly write: readonly string[];
@@ -109,7 +112,8 @@ export type PtyPaneOptions = PtyPaneCommon & {
  *  uid of its own (tier A), which keeps every other process's /proc (the server's environment) from it. The jail's file
  *  layer can't give /proc/self alone (it would name the jail's own), and under tier B alone /proc is never a pane's:
  *  there it runs without the jail, saying why. */
-export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc">): PaneIsolation {
+export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJailed, "proc" | "unjailed">): PaneIsolation {
+  if (jailed.unjailed && isolation.tier !== "none") return { tier: "none", why: `${jailed.unjailed}; the jail here would give tier ${isolation.tier}` };
   if (!jailed.proc || isolation.tier !== "B") return isolation;
   return { tier: "none", why: `${jailed.proc}, and a pane reads /proc only with a uid of its own (tier A); this host gives tier B alone` };
 }

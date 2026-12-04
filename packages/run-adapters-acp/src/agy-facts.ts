@@ -28,7 +28,7 @@ const OURS = new RegExp(`^mcp_(?:${MCP_SERVER}|${START_SERVER})_(.+)$`, "s");
 export const agyFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "agy",
   label: "Antigravity",
-  // Google's Gemini API, on serve's model gateway alone.
+  // Google's Gemini API: serve's model gateway's, or a Gemini model OpenRouter serves, through the route's translation.
   wire: "gemini-generate",
   // ACP has no steer: a message mid-turn waits for the turn's end.
   steer: false,
@@ -43,6 +43,8 @@ export const agyFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   thinking: Object.freeze(["high"] as const),
   // Its model is one of AGY_MODELS, never the host's default for the other harnesses.
   ownModel: true,
+  // Its proxy forwards with the fetch it is handed: a Gemini model the route translates onto its wire runs on it.
+  forwardsRoute: true,
   normalizeModel: (model: { provider: string; modelId: string }) => model,
   // Installed by its owner, never on first use: the archive the pin names, its digests checked (serve's harness-archive.ts).
   install: Object.freeze({ npmLine: AGY_INSTALL, spec: `agy@${AGY_PIN.version}`, codes: Object.freeze({ install: AGY_NOT_INSTALLED, pins: ACP_CODES.binaryMismatch }) }),

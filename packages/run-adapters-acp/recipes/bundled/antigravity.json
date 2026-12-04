@@ -32,7 +32,7 @@
     }
   },
   "args": ["acp", "--disable-telemetry"],
-  "env": { "AGY_CLI_DISABLE_AUTO_UPDATE": "1", "AGY_ACP_FORCE_FILE_STORAGE": "1" },
+  "env": { "AGY_CLI_DISABLE_AUTO_UPDATE": "true", "AGY_ACP_FORCE_FILE_STORAGE": "1" },
   "model": { "billing": "plan", "maxTurns": 20, "maxToolCalls": 40, "hosts": ["cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "www.googleapis.com", "generativelanguage.googleapis.com"] },
   "keys": [{ "name": "ANTIGRAVITY_GEMINI_API_KEY", "env": "GEMINI_API_KEY" }],
   "keyMethod": "gemini-api-key",
