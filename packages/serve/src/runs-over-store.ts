@@ -46,6 +46,7 @@ import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, Ans
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
+import { WEB_TOOLS } from "./web-search.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
 import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
@@ -1076,7 +1077,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Its tools' providers, resolved before the run exists (tool-plane.ts) and kept in its launch body, so a claim reads them
   // back, never the settings of that moment. (The old start wrote them to serve.json; now they ride the launch row.) A key
   // the run carries resolves a tool as one the host holds would.
-  const tooling = await toolingOf(revision);
+  // A pane offers the server's own web_search and web_fetch whatever its agent grants (runner/pane-mcp.ts), so its plane
+  // resolves them as a run granted them would.
+  const granted = await toolingOf(revision);
+  const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
   const plane: Plane = tooling ? planeFor(withCarried(deps.planeEnv(), carried), tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
