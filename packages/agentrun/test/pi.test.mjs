@@ -15,7 +15,7 @@ import { WebSocketServer } from "ws";
 import { runLocal } from "../lib/cli.mjs";
 import { paneUp } from "../lib/pane.mjs";
 import { piPane } from "../lib/pi.mjs";
-import { applyAssistantEvent, commandFor, runPiTui } from "../lib/pi-tui.mjs";
+import { applyAssistantEvent, commandFor, runPiTui, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
 
 const TOKEN = "pi-test-token-0123456789";
@@ -218,6 +218,11 @@ test("a line typed is pi's RPC command: a prompt, or while a turn runs a steer o
   assert.deepEqual(commandFor("/usr/bin is where"), { rpc: { type: "prompt", message: "/usr/bin is where" } }, "a path is text");
   assert.equal(commandFor("   "), undefined);
   assert.equal(commandFor("!"), undefined);
+});
+
+test("the footer's usage, as pi's own: tokens in and out, the prompt cache's reads and writes when there are any, the cost", () => {
+  assert.equal(usageLine({ tokens: { input: 1200, output: 340, cacheRead: 0, cacheWrite: 0 }, cost: 0.0123 }), "in 1.2k out 340 $0.012");
+  assert.equal(usageLine({ tokens: { input: 1200, output: 340, cacheRead: 45_000, cacheWrite: 2_100 }, cost: 0.5 }), "in 1.2k out 340 R45k W2.1k $0.500");
 });
 
 test("pi's streamed message is drawn from its RPC deltas, a part missed (attached mid-message) started at the first event seen", () => {

@@ -65,6 +65,13 @@ test("pi's models.json: the run's model as its one model at the proxy, pi holdin
   assert.equal(provider.authHeader, undefined);
   assert.deepEqual([provider.models[0].id, provider.models[0].reasoning, provider.models[0].contextWindow], ["gpt-5.4-mini", true, 400_000]);
   assert.ok(!JSON.stringify(responses).includes("secret"), "no credential of the provider's");
+  assert.deepEqual(provider.models[0].cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, "a route with no cost: none");
+  // The route's price, its cache's included, as pi's own count of the session's cost reads it; an unpriced one, none.
+  const cost = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, tiers: [{ inputTokensAbove: 200_000, input: 6, output: 22.5, cacheRead: 0.6, cacheWrite: 7.5 }] };
+  const priced = piModels({ provider: { api: "openai-responses", origin: "https://upstream.invalid", credential: () => "secret" }, model: "gpt-5.4-mini", cost }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun;
+  assert.deepEqual(priced.models[0].cost, cost);
+  const unpriced = piModels({ provider: { api: "openai-responses", origin: "https://upstream.invalid", credential: () => "secret" }, model: "gpt-5.4-mini", cost, unpriced: true }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun;
+  assert.deepEqual(unpriced.models[0].cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
   const messages = piModels({ provider: { api: "anthropic-messages", origin: "https://upstream.invalid", credential: () => "secret" }, model: "claude-x" }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun;
   assert.equal(messages.baseUrl, "http://127.0.0.1:9", "Anthropic's client adds /v1/messages itself");
   assert.equal(messages.authHeader, true, "the proxy knows a session's request by its bearer key");
@@ -198,7 +205,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
   // OpenRouter's route is the server's own, on its key alone: what it takes it sends to the stand-in, path and all.
   const route = api === "openrouter"
     ? await routeOf(undefined, { OPENROUTER_API_KEY: "not-a-secret" }, "default", PI_WIRES, (target, init) => fetch(`${gateway.origin}${new URL(String(target)).pathname}`, init))
-    : { provider: { api, origin: gateway.origin, credential: async () => "not-a-secret" }, model: api === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
+    : { provider: { api, origin: gateway.origin, credential: async () => "not-a-secret" }, model: api === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5.4-mini", price: (_model, usage) => (usage.input * 1 + usage.output * 4 + usage.cacheRead * 0.1 + (usage.cacheWrite ?? 0) * 1.25) / 1e6, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1.25 } };
   const sandbox = sandboxForClaim();
   const logged = [];
   const fetched = [];
@@ -266,6 +273,14 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.equal(sandbox.made.length, 1, "one sandbox made for the call");
   assert.deepEqual(requests[0].tools.map((tool) => tool.name).sort(), ["bash", "edit", "mcp__agentrun__web_fetch", "read", "write"], "pi offered its own four and the agentrun MCP server's web_fetch, nothing else");
   assert.match(JSON.stringify(requests[0].input), /\/workspace/, "pi told its model it works in /workspace");
+  // pi's own count of the session's cost (its footer's) is what the run booked: the route's price is pi's model's.
+  const turns = await until(async () => {
+    const now = (await entries()).filter((e) => e.kind === "runner.turn");
+    return now.length >= 2 ? now : undefined;
+  }, `the turn's requests booked: ${said()}`);
+  const stats = await client.send({ type: "get_session_stats" });
+  assert.ok(stats.data.cost > 0, JSON.stringify(stats.data));
+  assert.ok(Math.abs(stats.data.cost - turns.reduce((sum, e) => sum + e.data.usd, 0)) < 1e-9, `pi's ${stats.data.cost} against the booked ${JSON.stringify(turns.map((e) => e.data.usd))}`);
   assert.ok(!JSON.stringify(requests[0]).includes(folder), "and named no folder of the runner's");
 
   // A person's `!command`: the same sandbox, its exit code back.

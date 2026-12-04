@@ -133,6 +133,11 @@ export function commandFor(text, { streaming = false, followUp = false } = {}) {
 /** A token count as the footer shows it: 950, 12.3k, 1.2M. */
 const count = (n) => (n < 1_000 ? `${n}` : n < 1_000_000 ? `${(n / 1_000).toFixed(n < 10_000 ? 1 : 0)}k` : `${(n / 1_000_000).toFixed(1)}M`);
 
+/** The session's usage as the footer says it, as pi's own footer does: tokens in and out, the prompt cache's reads (R) and
+ *  writes (W) when there are any, and its cost at the model's price (its cache's included). */
+export const usageLine = (stats) =>
+  [`in ${count(stats.tokens.input)}`, `out ${count(stats.tokens.output)}`, ...(stats.tokens.cacheRead ? [`R${count(stats.tokens.cacheRead)}`] : []), ...(stats.tokens.cacheWrite ? [`W${count(stats.tokens.cacheWrite)}`] : []), `$${stats.cost.toFixed(3)}`].join(" ");
+
 const userText = (message) => (typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""));
 
 /** pi's four tools' definitions, for how their calls are drawn. The edit tool's call is drawn without its preview,
@@ -257,7 +262,7 @@ export class PiScreen {
 
   drawFooter() {
     const model = this.state.model ? `${this.state.model.id}${this.state.thinkingLevel && this.state.thinkingLevel !== "off" ? ` (${this.state.thinkingLevel})` : ""}` : "";
-    const tokens = this.stats ? `in ${count(this.stats.tokens.input)} out ${count(this.stats.tokens.output)} $${this.stats.cost.toFixed(3)}` : "";
+    const tokens = this.stats ? usageLine(this.stats) : "";
     const context = this.stats?.contextUsage?.percent != null ? `${Math.round(this.stats.contextUsage.percent)}% context` : "";
     const name = this.state.sessionName ? `"${this.state.sessionName}"` : "";
     const link = this.link === "attached" ? "" : YELLOW(this.link);
