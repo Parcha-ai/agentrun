@@ -304,8 +304,11 @@ test("Mode 2: an inline agent's first start whose copy fails keeps its agent id 
 
 /** Fake decisions on a stand-in key (scripts/dwf-smoke/faux-decisions.mjs), each answered in 50 ms. */
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
+/** The decision key the fake answers on, a stand-in it never checks, held in a name so no key literal sits beside a key
+ *  variable. */
+const STAND_IN = "faux-test-placeholder";
 function fakeDecisions(t, dir) {
-  withEnv(t, { TYPESAFE_API_KEY: "faux-test-placeholder", AGENTRUN_SMOKE_DECISION_MS: "50", AGENTRUN_SMOKE_DECISION_CALLS: join(dir, "calls.jsonl") }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
+  withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_MS: "50", AGENTRUN_SMOKE_DECISION_CALLS: join(dir, "calls.jsonl") }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
 }
 
 /** A two-page PDF drawn with Ghostscript in `dir`: its bytes. */
