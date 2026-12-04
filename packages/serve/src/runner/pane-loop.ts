@@ -37,6 +37,7 @@ import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { adapterRunGate, capModelOf, claimLiveAt, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
@@ -62,14 +63,16 @@ export const ROLLOUT = `${MARK}.rollout`;
 /** The pane's model, sent as a Codex run's is (adapters.ts codexOf), since its session is Codex: on Codex's wire, the run's
  *  pinned model (else the one that wire chooses for the revision's `ref`) where providerFor sends it there (OpenAI's or
  *  OpenRouter's Responses API, serve's gateway, the ChatGPT plan, or the route's own translation for a model it translates
- *  onto the wire), priced by the catalog entry of whoever bills it (`priceOf`, by its `provider/model-id`); a plan's never.
- *  Throws, in providerFor's words, for a model Codex does not run here. */
-export async function paneModel(pinned: ModelRef | undefined, ref: string | undefined, env: NodeJS.ProcessEnv, priceOf: (named: string) => Promise<CodexAttachModel["price"]>): Promise<CodexAttachModel> {
+ *  onto the wire), priced by the catalog entry of whoever bills it (the run's route, `routeOf`, of its `provider/model-id`,
+ *  as an SDK run's ask is priced: askRouteOf, so a vendor this host reaches only through OpenRouter is priced as the model
+ *  OpenRouter runs, and no key of the vendor's own is asked for); a plan's never. Throws, in providerFor's words, for a
+ *  model Codex does not run here. */
+export async function paneModel(pinned: ModelRef | undefined, ref: string | undefined, env: NodeJS.ProcessEnv, routeOf: (named: string | undefined) => Promise<AskRoute>): Promise<CodexAttachModel> {
   const chosen = pinned ? { model: pinned } : await modelOn(CODEX_WIRE, env, ref, CODEX_CLI);
   if ("why" in chosen) throw new Error(chosen.why);
   const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
   const plan = provider.billing === "plan";
-  const price = plan ? undefined : await priceOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`);
+  const price = plan ? undefined : (await askRouteOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`, env, routeOf)).price;
   return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
 }
 
@@ -245,7 +248,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // Codex's model on Codex's wire (paneModel); pi's the run's route, as a native pi run reaches it.
             const model = cli === PI_CLI
               ? { pi: true as const, route: (route = await host.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, redact)) }
-              : { pi: false as const, codex: await paneModel(launch.model, body.model, modelEnv, async (named) => (route = await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price) };
+              : { pi: false as const, codex: await paneModel(launch.model, body.model, modelEnv, async (named) => (route = await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact))) };
             const modelName = model.pi ? model.route.model : model.codex.model;
             // The session's one model as the cap prices it: every request of the session goes on it (the session's policy).
             const capModel = route ? capModelOf(route) : planCapModel(modelName, "openai-responses", null);
