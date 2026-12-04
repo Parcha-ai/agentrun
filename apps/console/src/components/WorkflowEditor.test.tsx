@@ -24,6 +24,22 @@ describe("WorkflowEditor", () => {
     expect(box.textContent).not.toContain("Same as rev 1");
     expect(box.textContent).toMatch(/moved|connections? changed/);
   });
+  it("keeps each header to one row: the change summary and the check's words are cut short, with the whole in a title", async () => {
+    vi.useFakeTimers();
+    const validate = vi.fn(async () => ({ ok: true, issues: [], warnings: [] }));
+    await mount({ text: JSON.stringify(wf(["a", "b"]), null, 2), onText: () => {}, base: wf(["a"]), baseLabel: "revision 1, the saved one", validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    const summary = box.querySelector<HTMLElement>("[title^='1 new']")!;
+    expect(summary.title).toBe("1 new · 1 connection changed against revision 1, the saved one");
+    expect(summary.className).toMatch(/\btruncate\b/);
+    const checked = box.querySelector<HTMLElement>("[title='checked by the server']")!;
+    expect(checked.className).toMatch(/\btruncate\b/);
+    // Undo and redo sit in the summary's row, which does not wrap.
+    const row = summary.parentElement!;
+    expect(row.querySelector("[aria-label='Undo']")).toBeTruthy();
+    expect(row.className).not.toMatch(/flex-wrap/);
+    expect(checked.parentElement!.className).not.toMatch(/flex-wrap/);
+  });
   it("names a failed server check, shows the local checks, and asks again on Retry", async () => {
     vi.useFakeTimers();
     const validate = vi.fn(async () => { throw new ClientError(500, "internal", "boom"); });

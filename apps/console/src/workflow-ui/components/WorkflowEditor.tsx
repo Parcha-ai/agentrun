@@ -201,20 +201,27 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const rewired = diff ? diff.edges.added.length + diff.edges.removed.length : 0;
   const changes = diff ? diff.added.length + diff.changed.length + diff.rewritten.length + diff.removed.length + diff.moved.length + rewired : 0;
   const errors = rows.filter((r) => r.severity === "error").length;
+  // The graph's change against the base, in words. A narrow header cuts it short; its title keeps the whole.
+  const against = baseLabel ?? "the current revision";
+  const summary = diff && changes ? [diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ") : null;
+  const checkWords = server.mode === "pending" ? "checking..." : "checked by the server";
+  const movingWords = moving ? `Moving ${graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.` : "";
 
   return (
     <div className="grid min-h-0 grid-cols-1 border xl:grid-cols-[minmax(420px,5fr)_7fr]">
       <div className="flex min-h-0 flex-col border-b xl:border-b-0 xl:border-r">
-        <div className="flex items-center gap-3 border-b px-4 py-2">
-          <span className="caps text-label font-semibold">workflow.json</span>
-          <span className="font-mono text-label text-muted-foreground">{lines} lines</span>
+        {/* One row, as high as the graph's header beside it: the check's words give way first, cut short with the whole in
+            their title. */}
+        <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+          <span className="caps shrink-0 text-label font-semibold">workflow.json</span>
+          <span className="shrink-0 font-mono text-label text-muted-foreground">{lines} lines</span>
           <span className="flex-1" />
-          {readOnly ? <span className="caps text-label text-muted-foreground">Read-only</span> : <>
+          {readOnly ? <span className="caps shrink-0 text-label text-muted-foreground">Read-only</span> : <>
           {server.mode === "failed" && parsed.ok
-            ? <span className="font-mono text-label text-warning-text" title={server.failed}>server check failed, showing local checks <Button type="button" onClick={server.retry} size="xs" className="ml-1">Retry</Button></span>
-            : server.mode !== "lint" && parsed.ok && <span className="font-mono text-label text-muted-foreground">{server.mode === "pending" ? "checking..." : "checked by the server"}</span>}
-          {errors ? <span className="caps inline-flex items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
-            : <span className="caps text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
+            ? <span className="flex min-w-0 items-center font-mono text-label text-warning-text" title={server.failed}><span className="truncate">server check failed, showing local checks</span> <Button type="button" onClick={server.retry} size="xs" className="ml-1 shrink-0">Retry</Button></span>
+            : server.mode !== "lint" && parsed.ok && <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={checkWords}>{checkWords}</span>}
+          {errors ? <span className="caps inline-flex shrink-0 items-center gap-1 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> {errors} {errors === 1 ? "problem" : "problems"}</span>
+            : <span className="caps shrink-0 text-label text-success-text">{server.mode === "server" ? "Valid" : "Valid shape"}</span>}
           </>}
         </div>
         <div className="relative flex h-[560px] min-h-0 xl:h-[calc(100vh-390px)] xl:min-h-[440px]">
@@ -253,19 +260,20 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
         </ul>}
       </div>
       <div className="flex min-h-0 flex-col">
-        <div className="flex flex-wrap items-center gap-3 border-b px-4 py-2">
-          <span className="caps text-label font-semibold">Graph</span>
-          <span className="font-mono text-label text-muted-foreground">{nodesWord(drawnNodeCount(graph))}</span>
-          {diff && (changes
-            ? <span className="font-mono text-label">{[diff.added.length && `${diff.added.length} new`, diff.changed.length + diff.rewritten.length && `${diff.changed.length + diff.rewritten.length} edited`, diff.removed.length && `${diff.removed.length} removed`, diff.moved.length && `${diff.moved.length} moved`, !diff.moved.length && rewired && `${rewired} ${rewired === 1 ? "connection" : "connections"} changed`].filter(Boolean).join(" · ")} <span className="text-muted-foreground">against {baseLabel ?? "the current revision"}</span></span>
-            : <span className="font-mono text-label text-muted-foreground">Same as {baseLabel ?? "the current revision"}</span>)}
+        {/* One row, so undo and redo stay on it: the words give way, cut short with the whole in their title. */}
+        <div className="flex h-11 shrink-0 items-center gap-3 whitespace-nowrap border-b px-4">
+          <span className="caps shrink-0 text-label font-semibold">Graph</span>
+          <span className="shrink-0 font-mono text-label text-muted-foreground">{nodesWord(drawnNodeCount(graph))}</span>
+          {diff && (summary
+            ? <span className="min-w-0 truncate font-mono text-label" title={`${summary} against ${against}`}>{summary} <span className="text-muted-foreground">against {against}</span></span>
+            : <span className="min-w-0 truncate font-mono text-label text-muted-foreground" title={`Same as ${against}`}>Same as {against}</span>)}
           <span className="flex-1" />
-          {!parsed.ok && good.current && <span className="caps text-label text-warning-text">Showing the last JSON that parsed</span>}
-          {editable && moving && <span role="status" className="flex items-center gap-2 font-mono text-label">
-            Moving {graph.nodes.find((n) => n.path === moving)?.label ?? moving}: pick a place, or drop it on one.
-            <Button type="button" variant="ghost" size="xs" onClick={() => setMoving(null)}>Cancel</Button>
+          {!parsed.ok && good.current && <span className="caps min-w-0 truncate text-label text-warning-text" title="Showing the last JSON that parsed">Showing the last JSON that parsed</span>}
+          {editable && moving && <span role="status" className="flex min-w-0 items-center gap-2 font-mono text-label">
+            <span className="truncate" title={movingWords}>{movingWords}</span>
+            <Button type="button" variant="ghost" size="xs" className="shrink-0" onClick={() => setMoving(null)}>Cancel</Button>
           </span>}
-          {!readOnly && <span className="flex gap-1">
+          {!readOnly && <span className="flex shrink-0 gap-1">
             <Button type="button" variant="ghost" size="xs" aria-label="Undo" title="Undo on the canvas (Ctrl or Cmd+Z)" disabled={!editable || !history.canUndo} onClick={() => step(history.undo)}><Undo2 aria-hidden /></Button>
             <Button type="button" variant="ghost" size="xs" aria-label="Redo" title="Redo on the canvas (Shift+Ctrl or Cmd+Z)" disabled={!editable || !history.canRedo} onClick={() => step(history.redo)}><Redo2 aria-hidden /></Button>
           </span>}
