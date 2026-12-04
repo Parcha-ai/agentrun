@@ -3143,7 +3143,8 @@ cap allows." What one such call costs is known only after it has run, and monid'
 which such a call can pass. Which endpoints an agent may call is the control: grant them by name or by provider, and
 set each to deny or ask in tool settings. Web search and fetch are built in (`web_search`, `web_fetch`): a monid endpoint
 that searches the web or reads its pages is in one table (every endpoint of Exa, keenable, Parallel and SerpAPI, and
-dataforseo's `serp/google-organic` and `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`).
+dataforseo's `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`). dataforseo's
+`serp/google-organic` is not in it: it gives Google's ranking for a location, which `web_search` does not return.
 Granted beside the built-in tool that does its work, it saves with a warning (`reason` `built_in_web`): "monid:exa/answer
 searches the web; web_search is built in, so the agent doesn't need it." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
 harness, named on the wire with `__` for `:` and `/` (`monid__apollo__people__match`), asked about by default, and set by
