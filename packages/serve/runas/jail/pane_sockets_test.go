@@ -166,8 +166,8 @@ func TestListenerGateNamesWhyTheHostCantHold(t *testing.T) {
 }
 
 // listeningHelper is TestHelper's `listening JAIL MARKER`: on this thread, no_new_privs and a filter with a listener
-// held open, then the jail's pane, this process its caller, running a program that writes MARKER; it exits as the jail
-// does.
+// held open, then the jail's pane, this process its caller, running this test binary (static: it reads nothing but
+// itself, which the jail adds to its read set; a pane never reads /) to write MARKER; it exits as the jail does.
 func listeningHelper(args []string) int {
 	runtime.LockOSThread()
 	err := prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
@@ -178,9 +178,14 @@ func listeningHelper(args []string) int {
 		fmt.Fprintf(os.Stderr, "listening: %v\n", err)
 		return 3
 	}
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listening: %v\n", err)
+		return 3
+	}
 	// Started from this locked thread, the jail has the filter too.
-	cmd := exec.Command(args[0], "pane", "--parent", strconv.Itoa(os.Getpid()), "--read", "/", "--write", filepath.Dir(args[1]),
-		"--", "/bin/sh", "-c", "echo > "+args[1])
+	cmd := exec.Command(args[0], "pane", "--parent", strconv.Itoa(os.Getpid()), "--write", filepath.Dir(args[1]),
+		"--", self, "-test.run=^TestHelper$", "--", "touch", args[1])
 	cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdout, os.Stderr, []string{}
 	err = cmd.Run()
 	var exit *exec.ExitError

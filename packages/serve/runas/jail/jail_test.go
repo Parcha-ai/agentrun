@@ -160,6 +160,12 @@ func TestHelper(t *testing.T) {
 		}
 		fmt.Fprintf(os.Stderr, "outer: %v\n", err)
 		os.Exit(3)
+	case "touch":
+		// `-- touch PATH`: makes PATH, empty.
+		if err := os.WriteFile(args[1], nil, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "touch: %v\n", err)
+			os.Exit(3)
+		}
 	case "sleep":
 		// A program that never ends on its own (and, in init, tried to clear its parent-death signal); says ready.
 		fmt.Println("ready")
