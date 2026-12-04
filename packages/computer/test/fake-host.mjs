@@ -33,6 +33,8 @@ const STDIN_VERBS = new Set(["mount", "revoke"]);
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 /** What boot says, after install's own words, when install failed: nothing else ran. */
 const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
+/** What ready-stdio says on stderr once ready passed, before the bridge: init was started. */
+const READY_DONE = "ready: the daemon read back and init started";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -197,6 +199,17 @@ const START = Date.now();
  *    fake.bakes[i].ran lists the commands run on the seed before its snapshot, and .open its processes still open then.
  *    idByName: the snapshot's id is its name's (`team/<name>:default`), as E2B answers it, so a bake of a name made
  *    before builds over it: the same id, now the new build's.
+ *  - build: with bake, the hook has build (MachineBake.build), Daytona's way: "ok" (the image, named the bake's name,
+ *    holds the daemon given and the entrypoint's script, which only idles: a machine of it starts as a baked one does),
+ *    "fail" (it throws), or "hold" (it answers once fake.releaseBake() is called). Each build is in fake.builds. Each
+ *    build has an id of its own (BakedImage.build, Daytona's snapshot id), which find answers too; a build of a name the
+ *    fake holds answers that build, as Daytona's 409 does, and builds nothing.
+ *  - answersMachine: create answers the machine as the vendor's answer reads it ({ id, machine }), as Daytona's POST does.
+ *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
+ *  - oneShot: the host has run (MachineHost.run), Daytona's process/execute: one call runs a whole command as exec
+ *    would, its output whole once it ends. Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
+ *  - readyBreaks: how many ready-stdio bridges have their streams break before ready says a word, as a vendor's log
+ *    stream that dropped: nothing on stderr, stdout failed, whatever ready did in the machine.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -241,11 +254,15 @@ export function fakeHost({
 	images = [],
 	listImages = false,
 	idByName = false,
+	build,
+	answersMachine = false,
+	oneShot = false,
+	readyBreaks = 0,
 } = {}) {
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
+	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], oneShots: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -715,23 +732,25 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "ready") {
-			// ready: [r, r root-only paths, verify's five, then start's]: each step only once the one before passed.
-			const args = [...script.args];
-			const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
-			const verify = args.splice(0, 5);
 			queueMicrotask(() => {
-				if (rootOnly.length > 0) {
-					if (rootOnlyFail !== undefined) {
-						proc.out.push(`${rootOnlyFail}\n`);
-						return proc.exit(5);
-					}
-					m.rootOnly = rootOnly;
-				}
-				const said = verified(m, verify);
-				proc.out.push(said.out);
-				if (said.code !== 0) return proc.exit(said.code);
-				const [code, stderr] = startOn(m, proc, args);
+				const [code, stderr] = readyOn(m, proc, script.args);
 				proc.exit(code, stderr);
+			});
+			return proc;
+		}
+		if (kind === "ready-stdio") {
+			// ready-stdio: [d, r, then ready's arguments]: ready with every word of it on stderr (none on stdout, where the
+			// protocol's first frame goes), and only once it passed, the done line, then the bridge.
+			queueMicrotask(() => {
+				if (readyBreaks > 0) {
+					readyBreaks--;
+					return proc.break(new Error("the log stream broke"));
+				}
+				const [code, stderr] = readyOn(m, { out: proc.err }, script.args.slice(2));
+				if (stderr) proc.err.push(stderr);
+				if (code !== 0) return proc.exit(code);
+				proc.err.push(`${READY_DONE}\n`);
+				bridgeOn(m, proc);
 			});
 			return proc;
 		}
@@ -780,54 +799,82 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "stdio") {
-			fake.bridges = (fake.bridges ?? 0) + 1;
-			const listening = m.init !== undefined && !(waitingBridges > 0);
-			if (m.init !== undefined && waitingBridges > 0) waitingBridges--;
-			if (!listening) {
-				queueMicrotask(() => proc.exit(1, "computerd stdio: no daemon listens at /run/agentrun/computerd.sock (connect: no such file or directory)\n"));
-				return proc;
-			}
-			m.bridges = [...(m.bridges ?? []), proc];
-			if (holdsLoop) {
-				const handle = setInterval(() => {}, 1 << 30);
-				void proc.api.wait().then(() => clearInterval(handle));
-			}
-			// Its stdout in order: a frame waits while the bridge is held (fake.stall), and every frame after it waits behind it.
-			let sent = Promise.resolve();
-			const send = (line) =>
-				(sent = sent.then(async () => {
-					const wait = (proc.heldUntil ?? 0) - Date.now();
-					if (wait > 0) await new Promise((done) => setTimeout(done, wait));
-					proc.out.push(line);
-				}));
-			let buffered = "";
-			proc.onWrite = async (bytes) => {
-				// A machine that vanished under a hung transport: what is sent is taken, and nothing ever answers.
-				if (m.hung) return;
-				buffered += bytes.toString("utf8");
-				let at;
-				while ((at = buffered.indexOf("\n")) >= 0) {
-					const request = JSON.parse(buffered.slice(0, at));
-					buffered = buffered.slice(at + 1);
-					// A notification (no id: a cancel of a call the client gave up on) is kept apart, never answered.
-					if (typeof request.id !== "number") {
-						fake.notices.push({ machine: m.id, method: request.method, params: request.params });
-						continue;
-					}
-					fake.requests.push({ machine: m.id, method: request.method, params: request.params });
-					fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
-					// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
-					// never holds the requests sent after it on the same connection.
-					void Promise.resolve(onStep(request.method, m)).then(() => {
-						const reply = answer(m, request);
-						if (reply !== undefined) send(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
-					});
-				}
-			};
+			bridgeOn(m, proc);
 			return proc;
 		}
 		queueMicrotask(() => proc.exit(127, `the fake host runs only the adapter's scripts, not ${argv.join(" ").slice(0, 80)}`));
 		return proc;
+	}
+
+	/**
+	 * ready's work on m, its words on proc.out: [exit code, stderr]. ready: [r, r root-only paths, init's home and socket
+	 * folder, verify's five, then start's]: each step only once the one before passed. The folders made are m.made.
+	 */
+	function readyOn(m, proc, scriptArgs) {
+		const args = [...scriptArgs];
+		const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
+		const folders = args.splice(0, 2);
+		const verify = args.splice(0, 5);
+		if (rootOnly.length > 0) {
+			if (rootOnlyFail !== undefined) {
+				proc.out.push(`${rootOnlyFail}\n`);
+				return [5, ""];
+			}
+			m.rootOnly = rootOnly;
+		}
+		const said = verified(m, verify);
+		proc.out.push(said.out);
+		if (said.code !== 0) return [said.code, ""];
+		m.made = folders;
+		return startOn(m, proc, args);
+	}
+
+	/** The daemon's stdio bridge on proc: one whose requests a computerd answers, once init listens. */
+	function bridgeOn(m, proc) {
+		fake.bridges = (fake.bridges ?? 0) + 1;
+		const listening = m.init !== undefined && !(waitingBridges > 0);
+		if (m.init !== undefined && waitingBridges > 0) waitingBridges--;
+		if (!listening) {
+			queueMicrotask(() => proc.exit(1, "computerd stdio: no daemon listens at /run/agentrun/computerd.sock (connect: no such file or directory)\n"));
+			return;
+		}
+		m.bridges = [...(m.bridges ?? []), proc];
+		if (holdsLoop) {
+			const handle = setInterval(() => {}, 1 << 30);
+			void proc.api.wait().then(() => clearInterval(handle));
+		}
+		// Its stdout in order: a frame waits while the bridge is held (fake.stall), and every frame after it waits behind it.
+		let sent = Promise.resolve();
+		const send = (line) =>
+			(sent = sent.then(async () => {
+				const wait = (proc.heldUntil ?? 0) - Date.now();
+				if (wait > 0) await new Promise((done) => setTimeout(done, wait));
+				proc.out.push(line);
+			}));
+		let buffered = "";
+		proc.onWrite = async (bytes) => {
+			// A machine that vanished under a hung transport: what is sent is taken, and nothing ever answers.
+			if (m.hung) return;
+			buffered += bytes.toString("utf8");
+			let at;
+			while ((at = buffered.indexOf("\n")) >= 0) {
+				const request = JSON.parse(buffered.slice(0, at));
+				buffered = buffered.slice(at + 1);
+				// A notification (no id: a cancel of a call the client gave up on) is kept apart, never answered.
+				if (typeof request.id !== "number") {
+					fake.notices.push({ machine: m.id, method: request.method, params: request.params });
+					continue;
+				}
+				fake.requests.push({ machine: m.id, method: request.method, params: request.params });
+				fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
+				// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
+				// never holds the requests sent after it on the same connection.
+				void Promise.resolve(onStep(request.method, m)).then(() => {
+					const reply = answer(m, request);
+					if (reply !== undefined) send(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+				});
+			}
+		};
 	}
 
 	/** A pid1 machine's entrypoint becomes init once the daemon is in place with its marker this create's nonce, and the
@@ -872,6 +919,11 @@ export function fakeHost({
 			fake.calls.push(["create", req]);
 			await onStep("create", undefined);
 			if (create === "fail") throw new Refused("400: no such image");
+			// A vendor whose names are unique (facts.uniqueNames) refuses one a machine already carries, making nothing.
+			const named = req.labels["agentrun.computer.name"];
+			if (host.facts.uniqueNames && named !== undefined && [...machines.values()].some((one) => !one.deleted && one.labels["agentrun.computer.name"] === named)) {
+				throw new HostError("exists", `409: a machine named ${req.name} exists`);
+			}
 			const make = () => {
 				const m = add({ labels: req.labels, network: req.egress ? "open" : "none", image: req.image, lifetimeMs: req.lifetimeMs, state: starting > 0 ? "starting" : "running", startingReads: starting });
 				m.hidden = unlisted;
@@ -892,8 +944,9 @@ export function fakeHost({
 				// A baked image's machine starts with the daemon the seed had, in place, and no marker: no create's nonce.
 				const baked = fake.images.get(req.image);
 				if (baked !== undefined) {
-					m.daemon = { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
-					delete m.daemon.marker;
+					// A gutted image's machine has no daemon at its path: held refuses it (exit 6).
+					m.daemon = baked.gutted ? undefined : { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
+					if (m.daemon !== undefined) delete m.daemon.marker;
 					m.bakedFrom = req.image;
 				}
 				if (req.command && scriptOfWords(req.command)?.kind === "entrypoint") {
@@ -924,7 +977,8 @@ export function fakeHost({
 				await wait.promise;
 			}
 			void ctx;
-			return { id: make().id };
+			const m = make();
+			return answersMachine ? { id: m.id, machine: view(m) } : { id: m.id };
 		},
 		async get(id, ctx) {
 			const m = machines.get(id);
@@ -970,6 +1024,28 @@ export function fakeHost({
 						m.touched = clock.now();
 						return run(m, argv).api;
 					},
+					...(oneShot
+						? {
+								async run(id, argv, ctx) {
+									const m = machines.get(id);
+									const kind = scriptOfWords(argv)?.kind ?? rootVerb(argv) ?? "other";
+									await step(`once ${kind}`, ctx, m);
+									timers(m);
+									if (gone(m)) throw new NotFound(`machine ${id} not found`);
+									m.touched = clock.now();
+									fake.oneShots.push({ machine: id, kind });
+									const proc = run(m, argv).api;
+									await proc.end();
+									const text = async (stream) => {
+										const parts = [];
+										for await (const part of stream) parts.push(Buffer.from(part));
+										return Buffer.concat(parts).toString("utf8");
+									};
+									const [stdout, stderr, exitCode] = await Promise.all([text(proc.stdout), text(proc.stderr), proc.wait()]);
+									return { exitCode, stdout, stderr };
+								},
+							}
+						: {}),
 				}),
 		...(fileApi && facts.connect !== "dial"
 			? {
@@ -1028,7 +1104,7 @@ export function fakeHost({
 										await step("find", ctx);
 										fake.finds.push(name);
 										const held = [...fake.images.entries()].find(([, one]) => one.name === name);
-										return held === undefined ? undefined : { image: held[0] };
+										return held === undefined ? undefined : { image: held[0], ...(held[1].build === undefined ? {} : { build: held[1].build }) };
 									},
 								}
 							: {}),
@@ -1061,6 +1137,26 @@ export function fakeHost({
 							fake.images.set(image, { daemon: { ...m.daemon }, rootOnly: m.rootOnly, from: id, name });
 							return { image, ...(expiresIn === undefined ? {} : { expiresAt: new Date(Date.now() + expiresIn) }) };
 						},
+						...(build === undefined
+							? {}
+							: {
+									async build(req, ctx) {
+										await step("build", ctx);
+										fake.builds.push({ name: req.name, image: req.image, sha256: req.sha256, daemon: Buffer.from(req.daemon), entrypoint: { ...req.entrypoint }, timeoutMs: ctx.timeoutMs });
+										if (build === "hold") {
+											const wait = deferred();
+											heldBakes.push(wait);
+											await wait.promise;
+										}
+										if (build === "fail") throw new Error("500: the build failed");
+										// A name the vendor holds is that build's (Daytona's 409, then that snapshot polled): no new build.
+										const had = fake.images.get(req.name);
+										if (had !== undefined) return { image: req.name, build: had.build };
+										const id = `build-${++counter}`;
+										fake.images.set(req.name, { daemon: { path: DAEMON, bytes: Buffer.from(req.daemon) }, name: req.name, built: true, build: id, script: req.entrypoint.script, from: req.image });
+										return { image: req.name, build: id };
+									},
+								}),
 						async forget(image, ctx) {
 							await step("forget", ctx);
 							fake.forgotten.push(image);
@@ -1111,6 +1207,10 @@ export function fakeHost({
 	/** An image whose daemon reads another sha256 from now on, in every machine made from it after this. */
 	fake.tamper = (image) => {
 		fake.images.get(image).tampered = true;
+	};
+	/** An image with no daemon at its path from now on, in every machine made from it after this: held refuses it. */
+	fake.gut = (image) => {
+		fake.images.get(image).gutted = true;
 	};
 	/** The machines a bake made (seeds): those whose request carried no computer name label. */
 	fake.seeds = () => [...machines.values()].filter((m) => m.request !== undefined && m.request.labels["agentrun.computer"] === undefined);
