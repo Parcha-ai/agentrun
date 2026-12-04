@@ -744,7 +744,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-        run: gh run cancel "$RUN_ID"
+        # A run GITHUB_TOKEN cancels starts no workflow_run workflow, so release-retry is dispatched for it first (a dispatch
+        # is the one event that token starts a workflow with): it waits for this run to stop, then re-runs it. The cancel
+        # stops this step too, so it comes last.
+        run: |
+          gh workflow run release-retry.yml --ref main -f run_id="$RUN_ID" || echo "::warning::release-retry could not be dispatched for run $RUN_ID: re-run its cancelled jobs by hand"
+          gh run cancel "$RUN_ID"
 
   # AgentRun Server's container image, built from the same reviewed tag (packages/serve/docker/Dockerfile) for linux/amd64 and
   # linux/arm64, each on its own native runner: under QEMU the arm64 build took over half an hour. The image lays its packages
