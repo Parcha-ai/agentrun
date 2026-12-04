@@ -14,6 +14,7 @@ import { after, describe, it } from "node:test";
 import "./teardown.mjs";
 import { DaemonClient } from "../../dist/index.js";
 import { childCommands } from "../../dist/hosted/scripts.js";
+import { daemonUpload } from "./upload.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8" });
@@ -31,15 +32,14 @@ describe("the E2B provider's commands in a root desktop container", { skip: LIVE
 	it("installs the daemon, init drives the display it is given, and deadline.extend moves up to --max-deadline and no further", async () => {
 		const name = `computer-e2b-${randomBytes(6).toString("hex")}`;
 		names.push(name);
-		const arch = docker("version", "--format", "{{.Server.Arch}}").trim();
-		const daemon = fileURLToPath(new URL(`../../dist/computerd-linux-${arch}`, import.meta.url));
+		// The daemon's upload as the provider sends it (its gzip), and the daemon's own sha256, which the install prints.
+		const { file, sha } = await daemonUpload();
 		const recipe = readFileSync(DOCKERFILE);
 		const image = `agentrun-computer-desktop:${createHash("sha256").update(recipe).digest("hex").slice(0, 12)}`;
 		execFileSync("docker", ["build", "--quiet", "--tag", image, "-"], { input: recipe, stdio: ["pipe", "ignore", "inherit"] });
 		// Root with the two capabilities init --own-network needs, as root in E2B's microVM holds.
 		docker("run", "--detach", "--name", name, "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN", image, "sleep", "600");
-		docker("cp", daemon, `${name}:${STAGING}`);
-		const sha = createHash("sha256").update(readFileSync(daemon)).digest("hex");
+		docker("cp", file, `${name}:${STAGING}`);
 		const deadline = new Date(Date.now() + 300_000);
 		const most = new Date(deadline.getTime() + 600_000);
 		const commands = childCommands({ staging: STAGING, deadline: deadline.toISOString(), user: "1000:1000", display: ":7", maxDeadline: most.toISOString() });

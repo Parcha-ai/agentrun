@@ -7,11 +7,13 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket } from "ws";
 import { ATTACH_CODEX_VERSION, RUNNER_FEATURES_OFF, sessionConfig } from "../dist/runner/codex-attach.js";
 import { PANE_METHODS, PANE_NOTIFICATIONS, configKeyAllowed, screen } from "../dist/runner/codex-front-methods.js";
-import { startCodexFront } from "../dist/runner/codex-front.js";
+import { closeReason, startCodexFront } from "../dist/runner/codex-front.js";
+import { startUpstream } from "../dist/runner/codex-upstream.js";
 
 const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-surface.json", import.meta.url), "utf8"));
 const CTX = { root: "/workspace", home: "/srv/runner/panes/run-1/codex" };
@@ -134,31 +136,47 @@ test("the session's config runs nothing on the runner: no notify command, and ev
   assert.doesNotMatch(config, /^\[hooks\]|^\[mcp_servers\.(?!agentrun)/m);
 });
 
-/** A stand-in app-server that answers every request and keeps every message it got. */
+/** A stand-in app-server on its stdio (the connection the front shares, codex-upstream.ts): it answers every request,
+ *  a thread's start with a thread, and keeps every message it got but the connection's own initialize. `say` writes a
+ *  message of its own. */
 async function standIn(t) {
   const got = [];
-  const conns = [];
-  const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-  wss.on("connection", (ws) => {
-    conns.push(ws);
-    ws.on("message", (data, binary) => {
-      if (binary) return void got.push({ binary: true });
-      const message = JSON.parse(data.toString());
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const say = (message) => output.write(`${JSON.stringify(message)}\n`);
+  let partial = "";
+  let bytes = 0;
+  let ready = false;
+  input.setEncoding("utf8");
+  input.on("data", (chunk) => {
+    if (ready) bytes += Buffer.byteLength(chunk);
+    const lines = (partial + chunk).split("\n");
+    partial = lines.pop();
+    for (const line of lines) {
+      const message = JSON.parse(line);
+      if (message.id === "agentrun-upstream-initialize") {
+        say({ id: message.id, result: { userAgent: "stand-in" } });
+        continue;
+      }
+      if (message.method === "initialized" && !got.length) continue;
       got.push(message);
-      if (message.method && message.id !== undefined) ws.send(JSON.stringify({ id: message.id, result: { echoed: message.method } }));
-    });
+      if (message.method && message.id !== undefined) say({ id: message.id, result: { echoed: message.method, ...(message.method === "thread/start" ? { thread: { id: "t1", cwd: "/workspace" } } : {}) } });
+    }
   });
-  await once(wss, "listening");
-  t.after(() => wss.close());
-  return { port: wss.address().port, got, conns };
+  const upstream = startUpstream({ input, output, version: ATTACH_CODEX_VERSION });
+  await upstream.ready;
+  await new Promise((resolve) => setImmediate(resolve));
+  ready = true;
+  t.after(() => upstream.close());
+  return { upstream, got, say, output, bytes: () => bytes, token: randomBytes(32).toString("base64url") };
 }
 
 test("the front: a refused request never reaches app-server and the TUI is told why; an unknown notification and a binary frame are dropped; a TUI's reply to app-server's own request (an approval) goes through", { timeout: 30_000 }, async (t) => {
   const app = await standIn(t);
   const lines = [];
-  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run"), log: (line) => lines.push(line) });
+  const front = await startCodexFront({ upstream: app.upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run"), log: (line) => lines.push(line) });
   t.after(() => front.close());
-  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${randomBytes(8).toString("hex")}` } });
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${app.token}` } });
   const got = [];
   ws.on("message", (data) => got.push(JSON.parse(data.toString())));
   await once(ws, "open");
@@ -174,7 +192,6 @@ test("the front: a refused request never reaches app-server and the TUI is told 
   ws.send(JSON.stringify({ method: "fuzzyFileSearch/sessionUpdate", params: {} }));
   ws.send(Buffer.from([1, 2, 3]), { binary: true });
   ws.send("not json");
-  ws.send(JSON.stringify({ id: "srv-7", result: { decision: "decline" } }));
   ws.send(JSON.stringify({ method: "initialized" }));
   ws.send(JSON.stringify({ id: 4, method: "thread/start", params: { cwd: "/srv/runner", config: { notify: ["x"], model_reasoning_effort: "low" } } }));
   ws.send(JSON.stringify({ id: 5, method: "turn/interrupt", params: { threadId: "t", turnId: "u" } }));
@@ -185,10 +202,17 @@ test("the front: a refused request never reaches app-server and the TUI is told 
   assert.equal(got.find((m) => m.id === 3).error.code, -32602);
   assert.equal(got.find((m) => m.id === 4).result.echoed, "thread/start");
   assert.equal(got.find((m) => m.id === 5).result.echoed, "turn/interrupt");
+  // app-server's own request on the TUI's thread, and the TUI's answer to it; an answer to a request it was never sent
+  // goes nowhere.
+  app.say({ id: 7, method: "item/commandExecution/requestApproval", params: { threadId: "t1", turnId: "u", itemId: "i", command: "ls" } });
+  await until(() => got.some((m) => m.id === 7 && m.method));
+  ws.send(JSON.stringify({ id: 7, result: { decision: "decline" } }));
+  ws.send(JSON.stringify({ id: 8, result: { decision: "accept" } }));
   await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.deepEqual(app.got.map((m) => m.method ?? m.id), ["srv-7", "initialized", "thread/start", "turn/interrupt"], "only the reply, the TUI's notice and the offered requests reach app-server, in their order");
+  const tuis = app.got.filter((m) => m.method !== "thread/inject_items");
+  assert.deepEqual(tuis.map((m) => m.method ?? m.id), ["thread/start", "turn/interrupt", 7], "only the offered requests and the TUI's answer to app-server's request reach app-server, in their order; the TUI's notice was the connection's to send, once");
   assert.deepEqual(app.got.find((m) => m.method === "thread/start").params, { cwd: "/workspace", config: { model_reasoning_effort: "low" } });
-  assert.deepEqual(app.got[0], { id: "srv-7", result: { decision: "decline" } });
+  assert.deepEqual(tuis.at(-1), { id: 7, result: { decision: "decline" } });
   assert.ok(lines.some((line) => /refused the TUI's fs\/readFile/.test(line)), "each refusal is logged");
   assert.ok(lines.some((line) => /thread\/start went without/.test(line) && line.includes("config.notify") && line.includes('cwd "/srv/runner"')), "each dropped field is logged");
 });
@@ -322,9 +346,9 @@ test("a malformed request is refused, never thrown on: each screened method, giv
 test("the front answers a request it cannot read with an error and goes on: a turn whose input holds null, or a mention with no path, never ends the runner's process", { timeout: 30_000 }, async (t) => {
   const app = await standIn(t);
   const lines = [];
-  const front = await startCodexFront({ upstream: app.port, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run"), log: (line) => lines.push(line) });
+  const front = await startCodexFront({ upstream: app.upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run"), log: (line) => lines.push(line) });
   t.after(() => front.close());
-  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${randomBytes(8).toString("hex")}` } });
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${app.token}` } });
   const got = [];
   ws.on("message", (data) => got.push(JSON.parse(data.toString())));
   await once(ws, "open");
@@ -336,5 +360,97 @@ test("the front answers a request it cannot read with an error and goes on: a tu
   for (let i = 0; i < 250 && ![1, 2, 3, 4].every((id) => got.some((m) => m.id === id)); i++) await new Promise((resolve) => setTimeout(resolve, 20));
   for (const id of [1, 2, 3]) assert.equal(got.find((m) => m.id === id)?.error?.code, -32602, `request ${id} refused: ${JSON.stringify(got)}`);
   assert.equal(got.find((m) => m.id === 4)?.result?.echoed, "turn/start", "the next request goes on");
-  assert.deepEqual(app.got.map((m) => m.id), [4], "only the well-formed turn reaches app-server");
+  assert.deepEqual(app.got.map((m) => [m.method, m.params.input[0].text]), [["turn/start", "hi"]], "only the well-formed turn reaches app-server");
+});
+
+test("the front lets in only the session's token, on every attach: another bearer, or none, is refused 401 before a WebSocket opens, before, beside and after a TUI it let in; no byte goes to app-server and no attach is counted; no log line holds the token", { timeout: 30_000 }, async (t) => {
+  const app = await standIn(t);
+  let attached = 0;
+  const upstream = { ...app.upstream, attach: (client) => (attached++, app.upstream.attach(client)) };
+  const clock = { attach: 0 };
+  const lines = [];
+  const front = await startCodexFront({ upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run"), clock: { attach: { start: () => clock.attach++, end: () => {} }, work: { start: () => assert.fail("no work"), end: () => {} } }, log: (line) => lines.push(line) });
+  t.after(() => front.close());
+  const connect = (headers) =>
+    new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers });
+      ws.once("unexpected-response", (_req, res) => (resolve({ status: res.statusCode }), ws.terminate()));
+      ws.once("open", () => resolve({ status: "open", ws }));
+      ws.once("error", () => undefined);
+    });
+  const near = [`Bearer ${randomBytes(32).toString("base64url")}`, `Bearer ${app.token}x`, `Bearer ${app.token.slice(0, -1)}`, app.token, `bearer ${app.token}`, `Bearer  ${app.token}`];
+  const refusedAll = async (when) => {
+    for (const authorization of near) assert.equal((await connect({ authorization })).status, 401, `${when}: ${authorization.slice(0, 7)}…`);
+    assert.equal((await connect({})).status, 401, `${when}: no bearer`);
+  };
+  const nothing = (when, n) => {
+    assert.equal(app.bytes(), 0, `${when}: a byte reached app-server`);
+    assert.equal(attached, n, `${when}: an attach on app-server's connection`);
+    assert.equal(clock.attach, n, `${when}: an attach on the clock`);
+  };
+  await refusedAll("before any TUI");
+  nothing("before any TUI", 0);
+  const first = await connect({ authorization: `Bearer ${app.token}` });
+  assert.equal(first.status, "open");
+  nothing("the TUI let in", 1);
+  await refusedAll("beside a TUI let in");
+  nothing("beside a TUI let in", 1);
+  first.ws.close();
+  await once(first.ws, "close");
+  await refusedAll("after it left");
+  const second = await connect({ authorization: `Bearer ${app.token}` });
+  assert.equal(second.status, "open", "the token lets in again");
+  second.ws.terminate();
+  nothing("after it left", 2);
+  assert.deepEqual(app.got, []);
+  assert.equal(lines.filter((line) => /refused a caller/.test(line)).length, 3 * (near.length + 1), "each refusal is logged");
+  for (const line of lines) assert.ok(!line.includes(app.token) && !line.includes(app.token.slice(0, 16)), `a log line holds the token: ${line.slice(0, 40)}…`);
+});
+
+test("two TUIs on one pane: each request is answered to the TUI that asked, under its own id, and each gets its own thread's events", { timeout: 30_000 }, async (t) => {
+  const app = await standIn(t);
+  const front = await startCodexFront({ upstream: app.upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run") });
+  t.after(() => front.close());
+  const open = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${app.token}` } });
+    const got = [];
+    ws.on("message", (data) => got.push(JSON.parse(data.toString())));
+    await once(ws, "open");
+    t.after(() => ws.terminate());
+    return { ws, got };
+  };
+  const one = await open();
+  const two = await open();
+  one.ws.send(JSON.stringify({ id: 1, method: "thread/list", params: {} }));
+  two.ws.send(JSON.stringify({ id: 1, method: "thread/loaded/list", params: {} }));
+  one.ws.send(JSON.stringify({ id: 2, method: "thread/start", params: {} }));
+  for (let i = 0; i < 250 && !(one.got.some((m) => m.id === 2) && two.got.some((m) => m.id === 1)); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(one.got.find((m) => m.id === 1).result.echoed, "thread/list");
+  assert.equal(two.got.find((m) => m.id === 1).result.echoed, "thread/loaded/list");
+  app.say({ method: "turn/started", params: { threadId: "t1", turn: { id: "u" } } });
+  app.say({ method: "thread/status/changed", params: { threadId: "t1", status: { type: "active" } } });
+  for (let i = 0; i < 250 && !two.got.some((m) => m.method === "thread/status/changed"); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(one.got.some((m) => m.method === "turn/started"), "the thread's own TUI gets its events");
+  assert.ok(!two.got.some((m) => m.method === "turn/started"), "the other doesn't");
+  assert.ok(two.got.some((m) => m.method === "thread/status/changed"), "a broadcast reaches both");
+});
+
+test("app-server's end closes a TUI with 1011 and the reason, cut to a close frame's 123 bytes at a character, whatever the reason's script", { timeout: 30_000 }, async (t) => {
+  assert.equal(closeReason("short"), "short");
+  for (const text of ["a".repeat(300), "é".repeat(200), "日本語".repeat(80), "😀".repeat(70), `x${"é".repeat(61)}`]) {
+    const cut = closeReason(text);
+    assert.ok(Buffer.byteLength(cut) <= 123 && Buffer.byteLength(cut) > 119, `${text.slice(0, 4)}: ${Buffer.byteLength(cut)} bytes`);
+    assert.ok(text.startsWith(cut) && !cut.includes("\uFFFD"), "a prefix, cut at a character");
+  }
+  const app = await standIn(t);
+  const front = await startCodexFront({ upstream: app.upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run") });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${app.token}` } });
+  await once(ws, "open");
+  app.output.destroy(new Error("é".repeat(200)));
+  const [code, reason] = await once(ws, "close");
+  assert.equal(code, 1011);
+  assert.match(reason.toString(), /^app-server ended: its output failed: é+$/);
+  assert.ok(reason.length <= 123);
 });

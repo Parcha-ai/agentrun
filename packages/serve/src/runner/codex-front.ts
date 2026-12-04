@@ -22,14 +22,17 @@
 // upgrade to offer. The run's model proxy sends every request on the run's model, so another one picked there would be
 // shown and never used.
 //
-// The front makes no decision of its own about who may connect. Each connection is opened to app-server with the
-// caller's own Authorization header, and app-server's refusal (its capability token) is passed back as it is.
-import { randomUUID } from "node:crypto";
+// Who may connect: the caller whose bearer is the session's token (the server's attach proxy puts it in place of the
+// person's own, agent-attach.ts), checked here in constant time; any other is refused 401 before a WebSocket opens.
+// app-server listens on nothing (it runs in the pane's jail, on its stdin and stdout), so the front is the one check.
+// Every TUI let in shares app-server's one connection (codex-upstream.ts), each screened here first, the same way.
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { PANE_NOTIFICATIONS, screen } from "./codex-front-methods.js";
+import type { RpcMessage, Upstream, UpstreamClient } from "./codex-upstream.js";
 
 /** A command for the run's computer: its argv, folder, time, the environment it adds, the bytes kept of each stream, and
  *  the signal that stops it there (a person's interrupt of their own `!command`). */
@@ -37,8 +40,10 @@ export type FrontCommand = { readonly argv: readonly string[]; readonly cwd: str
 export type FrontRun = (command: FrontCommand) => Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
 export type CodexFrontOptions = {
-  /** app-server's loopback port. */
-  readonly upstream: number;
+  /** app-server's one connection (codex-upstream.ts), which every TUI let in shares. */
+  readonly upstream: Upstream;
+  /** The session's token: a caller is let in only on `Authorization: Bearer <token>`. */
+  readonly token: string;
   /** Where the front listens (the runner's live bind, loopback otherwise). */
   readonly bind: string;
   /** Runs a command in the run's computer: its exit, its streams, and whether its time ran out. */
@@ -121,6 +126,13 @@ const parse = (data: RawData): Record<string, unknown> | undefined => {
   }
 };
 
+/** A close frame's reason: at most 123 bytes of UTF-8 (RFC 6455; ws throws past it), cut at a character. */
+export const closeReason = (text: string): string => {
+  let out = text;
+  while (Buffer.byteLength(out) > 123) out = [...out].slice(0, -1).join("");
+  return out;
+};
+
 export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFront> {
   const { log } = opts;
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 256 << 20 });
@@ -129,24 +141,23 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
    *  TUI) stops the command in the sandbox, since app-server, which never saw the turn, could not. */
   const shells = new Map<string, AbortController>();
   const http = createServer((_req, res) => res.writeHead(426, { connection: "close" }).end());
+  const digest = (text: string) => createHash("sha256").update(text).digest();
+  const expected = digest(`Bearer ${opts.token}`);
   http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    const headers: Record<string, string> = {};
-    if (typeof req.headers.authorization === "string") headers.authorization = req.headers.authorization;
-    const upstream = new WebSocket(`ws://127.0.0.1:${opts.upstream}`, { headers, perMessageDeflate: false, maxPayload: 256 << 20 });
-    upstream.once("unexpected-response", (_request, response) => {
-      socket.end(`HTTP/1.1 ${response.statusCode ?? 502} ${response.statusMessage ?? "Bad Gateway"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-      upstream.terminate();
-    });
-    upstream.once("error", () => socket.destroy());
-    upstream.once("open", () => {
-      wss.handleUpgrade(req, socket, head, (client) => {
-        sockets.add(client).add(upstream);
-        pump(client, upstream);
-      });
+    const given = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    if (!timingSafeEqual(digest(given), expected)) {
+      // Said without the header: a near miss of the token is the token.
+      log?.(`codex-front: refused a caller ${given ? "with another bearer" : "with no bearer"} (401)`);
+      socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (client) => {
+      sockets.add(client);
+      pump(client);
     });
   });
 
-  function pump(client: WebSocket, upstream: WebSocket): void {
+  function pump(client: WebSocket): void {
     const cwds = new Map<string, string>();
     /** The ids of the TUI's model/list and thread/start requests still unanswered. */
     const lists = new Set<unknown>();
@@ -161,59 +172,54 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         opts.clock?.attach.end(Date.now());
       }
       sockets.delete(client);
-      sockets.delete(upstream);
+      upstream.close();
     };
-    const drop = () => {
-      settle();
-      client.terminate();
-      upstream.terminate();
-    };
-    // A close is passed on with its code, so app-server reads the TUI's quit as a close and not a reset (and the TUI
-    // app-server's); a side dropped without one (1006) drops the other.
-    const passOn = (to: WebSocket) => (code: number, reason: Buffer) => {
-      settle();
-      if (code === 1006 || code === 1015) return drop();
-      if (to.readyState === WebSocket.OPEN) to.close(code === 1005 ? undefined : code, code === 1005 ? undefined : reason);
-    };
-    client.on("close", passOn(upstream)).on("error", drop);
-    upstream.on("close", passOn(client)).on("error", drop);
-
-    upstream.on("message", (data, binary) => {
-      if (!binary) {
-        const message = parse(data);
-        if (typeof message?.id === "string" && message.id.startsWith(OWN)) {
-          if (message.error) log?.(`codex-front: app-server refused the front's ${message.id}: ${JSON.stringify(message.error).slice(0, 300)}`);
-          return;
-        }
-        // A thread's folder, from whichever of app-server's messages names the thread (thread/started, a start's or a
-        // resume's answer).
-        const thread = ((message?.params as { thread?: unknown } | undefined)?.thread ?? (message?.result as { thread?: unknown } | undefined)?.thread) as { id?: unknown; cwd?: unknown; environments?: { cwd?: unknown }[] } | undefined;
-        const cwd = thread?.environments?.[0]?.cwd ?? thread?.cwd;
-        if (typeof thread?.id === "string" && typeof cwd === "string") cwds.set(thread.id, cwd);
-        // The thread the TUI started gets its rollout before the TUI learns its id, so whatever the TUI sends about it
-        // comes after; app-server's answer to the item is the front's own.
-        if (message && message.id !== undefined && starts.delete(message.id) && typeof thread?.id === "string" && upstream.readyState === WebSocket.OPEN) {
-          upstream.send(JSON.stringify({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId: thread.id, items: [{ type: "other" }] } }));
-        }
-        if (message && message.id !== undefined && lists.delete(message.id)) {
-          const result = message.result as { data?: unknown } | undefined;
-          const ours = Array.isArray(result?.data) ? (result.data as Record<string, unknown>[]).filter((entry) => entry.model === opts.model || entry.id === opts.model) : [];
-          if (ours.length) return void toClient({ ...message, result: { ...result, data: ours.map((entry) => ({ ...entry, isDefault: true, upgrade: null, upgradeInfo: null, availabilityNux: null })), nextCursor: null } });
-        }
-      }
-      if (client.readyState === WebSocket.OPEN) client.send(data, { binary });
+    // The TUI's end leaves app-server's connection to the others; app-server's end closes every TUI's, said why.
+    const upstream: UpstreamClient = opts.upstream.attach({
+      message: (message) => fromUpstream(message),
+      ended: (reason) => {
+        settle();
+        if (client.readyState === WebSocket.OPEN) client.close(1011, closeReason(`app-server ended: ${reason}`));
+        else client.terminate();
+      },
     });
+    client.on("close", settle).on("error", () => (settle(), client.terminate()));
+
+    function fromUpstream(message: RpcMessage): void {
+      if (typeof message.id === "string" && message.id.startsWith(OWN)) {
+        if (message.error) log?.(`codex-front: app-server refused the front's ${message.id}: ${JSON.stringify(message.error).slice(0, 300)}`);
+        return;
+      }
+      // A thread's folder, from whichever of app-server's messages names the thread (thread/started, a start's or a
+      // resume's answer).
+      const thread = ((message.params as { thread?: unknown } | undefined)?.thread ?? (message.result as { thread?: unknown } | undefined)?.thread) as { id?: unknown; cwd?: unknown; environments?: { cwd?: unknown }[] } | undefined;
+      const cwd = thread?.environments?.[0]?.cwd ?? thread?.cwd;
+      if (typeof thread?.id === "string" && typeof cwd === "string") cwds.set(thread.id, cwd);
+      // The thread the TUI started gets its rollout before the TUI learns its id, so whatever the TUI sends about it
+      // comes after; app-server's answer to the item is the front's own.
+      // An answer (no method): app-server's own requests have ids of their own, which may equal a TUI's.
+      const answer = message.method === undefined && message.id !== undefined;
+      if (answer && starts.delete(message.id) && typeof thread?.id === "string" && upstream.open) {
+        upstream.send({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId: thread.id, items: [{ type: "other" }] } });
+      }
+      if (answer && lists.delete(message.id)) {
+        const result = message.result as { data?: unknown } | undefined;
+        const ours = Array.isArray(result?.data) ? (result.data as Record<string, unknown>[]).filter((entry) => entry.model === opts.model || entry.id === opts.model) : [];
+        if (ours.length) return void toClient({ ...message, result: { ...result, data: ours.map((entry) => ({ ...entry, isDefault: true, upgrade: null, upgradeInfo: null, availabilityNux: null })), nextCursor: null } });
+      }
+      toClient(message);
+    }
 
     // Deny by default (codex-front-methods.ts): a request goes on only as its method's rule screens it, a notification only
     // when it is one app-server is sent, and a reply to app-server's own request (an approval, an answer) as it is. Each
     // goes as the front read it, written again, so app-server reads the params that were screened and nothing else.
-    const toUpstream = (message: unknown) => upstream.readyState === WebSocket.OPEN && upstream.send(JSON.stringify(message));
+    const toUpstream = (message: RpcMessage) => upstream.send(message);
     client.on("message", (data, binary) => {
       const message = binary ? undefined : parse(data);
       if (!message) return void log?.("codex-front: a TUI frame that is no JSON-RPC message was dropped");
       const { id, method } = message;
       if (typeof method !== "string") {
-        if (id !== undefined && id !== null && ("result" in message || "error" in message)) toUpstream(message);
+        if (id !== undefined && id !== null && ("result" in message || "error" in message)) toUpstream({ id, ...("error" in message ? { error: message.error } : { result: message.result }) });
         else log?.("codex-front: a TUI message with no method that answers nothing was dropped");
         return;
       }
@@ -290,9 +296,9 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       toClient({ method: "item/completed", params: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
       toClient({ method: "turn/completed", params: { threadId, turn: turn(status, completedAt) }, emittedAtMs: Date.now() });
-      if (upstream.readyState === WebSocket.OPEN) {
+      if (upstream.open) {
         const text = userShellRecord(command, exitCode, completedAt - startedAt, output);
-        upstream.send(JSON.stringify({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } }));
+        upstream.send({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });
       }
       log?.(`codex-front: a person's command ran in the box (exit ${exitCode ?? "signal"}, ${completedAt - startedAt} ms)`);
     }

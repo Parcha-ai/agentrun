@@ -23,26 +23,22 @@ const extracted = (url, { text, usage }) => json({
 });
 
 /** A Web whose fetch and search go to a fake Parallel answering `answer(path, body)`, behind a cap that books as
- *  serve's paidRequest does: a 2xx, a 408 or a 5xx at what Pay's `charged` says, never above the hold; another 4xx at
- *  $0; a send that throws at the hold. */
+ *  serve's paidRequest does (settledUsd): a 2xx, a 408 or a 5xx at what its send says it cost, never above the hold;
+ *  another 4xx at $0; a send that throws at the hold. */
 function parallelWeb(answer) {
   const booked = [];
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const pay = async (fee, send, charged, settled) => {
-    let response;
+  const pay = async (fee, send) => {
+    let sent;
     try {
-      response = await send();
+      sent = await send(fee.usd);
     } catch (error) {
       booked.push({ name: fee.name, hold: fee.usd, usd: fee.usd });
       throw error;
     }
-    const said = charged?.();
-    const billed = (response.status >= 200 && response.status < 300) || response.status === 408 || response.status >= 500;
-    const usd = !billed ? 0 : typeof said === "number" && Number.isFinite(said) && said >= 0 ? Math.min(said, fee.usd) : fee.usd;
-    booked.push({ name: fee.name, hold: fee.usd, usd });
-    settled?.(true);
-    return response;
+    booked.push({ name: fee.name, hold: fee.usd, usd: web.settledUsd(sent, fee.usd) });
+    return web.settledCharge(sent, fee.usd);
   };
   const send = async (url, init) => answer(new URL(String(url)).pathname, JSON.parse(init.body));
   const w = web.createWeb({ order: { search: ["parallel"], fetch: ["parallel"] }, keys: { parallel: "parallel-key-canary-77aa" }, send: { parallel: send }, guard, pay });

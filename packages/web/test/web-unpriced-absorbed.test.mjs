@@ -3,6 +3,7 @@
 // that does not, unmetered included, refuses it unsent.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { settledCharge } from "../dist/server.js";
 import { keyedClient } from "../dist/providers/keyed.js";
 
 const exa = (pay) => {
@@ -13,7 +14,7 @@ const exa = (pay) => {
 
 test("a keyed request with no price here is handed to its Pay at $0 under its provider, marked unpriced", async () => {
   const fees = [];
-  const { client, sent } = exa(async (fee, send) => (fees.push(fee), send()));
+  const { client, sent } = exa(async (fee, send) => (fees.push(fee), settledCharge(await send(fee.usd), fee.usd)));
   const answer = await client.post("/search", { type: "deep-new" });
   assert.equal(answer.status, 200);
   assert.equal(sent.length, 1, "the Pay sent it");

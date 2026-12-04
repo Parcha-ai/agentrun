@@ -49,8 +49,8 @@ function virtualClock(t) {
 }
 
 /** A Web on the fake Firecrawl, behind a cap that holds what it has left (`leftUsd`, Infinity for none) and books as
- *  serve's paidRequest does: a 2xx, a 408 or a 5xx at what `charged` says, never above the hold; another 4xx at $0; a
- *  send that throws at its hold. `billed` is what Firecrawl billed the key, `booked` what the run was charged. */
+ *  serve's paidRequest does (settledUsd): a 2xx, a 408 or a 5xx at what its send says it cost, never above the hold;
+ *  another 4xx at $0; a send that throws at its hold. `billed` is what Firecrawl billed the key, `booked` what the run was charged. */
 function slowWeb(t, leftUsd, settings) {
   const runTo = virtualClock(t);
   const sent = [];
@@ -58,20 +58,17 @@ function slowWeb(t, leftUsd, settings) {
   const billed = [];
   const net = network();
   const guard = { fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage };
-  const pay = async (fee, send, charged, settled) => {
+  const pay = async (fee, send) => {
     const held = fee.least && leftUsd < fee.usd ? leftUsd : fee.usd;
-    let response;
+    let said;
     try {
-      response = await send(held);
+      said = await send(held);
     } catch (error) {
       booked.push(held);
       throw error;
     }
-    const said = charged?.();
-    const usd = response.status >= 400 && response.status < 500 && response.status !== 408 ? 0 : typeof said === "number" ? Math.min(said, held) : held;
-    booked.push(usd);
-    settled?.(true);
-    return response;
+    booked.push(web.settledUsd(said, held));
+    return web.settledCharge(said, held);
   };
   const send = async (_url, init) => {
     const body = JSON.parse(init.body);
