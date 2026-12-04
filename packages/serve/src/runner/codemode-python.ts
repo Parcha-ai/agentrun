@@ -262,8 +262,9 @@ function imagesOf(value: unknown): { data: string; mimeType: string }[] | undefi
 async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, computer: ScriptComputer | undefined): Promise<ScriptAnswer> {
   let child: ScriptChild;
   try {
-    child = await scriptChild(binary, "python", CODEMODE_CPU_SECONDS);
+    child = await scriptChild(binary, "python", CODEMODE_CPU_SECONDS, signal);
   } catch (error) {
+    if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (error instanceof EngineMissing) return { text: optInWords(MISSING), isError: true };
     return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
   }

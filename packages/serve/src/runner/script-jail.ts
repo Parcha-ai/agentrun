@@ -293,21 +293,45 @@ export function keepWarmChild(on: boolean): void {
   }
 }
 
+/** How long a new child has to say it is ready: one that hasn't by then is one this runner can't jail. */
+export const SCRIPT_READY_MS = 30_000;
+
 /** A jailed host for one `language` script, ready: the idle one if it is that language's and jail's and alive, else a new one. It
- *  rejects, in the jail's or the system's words, when the child ends before it is ready. */
-export async function scriptChild(binary: string, language: ScriptLanguage, cpuSeconds: number): Promise<ScriptChild> {
+ *  rejects, in the jail's or the system's words, when the child ends before it is ready; with `signal`'s reason when the
+ *  call is stopped first; and in words when it isn't ready in `readyMs`. Each time the child is killed. */
+export async function scriptChild(binary: string, language: ScriptLanguage, cpuSeconds: number, signal: AbortSignal, readyMs = SCRIPT_READY_MS): Promise<ScriptChild> {
   let child = warm?.language === language && warm.binary === binary && warm.gone === undefined ? warm : undefined;
   if (warm && warm !== child) warm.kill("an idle child of another language or jail");
   warm = undefined;
   child ??= new ScriptChild(binary, language, readsFor(language), cpuSeconds);
   child.keepsAlive(true);
   try {
-    await child.ready;
+    await readyOrNot(child, signal, readyMs);
   } catch (error) {
     child.kill(error instanceof Error ? error.message : String(error));
     throw error;
   }
   return child;
+}
+
+/** `child.ready`, or `signal`'s stop (its reason), or `ms` gone by (in words): whichever comes first. */
+function readyOrNot(child: ScriptChild, signal: AbortSignal, ms: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => settle(new Error(`its sandbox was not ready in ${ms / 1000} s`)), ms);
+    const stopped = () => settle(signal.reason ?? new Error("its script was stopped"));
+    function settle(error?: unknown) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stopped);
+      if (error === undefined) resolve();
+      else reject(error);
+    }
+    if (signal.aborted) return stopped();
+    signal.addEventListener("abort", stopped, { once: true });
+    child.ready.then(
+      () => settle(),
+      (error: unknown) => settle(error ?? new Error("its sandbox ended before it was ready")),
+    );
+  });
 }
 
 /** A script's child, done with: killed, and an idle one of its language started for the next script. */

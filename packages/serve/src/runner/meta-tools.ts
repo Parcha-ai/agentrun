@@ -321,8 +321,9 @@ async function runScript(script: string, tools: readonly HostTool[], nested: Nes
   let child: ScriptChild | undefined;
   if (jail.mode === "required") {
     try {
-      child = await scriptChild(jail.binary, "javascript", CODEMODE_CPU_SECONDS);
+      child = await scriptChild(jail.binary, "javascript", CODEMODE_CPU_SECONDS, signal);
     } catch (error) {
+      if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
       return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
     }
   }

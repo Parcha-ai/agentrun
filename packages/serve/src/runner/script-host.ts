@@ -24,8 +24,11 @@ import { argumentsOf, imagesIn, plain } from "./script-values.js";
 
 type Line = Record<string, unknown>;
 
+/** The last line's write, done once the line has left this process: a write to a pipe can finish after write() returns,
+ *  and an exit before then cuts the line short (a Python script's value of megabytes, say). Writes finish in order. */
+let written: Promise<void> = Promise.resolve();
 const send = (line: Line) => {
-  process.stdout.write(`${JSON.stringify(line)}\n`);
+  written = new Promise((resolve) => process.stdout.write(`${JSON.stringify(line)}\n`, () => resolve()));
 };
 
 // The parent's lines: replies to an exchange (by its K), answers to a Python call (by its id), and the one script.
@@ -157,4 +160,5 @@ else {
   process.stderr.write(`script-host: no engine named ${JSON.stringify(language)}\n`);
   process.exitCode = 2;
 }
+await written;
 process.exit();

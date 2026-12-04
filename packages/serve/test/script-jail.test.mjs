@@ -118,6 +118,18 @@ for (const [language, run, script] of [
   });
 }
 
+test("a script's value of megabytes comes back whole from its child, in either language", { skip: realOnly, timeout: 60_000 }, async () => {
+  jailed(REAL);
+  for (const [language, run, script] of [
+    ["javascript", js, 'return "x".repeat(4_000_000);'],
+    ["python", py, 'return "x" * 4_000_000'],
+  ]) {
+    const answer = await run(script, nestedCalls().nested);
+    assert.equal(answer.isError === true, false, `${language}: ${answer.text.slice(0, 300)}`);
+    assert.equal(answer.structured?.length, 4_000_000, language);
+  }
+});
+
 test("a stopped script's child is killed, its whole group with it", { skip: realOnly, timeout: 60_000 }, async () => {
   jailed(REAL);
   keepWarmChild(false);
@@ -233,8 +245,39 @@ test("a child that speaks before it is ready, or ends before it is, runs no scri
   }
 });
 
+const NEVER_READY = "setInterval(() => {}, 1_000);";
+
+test("a child that never says it is ready ends with the call's stop, and is killed, in either language", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
+  jailed(fakeJail("never-ready", "", { ready: NEVER_READY }));
+  keepWarmChild(false);
+  for (const [language, run] of [
+    ["javascript", js],
+    ["python", py],
+  ]) {
+    const stop = new AbortController();
+    const why = new Error("the run was stopped");
+    const call = run("return 1", nestedCalls().nested, stop.signal);
+    await until(async () => hosts(language).length === 1, `its ${language} child started`, 5_000);
+    const [pid] = hosts(language);
+    const stopped = Date.now();
+    stop.abort(why);
+    await assert.rejects(call, (error) => error === why);
+    assert.ok(Date.now() - stopped < 2_000, `${language}: ended ${Date.now() - stopped} ms after the stop`);
+    await until(async () => !running(pid), `the ${language} child is gone`, 5_000);
+  }
+});
+
+test("a child not ready in its time runs no script: the runner can't jail it, and the child is killed", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
+  keepWarmChild(false);
+  const acquiring = scriptChild(fakeJail("never-ready-in-time", "", { ready: NEVER_READY }), "javascript", 60, new AbortController().signal, 300);
+  await until(async () => hosts("javascript").length === 1, "its child started", 5_000);
+  const [pid] = hosts("javascript");
+  await assert.rejects(acquiring, /its sandbox was not ready in 0\.3 s/);
+  await until(async () => !running(pid), "the child is gone", 5_000);
+});
+
 test("a JavaScript child that never answers ends at the script's deadline, kept in this process, and is killed", { skip: !LINUX && "a jail is Linux's", timeout: 30_000 }, async () => {
-  const child = await scriptChild(fakeJail("silent", ""), "javascript", 60);
+  const child = await scriptChild(fakeJail("silent", ""), "javascript", 60, new AbortController().signal);
   const sandbox = new JailedCodemodeSandbox(child, { memoryLimitBytes: 64 << 20 });
   const began = Date.now();
   const run = sandbox.start("return 1;", { startedAt: began, seed: 1, tools: [], signal: new AbortController().signal, timeoutMs: 500, onCall: () => {} });
