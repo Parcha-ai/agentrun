@@ -46,15 +46,33 @@ export const booksDecisions = (entries: readonly { readonly kind: string; readon
 /** A run's decision receipts: the keyed `.count` and family rows in order, read through
  *  the one store's journal. */
 export async function decisionsOverStore(store: Store, runId: string, context: Context): Promise<Array<Record<string, unknown>>> {
+  return (await decisionsAfterOverStore(store, runId, undefined, context)).rows;
+}
+
+/** What a reader of a run's decision rows kept from its last read (decisionsAfterOverStore): the `.count` document it
+ *  read (its incarnation's id) and the place after the last row it read. */
+export type DecisionsRead = { readonly countId: unknown; readonly next: number };
+
+/** A run's decision rows after what `known` read, through the one store's journal: the `.count` document, then each row
+ *  from `known.next` on. A row is written once, so the rows before `known.next` are what was read then, as long as the
+ *  `.count` document is the same incarnation. `from` is the place the rows start at: 0 when `known` read none or another
+ *  incarnation, else `known.next`, or the count when that is lower (a read of an older snapshot). `whole`: every row from
+ *  `from` to `next` was found. */
+export async function decisionsAfterOverStore(store: Store, runId: string, known: DecisionsRead | undefined, context: Context): Promise<DecisionsRead & { from: number; rows: Array<Record<string, unknown>>; whole: boolean }> {
   const reads = store.readJournal(runId);
   try {
-    const count = ((await sessionDocValue(reads, "agentrun.decisions.count", undefined, context)) as { count?: unknown } | undefined)?.count;
+    const record = await reads.findDocument({ kind: "agentrun.decisions.count", scope: { kind: "session" } } as Address, "current", context);
+    const count = record ? ((await reads.document(record.id, "current", context))?.value as { count?: unknown } | undefined)?.count : undefined;
+    if (!record || typeof count !== "number") return { countId: undefined, next: 0, from: 0, rows: [], whole: true };
+    const from = known !== undefined && known.countId === record.id ? Math.min(known.next, count) : 0;
     const rows: Array<Record<string, unknown>> = [];
-    if (typeof count === "number") for (let place = 0; place < count; place += 1) {
+    let whole = true;
+    for (let place = from; place < count; place += 1) {
       const row = await sessionDocValue(reads, "agentrun.decisions", decisionKey(place), context);
       if (row) rows.push(row);
+      else whole = false;
     }
-    return rows;
+    return { countId: record.id, next: count, from, rows, whole };
   } finally {
     await reads.close(context);
   }
