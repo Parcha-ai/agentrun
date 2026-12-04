@@ -239,3 +239,28 @@ test("a host that looks a name up whole (facts.labels.named) and an Archil compu
 		made(await provider.release(ref, "delete"));
 	}
 });
+
+test("the listing's check after the answer runs on the provider's own stop, never the caller's signal: a caller that aborts the moment create answers leaves it running, and it deletes this machine once an older one of the request is listed", async () => {
+	const requestId = requestOf();
+	const notes = [];
+	let told;
+	const said = new Promise((done) => (told = done));
+	const ctx = await setup({
+		// A check that polls on: the computer listed, but not yet for the whole window.
+		timeouts: { listedMs: 5_000, listedStableMs: 2_000 },
+		onNote: (note) => {
+			if (!note.note.startsWith("the listing by the labels")) return;
+			notes.push(note);
+			told(note);
+		},
+	});
+	const ending = new AbortController();
+	const answer = made(await ctx.provider.create(SPEC, { requestId, signal: ending.signal }));
+	ending.abort();
+	const other = racer(ctx.fake, ctx.donor, requestId, false);
+	const note = await Promise.race([said, pause(3_000).then(() => undefined)]);
+	assert.ok(note !== undefined, "the check went on past the caller's abort and settled the request");
+	assert.match(note.note, new RegExp(`shows ${other.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${answer.name} \\(machine ${answer.id}\\) was deleted$`));
+	assert.deepEqual(ctx.fake.live().map((m) => m.id), [other.id], "the older alone is left");
+	assert.equal(notes.length, 1);
+});
