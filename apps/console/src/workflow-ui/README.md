@@ -10,7 +10,9 @@ Two rules keep them ready to leave:
   depends on. Their buttons, chips, dialog and text field are their own, in the design system's token classes only
   (`ui/`).
 - They ask nothing of a server themselves. Every request goes through a function the host passes them (`client.ts`):
-  the editor's check, a run graph's read, pause and resume, and a run file's URL.
+  the editor's check, a run graph's read, pause and resume, and a run file's bytes. An image of a run's file is the Blob
+  the host's read gives, drawn from an object URL the views revoke when it goes, never the server's URL in an
+  `<img src>`: each console authenticates its own way (a cookie, a bearer and a workspace, another API).
 
 `src/workflowUi.test.tsx` holds both.
 

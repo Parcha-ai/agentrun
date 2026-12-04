@@ -214,7 +214,7 @@ function LiveGraph({ v2, runId, graph, onMoved }: { v2: Client; runId: string; g
   return (
     <div className="flex h-full min-h-0 flex-col">
       {actError && <div className="border-b p-3"><RunError title={actError.title} error={actError.api} /></div>}
-      <div className="min-h-0 flex-1"><RunGraphView data={data} lastRead={readAt} fileUrl={(ref) => v2.fileUrl(runId, ref)} actions={{ onPause: () => void act("pause"), onResume: () => void act("resume"), busy }} /></div>
+      <div className="min-h-0 flex-1"><RunGraphView data={data} lastRead={readAt} readFile={(ref, signal) => v2.readFileBlob(runId, ref, signal)} actions={{ onPause: () => void act("pause"), onResume: () => void act("resume"), busy }} /></div>
     </div>
   );
 }
