@@ -147,3 +147,20 @@ test("rates of 1 change no verdict", async () => {
   };
   assert.deepEqual(await verdicts({ rateOf: () => 1 }), await verdicts({}));
 });
+
+test("a turn its answer says a deployment served counts at that deployment's provider's rate, not the highest: a gateway's charge names none until it is answered", async () => {
+  const { ratedRecords } = await import("../dist/index.js");
+  const rateOf = rateOfMap({ openai: 2, daytona: 8 });
+  const servedBy = (host) => (host === "eastus.openai.azure.com" ? "openai" : undefined);
+  const records = [
+    { kind: RUNNER_RECORDS.request, data: { turn: 1, heldUsd: 1 } },
+    { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 1, servedHost: "eastus.openai.azure.com" } },
+    { kind: RUNNER_RECORDS.request, data: { turn: 2, heldUsd: 1 } },
+    { kind: RUNNER_RECORDS.turn, data: { turn: 2, usd: 1, servedHost: "unknown.example" } },
+  ];
+  const usd = (rated) => rated.filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data.usd);
+  assert.deepEqual(usd(ratedRecords(records, rateOf, servedBy)), [2, 8], "served by openai's deployment at 2; an unknown host at the highest");
+  assert.deepEqual(usd(ratedRecords(records, rateOf)), [8, 8], "with no servedBy, neither names a provider");
+  // A request held before its answer, served by openai: its hold counts at openai's rate once its answer names it.
+  assert.deepEqual(ratedRecords(records, rateOf, servedBy).filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data.heldUsd), [2, 8]);
+});
