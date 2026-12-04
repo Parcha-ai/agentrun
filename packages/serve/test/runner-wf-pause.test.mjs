@@ -13,9 +13,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
+const { KINDS, WORKFLOW_SESSION } = await import("../dist/runner/journal-kinds.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
 const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
@@ -132,8 +135,8 @@ const providerTo = (origin) => () => ({
 });
 
 /** run-1, a workflow run of `workflow` (twoNodes) under a cap of $100 (room for every hold), on a runner whose model nodes
- *  go to `origin`, its loop made with `loopOptions`. */
-async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}) {
+ *  go to `origin`, its loop made with `loopOptions`, each claim's spec passed through `specWith` (as it is, by default). */
+async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, specWith = (specOf) => specOf) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-pause-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -148,8 +151,58 @@ async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}) {
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
   const providerOf = providerTo(origin);
-  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf }), loopOptions), name: "runner-a", ...TIMING });
+  runner = startRunner({ store, createLoop: createWorkflowLoop(specWith(workflowSpecOf({ store, providerOf })), loopOptions), name: "runner-a", ...TIMING });
   return { server, store };
+}
+
+/** A gate on the commits of the run's model booking: armed, each commit it makes on the claim's Harness (a request's
+ *  runner.turn, as its afterRequest writes it) waits before it reaches the Harness until the gate opens, as a booking
+ *  still under way does. `reached()` resolves once one waits. The workflow's own commits never pass it. */
+function bookingGate() {
+  let gate;
+  let reached;
+  return {
+    arm() { gate = Promise.withResolvers(); reached = Promise.withResolvers(); },
+    reached: () => reached.promise,
+    open() { gate?.resolve(); gate = undefined; },
+    /** workflowSpecOf's specs, each handing the booking (harnessReady) a Harness whose commit passes the gate. */
+    specWith: (specOf) => async (claim, run) => {
+      const spec = await specOf(claim, run);
+      const pass = async () => {
+        if (!gate) return;
+        reached.resolve();
+        await gate.promise;
+      };
+      const gated = (harness) => new Proxy(harness, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target);
+          if (typeof value !== "function") return value;
+          if (property !== "commit") return value.bind(target);
+          return async (...args) => { await pass(); return value.apply(target, args); };
+        },
+      });
+      return { ...spec, harnessReady: (harness, context) => spec.harnessReady(gated(harness), context) };
+    },
+  };
+}
+
+/** Every entry of the run's journal on `conversationId`, oldest first. */
+async function entriesOf(server, conversationId) {
+  const reads = server.readJournal("run-1");
+  const out = [];
+  for (let cursor; ; ) {
+    const page = await reads.scanEntries({ conversationId, order: "ascending" }, 500, cursor, BACKGROUND_CONTEXT);
+    out.push(...page.items);
+    if (page.next === undefined) return out;
+    cursor = page.next;
+  }
+}
+
+/** The turns the run's model session has booked (its runner.turn records), as its journal holds them now. */
+async function bookedTurns(server) {
+  const named = (await entriesOf(server, ROOT_CONVERSATION_ID)).find((entry) => entry.kind === KINDS.sessionKey && entry.data?.key === WORKFLOW_SESSION);
+  if (!named) return [];
+  return (await entriesOf(server, named.data.conversation)).filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data.turn);
 }
 
 /** The run's row once `done` holds, or a failure naming what it was. */
@@ -225,6 +278,52 @@ test("a pause during a model node: the request in flight finishes and is booked 
   const row = await rowWhen(server, endedRow, "the resumed run ends");
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 }, "the node went on from its next request: its first was not sent again");
+  assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+// The request in flight at the pause answers, and its node goes on to its next request, where the pause lands; the engine
+// takes the pause while the answered request's booking (its afterRequest's runner.turn) is still under way. The claim
+// waits for that booking before it closes its Harness and parks, as the run's end does: the request is booked on the claim
+// that sent it, never left for the resume's claim to book from what this one handed on.
+test("a pause the engine takes while the request that answered before it is still being booked: the claim that parks books it, and the resume books nothing of it again", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.1");
+  const arrived = origin.arrived("first.1");
+  const gate = bookingGate();
+  const taken = Promise.withResolvers();
+  const workflowsOf = (host) => {
+    const real = createWorkflowExtension(host);
+    return {
+      ...real,
+      stop: async (harness, key, action, context, source) => {
+        const answer = await real.stop(harness, key, action, context, source);
+        if (action === "pause" && answer === "paused") taken.resolve();
+        return answer;
+      },
+    };
+  };
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf }, gate.specWith);
+  t.after(() => gate.open());
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  gate.arm();
+  origin.release("first.1");
+  await gate.reached();
+  await taken.promise;
+  // The engine has taken the pause with the booking held: the claim has its Harness to close and the run to park. The
+  // booking ends well inside the bound a claim waits for its bookings (CLOSE_MS, 2 s).
+  await sleep(300);
+  const booking = await server.runs.get("run-1");
+  assert.equal(booking.state, "running", `the claim waits for the booking before it parks: ${JSON.stringify({ state: booking.state, summary: booking.summary })}`);
+  gate.open();
+  await rowWhen(server, pausedRow, "the run parks, paused");
+  assert.deepEqual(await bookedTurns(server), [1], "the request that answered before the pause is booked by the claim that parked");
+  assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 0, "second.1": 0 });
+  await send(server, "resume");
+  const row = await rowWhen(server, endedRow, "the resumed run ends");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(await bookedTurns(server), [1, 2, 3], "each request booked once");
   assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
 });
 

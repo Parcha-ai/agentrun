@@ -488,6 +488,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       running.catch(() => undefined);
       const ran = await Promise.race([running, pausedHere]);
       if (ran === "paused") {
+        // Its model requests booked first, as the end's are: one that answered just before the engine took the pause may
+        // still be booking, and closing the Harness under it would leave its booking to the resume's claim.
+        await spec.settle?.().catch(() => undefined);
         await closeHarness();
         return await parkPaused(claim);
       }
