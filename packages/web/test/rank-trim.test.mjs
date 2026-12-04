@@ -1,17 +1,16 @@
-// Jev setups (decide/setup.ts): what the decide layer does with Jev's scores. "shipped" is the default and answers as the
-// decide layer did before setups existed. "top2-best300-found5" keeps Jev's two most relevant search results whole, shows
-// each later one only its passage Jev scores most relevant (300 characters at most), and shows a fetch's objective 5
-// found chunks instead of 8. "top3-best300-found8" keeps Jev's three most relevant whole, the same passage pick for each
-// later one, and shows a fetch's objective 8 found chunks, as shipped does.
+// A trim (JudgeConfig.rank.trim): under ranking, how much of each later search result's snippet the model is shown.
+// With none, every snippet is whole. { keepWhole: 2, chars: 300, pick: "best" } keeps the decider's two most relevant
+// results whole and shows each later one only its passage the decider scores most relevant (300 characters at most);
+// keepWhole 3 keeps three. A find's chunk count (JudgeConfig.find.chunks) is FOUND_CHUNKS (8) unless given.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
+import { passagesOfSnippet } from "../dist/decide/trim.js";
 import { decideSteps, decideWeb, pagesOf, PUBLIC, scoringProvider, TASK } from "./fixtures/decide-runs.mjs";
 
-const TRIM = "top2-best300-found5";
-const TOP3 = "top3-best300-found8";
-const withSetup = (provider, name) => ({ ...web.deciderFrom(provider, { price: { requestUsd: 0.0002 } }), ...(name ? { setup: web.JEV_SETUPS?.[name] } : {}) });
-const jev = (provider) => ({ key: "k", jevProvider: () => provider, price: { requestUsd: 0 } });
+const TRIM = { keepWhole: 2, chars: 300, pick: "best" };
+const TOP3 = { keepWhole: 3, chars: 300, pick: "best" };
+const priced = (provider) => web.deciderFrom(provider, { price: { requestUsd: 0.0002 } });
 
 /** Three excerpts joined as Parallel and Exa join theirs, 250 characters each, so each is its own passage under a
  *  300-character cut: the second holds the answer. */
@@ -23,34 +22,18 @@ const SCORES = { r1: 0.1, r2: 0.9, r3: 0.5, r4: 0.7, r5: 0.3, p1: 0.1, p2: 0.95,
 /** Twenty paragraphs, each its own chunk. */
 const MANY = Array.from({ length: 20 }, (_, i) => String.fromCharCode(97 + i).repeat(990)).join("\n\n");
 
-test("the default setup is shipped: jevWebDecider with no setup gives it, and the one constant names it", () => {
-  assert.equal(web.DEFAULT_JEV_SETUP, "shipped");
-  const made = web.jevWebDecider(jev(scoringProvider().provider));
-  assert.equal(made.setup?.name, "shipped");
-  assert.equal(made.decider.setup, made.setup);
-  assert.equal(made.policy, "rerank+label");
-});
-
-test("jevWebDecider takes a setup by name; an unknown name is refused, naming the ones there are", () => {
-  const made = web.jevWebDecider(jev(scoringProvider().provider), TRIM);
-  assert.equal(made.setup?.name, TRIM);
-  assert.equal(made.decider.setup, web.JEV_SETUPS?.[TRIM]);
-  assert.throws(() => web.jevWebDecider(jev(scoringProvider().provider), "nope"), /no Jev setup "nope": one of shipped, top2-best300-found5, top3-best300-found8/);
-});
-
-test("shipped answers, writes for the model and records byte for byte as a decider with no setup", async () => {
-  const none = await web.siftSearch(withSetup(scoringProvider(SCORES).provider), search, { policy: "rerank+label" });
-  const shipped = await web.siftSearch(withSetup(scoringProvider(SCORES).provider, "shipped"), search, { policy: "rerank+label" });
-  assert.ok(web.JEV_SETUPS?.shipped, "a shipped setup exists");
-  assert.equal(web.searchText(shipped.answer), web.searchText(none.answer));
-  assert.deepEqual({ ...shipped.classifier, latency_ms: 0 }, { ...none.classifier, latency_ms: 0 });
+test("ranking with no trim answers, writes for the model and records byte for byte as no rank given", async () => {
+  const none = await web.siftSearch(priced(scoringProvider(SCORES).provider), search, {});
+  const ranked = await web.siftSearch(priced(scoringProvider(SCORES).provider), search, { rank: {} });
+  assert.equal(web.searchText(ranked.answer), web.searchText(none.answer));
+  assert.deepEqual({ ...ranked.classifier, latency_ms: 0 }, { ...none.classifier, latency_ms: 0 });
   const plain = await decideSteps(decideWeb(), true);
-  const underShipped = await decideSteps(decideWeb({ decider: withSetup(scoringProvider().provider, "shipped") }), true);
-  assert.deepEqual(underShipped.map((s) => s.text), plain.map((s) => s.text), "the fixed decide steps read the same");
+  const untrimmed = await decideSteps(decideWeb({ rank: {} }), true);
+  assert.deepEqual(untrimmed.map((s) => s.text), plain.map((s) => s.text), "the fixed decide steps read the same");
 });
 
-test("top2-best300-found5 search: Jev's top 2 whole; each later result its best-scored passage, with … where it is cut, url, title and relevance kept; one judge request per cut result", async () => {
-  const { answer, classifier } = await web.siftSearch(withSetup(scoringProvider(SCORES).provider, TRIM), search, { policy: "rerank+label" });
+test("keepWhole 2, chars 300, pick best: the top 2 whole; each later result its best-scored passage, with … where it is cut, url, title and relevance kept; one judge request per cut result", async () => {
+  const { answer, classifier } = await web.siftSearch(priced(scoringProvider(SCORES).provider), search, { rank: { trim: TRIM } });
   assert.deepEqual(answer.results.map((r) => r.url), [2, 4, 3, 5, 1].map((i) => `https://r.example/${i}`));
   assert.deepEqual(answer.results.map((r) => r.relevance), [0.9, 0.7, 0.5, 0.3, 0.1]);
   assert.equal(answer.results[0].snippet, EXCERPTS);
@@ -64,9 +47,9 @@ test("top2-best300-found5 search: Jev's top 2 whole; each later result its best-
   assert.equal(classifier.requests, 4, "the sift, and one judge request for each of the 3 cut results");
 });
 
-test("top2-best300-found5 search: a snippet that fits in one passage stays whole and nothing is said; a failed passage ask falls back to the snippet's start", async () => {
+test("keepWhole 2, chars 300, pick best: a snippet that fits in one passage stays whole and nothing is said; a failed passage ask falls back to the snippet's start", async () => {
   const short = { ...search, results: hits.map((h) => ({ ...h, snippet: "Short." })) };
-  const kept = await web.siftSearch(withSetup(scoringProvider(SCORES).provider, TRIM), short, { policy: "rerank+label" });
+  const kept = await web.siftSearch(priced(scoringProvider(SCORES).provider), short, { rank: { trim: TRIM } });
   assert.deepEqual(kept.answer.results.map((r) => r.snippet), hits.map(() => "Short."));
   assert.doesNotMatch(kept.answer.sift, /past the first/);
   assert.equal(kept.classifier.requests, 1, "no passage ask where nothing is cut");
@@ -75,19 +58,13 @@ test("top2-best300-found5 search: a snippet that fits in one passage stays whole
     if (Object.keys(request.questions).some((id) => id.startsWith("p"))) throw Object.assign(new Error("down"), { code: "provider_error" });
     return provider.decide(request, ctx);
   } };
-  const fell = await web.siftSearch(withSetup(flaky, TRIM), search, { policy: "rerank+label" });
+  const fell = await web.siftSearch(priced(flaky), search, { rank: { trim: TRIM } });
   for (const r of fell.answer.results.slice(2)) assert.ok(r.snippet.startsWith("Alpha opens here") && r.snippet.length <= 301, r.snippet);
   assert.match(fell.answer.sift, /past the first 2, a result shows only the start of its text: web_fetch its url to read it/);
 });
 
-test("top3-best300-found8 is Jev's top 3 whole, each later result its best passage of at most 300 characters, and a fetch's 8 found chunks", () => {
-  assert.deepEqual(web.JEV_SETUPS?.[TOP3], { name: TOP3, search: { full: 3, cut: 300, pick: "best" }, fetch: { found: 8 } });
-  assert.ok(Object.isFrozen(web.JEV_SETUPS[TOP3]) && Object.isFrozen(web.JEV_SETUPS[TOP3].search) && Object.isFrozen(web.JEV_SETUPS[TOP3].fetch));
-  assert.equal(web.JEV_SETUPS[TOP3].fetch.found, web.JEV_SETUPS.shipped.fetch.found, "the fetch step as shipped");
-});
-
-test("top3-best300-found8 search: Jev's top 3 whole; the 2 later results their best-scored passage, url, title and relevance kept; one judge request per cut result", async () => {
-  const { answer, classifier } = await web.siftSearch(withSetup(scoringProvider(SCORES).provider, TOP3), search, { policy: "rerank+label" });
+test("keepWhole 3: the top 3 whole; the 2 later results their best-scored passage, url, title and relevance kept; one judge request per cut result", async () => {
+  const { answer, classifier } = await web.siftSearch(priced(scoringProvider(SCORES).provider), search, { rank: { trim: TOP3 } });
   assert.deepEqual(answer.results.map((r) => r.url), [2, 4, 3, 5, 1].map((i) => `https://r.example/${i}`));
   assert.deepEqual(answer.results.slice(0, 3).map((r) => r.snippet), [EXCERPTS, EXCERPTS, EXCERPTS]);
   for (const r of answer.results.slice(3)) {
@@ -99,21 +76,21 @@ test("top3-best300-found8 search: Jev's top 3 whole; the 2 later results their b
   assert.equal(classifier.requests, 3, "the sift, and one judge request for each of the 2 cut results");
 });
 
-test("top3-best300-found8 fetch: an objective shows 8 found chunks, as shipped does", async () => {
+test("a trim shapes a search only: a find shows FOUND_CHUNKS (8) chunks under it, as with none", async () => {
   const objective = "Where is Widgets, Inc. registered?";
-  const top3 = await decideWeb({ decider: withSetup(scoringProvider().provider, TOP3), send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { objective, task: TASK });
-  const shipped = await decideWeb({ decider: withSetup(scoringProvider().provider, "shipped"), send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { objective, task: TASK });
-  assert.equal(top3.answer.found?.length, 8);
-  assert.deepEqual(top3.answer.found, shipped.answer.found);
+  const trimmed = await decideWeb({ rank: { trim: TOP3 }, send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { find: objective });
+  const plain = await decideWeb({ send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { find: objective });
+  assert.equal(trimmed.answer.found?.length, 8);
+  assert.deepEqual(trimmed.answer.found, plain.answer.found);
 });
 
-test("top2-best300-found5 fetch: an objective shows 5 found chunks where shipped shows 8", async () => {
+test("find: { chunks: 5 } shows 5 found chunks where the default shows 8", async () => {
   const objective = "Where is Widgets, Inc. registered?";
-  const trimmed = await decideWeb({ decider: withSetup(scoringProvider().provider, TRIM), send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { objective, task: TASK });
-  const shipped = await decideWeb({ decider: withSetup(scoringProvider().provider, "shipped"), send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { objective, task: TASK });
-  assert.equal(shipped.answer.found.length, 8);
-  assert.equal(trimmed.answer.found?.length, 5);
-  assert.match(trimmed.answer.sift, /showed the 5 of 20 chunks/);
+  const five = await decideWeb({ find: { chunks: 5 }, send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { find: objective });
+  const plain = await decideWeb({ send: { parallel: pagesOf(MANY) } }).fetch(PUBLIC, { find: objective });
+  assert.equal(plain.answer.found.length, 8);
+  assert.equal(five.answer.found?.length, 5);
+  assert.match(five.answer.sift, /showed the 5 of 20 chunks/);
 });
 
 // Review of the passage pick: one deadline, a bounded number in flight, nothing left running, every request on the
@@ -151,7 +128,7 @@ test("the passage pick runs inside the search step's one deadline: its requests 
   } };
   const asked = judgedBy((_, __, answer) => answer());
   const timed = { ...asked.provider, decide: (request, ctx) => (request.kind === "judge" ? asked.provider.decide(request, ctx) : slowSift.decide(request, ctx)) };
-  await web.siftSearch(withSetup(timed, TRIM), search, { policy: "rerank+label", ms: 10_000 });
+  await web.siftSearch(priced(timed), search, { rank: { trim: TRIM }, ms: 10_000 });
   assert.equal(asked.seen.deadlines.length, 3);
   for (const ms of asked.seen.deadlines) assert.ok(ms < 10_000, `a passage request's deadline is what the sift left of 10,000 ms (it was ${ms})`);
 });
@@ -162,7 +139,7 @@ test("passage requests go at most REQUESTS_AT_ONCE at a time", async () => {
     await turns(2);
     return answer();
   });
-  const { answer } = await web.siftSearch(withSetup(asked.provider, TRIM), many, { policy: "rerank+label" });
+  const { answer } = await web.siftSearch(priced(asked.provider), many, { rank: { trim: TRIM } });
   assert.equal(asked.seen.judges, 23, "one per cut result");
   assert.ok(asked.seen.most <= web.REQUESTS_AT_ONCE, `at most ${web.REQUESTS_AT_ONCE} at once (it was ${asked.seen.most})`);
   assert.ok(answer.results.slice(2).every((r) => r.snippet.startsWith("… Bravo")));
@@ -180,7 +157,7 @@ test("a passage request that fails stops new ones, and the search answers only o
     return answer();
   });
   let done = false;
-  const searching = web.siftSearch(withSetup(asked.provider, TRIM), many, { policy: "rerank+label" }).then((out) => ((done = true), out));
+  const searching = web.siftSearch(priced(asked.provider), many, { rank: { trim: TRIM } }).then((out) => ((done = true), out));
   await turns(10);
   assert.equal(done, false, "the search waits for the passage requests in flight");
   release();
@@ -192,7 +169,7 @@ test("a passage request that fails stops new ones, and the search answers only o
 });
 
 test("the search's record carries the passage requests' cost, tokens and question hashes beside the sift's", async () => {
-  const { classifier } = await web.siftSearch(withSetup(scoringProvider(SCORES).provider, TRIM), search, { policy: "rerank+label" });
+  const { classifier } = await web.siftSearch(priced(scoringProvider(SCORES).provider), search, { rank: { trim: TRIM } });
   assert.equal(classifier.requests, 4);
   assert.equal(classifier.questions_sha256.length, 4, "one hash per request: the sift and 3 passage asks");
   assert.equal(classifier.cost.usd.toFixed(4), "0.0004", "4 requests at the fake's $0.0001");
@@ -203,13 +180,38 @@ test("the search's record carries the passage requests' cost, tokens and questio
 test("a picked passage keeps the gaps between excerpts as …; a cut snippet that fits whole is shown whole, with no passage request", async () => {
   const short = Array.from({ length: 12 }, (_, i) => `Excerpt ${i + 1} says something.`).join(" … ");
   const results = hits.map((h) => ({ ...h, snippet: short }));
-  const { answer } = await web.siftSearch(withSetup(scoringProvider(SCORES).provider, TRIM), { ...search, results }, { policy: "rerank+label" });
+  const { answer } = await web.siftSearch(priced(scoringProvider(SCORES).provider), { ...search, results }, { rank: { trim: TRIM } });
   for (const r of answer.results.slice(2)) {
     assert.doesNotMatch(r.snippet, /something\. Excerpt/, `excerpts never run together: ${r.snippet}`);
     assert.match(r.snippet, /something\. … Excerpt/);
   }
   const fits = hits.map((h) => ({ ...h, snippet: "One. … Two. … Three." }));
-  const kept = await web.siftSearch(withSetup(scoringProvider(SCORES).provider, TRIM), { ...search, results: fits }, { policy: "rerank+label" });
+  const kept = await web.siftSearch(priced(scoringProvider(SCORES).provider), { ...search, results: fits }, { rank: { trim: TRIM } });
   assert.deepEqual(kept.answer.results.map((r) => r.snippet), fits.map(() => "One. … Two. … Three."));
   assert.equal(kept.classifier.requests, 1);
+});
+
+/** A lone half of a two-unit character (a surrogate with no partner). */
+const LONE_HALF = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+test("passagesOfSnippet ends on a snippet led by an emoji at every size, each passage whole characters and the text kept in order", () => {
+  for (const snippet of ["😀 Bravo holds the answer", "a😀b", "😀😀😀", "x 😀. 😀 y … 😀z"]) {
+    for (let size = 1; size <= 6; size += 1) {
+      const passages = passagesOfSnippet(snippet, size);
+      assert.ok(passages.length > 0, `${JSON.stringify(snippet)} at ${size}`);
+      for (const passage of passages) {
+        assert.doesNotMatch(passage, LONE_HALF, `${JSON.stringify(snippet)} at ${size}: ${JSON.stringify(passage)}`);
+        assert.ok(passage.length <= Math.max(size, 2), `${JSON.stringify(passage)} fits ${size}, or is one character`);
+      }
+      const kept = passages.join("").replace(/\s|…/g, "");
+      assert.ok(snippet.replace(/\s|…/g, "").startsWith(kept), `${JSON.stringify(snippet)} at ${size}: the text in order`);
+    }
+  }
+});
+
+test("a trim of chars 1 on a result led by an emoji answers the search", async () => {
+  const led = { ...search, results: hits.map((h) => ({ ...h, snippet: `😀 ${h.snippet}` })) };
+  const { answer } = await web.siftSearch(priced(scoringProvider(SCORES).provider), led, { rank: { trim: { keepWhole: 0, chars: 1, pick: "best" } } });
+  assert.equal(answer.results.length, hits.length);
+  for (const r of answer.results) assert.doesNotMatch(r.snippet, LONE_HALF, r.snippet);
 });

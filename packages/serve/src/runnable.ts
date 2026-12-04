@@ -14,7 +14,7 @@ import { llmTiers, MODEL_NODES, type ModelNeeds, type ModelRef, nodeTiers, type 
 import type { BoxOffer } from "./place-offers.js";
 import { noExecWords } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
-import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, shellTools, toolOf, workflowTools } from "./tools.js";
+import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, shellTools, toolOf, workflowTools } from "./tools.js";
 import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
@@ -312,9 +312,11 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   if (requires.executableCode && shells) out.push({ field: "definition.workflow", reason: "not_an_option", message: `${runs}, code nodes and calls via tool; this workflow also calls a shell or the executor.`, host: false, shell: true });
   const named = workflowTools(nodes);
   for (const tool of named.nodes) {
-    // A catalog tool is said once, by catalogGrant above.
+    // A catalog tool is said once, by catalogGrant above. A tool the runner does not bind for a node is refused here in the
+    // claim's reason where it is one of the run's workspace or computer (runner/workflow-spec.ts nodeToolUnboundText), so
+    // a revision the claim would refuse is never saved.
     if (isCatalogName(tool)) continue;
-    if (!allows(NODE_TOOLS, tool)) out.push({ field: "definition.workflow", reason: "not_an_option", message: `A workflow's model nodes get the tools ${NODE_TOOLS.join(", ")} here; this workflow also names ${tool}.`, host: false, tool });
+    if (!allows(NODE_TOOLS, tool)) out.push({ field: "definition.workflow", reason: "not_an_option", message: toolOf(tool)?.workspaceOrComputer ? `${nodeToolUnbound(tool)}; a workflow's model nodes take ${NODE_TOOLS.join(", ")} here.` : `A workflow's model nodes get the tools ${NODE_TOOLS.join(", ")} here; this workflow also names ${tool}.`, host: false, tool });
   }
   for (const tool of named.calls) {
     if (isCatalogName(tool)) continue;

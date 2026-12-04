@@ -2,8 +2,8 @@
 // with nothing of this machine's address, keys or model; the CLI in a child process; a server started as the npx
 // command starts it; and an address where no server answers.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after } from "node:test";
@@ -15,6 +15,27 @@ const DROPPED = ["AGENTRUN_BASE_URL", "AGENTRUN_API_KEY", "AGENTRUN_TOKEN", "AGE
 // No test asks an Ollama this machine may run: serve's switch (ollama-provider.ts OLLAMA_OFF_ENV), read from the process's
 // own environment, which every server and command a test starts with process.env inherits.
 process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA = "1";
+
+/** A port on 127.0.0.1 that refuses a connection until the test ends, and that no other server can take meanwhile: the
+ *  port the kernel gave a connection of the test's own, from 127.0.0.1 to a listener of its own. No socket listens
+ *  there, so a connection to it is refused (ECONNREFUSED), and while that connection holds it every listen on it fails
+ *  (EADDRINUSE), on 127.0.0.1, 0.0.0.0 or ::. A port a listener was given and then let go is free again at once, and a
+ *  server of a test running beside this one may be given it and answer. */
+export async function refusedPort(t) {
+  const accepted = new Set();
+  const listener = createServer((socket) => accepted.add(socket));
+  let holder;
+  // Registered first, so a listen or connect that fails (a runner out of file descriptors) leaves nothing open.
+  t.after(() => {
+    holder?.destroy();
+    for (const socket of accepted) socket.destroy();
+    listener.close();
+  });
+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+  holder = connect({ host: "127.0.0.1", port: listener.address().port });
+  await new Promise((resolve, reject) => holder.once("connect", resolve).once("error", reject));
+  return holder.localPort;
+}
 
 /** An address where no server answers: a listener of the test's own, open until the test ends, that reads each request
  *  and closes the connection without a response, so Node's fetch fails with the cause UND_ERR_SOCKET ("other side
@@ -95,21 +116,32 @@ export async function server(t, { data, env, faux = 'export default (context, fa
   let child;
   const watchers = [];
   const fauxFile = `${data}-faux.mjs`;
+  // The server's log goes to a file, never a pipe: a test that blocks its own event loop (a spawnSync of the CLI) reads
+  // no pipe meanwhile, and a server whose stderr pipe is full blocks in its write, answering nothing until it is read.
+  const logFile = `${data}-stderr.log`;
   const record = join(data, ".server.json");
   try {
     mkdirSync(dirname(data), { recursive: true });
     writeFileSync(fauxFile, faux);
     watchers.push(watch(dirname(data)));
-    child = spawn(process.execPath, [SERVE, "--data", data, "--port", "0", "--faux", fauxFile], { stdio: ["ignore", "ignore", "pipe"], env: { ...env, AGENTRUN_ACCOUNTS: "0" } });
+    const log = openSync(logFile, "w");
+    try {
+      child = spawn(process.execPath, [SERVE, "--data", data, "--port", "0", "--faux", fauxFile], { stdio: ["ignore", "ignore", log], env: { ...env, AGENTRUN_ACCOUNTS: "0" } });
+    } finally {
+      closeSync(log);
+    }
   } finally {
     process.umask(umask);
   }
   const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
   t.after(() => child.exitCode === null && child.kill("SIGKILL"));
-  let err = "";
-  child.stderr.on("data", (chunk) => (err += chunk));
+  const err = () => readFileSync(logFile, "utf8");
+  // The server's exit before its record, said with its log: the close listener is taken off once the record is seen, as
+  // a test's own end (its kill, its folder removed) is no exit before it.
+  let exitedEarly;
   try {
     await new Promise((resolve, reject) => {
+      exitedEarly = (code, signal) => reject(new Error(`the server on ${data} exited (${signal ?? code}) before it wrote its record: ${err()}`));
       const look = () => {
         try {
           // `data` once it is there, its watch set before the record is looked for, so a record written meanwhile is seen.
@@ -120,10 +152,11 @@ export async function server(t, { data, env, faux = 'export default (context, fa
         }
       };
       watchers[0].on("change", look).on("error", reject);
-      child.once("close", (code, signal) => reject(new Error(`the server on ${data} exited (${signal ?? code}) before it wrote its record: ${err}`)));
+      child.once("close", exitedEarly);
       look();
     });
   } finally {
+    child.off("close", exitedEarly);
     for (const watcher of watchers) watcher.close();
   }
   const base = JSON.parse(readFileSync(record, "utf8")).base_url;

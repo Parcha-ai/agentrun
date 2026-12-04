@@ -1024,7 +1024,7 @@ class ArchilWorkspace implements Workspace {
           return refusedAs(this.#failed(error, "", "the folder's sync.json: write"));
         }
       },
-      entries: () => this.#syncEntries(),
+      entries: (onPage) => this.#syncEntries(onPage),
       read: (path, size) => this.#syncRead(path, size),
       readMeta: async () => {
         let got: { readonly status: number; readonly body: Uint8Array };
@@ -1069,8 +1069,9 @@ class ArchilWorkspace implements Workspace {
 
   /** Every file and directory under the root, each once, a directory before what is in it. A key the relative-path rule
    *  refuses throws in serve's own words, naming the fix; a listing Archil fails, in serve's words for its class, Archil's
-   *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's. */
-  async *#syncEntries(): AsyncGenerator<StoredEntry> {
+   *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's.
+   *  `onPage`: told each page of the listing read (FolderStore.entries). */
+  async *#syncEntries(onPage?: () => void): AsyncGenerator<StoredEntry> {
     const prefix = `${this.#root}/`;
     const seen = new Set<string>();
     const pages = this.#pages(prefix, true);
@@ -1082,6 +1083,7 @@ class ArchilWorkspace implements Workspace {
         throw this.#failed(error, "", "list");
       }
       if (next.done) return;
+      onPage?.();
       const page = next.value;
       for (const [key, size] of [...page.objects.map((object) => [object.key, object.size] as const), ...page.commonPrefixes.map((common) => [common, 0] as const)]) {
         if (!key.startsWith(prefix)) continue;

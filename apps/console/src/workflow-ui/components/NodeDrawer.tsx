@@ -1,19 +1,23 @@
 import { ChevronRight, ExternalLink, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
 import { Dialog } from "../ui/dialog";
-import { type Answer, type Decision, type Effect, type Evidence, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, usd, verdictOf } from "../lib/runGraph";
+import { type Answer, type Decision, type Effect, type Evidence, isHeld, itemCounts, itemLabel, itemOutcome, markOf, ms, optionName, type Question, type Rule, type RunGraph, type Selection, usd, verdictOf } from "../lib/runGraph";
 import { cn } from "../lib/cn";
 import { kindWithModel } from "../lib/nodeModel";
 import { nodesWord } from "../lib/wfGraph";
 import { at, nodeMeta } from "../lib/workflowDoc";
 import { httpHref } from "../lib/safeUrl";
 import { mcpCallTool } from "../lib/mcpTool";
-import type { FileUrl } from "../client";
+import type { ReadRunFile } from "../client";
 
 const CONTAINERS = new Set(["chain", "parallel", "route", "map", "loop", "workflow"]);
-const STATE_TONE: Record<string, "success" | "active" | "error" | "warning" | "muted" | "plain"> = { done: "success", working: "active", failed: "error", review: "warning", escalated: "warning", stopped: "muted", "not-run": "muted", pending: "plain" };
+const STATE_TONE: Record<string, "success" | "active" | "error" | "warning" | "muted" | "plain"> = { done: "success", working: "active", held: "warning", failed: "error", review: "warning", escalated: "warning", stopped: "muted", "not-run": "muted", pending: "plain" };
+/** A held run's begun node or item (runGraph isHeld): the server serves it working, with nothing new starting, and the
+ *  drawer says so, as the graph draws it (runMarks). */
+const HELD = "Held: the run is paused or at its cap. A call already in flight still finishes; nothing new starts until it resumes.";
+const shownState = (status: string | undefined, held: boolean) => (held && status === "working" ? "held" : status);
 const stateWord = (s: string) => (s === "review" ? "needs review" : s.replace("-", " "));
 
 export function StateChip({ state }: { state: string | undefined }) {
@@ -32,11 +36,11 @@ const span = (a?: string | null, b?: string | null) => (a && b ? Date.parse(b) -
 
 /** The drawer beside the run's graph: what one node, or one map item, did. A decision's verdict card (a bar per answer,
  *  the rule and the action it took), its sources, the images and the state the model saw; a tool call's input and output. */
-/** `shared`: a shared run's view (the share page), which loads no image: a decision's pages and a document's are named, never drawn,
- *  and a provider's URL is never fetched. */
-export function NodeDrawer({ data, selected, onSelect, onClose, fileUrl, shared = false }: { data: RunGraph; selected: NonNullable<Selection>; onSelect: (s: Selection) => void; onClose: () => void; fileUrl: FileUrl; shared?: boolean }) {
+/** `readFile`: the host's read of a run file, for its images. `shared`: a shared run's view (the share page), which loads
+ *  no image: a decision's pages and a document's are named, never drawn, and a provider's URL is never fetched. */
+export function NodeDrawer({ data, selected, onSelect, onClose, readFile, shared = false }: { data: RunGraph; selected: NonNullable<Selection>; onSelect: (s: Selection) => void; onClose: () => void; readFile: ReadRunFile; shared?: boolean }) {
   const node = data.graph.nodes.find((n) => n.path === selected.path);
-  const [zoom, setZoom] = useState<string | null>(null);
+  const [zoom, setZoom] = useState<Zoomed | null>(null);
   if (!node) return null;
   const run = data.nodes[node.path];
   const meta = nodeMeta(data.workflow, node.path, node as unknown as Record<string, unknown>);
@@ -46,6 +50,7 @@ export function NodeDrawer({ data, selected, onSelect, onClose, fileUrl, shared 
   const effectsHere = data.effects.filter((e) => e.node === node.path);
   const inMap = !!mapPath && node.kind !== "map";
   const time = span(run?.startedAt, run?.endedAt);
+  const held = isHeld(data.run);
 
   return (
     <aside className="flex min-h-0 flex-col bg-background" aria-label="Node details">
@@ -59,7 +64,7 @@ export function NodeDrawer({ data, selected, onSelect, onClose, fileUrl, shared 
             </p>
             <h2 className="mt-1 break-words font-mono text-lg font-semibold leading-tight">{item ? itemLabel(data, mapPath!, item.index) ?? `Item ${item.index + 1}` : node.label}</h2>
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <StateChip state={item ? item.status : run?.status} />
+              <StateChip state={shownState(item ? item.status : run?.status, held)} />
               {item && (() => { const o = itemOutcome(data, mapPath!, item); return o.outcome ? <span className="font-mono text-label" title={o.pNote}>outcome <b className={TONE_TEXT[o.tone ?? ""]}>{o.outcome}</b>{o.p !== undefined && <span className="text-muted-foreground"> · {p2(o.p)}</span>}</span> : null; })()}
               {meta.decision && <ProviderChip provider={meta.provider} />}
               {meta.decision && (run?.model ?? meta.model) && <span className="font-mono text-label text-muted-foreground">{run?.model ?? meta.model}</span>}
@@ -72,25 +77,25 @@ export function NodeDrawer({ data, selected, onSelect, onClose, fileUrl, shared 
         {item && <button type="button" className="caps mt-3 text-label text-muted-foreground hover:text-foreground" onClick={() => onSelect({ path: mapPath!, item: null })}>All {data.nodes[mapPath!]?.items?.length} items of {data.graph.nodes.find((n) => n.path === mapPath)?.label}</button>}
       </header>
       <div className="min-h-0 flex-1 space-y-5 overflow-auto px-5 py-5">
-        {item ? <ItemDetail data={data} mapPath={mapPath!} index={item.index} status={item.status} fileUrl={fileUrl} zoom={setZoom} shared={shared} />
-          : node.kind === "map" ? <ItemTable data={data} mapPath={node.path} onSelect={onSelect} />
+        {item ? <ItemDetail data={data} mapPath={mapPath!} index={item.index} status={shownState(item.status, held)!} readFile={readFile} zoom={setZoom} shared={shared} />
+          : node.kind === "map" ? <ItemTable data={data} mapPath={node.path} onSelect={onSelect} held={held} />
           : inMap && (decisionsHere.length || effectsHere.length) ? <PerItem data={data} path={node.path} mapPath={mapPath!} onSelect={onSelect} />
           : <>
               {node.kind === "parallel" && <Jury data={data} path={node.path} onSelect={onSelect} />}
-              {decisionsHere.map((d, k) => <VerdictCard key={d.id ?? k} d={d} fileUrl={fileUrl} zoom={setZoom} shared={shared} />)}
-              {effectsHere.map((e, k) => <ToolCard key={k} e={e} fileUrl={fileUrl} zoom={setZoom} shared={shared} />)}
-              {!decisionsHere.length && !effectsHere.length && node.kind !== "parallel" && <NoRecord kind={node.kind} status={run?.status} meta={meta} />}
+              {decisionsHere.map((d, k) => <VerdictCard key={d.id ?? k} d={d} readFile={readFile} zoom={setZoom} shared={shared} />)}
+              {effectsHere.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={setZoom} shared={shared} />)}
+              {!decisionsHere.length && !effectsHere.length && node.kind !== "parallel" && <NoRecord kind={node.kind} status={shownState(run?.status, held)} meta={meta} />}
             </>}
         <Definition workflow={data.workflow} path={node.path} kind={node.kind} />
       </div>
-      {zoom && <Zoom src={zoom} onClose={() => setZoom(null)} />}
+      {zoom && <Zoom shown={zoom} readFile={readFile} onClose={() => setZoom(null)} />}
     </aside>
   );
 }
 
 function NoRecord({ kind, status, meta }: { kind: string; status?: string; meta: ReturnType<typeof nodeMeta> }) {
   const text = meta.decision
-    ? status === "working" ? "Asking now. The verdict shows here when the answer comes back." : "Not asked yet."
+    ? status === "working" ? "Asking now. The verdict shows here when the answer comes back." : status === "held" ? HELD : "Not asked yet."
     : kind === "code" ? "A code node: a pure transform of the run's state. It calls nothing, so it leaves no record of its own."
     : kind === "route" ? "Routed by a value already in the state: no model was asked."
     : CONTAINERS.has(kind) ? "Its nodes are drawn inside it. Pick one to see what it did." : "Nothing recorded yet.";
@@ -98,13 +103,13 @@ function NoRecord({ kind, status, meta }: { kind: string; status?: string; meta:
 }
 
 /** Every item of a map: its document, state, verdict, cost and time. A row opens the item. */
-function ItemTable({ data, mapPath, onSelect }: { data: RunGraph; mapPath: string; onSelect: (s: Selection) => void }) {
+function ItemTable({ data, mapPath, onSelect, held }: { data: RunGraph; mapPath: string; onSelect: (s: Selection) => void; held: boolean }) {
   const items = data.nodes[mapPath]?.items ?? [];
   const c = itemCounts(items);
   return (
     <section>
       <div className="mb-3 grid grid-cols-5 border">
-        {([["Items", c.total], ["Done", c.done], ["Working", c.working], ["Review", c.review], ["Failed", c.failed]] as const).map(([l, n]) => (
+        {([["Items", c.total], ["Done", c.done], [held ? "Held" : "Working", c.working], ["Review", c.review], ["Failed", c.failed]] as const).map(([l, n]) => (
           <div key={l} className="border-r px-3 py-2 last:border-r-0"><p className="caps text-micro text-muted-foreground">{l}</p><p className="font-mono text-lg font-semibold tabular-nums">{n}</p></div>
         ))}
       </div>
@@ -119,7 +124,7 @@ function ItemTable({ data, mapPath, onSelect }: { data: RunGraph; mapPath: strin
               <tr key={it.index} className="cursor-pointer hover:bg-accent" onClick={() => onSelect({ path: mapPath, item: it.index })}>
                 <td className="border-b py-1.5 pr-2 tabular-nums text-muted-foreground">{it.index + 1}</td>
                 <td className="max-w-[140px] truncate border-b py-1.5 pr-2" title={itemLabel(data, mapPath, it.index)}>{itemLabel(data, mapPath, it.index) ?? "—"}</td>
-                <td className="border-b py-1.5 pr-2"><StateChip state={it.status} /></td>
+                <td className="border-b py-1.5 pr-2"><StateChip state={shownState(it.status, held)} /></td>
                 <td className="max-w-[150px] truncate whitespace-nowrap border-b py-1.5 pr-2" title={[o.pNote, ...ds.map((d) => verdictOf(d))].filter(Boolean).join(", ")}>
                   {o.outcome ? <><span className={cn("font-semibold", TONE_TEXT[o.tone ?? ""])}>{o.outcome}</span>{o.p !== undefined && <span className="ml-2 tabular-nums text-muted-foreground">{p2(o.p)}</span>}</>
                     : ds.map((d) => verdictOf(d)).filter(Boolean).join(", ") || <span className="text-muted-foreground">—</span>}
@@ -204,7 +209,7 @@ function Jury({ data, path, onSelect }: { data: RunGraph; path: string; onSelect
 }
 
 /** One map item: each node of the map's body in order, with what it did for this item. */
-function ItemDetail({ data, mapPath, index, status, fileUrl, zoom, shared = false }: { data: RunGraph; mapPath: string; index: number; status: string; fileUrl: FileUrl; zoom: (src: string) => void; shared?: boolean }) {
+function ItemDetail({ data, mapPath, index, status, readFile, zoom, shared = false }: { data: RunGraph; mapPath: string; index: number; status: string; readFile: ReadRunFile; zoom: (shown: Zoomed) => void; shared?: boolean }) {
   // Every body node with a record for this item: a leaf, or a container that decides (a judged route).
   const body = data.graph.nodes.filter((n) => n.path.startsWith(`${mapPath}/body`));
   const records = body.map((n) => ({ n, ds: data.decisions.filter((d) => d.node === n.path && d.item === index), es: data.effects.filter((e) => e.node === n.path && e.item === index) }))
@@ -215,11 +220,12 @@ function ItemDetail({ data, mapPath, index, status, fileUrl, zoom, shared = fals
       {records.map(({ n, ds, es }) => (ds.length || es.length) ? (
         <div key={n.path} className="space-y-3">
           <p className="caps text-label text-muted-foreground">{n.label}</p>
-          {es.map((e, k) => <ToolCard key={k} e={e} fileUrl={fileUrl} zoom={zoom} compact shared={shared} />)}
-          {ds.map((d, k) => <VerdictCard key={d.id ?? k} d={d} fileUrl={fileUrl} zoom={zoom} shared={shared} />)}
+          {es.map((e, k) => <ToolCard key={k} e={e} readFile={readFile} zoom={zoom} compact shared={shared} />)}
+          {ds.map((d, k) => <VerdictCard key={d.id ?? k} d={d} readFile={readFile} zoom={zoom} shared={shared} />)}
         </div>
       ) : null)}
       {status === "working" && !records.some((r) => r.ds.length) && <p className="border border-dashed px-4 py-3 text-body text-muted-foreground">In flight: the verdict shows here when it comes back.</p>}
+      {status === "held" && !records.some((r) => r.ds.length) && <p className="border border-dashed px-4 py-3 text-body text-muted-foreground">{HELD}</p>}
     </div>
   );
 }
@@ -302,7 +308,7 @@ function actionText(d: Decision): string {
 }
 
 /** A decision's receipt as a card: who answered, at what cost and speed, each answer, the rule and what it decided. */
-export function VerdictCard({ d, fileUrl, zoom, shared = false }: { d: Decision; fileUrl: FileUrl; zoom: (src: string) => void; shared?: boolean }) {
+export function VerdictCard({ d, readFile, zoom, shared = false }: { d: Decision; readFile: ReadRunFile; zoom: (shown: Zoomed) => void; shared?: boolean }) {
   const ids = Array.from(new Set([...Object.keys(d.questions ?? {}), ...Object.keys(d.answers ?? {})]));
   const tone = d.status === "answered" ? "success" : d.status === "cancelled" ? "warning" : "error";
   return (
@@ -320,12 +326,12 @@ export function VerdictCard({ d, fileUrl, zoom, shared = false }: { d: Decision;
       {d.error && <p className={cn("border-b px-4 py-2.5 font-mono text-small", d.status === "cancelled" ? "text-warning-text" : "text-destructive-text")}>{d.error}</p>}
       {!!d.images?.length && (
         <div className="space-y-3 border-b px-4 py-3">
-          {/* The run's own file (ref), else the provider's URL only when it is http or https: an image source is server data.
-              Shared, no source at all: the caption alone says what the model saw. */}
-          {d.images.map((img) => ({ img, src: shared ? undefined : (img.ref && fileUrl(img.ref)) || httpHref(img.url) })).filter(({ src }) => shared || src).map(({ img, src }) => (
+          {/* The run's own file (ref), read through the host; else the provider's URL only when it is http or https: an image
+              source is server data. Shared, no source at all: the caption alone says what the model saw. */}
+          {d.images.map((img) => ({ img, shown: shared ? undefined : zoomedOf(img) })).filter(({ shown }) => shared || shown).map(({ img, shown }) => (
             <figure key={img.token} className="flex gap-3">
-              {src && <button type="button" className="block shrink-0 border bg-white hover:border-foreground" onClick={() => zoom(src)} aria-label={`Open ${img.ref}`}>
-                <img src={src} alt={`The page the model saw as ${img.token}`} className="block h-[155px] w-[120px] object-cover object-top" loading="lazy" />
+              {shown && <button type="button" className="block shrink-0 border bg-white hover:border-foreground" onClick={() => zoom(shown)} aria-label={`Open ${img.ref}`}>
+                <Shown shown={shown} readFile={readFile} alt={`The page the model saw as ${img.token}`} className="block h-[155px] w-[120px] object-cover object-top" box="h-[155px] w-[120px]" />
               </button>}
               <figcaption className="min-w-0 flex-1 space-y-1.5 font-mono text-label">
                 <p className="caps text-micro text-muted-foreground">What the model saw</p>
@@ -390,7 +396,7 @@ const toolName = (tool: string) => { const m = mcpCallTool(tool); return m ? `${
 const McpMark = () => <Chip tone="muted" title="An MCP server's tool"><span data-mcp>MCP</span></Chip>;
 
 /** A tool call: its input, and its output (a rendered page shows as its image). */
-export function ToolCard({ e, fileUrl, zoom, compact = false, shared = false }: { e: Effect; fileUrl: FileUrl; zoom: (src: string) => void; compact?: boolean; shared?: boolean }) {
+export function ToolCard({ e, readFile, zoom, compact = false, shared = false }: { e: Effect; readFile: ReadRunFile; zoom: (shown: Zoomed) => void; compact?: boolean; shared?: boolean }) {
   const raw = e.output;
   // An answer of false, 0 or "" is an answer: only an absent one is not.
   const answered = raw !== null && raw !== undefined;
@@ -416,8 +422,8 @@ export function ToolCard({ e, fileUrl, zoom, compact = false, shared = false }: 
             {out.pages.map((p) => shared ? (
               <span key={p.page} className="border px-2 py-1 font-mono text-label text-muted-foreground">Page {p.page}</span>
             ) : (
-              <button key={p.page} type="button" className="block border bg-white hover:border-foreground" onClick={() => zoom(fileUrl(p.image))} aria-label={`Open page ${p.page}`}>
-                <img src={fileUrl(p.image)} alt={`Page ${p.page}`} className="block h-[124px] w-[96px] object-cover object-top" loading="lazy" />
+              <button key={p.page} type="button" className="block border bg-white hover:border-foreground" onClick={() => zoom({ ref: p.image })} aria-label={`Open page ${p.page}`}>
+                <RunImage file={p.image} readFile={readFile} alt={`Page ${p.page}`} className="block h-[124px] w-[96px] object-cover object-top" box="h-[124px] w-[96px]" />
               </button>
             ))}
           </div>
@@ -449,10 +455,71 @@ function Pre({ value, small }: { value: unknown; small?: boolean }) {
   return <pre className={cn("overflow-auto whitespace-pre-wrap break-words border-t bg-background px-4 py-3 font-mono leading-[1.6]", small ? "max-h-48 border text-label" : "max-h-80 text-small")}>{JSON.stringify(value, null, 2)}</pre>;
 }
 
-function Zoom({ src, onClose }: { src: string; onClose: () => void }) {
+/** An image the drawer shows: a run's own file, by its ref, or a provider's http(s) URL, which is not the server's. */
+type Zoomed = { ref: string } | { url: string };
+
+/** A decision's image as the drawer shows it: its run file when it names one, else its provider's URL when that is http or
+ *  https, else none. */
+const zoomedOf = (img: NonNullable<Decision["images"]>[number]): Zoomed | undefined => {
+  if (img.ref) return { ref: img.ref };
+  const url = httpHref(img.url);
+  return url ? { url } : undefined;
+};
+
+function Shown({ shown, readFile, alt, className, box }: { shown: Zoomed; readFile: ReadRunFile; alt: string; className: string; box: string }) {
+  return "ref" in shown ? <RunImage file={shown.ref} readFile={readFile} alt={alt} className={className} box={box} /> : <img src={shown.url} alt={alt} className={className} loading="lazy" />;
+}
+
+/** A run file's image: read as a Blob through the host's `readFile` and drawn from an object URL made here, revoked when
+ *  the image goes or shows another file. The read is keyed by the file alone: a host that passes a new function each
+ *  render (the live graph is read every second) reads nothing again. It starts once its place nears the view, as a lazy
+ *  `<img>` would (a document's fifty pages are not read at once beside the graph's own reads), or at once where the
+ *  browser cannot tell. While it reads, a sentence in the image's place (`box`, its size); a read that failed names the
+ *  file. */
+function RunImage({ file, readFile, alt, className, box }: { file: string; readFile: ReadRunFile; alt: string; className: string; box: string }) {
+  const read = useRef(readFile);
+  read.current = readFile;
+  const place = useRef<HTMLSpanElement | null>(null);
+  const [near, setNear] = useState(() => typeof IntersectionObserver === "undefined");
+  const [image, setImage] = useState<{ file: string; url: string } | { file: string; error: string } | null>(null);
+  useEffect(() => {
+    if (near || !place.current) return;
+    const seen = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) setNear(true); }, { rootMargin: "200px" });
+    seen.observe(place.current);
+    return () => seen.disconnect();
+  }, [near]);
+  useEffect(() => {
+    if (!near) return;
+    const ctl = new AbortController();
+    let url: string | undefined;
+    read.current(file, ctl.signal).then((blob) => {
+      if (ctl.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      setImage({ file, url });
+    }, (e: unknown) => {
+      if (!ctl.signal.aborted) setImage({ file, error: e instanceof Error ? e.message : String(e) });
+    });
+    // What this read drew goes with its URL: a file that comes back (a map's item 1, item 2, then item 1 again) is read
+    // again, never drawn from the URL revoked here.
+    return () => {
+      ctl.abort();
+      if (url) URL.revokeObjectURL(url);
+      setImage(null);
+    };
+  }, [file, near]);
+  const now = image?.file === file ? image : null;
+  if (now && "url" in now) return <img src={now.url} alt={alt} className={className} />;
+  return (
+    <span ref={place} role="status" className={cn("flex items-center justify-center overflow-hidden break-all bg-card p-2 text-center font-mono text-micro", now ? "text-destructive-text" : "text-muted-foreground", box)}>
+      {now ? `Couldn't read ${file}: ${now.error}` : `Reading ${file}…`}
+    </span>
+  );
+}
+
+function Zoom({ shown, readFile, onClose }: { shown: Zoomed; readFile: ReadRunFile; onClose: () => void }) {
   return (
     <Dialog open onClose={onClose} title="Page image" size="full">
-      <img src={src} alt="Page" className="mx-auto max-h-full max-w-full border bg-white" />
+      <Shown shown={shown} readFile={readFile} alt="Page" className="mx-auto max-h-full max-w-full border bg-white" box="mx-auto h-40 w-full border" />
     </Dialog>
   );
 }

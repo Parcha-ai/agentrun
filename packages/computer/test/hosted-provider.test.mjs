@@ -2471,6 +2471,16 @@ test("Archil: the mount's label records the folder's agent alone, since agentrun
 	noToken(attached.spec.mount, "the attached spec's mount");
 });
 
+test("a stopped machine holding a run's folder, on a host that does not park by pause, is refused by attach, never gone: stopped can be paused or asleep there", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	only(fake).state = "stopped";
+	const read = await provider.attach({ id: ref.id });
+	assert.equal(read.ok, false);
+	assert.equal(read.error.code, "refused");
+	assert.match(read.error.message, /is stopped, so its mount cannot be read back from inside/);
+});
+
 /** The adapter's own labels at their longest: a name of its making, and a deadline and its cap as ISO times. */
 const ownLongest = (image, more = {}) => ({ [COMPUTER]: "1", [NAME]: "computer-000000000000", [DEADLINE]: new Date(0).toISOString(), "agentrun.computer.image": image, [MAX]: new Date(0).toISOString(), ...more });
 const pairBytes = (labels) => Object.entries(labels).reduce((sum, [key, value]) => sum + Buffer.byteLength(key) + Buffer.byteLength(value), 0);

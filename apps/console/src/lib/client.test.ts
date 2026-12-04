@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ClientError, allPages, createClient, follow } from "./client";
 import type { TimelinePage } from "./v2";
 import page412 from "../fixtures/error.definition-stale-etag.json";
@@ -260,6 +260,40 @@ describe("review fixes", () => {
     const text = await createClient({ fetch: fn }).readFile("r1", "out.json");
     expect(typeof text).toBe("string");
     expect(text).toBe('{"a":1}');
+  });
+
+  it("reads a run file's bytes as a Blob of its type with the session's credentials, and a 401 ends the session", async () => {
+    const { fn, calls } = fakeFetch(() => new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { status: 200, headers: { "content-type": "image/png" } }));
+    const signal = new AbortController().signal;
+    const page = await createClient({ fetch: fn }).readFileBlob("r 1", "pages/a b/1.png", signal);
+    expect(page).toBeInstanceOf(Blob);
+    expect(page.type).toBe("image/png");
+    const bytes = await new Promise<ArrayBuffer>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result as ArrayBuffer); reader.readAsArrayBuffer(page); });
+    expect([...new Uint8Array(bytes)]).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(calls[0].url).toBe("/v2/runs/r%201/files/pages/a%20b/1.png");
+    expect(calls[0].init).toMatchObject({ method: "GET", credentials: "same-origin", signal });
+    const onSignedOut = vi.fn();
+    const refused = fakeFetch(() => json(401, { error: { code: "unauthenticated", message: "Sign in." } }));
+    await expect(createClient({ fetch: refused.fn, onSignedOut }).readFileBlob("r1", "pages/1.png")).rejects.toMatchObject({ status: 401 });
+    expect(onSignedOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a file ref with a . or .. segment, which the URL would climb out of the run's files with, and gives it no URL", async () => {
+    // Encoded or not, a URL drops "." and climbs "..": /v2/runs/r1/files/../../r2/files/x is r2's file, read under the
+    // reader's own credentials. A tool's output names its pages, so a ref is not the server's own word.
+    const { fn, calls } = fakeFetch(() => new Response(new Uint8Array([1]), { status: 200, headers: { "content-type": "image/png" } }));
+    const client = createClient({ fetch: fn });
+    for (const ref of ["../../r2/files/x.png", "pages/../../../r2/files/x.png", "./x.png", "pages/.", "..", "pages/./1.png"]) {
+      await expect(client.readFileBlob("r1", ref), ref).rejects.toThrow(`Not a run file's path: ${ref}`);
+      await expect(client.readFile("r1", ref), ref).rejects.toThrow(`Not a run file's path: ${ref}`);
+      // A URL is asked for as a page draws: none, so the page leaves that file's link out rather than fail.
+      expect(client.fileUrl("r1", ref), ref).toBeUndefined();
+    }
+    expect(calls).toEqual([]);
+    // A name that only starts or ends with dots is a name.
+    await client.readFileBlob("r1", "pages/..1/.x/a..png");
+    expect(calls.map((c) => c.url)).toEqual(["/v2/runs/r1/files/pages/..1/.x/a..png"]);
+    expect(client.fileUrl("r1", ".hidden/1.png")).toBe("/v2/runs/r1/files/.hidden/1.png");
   });
 
   it("keeps following a settled run while the server says it has more rows", async () => {

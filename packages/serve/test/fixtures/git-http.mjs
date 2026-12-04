@@ -8,8 +8,10 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { stranger } from "./stranger.mjs";
 
-/** git, run in `cwd` with no config of this machine's. */
-export const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" } }).trim();
+/** git, run in `cwd` with no config of this machine's, and no automatic maintenance after a commit: newer Git runs it detached
+ *  by default (maintenance.autoDetach), and it may still be packing the work repository's loose objects while `pullRepo`'s
+ *  local clone copies them, which fails as "failed to copy file to '<bare>/objects/..': No such file or directory". */
+export const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "maintenance.auto", GIT_CONFIG_VALUE_0: "false", GIT_CONFIG_KEY_1: "gc.auto", GIT_CONFIG_VALUE_1: "0", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" } }).trim();
 
 /** A pull request's history in `root`/<owner>/<name>.git: `shared` commits on main, then `ahead` commits on a branch (its
  *  head, which adds `README.md`), then `behind` more on main (its base). The merge base is the last shared commit. */

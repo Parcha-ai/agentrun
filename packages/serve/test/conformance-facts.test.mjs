@@ -40,6 +40,15 @@ test("codex's own facts rule out the nine cases: it takes no message mid-turn; a
   assert.match(factsRuleOut(codexFacts)["meta-codemode-park"], /ownCodemode/);
 });
 
+test("codex on a model it runs no code mode for (its adapter's ownCodemode false) runs the host's codemode cases: only its other six stay ruled out", async () => {
+  const { codexRunsCodeMode } = await import("@parcha/agentrun-harness-codex");
+  const { codexSubject, MODEL } = await import("./conformance-codex.mjs");
+  assert.equal(codexRunsCodeMode(MODEL), false, "the suite's Codex model is one Codex runs no code mode for");
+  assert.equal(codexSubject.ownCodemode, false, "the subject says so, from its adapter's answer for its model");
+  assert.deepEqual(Object.keys(factsRuleOut(codexFacts, codexSubject.ownCodemode)).sort(), ["fault-restarts-bounded", "length-mid-run", "replay-safe-rerun", "steer-mid-turn", "steer-origin", "steer-placed-crash"]);
+  assert.match(factsRuleOut(codexFacts, true)["meta-codemode-park"], /its own code mode on this model/);
+});
+
 test("a loop with no host tools over its tools skips their cases, saying so", () => {
   const registered = [];
   registerHarnessConformance({ name: "s", createLoop: () => undefined, metaTools: false }, { test: (name, options) => registered.push([name, options.skip]) });

@@ -262,6 +262,19 @@ describe("demo mode's backend", () => {
     expect((await v2.getRun("demo-run-certificates-live")).review).not.toBeNull();
   });
 
+  it("serves a workflow run's page image as its bytes, which the graph's drawer reads through the client", async () => {
+    const { v2, now, asked } = demo();
+    now.ms += 10 * 60_000;
+    const graph = await v2.getRunGraph("demo-run-certificates-live");
+    const ref = graph.decisions.flatMap((d) => d.images ?? []).find((img) => img.ref)?.ref;
+    expect(ref).toBeTruthy();
+    const page = await v2.readFileBlob("demo-run-certificates-live", ref!);
+    expect(page.type).toBe("image/svg+xml");
+    const text = await new Promise<string>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.readAsText(page); });
+    expect(text).toContain("<svg");
+    expect(asked).toEqual([]);
+  });
+
   it("a cancelled workflow run's graph stays as it stood, however much later it is read", async () => {
     const { v2, now } = demo();
     now.ms += 4_000;
