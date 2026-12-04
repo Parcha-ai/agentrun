@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { join } from "node:path";
 import { test } from "node:test";
-import { cli, keptEnv, scratch } from "./support.mjs";
+import { cli, keptEnv, refusedPort, scratch } from "./support.mjs";
 
 const ENV = { ...keptEnv(), AGENTRUN_BOXES: "none", AGENTRUN_API_KEY: "fake-test-key" };
 const BODY = JSON.stringify({ input: { content: "What is the answer?" }, max_cost_usd: 1 });
@@ -181,13 +181,10 @@ test("a start whose connection always closes before its answer exits non-zero on
   assert.match(fired.err, /may already be running/);
 });
 
-test("a server never reached is exit 3 at once, as before: no start was taken", { timeout: 60_000 }, async () => {
-  const closed = createServer();
-  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
-  const { port } = closed.address();
-  await new Promise((resolve) => closed.close(resolve));
+test("a server never reached is exit 3 at once, as before: no start was taken", { timeout: 60_000 }, async (t) => {
+  const port = await refusedPort(t);
   const began = Date.now();
-  const nowhere = await start(`http://127.0.0.1:${port}/v2`, "--timeout", "20");
+  const nowhere = await start(`http://127.0.0.1:${port}/v2`, "--timeout", "20"); // key-gate: loopback-rule a port of this test's own that refuses
   assert.equal(nowhere.code, 3, nowhere.err);
   assert.ok(Date.now() - began < 5_000, "it does not wait out --timeout");
 });

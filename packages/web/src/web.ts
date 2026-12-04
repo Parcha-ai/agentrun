@@ -6,7 +6,7 @@ import { decideFetch, type FetchAnswer, judgePart } from "./decide/fetch.js";
 import { guardPage, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
 import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, type StepOptions } from "./decide/record.js";
 import { type DecidePolicy, policyOf, siftSearch } from "./decide/search.js";
-import { type Admit, missesOf, pageKey, type Pages, type Readers, sharedRead, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
+import { type Admit, missesOf, Pages, type Readers, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
 import { chargedSaid, type Fee, type Pay, unmetered, unsentOf } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
 import { askedUrl, type Page, type Part, partProblem } from "./page.js";
@@ -69,7 +69,7 @@ export type WebConfig = {
    *  asked at each call for the decider that call uses, or none (that call is not sifted, as with no decider): a host
    *  whose decider can run only once something arrives later (a run's own key) keeps one Web, its pages and holds. */
   decider?: WebDecider | (() => WebDecider | undefined);
-  /** How a search's results reach the model once the decider has scored them ("drop" by default); checked when the
+  /** How a search's results reach the model once the decider has scored them ("rerank+label" by default); checked when the
    *  web is made. */
   policy?: DecidePolicy;
   /** The page guard: with a decider, each page a fetch reads is asked once a run whether it is a wall or holds
@@ -193,9 +193,8 @@ export function createWeb(config: WebConfig): Web {
   /** The page guard's verdict on each read the run's pages hold, kept with the read: it goes when the page is evicted,
    *  and a page read again is asked about again, as is one whose guard failed. */
   const pageVerdicts = new WeakMap<WebRead, SharedGuard>();
-  const guardOf = (decider: WebDecider, url: string, read: WebRead, step: StepOptions): Promise<PageGuard> => {
-    // One verdict a page: a read another fragment of its URL shares is that page (sharedRead).
-    const page = sharedRead(read);
+  const guardOf = (decider: WebDecider, url: string, read: WebRead, page: WebRead, step: StepOptions): Promise<PageGuard> => {
+    // One verdict a page: `page` is the run's read behind `read`, whatever fragment this call asked for (webRead's shared).
     const known = pageVerdicts.get(page);
     // A check every waiter stopped is not joined, though it is the page's until its verdict settles: ask anew.
     if (known && !known.stopped()) return known.wait(step.signal);
@@ -213,7 +212,7 @@ export function createWeb(config: WebConfig): Web {
   const fetchBreakers = breakers(now);
   // Each provider's own across both tools: a quota of the whole key holds web_search and web_fetch alike.
   const keyBreakers = breakers(now);
-  const pages: Pages = new Map();
+  const pages = new Pages();
   // Each breaker takes the holds known at the start once, at its first use: the Web's, and each a call brings.
   const seeded = new WeakSet<Breaker>();
   const watched = (tool: Hold["tool"], provider: ProviderId, breaker: Breaker): Breaker => {
@@ -353,8 +352,8 @@ export function createWeb(config: WebConfig): Web {
         const classifier = held ? (await judgePart(held, asked, refused, {})).classifier : "off";
         return { answer: refused, receipt: { op: "fetch", asked: named, provider: null, tries, classifier, ...unjudged, out: outOf(webFetchText(refused)), cost: { usd: 0, lines }, ...unsifted(() => webFetchText(refused)) } };
       }
-      const cached = typeof url === "string" && pages.has(pageKey(url));
-      const whole = await feesOfCall.run(lines, () =>
+      const cached = typeof url === "string" && pages.has(url);
+      const { read: whole, shared } = await feesOfCall.run(lines, () =>
         webRead(url, {
           ...(lookup ? { lookup } : {}),
           ...(fetchImpl ? { fetchImpl } : {}),
@@ -374,7 +373,7 @@ export function createWeb(config: WebConfig): Web {
       const part = webPart(whole, { ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }) });
       const provider = part.ok && part.via !== "stopped" && part.via !== "none" ? part.via : null;
       const decider = deciderNow();
-      const guard = config.pageGuard && decider && whole.ok ? (options: StepOptions) => guardOf(decider, asked, whole, options) : undefined;
+      const guard = config.pageGuard && decider && whole.ok && shared.ok ? (options: StepOptions) => guardOf(decider, asked, whole, shared, options) : undefined;
       const decided = await decideFetch(decider, asked, whole, part, { task, objective: typeof objective === "string" && objective.trim() ? objective : lookingFor, ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }), signal, ms: config.bounds?.decideMs, pay: config.pay ?? unmetered, lines, guard });
       // What the objective found names each provider asked ahead that gave no page, as the part does.
       const answer: FetchAnswer = "found" in decided.answer ? { ...decided.answer, ...missesOf(whole) } : decided.answer;

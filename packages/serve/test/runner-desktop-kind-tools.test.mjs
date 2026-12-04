@@ -38,6 +38,9 @@ const { KIND_SKILLS } = await import("../dist/workspace/index.js");
 const DESKTOP = computerToolsFor(["screen", "input.pointer", "input.keys"]);
 const FAUX_DESKTOP = { kind: "desktop", provider: "faux-desktop" };
 const DENY_DESKTOP = { desktop: { permission: "deny" } };
+/** A model the pinned Codex runs its own code mode for, and one it does not (codexRunsCodeMode). */
+const CODE_MODE_MODEL = "gpt-6-sol";
+const CLASSIC_MODEL = "gpt-6.2-sol";
 const CLICK = { steps: [{ click: [10, 10] }] };
 
 /** The runner's one composer over --faux's computers: a faux desktop for a claim whose agent names one. */
@@ -163,8 +166,9 @@ function keepingHomes(spec, dir, kept) {
  *  with `args` (its first message is the stand-in's call). `settings`: the server's tool settings; `composer`: the
  *  claim's computers (--faux's, or a stand-in). Returns the tools Codex was handed, the call's answer from Codex's
  *  session record (undefined when none came within 15 s), and the skills in its CODEX_HOME/skills, each name to its
- *  SKILL.md. */
-async function codexCall(t, tool, args, settings, computer = FAUX_DESKTOP, composer = fauxComposer) {
+ *  SKILL.md. `model`: the run's model; by default one Codex runs its own code mode for, so Codex is handed every tool
+ *  (on a classic model the host's codemode is handed, and the tools a script reaches through it are not). */
+async function codexCall(t, tool, args, settings, computer = FAUX_DESKTOP, composer = fauxComposer, model = CODE_MODE_MODEL) {
   const was = process.env.AGENTRUN_CODEX_STANDIN;
   process.env.AGENTRUN_CODEX_STANDIN = "1";
   t.after(() => (was === undefined ? delete process.env.AGENTRUN_CODEX_STANDIN : (process.env.AGENTRUN_CODEX_STANDIN = was)));
@@ -185,7 +189,7 @@ async function codexCall(t, tool, args, settings, computer = FAUX_DESKTOP, compo
   });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Use the desktop.", harness: "codex", tools: ["read"], computer } });
   if (settings) await server.settings.put("tool-settings", settings);
-  const launch = { input: { content: `call ${tool} ${JSON.stringify(args)}` }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" } };
+  const launch = { input: { content: `call ${tool} ${JSON.stringify(args)}` }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: model } };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   const sealKey = Buffer.alloc(32, 7);
@@ -270,6 +274,18 @@ test("codex: an agent whose desktop's surface is code is handed every computer t
   assert.deepEqual(computers, [...DESKTOP], `every computer tool, listed for Codex's own code mode: ${JSON.stringify(handed)}`);
   assert.ok(answer !== undefined, "the call answered");
   assert.doesNotMatch(answer, /not available|Permission denied|error|refused/i, `computer_op ran: ${answer}`);
+});
+
+test("codex: on a classic model, whose scripts Codex does not run, an agent whose desktop's surface is code is handed the host's codemode and computer_request_handoff, and the desktop tools a script reaches through codemode are not listed; its desktop skill sends it to codemode", { timeout: 120_000 }, async (t) => {
+  const { handed, calls, answer, skills } = await codexCall(t, "read", { path: "AGENTS.md" }, undefined, { ...FAUX_DESKTOP, surface: "code" }, fauxComposer, CLASSIC_MODEL);
+  assert.ok(handed.includes("codemode"), `the host's codemode is handed: ${JSON.stringify(handed)}`);
+  // The desktop skill this Codex session lists sends it to codemode: computer_op only for a session with no codemode.
+  const skill = skills["desktop-computer"] ?? "";
+  assert.match(skill.replace(/\s+/g, " "), /Codex on any other model has `codemode`/, "the skill tells this session it has codemode");
+  for (const part of skill.split("\n\n").filter((part) => /\bcomputer_op\b/.test(part))) assert.ok(part.startsWith("**When your tools have no `codemode`**"), `computer_op is named only for a session with no codemode: ${part.slice(0, 80)}`);
+  assert.deepEqual(handed.filter((name) => DESKTOP.includes(name) || name === "computer_script"), ["computer_request_handoff"], `only the handoff is listed: ${JSON.stringify(handed)}`);
+  assert.deepEqual(calls, ["read"], "the model's read reached Codex");
+  assert.ok(answer !== undefined, "the read answered");
 });
 
 test("codex: desktop set to deny on this server starts no desktop and hands Codex none of its tools or its skill, and the run's read runs to the run's end", { timeout: 120_000 }, async (t) => {
