@@ -153,7 +153,7 @@ counterexample, never deleted.
   explicitly authorized delegated maintainer approval. Stack workers prepare only; the
   coordinator owns approval and queue submission.
 - This repository is public. Everything pushed is published: code, tests, fixtures, `changes/`
-  fragments, commit messages, branch names, pull request titles and bodies, and review replies.
+  fragments, commit messages, branch names, issues, pull request titles and bodies, and review replies.
   Keep out of all of them: machine paths, internal hostnames and credentials; anything from a hosted
   deployment, such as run, agent, workspace, account or key IDs, agent, customer or person names,
   prompts, tool answers, run files, versions in service, costs and usage; and links to internal
