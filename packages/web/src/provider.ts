@@ -10,8 +10,8 @@ import { type Breaker, type Failure, failure, type Holding, type Limit, type Sea
 
 export type { SearchAsk };
 
-/** The run's own model provider's hosted search, asked one query (a search's first). `signal` is the caller's; it keeps
- *  its own bounds. */
+/** The run's own model provider's hosted search, asked one query (a search's first). `signal` is the call's deadline
+ *  (SearchCall.deadline): the search stops when it ends. */
 export type NativeSearch = (query: string, n: number, signal?: AbortSignal) => Promise<Searched>;
 
 /** What a Web hands a provider it makes: the run's key for it, where its requests go and through what, its settings
@@ -44,15 +44,18 @@ export type ReadOptions = GuardOptions & { client?: WebClient };
  *  and the limit it met, if any (for the run's breaker). */
 export type ReadFailed = { error: string; failure?: Failure; limit?: Limit };
 
-/** A provider made for one Web. `search`: one search, ended by `deadline` (the call's one deadline for every provider it
- *  asks) or kept on the caller's `signal` and the provider's own bound, as the provider says; `bounds`, the call's own,
- *  each in place of the Web's (ProviderParts.bounds) where given; `client`, the call's own, each field in place
- *  of the Web's (ProviderParts.client) where given. `read`: one read of a page
+/** One search a provider is asked: `ask`; `deadline`, the call's one deadline for every provider it asks, which ends the
+ *  search (it carries the caller's stop); `signal`, the caller's stop alone; `bounds`, the call's own, each in place of
+ *  the Web's (ProviderParts.bounds) where given; `client`, the call's own, each field in place of the Web's
+ *  (ProviderParts.client) where given. */
+export type SearchCall = { ask: SearchAsk; deadline: AbortSignal; signal?: AbortSignal; bounds?: SearchBounds; client?: WebClient };
+
+/** A provider made for one Web. `search`: one search (SearchCall), ended by its deadline. `read`: one read of a page
  *  (one that passed the guard's check, unless the provider ends the order and reads through the guard itself).
  *  `unready`: why a read is not asked now, unsent (its key refused, or none where none means no turn), typed, or
  *  undefined. */
 export type ProviderRun = {
-  search?(ask: SearchAsk, deadline: AbortSignal, signal?: AbortSignal, bounds?: SearchBounds, client?: WebClient): Promise<Searched>;
+  search?(call: SearchCall): Promise<Searched>;
   read?(url: unknown, options: ReadOptions): Promise<Read | Unread | ReadFailed>;
   unready?(): Failure | undefined;
 };
@@ -116,7 +119,7 @@ export function readerOf(run: ProviderRun, breaker: Breaker): Reader {
     holding: () => breaker.holding(),
     async read(url, options) {
       const got = await read(url, options);
-      if (!("ok" in got) && got.limit) breaker.read({ answer: { error: got.error }, limit: got.limit, ...(got.failure ? { failure: got.failure } : {}) });
+      if (!("ok" in got) && got.limit) breaker.trip(got.limit, got.failure);
       return got;
     },
   };

@@ -12,9 +12,9 @@ import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { AGENT_ATTACHES, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
+import { AGENT_ATTACHES, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ExternalBodyConflict, Fenced, FiringMoved, PaneLive, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, Fenced, FiringMoved, PaneLive, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type Claim, type Command, type FiringHooked, type FiringRow, type FiringStatus, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
   type CommandWrite, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
@@ -573,6 +573,11 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
     // nullable, every firing handed before reading as told nothing. No runner reads firings.
     if (role === "server" && !(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('trigger_firings')")).some((column) => column.name === "hooked")) {
       await connection.write([{ sql: TRIGGER_FIRINGS_HOOKED }], { full: true });
+    }
+    // Nor the firing opening a trigger's conversation (schema.ts TRIGGER_CONVERSATIONS_OPENER): the server adds the
+    // column, nullable, every conversation kept before reading as none being opened. No runner reads conversations.
+    if (role === "server" && !(await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('trigger_conversations')")).some((column) => column.name === "opener")) {
+      await connection.write([{ sql: TRIGGER_CONVERSATIONS_OPENER }], { full: true });
     }
     // An earlier build of version 13 kept each runner's relay in a table of its own (runner_relays), which the server's
     // open below drops for runners (schema.ts RUNNERS). A runner says it is there, and where its relay answers, through
@@ -1342,7 +1347,7 @@ class SqliteStore implements Store {
         const [done] = await db.write([options?.ifAgent === undefined ? { sql: "DELETE FROM triggers WHERE id = ?", params: [id] } : { sql: "DELETE FROM triggers WHERE id = ? AND agent_id = ?", params: [id, options.ifAgent] }]);
         return done!.changes > 0;
       },
-      record: async (triggerId, firings, { patch, room } = {}) =>
+      record: async (triggerId, firings, { patch, room, conversation } = {}) =>
         db.transaction(async (tx) => {
           const at = now();
           // The trigger's row held first, in every transaction that reads its firings to write them (record, settle,
@@ -1363,6 +1368,9 @@ class SqliteStore implements Store {
             );
             created.push(n === 1);
           }
+          // A conversation's event recorded now: its conversation is as the engine read it, or nothing is written (the
+          // engine reads it again); with an opener, the row names that firing in this same write.
+          if (conversation && created[0] === true && !(await claimConversation(tx, triggerId, conversation))) throw new ConversationMoved(triggerId, conversation.key);
           if (patch) {
             const { set, params } = triggerSet(patch, at);
             await tx.run(`UPDATE triggers SET ${set} WHERE id = ?`, ...params, triggerId);
@@ -1411,6 +1419,8 @@ class SqliteStore implements Store {
           if (!settled && change.retryAt !== undefined) set.push(["retry_at", change.retryAt]);
           if (!settled && change.waitsOn !== undefined) set.push(["waits_on", change.waitsOn]);
           if (change.notified !== undefined) set.push(["notified", change.notified ? 1 : 0]);
+          // A conversation's firing started with its run: the conversation's run, in this write, from the attrs it clears.
+          if (change.status === "started" && change.runId) await linkConversation(tx, triggerId, key, was.attrs, change.runId, at);
           let paused = false;
           const trigger = await tx.get<{ failures_in_a_row: number; enabled: number; last_run_id: string | null; target: string }>(
             "SELECT failures_in_a_row, enabled, last_run_id, target FROM triggers WHERE id = ?", triggerId,
@@ -1521,6 +1531,36 @@ class SqliteStore implements Store {
             triggerId, triggerId, kept,
           );
         }),
+      conversation: async (triggerId, key) => {
+        const row = await db.get<{ trigger_id: string; key: string; run_id: string | null; opener: string | null; created_at: number; last_at: number }>("SELECT trigger_id, key, run_id, opener, created_at, last_at FROM trigger_conversations WHERE trigger_id = ? AND key = ?", triggerId, key);
+        return row && { triggerId: row.trigger_id, key: row.key, runId: row.run_id, opener: row.opener, createdAt: Number(row.created_at), lastAt: Number(row.last_at) };
+      },
+      // One statement, read from the trigger's row: a trigger that is gone writes nothing. Its last_at only moves on (a
+      // keep stamped earlier never moves it back), and a run given is its run from now on, with no opener; one not given
+      // leaves both.
+      keepConversation: async ({ triggerId, key, runId, at }) => {
+        await db.write([{
+          sql: `INSERT INTO trigger_conversations (trigger_id, key, run_id, created_at, last_at) SELECT id, ?, ?, ?, ? FROM triggers WHERE id = ?
+                ON CONFLICT (trigger_id, key) DO UPDATE SET last_at = ${d.greatest}(trigger_conversations.last_at, excluded.last_at), run_id = COALESCE(excluded.run_id, trigger_conversations.run_id),
+                  opener = CASE WHEN excluded.run_id IS NULL THEN trigger_conversations.opener END`,
+          params: [key, runId ?? null, at, at, triggerId],
+        }]);
+      },
+      claimConversation: async (triggerId, claim) =>
+        db.transaction(async (tx) => {
+          await d.lockRow(tx, "triggers", "id", triggerId);
+          return claimConversation(tx, triggerId, claim);
+        }),
+      // One statement: every conversation of the trigger last written before `keptMs` ago, and every one past its newest
+      // `kept`, go together.
+      pruneConversations: async (triggerId, { keptMs, kept, now: clockNow }) =>
+        db.transaction(async (tx) =>
+          tx.runCounted(
+            `DELETE FROM trigger_conversations WHERE trigger_id = ? AND (last_at < ? OR key NOT IN (
+               SELECT key FROM trigger_conversations WHERE trigger_id = ? ORDER BY last_at DESC, key DESC LIMIT ?))`,
+            triggerId, (clockNow ?? now()) - keptMs, triggerId, kept,
+          ),
+        ),
       enable: async (triggerId, scopes) => {
         await db.transaction(async (tx) => {
           const on = await tx.get<{ agent_id: string }>("UPDATE triggers SET enabled = 1, disabled = NULL, updated_at = ? WHERE id = ? RETURNING agent_id", now(), triggerId);
@@ -1554,7 +1594,9 @@ class SqliteStore implements Store {
           // The run's launch row lands with it, through the store's one writer, or neither does.
           if (launch) await writeLaunch(tx, run.id, launch, at);
           // The due firing the engine recorded becomes started; one not recorded yet is recorded started. A firing already
-          // past due (started, or settled otherwise) is refused, and its run with it.
+          // past due (started, or settled otherwise) is refused, and its run with it. A conversation's firing keeps its run as
+          // the conversation's first, in this write, from the attrs the start clears.
+          await keepFiringConversation(tx, firing.triggerId, firing.key, run.id, at, "status = 'due'");
           const moved = await tx.runCounted(
             "UPDATE trigger_firings SET status = 'started', run_id = ?, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, reason = NULL, attempts = 0 WHERE trigger_id = ? AND key = ? AND status = 'due'",
             run.id, firing.triggerId, firing.key,
@@ -1570,11 +1612,52 @@ class SqliteStore implements Store {
         })),
     };
 
+    /** A conversation's firing (its attrs name a `conversation`: triggers.ts receive) starting with run `runId`, while it
+     *  is as `startable` says: linkConversation, in the transaction that starts it, before that write clears its attrs. */
+    const keepFiringConversation = async (tx: Tx, triggerId: string, key: string, runId: string, at: number, startable: string): Promise<void> => {
+      const row = await tx.get<{ attrs: unknown }>(`SELECT attrs FROM trigger_firings WHERE trigger_id = ? AND key = ? AND ${startable}`, triggerId, key);
+      await linkConversation(tx, triggerId, key, row?.attrs, runId, at);
+    };
+
+    /** Firing `key`, whose attrs (`attrs`, as the row holds them) name a conversation, started with run `runId`: the
+     *  conversation's run from now on, its opener cleared, so a restart never finds the conversation without its run.
+     *  Only while no other firing is opening it (a firing that ended with no run gave its place to another). Made at `at`
+     *  when new; an existing one's last_at is left to the engine's own clock. */
+    const linkConversation = async (tx: Tx, triggerId: string, key: string, attrs: unknown, runId: string, at: number): Promise<void> => {
+      const parsed: unknown = typeof attrs === "string" ? JSON.parse(attrs) : attrs;
+      const conversation = parsed !== null && typeof parsed === "object" ? (parsed as { conversation?: unknown }).conversation : undefined;
+      if (typeof conversation !== "string") return;
+      await tx.run(
+        `INSERT INTO trigger_conversations (trigger_id, key, run_id, opener, created_at, last_at) VALUES (?, ?, ?, NULL, ?, ?)
+         ON CONFLICT (trigger_id, key) DO UPDATE SET run_id = excluded.run_id, opener = NULL
+         WHERE trigger_conversations.opener IS NULL OR trigger_conversations.opener = ?`,
+        triggerId, conversation, runId, at, at, key,
+      );
+    };
+
+    /** Conversation `claim.key` of trigger `triggerId`, under the trigger's row lock (the caller's): whether its row is as
+     *  the claim read it (`was`), and if so, with the claim's `opener`, that row names the firing as its opener, with no
+     *  run, its last_at moved to the claim's `at` (never back). */
+    const claimConversation = async (tx: Tx, triggerId: string, { key, was, opener, at }: ConversationClaim): Promise<boolean> => {
+      const row = await tx.get<{ run_id: string | null; opener: string | null }>("SELECT run_id, opener FROM trigger_conversations WHERE trigger_id = ? AND key = ?", triggerId, key);
+      if (!(was === null ? row === undefined : row !== undefined && row.run_id === was.runId && row.opener === was.opener)) return false;
+      if (opener === undefined) return true;
+      await tx.run(
+        `INSERT INTO trigger_conversations (trigger_id, key, run_id, opener, created_at, last_at) VALUES (?, ?, NULL, ?, ?, ?)
+         ON CONFLICT (trigger_id, key) DO UPDATE SET run_id = NULL, opener = excluded.opener, last_at = ${d.greatest}(trigger_conversations.last_at, excluded.last_at)`,
+        triggerId, key, opener, at, at,
+      );
+      return true;
+    };
+
     /** Firing `firing` started with run `runId`, in the run's own transaction, under its trigger's row lock (as settle
      *  takes it): only while it has no run and is due, or sent with a start_by (its host took it); else FiringMoved,
      *  which rolls the run back. Its trigger's last run and failure streak move as a started firing's do (settle). */
     const startFiring = async (tx: Tx, { triggerId, key }: { triggerId: string; key: string }, runId: string, at: number): Promise<void> => {
       await d.lockRow(tx, "triggers", "id", triggerId);
+      // A conversation's firing keeps its run as the conversation's, in this write, from the attrs the start clears (a
+      // FiringMoved below rolls it back with the run).
+      await keepFiringConversation(tx, triggerId, key, runId, at, "run_id IS NULL AND (status = 'due' OR (status = 'sent' AND retry_at IS NOT NULL))");
       const moved = await tx.runCounted(
         "UPDATE trigger_firings SET status = 'started', run_id = ?, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, reason = NULL, attempts = 0 WHERE trigger_id = ? AND key = ? AND run_id IS NULL AND (status = 'due' OR (status = 'sent' AND retry_at IS NOT NULL))",
         runId, triggerId, key,
@@ -1949,11 +2032,14 @@ class SqliteStore implements Store {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, firing } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
           if (of) await refuseDeleting(tx, of.agent_id);
+          // A conversation's firing: its trigger's row after the agent's (as triggers.fire and a trigger's update take
+          // them) and before the run's (as store.triggers.message takes them), so no two writes wait on each other.
+          if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
           // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
           // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
           const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
@@ -1962,7 +2048,17 @@ class SqliteStore implements Store {
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           await lockCommandsOf(tx, runId);
-          const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), now());
+          const written = now();
+          const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
+          // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
+          if (firing) {
+            const sent = await tx.runCounted(
+              "UPDATE trigger_firings SET status = 'sent', run_id = ?, reason = NULL, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0 WHERE trigger_id = ? AND key = ? AND status = 'due'",
+              runId, firing.triggerId, firing.key,
+            );
+            if (sent === 0) throw new FiringMoved(firing.triggerId, firing.key);
+            await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);
+          }
           return commandOf(row!);
         });
         wakeCommands(this.where, { runId, what: "written" });

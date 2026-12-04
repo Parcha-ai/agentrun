@@ -13,7 +13,7 @@
 //     B, Linux 6.12). The jail refuses to start a CLI where neither holds.
 //
 // Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where the host can't give it (no Landlock, or
-// neither tier: an older kernel with no uid of the pane's own; no jail installed; a server running as root) the CLI runs
+// neither tier: an older kernel with no uid of the pane's own; no jail installed; a server running as root, or root's group) the CLI runs
 // without it, as the runner's user, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
 // of the jail fails the pane. What holds either way: the CLI's environment is the driver's names alone, with none of the
 // runner's keys in it, its stdio three pipes, and every method a client sends screened before the CLI sees it. Without
@@ -103,7 +103,8 @@ const PROBE_MS = 15_000;
 
 /** The jail's refusals that say what the host can't give a pane, the only ones a pane runs without the jail for: no
  *  Landlock, Landlock below ABI 4 (its TCP rules), neither tier's signal confinement (pane.go landlockABI, netGate,
- *  signalGate), and a server running as root (refuseRoot), whose CLI would be root's in the jail or out of it. */
+ *  signalGate), and a server running as root, or root's group (refuseRoot: uid or gid 0, or ids that
+ *  disagree), whose CLI would be root's in the jail or out of it. */
 const HOST_CANT = [/^gate: Landlock is not available here\b/, /^gate: a pane's network is held by Landlock's TCP rules\b/, /^gate: a pane's CLI must signal its own processes and no other\b/, /^user: /];
 
 /** Whether the jail holds on this runner for `probe` (the CLI's own binary, asked its version, with its install to read

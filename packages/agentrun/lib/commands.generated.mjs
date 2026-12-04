@@ -2340,6 +2340,52 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-trigger-conversation"
+    ],
+    "operationId": "getTriggerConversation",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/conversations/{key}",
+    "pathParams": [
+      "trigger_id",
+      "key"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One conversation of a webhook trigger with `conversation`, by its key: its state and its run"
+  },
+  {
+    "command": [
+      "local",
+      "get-trigger-firing"
+    ],
+    "operationId": "getTriggerFiring",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/firings/{firing_id}",
+    "pathParams": [
+      "trigger_id",
+      "firing_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One firing of the trigger, by its key: its run once started"
+  },
+  {
+    "command": [
+      "local",
       "get-workspace-archil"
     ],
     "operationId": "getWorkspaceArchil",
@@ -3885,6 +3931,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": false,
+        "description": "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started."
       },
       {
         "name": "cap_pricing",

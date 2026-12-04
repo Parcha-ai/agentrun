@@ -38,7 +38,7 @@ surviveClosedPipes();
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
 
-const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
+const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve validate-template DIR
        agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
@@ -70,6 +70,9 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
   --faux-browser MODULE
                     with --faux only: the browser tool's provider and driver from MODULE's default export (a fake
                     browser, no vendor, no key), for the console's real-browser tests
+  --faux-jev MODULE with --faux only: the fetch Jev sends through, from MODULE's default export (a fake TypeSafe API),
+                    for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none
+                    reaches the network. The nodes still need TYPESAFE_API_KEY set; it goes to the fake alone
   --faux-github     with --faux only: a fake GitHub App, connected at the start and answered in this process, so
                     GitHub triggers run with nothing sent to GitHub; its webhook secret is in DIR/faux-github.json.
                     On a scratch data directory: refused where another GitHub App is connected
@@ -566,6 +569,7 @@ if (process.argv[2] === "eval-template") {
         open: { type: "boolean", default: false },
         faux: { type: "string" },
         "faux-browser": { type: "string" },
+        "faux-jev": { type: "string" },
         "faux-github": { type: "boolean", default: false },
         "allow-host": { type: "string", multiple: true, default: [] },
         "max-runs": { type: "string" },
@@ -610,6 +614,10 @@ if (process.argv[2] === "eval-template") {
   }
   if (values["faux-browser"] && !values.faux) {
     console.error(`--faux-browser goes with --faux\n\n${USAGE}`);
+    process.exit(2);
+  }
+  if (values["faux-jev"] && !values.faux) {
+    console.error(`--faux-jev goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
   if (values["faux-github"] && !values.faux) {
@@ -741,7 +749,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),

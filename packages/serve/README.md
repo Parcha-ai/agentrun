@@ -104,6 +104,7 @@ An edit is a new revision: `PUT $AGENTRUN_BASE_URL/agents/calc/definition` with
 | `--open` | off | Open the console in this machine's browser once the server listens; not in CI, nor on Linux with no display. While the server has no owner it opens the setup page instead, with the setup code filled in when setup takes one. |
 | `--faux MODULE` | none | Answer every model request from the module's default export (below). |
 | `--faux-browser MODULE` | none | With `--faux` only: the `browser` tool's provider and driver from the module's default export, a fake browser with no vendor and no key ([below](#the-faux-model)). The console's real-browser tests run on it. |
+| `--faux-jev MODULE` | none | With `--faux` only: the fetch Jev sends through, from the module's default export (a fake TypeSafe API such as `test/fixtures/faux-jev.mjs`), for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none reaches the network. The nodes still need `TYPESAFE_API_KEY` set; it goes to the fake alone. The console's end-to-end tests start their servers with it. |
 | `--allow-host NAME` | none | Another `Host` name to accept on a loopback address, on any port. Repeat it. |
 | `--max-runs N` | `AGENTRUN_MAX_RUNS`, else as many pi runs as fit | The most runs the runner beside the server holds at once ([capacity](#capacity-and-health)); a run past that waits `queued` until one ends. Capabilities report the same number (`limits.max_concurrent_runs`), capped by each harness's memory. |
 | `--documents DIR` | `AGENTRUN_SERVE_DOCUMENTS` | A read-only directory of documents a workflow's `pdf_pages` calls read by file name, confined to it. |
@@ -281,7 +282,13 @@ rule ([Traces](#traces-opentelemetry)). A record is the line itself, its time th
 `event`, and each of its fields an attribute under `agentrun.` (`agentrun.run`, `agentrun.status`); a line with a run
 carries the run's trace id, so a backend shows a run's lines in its trace. A runner's line in words about a run (a lost
 claim, an error while it held the run) carries `agentrun.run` and the run's trace id too. Its severity is INFO, WARN for a runner that
-lost a claim or refuses to claim, and ERROR for a runner's error, whichever stream the line is on. The runner's gauge
+lost a claim or refuses to claim, and ERROR for a runner's error, whichever stream the line is on. A line that reports
+trouble says its level in a `level` field, and its record is at that level when it is higher: `level=error` when an
+operation of the server's own failed (a store or file read or write, a sweep or tick that threw, an undo) or a request
+was answered 500, `level=warn` when one was retried later, degraded or dropped something (a setting refused or
+unreadable, an outside service unavailable or refusing, messages dropped) or a request was answered 502, 503 or 504. A
+run or request that fails for its own reasons (a run's error, a 4xx or 501, a refused credential) says no level and
+stays INFO, as does a race the next read repairs. The runner's gauge
 line (`runner_gauge`, once a minute) is not sent, and `AGENTRUN_LOG=quiet` leaves the request lines out of the records
 as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
 on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
@@ -1287,7 +1294,7 @@ the run's sandbox, never in the jail.
 That last rule needs the kernel's help: either the CLI runs as a uid of its own (the image's run helper), or Linux 6.12's
 Landlock signal scope (Landlock ABI 6) confines it. Before each pane the server asks the jail which holds. Where one
 does, the CLI runs in the jail. Where neither does (an older kernel, no uid of the pane's own, or no jail installed),
-the CLI runs without it, as the server's own user (a server running as root too). The server's log then says
+the CLI runs without it, as the server's own user (a server running as root, or root's group, too). The server's log then says
 `pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
 the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
 it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
@@ -2799,7 +2806,11 @@ value; the server's own tool settings refuse it, and leaving it out runs Jev as 
 | `web_fetch`, `kernel` | the guarded direct fetch | the same | the same |
 | either, `parallel` | Parallel's search and extract, host tools | the same | the same |
 
-With `FIRECRAWL_PROXY_BASE_URL` set (the base of the host's own Firecrawl relay), a run's `FIRECRAWL_API_KEY` must be a Firecrawl web token: `fwt1.<route id>.<route generation>.<expiry, unix seconds>.<job id, 32 hex>.<signature, 43 base64url>`. The run sends only Firecrawl's search and scrape, each `POST <base>/r/<route id>/op/firecrawl_search` or `.../op/firecrawl_scrape`, with the token unchanged as its bearer and no redirect followed. The relay checks the token and forwards the call with the Route's own bearer to its Credential Proxy, which calls Firecrawl on the connection's account. A run never holds a Route bearer (`cfr1.`, fixed and never expiring): one, or any other key, is refused before anything is sent. Firecrawl bills the connection's account, so each call through the relay is booked at $0 by `firecrawl`, and the spend cap never holds or fits it. Without the proxy base, the run calls Firecrawl's API directly with its key, priced at the key's plan.
+With `FIRECRAWL_PROXY_BASE_URL` set (the base of the host's own Firecrawl relay), a run's `FIRECRAWL_API_KEY` must be a Firecrawl web token, the run owner's own connection: `fwt1.<route id>.<route generation>.<expiry, unix seconds>.<job id, 32 hex>.<signature, 43 base64url>`. The run sends only Firecrawl's search and scrape, each `POST <base>/r/<route id>/op/firecrawl_search` or `.../op/firecrawl_scrape`, with the token unchanged as its bearer and no redirect followed. The relay checks the token and forwards the call with the Route's own bearer to its Credential Proxy, which calls Firecrawl on the connection's account. A run never holds a Route bearer (`cfr1.`, fixed and never expiring): one, or any other key, is refused before anything is sent. Firecrawl bills the connection's account, so each call through the relay is booked at $0 by `firecrawl`, and the spend cap never holds or fits it.
+
+A host that lets a run use its own Firecrawl key instead hands the run a platform token, `fwp1.` with the same parts. The run relays it exactly as a web token: the same paths, the token unchanged as its bearer, no redirect followed. The relay forwards the call on the host's own Firecrawl account, so the host pays for it, and the call is booked as keyed Firecrawl on a server's key: Firecrawl's credits at the plan price under `firecrawl` (a search 2 credits, a scrape 1). Whether the run's cap and allowances hold it is `AGENTRUN_ABSORBED_PROVIDERS`'s call: named there, `firecrawl` is booked and never held against the cap; unnamed, the cap holds it. Any other prefix (`fwp2.`, `fwt2.`) is refused before anything is sent, as any other key is.
+
+Without the proxy base, the run calls Firecrawl's API directly with its key, priced at the key's plan.
 
 `GET /settings/tools` answers the server's settings, `{web_search: {provider}, web_fetch: {provider}, browser: {provider}}`, the default
 where none is set; `PUT /settings/tools` takes the same map and replaces it (a capability it leaves out takes its
@@ -3184,8 +3195,13 @@ set each to deny or ask in tool settings. Web search and fetch are built in (`we
 that searches the web or reads its pages is in one table (every endpoint of Exa, keenable, Parallel and SerpAPI, and
 dataforseo's `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`). dataforseo's
 `serp/google-organic` is not in it: it gives Google's ranking for a location, which `web_search` does not return.
-Granted beside the built-in tool that does its work, it saves with a warning (`reason` `built_in_web`): "monid:exa/answer
-searches the web; web_search is built in, so the agent doesn't need it." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
+Each is `web_search`'s work but the page readers (`exa/contents`, `parallel/extract`, `keenable/v1/fetch` and dataforseo's
+`onpage/content-parsing`), which are `web_fetch`'s. An endpoint's own row (`exa/contents`) comes before its provider's
+(`exa`), which covers every endpoint of that provider. Granted beside the built-in tool that does its work, it saves with
+a warning (`reason` `built_in_web`): "monid:exa/answer searches the web; web_search is built in, so the agent doesn't need
+it." A provider's wildcard gets one such warning for the grant, in the console's words: "monid:exa/* grants exa's
+endpoints other than exa/contents, which search the web or read its pages; web_search is built in, so the agent doesn't
+need them." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
 harness, named on the wire with `__` for `:` and `/` (`monid__apollo__people__match`), asked about by default, and set by
 its own name or its provider's wildcard in tool settings.
 Each run is paid per call from the monid workspace's wallet, and is sent once, never retried. An async provider's
@@ -3981,6 +3997,59 @@ one message per id; a firing driven again after a restart first looks for it the
 never opens a completed run again for one it already has. A firing to a run that is working waits for it (tried every
 5 s), and a trigger holds at most 20 firings due: past them a webhook event and a run now answer `429 rate_limited`
 with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
+
+#### Conversations: one run per sender thread
+
+`conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and
+the thread one run. A client for a chat tool posts each message of a thread to the trigger's hook; the first starts
+the thread's run, and the rest go to that run.
+
+```json
+{ "name": "support", "source": { "kind": "webhook", "conversation": true },
+  "target": { "kind": "start_run", "agent_id": "helper", "input": { "content": "Answer the thread." }, "max_cost_usd": 1 } }
+```
+
+The request is signed as any webhook's is, and its `webhook-id` is still its firing's key, so a sender's retry is its
+one firing. Its body is JSON:
+
+```json
+{ "conversation": "T024:C042:1733300000.000100", "text": "What changed in the deploy?", "user": "U042" }
+```
+
+- `conversation`: the thread's key, 1 to 256 of `A-Z a-z 0-9 : . _ -` (`team:channel:thread`, say). Missing or bad, the
+  request is `422` naming the field, and nothing is recorded.
+- `opens` (optional, default `true`): whether the event may start a run for a thread that has none. A client sends
+  `false` for an event that only continues a thread (a reply in a thread no mention started).
+- `text` (optional): what the run is told. Absent, it is the whole body, as for any webhook.
+- Any other top-level field of a string, number or boolean value, named in lowercase letters, digits, `_` and `-`, is
+  named on the payload's tag (`user="U042"`), at most 20, each cut to 200 characters.
+
+A thread with no run, or whose run failed or was cancelled, or that was forgotten, starts a run at its next event that
+opens: the trigger's input, then the event in its `<trigger-payload ... untrusted>` tag. A later event in the thread
+is a message to that run, as `POST /v2/runs/{id}/messages` sends one: a steer while it works, the answer to its
+question, a follow-up that opens a completed run again. Its text is the event's tag and the line that says what fired
+it, not the trigger's input again. It is the trigger's, never the owner's: its origin is
+`{kind: "trigger", trigger_id, source: "webhook", owner: false}`, and the timeline shows it with `origin: "trigger"`. Its
+firing is `sent`, with the run's id. A run waiting on an approval or its cap takes no event (`skipped`, "The run is
+waiting on a person."), nor one that no longer takes messages (`skipped` in the run's words); neither counts toward the
+trigger's pause. An event with `opens: false` in a thread with no run is `skipped`, reason `no conversation`, answered
+`200`, and starts nothing.
+
+The answer is the firing, with its `conversation` and its `run_id`: at once for an event that reaches a run, `null`
+for one that starts a run until that run has started. A client reads it then from
+`GET /v2/triggers/{trigger_id}/firings/{firing_key}`, the one firing by its key, readable with a token and scoped to the
+workspace as the list is. Threads run at once, each its own run; `max_active_runs` bounds how many are active, and
+past it a thread's first event waits due, as does an event that would open a completed run again. A thread's later
+events received while its first still waits (due, or handed to the launch hook's host, which has not started its run)
+wait behind it and reach the run it starts. If the first ends with no run (it failed, or its host released it), the
+next waiting event that opens starts the thread's run in its place, and one that does not is `skipped`. The trigger
+keeps a thread 30 days after its last event, and its 1,000 latest threads: past either, the thread's next event that
+opens starts a new run. A trigger moved to another agent forgets its threads.
+
+`GET /v2/triggers/{trigger_id}/conversations/{key}` reads a thread as the trigger does: `{key, state, run_id, last_at}`,
+`state` being `none` (no run to reach), `opening` (its first event has not started its run yet) or `open` (`run_id`
+takes its events). A thread the trigger does not keep reads `none`, so a client keeps no thread state of its own: it
+asks here for the run to stop, say. It is token-readable and scoped to the workspace as the firing read is.
 
 ### Composio triggers
 

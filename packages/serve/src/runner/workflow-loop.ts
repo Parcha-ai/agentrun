@@ -23,7 +23,8 @@ import { createRegistry, type EntryRecord, type Extension, Harness, ROOT_CONVERS
 import type { Models } from "@earendil-works/pi-ai";
 import type { Workflow } from "@parcha/agentrun-dsl";
 import { createWorkflowExtension, type WorkflowTaskHost } from "../workflow/task.js";
-import { readWorkflowRun, startWorkflowRevision, workflowCarry } from "../workflow-run.js";
+import { readWorkflowRun, reservedNamesNote, startWorkflowRevision, workflowCarry } from "../workflow-run.js";
+import { HOST_PHASE } from "../timeline/index.js";
 import { raisedAllowancesOf } from "../run-limits.js";
 import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } from "./journal-kinds.js";
 import { type Claim, type Command, type CommandOutcome, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
@@ -99,6 +100,10 @@ export interface WorkflowRunSpec {
    *  the Harness the bookings are written through. Not on a park or a lost claim: the next claim books a request left
    *  open there as cut. Absent: nothing to wait for. */
   readonly settle?: () => Promise<void>;
+  /** Called once the run's end is committed (ended, failed, stopped or cancelled, escalated), never on a park, a pause, an
+   *  interruption or a lost claim: the spec lets go of what it kept for the run across its claims (its folder under the
+   *  machine's temporary folder). Never throws out. Absent: nothing kept. */
+  readonly ended?: () => Promise<void>;
   /** What the run's GenAI trace names (otel/genai.ts SpecTrace): its default tier's route, each tier's route by the name
    *  its requests carry, and the agent it is a run of. Absent, its spans name none of them. */
   readonly trace?: SpecTrace;
@@ -312,6 +317,17 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     if (result.stored === 0) throw result.refused;
   };
 
+  /** The run's one warning of its workflow's reserved names (reservedNamesNote), a phase row on its root (HOST_PHASE): the
+   *  first claim that runs it writes it, and every later claim, a resume's among them, finds it there and writes none. */
+  const noteReservedNames = async (journal: Journal, context: Context, workflow: Workflow): Promise<void> => {
+    const note = await reservedNamesNote(workflow);
+    if (note === undefined) return;
+    if (await journal.conversation(ROOT_CONVERSATION_ID, context)) {
+      for (const entry of await rootEntries(journal, context)) if (entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === note) return;
+    }
+    await append(journal, context, HOST_PHASE, { summary: note, at: Date.now() });
+  };
+
   /** The run's raise state, read from its root (the kernel cap's reading): the newest budget entry with no raise after it
    *  is the pause a raise is checked against; the newest raise entry is its last raise. */
   const raiseStateOf = async (journal: Journal, context: Context): Promise<RaiseState> => {
@@ -462,6 +478,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     if (spec?.cap !== undefined && !raising.resumes && stopReason === undefined && (await paused(deps.journal(claim)))) {
       return { state: "parked", again: true };
     }
+    // The workflow runs now: one with reserved names runs as stored, and the run says so once.
+    await noteReservedNames(deps.journal(claim), BACKGROUND_CONTEXT, spec.workflow);
 
     const hooks: WorkflowHostHooks = {
       park: (refusal) => { heldRefusal ??= refusal; parkController.abort(); },
@@ -601,6 +619,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // The stop row, and any pause or resume rows the run ended before applying (a pause after its last step): taken here.
     const take = [...(stopReason?.kind === "command" ? [stopReason.commandId] : []), ...pausing.splice(0).map((row) => row.id)];
     await append(journal, context, KINDS.end, data, { run: runPatch, ...(take.length > 0 ? { take } : {}) });
+    await spec?.ended?.().catch(() => undefined);
     return state === "failed" ? { state: "failed", error: { code: "workflow-failed", message: carry.summary } } : { state };
   }
 

@@ -1544,7 +1544,7 @@ test("a read of the lock that fails for a reason other than the lock being gone,
   const outcome = await new tokens.LoginTokens({ login, now: () => now, renew }).token().then((token) => ({ token }), (error) => ({ error }));
   assert.equal(failed, true, "the check before the post failed to read the lock once");
   assert.deepEqual(lines.filter((fields) => fields.claude_login === "lock_lost"), [], "a read that failed (EIO) in the check before the post is never said as the lock lost: no other holder took it");
-  assert.deepEqual(lines.filter((fields) => fields.claude_login === "lock_unread"), [{ claude_login: "lock_unread", at: "before_post" }], "it is said in its own word, at its place");
+  assert.deepEqual(lines.filter((fields) => fields.claude_login === "lock_unread"), [{ claude_login: "lock_unread", at: "before_post", level: "error" }], "it is said in its own word, at its place");
   assert.equal(endpoint.posts.filter((post) => post.body.refresh_token === old.refresh).length, 1, "posted once, at the next try");
   assert.equal(outcome.token, next.access, "the renewal is handed");
   assert.ok(!existsSync(current), "its lock is released");
@@ -1591,7 +1591,7 @@ test("a renewal whose save fails to read the login's file (an I/O error, not the
   clock = start + 3_600_000 - 60_000;
   assert.equal(await reader.token(), third.access, "a later ask renews with the new refresh token");
   assert.deepEqual(endpoint.posts.map((post) => post.body.refresh_token), [old.refresh, next.refresh], "each refresh token posted once, the spent one never again");
-  assert.deepEqual(lines.filter((fields) => fields.saved === "no"), [{ claude_login: "renewed", saved: "no", reason: "file_unread" }], "the save held for the failed read is said as one, never as a newer pair");
+  assert.deepEqual(lines.filter((fields) => fields.saved === "no"), [{ claude_login: "renewed", saved: "no", reason: "file_unread", level: "error" }], "the save held for the failed read is said as one, never as a newer pair");
   assert.deepEqual(listing(login.dir), [".credentials.json"], "no temp file or lock left");
 });
 
@@ -1797,7 +1797,7 @@ test("a held pair's save whose read of its lock fails for a reason other than th
   assert.equal(await reader.token(), next.access, "the held token is handed");
   assert.deepEqual(reads.failed, [2], "the save's check of its lock failed once");
   assert.equal(readFileSync(file, "utf8"), oldText, "a save whose read of its lock failed (EIO) writes nothing under it: the file keeps its old pair");
-  assert.deepEqual(lines.filter((fields) => fields.reason === "lock_unread"), [{ claude_login: "renewed", saved: "no", reason: "lock_unread" }], "said as an unread lock, never as one lost");
+  assert.deepEqual(lines.filter((fields) => fields.reason === "lock_unread"), [{ claude_login: "renewed", saved: "no", reason: "lock_unread", level: "error" }], "said as an unread lock, never as one lost");
   assert.ok(!existsSync(current), "its lock is released");
   armed = false;
   assert.equal(await reader.token(), next.access);
@@ -1820,7 +1820,7 @@ test("a read of the lock that fails for a reason other than the lock being gone,
   const renew = tokens.renewLogin({ fetch: endpoint.fetch, now: () => now, log: (fields) => lines.push(fields), lockFs, lockUpdateMs: 60_000, lockWaitMs: 1_000 });
   assert.equal(await new tokens.LoginTokens({ login, now: () => now, renew }).token(), next.access, "the renewal is handed");
   assert.deepEqual(reads.failed, [3], "the check after the post failed to read the lock once");
-  assert.deepEqual(lines.filter((fields) => fields.at === "after_post"), [{ claude_login: "lock_unread", at: "after_post" }], "a read that failed (EIO) in the check after the post is said as an unread lock, never as the lock lost: no other holder took it");
+  assert.deepEqual(lines.filter((fields) => fields.at === "after_post"), [{ claude_login: "lock_unread", at: "after_post", level: "error" }], "a read that failed (EIO) in the check after the post is said as an unread lock, never as the lock lost: no other holder took it");
   assert.equal(JSON.parse(readFileSync(join(login.dir, ".credentials.json"), "utf8")).claudeAiOauth.refreshToken, next.refresh, "the answer written back");
   assert.equal(endpoint.posts.length, 1, "posted once");
   assert.ok(!existsSync(current), "its lock is released");

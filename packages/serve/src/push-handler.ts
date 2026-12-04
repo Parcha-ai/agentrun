@@ -10,7 +10,7 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { ApiError } from "./errors.js";
-import type { Headers, PushContext, Source, TriggerAdapter } from "./trigger-adapter.js";
+import type { EventConversation, Headers, PushContext, Source, TriggerAdapter } from "./trigger-adapter.js";
 import { ID } from "./validate.js";
 
 /** The kernel's one decoy key: what a request is checked against when it names no trigger, or one with no key. */
@@ -61,8 +61,10 @@ export type PushDeps = {
   bodyMs?: number;
   /** A request trigger `id` ignored, under the key its event would have (triggers.ts ignored): kept for its day. */
   ignored?(id: string, eventId: string): Promise<void>;
-  /** Its firing for the event, recorded (triggers.ts receive, in the store), with what the source says of it (`attrs`). */
-  receive(id: string, eventId: string, payload: string, attrs?: Record<string, string>): Promise<{ created: boolean; firing: unknown }>;
+  /** Its firing for the event, recorded (triggers.ts receive, in the store), with what the source says of it (`attrs`)
+   *  and the conversation it is in (a conversation trigger's). `settled`: recorded already settled, nothing to follow the
+   *  answer (an event that reaches no conversation's run). */
+  receive(id: string, eventId: string, payload: string, attrs?: Record<string, string>, conversation?: EventConversation): Promise<{ created: boolean; firing: unknown; settled?: boolean }>;
   /** The triggers of the pushed source `kind`, on, that listen on `scope` (their scope rows). */
   scoped(kind: string, scope: string): Promise<string[]>;
   /** The triggers of the pushed source `kind` that are on, with their sources: the ones its adapter's takes reads. */
@@ -139,14 +141,15 @@ export async function receivePush(deps: PushDeps, req: IncomingMessage, segment:
     deps.say({ condition: "hook_unparsed", source: adapter.id, route });
     return { status: 200, body: { firings: [] } };
   }
-  // A trigger's own path: each event is its own firing. One (a webhook's request) is answered as its firing; more, as a
+  // A trigger's own path: each event is its own firing. One (a webhook's request) is answered as its firing: 202 when it
+  // was recorded to be driven, 200 when it was recorded settled (nothing follows) or was there already. More, as a
   // server-wide source's are, by the firings they made.
   if (pathTrigger) {
-    const fired: { created: boolean; firing: unknown }[] = [];
-    for (const event of events) fired.push(await deps.receive(pathTrigger, event.key, event.text, event.attrs));
+    const fired: { created: boolean; firing: unknown; settled?: boolean }[] = [];
+    for (const event of events) fired.push(await deps.receive(pathTrigger, event.key, event.text, event.attrs, event.conversation));
     if (fired.length > 1) return { status: fired.some((f) => f.created) ? 202 : 200, body: { firings: fired.map((f) => f.firing) } };
-    const { created, firing } = fired[0]!;
-    return { status: created ? 202 : 200, body: firing, ...(created ? {} : { headers: { "idempotent-replayed": "true" } }) };
+    const { created, firing, settled } = fired[0]!;
+    return { status: created && !settled ? 202 : 200, body: firing, ...(created ? {} : { headers: { "idempotent-replayed": "true" } }) };
   }
   // A server-wide source whose triggers choose their own events: each event fires every trigger that takes it, each its
   // own firing under its own key; every other trigger keeps the event's key for its day (as an ignored request's), so
@@ -187,7 +190,7 @@ export async function receivePush(deps: PushDeps, req: IncomingMessage, segment:
     const ids = event.scope === undefined ? [] : await deps.scoped(adapter.id, event.scope);
     if (ids.length === 1) fired.push(await deps.receive(ids[0]!, event.key, event.text, event.attrs));
     else if (!ids.length) deps.say({ condition: "hook_no_trigger", source: adapter.id, route, scope: String(event.scope ?? "") });
-    else deps.say({ condition: "hook_scope_ambiguous", source: adapter.id, route, scope: String(event.scope), triggers: ids.join(",") });
+    else deps.say({ condition: "hook_scope_ambiguous", source: adapter.id, route, scope: String(event.scope), triggers: ids.join(","), level: "warn" });
   }
   return { status: fired.some((f) => f.created) ? 202 : 200, body: { firings: fired.map((f) => f.firing) } };
 }

@@ -4,7 +4,8 @@
 // table (fixtures/fake-network.mjs) and each provider's send a stub: no socket leaves the machine, no real key.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createWeb, firecrawlFetch, firecrawlScrape, parallelExtract, readDirect as readDirectBy, URL_MAX, webFetchText } from "../dist/index.js";
+import { createWeb } from "../dist/index.js";
+import { firecrawlFetch, firecrawlScrape, parallelExtract, readDirect as readDirectBy, URL_MAX, webFetchText } from "../dist/server.js";
 import { answers, firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 import { fetchPage, guard, readDirect, webFetch } from "./support.mjs";
@@ -213,7 +214,7 @@ test("the URL asked, holding a user name and password: every page web_fetch give
   pages.direct = (await fetched({ order: ["direct"] }, asked)).page;
   pages.none = (await fetched({ parallel, order: ["parallel"] }, asked)).page;
   pages.stopped = (await fetched({ order: ["direct"], signal: AbortSignal.abort() }, asked)).page;
-  pages["part refused"] = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard }).fetch(asked, { maxChars: 1 })).answer;
+  pages["part refused"] = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard }).fetch(asked, { part: { maxChars: 1 } })).answer;
   // The root's own direct reads, called as a library is: the page each refuses with names the URL without them too.
   pages.fetchPage = await fetchPage(asked, network());
   pages.readDirect = await readDirect(asked, network());
@@ -232,7 +233,7 @@ test("the URL asked, holding a user name and password behind a space, that does 
   pages.direct = (await fetched({ order: ["direct"] }, asked)).page;
   pages.none = (await fetched({ parallel, order: ["parallel"] }, asked)).page;
   pages.stopped = (await fetched({ order: ["direct"], signal: AbortSignal.abort() }, asked)).page;
-  pages["part refused"] = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard }).fetch(asked, { maxChars: 1 })).answer;
+  pages["part refused"] = (await createWeb({ order: { search: [], fetch: ["direct"] }, guard }).fetch(asked, { part: { maxChars: 1 } })).answer;
   pages.fetchPage = await fetchPage(asked, network());
   pages.readDirect = await readDirect(asked, network());
   assert.deepEqual(Object.entries(pages).map(([row, page]) => [row, page.ok, page.via]), [["direct", false, "direct"], ["none", false, "none"], ["stopped", false, "stopped"], ["part refused", false, undefined], ["fetchPage", false, undefined], ["readDirect", false, undefined]], "no page was read");
