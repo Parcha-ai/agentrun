@@ -23,7 +23,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, ROLLOUT } = await import("../dist/runner/pane-loop.js");
-const { clientCommand, clientLine, DIALOG_CLOSED, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION, withSandboxOutputs } = await import("../dist/runner/pi-attach.js");
+const { clientCommand, clientLine, DIALOG_CLOSED, heldOpen, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION, whenClosed, withSandboxOutputs } = await import("../dist/runner/pi-attach.js");
 const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { CODEX_TUI_FLAG, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
@@ -470,6 +470,56 @@ test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at 
     return now.length >= 4 ? now : undefined;
   }, `the requests booked: ${said()}`);
   assert.deepEqual(kinds, ["runner.request", "runner.turn", "runner.request", "runner.turn"]);
+});
+
+test("an output file is read once the process writing it has closed it: held open, nothing resolves; closed, it does; still open past the bound, the wait says so", { skip: process.platform !== "linux" && "reads /proc", timeout: 30_000 }, async (t) => {
+  const dir = scratch(t, "held");
+  const path = join(dir, "pi-bash-0123456789abcdef.log");
+  // A process that opens the file, writes to it, and closes it when told (a line on its stdin).
+  const { spawn } = await import("node:child_process");
+  const writer = spawn(process.execPath, ["-e", `const fs = require("node:fs"); const fd = fs.openSync(${JSON.stringify(path)}, "wx"); fs.writeSync(fd, "half\\n"); process.stdout.write("open\\n"); process.stdin.once("data", () => { fs.writeSync(fd, "whole\\n"); fs.closeSync(fd); process.stdout.write("closed\\n"); });`], { stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => writer.kill());
+  const said = [];
+  writer.stdout.on("data", (d) => said.push(...String(d).split("\n").filter(Boolean)));
+  await until(() => said.includes("open"), "the writer has the file open");
+  assert.equal(await heldOpen(writer.pid, path), true);
+  assert.equal(await heldOpen(process.pid, path), false, "another process does not hold it");
+  let settled = false;
+  const closed = whenClosed(path, writer.pid, 20_000).then(() => (settled = true));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(settled, false, "not while the writer holds it");
+  writer.stdin.write("close\n");
+  await closed;
+  assert.equal(readFileSync(path, "utf8"), "half\nwhole\n", "read after the close, it is whole");
+  assert.equal(await heldOpen(writer.pid, path), false);
+  // Held open past the bound: the wait fails and says why, rather than a short copy.
+  const other = join(dir, "pi-bash-fedcba9876543210.log");
+  const holder = spawn(process.execPath, ["-e", `require("node:fs").openSync(${JSON.stringify(other)}, "wx"); process.stdout.write("open\\n"); setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => holder.kill());
+  await new Promise((resolve) => holder.stdout.once("data", resolve));
+  await assert.rejects(whenClosed(other, holder.pid, 300), /pi was still writing pi-bash-fedcba9876543210\.log after 0\.3 s: not kept/);
+  holder.kill();
+  await new Promise((resolve) => holder.once("exit", resolve));
+  assert.equal(await heldOpen(holder.pid, other), false, "a process gone holds nothing");
+});
+
+test("a person's !command whose output pi answers before its file is closed: the file is kept in the sandbox once pi has closed it, whole, never the half written by the answer", { skip: process.platform !== "linux" && "reads pi's descriptors in /proc; elsewhere a keep waits only for the file's size to hold still (whenClosed), which this stand-in's 400 ms pause outlasts", timeout: 60_000 }, async (t) => {
+  // A stand-in pi (fixtures/fake-pi-slow-spill.mjs): it answers a `bash` with the output file half written and still
+  // open, and writes the rest 400 ms later, as pi 1.5.2's executor can (it returns before the file's stream finishes).
+  const boxTmp = scratch(t, "box-tmp");
+  const binary = join(import.meta.dirname, "fixtures", "fake-pi-slow-spill.mjs");
+  const { data, server, logged } = await piPaneRun(t, { boxTmp, hosted: { panePi: { binary } } });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 30_000);
+  const client = await rpcClient(t, handover);
+  const bash = await client.send({ type: "bash", command: "seq 1 40000" });
+  assert.equal(bash.success, true, JSON.stringify(bash));
+  const path = bash.data.fullOutputPath;
+  assert.match(path ?? "", /^\/tmp\/pi-bash-[0-9a-f]{16}\.log$/, `the answer names the sandbox's file: ${JSON.stringify(bash.data).slice(-300)}`);
+  const kept = readFileSync(join(boxTmp, path.slice("/tmp/".length)), "utf8").split("\n");
+  assert.equal(kept.length, 40_001, `the whole output in the sandbox, not the half the answer came with (it ends at ${kept.at(-2)})`);
+  assert.equal(kept.at(-2), "40000");
+  assert.deepEqual(readdirSync(join(data), { recursive: true }).filter((name) => /pi-bash-[0-9a-f]{16}\.log$/.test(name)), [], "the runner's copy let go once kept");
 });
 
 test("a pi pane's cut output: pi writes the whole of it in the claim's folder, which the claim's end removes, and it is kept in the sandbox, whose path the model, a TUI and the session are told, for bash's and a person's !command's", { timeout: 120_000 }, async (t) => {

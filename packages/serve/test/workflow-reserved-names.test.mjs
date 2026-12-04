@@ -1,5 +1,6 @@
 // A label, an `as`, a `failedAs` or a route branch that is a reserved name (Object.prototype's own names, and
-// "prototype"): a save refuses it, on create and on edit, saying to rename it. A document stored before that still runs:
+// "prototype"), or a label holding "/" (a run names a child workflow's steps `<child>/<step>`): a save refuses it, on
+// create and on edit, saying to rename it. A document stored before that still runs:
 // its start and every resume take it, and the run carries one plain warning, a phase row on its timeline. Its reads are of
 // the state's and the route's own keys: the user's "constructor" branch is the one taken, a node labelled toString is the
 // key a later node reads, and a read of "constructor" that nothing wrote is unset.
@@ -7,6 +8,7 @@ import assert from "node:assert/strict";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { reservedNamesNote } from "../dist/workflow-run.js";
 import { flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
 
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
@@ -15,13 +17,14 @@ const STAND_IN = "faux-test-placeholder";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Long enough for the runner to hand a command row to the run's claim at a 30 ms command poll, on a loaded machine. */
 const DELIVERED_MS = 1_500;
-const NOTE = 'label "toString" and branch "constructor" are reserved names; rename them on your next save';
+const NOTE = 'label "toString" and branch "constructor" are reserved names, and a label holds "/", which a run names a child workflow\'s steps with; rename them on your next save';
 
-/** The document, with `names` for its node labelled toString and its route's constructor branch: a code node writes the
+/** The document, with `names` for its node labelled toString, its route's constructor branch and its second judge's
+ *  label, which holds "/" (a name only, never a key, and no child's step's): a code node writes the
  *  branch to take under its label, a route by value reads it there and takes that branch, whose judge (held while the
  *  hold file stands) reads it too; a second route reads "constructor", which nothing wrote, and takes its otherwise. A
  *  second judge follows, where a pause taken during the first lands (a pause holds what a run sends, never a code node). */
-const kinds = ({ label = "toString", branch = "constructor" } = {}) => ({
+const kinds = ({ label = "toString", branch = "constructor", again = "again/check" } = {}) => ({
   v: 2, name: "kinds",
   schemas: {
     In: { type: "object", required: ["pick", "doc"], properties: { pick: { type: "string" }, doc: { type: "string" } } },
@@ -42,15 +45,18 @@ const kinds = ({ label = "toString", branch = "constructor" } = {}) => ({
         missing: { body: { node: "code", label: "none", code: "(s) => ({ gone: true })" } },
         present: { body: { node: "code", label: "some", code: "(s) => ({ gone: false })" } },
       } },
-      { node: "judge", label: "again", state: { text: "{doc}", kind: `{${label}}` }, out: "Verdict", as: "again" },
+      { node: "judge", label: again, state: { text: "{doc}", kind: `{${label}}` }, out: "Verdict", as: "again" },
       { node: "code", label: "result", code: `(s) => ({ result: { went: s.went.taken, read: s[${JSON.stringify(label)}], judged: s.verdict !== null, unwritten: s.unwritten, gone: s.gone } })` },
     ],
   },
 });
 
-/** The fields a refused save names under definition.workflow, as [field, code], and whether each says to rename it. */
-const refusal = (answer) => (answer.body?.error?.fields ?? []).filter((f) => f.field.startsWith("definition.workflow")).map((f) => [f.field, f.code, /is a reserved name, one an object's prototype has; rename it$/.test(f.message)]);
-const REFUSED = [["definition.workflow/root/steps/0", "NODE_FIELD_INVALID", true], ["definition.workflow/root/steps/1", "NODE_FIELD_INVALID", true]];
+/** The fields a refused save names under definition.workflow, as [field, code, what it says to rename]. */
+const refusal = (answer) => (answer.body?.error?.fields ?? []).filter((f) => f.field.startsWith("definition.workflow")).map((f) => [f.field, f.code,
+  /is a reserved name, one an object's prototype has; rename it$/.test(f.message) ? "reserved" : /holds "\/", which a run names a child workflow's steps with \(<child>\/<step>\); rename it$/.test(f.message) ? "slash" : f.message]);
+const REFUSED = [["definition.workflow/root/steps/0", "NODE_FIELD_INVALID", "reserved"], ["definition.workflow/root/steps/1", "NODE_FIELD_INVALID", "reserved"], ["definition.workflow/root/steps/3", "NODE_FIELD_INVALID", "slash"]];
+/** Names a save takes. */
+const TAKEN = { label: "pickKind", branch: "builder", again: "again" };
 
 test("a save refuses a reserved name on create and on edit, at each node that has one, saying to rename it", async (t) => {
   const { api } = await serve(t);
@@ -58,12 +64,15 @@ test("a save refuses a reserved name on create and on edit, at each node that ha
   assert.equal(made.status, 422, JSON.stringify(made.body));
   assert.deepEqual(refusal(made), REFUSED, JSON.stringify(made.body));
   assert.equal((await api("GET", "/agents/kinds")).status, 404, "nothing was made");
-  assert.equal((await api("POST", "/agents", flowAgent("kinds", kinds({ label: "pickKind", branch: "builder" })))).status, 201);
+  const slashOnly = await api("POST", "/agents", flowAgent("kinds", kinds({ ...TAKEN, again: "again/check" })));
+  assert.equal(slashOnly.status, 422, JSON.stringify(slashOnly.body));
+  assert.deepEqual(refusal(slashOnly), [["definition.workflow/root/steps/3", "NODE_FIELD_INVALID", "slash"]], JSON.stringify(slashOnly.body));
+  assert.equal((await api("POST", "/agents", flowAgent("kinds", kinds(TAKEN)))).status, 201);
   const edited = await api("PUT", "/agents/kinds/definition", flowAgent("kinds", kinds()));
   assert.equal(edited.status, 422, JSON.stringify(edited.body));
   assert.deepEqual(refusal(edited), REFUSED, JSON.stringify(edited.body));
   const validated = await api("POST", "/workflows/validate", { workflow: kinds() });
-  assert.deepEqual(validated.body.issues.map((i) => [i.path, i.code]), [["/root/steps/0", "NODE_FIELD_INVALID"], ["/root/steps/1", "NODE_FIELD_INVALID"]], "validate answers what a save refuses");
+  assert.deepEqual(validated.body.issues.map((i) => [i.path, i.code]), [["/root/steps/0", "NODE_FIELD_INVALID"], ["/root/steps/1", "NODE_FIELD_INVALID"], ["/root/steps/3", "NODE_FIELD_INVALID"]], "validate answers what a save refuses");
 });
 
 test("a document stored with reserved names starts, pauses and resumes: the constructor branch is taken, the toString key read, an unwritten constructor unset, and the run carries one warning", { timeout: 240_000 }, async (t) => {
@@ -77,7 +86,7 @@ test("a document stored with reserved names starts, pauses and resumes: the cons
   const { api, store } = await serve(t, { fauxJev: FAUX_DECISIONS, runnerTiming: { commandPollMs: 30 } });
   // Saved with names a save takes, then the revision a save before reserved names were refused would have kept: written to
   // the store as it stands, and made current.
-  const made = await api("POST", "/agents", flowAgent("kinds", kinds({ label: "pickKind", branch: "builder" })));
+  const made = await api("POST", "/agents", flowAgent("kinds", kinds(TAKEN)));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const agent = await store.agents.get("kinds");
   const saved = await store.agents.revision(agent.currentRevision);
@@ -122,4 +131,14 @@ test("a document stored with reserved names starts, pauses and resumes: the cons
     unwritten: { value: null, taken: "missing", fallback: true }, gone: true,
   });
   assert.deepEqual(notes(await timeline()), [["phase", NOTE]], "the resume found the warning on the run and wrote no second one");
+});
+
+test("the run's warning says each reserved name once and counts the labels holding \"/\", naming none of them", async () => {
+  assert.equal(await reservedNamesNote(kinds(TAKEN)), undefined);
+  assert.equal(await reservedNamesNote(kinds({ ...TAKEN, again: "again/check" })), 'a label holds "/", which a run names a child workflow\'s steps with; rename it on your next save');
+  const twice = kinds({ ...TAKEN, again: "again/check" });
+  twice.root.steps[2].branches.missing.body.label = "none/left";
+  assert.equal(await reservedNamesNote(twice), '2 labels hold "/", which a run names a child workflow\'s steps with; rename them on your next save');
+  assert.equal(await reservedNamesNote(kinds({ again: "again" })), 'label "toString" and branch "constructor" are reserved names; rename them on your next save');
+  assert.equal(await reservedNamesNote(kinds()), NOTE);
 });

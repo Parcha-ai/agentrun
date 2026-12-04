@@ -85,15 +85,17 @@ export function tool(name, run, replay = 'never') {
 
 /** A session of `recipe` on `store` (default a new in-memory one) under key s1, its events collected. `adapter`: one
  *  already made (Cursor's own, on its real binary), in place of an ACP adapter of `recipe`. `cwd`: the
- *  session's work directory (the drive's), in place of one in its own folder. */
-export async function openSession(t, recipe, { store = memorySessionStore(), tools = [], gate, sessionsDir, system = [], options = {}, signal, adapter: made, cwd } = {}) {
+ *  session's work directory (the drive's), in place of one in its own folder. `models`: the session's booking (a
+ *  kernel model port, its run's cap), in place of one that admits every request; `writer`: the session's writer on
+ *  `store`, which that booking books on, in place of a new one. */
+export async function openSession(t, recipe, { store = memorySessionStore(), tools = [], gate, sessionsDir, system = [], options = {}, signal, adapter: made, cwd, models, writer } = {}) {
   const { countFile: _, ...plain } = recipe ?? {};
   const adapter = made ?? acpAdapter({ recipe: plain, sessionsDir: sessionsDir ?? join(scratch(), 'sessions'), ...options });
   const events = [];
   const controller = new AbortController();
   const io = {
-    writer: await store.open('s1'),
-    models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
+    writer: writer ?? (await store.open('s1')),
+    models: models ?? { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
     signal: signal ?? controller.signal,
     onEvent: (event) => events.push(event),
     ...(gate ? { gate } : {}),
