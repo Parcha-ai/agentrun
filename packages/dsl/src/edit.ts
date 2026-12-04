@@ -66,10 +66,9 @@
 //     scope that mention the old key (or one of its `<key>$...` keys) are listed in `mentions`, for the caller to
 //     show. So is a renamed code node's own code when it names the old key: a record it returns with that key still
 //     writes the old name. The validator does not see a read inside code, so that list is the only warning.
-//   - rename refuses a name another node's label or key holds, or that a reference, an input or a code source in
-//     scope already uses. It also refuses to rename a key another node in scope or the input also writes, since it
-//     can't tell whose readers are whose. No label, key or route branch takes `__proto__`, `constructor` or
-//     `prototype`, which an object's prototype answers to.
+//   - rename refuses a name another node's label or key holds, or that a reference (as `<name>$...` too), an input
+//     or a code source in scope already uses. It also refuses to rename a key another node in scope or the input also writes, since it
+//     can't tell whose readers are whose.
 // - renameKey renames the key a node writes: its `as` when it has one (any kind, a map's and a decision node's
 //   included), else its label when that is the key, where it gives the document rename gives; with
 //   `{ field: "failedAs" }`, a map's `failedAs`. The references in scope follow it as they follow rename,
@@ -78,6 +77,9 @@
 //   refuses names and keys as rename does (all but the node's own label, which its key may take), and refuses a node
 //   that writes no such key: a chain, parallel, loop, escalate, report or artifact, or a node with no `failedAs` when
 //   that is the field.
+// - No edit gives a label, a key or a route branch a name `Object.prototype` has (`constructor`, `toString`,
+//   `__proto__` and the rest) or `prototype`: rename, renameKey, renameBranch, addBranch, insert and setField refuse
+//   one. A read of such a key that nothing wrote would find the prototype's value.
 
 import { workflowGraph } from "./graph.js";
 import { DECISION_NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, NODE_FIELDS, WORKFLOW_NODE_KINDS } from "./vocabulary.js";
@@ -126,7 +128,7 @@ export const EDIT_ERROR_CODES = [
   "NODE_INVALID",
   /** setField, rename or renameKey named a field the node may not have written that way, or that it lacks. */
   "FIELD_INVALID",
-  /** The name is empty, holds a "$", is no state key where the name is one, or is one an object's prototype answers to. */
+  /** The name is empty, holds a "$", is no state key where the name is one, or is a name an object's prototype has. */
   "NAME_INVALID",
   /** Another node's label or key already holds the name, or a reference, input or code source uses it. */
   "NAME_TAKEN",
@@ -471,6 +473,10 @@ const find = (entries: Entry[], path: string): Entry => {
 };
 const nodeOf = (value: unknown, path: string): Json => {
   if (!isNode(value) || !KINDS.has(String(value.node))) throw new EditError("NODE_INVALID", path, `the value is not a node of a known kind: ${JSON.stringify(isObject(value) ? value.node : value)}`);
+  for (const { node } of entriesOf({ root: value })) {
+    for (const name of [node.label, node.as, node.failedAs]) refusePrototypeName(name, path);
+    if (node.node === "route" && isObject(node.branches)) for (const name of Object.keys(node.branches)) refusePrototypeName(name, path);
+  }
   return value;
 };
 
@@ -543,9 +549,11 @@ const keysWritten = (node: Json): string[] => [
 const sourcesOf = (node: Json): string[] => (node.node === "code" || node.node === "call" ? ["code", "command"] : []).flatMap((field) => typeof node[field] === "string" ? [node[field] as string] : []);
 /** Whether `text` names `word` as a whole word, or one of its engine-owned `<word>$...` keys. */
 const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-z0-9_$])${word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}($|[^A-Za-z0-9_])`).test(text);
-/** Names an object's prototype answers to, which no label, key or branch takes: a read of one that nothing wrote would
- *  find the prototype's value. */
-const PROTOTYPE_NAMES: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+/** Refuse a name `Object.prototype` has (`constructor`, `toString`, `__proto__` and the rest), or `prototype`, as a
+ *  label, a key or a branch: a read of one that nothing wrote would find the prototype's value. */
+const refusePrototypeName = (name: unknown, path: string): void => {
+  if (typeof name === "string" && (name === "prototype" || Object.hasOwn(Object.prototype, name))) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
+};
 
 /** A rewrite of state paths: given a path's head (its first dotted segment), the head to write instead. */
 type Rename = (head: string) => string;
@@ -675,18 +683,19 @@ const inputKeys = (doc: Json, entries: Entry[], scope: string): Set<string> => {
   return keys;
 };
 /** Every name a key of the scope could clash with: labels (all but `self`'s), keys written, input keys, the heads of
- *  references, the words of code and shell sources (and the key a `<key>$...` word names), and the engine's own keys. */
+ *  references and of the output path, the words of code and shell sources (the key a `<key>$...` head or word names
+ *  included), and the engine's own keys. */
 const namesUsed = (doc: Json, entries: Entry[], scope: string, self?: Entry): Set<string> => {
   const used = new Set([...RESERVED_KEYS, ...inputKeys(doc, entries, scope)]);
   for (const entry of entries) {
     if (typeof entry.node.label === "string" && entry !== self) used.add(entry.node.label);
     if (entry.scope !== scope) continue;
     for (const key of keysWritten(entry.node)) used.add(key);
-    for (const head of headsRead(entry.node)) used.add(head);
+    for (const head of headsRead(entry.node)) used.add(head).add(head.split("$")[0]);
     for (const source of sourcesOf(entry.node)) for (const word of source.match(/[A-Za-z0-9_$]+/g) ?? []) used.add(word).add(word.split("$")[0]);
   }
   const output = workflowOf(doc, entries, scope).output;
-  if (isObject(output) && typeof output.path === "string") used.add(output.path.split(".")[0]);
+  if (isObject(output) && typeof output.path === "string") used.add(output.path.split(".")[0]).add(output.path.split(".")[0].split("$")[0]);
   return used;
 };
 /** A name no name in `used` has, added to it: `base` itself when free, else its stem with the smallest `_<n>` from 2. */
@@ -843,12 +852,13 @@ export function wrap(doc: WorkflowDocument, paths: readonly string[], kind: Wrap
   const labels = new Set(entries.flatMap((entry) => typeof entry.node.label === "string" ? [entry.node.label] : []));
   const names = new Set([...labels, ...namesUsed(before, entries, first.scope)]);
   const label = kind === "chain" ? "" : fresh(kind, labels);
+  if (label) names.add(label);
   const container: Json =
     kind === "chain" ? { node: "chain", steps: nodes }
     : kind === "parallel" ? { node: "parallel", label, branches: nodes }
     : kind === "map" ? { node: "map", label, itemsPath: "", as: fresh("results", names), body }
     : kind === "loop" ? { node: "loop", label, body, until: { predicate: "" }, maxIters: 1 }
-    : { node: "route", label, valuePath: "", branches: { match: { body }, skip: { body: { node: "code", label: fresh("skip", labels), code: "s => ({})" } } }, otherwise: "skip" };
+    : { node: "route", label, valuePath: "", branches: { match: { body }, skip: { body: { node: "code", label: fresh("skip", names), code: "s => ({})" } } }, otherwise: "skip" };
   const draft = new Draft();
   return finish(draft, before, putInstead(draft, before, first, [container], picked.length));
 }
@@ -913,7 +923,7 @@ export function addBranch(doc: WorkflowDocument, path: string, node: WorkflowNod
   }
   if (entry.node.node !== "route") throw new EditError("SLOT_INVALID", path, `a ${String(entry.node.node)} node has no branches`);
   if (typeof name !== "string" || !name.trim()) throw new EditError("NAME_INVALID", path, "a route branch needs a name");
-  if (PROTOTYPE_NAMES.has(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype answers to`);
+  refusePrototypeName(name, path);
   if (isObject(entry.node.branches) && Object.hasOwn(entry.node.branches, name)) throw new EditError("BRANCH_TAKEN", path, `${path} already has a branch "${name}"`);
   return finish(draft, before, draft.update(before, [...entry.keys, "branches"], (value) => Object.fromEntries([...Object.entries(isObject(value) ? value : {}), [name, { body: added }]])));
 }
@@ -942,9 +952,9 @@ export function renameBranch(doc: WorkflowDocument, path: string, from: string, 
   if (node.node !== "route") throw new EditError("SLOT_INVALID", path, `a ${String(node.node)} node has no named branches`);
   if (!isObject(node.branches) || typeof from !== "string" || !Object.hasOwn(node.branches, from)) throw new EditError("BRANCH_NOT_FOUND", path, `${path} has no branch "${String(from)}"`);
   if (typeof to !== "string" || !to.trim()) throw new EditError("NAME_INVALID", path, "a route branch needs a name");
-  if (PROTOTYPE_NAMES.has(to)) throw new EditError("NAME_INVALID", path, `"${to}" is a name an object's prototype answers to`);
   const draft = new Draft();
   if (to === from) return finish(draft, before, before);
+  refusePrototypeName(to, path);
   if (Object.hasOwn(node.branches, to)) throw new EditError("BRANCH_TAKEN", path, `${path} already has a branch "${to}"`);
   return finish(draft, before, draft.revise(before, entry.keys, (value) => {
     const route = { ...value };
@@ -964,6 +974,7 @@ export function setField(doc: WorkflowDocument, path: string, field: string, val
   if ((SLOT_FIELDS[kind] ?? []).includes(field)) throw new EditError("FIELD_INVALID", path, `"${field}" holds the ${kind}'s children; insert, remove, move and the branch operations write it`);
   if (!editableFields(entry.node).includes(field)) throw new EditError("FIELD_INVALID", path, `a ${isByValue(entry.node) ? "route by value" : kind} node has no field "${field}"`);
   if (value === undefined && requiredFields(entry.node).includes(field)) throw new EditError("FIELD_INVALID", path, `a ${kind} node needs "${field}"; it cannot be removed`);
+  if (field === "label" || field === "as" || field === "failedAs") refusePrototypeName(value, path);
   const draft = new Draft();
   return finish(draft, before, draft.update(before, [...entry.keys, field], () => value === undefined ? DELETE : clone(value)));
 }
@@ -985,10 +996,10 @@ export function rename(doc: WorkflowDocument, path: string, name: string): Renam
   const entry = find(entries, path);
   const node = entry.node;
   if (!editableFields(node).includes("label")) throw new EditError("FIELD_INVALID", path, `a ${String(node.node)} node has no label`);
-  if (typeof name !== "string" || !name.trim() || name.includes("$")) throw new EditError("NAME_INVALID", path, `a label is a non-empty name with no "$": ${JSON.stringify(name)}`);
-  if (PROTOTYPE_NAMES.has(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype answers to`);
   const draft = new Draft();
   if (name === node.label) return { ...finish(draft, before, before), mentions: [] };
+  if (typeof name !== "string" || !name.trim() || name.includes("$")) throw new EditError("NAME_INVALID", path, `a label is a non-empty name with no "$": ${JSON.stringify(name)}`);
+  refusePrototypeName(name, path);
   const keyed = labelIsKey(node) && typeof node.label === "string";
   if (keyed && !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `the label of ${path} is the key it writes, so it takes letters, digits and "_" only: ${JSON.stringify(name)}`);
   const holder = entries.find((other) => other !== entry && other.node.label === name);
@@ -1025,11 +1036,11 @@ export function renameKey(doc: WorkflowDocument, path: string, name: string, opt
       ? `a ${String(node.node)} node ${node.as === undefined ? "with no as " : ""}writes no key of its own to rename`
       : `a ${String(node.node)} node with no failedAs has no failedAs to rename`);
   }
-  if (typeof name !== "string" || !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `a state key takes letters, digits and "_" only: ${JSON.stringify(name)}`);
-  if (PROTOTYPE_NAMES.has(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype answers to`);
   const draft = new Draft();
   const key = node[field] as string;
   if (name === key) return { ...finish(draft, before, before), mentions: [] };
+  if (typeof name !== "string" || !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `a state key takes letters, digits and "_" only: ${JSON.stringify(name)}`);
+  refusePrototypeName(name, path);
   // The node's own label is a name, not a key: its key may take it.
   const holder = entries.find((other) => other !== entry && other.node.label === name);
   if (holder) throw new EditError("NAME_TAKEN", path, `${holder.path} is labelled "${name}"`, [holder.path]);

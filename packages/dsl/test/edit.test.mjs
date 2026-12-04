@@ -743,15 +743,48 @@ test('renameKey may give a node\'s key the node\'s own label', () => {
   refuses(() => renameKey(judged, '/root/steps/1', 'again'), 'NAME_TAKEN', '/root/steps/1');
 });
 
-test('no label, key or branch takes a name an object\'s prototype answers to', () => {
+test('no edit gives a label, key or branch a name an object\'s prototype has; renaming a node to its own name is still no change', () => {
   const branch = Object.keys(allKinds.root.steps[8].branches)[0];
-  for (const name of ['__proto__', 'constructor', 'prototype']) {
+  for (const name of ['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']) {
     refuses(() => rename(keyed, '/root/steps/0', name), 'NAME_INVALID', '/root/steps/0');
     refuses(() => rename(keyed, '/root/steps/1', name), 'NAME_INVALID', '/root/steps/1');
     refuses(() => renameKey(judged, '/root/steps/1', name), 'NAME_INVALID', '/root/steps/1');
     refuses(() => renameBranch(allKinds, '/root/steps/8', branch, name), 'NAME_INVALID', '/root/steps/8');
     refuses(() => addBranch(allKinds, '/root/steps/8', code('x'), name), 'NAME_INVALID', '/root/steps/8');
+    refuses(() => addBranch(allKinds, '/root/steps/9', code(name)), 'NAME_INVALID', '/root/steps/9');
+    refuses(() => setField(keyed, '/root/steps/1', 'label', name), 'NAME_INVALID', '/root/steps/1');
+    refuses(() => setField(keyed, '/root/steps/1', 'as', name), 'NAME_INVALID', '/root/steps/1');
+    refuses(() => insert(keyed, '/root', 'steps', 1, { node: 'agent', label: name, instructions: 'x', out: 'Notes' }), 'NAME_INVALID');
+    refuses(() => insert(keyed, '/root', 'steps', 1, { node: 'chain', steps: [{ node: 'judge', label: 'j', state: {}, out: 'Verdict', as: name }] }), 'NAME_INVALID');
   }
+  const named = deepFreeze({ ...keyed, root: { ...keyed.root, steps: keyed.root.steps.map((step, i) => i === 1 ? { ...step, label: 'constructor', as: 'toString' } : step) } });
+  assert.equal(json(rename(named, '/root/steps/1', 'constructor').doc), json(named));
+  assert.equal(json(renameKey(named, '/root/steps/1', 'toString').doc), json(named));
+});
+
+test('a rename never takes a key a reference reads as <key>$..., in a placeholder or the output path', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    keyed.root.steps[0],
+    { node: 'judge', label: 'check', state: { text: '{draft.summary}' }, out: 'Verdict', as: 'verdict' },
+    { node: 'agent', label: 'again', instructions: 'Again.', state: { prior: '{other$answers?}', t: '{topic}' }, out: 'Notes' },
+  ] } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  refuses(() => renameKey(doc, '/root/steps/1', 'other'), 'NAME_TAKEN', '/root/steps/1');
+  refuses(() => rename(doc, '/root/steps/0', 'other'), 'NAME_TAKEN', '/root/steps/0');
+  const output = deepFreeze({ ...doc, root: { node: 'chain', steps: doc.root.steps.slice(0, 2) }, output: { schemaId: 'Any', path: 'other$verify' } });
+  refuses(() => renameKey(output, '/root/steps/1', 'other'), 'NAME_TAKEN', '/root/steps/1');
+});
+
+test('wrap in a route names its no-op branch\'s code off every name in use, since that label is a key', () => {
+  const doc = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
+    keyed.root.steps[0],
+    { node: 'judge', label: 'check', state: { text: '{draft.summary}' }, out: 'Verdict', as: 'skip' },
+    { node: 'escalate', label: 'stop', when: { predicate: 'field_true', path: 'skip.valid' }, kind: 'review', stage: 'end', summary: 'Skipped.' },
+  ] } });
+  assert.deepEqual(validate(doc).issues ?? [], []);
+  const wrapped = wrap(doc, ['/root/steps/0'], 'route');
+  assert.equal(at(wrapped.doc, '/root/steps/0/branches/skip/body').label, 'skip_2');
+  assert.equal(at(renameKey(wrapped.doc, '/root/steps/1', 'verdict').doc, '/root/steps/2').when.path, 'verdict.valid');
 });
 
 // ---- the corpus sweep --------------------------------------------------------------------------------------------------
