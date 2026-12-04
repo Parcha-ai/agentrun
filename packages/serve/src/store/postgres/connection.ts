@@ -194,6 +194,77 @@ type OwnerTry = { readonly taken: OwnerSession } | { readonly heldBy: { readonly
  *  open but never answers is destroyed past it, so a wait or a take-back always reaches its own end. */
 const OWNER_ASK_MS = 5_000;
 
+/** A client of the store's whose connect and startup are bounded by `connectMs` of the time this process could run
+ *  (runnableDeadline), never by pg's own wall-clock timer: a hold of this process's event loop (a long run's view built
+ *  synchronously) is time the database never had, and pg's timer, due during the hold, fires before the database's
+ *  answer is read once the hold ends. Past the bound the socket is destroyed in pg's own words ("timeout expired",
+ *  CONNECT_TIMEOUT), as pg's timer would. */
+function storeClient(connectMs: number): typeof pg.Client {
+  return class StoreClient extends pg.Client {
+    constructor(config?: string | pg.ClientConfig) {
+      super({ ...(typeof config === "string" ? { connectionString: config } : config), connectionTimeoutMillis: 0 });
+    }
+
+    override connect(): Promise<pg.Client>;
+    override connect(callback: (err: Error) => void): void;
+    override connect(callback?: (err: Error) => void): Promise<pg.Client> | void {
+      const deadline = runnableDeadline(connectMs, () => {
+        const connection = (this as unknown as { connection?: { _ending?: boolean; stream?: { destroy(error?: Error): void } } }).connection;
+        if (!connection) return;
+        connection._ending = true;
+        connection.stream?.destroy(new Error("timeout expired"));
+      });
+      if (callback) {
+        super.connect((error: Error) => {
+          deadline.clear();
+          callback(error);
+        });
+        return;
+      }
+      return super.connect().finally(() => deadline.clear());
+    }
+  };
+}
+
+/** A pool whose wait for a client, while every one is in use, is bounded by `waitMs` of the time this process could run
+ *  (runnableDeadline), never by pg-pool's wall-clock timer, for the reason storeClient's connect is. Past it the call is
+ *  refused in pg-pool's words (POOL_WAIT_TIMEOUT), and a client that comes free for it later goes back to the pool at
+ *  once. A call that finds an idle client or room for a new one waits for no other: a new client's connect keeps its own
+ *  bound (storeClient), never cut short as a busy pool's wait. */
+class StorePool extends pg.Pool {
+  readonly #waitMs: number;
+
+  constructor(config: pg.PoolConfig, waitMs: number) {
+    super({ ...config, connectionTimeoutMillis: 0 });
+    this.#waitMs = waitMs;
+  }
+
+  override connect(): Promise<pg.PoolClient>;
+  override connect(callback: (err: Error | undefined, client: pg.PoolClient | undefined, done: (release?: unknown) => void) => void): void;
+  override connect(callback?: (err: Error | undefined, client: pg.PoolClient | undefined, done: (release?: unknown) => void) => void): Promise<pg.PoolClient> | void {
+    if (callback) return super.connect(callback);
+    if (this.idleCount > 0 || this.totalCount < (this.options.max ?? 10)) return super.connect();
+    return new Promise<pg.PoolClient>((resolve, reject) => {
+      let late = false;
+      const deadline = runnableDeadline(this.#waitMs, () => {
+        late = true;
+        reject(new Error("timeout exceeded when trying to connect"));
+      });
+      super.connect().then(
+        (client) => {
+          deadline.clear();
+          if (late) client.release();
+          else resolve(client);
+        },
+        (error: unknown) => {
+          deadline.clear();
+          if (!late) reject(error);
+        },
+      );
+    });
+  }
+}
+
 /** Destroys `client`'s socket and lets it go: for a connection that never answered, whose own end would wait on it. */
 function destroyed(client: pg.Client): Promise<void> {
   (client as unknown as { connection?: { stream?: { destroy(): void } } }).connection?.stream?.destroy();
@@ -202,7 +273,7 @@ function destroyed(client: pg.Client): Promise<void> {
 
 /** Ends backend `pid` (this server's own lost owner session) from a connection of its own, bounded as an ask is. */
 async function endSession(url: string, pid: number, connectMs: number): Promise<void> {
-  const client = new pg.Client({ connectionString: url, types, application_name: "agentrun-store", connectionTimeoutMillis: connectMs });
+  const client = new (storeClient(connectMs))({ connectionString: url, types, application_name: "agentrun-store" });
   client.on("error", () => undefined);
   try {
     await client.connect();
@@ -216,7 +287,7 @@ async function endSession(url: string, pid: number, connectMs: number): Promise<
 /** Asks for `schema`'s owner lock once, on a connection of its own: kept open, holding the lock, when taken. Bounded: its
  *  connect by `connectMs`, each of its statements by OWNER_ASK_MS (Unanswered past it, the connection destroyed). */
 async function tryOwner(url: string, schema: string, connectMs: number, where: string): Promise<OwnerTry> {
-  const client = new pg.Client({ connectionString: url, types, options: OWNER_SESSION, application_name: `agentrun-store-owner:${schema}`, connectionTimeoutMillis: connectMs, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 });
+  const client = new (storeClient(connectMs))({ connectionString: url, types, options: OWNER_SESSION, application_name: `agentrun-store-owner:${schema}`, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 });
   // A lost owner connection lets the lock go: its error is never left unhandled (the store watches its end).
   client.on("error", () => undefined);
   try {
@@ -466,24 +537,19 @@ export class PgConnection implements StoreConnection {
     const keepalives = `-c tcp_keepalives_idle=${KEEPALIVE_IDLE_S} -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3`;
     const session = `-c search_path=${schema} -c lock_timeout=${Math.max(0, Math.floor(busyTimeoutMs))} -c synchronous_commit=on ${keepalives}`;
     const connectMs = Math.max(1, Math.floor(connectTimeoutMs));
-    // Never below the connect's bound: pg-pool's one connectionTimeoutMillis also cuts a new client's connect, which must
-    // keep its own bound and its own words (StoreClient's).
+    // Never below the connect's bound: a busy pool's wait is waited out longer than a database that does not answer.
     const poolWait = Math.max(connectMs, Math.floor(poolWaitMs));
     const where = postgresWhere(url, schema);
-    // Two bounds on getting a connection, each in one place. A new connection's connect and startup: connectMs, on the
-    // client itself (StoreClient), so a database that does not answer is refused fast. A wait in the pool's queue while
-    // every client is in use (a runner's loops' commits behind one another): pg-pool's connectionTimeoutMillis, poolWait,
-    // so a busy pool of a database that answers is waited out to a write's own deadline, never failed at connectMs.
-    class StoreClient extends pg.Client {
-      constructor(config?: string | pg.ClientConfig) {
-        super({ ...(typeof config === "string" ? { connectionString: config } : config), connectionTimeoutMillis: connectMs });
-      }
-    }
+    // Two bounds on getting a connection, each in one place, each counted in the time this process could run
+    // (runnableDeadline). A new connection's connect and startup: connectMs, on the client itself (storeClient), so a
+    // database that does not answer is refused fast. A wait in the pool's queue while every client is in use (a runner's
+    // loops' commits behind one another): poolWait (StorePool), so a busy pool of a database that answers is waited out to
+    // a write's own deadline, never failed at connectMs.
     // keepAlive: this end's TCP keepalives, from KEEPALIVE_IDLE_S (pg's default delay, 0, is the OS's 2 h).
     const tcp = { keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 };
     // Every connection named for its schema, as the lease's and the owner lock's are: pg_stat_activity tells which
     // store holds each one.
-    const config: pg.PoolConfig = { connectionString: url, options: session, types, max: poolSize, allowExitOnIdle: true, application_name: `agentrun-store:${schema}`, Client: StoreClient, connectionTimeoutMillis: poolWait, ...tcp };
+    const config: pg.PoolConfig = { connectionString: url, options: session, types, max: poolSize, allowExitOnIdle: true, application_name: `agentrun-store:${schema}`, Client: storeClient(connectMs), ...tcp };
     let lock: OwnerSession | undefined;
     const waitMs = Math.max(0, Math.floor(ownerWaitMs));
     if (owner) {
@@ -507,18 +573,18 @@ export class PgConnection implements StoreConnection {
         await sleep(OWNER_POLL_MS);
       }
     }
-    const pool = new pg.Pool(config);
+    const pool = new StorePool(config, poolWait);
     // The lease connection: one more, for renewing claims only (TransactionOptions.lease), so a renew never waits for a
     // client behind the pool's other work, whatever the runner's loops hold.
     // Its connection named for its schema, as the owner lock's is. A lease connection whose backend dies while idle is
     // dropped by the pool (its 'error', handled below) and the next renew opens a fresh one within the connect deadline.
     // Kept, never idled out (idleTimeoutMillis 0; pg-pool's default lets an idle client go after 10 s), so a renew does
     // not open a fresh connection, and meet a database out of connections, every interval.
-    const leasePool = new pg.Pool({ ...config, max: 1, application_name: `agentrun-store-lease:${schema}`, idleTimeoutMillis: 0 });
+    const leasePool = new StorePool({ ...config, max: 1, application_name: `agentrun-store-lease:${schema}`, idleTimeoutMillis: 0 }, poolWait);
     // The readiness connection: one more, for the server's readiness reads only (readiness), so requests holding every
     // client of the pool never make GET /v2/health read as failing. Opened at the first such read (a runner's store makes
     // none), kept as the lease's is, and a wait for it bounded by the connect's bound, never a busy pool's longer one.
-    const readyPool = new pg.Pool({ ...config, max: 1, application_name: `agentrun-store-ready:${schema}`, idleTimeoutMillis: 0, connectionTimeoutMillis: connectMs });
+    const readyPool = new StorePool({ ...config, max: 1, application_name: `agentrun-store-ready:${schema}`, idleTimeoutMillis: 0 }, connectMs);
     // A client's error (its backend ended, the server went away) is never an unhandled event: an idle client's reaches
     // the pool ('error', below; the pool drops it), and a checked-out one's, which pg-pool does not listen for, its own
     // listener here. The call using it still fails, through its query's rejection.
