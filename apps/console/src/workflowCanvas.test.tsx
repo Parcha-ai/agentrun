@@ -138,6 +138,29 @@ describe("the canvas: the node an insert or a copy adds is the one selected", ()
   });
 });
 
+describe("the canvas: what an edit leaves for the person to check", () => {
+  // The copy's agent takes a fresh label, and so a fresh key; its code still reads the original's, and no edit rewrites code.
+  const mapped = flow({ node: "chain", steps: [
+    { node: "map", label: "each", itemsPath: "xs", as: "outs", body: { node: "chain", steps: [
+      { node: "agent", label: "draft", instructions: "Write it.", out: "o" },
+      { node: "code", label: "use", code: "(s) => ({ n: s.draft.length })", as: "used" },
+    ] } },
+  ] });
+  it("names the copy's code that still names a key the copy renamed, and selects it on a click", async () => {
+    const { texts } = await mount(json(mapped));
+    await menu("each", "Duplicate");
+    const copied = duplicate(mapped, "/root/steps/0");
+    expect(copied.mentions).toEqual(["/root/steps/1/body/steps/1"]);
+    expect(texts).toEqual([json(copied.doc)]);
+    const notice = box.querySelector<HTMLElement>("[data-unrewritten]");
+    expect(notice?.textContent).toContain("use_2");
+    await press(notice!.querySelector<HTMLElement>("[data-mention='/root/steps/1/body/steps/1']"), "the mention");
+    expect(selectedPath()).toBe("/root/steps/1/body/steps/1");
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(box.querySelector("[data-unrewritten]")).toBeNull();
+  });
+});
+
 describe("the canvas: a branch's name in a path", () => {
   it("gives the keyboard back to an insert point in a branch whose name holds a quote", async () => {
     const doc = flow({ node: "route", label: "r", valuePath: "x", branches: { 'a"b': { body: code("x") }, no: { body: code("y") } } });

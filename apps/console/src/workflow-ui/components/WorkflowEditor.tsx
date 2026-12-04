@@ -1,7 +1,7 @@
 import { type EditResult, insert, type RenameResult, type WorkflowDocument } from "@dsl/edit";
 import { graphDiff, workflowGraph } from "@dsl/graph";
 import { CircleAlert, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
 import { NodeForm, type NodeFormIssue } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
@@ -116,6 +116,9 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   const canvas = useRef<HTMLDivElement>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
+  // The code an edit left naming a key it renamed (a copy's, whose keys are new): no edit rewrites code. Shown while the
+  // text is the one that edit wrote.
+  const [unrewritten, setUnrewritten] = useState<{ text: string; paths: string[] } | null>(null);
   const [rootPalette, setRootPalette] = useState(false);
   const [moving, setMoving] = useState<string | null>(null);
   const paths = useMemo(() => graph.nodes.map((n) => n.path), [graph]);
@@ -128,7 +131,10 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     const tried = tryEdit(parsed.value as WorkflowDocument, run);
     if ("refused" in tried) { setRefusal(tried.refused.message); return; }
     setRefusal(null);
-    history.commit(docText(tried.result.doc));
+    const next = docText(tried.result.doc);
+    history.commit(next);
+    const mentions = "mentions" in tried.result && Array.isArray(tried.result.mentions) ? tried.result.mentions as string[] : [];
+    setUnrewritten(mentions.length ? { text: next, paths: mentions } : null);
     setPicked(selectionAfter(tried.result, how.subject ?? selectedPath, how.adds));
     if (!how.keepFocus) canvas.current?.focus({ preventScroll: true });
   };
@@ -149,6 +155,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
     const path = selectionAfter(result, selectedPath);
     formSeen.current = { ...formSeen.current, path: path ?? "", node: formNode(next, path) };
     apply(() => result, { keepFocus: true });
+    // A rename's code that still names the old key is shown by the form, on the field it renamed.
+    setUnrewritten(null);
   };
   const formIssues = useMemo<NodeFormIssue[]>(() => [...issues.filter((i) => i.severity === "error"), ...(serverIssues ?? [])]
     .map((i) => ({ path: i.path, message: i.message })), [issues, serverIssues]);
@@ -279,6 +287,13 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
           </span>}
         </div>
         {refusal && <p role="alert" className="border-b px-4 py-2 font-mono text-label text-destructive-text">Not changed: {refusal}</p>}
+        {editable && unrewritten?.text === text && <p role="status" data-unrewritten="" className="border-b px-4 py-2 font-mono text-label text-warning-text">
+          Check this code: it still names a key the edit renamed, and no edit rewrites code.{" "}
+          {unrewritten.paths.map((path, i) => {
+            const label = graph.nodes.find((n) => n.path === path)?.label;
+            return <Fragment key={path}>{i > 0 && ", "}<Button type="button" variant="ghost" size="xs" data-mention={path} title={path} onClick={() => setPicked(path)}>{label ?? path}</Button></Fragment>;
+          })}
+        </p>}
         <div className="flex min-h-0 flex-1 flex-col 2xl:h-[calc(100vh-330px)] 2xl:min-h-[480px] 2xl:flex-none 2xl:flex-row">
         <div ref={canvas} data-canvas tabIndex={editable ? -1 : undefined} aria-label={editable ? "The workflow's canvas" : undefined}
           className={cn("min-h-[360px] min-w-0 flex-1 overflow-auto bg-[radial-gradient(hsl(var(--border))_1px,transparent_1px)] [background-size:22px_22px] px-4 py-5 xl:h-[calc(100vh-330px)] xl:min-h-[480px] 2xl:h-auto", !parsed.ok && "opacity-60")}
