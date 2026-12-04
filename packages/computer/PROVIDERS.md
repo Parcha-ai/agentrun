@@ -987,7 +987,10 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   build's name holds the entrypoint's sha256 with the daemon's, so a changed script is a new image. The entrypoint
   (`bakedStart`, `src/hosted/scripts.ts`) only idles, and a create of the image starts as one of a snapshot does: one
   `ready` command holds the daemon to the create's sha256, passed as its argument, then starts init. So a create
-  sends nothing of its own to the machine, and a vendor's pool of machines booted ahead of it can serve it. Your
+  sends nothing of its own to the machine, and a vendor's pool of machines booted ahead of it can serve it. Where
+  each command costs your host a round trip of its own, set `HostFacts.readyInBridge` (Daytona's session commands):
+  `ready` then runs in the bridge's own command, `ready && stdio`, its words on stderr and none on stdout, and a
+  refusal comes back in them when the bridge ends before `hello`. Your
   host may keep such a pool on a bake's image in `build` and `find`, and delete it in `forget` before the image
   (Daytona's warm pool, `src/daytona-bake.ts`): only ever on the image of the name it was given, never another.
   A pool of n covers n creates back to back; later creates start cold until the pool refills.

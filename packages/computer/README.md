@@ -1606,20 +1606,29 @@ SigV4-signed PUT (`src/hosted/s3-put.ts`); those keys sign that put alone and re
 needs `write:snapshots`, plus `delete:snapshots` for the sweep. Without them the build is refused, said once on
 `onNote`, and creates install as before.
 
-A create on connect exec sends no env (a warm pool serves only such a create). A create of the built image runs one
-command, `ready`, as root: it makes the root-only paths root's, reads the daemon back and holds it to the sha256 the
-provider passes as the command's argument, closes the session buses in `/tmp` and starts init with the run's flags. A
-daemon that reads another sha256 starts nothing (exit 7): the create is refused, the sandbox deleted and the image
-forgotten, and the next create installs the daemon. Every command with no input runs in one `POST
-/toolbox/{id}/process/execute` (`MachineHost.run`), `ready` and the install of a create that is not baked alike: one
-request where a session command is four. The toolbox pipes the command into its shell's stdin, runs it in a process
-group of its own, kills that group after `timeout` seconds (a 408), and answers the exit code and the output, stdout
-and stderr in one (`apps/daemon/pkg/toolbox/process/execute.go:55-99`, daytonaio/daytona@b5a5d9e7). So the line ends
-`</dev/null`, its `timeout` is the provider's `execMs` in whole seconds, and it is never sent twice: a second `ready`
-is a second start. Init is started under `setsid` with its output in its log, so it is out of the killed group and
-holds no pipe the toolbox waits on.
+A create on connect exec sends no env (a warm pool serves only such a create). A create of the built image starts in
+one session command, the bridge's own (`HostFacts.readyInBridge`): `ready && stdio`. `ready` runs as root: it makes
+the root-only paths root's, reads the daemon back and holds it to the sha256 the provider passes as the command's
+argument, makes init's home and socket folder, closes the session buses in `/tmp` and starts init with the run's flags
+under `setsid`, its output in its log. Every word of it goes to stderr, none to stdout, where the protocol's first
+frame is the first byte the client reads. Once it passed it says so on stderr, waits (bounded) for init's socket, and
+`exec`s the daemon's stdio. A daemon that reads another sha256 starts nothing (exit 7) and runs no bridge: the bridge
+ends before `hello`, the provider reads ready's words from its stderr, and the create is refused in them, never as a
+hello timeout. The sandbox is deleted and the image forgotten, and the next create installs the daemon. A bridge that
+ends after ready passed missed the daemon alone, and is tried again as stdio alone: ready, and init's start, run once.
 
-The bridge then writes `hello` and the daemon's four reads before its log stream opens. The stream reads the command's
+A create that is not baked runs every command with no input (`boot`: install and start, after the upload) in one
+`POST /toolbox/{id}/process/execute` (`MachineHost.run`): one request where a session command is four. The toolbox
+pipes the command into its shell's stdin, runs it in a process group of its own, kills that group after `timeout`
+seconds (a 408), and answers the exit code and the output, stdout and stderr in one
+(`apps/daemon/pkg/toolbox/process/execute.go:55-99`, daytonaio/daytona@b5a5d9e7). So the line ends `</dev/null`, its
+`timeout` is the provider's `execMs` in whole seconds (60 by default), and it is never sent twice: a second `boot` is a
+second start. The daemon's upload is not in it: that is Daytona's file upload, bounded by `uploadMs` (120 s by
+default), and `boot` runs once the file is there, so a slow upload never counts against `boot`'s 60 s (`boot` took 96
+ms at p50 and 102 ms at most, 3 creates on 12-04). Init is started under `setsid` with its output in its log, so it is out of the killed group and holds
+no pipe the toolbox waits on.
+
+The bridge writes `hello` and the daemon's four reads before its log stream opens. The stream reads the command's
 log file from its start: `session/execute.go:51` creates the file before the command runs, `session/log.go:43` opens it
 on each upgrade, and `internal/util/log_reader.go:15-26` reads from offset 0 (daytonaio/daytona@b5a5d9e7). A name
 Daytona holds is refused 409, so a create lists nothing first. The convergence reads run beside the start, and the
@@ -1644,14 +1653,15 @@ everything after it, p50/p90/max ms):
 
 | | create | after create | whole start |
 | --- | --- | --- | --- |
-| install per create (main) | 64/90/116 | 2245/2914/4799 | 2297/2986/4891 |
-| built image, no pool | 967/2138/9704 | 457/1157/1172 | 1870/2595/10194 |
-| built image, a warm pool of 2 (19 of 20 served) | 54/82/1145 | 399/1079/1336 | 487/1218/1462 |
+| install per create (main, its pool serving 20 of 20) | 66/106/137 | 2436/4927/5315 | 2566/4991/5372 |
+| built image, ready in the bridge, a warm pool of 2 (19 of 20 served) | 59/85/915 | 255/392/512 | 313/549/1216 |
 
-With a pool, `ready` took 73-411 ms after the create and the bridge's `hello` 106-680 ms. Those two make the spread,
-and the spread is two clusters: 12 starts in 232-518 ms and 8 in 1042-1336 ms. A second run (N=10, runner recorded)
-shows it follows the runner: one runner gave 263-322 ms, another 300-417 ms, and one gave 1071 ms. Same proxy, same
-target; every toolbox call on the slow runner was slower.
+With the pool, 11 of 20 starts were under 300 ms after the create. What comes after the create is the bridge's one
+session command (its session `POST` and exec `POST`, 55-214 ms), then ready in the sandbox, init's socket and `hello`
+over the log stream (85-141 ms), then the daemon's four reads. The middle part is flat. The spread is the two toolbox
+calls: 91-129 ms in the 11 starts under 300 ms, 150-214 ms in the 9 over it. A run of the same shape earlier the same day
+landed 5 of its 20 on one runner whose calls all took longer (the exec call
+423-463 ms, after the create 805-945 ms); the other 15 gave 181-473 ms.
 
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
