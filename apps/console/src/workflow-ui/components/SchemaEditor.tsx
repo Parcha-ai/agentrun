@@ -68,6 +68,9 @@ export function SchemaEditor({ doc, path, id, scope, asked, onDoc }: {
               }} put={(next) => {
                 if (!next.id) { setError("A question needs an id."); return false; }
                 if (next.id !== question.id && questions.some((other) => other.id === next.id)) { setError(`A question is named “${next.id}” already.`); return false; }
+                // A choice's options are its enum and its criteria's keys: a name twice would merge two options into one.
+                const twice = next.kind === "choice" ? next.rows.find((row, i) => next.rows.findIndex((other) => other.name === row.name) !== i) : undefined;
+                if (twice) { setError(`“${next.id}” has an option named “${twice.name}” already.`); return false; }
                 return write(putQuestion(schema, question.id, next), next.id !== question.id ? { from: question.id, to: next.id } : undefined);
               }} />
             ))}
@@ -91,7 +94,13 @@ function QuestionEditor({ question, put, remove }: { question: Question; put: (q
   const [adding, setAdding] = React.useState(false);
   const { id, kind, rows } = question;
   const row = (i: number, change: Partial<Question["rows"][number]>) => put({ ...question, rows: rows.map((one, j) => (j === i ? { ...one, ...change } : one)) });
-  const added = (name: string) => { if (!name.trim()) return true; setAdding(false); return put({ ...question, rows: [...rows, kind === "score" ? { name: String(rows.length), criteria: name } : { name: name.trim(), criteria: "" }] }); };
+  // A refused option keeps its box open, with what was typed, to be named again.
+  const added = (name: string) => {
+    if (!name.trim()) return true;
+    const taken = put({ ...question, rows: [...rows, kind === "score" ? { name: String(rows.length), criteria: name } : { name: name.trim(), criteria: "" }] });
+    if (taken) setAdding(false);
+    return taken;
+  };
   const what = kind === "score" ? "level" : "option";
   const another = kind === "score" ? "a level" : "an option";
   return (

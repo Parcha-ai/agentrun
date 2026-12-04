@@ -1002,6 +1002,34 @@ describe("NodeForm, the schema a node owns", () => {
     await click(button(host, "Remove tone"));
     expect(onDoc).toHaveBeenCalledTimes(1);
   });
+  it("refuses a choice's option named as another of its options, renamed or added, so neither option's criteria are lost", async () => {
+    const tone = { ...CHECK.properties.tone, criteria: { calm: "It is quiet.", angry: "It shouts." } };
+    const doc = setField(setSchema(allKinds, "Check", { ...CHECK, properties: { ...CHECK.properties, tone } }).doc, JUDGE, "out", "Check").doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, JUDGE, { onDoc });
+    const alert = () => host.querySelector('[data-schema] [role="alert"]')?.textContent;
+    const escape = async (target: Element) => { await act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); }); };
+    // Renamed: angry to calm. What was typed stays to be fixed, and Escape puts the name back.
+    await type(control(host, "tone option 2"), "calm");
+    await enter(control(host, "tone option 2"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(alert()).toBe("“tone” has an option named “calm” already.");
+    expect(control(host, "tone option 2").value).toBe("calm");
+    await escape(control(host, "tone option 2"));
+    expect(control(host, "tone option 2").value).toBe("angry");
+    // Added: a second calm. The add box stays open with what was typed, and takes a name of its own.
+    await click(button(host, "Add an option to tone"));
+    await type(control(host, "tone option 3"), "calm");
+    await leave(control(host, "tone option 3"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(alert()).toBe("“tone” has an option named “calm” already.");
+    expect(control(host, "tone option 3").value).toBe("calm");
+    await type(control(host, "tone option 3"), "flat");
+    await leave(control(host, "tone option 3"));
+    expect(onDoc).toHaveBeenCalledTimes(1);
+    expect(schemaOf(onDoc.mock.calls[0]![0], "Check").properties).toEqual({ ...CHECK.properties, tone: { ...tone, enum: ["calm", "angry", "flat"] } });
+    expect(alert()).toBeUndefined();
+  });
   it("edits a schema of another kind as JSON, and refuses text that is not JSON", async () => {
     const onDoc = vi.fn<Edit>();
     const path = "/root/steps/9/branches/0";
