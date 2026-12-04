@@ -175,10 +175,11 @@ const FINAL = FINAL_STATES.map((state) => `'${state}'`).join(", ");
  *  (roomTaken, waiting's free, held) and stays in the history (prune). */
 const holdsRoom = (f: string): string => `(${f}.status = 'sent' AND ${f}.run_id IS NULL AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
 /** Run `r` (the alias) is one of trigger `t`'s runs in progress (`t` an expression naming its id, written twice): not
- *  final, and started by one of its firings or reached by one of its conversations (a follow-up opened it again, its
- *  opener gone from the history). A condition on the run's own row, so a run reached both ways is one run. */
+ *  final, and named by one of its firings, started with it or sent to it (a conversation's follow-up that opened it
+ *  again), or by one of its conversations (which outlives its firings in the history while its run works:
+ *  pruneConversations). A condition on the run's own row, so a run reached several ways is one run. */
 const roomRun = (r: string, t: string): string => `(${r}.state NOT IN (${FINAL}) AND ${r}.id IN (
-  SELECT run_id FROM trigger_firings WHERE trigger_id = ${t} AND status = 'started' AND run_id IS NOT NULL
+  SELECT run_id FROM trigger_firings WHERE trigger_id = ${t} AND status IN ('started', 'sent') AND run_id IS NOT NULL
   UNION SELECT run_id FROM trigger_conversations WHERE trigger_id = ${t} AND run_id IS NOT NULL))`;
 /** An ended run, not imported, whose stored cost is unknown: null with no bound beside it (cost_upper_bound 0, never NULL).
  *  What Runs.healCost writes over and Runs.costUnknown lists. */
@@ -1567,12 +1568,13 @@ class SqliteStore implements Store {
           return claimConversation(tx, triggerId, claim);
         }),
       // One statement: every conversation of the trigger last written before `keptMs` ago, and every one past its newest
-      // `kept`, go together.
+      // `kept`, go together; never one whose run is in progress, which holds the trigger's room by it (roomRun).
       pruneConversations: async (triggerId, { keptMs, kept, now: clockNow }) =>
         db.transaction(async (tx) =>
           tx.runCounted(
             `DELETE FROM trigger_conversations WHERE trigger_id = ? AND (last_at < ? OR key NOT IN (
-               SELECT key FROM trigger_conversations WHERE trigger_id = ? ORDER BY last_at DESC, key DESC LIMIT ?))`,
+               SELECT key FROM trigger_conversations WHERE trigger_id = ? ORDER BY last_at DESC, key DESC LIMIT ?))
+               AND NOT (run_id IS NOT NULL AND run_id IN (SELECT id FROM runs WHERE state NOT IN (${FINAL})))`,
             triggerId, (clockNow ?? now()) - keptMs, triggerId, kept,
           ),
         ),

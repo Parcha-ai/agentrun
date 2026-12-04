@@ -1194,8 +1194,8 @@ export interface Triggers {
   /** The soonest next time of an enabled trigger, or null. */
   soonest(): Promise<number | null>;
   /** What holds the trigger's room at `now` (the triggers' clock), in no order, each once (RoomTaker): every run in
-   *  progress (not final) that one of its firings started or that one of its conversations reaches (a follow-up opened
-   *  it again), and every firing its launch hook's host took with no run yet, up to its startBy. max_active_runs counts
+   *  progress (not final) that one of its firings started or was sent to (a conversation's follow-up that opened it
+   *  again), or that one of its conversations reaches, and every firing its launch hook's host took with no run yet, up to its startBy. max_active_runs counts
    *  them. */
   roomTaken(triggerId: string, now: number): Promise<RoomTaker[]>;
   /** The newest of the trigger's firings that hold its room at `now` (taken by its launch hook's host with no run yet, its
@@ -1218,7 +1218,8 @@ export interface Triggers {
    *  run's own write, so a row's opener is a firing whose run has not started. */
   claimConversation(triggerId: string, claim: ConversationClaim & { readonly opener: string }): Promise<boolean>;
   /** The trigger's conversations past keeping, in one statement: each last written more than `keptMs` before `now` (the
-   *  triggers' clock; the store's when absent), and each past its newest `kept` by `lastAt`. How many went. */
+   *  triggers' clock; the store's when absent), and each past its newest `kept` by `lastAt`, but never one whose run is
+   *  in progress (it holds the trigger's room: roomTaken). How many went. */
   pruneConversations(triggerId: string, options: { keptMs: number; kept: number; now?: number }): Promise<number>;
 }
 

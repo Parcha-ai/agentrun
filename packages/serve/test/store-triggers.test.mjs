@@ -190,10 +190,16 @@ test("max_active_runs counts runs, not firings: a conversation's run opened agai
   const free = async () => (await store.triggers.waiting(clock.now)).find((f) => f.key === "k-b")?.free;
   assert.equal(await free(), false, "run-1, opened again, holds the one place");
   assert.deepEqual(await store.triggers.roomTaken("trg-1", clock.now), [{ id: "run-1", keys: ["k-a2"] }], "the run, with the firing that reached it");
+  // While run-1 works its conversation outlives every keep; moved to another agent, run-1 still counts by its follow-up.
+  assert.equal(await store.triggers.pruneConversations("trg-1", { keptMs: 0, kept: 0, now: clock.now + 1 }), 0, "a conversation whose run works is kept");
+  await store.agents.create({ id: "agent-2", name: "Two" }, { id: "rev-2", kind: "agentic", body: {} });
+  await store.triggers.update("trg-1", { agentId: "agent-2" });
+  assert.equal(await store.triggers.conversation("trg-1", "CA"), undefined, "forgotten with the move");
+  assert.equal(await free(), false, "run-1 still holds the one place by the firing that opened it again");
   // A run reached by its started firing and by its conversation's row is counted once.
   await store.triggers.update("trg-1", { maxActiveRuns: 3 });
   await store.triggers.record("trg-1", [due("k-c", "CC")]);
-  await store.triggers.fire({ triggerId: "trg-1", key: "k-c", by: "webhook", nominalAt: clock.now }, { id: "run-2", agentId: "agent-1", revisionId: "rev-1" });
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-c", by: "webhook", nominalAt: clock.now }, { id: "run-2", agentId: "agent-2", revisionId: "rev-2" });
   assert.equal((await store.triggers.conversation("trg-1", "CC")).runId, "run-2");
   const taken = await store.triggers.roomTaken("trg-1", clock.now);
   assert.deepEqual(taken.map((one) => one.id).sort(), ["run-1", "run-2"]);

@@ -236,7 +236,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         origin: from,
         requestId: key,
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
-        ...(run.terminal ? { firing } : { queue }),
+        // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
+        queue, ...(run.terminal ? { firing } : {}),
       }));
       if (sent.skipped !== undefined) return { skipped: sent.skipped };
     } catch (error) {
