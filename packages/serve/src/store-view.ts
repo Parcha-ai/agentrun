@@ -77,7 +77,7 @@ import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
 import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
-import { costOfRun, type RunReadState, readRun, runReadState } from "./store-reads/runs.js";
+import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { Turns } from "./turns.js";
@@ -432,7 +432,8 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
  *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
 async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
   const context = BACKGROUND_CONTEXT;
-  const read = await readRun(store, runId, context);
+  // readRun's reads alone: a running run's spend is summed by the build, after the snapshot commits.
+  const read = await readRunReads(store, runId, context);
   const stored = await store.runs.get(runId);
   if (!read || !stored) return;
   // The run's journal, read once: runReflect and wholeAnswers read it again by the same calls, which find it kept.

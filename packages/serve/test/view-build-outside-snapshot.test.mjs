@@ -331,6 +331,36 @@ test("no transaction is open while the Timeline's rows render", async (t) => {
   assert.ok(old.length >= 1 && old.every((open) => open === 1), `the old path renders under an open snapshot: ${old}`);
 });
 
+const { spendsRead } = await import("../dist/store-reads/cap.js");
+
+/** Each time a run's spend is summed over its journal while `run` runs (store-reads/cap.ts spendOverStore), the snapshots
+ *  open as it was. */
+async function spendsOf(seen, run) {
+  const sums = [];
+  spendsRead.seen = () => sums.push(seen.open);
+  try {
+    await run();
+  } finally {
+    spendsRead.seen = undefined;
+  }
+  return sums;
+}
+
+/** The corpus runs not ended (each reads running: readRun sums its spend so far); every other has its stored cost. */
+const NOT_ENDED = new Set(["queued", "parked", "running", "running-unheld-browser", "native-remote", "looking-back"]);
+
+test("a running run's spend is summed once per view read, with no transaction open, and never for the Timeline's rows", async (t) => {
+  for (const name of Object.keys(CORPUS)) {
+    const held = name === "long-held" ? [KEY] : [];
+    const { store, seen } = counted(await corpusRun(t, name));
+    const view = await spendsOf(seen, () => viewOverStore(store, "run-1", depsOf(held)));
+    // A running run reads its spend so far (readRun); one that ended reads its stored cost and sums none.
+    assert.deepEqual(view, NOT_ENDED.has(name) ? [0] : [], `${name}: the view's sums, each the snapshots open as it summed`);
+    const rows = await spendsOf(seen, () => servedTimelineRows(timelineDeps(held), store, "run-1", context));
+    assert.deepEqual(rows, [], `${name}: the Timeline's rows sum no spend`);
+  }
+});
+
 test("the old path renders inside the snapshot: the counter tells the two apart", async (t) => {
   const { store, seen } = counted(await corpusRun(t, "completed"));
   const renders = await rendersOf(seen, () => oldPath(() => viewOverStore(store, "run-1", depsOf())));

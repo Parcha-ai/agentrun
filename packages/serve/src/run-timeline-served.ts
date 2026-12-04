@@ -24,7 +24,7 @@ import { launchOf } from "./handed-values.js";
 import { capNowOf } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
-import { readRun } from "./store-reads/runs.js";
+import { runKindAndState } from "./store-reads/runs.js";
 import { rowCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers } from "./store-reads/journal.js";
 import { FINAL_STATES, type Store } from "./store/store.js";
 
@@ -75,8 +75,9 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       // A run that ended is read settled, as its view reads it: nothing of it is in flight, so a request it left unanswered
       // is a cost unknown, never one still running; its usage row says its cost, never what it has cost so far.
       // Over is not final: an agentic run a person stopped is final in the store but reads running in its view (readRun: its
-      // turn is over, the run can go on), and its usage row says what it has cost so far there, so here too.
-      const view = await readRun(snapshot, runId, context);
+      // turn is over, the run can go on), and its usage row says what it has cost so far there, so here too. Its kind and
+      // state alone: the rows read no spend (a running run's is its whole journal's).
+      const view = await runKindAndState(snapshot, runId);
       // And every call still waiting once a stop is asked and not yet taken, as the run's view reads it (stopAsked).
       const final = run?.state === "stopped" || run?.state === "failed" ? run.state
         : stopAsked(view, run, await snapshot.commands(runId, 0)) ? "stopped" as const : undefined;
@@ -112,7 +113,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
   // An error row reads as the run's error does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
   // words, else no held value and no loopback address. Read after the snapshot, through the server's own handles (the
   // agent's sign-ins), which the snapshot's connection would hold up.
-  const workflow = (await readRun(store, runId, context))?.kind === "workflow";
+  const workflow = (await runKindAndState(store, runId))?.kind === "workflow";
   const words = await runErrorWordsOf(deps, store, runId, { workflow });
   if (words === "unreadable") return [];
   // The run's learning row (learning-run.ts withLearning, main's row): what the end held for the owner's OK read as the run's
@@ -130,14 +131,15 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
   });
 }
 
-/** The reads servedTimelineRows' rows are built over, made in the snapshot: the run's row and its read, its journal (read
- *  once; runTimeline and wholeAnswers read it again by the same calls, which find it kept), its command rows, its catalog's
- *  pins (runTimeline's runCatalog), its launch, its decisions, its learning end and learning work, and each trigger its
- *  journal names (a firing's own origin, or a marker's). Reads and their decoding alone: no row is rendered here. */
+/** The reads servedTimelineRows' rows are built over, made in the snapshot: the run's row and its revision (its kind and
+ *  state, no spend), its journal (read once; runTimeline and wholeAnswers read it again by the same calls, which find it
+ *  kept), its command rows, its catalog's pins (runTimeline's runCatalog), its launch, its decisions, its learning end
+ *  and learning work, and each trigger its journal names (a firing's own origin, or a marker's). Reads and their decoding
+ *  alone: no row is rendered here. */
 async function timelineReadsAhead(store: Store, runId: string, context: Context): Promise<void> {
   const run = await store.runs.get(runId);
   const records = await journalRecords(store.readJournal(runId), context);
-  await readRun(store, runId, context);
+  await runKindAndState(store, runId);
   await store.commands(runId, 0);
   await store.mcp.pin(runId);
   if (run) await store.agents.revision(run.revisionId);
