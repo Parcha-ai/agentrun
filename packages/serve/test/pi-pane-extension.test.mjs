@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-const { default: piPane, bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, imageMimeType, keptIn, NOT_KEPT, ownSessionFile, sandboxOperations, spillPaths } = await import("../dist/runner/pi-pane-extension.js");
+const { default: piPane, bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, distinctOptions, imageMimeType, keptIn, NOT_KEPT, ownSessionFile, sandboxOperations, spillPaths } = await import("../dist/runner/pi-pane-extension.js");
 // pi's own check (its utils/mime.js, which its package does not export), read beside its entry.
 const { detectSupportedImageMimeType } = await import(new URL("./utils/mime.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
 
@@ -166,4 +166,30 @@ test("pi's output files named in a result are each kept once and swapped for the
   });
   assert.deepEqual(asked, [bashFile, mcpFile]);
   assert.equal(await keptIn({ content: [{ type: "text", text: elsewhere }] }, keep, dir), undefined);
+});
+
+test("a pick's options are told apart: /tree's same prompt twice goes to the one picked, not the first; a repeat gets its count after it, past a line that already reads so", async () => {
+  assert.deepEqual(distinctOptions(["* go", "  a", "* go", "* go"]), ["* go", "  a", "* go (2)", "* go (3)"]);
+  assert.deepEqual(distinctOptions(["x", "x (2)", "x"]), ["x", "x (2)", "x (3)"], "a line that reads as a count already keeps it");
+  assert.deepEqual(distinctOptions([]), []);
+
+  const commands = {};
+  piPane({ registerTool() {}, registerCommand: (name, command) => void (commands[name] = command), on() {} });
+  const user = (id, text, children = []) => ({ entry: { id, type: "message", message: { role: "user", content: text } }, children });
+  // "continue" twice on the branch: the pick of the second goes to the second.
+  const tree = [user("m1", "start", [user("m2", "continue", [user("m3", "continue")])])];
+  let asked;
+  const went = [];
+  const ctx = (answer) => ({
+    sessionManager: { getBranch: () => [{ id: "m1" }, { id: "m2" }, { id: "m3" }], getTree: () => tree },
+    ui: { select: async (_title, options) => ((asked = options), answer(options)), notify() {} },
+    navigateTree: async (id) => void went.push(id),
+  });
+  await commands.tree.handler("", ctx((options) => options[2]));
+  assert.deepEqual(asked, ["* start", "* continue", "* continue (2)"]);
+  assert.deepEqual(went, ["m3"], "the second continue, as picked");
+  await commands.tree.handler("", ctx((options) => options[1]));
+  assert.deepEqual(went, ["m3", "m2"], "and the first, as picked");
+  await commands.tree.handler("", ctx(() => undefined));
+  assert.deepEqual(went, ["m3", "m2"], "a pick called off goes nowhere");
 });
