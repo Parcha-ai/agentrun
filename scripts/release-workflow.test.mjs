@@ -337,7 +337,7 @@ test('the archives are built, checked and verified by one composite action, its 
   for (const step of archives.runs.steps.filter(step => step.run)) assert.equal(step.shell, 'bash', 'a composite step names its shell');
   const order = [
     /^node scripts\/changes\.mjs --fold "\$\{RELEASE_VERSION#v\}"$/,
-    /^node scripts\/release-prebuilt\.mjs --wait-minutes 3$/,
+    /^node scripts\/release-prebuilt\.mjs --wait-minutes 6$/,
     /^actions\/download-artifact@[0-9a-f]{40}$/,
     /^node scripts\/release-prebuilt\.mjs --trust "\$RUNNER_TEMP\/queue-receipts"$/,
     /^rm -rf \.release$/,
@@ -374,7 +374,7 @@ test('before anything is built, the action looks for the queue\'s archives and r
   assert.deepEqual(archives.inputs['find-prebuilt'], { description: archives.inputs['find-prebuilt'].description, required: false, default: 'false' });
   assert.deepEqual(archives.inputs['github-token'], { description: archives.inputs['github-token'].description, required: false, default: '' });
   assert.equal(archives.outputs['queue-verified'].value, "${{ steps.trust.outputs.trusted == 'true' }}", 'the caller\'s preflight knows there is no build to repack');
-  const find = archives.runs.steps[archiveStep(/--wait-minutes 3$/)];
+  const find = archives.runs.steps[archiveStep(/--wait-minutes 6$/)];
   assert.equal(find.id, 'find');
   assert.equal(find.if, "inputs.find-prebuilt == 'true'", 'only where the caller asks: the merge queue\'s own jobs never look');
   assert.equal(find.env.GH_TOKEN, '${{ inputs.github-token }}');

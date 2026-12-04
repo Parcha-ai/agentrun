@@ -8,6 +8,7 @@ import { chargedCost, DecisionProviderError, type CostBasis, type DecisionEviden
 import { DECISION_ERROR_MAX, DECISION_RECEIPT_VERSION, DECISION_INTERRUPTED, DECISION_REFUSED, DECISION_STATE_MAX_BYTES, type DecisionImageDigest, type DecisionKind, type DecisionReceipt, type DecisionRule, type DecisionStateSent } from "./decision-receipts.js";
 import { Compile } from "typebox/compile";
 import { riskyPatterns } from "./pattern-screen.js";
+import { formatPointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
@@ -765,6 +766,9 @@ function workflowWarnings(workflow: Workflow): string[] {
  *  output checks remain authoritative. */
 export type ValidateWorkflowOptions = {
   executeCode?: boolean;
+  /** The run's input, or only its keys: what the reachability checks (STATE_PATH_UNPRODUCED, STATE_PATH_EXCLUDED) start
+   *  from, and what they find is an error. Neither given, the input schema's `properties` stand in, and what they find is
+   *  a warning. */
   input?: Record<string, unknown>;
   inputKeys?: string[];
   probeContext?: { references?: Record<string, string>; references_parsed?: Record<string, { header: string[]; rows: string[][] }> };
@@ -788,8 +792,19 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   const ptrOf = (path: string): string => pointers.get(path) ?? "";
   const declaredInput = workflow.input && Object.hasOwn(workflow.schemas, workflow.input.schemaId)
     ? resolveSchemaForWorkflow(workflow, workflow.schemas[workflow.input.schemaId]) : undefined;
-  const inputKeys = opts?.input !== undefined ? Object.keys(opts.input ?? {}) : opts?.inputKeys;
+  // With no input and no inputKeys, an input schema with properties names the keys a run starts with: they are "derived",
+  // and what the reachability checks find from them is a warning (`CODE at <pointer>: <message>`), never an error. An
+  // input schema that takes extra properties lets a real input carry a key it does not declare; a run's start checks its
+  // real input. Derived keys run no authored code: a code node is not probed, as without keys.
+  const derived = opts?.input === undefined && opts?.inputKeys === undefined && isRecord(declaredInput) && isRecord(declaredInput.properties);
+  const inputKeys = opts?.input !== undefined ? Object.keys(opts.input ?? {}) : opts?.inputKeys ?? (derived ? Object.keys(declaredInput.properties as Record<string, unknown>) : undefined);
   const reachability: { available: Set<string>; unknowable: boolean } | null = inputKeys ? { available: new Set(inputKeys), unknowable: false } : null;
+  const derivedWarnings: string[] = [];
+  /** A finding of the reachability checks: an error with the input keys given, a warning with derived ones. */
+  const unreached = (code: ValidationCode, path: string, message: string): void => {
+    if (derived) derivedWarnings.push(formatPointerWarning(code, path, message));
+    else fail(code, path, message);
+  };
   // Closed, typed producers let us reject impossible nested paths without running
   // authored code. Open schemas, unions, references and dynamic control flow stand
   // down; this is a conservative edge check, not a second schema validator.
@@ -812,7 +827,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       } else if (schema.type === "object") {
         if (Object.hasOwn(schema.properties ?? {}, segment)) schema = schema.properties[segment];
         else {
-          if (schema.additionalProperties === false && !schema.patternProperties) fail("STATE_PATH_EXCLUDED", node, `${at}: state path "${dotted}" is excluded by the upstream schema at "${head}"; check the producer's as key and declared properties`);
+          if (schema.additionalProperties === false && !schema.patternProperties) unreached("STATE_PATH_EXCLUDED", node, `${at}: state path "${dotted}" is excluded by the upstream schema at "${head}"; check the producer's as key and declared properties`);
           return;
         }
       } else return;
@@ -867,7 +882,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     });
   })() : null;
   const probeCodePatches = (code: string, at?: { path: string; label: string }): Record<string, unknown>[] => {
-    if (opts?.executeCode === false) return [];
+    if (opts?.executeCode === false || derived) return [];
     let compiled: (s: unknown) => unknown;
     try { compiled = compileTransform(code) as (s: unknown) => unknown; } catch { return []; }
     const patches: Record<string, unknown>[] = [];
@@ -964,7 +979,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       }
       if (!missing) return;
     }
-    fail("STATE_PATH_EXCLUDED", ptrOf(path), `${path} (${label}): predicate path "${when.path}" is not produced by the code node that writes "${head}" (its shape has: ${missingAt && typeof missingAt === "object" ? Object.keys(missingAt).join(", ") : typeof missingAt}); the guard can never fire`);
+    unreached("STATE_PATH_EXCLUDED", ptrOf(path), `${path} (${label}): predicate path "${when.path}" is not produced by the code node that writes "${head}" (its shape has: ${missingAt && typeof missingAt === "object" ? Object.keys(missingAt).join(", ") : typeof missingAt}); the guard can never fire`);
   };
   // A mechanical predicate reads one state key; when no input key or earlier node writes it, the guard can never fire.
   const checkPredicateHead = (pred: unknown, label: string, path: string, field: string, produced?: ReadonlySet<string>): void => {
@@ -976,12 +991,12 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     if (predicate === "quote_missing" && Array.isArray(pages)) for (const page of pages) {
       if (typeof page !== "string" || !page.trim()) continue;
       const head = page.split(".")[0];
-      if (!available.has(head)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): ${field}.pages reads "${page}" but no input key or earlier node produces "${head}"; every quote would miss`);
+      if (!available.has(head)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): ${field}.pages reads "${page}" but no input key or earlier node produces "${head}"; every quote would miss`);
     }
     const read = predicate === "no_new_items" ? key : predicate === "ask" ? undefined : at;
     if (typeof read !== "string" || !read.trim()) return;
     const head = read.split(".")[0];
-    if (!available.has(head)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): ${field} reads "${read}" but no input key or earlier node produces "${head}"; the guard can never fire`);
+    if (!available.has(head)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): ${field} reads "${read}" but no input key or earlier node produces "${head}"; the guard can never fire`);
     else if (!produced) checkTypedPath(read, `${path} (${label}) ${field}`, ptrOf(path));
   };
   const checkInterpolations = (value: unknown, label: string, path: string): void => {
@@ -991,7 +1006,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       // When both namespaces may exist, do not reject either possible resolution.
       if (m[1].startsWith("state.") && reachability.available.has("state")) continue;
       const head = (m[1].startsWith("state.") ? m[1].slice(6) : m[1]).split(".")[0];
-      if (!reachability.available.has(head)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): interpolates {${m[1]}} but no upstream node produces "${head}"`);
+      if (!reachability.available.has(head)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): interpolates {${m[1]}} but no upstream node produces "${head}"`);
       else checkTypedPath(m[1].startsWith("state.") ? m[1].slice(6) : m[1], `${path} (${label})`, ptrOf(path));
     }
   };
@@ -1002,14 +1017,14 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     for (const required of node.requires as string[]) {
       const head = String(required).split(".")[0];
       if (!reachability.available.has(head)) {
-        fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${node.label}): requires "${required}" but no upstream node produces it; state here has only: ${[...reachability.available].join(", ")}`);
+        unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${node.label}): requires "${required}" but no upstream node produces it; state here has only: ${[...reachability.available].join(", ")}`);
       } else checkTypedPath(required, `${path} (${node.label}) requires`, ptrOf(path));
     }
   };
   const checkItemsPath = (node: { label: string; itemsPath: string }, path: string): void => {
     if (!reachability || reachability.unknowable || !node.itemsPath) return;
     const head = node.itemsPath.split(".")[0];
-    if (!reachability.available.has(head)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${node.label}): itemsPath "${node.itemsPath}" has no upstream producer; read the value under the producing node's as key (or its label when as is omitted)`);
+    if (!reachability.available.has(head)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${node.label}): itemsPath "${node.itemsPath}" has no upstream producer; read the value under the producing node's as key (or its label when as is omitted)`);
     else checkTypedPath(node.itemsPath, `${path} (${node.label}) itemsPath`, ptrOf(path));
   };
   if (workflow?.v !== 2) fail("WORKFLOW_FIELD_INVALID", "", "workflow.v must be 2");
@@ -1318,7 +1333,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           if (raw.otherwise !== undefined && (typeof raw.otherwise !== "string" || !names.includes(raw.otherwise))) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): otherwise must name one of the branches`);
           if (typeof valuePath === "string" && valuePath.trim() && reachability && !reachability.unknowable) {
             const head = valuePath.split(".")[0];
-            if (!reachability.available.has(head)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): valuePath "${valuePath}" has no upstream producer; route by the key an earlier node writes`);
+            if (!reachability.available.has(head)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): valuePath "${valuePath}" has no upstream producer; route by the key an earlier node writes`);
             else checkTypedPath(valuePath, `${path} (${label}) valuePath`, ptrOf(path));
           }
         } else {
@@ -1367,7 +1382,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!type) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): artifact type must be a non-empty string`);
         for (const key of ["instructions", "state", "sopSection", "tools", "effort", "thinking"] as const) if (node[key] !== undefined) fail("NODE_KEY_UNKNOWN", ptrOf(path), `${path} (${label}): ${key} is a prose-artifact field; a ${type ?? "file"} artifact has no model in the loop`);
         if (typeof node.path !== "string" || !node.path.trim() || node.path.startsWith("/") || node.path.split("/").includes("..")) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): path must be a workspace-relative file`);
-        else if (reachability && !producedFiles.has(node.path)) fail("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`);
+        else if (reachability && !producedFiles.has(node.path)) unreached("STATE_PATH_UNPRODUCED", ptrOf(path), `${path} (${label}): path "${node.path}" is not produced by any earlier shell call (declare it in that call's produces)`);
         checkRequires({ label, requires: node.requires }, path);
         if (reachability) { reachability.available.add("artifact"); typedOutputs.delete("artifact"); }
         return;
@@ -1507,7 +1522,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   }
   if (reachability && !reachability.unknowable && !mayEscalate && workflow?.output?.path) {
     const head = workflow.output.path.split(".")[0];
-    if (!reachability.available.has(head)) fail("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
+    if (!reachability.available.has(head)) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);
     else checkTypedPath(workflow.output.path, "output", "");
   }
   // Output-completeness: when the node writing the output path is a probeable code node, its
@@ -1539,12 +1554,12 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         if (!bestMissing || missing.length < bestMissing.length) bestMissing = missing;
       }
       if (bestMissing?.length) {
-        fail("STATE_PATH_EXCLUDED", "", `output: the code node writing "${workflow.output.path}" never emits required field(s) ${bestMissing.join(", ")} of schema "${workflow.output.schemaId}" — every run would fail output validation`);
+        unreached("STATE_PATH_EXCLUDED", "", `output: the code node writing "${workflow.output.path}" never emits required field(s) ${bestMissing.join(", ")} of schema "${workflow.output.schemaId}" — every run would fail output validation`);
       }
     }
   }
   if (!errors.length) for (const issue of workflowShapeIssues(workflow, true)) fail("SHAPE_INVALID", issue.path, issue.message);
-  const warnings = workflowWarnings(workflow);
+  const warnings = [...workflowWarnings(workflow), ...derivedWarnings];
   return errors.length ? { ok: false, errors, issues, ...(warnings.length ? { warnings } : {}) } : { ok: true, ...(warnings.length ? { warnings } : {}) };
 }
 
