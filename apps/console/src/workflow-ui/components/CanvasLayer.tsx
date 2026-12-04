@@ -59,14 +59,19 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
   const setMoving = onMoving;
   // The control the keyboard goes to next, once it is drawn: what opened a panel that closed, or the first place to move to.
   const layer = useRef<HTMLDivElement>(null);
-  const [focusOn, setFocusOn] = useState<string | null>(null);
+  // An insert point is found by its key, compared as it is: the key holds a path, and a branch's name in it may hold
+  // any character, a quote among them, so it never goes into a selector.
+  const [focusOn, setFocusOn] = useState<{ css: string } | { point: string } | null>(null);
   useEffect(() => {
-    if (!focusOn) return;
-    layer.current?.querySelector<HTMLElement>(focusOn)?.focus();
+    if (!focusOn || !layer.current) return;
+    const to = "point" in focusOn
+      ? [...layer.current.querySelectorAll<HTMLElement>("[data-point]")].find((el) => el.dataset.point === focusOn.point)
+      : layer.current.querySelector<HTMLElement>(focusOn.css);
+    to?.focus();
     setFocusOn(null);
   }, [focusOn]);
   const close = () => {
-    setFocusOn(open && "palette" in open ? `[data-point="${open.palette.key}"]` : "[data-actions]");
+    setFocusOn(open && "palette" in open ? { point: open.palette.key } : { css: "[data-actions]" });
     setOpen(null);
   };
   const points = useMemo(() => insertPoints(doc, nodes), [doc, nodes]);
@@ -121,7 +126,7 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
       if (e.key !== "Escape" || (!open && !moving)) return;
       e.preventDefault();
       if (open) close();
-      else { setMoving(null); setFocusOn("[data-node-path][aria-pressed=true]"); }
+      else { setMoving(null); setFocusOn({ css: "[data-node-path][aria-pressed=true]" }); }
     }}>
       {nodes.map((n) => {
         const c = layout.cards[n.path];
@@ -203,7 +208,7 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
       {open && "menu" in open && open.menu === sel?.path && anchor && (
         <NodeMenu doc={doc} node={sel} style={panelAt(anchor)} onClose={close}
           onRun={(a) => edit(a.run, { adds: a.adds })}
-          onMoveTo={() => { setOpen(null); setMoving(sel.path); setFocusOn("[data-move-target]"); }}
+          onMoveTo={() => { setOpen(null); setMoving(sel.path); setFocusOn({ css: "[data-move-target]" }); }}
           onAddBranch={sel.kind === "route" || sel.kind === "parallel" ? () => setOpen({ branch: sel.path }) : undefined} />
       )}
     </div>

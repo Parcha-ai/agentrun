@@ -138,6 +138,18 @@ describe("the canvas: the node an insert or a copy adds is the one selected", ()
   });
 });
 
+describe("the canvas: a branch's name in a path", () => {
+  it("gives the keyboard back to an insert point in a branch whose name holds a quote", async () => {
+    const doc = flow({ node: "route", label: "r", valuePath: "x", branches: { 'a"b': { body: code("x") }, no: { body: code("y") } } });
+    await mount(json(doc));
+    const point = named("Insert before x")!;
+    await press(point);
+    await keyOn(named("Node kinds")!, { key: "Escape" });
+    expect(named("Node kinds")).toBeNull();
+    expect(document.activeElement).toBe(named("Insert before x"));
+  });
+});
+
 describe("the canvas: inserting from the palette", () => {
   it("writes exactly insert's document, a node of the picked kind with its required fields, and selects it", async () => {
     const doc = chain("a", "b");
