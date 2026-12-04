@@ -1,0 +1,236 @@
+//go:build linux
+
+// Command agentrun-jail starts a codemode script's host confined, on the runner, with no keys, no network and no way
+// to reach another process:
+//
+//	agentrun-jail exec [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] -- PROGRAM [ARGS...]
+//
+// On one locked thread it refuses uid 0, drops every capability, caps the uid's tasks (RLIMIT_NPROC at the kernel's
+// count plus --threads; 0 sets none), starts a session of its own, marks every descriptor above 2 close-on-exec, sets
+// its limits, sets no_new_privs, confines the file system with Landlock (read and execute beneath the --read paths,
+// nothing else), loads a seccomp filter (filter.go), and then execs PROGRAM with an empty environment. It refuses, in
+// words and with exit 126, when any layer fails: nothing runs half-confined. What stays reachable: a path's metadata
+// (stat: names, sizes and times, never contents), and the program's own stdio.
+//
+//	agentrun-jail probe [--victim PID] [--secret PATH] [--scratch DIR]
+//
+// applies the same layers to itself, execs itself as exec execs a program, tries each reach a script must not have
+// (rows.go) against the victim (by default its parent: the server that asks), and prints what held as JSON; it exits
+// 0 only if every layer held and every reach was blocked.
+//
+// Unlike agentrun-runas beside it, this binary has no file capabilities and every uid may run it: a run's process
+// starts it, whatever uid that run has. Build with CGO_ENABLED=0.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"syscall"
+)
+
+const (
+	exitRefused = 126
+	exitUsage   = 2
+
+	defaultMemory  = 4 << 30 // V8 and a QuickJS or Monty WebAssembly engine run under it; 1 GiB does not start Node
+	defaultFiles   = 64
+	defaultThreads = 64
+)
+
+const usageLine = "usage: agentrun-jail exec [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N]" +
+	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]"
+
+// Every layer is per thread until the exec: everything runs on the main thread.
+func init() { runtime.LockOSThread() }
+
+func main() { os.Exit(runMain(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func say(w io.Writer, format string, a ...any) { fmt.Fprintf(w, "agentrun-jail: "+format+"\n", a...) }
+
+func usage(w io.Writer) int {
+	say(w, "%s", usageLine)
+	return exitUsage
+}
+
+func runMain(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return usage(stderr)
+	}
+	switch args[0] {
+	case "exec":
+		return cmdExec(args[1:], stderr)
+	case "probe":
+		return cmdProbe(args[1:], stdout, stderr)
+	case "probe-rows":
+		return cmdProbeRows(args[1:], stdout, stderr)
+	}
+	return usage(stderr)
+}
+
+// number parses a plain decimal: no sign, no spaces, no leading zeros.
+func number(flag, s string) (uint64, error) {
+	if s == "" || len(s) > 19 || (len(s) > 1 && s[0] == '0') {
+		return 0, fmt.Errorf("%s %q is not a decimal", flag, s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("%s %q is not a decimal", flag, s)
+		}
+	}
+	return strconv.ParseUint(s, 10, 64)
+}
+
+func cmdExec(args []string, stderr io.Writer) int {
+	p := policy{memory: defaultMemory, files: defaultFiles, threads: defaultThreads}
+	for {
+		if len(args) == 0 {
+			return usage(stderr)
+		}
+		if args[0] == "--" {
+			args = args[1:]
+			break
+		}
+		if len(args) < 2 {
+			return usage(stderr)
+		}
+		flag, value := args[0], args[1]
+		args = args[2:]
+		if flag == "--read" {
+			if !filepath.IsAbs(value) {
+				say(stderr, "--read %q must be an absolute path; nothing ran", value)
+				return exitRefused
+			}
+			p.reads = append(p.reads, value)
+			continue
+		}
+		var target *uint64
+		switch flag {
+		case "--cpu":
+			target = &p.cpu
+		case "--memory":
+			target = &p.memory
+		case "--files":
+			target = &p.files
+		case "--threads":
+			target = &p.threads
+		default:
+			return usage(stderr)
+		}
+		n, err := number(flag, value)
+		if err != nil {
+			say(stderr, "%v; nothing ran", err)
+			return exitRefused
+		}
+		*target = n
+	}
+	if len(args) == 0 {
+		return usage(stderr)
+	}
+	program := args[0]
+	if !filepath.IsAbs(program) {
+		say(stderr, "program %q must be an absolute path; nothing ran", program)
+		return exitRefused
+	}
+	if _, err := confine(p); err != nil {
+		say(stderr, "%v; nothing ran", err)
+		return exitRefused
+	}
+	err := syscall.Exec(program, args, []string{})
+	say(stderr, "exec %s: %v", program, err)
+	return exitRefused
+}
+
+// report is the probe's answer.
+type report struct {
+	Arch   string  `json:"arch"`
+	OK     bool    `json:"ok"`
+	Layers []layer `json:"layers"`
+	Rows   []row   `json:"rows"`
+}
+
+func cmdProbe(args []string, stdout, stderr io.Writer) int {
+	t := target{victim: os.Getppid()}
+	for len(args) > 0 {
+		if len(args) < 2 {
+			return usage(stderr)
+		}
+		flag, value := args[0], args[1]
+		args = args[2:]
+		switch flag {
+		case "--victim":
+			n, err := number(flag, value)
+			if err != nil || n > 1<<22 {
+				say(stderr, "--victim %q is not a pid", value)
+				return exitUsage
+			}
+			t.victim = int(n)
+		case "--secret", "--scratch":
+			if !filepath.IsAbs(value) {
+				say(stderr, "%s %q must be an absolute path", flag, value)
+				return exitUsage
+			}
+			if flag == "--secret" {
+				t.secret = value
+			} else {
+				t.scratch = value
+			}
+		default:
+			return usage(stderr)
+		}
+	}
+	// A victim of 0 or 1 (the probe as a container's first process, whose parent is outside it), or the probe itself,
+	// is no other process: kill(0) reaches the probe's own group, so its rows would read open for nothing.
+	if t.victim <= 1 || t.victim == os.Getpid() {
+		say(stderr, "no process to aim at (victim %d): give --victim PID", t.victim)
+		return exitUsage
+	}
+	// The probe confines itself as exec confines a program, then execs itself (the one path it reads), so the rows
+	// run where a script would: past the exec, with an empty environment and no descriptor but stdio.
+	self, err := os.Executable()
+	if err != nil {
+		say(stderr, "probe: %v", err)
+		return 1
+	}
+	layers, err := confine(policy{reads: []string{self}, memory: defaultMemory, files: defaultFiles, threads: defaultThreads})
+	said, _ := json.Marshal(layers)
+	if err != nil {
+		return printReport(stdout, report{Arch: native.name, Layers: layers})
+	}
+	err = syscall.Exec(self, []string{self, "probe-rows", strconv.Itoa(t.victim), t.secret, t.scratch, string(said)}, []string{})
+	say(stderr, "probe: exec %s: %v", self, err)
+	return 1
+}
+
+// cmdProbeRows is the probe past its exec: it runs only under the filter its probe loaded.
+func cmdProbeRows(args []string, stdout, stderr io.Writer) int {
+	if mode, _, _ := syscall.RawSyscall(syscall.SYS_PRCTL, 21, 0, 0); mode != 2 || len(args) != 4 { // PR_GET_SECCOMP
+		say(stderr, "probe-rows runs only under probe")
+		return exitUsage
+	}
+	victim, _ := strconv.Atoi(args[0])
+	var layers []layer
+	if err := json.Unmarshal([]byte(args[3]), &layers); err != nil {
+		say(stderr, "probe-rows: %v", err)
+		return exitUsage
+	}
+	rows := escapeRows(target{victim: victim, secret: args[1], scratch: args[2]})
+	ok := rowsBlocked(rows)
+	for _, l := range layers {
+		ok = ok && l.OK
+	}
+	return printReport(stdout, report{Arch: native.name, OK: ok, Layers: layers, Rows: rows})
+}
+
+func printReport(stdout io.Writer, r report) int {
+	out, _ := json.Marshal(r)
+	fmt.Fprintf(stdout, "%s\n", out)
+	if !r.OK {
+		return 1
+	}
+	return 0
+}
