@@ -26,6 +26,7 @@ const reviewed = new Map([
   ['packages/computer/test/hosted-bake.test.mjs', childScript],
   ['packages/serve/test/launcher-worker.test.mjs', childScript],
   ['packages/import/test/pool-oom.test.mjs', childScript],
+  ['packages/agentrun/test/codex.test.mjs', childScript],
   ['examples/eve-learning/workflow.test.mjs', childScript],
   ['spec/lean/sweep/capture-dsl.mjs', label],
   ['packages/serve/test/store-target.mjs', label],
