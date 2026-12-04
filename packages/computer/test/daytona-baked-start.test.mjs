@@ -8,10 +8,12 @@
 // util/log_reader.go:15-26 reads from offset 0; daytonaio/daytona@b5a5d9e7). Nothing reaches the network.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { bakeDockerfile } from "../dist/daytona-bake.js";
 import { DaytonaProvider } from "../dist/daytona.js";
 import { AttachHub, MemoryMachineTokens } from "../dist/index.js";
 import { DAYTONA } from "../dist/descriptors/daytona.js";
@@ -171,7 +173,7 @@ test("a build: the base snapshot read, push access, one signed put of the contex
 		`FROM ${DIGEST}`,
 		"COPY computerd /opt/agentrun/computerd",
 		"COPY baked-start /opt/agentrun/baked-start",
-		`RUN printf '%s  %s\\n' ${SHA256} /opt/agentrun/computerd ${SCRIPT_SHA} /opt/agentrun/baked-start | sha256sum -c - && chown 0:0 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start && chmod 0755 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start`,
+		`RUN p=; [ "$(id -u)" = 0 ] || p="sudo -n"; printf '%s  %s\\n' ${SHA256} /opt/agentrun/computerd ${SCRIPT_SHA} /opt/agentrun/baked-start | sha256sum -c - && $p chown 0:0 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start && $p chmod 0755 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start`,
 		'ENTRYPOINT ["sh", "/opt/agentrun/baked-start"]',
 	]);
 	assert.deepEqual(posted.buildInfo.contextHashes, [hash]);
@@ -183,6 +185,36 @@ test("a build: the base snapshot read, push access, one signed put of the contex
 	assert.equal(posted.memory, 4);
 	assert.equal(posted.disk, 10);
 	assert.equal("regionId" in posted, false, "no target, no region");
+});
+
+test("a base image whose USER is not root still bakes: the build's chown and chmod go through passwordless sudo, as a create's install does; as root, straight", () => {
+	const run = bakeDockerfile(DIGEST, SHA256, SCRIPT_SHA, "/opt/agentrun/baked-start")
+		.split("\n")
+		.find((line) => line.startsWith("RUN "))
+		.slice("RUN ".length);
+	for (const [uid, want] of [
+		["1000", ["sudo -n chown 0:0 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start", "sudo -n chmod 0755 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start"]],
+		["0", ["chown 0:0 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start", "chmod 0755 /opt/agentrun /opt/agentrun/computerd /opt/agentrun/baked-start"]],
+	]) {
+		// The build's own shell, with id, sudo, chown, chmod and sha256sum stood in for: each writes what it was asked.
+		const dir = mkdtempSync(join(tmpdir(), "bake-run-"));
+		try {
+			const log = join(dir, "log");
+			const shim = (name, body) => writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+			shim("id", `echo ${uid}`);
+			shim("sudo", `echo "sudo $*" >> "${log}"; [ "$1" = -n ] && shift; exec "$@"`);
+			shim("chown", `echo "chown $*" >> "${log}"`);
+			shim("chmod", `echo "chmod $*" >> "${log}"`);
+			shim("sha256sum", "cat > /dev/null");
+			const ran = spawnSync("/bin/sh", ["-c", run], { env: { PATH: `${dir}:/usr/bin:/bin` }, encoding: "utf8" });
+			assert.equal(ran.status, 0, ran.stderr);
+			const lines = readFileSync(log, "utf8").trim().split("\n");
+			const asked = uid === "0" ? lines : lines.filter((line) => line.startsWith("sudo "));
+			assert.deepEqual(asked, want, `uid ${uid}`);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
 });
 
 test("a build from a base that is not pinned to a digest, not active, or Daytona's default is unsupported, before push access is asked", async () => {
