@@ -194,14 +194,14 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           holds.logTo((line) => host.log?.(`pane ${claim.runId}: ${line}`));
           let session: { stop(): Promise<void>; readonly ended: Promise<string> } | undefined;
           const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
-          let mirror: (() => Promise<void>) | undefined;
+          let mirror: ((drain?: boolean) => Promise<void>) | undefined;
           // A runner's shutdown aborts the claim's signal but still holds the claim until the loop returns: the threads' last
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
           // next claim restores the thread whole. A lost claim writes nothing more.
-          const lastMirror = async () => {
+          const lastMirror = async (drained: boolean) => {
             if (stopped?.kind !== "shutdown" || !mirror) return;
             writeCtx = withAbortSignal(AbortSignal.timeout(LAST_MIRROR_MS), BACKGROUND_CONTEXT);
-            await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
+            await mirror(drained).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
           };
           let paneMcp: PaneMcp | undefined;
           try {
@@ -457,8 +457,9 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // The threads mirrored as they grow; one read at a time. A mirror that failed (its caller said why) holds up none
             // after it: `sizes` moves only past what was written, so the next one writes what it did not.
             let mirroring = Promise.resolve();
-            mirror = () => {
-              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(codexHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text })));
+            // `drain` once the session has stopped and nothing writes the files (mirrorThreads): a tick reads each once.
+            mirror = (drain = false) => {
+              const attempt = mirroring.catch(() => undefined).then(() => mirrorThreads(codexHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), { drain }));
               mirroring = attempt;
               return attempt;
             };
@@ -490,8 +491,8 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // The session stopped first, so its files are whole; then their last growth mirrored.
             await session.stop();
             session = undefined;
-            if (interrupted()) return (await lastMirror(), { state: "interrupted" as const });
-            await mirror();
+            if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
+            await mirror(true);
             const patch = { costUsd: spend() };
             if (stopped?.kind === "command") {
               const end = paneEnd(stopped.cancel);
@@ -507,9 +508,10 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
             return { state: "parked" as const };
           } catch (error) {
-            await session?.stop().catch(() => undefined);
-            if (interrupted()) return (await lastMirror(), { state: "interrupted" as const });
-            await mirror?.().catch(() => undefined);
+            // Drained only behind a stop that held: a session whose stop failed may still be writing.
+            const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
+            if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
+            await mirror?.(drained).catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
             if (stopped?.kind === "command") {
               const end = paneEnd(stopped.cancel);
@@ -583,14 +585,16 @@ export async function restoreThreads(home: string, entries: readonly { kind: str
  *  not the CLI's to write, so it stays put); sessions/ must be a folder there, not a link; and each file is read from a
  *  handle opened without following a link, that is a regular file with one name, at the very path it was looked up at
  *  (no folder on the way swapped for a link). Anything else is skipped: nothing it names reaches the journal. */
-export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>): Promise<void> {
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, opts: { drain?: boolean } = {}): Promise<void> {
   const root = join(home, SESSIONS);
   if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
   for (const at of await filesUnder(root)) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path)) continue;
-    // Read by read until the file's growth is mirrored to its last whole line (each read at most MIRROR_READ_MAX, so
-    // memory stays bounded), so a mirror leaves nothing behind it, the last one before the home goes among them.
+    // One read a file, at most MIRROR_READ_MAX, at a tick: the CLI is live and may write a file in place for as long as
+    // it likes, so a tick that read on until a file was whole could last as long, its loop's checks (a stop, the idle
+    // limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
+    // read by read, to the last whole line, so the last mirror before the home goes leaves nothing behind.
     for (;;) {
       const from = sizes.get(path) ?? 0;
       const grown = await ownGrowth(at, from);
@@ -601,12 +605,13 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
       if (end === 0) break;
       await put(path, grown.subarray(0, end).toString("utf8"));
       sizes.set(path, from + end);
-      if (grown.length < MIRROR_READ_MAX) break;
+      if (!opts.drain || grown.length < MIRROR_READ_MAX) break;
     }
   }
 }
 
-/** The most one read of a thread file holds: a larger growth is read in turn, read by read, in the same mirror. */
+/** The most one read of a thread file holds: a larger growth is read over the next ticks, or read by read by a mirror
+ *  that drains (after the CLI's session stopped). */
 const MIRROR_READ_MAX = 16 * 1024 * 1024;
 
 /** Where the last UTF-8 character in `bytes` starts (the index of its last byte that continues none). */

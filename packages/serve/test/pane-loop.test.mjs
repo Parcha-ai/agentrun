@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, existsSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -179,16 +179,39 @@ test("threads: on a host with no /proc/self/fd (macOS) a thread file is still re
   assert.equal(await noProc(join(via, "own.jsonl")), undefined, "a file reached through a link on the way: not read");
 });
 
-test("threads: one mirror reads a file to its last whole line, however far past one read it grew (the last mirror before the home goes)", async (t) => {
+test("threads: a draining mirror (after the session stopped) reads a file to its last whole line, however far past one read it grew; a tick reads once", async (t) => {
   const home = scratch(t, "pane-threads-drain");
   mkdirSync(join(home, "sessions"), { recursive: true });
   // 40 lines of 512 KiB: 20 MiB, past one read's 16 MiB; then half a line, which waits for its end.
   const line = (n) => `{"n":${String(n).padStart(4, "0")},"pad":"${"y".repeat(512 * 1024 - 22)}"}\n`;
   const whole = Array.from({ length: 40 }, (_, n) => line(n)).join("");
   writeFileSync(join(home, "sessions", "rollout-drain.jsonl"), `${whole}{"half":`);
+  const tick = [];
+  await mirrorThreads(home, new Map(), async (path, text) => void tick.push(text));
+  assert.equal(tick.length, 1, "a tick reads once");
+  assert.ok(tick[0].length <= 16 * 1024 * 1024 && whole.startsWith(tick[0]), "a tick takes one read's whole lines, the rest left for the next");
   const out = [];
-  await mirrorThreads(home, new Map(), async (path, text) => void out.push(text));
-  assert.equal(out.join(""), whole, "every whole line in one mirror, the half line left");
+  await mirrorThreads(home, new Map(), async (path, text) => void out.push(text), { drain: true });
+  assert.equal(out.join(""), whole, "every whole line in one draining mirror, the half line left");
+});
+
+test("threads: a tick mirror reads each file once, so a live CLI that keeps a line's end just past it holds no tick", async (t) => {
+  const home = scratch(t, "pane-threads-tick");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // 20 MiB with no line's end but its first byte: every read is a full one whose last line's end is its first byte.
+  const file = join(home, "sessions", "rollout-live.jsonl");
+  writeFileSync(file, `\n${"a".repeat(20 * 1024 * 1024)}`);
+  const fd = openSync(file, "r+");
+  t.after(() => closeSync(fd));
+  let puts = 0;
+  // The CLI, live: each time the mirror takes a line, one more line's end just past it, in place.
+  const put = async () => {
+    puts += 1;
+    if (puts > 3) throw new Error("a tick mirror is still reading what a live CLI keeps writing");
+    writeSync(fd, "\n", puts);
+  };
+  await mirrorThreads(home, new Map(), put);
+  assert.equal(puts, 1, "one read of the file, one line mirrored; the rest waits for the next tick");
 });
 
 test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
