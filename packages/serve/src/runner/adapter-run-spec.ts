@@ -1049,6 +1049,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
     capUsd: () => launch.maxCostUsd,
+    // Its model requests priced at what their cache is expected to make them cost, where its start said so
+    // (RunLaunch.capPricing); else at their worst case.
+    ...(launch.capPricing ? { capPricing: launch.capPricing } : {}),
     modelOf: (id, by) => {
       if (by === undefined) return id === route.model ? capModel : undefined;
       const tierRoute = tierRoutes.get(by);

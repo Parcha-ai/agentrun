@@ -2342,6 +2342,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const overCap = async ({ settled = false } = {}): Promise<string | undefined> => {
           // A run whose spec gives no cap (no runCap, or no cap's rule) has none to pass.
           if (!spec.cap || !spec.runCap) return undefined;
+          // A run whose cap prices "expected" (RunCapConfig.capPricing): a cache miss can take its booked spend past its cap,
+          // as that pricing allows, and the run is not ended for it. Its next model request finds no room and parks it for a
+          // raise (the rule's refusal for room, with its figures), and a turn that ended with its answer ends as it ended.
+          // A paid call settled above its hold (`settled`) still stops it, as on any run.
+          if (spec.runCap.capPricing === "expected" && !settled) return undefined;
           const cap = capNow();
           if (cap === undefined) return undefined;
           // What was spent beside the run on its behalf counts as its other sessions' spend does.
@@ -2546,9 +2551,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }),
           restUsd: await restOf(),
         };
-        /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its whole input uncached),
-         *  for the wrap-up's note and what the run keeps back to answer. A request the note takes is measured as its client
-         *  sent it (NoteRequest), by the input count its admission reads (a provider's or a local count, else its bytes). */
+        /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its input as the cap
+         *  prices it), for the wrap-up's note and what the run keeps back to answer. A request the note takes is measured as
+         *  its client sent it (NoteRequest), by the input count its admission reads (a provider's or a local count, else its
+         *  bytes) and the cache it is expected to read. */
         const pricedOf = (model: string, asked?: Omit<PricedRequest, "model">) => theCap().asked({ ...asked, model });
         /** A main-model request's figures as the run's cap prices them (kernel cap requestFigures), for what it keeps back. */
         const figuresOf = (model: string, asked?: Omit<PricedRequest, "model">): RequestFigures | undefined => {

@@ -1093,6 +1093,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // Its host never raises it (RunCreate `raises`, checked with the body's fields): a paid tool call its cap refuses for
     // room answers the agent, and the run goes on.
     ...(body.raises === "never" ? { raises: "never" as const } : {}),
+    // Its cap prices its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`,
+    // checked with the body's fields).
+    ...(body.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),

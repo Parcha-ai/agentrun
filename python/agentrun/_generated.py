@@ -6080,6 +6080,7 @@ class Run(_RunRequired, total=False):
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
+    cap_pricing: Literal["expected"]
     raises: Literal["never"]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
@@ -8071,6 +8072,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     max_cost_usd: float
     quote_id: str
     limits: RunCreateInlineLimits
+    cap_pricing: Literal["expected"]
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -8579,6 +8581,7 @@ class RunCreate(_RunCreateRequired, total=False):
     max_cost_usd: float
     quote_id: str
     limits: RunCreateLimits
+    cap_pricing: Literal["expected"]
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -9442,6 +9445,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    cap_pricing: bool
     raises: bool
     tool_providers: list[str]
 

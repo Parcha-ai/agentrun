@@ -836,6 +836,7 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  cap_pricing?: "expected";
   raises?: "never";
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
@@ -1010,6 +1011,7 @@ export type RunCreateInline = {
       usd: number;
     }>;
   };
+  cap_pricing?: "expected";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1097,6 +1099,7 @@ export type RunCreate = {
       usd: number;
     }>;
   };
+  cap_pricing?: "expected";
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1277,6 +1280,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
     allowances: boolean;
