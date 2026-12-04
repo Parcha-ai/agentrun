@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { changelogGains, cutOffMain, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
+import { BURST } from './release-ci-gate.mjs';
+import { changelogGains, cutFromPullRequest, cutOffMain, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), 'release-gated-cut.mjs');
 const A = 'a'.repeat(40);
@@ -19,6 +20,21 @@ test('the gated cut is the last "Gated cut:" line of the release pull request', 
   assert.throws(() => gatedCut(`Gated cut: ${A.slice(0, 10)}`), /no "Gated cut: <40-hex sha>" line/, 'a short sha names nothing');
   assert.throws(() => gatedCut(`see Gated cut: ${A}`), /no "Gated cut: <40-hex sha>" line/, 'only a line of its own');
   assert.throws(() => gatedCut(`Gated cut: ${A.toUpperCase()}`), /no "Gated cut: <40-hex sha>" line/, 'as git prints it');
+});
+
+test('the release pull request that names the gated cut is read through a burst of 5xx answers', async () => {
+  const waited = [];
+  const answers = [502, 502, 503, 429, 502, 504, [{ number: 9, merge_commit_sha: A, merged_at: '2026-12-04T00:00:00Z', body: `Release.\n\nGated cut: ${B}\n` }]];
+  const urls = [];
+  const fetchImpl = async url => {
+    urls.push(url);
+    const next = answers.shift();
+    return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next };
+  };
+  assert.equal(await cutFromPullRequest(A, { repository: 'o/r', token: 't', fetchImpl, wait: async ms => { waited.push(ms); } }), B);
+  assert.equal(urls.length, 7);
+  assert.ok(urls.every(url => url === `https://api.github.com/repos/o/r/commits/${A}/pulls`));
+  assert.deepEqual(waited, BURST);
 });
 
 const change = (path, status, before, after, modes = ['100644', '100644']) => ({ path, status, before, after, modes });

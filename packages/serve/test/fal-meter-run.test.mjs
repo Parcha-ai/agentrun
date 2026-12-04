@@ -305,7 +305,7 @@ for (const childRuns of [undefined, {}]) {
     const { rows, sent, asked, audioUrl } = await mediaOnLoopback(t, { cap: 1, childRuns });
     assert.deepEqual(asked, [], "the guard refused the read before it connected");
     assert.equal(sent, 0, "the job was never sent");
-    const words = `mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/speech-to-text per minute of its input media, and the length of ${audioUrl} could not be read, so a run with a spend cap can't send it. Nothing was sent.`;
+    const words = `mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/speech-to-text per minute of its input media, and the length ${audioUrl} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted), so a run with a spend cap can't send it. Nothing was sent.`;
     assert.ok(rows.some((row) => JSON.stringify(row).includes(JSON.stringify(words).slice(1, -1))), "the run's timeline gives the refusal in words, by the URL");
   });
 

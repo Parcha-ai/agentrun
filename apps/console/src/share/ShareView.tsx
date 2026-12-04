@@ -1,7 +1,7 @@
 import { FileText } from "lucide-react";
 import { useState } from "react";
 import { RunError } from "@/components/RunError";
-import { RunGraphView } from "@/components/RunGraphView";
+import { RunGraphView } from "@/workflow-ui/components/RunGraphView";
 import { RunResult } from "@/components/RunResult";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Timeline } from "@/components/Timeline";
@@ -9,7 +9,7 @@ import { CopyButton } from "@/components/ui/copy-button";
 import { Tabs, tabPanelProps } from "@/components/ui/tabs";
 import { bytes, cost, runEnded, when } from "@/lib/format";
 import { Redactions } from "@/lib/redaction";
-import type { RunGraph } from "@/lib/runGraph";
+import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { cn } from "@/lib/utils";
 import type { ApiError, Run, RunFile } from "@/lib/v2";
 import { publishCommand, SHARE_HOST, type Omitted, type ShareBundle } from "./bundle";

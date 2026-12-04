@@ -1,14 +1,14 @@
 import { graphDiff, workflowGraph } from "@dsl/graph";
 import { CircleAlert, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { GraphLegend, WorkflowGraph } from "@/components/WorkflowGraph";
-import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/field";
-import type { WorkflowCheck } from "@/lib/client";
-import { metaOf } from "@/lib/runGraph";
-import { cn } from "@/lib/utils";
-import { drawnNodeCount, type GraphMarks, nodesWord } from "@/lib/wfGraph";
-import { type Issue, type Json, lineCol, lintWorkflow, nodeAtOffset, parseWithSpans, spanOf } from "@/lib/workflowDoc";
+import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
+import { Button } from "../ui/button";
+import { Textarea } from "../ui/field";
+import type { ValidateWorkflow, WorkflowCheck } from "../client";
+import { metaOf } from "../lib/runGraph";
+import { cn } from "../lib/cn";
+import { drawnNodeCount, type GraphMarks, nodesWord } from "../lib/wfGraph";
+import { type Issue, type Json, lineCol, lintWorkflow, nodeAtOffset, parseWithSpans, spanOf } from "../lib/workflowDoc";
 
 const LINE_PX = 20;
 const CHECK_MS = 400;
@@ -18,7 +18,7 @@ type Check = { text: string; check: WorkflowCheck } | { text: string; failed: st
 /** The server's check of the text, asked CHECK_MS after the last keystroke that left it parseable. A server without the
  *  route (404, 405) is not asked again, and the console's own lint stands in. A check that failed otherwise is named, the
  *  lint stands in for it, and `retry` asks again. Only an answer for the text on screen counts. */
-function useServerCheck(text: string, value: Json | undefined, ok: boolean, tools: string[] | undefined, validate?: (body: { workflow: unknown; tools?: string[] }, signal?: AbortSignal) => Promise<WorkflowCheck>) {
+function useServerCheck(text: string, value: Json | undefined, ok: boolean, tools: string[] | undefined, validate?: ValidateWorkflow) {
   const [check, setCheck] = useState<Check>(null);
   const [again, setAgain] = useState(0);
   const toolsKey = (tools ?? []).join(",");
@@ -59,7 +59,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   /** A revision to look at, not edit: no edit, no check of it, and no problems list. */
   readOnly?: boolean;
   /** The server's check as you type; without it (or on a server without the route) the console's lint is shown. */
-  validate?: (body: { workflow: unknown; tools?: string[] }, signal?: AbortSignal) => Promise<WorkflowCheck>;
+  validate?: ValidateWorkflow;
   /** The definition's tools, for the server's check of call nodes. */
   tools?: string[];
 }) {

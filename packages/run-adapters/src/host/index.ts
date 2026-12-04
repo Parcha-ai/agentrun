@@ -13,5 +13,5 @@ export { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from "./pa
 export type { LaunchCommand, ParentWatch, ParentWatchOptions } from "./parent-death.js";
 export { BoxError } from "./box.js";
 export type { BoxErrorCode, BoxRecord } from "./box.js";
-export { type BinaryCheck, type BinaryProbe, checkedOnce, checkedOnceAsync, sha256OfFile, sha256OfFileAsync } from "./pinned-binary.js";
+export { type BinaryCheck, type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, keepPassed, sha256OfFile, sha256OfFileAsync } from "./pinned-binary.js";
 export { BAKED_ROOT_FILE, bakedRoot, type SealedExecOnly, sealedExecOnly, sealPathOf } from "./sealed-exec.js";

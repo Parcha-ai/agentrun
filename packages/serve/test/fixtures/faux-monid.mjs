@@ -53,11 +53,21 @@ export const LISTING = [
   { provider: "tagger", endpoint: "/tag", price: PRICE },
   // Its body's schema holds a tuple (`items` an array), which Codex refuses (TUPLE_INPUT).
   { provider: "tupler", endpoint: "/pair", price: PRICE },
+  // Its body's outputSchema holds propertyNames (EXA_INPUT), as monid's exa/answer does: a keyword Codex only drops.
+  { provider: "exa", endpoint: "/answer", price: PRICE },
+  // Its body's outputSchema names which keys it may have (EXA_SEARCH_INPUT): a propertyNames rule that says something.
+  { provider: "exa", endpoint: "/search", price: PRICE },
 ];
 /** tagger /tag's input: a body of tags by any name, as patternProperties (a shape Codex refuses, schema.ts). */
 const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } };
 /** tupler /pair's input: a body whose `a` is a tuple, `items` an array of schemas (a shape Codex refuses, schema.ts). */
 const TUPLE_INPUT = { body: { type: "object", properties: { a: { type: "array", items: [{ type: "string" }] } } } };
+/** exa /answer's input here: a query, and an outputSchema of any keys (`propertyNames` beside `additionalProperties`, the
+ *  shape a JSON Schema generator writes for a record); the pointer is the one staging refused on codex. */
+const EXA_INPUT = { body: { type: "object", required: ["query"], properties: { query: { type: "string", minLength: 1 }, outputSchema: { type: "object", propertyNames: { type: "string" }, additionalProperties: {} } } } };
+/** exa /search's input here: monid's real one is not read from this box, so this is the same pointer with a rule that
+ *  binds the keys (`propertyNames` a pattern), the one the adapter has to put into words. */
+const EXA_SEARCH_INPUT = { body: { type: "object", required: ["query"], properties: { query: { type: "string", minLength: 1 }, outputSchema: { type: "object", propertyNames: { pattern: "^[a-z_]+$" }, additionalProperties: {} } } } };
 const PAGE = 2;
 /** The second of the clock AGENTRUN_TEST_FAUX_MONID_RATE counts calls in, and how many it has answered. */
 const rate = { second: -1, answered: 0 };
@@ -98,7 +108,7 @@ export default async function fakeMonid(url, init = {}) {
   if (path === "/v1/inspect") {
     const listed = LISTING.find((one) => one.provider === body.provider && one.endpoint === body.endpoint);
     if (!listed) return json(404, { code: 404, message: `Endpoint '${body.endpoint}' not found for provider '${body.provider}'` });
-    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : body.provider === "tupler" ? TUPLE_INPUT : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
+    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : body.provider === "tupler" ? TUPLE_INPUT : body.provider === "exa" ? (body.endpoint === "/search" ? EXA_SEARCH_INPUT : EXA_INPUT) : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
   }
   const run = /^\/v1\/runs\/([^/]+)(\/stop)?$/.exec(path);
   if (run) {

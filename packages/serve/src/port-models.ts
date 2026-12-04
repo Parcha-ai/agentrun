@@ -9,12 +9,15 @@
 // session's, at the proxy, in the API the proxy serves, with the side key as its bearer token. pi-ai's own cost on an
 // answer is the catalog's reading of its usage, for the call's own report (llm.ts); what the run is charged is the
 // session's booking.
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, ProviderStreams, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, ProviderStreams, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import type { SessionPort } from "@parcha/agentrun-kernel";
 import { CONVERSATION_HEADER, conversationLabel } from "@parcha/agentrun-kernel/host";
+import { ANSWER_TOKENS_LEAST } from "@parcha/agentrun-kernel/kernel/cap";
 import { attachingImages } from "./attach-images.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "./uncut-fetch.js";
 
@@ -118,8 +121,39 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number):
   return {
     ...own,
     stream: (model, context, options) => own.stream(model, context, withSession(options)),
-    streamSimple: (model, context, options) => own.streamSimple(model, context, withSession(options)),
+    streamSimple: (model, context, options) => {
+      const refusal = roomRefusal(model, context, options);
+      return refusal === undefined ? own.streamSimple(model, context, withSession(options)) : unsent(model, refusal);
+    },
   };
+}
+
+/**
+ * Why a request of pi's is not sent, or undefined to send it: pi-ai sizes its output to what `model`'s window leaves past
+ * the conversation (clampMaxTokensToContext), down to 1 token, which the Responses client sends as 16. A request left
+ * less than an answer's 1,024 tokens (the cap's ANSWER_TOKENS_LEAST), or less than it asks where it asks fewer, would be
+ * charged for its whole input and cut before its answer. It ends as the context overflow a provider answers with (its
+ * words read as one: pi-ai's isContextOverflow), so pi handles it as it handles theirs: it compacts the conversation and
+ * asks again where it can (pi-durable's generation), and a run it cannot compact ends in these words. Nothing is sent, so
+ * nothing is held or booked.
+ */
+export function roomRefusal(model: Pick<Model<Api>, "id" | "contextWindow" | "maxTokens">, context: TranscriptContext, options: Pick<SimpleStreamOptions, "maxTokens"> | undefined): string | undefined {
+  const asked = options?.maxTokens ?? model.maxTokens;
+  const least = Math.min(asked, ANSWER_TOKENS_LEAST);
+  const room = clampMaxTokensToContext(model as Model<Api>, context, asked);
+  if (room >= least) return undefined;
+  const count = (tokens: number) => tokens.toLocaleString("en-US");
+  return `Not sent: the input fills ${model.id}'s context window of ${count(model.contextWindow)} tokens: it leaves ${count(room)} token${room === 1 ? "" : "s"} for the answer, under the least of ${count(least)}, so the request exceeds the context window. Send a shorter input or pick a model with a larger window.`;
+}
+
+/** A request not sent: its answer, at once, an error in `words` with no usage, as pi-ai ends a request that failed. */
+function unsent(model: Model<Api>, words: string): AssistantMessageEventStream {
+  const stream = createAssistantMessageEventStream();
+  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const error = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, stopReason: "error", errorMessage: words, timestamp: Date.now(), usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } } } as unknown as AssistantMessage;
+  stream.push({ type: "error", reason: "error", error } as never);
+  stream.end(error);
+  return stream;
 }
 
 /** The direct network to a session's proxy on this host with no transport bounds (uncut-fetch.ts): one pool for every

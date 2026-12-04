@@ -2,8 +2,8 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { golden } from "./fixtures/golden";
-import { VerdictCard } from "@/components/NodeDrawer";
-import type { Decision } from "@/lib/runGraph";
+import { VerdictCard } from "@/workflow-ui/components/NodeDrawer";
+import type { Decision } from "@/workflow-ui/lib/runGraph";
 import { HostedSharePage } from "./SharePage";
 import { shareIdOf, storedSource, type ShareBundle, type ShareLoad, type ShareSource } from "./bundle";
 

@@ -178,7 +178,7 @@ not, unless `AGENT_MODEL` names another. Other commands are the server's:
 its data and the port it takes.
 
 Every other command is the server's API, from a second terminal: `npx @parcha/agentrun agents list`,
-`agents create --body @agent.json`, `runs start AGENT_ID --max-cost-usd 2 --body '{"input":{"content":"..."}}'`,
+`agents create --body @agent.json`, `runs start AGENT_ID --body '{"input":{"content":"..."}}'`,
 `runs get RUN_ID`, `runs message RUN_ID --content "..."`, and one command for each route the server serves
 (`npx @parcha/agentrun help` lists them; `api METHOD PATH` calls any route). It finds the server started with the same
 `--data` on its own: the server writes its address and where its token is to `DIR/.server.json` once it listens. For

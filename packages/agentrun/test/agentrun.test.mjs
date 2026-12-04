@@ -1111,9 +1111,13 @@ test("the setup skill's model step offers ChatGPT, a capped key, then a local Ol
   const first = skillSection(skill, "7. Create the first agent and run it");
   const create = shellBlocks(first).find((block) => block.includes("agents create"));
   const definition = JSON.parse(create.match(/--body '(.+)'/)[1]).definition;
-  assert.deepEqual(Object.keys(definition).sort(), ["harness", "id", "instructions", "max_cost_usd", "name", "tools"], "no place or thinking");
+  assert.deepEqual(Object.keys(definition).sort(), ["harness", "id", "instructions", "name", "tools"], "no place, thinking or spend cap");
   assert.deepEqual(definition.tools, [], "no tools: an agent that needs no shell runs on the runner");
-  assert.equal(definition.max_cost_usd, 0.25);
+  // A cap is the person's call: neither the first agent nor its first run names one.
+  const firstRun = shellBlocks(first).find((block) => block.includes("runs start"));
+  assert.ok(firstRun, "the first run's command");
+  assert.doesNotMatch(firstRun, /--max-cost-usd|max_cost_usd/);
+  assert.match(skill.replace(/\s+/g, " "), /Don't set `max_cost_usd` or `--max-cost-usd` on an agent or a run unless the person explicitly requests a spending cap\./);
 });
 test("the setup skill names a hosted cloud session before the questions, and its check prints names, never values", (t) => {
   const skill = setupSkill();

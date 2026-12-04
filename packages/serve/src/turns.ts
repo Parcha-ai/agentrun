@@ -55,8 +55,10 @@ export class Turns {
       if (id !== undefined && fresh) {
         this.#seen = id;
         // A CLI record's entry says when it was written (`at`): that is the progress, since a CLI run's live tick moves only
-        // with the tool it holds, never with each entry. Any other entry's is the read's `now`.
-        if (this.open > 0) this.#progress = isObject(value.data) && typeof value.data.at === "number" ? value.data.at : now;
+        // with the tool it holds, never with each entry. Any other entry's is the read's `now`. Neither takes the progress
+        // back: an entry that says no time (a tool call's computer calls, kept beside it) was written after the ones before
+        // it, and a CLI run's `now` is its tick, which can be as old as its claim.
+        if (this.open > 0) this.#advance(isObject(value.data) && typeof value.data.at === "number" ? value.data.at : now);
       }
       const data = isObject(value.data) ? value.data : undefined;
       const first = Array.isArray(value.model) && isObject(value.model[0]) ? value.model[0] : undefined;
@@ -136,7 +138,7 @@ export class Turns {
       message.end = answer !== null && (this.#calls.has(answer) || value.answer_calls === true) ? { status: "asked", answer: null } : { status: "answered", answer };
     } else if (value.status === "unanswered") {
       message.end = value.reason === "aborted" ? { status: "interrupted", answer: null } : { status: "failed", answer: null, error: typeof value.detail === "string" ? value.detail : String(value.reason ?? "the turn failed") };
-    } else if (moved && this.open > 0) this.#progress = now;
+    } else if (moved && this.open > 0) this.#advance(now);
   }
 
   #take(key: string, now: number, order: number): Message {
@@ -144,8 +146,13 @@ export class Turns {
     if (known) return known;
     const message: Message = { key, order };
     this.#messages.set(key, message);
-    this.#progress = now;
+    this.#advance(now);
     return message;
+  }
+
+  /** The progress moved to `at`, never back. */
+  #advance(at: number): void {
+    if (this.#progress === undefined || at > this.#progress) this.#progress = at;
   }
 
   /** The message whose turn ran last: by where pi placed each input when both were placed, else by when the run took it. */
