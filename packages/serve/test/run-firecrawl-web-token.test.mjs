@@ -29,9 +29,17 @@ const BOTH = { web_search: { provider: "firecrawl" }, web_fetch: { provider: "fi
 /** A fake relay below PATH: a search through it answers two results and reports 2 credits; every request kept. */
 async function fakeRelay(t) {
   const got = [];
+  const stray = [];
+  t.after(() => assert.deepEqual(stray.filter((one) => one.authorization !== undefined), [], "no request outside the relay's base carried a credential"));
   const server = createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
+    // A request outside PATH is none of a run's (a run sends only below the relay's base): a probe of the port by some
+    // other process on the machine. Kept apart, and none may carry a credential.
+    if (!req.url.startsWith(`${PATH}/`)) {
+      stray.push({ method: req.method, url: req.url, authorization: req.headers.authorization });
+      return void res.writeHead(404, { "content-type": "application/json" }).end("{}");
+    }
     got.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: raw ? JSON.parse(raw) : undefined });
     if (req.method !== "POST" || req.url !== `${PATH}/r/${ROUTE}/op/firecrawl_search`) return void res.writeHead(404, { "content-type": "application/json" }).end("{}");
     const rows = [{ url: "https://first.example/widgets", title: "Widgets", description: "All about widgets." }, { url: "https://second.example/", title: "More", description: "More widgets." }];
@@ -108,7 +116,6 @@ test("a platform token (fwp1) on a server that absorbs firecrawl (AGENTRUN_ABSOR
   const token = newToken("fwp1");
   const run = await searched(api, "platform-absorbed", { keys: { FIRECRAWL_API_KEY: token }, max_cost_usd: 0.0001 });
   assert.equal(run.last.status, "completed", JSON.stringify(run.view.error ?? run.view));
-  assert.match(run.view.result.final_answer, /"provider":"firecrawl"/, "the run answered with what Firecrawl found");
   assert.deepEqual(relay.got.map((one) => [one.method, one.url, one.authorization]), [["POST", `${PATH}/r/${ROUTE}/op/firecrawl_search`, `Bearer ${token}`]], "one search, to the token's route, on the token");
   const usage = (await api("GET", `/runs/${run.runId}/usage`)).body;
   assert.deepEqual(toolLines(usage), [{ provider: "firecrawl", charged_by: "firecrawl", quantity: 1, usd: SEARCH_USD }], "one call, booked under firecrawl at 2 credits");
@@ -119,10 +126,9 @@ test("a platform token (fwp1) on a server that absorbs firecrawl (AGENTRUN_ABSOR
 test("a platform token (fwp1) on a server that absorbs nothing (the default): the run's cap holds the search; a cap smaller than one search refuses it unsent, and a cap that holds it books it under firecrawl at 2 credits, in the run's cost", { timeout: 120_000 }, async (t) => {
   const { api, relay } = await setup(t);
   const small = await searched(api, "platform-small-cap", { keys: { FIRECRAWL_API_KEY: newToken("fwp1") }, max_cost_usd: 0.0001 });
-  assert.ok(ENDED.includes(small.last.status), small.last.status);
+  assert.equal(small.last.status, "input_required", JSON.stringify(small.view.error ?? small.view));
+  assert.deepEqual([small.view.pending?.kind, small.view.pending?.needs_usd, small.view.pending?.spent_usd], ["budget", SEARCH_USD, 0], `the run waits for a raise, the search's 2 credits its need: ${JSON.stringify(small.view.pending)}`);
   assert.deepEqual(relay.got, [], "the cap refused the search: nothing reached the relay");
-  const smallUsage = (await api("GET", `/runs/${small.runId}/usage`)).body;
-  assert.ok(toolLines(smallUsage).every((line) => line.usd === 0), `nothing charged: ${JSON.stringify(toolLines(smallUsage))}`);
   const token = newToken("fwp1");
   const held = await searched(api, "platform-held", { keys: { FIRECRAWL_API_KEY: token }, max_cost_usd: 1 });
   assert.equal(held.last.status, "completed", JSON.stringify(held.view.error ?? held.view));

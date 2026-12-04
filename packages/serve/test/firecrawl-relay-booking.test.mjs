@@ -31,6 +31,8 @@ async function fakeRelay(t) {
   const server = createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
+    // A request outside PATH is none of a run's: a probe of the port by some other process on the machine, never counted.
+    if (!req.url.startsWith(`${PATH}/`)) return void res.writeHead(404, { "content-type": "application/json" }).end("{}");
     const body = raw ? JSON.parse(raw) : {};
     got.push({ method: req.method, url: req.url, authorization: req.headers.authorization });
     const json = (value) => void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
