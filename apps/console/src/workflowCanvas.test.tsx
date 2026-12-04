@@ -2,6 +2,9 @@ import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { addBranch, duplicate, insert, move, placeholderNode, remove, removeBranch, rename, unwrap, wrap } from "@dsl/edit";
+import { exampleInput } from "@/lib/runStart";
+import { WORKFLOW_STARTER } from "@/lib/workflowStarter";
+import { pick, picker } from "@/test/picker";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
 import type { WorkflowCheck } from "@/workflow-ui/client";
 
@@ -443,6 +446,95 @@ describe("the canvas: the selected node's form", () => {
     await mount(json(keyed), { nodeForm: false });
     await select("draft");
     expect(box.querySelector("[data-node-form]")).toBeNull();
+  });
+});
+
+describe("the canvas: the workflow's input", () => {
+  const starter = () => structuredClone(WORKFLOW_STARTER) as unknown as Record<string, unknown>;
+  const withInput = (input: unknown) => { const doc = starter(); return { ...doc, schemas: { ...(doc.schemas as object), Input: input } }; };
+  const panel = () => named("Workflow input");
+  const nameOf = (field: string) => panel()!.querySelector<HTMLInputElement>(`input[aria-label="input field ${field}"]`)!;
+  it("writes the JSON typing it writes, each change one step of the canvas's undo", async () => {
+    const { texts, text } = await mount(json(starter()));
+    await typeInto(nameOf("task"), "documents");
+    await leave(nameOf("task"));
+    await pick(picker(panel()!, "documents type")!, "list");
+    // Typed by hand: the field renamed in its place, then made the list of file paths attached files need.
+    const renamed = withInput({ type: "object", required: ["documents"], additionalProperties: false,
+      properties: { documents: { type: "string", minLength: 1, description: "What the step is asked to do." } },
+      examples: [{ documents: "Write three lines on what this workflow could do next." }] });
+    const listed = withInput({ type: "object", required: ["documents"], additionalProperties: false,
+      properties: { documents: { type: "array", items: { type: "string" }, description: "What the step is asked to do." } },
+      examples: [{ documents: [] }] });
+    expect(texts).toEqual([json(renamed), json(listed)]);
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(json(renamed));
+    await press(named("Undo"));
+    expect(text()).toBe(json(starter()));
+    await press(named("Redo"));
+    expect(text()).toBe(json(renamed));
+  });
+  it("is the header's Input while a node is selected, through edits, until a node is picked", async () => {
+    const { texts, text } = await mount(json(starter()));
+    await select("step");
+    expect(panel()).toBeNull();
+    await press(buttonWith("Input"));
+    expect(box.querySelector("[data-node-form]")).toBeNull();
+    await press(named("task required"));
+    await pick(picker(panel()!, "task type")!, "integer");
+    // Optional, then a whole number: the example keeps the value it has, of the new type.
+    expect(texts).toEqual([json(withInput({ type: "object", required: [], additionalProperties: false,
+      properties: { task: { type: "string", minLength: 1, description: "What the step is asked to do." } },
+      examples: [{ task: "Write three lines on what this workflow could do next." }] })), json(withInput({ type: "object", required: [], additionalProperties: false,
+      properties: { task: { type: "integer", description: "What the step is asked to do." } }, examples: [{ task: 0 }] }))]);
+    expect(selectedPath()).toBe("/root/steps/0");
+    expect(panel()).toBeTruthy();
+    await press(named("Undo"));
+    expect(text()).toBe(texts[0]);
+    await select("step");
+    expect(panel()).toBeNull();
+    expect(box.querySelector("[data-node-form='/root/steps/0']")).toBeTruthy();
+  });
+  it("adds and removes fields, the run's pre-filled input fitting the schema after each", async () => {
+    const { text } = await mount(json(starter()));
+    const prefill = () => JSON.parse(exampleInput(JSON.parse(text()))!.text);
+    await press(buttonWith("Add a field"));
+    const added = named("new input field") as HTMLInputElement;
+    await typeInto(added, "pages");
+    await keyOn(added, { key: "Enter" });
+    expect(prefill()).toEqual({ task: "Write three lines on what this workflow could do next.", pages: "" });
+    await pick(picker(panel()!, "pages type")!, "boolean");
+    await press(named("Remove task"));
+    expect(JSON.parse(text()).schemas.Input).toEqual({ type: "object", required: ["pages"], additionalProperties: false, properties: { pages: { type: "boolean" } }, examples: [{ pages: false }] });
+    expect(prefill()).toEqual({ pages: false });
+  });
+  it("refuses a name taken or not a key, and writes nothing", async () => {
+    const { texts } = await mount(json(withInput({ type: "object", properties: { a: { type: "string" }, b: { type: "string" } } })));
+    for (const bad of ["b", "two words", "constructor"]) {
+      await typeInto(nameOf("a"), bad);
+      await leave(nameOf("a"));
+      expect(panel()!.querySelector("[role=alert]")?.textContent, bad).toBeTruthy();
+    }
+    expect(texts).toEqual([]);
+  });
+  it("leaves a field of another shape as it is until a type is picked", async () => {
+    const shaped = { type: "array", items: { type: "object" }, maxItems: 3 };
+    const { text } = await mount(json(withInput({ type: "object", properties: { rows: shaped } })));
+    expect(picker(panel()!, "rows type")!.getAttribute("data-value")).toBe("other");
+    await typeInto(nameOf("rows"), "lines");
+    await leave(nameOf("rows"));
+    expect(JSON.parse(text()).schemas.Input.properties).toEqual({ lines: shaped });
+  });
+  it("says why it does not edit an input something else names, or none", async () => {
+    const shared = starter();
+    shared.output = { schemaId: "Input" };
+    await mount(json(shared));
+    expect(panel()!.textContent).toContain("Also named by /output/schemaId");
+    expect(panel()!.querySelector("input")).toBeNull();
+    act(() => root?.unmount());
+    const { input: _, ...none } = starter();
+    await mount(json(none));
+    expect(panel()!.textContent).toContain("This workflow takes no input.");
   });
 });
 
