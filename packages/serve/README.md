@@ -3149,8 +3149,13 @@ set each to deny or ask in tool settings. Web search and fetch are built in (`we
 that searches the web or reads its pages is in one table (every endpoint of Exa, keenable, Parallel and SerpAPI, and
 dataforseo's `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`). dataforseo's
 `serp/google-organic` is not in it: it gives Google's ranking for a location, which `web_search` does not return.
-Granted beside the built-in tool that does its work, it saves with a warning (`reason` `built_in_web`): "monid:exa/answer
-searches the web; web_search is built in, so the agent doesn't need it." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
+Each is `web_search`'s work but the page readers (`exa/contents`, `parallel/extract`, `keenable/v1/fetch` and dataforseo's
+`onpage/content-parsing`), which are `web_fetch`'s. An endpoint's own row (`exa/contents`) comes before its provider's
+(`exa`), which covers every endpoint of that provider. Granted beside the built-in tool that does its work, it saves with
+a warning (`reason` `built_in_web`): "monid:exa/answer searches the web; web_search is built in, so the agent doesn't need
+it." A provider's wildcard gets one such warning for the grant, in the console's words: "monid:exa/* grants exa's
+endpoints other than exa/contents, which search the web or read its pages; web_search is built in, so the agent doesn't
+need them." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
 harness, named on the wire with `__` for `:` and `/` (`monid__apollo__people__match`), asked about by default, and set by
 its own name or its provider's wildcard in tool settings.
 Each run is paid per call from the monid workspace's wallet, and is sent once, never retried. An async provider's

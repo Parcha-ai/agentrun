@@ -71,6 +71,7 @@ test("the served OpenAPI document carries MONID_WEB, for a host that grants moni
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   assert.ok(doc.components.schemas.InputIssue.properties.reason.enum.includes("built_in_web"));
   assert.deepEqual(doc.info["x-agentrun-serve"].monid_web, MONID_WEB);
+  assert.match(doc.info["x-agentrun-serve"].description, /monid_web is the table .* the exact "<provider>\/<endpoint>" row when there is one, else its provider's row, which covers every endpoint of that provider/, "the description names monid_web and how a row is read");
 });
 
 test("builtInWebOn: a web tool granted and not turned off on the run's plane", () => {
