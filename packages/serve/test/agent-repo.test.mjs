@@ -145,6 +145,39 @@ for (const disk of [false, true]) {
     assert.deepEqual(await readdir(tmp), [], "no private folder is left");
   });
 
+  test(`${mode}: a workspace with no .git that holds a path the repository has, with other contents, is never written over: nothing is copied and the thread is told which path to move aside; the same bytes are no conflict`, { timeout: 120_000 }, async (t) => {
+    const dir = await scratch(t);
+    const gh = await privateRepo(t, dir);
+    const { folder, workspace } = await agentWorkspace(dir, { disk });
+    const tmp = await ownTmp(t, dir);
+    await mkdir(join(folder, "notes"));
+    writeFileSync(join(folder, "notes", "mine.md"), "the agent's own notes\n");
+    writeFileSync(join(folder, "main.txt"), "the agent's own edit\n");
+    const refused = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+    assert.equal(refused.cloned, false, refused.note);
+    assert.match(refused.note, /already holds main\.txt/);
+    assert.match(refused.note, /Move main\.txt aside/);
+    assert.match(refused.note, /next pane/, "tried again at the next pane");
+    assert.equal(readFileSync(join(folder, "main.txt"), "utf8"), "the agent's own edit\n", "the workspace's file is its own still");
+    assert.deepEqual((await readdir(folder)).sort(), ["main.txt", "notes"], "nothing of the clone was copied, no .git");
+    assert.deepEqual(gh.revoked, [gh.token], "the token is revoked all the same");
+    assert.deepEqual(await readdir(tmp), [], "no private folder is left");
+
+    await rm(join(folder, "main.txt"));
+    await mkdir(join(folder, "main.txt"));
+    const folderThere = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+    assert.equal(folderThere.cloned, false, "a folder where the repository has a file");
+    assert.match(folderThere.note, /already holds main\.txt/);
+    assert.deepEqual(await readdir(join(folder, "main.txt")), []);
+
+    await rm(join(folder, "main.txt"), { recursive: true });
+    writeFileSync(join(folder, "main.txt"), "base 1\n");
+    const same = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+    assert.equal(same.cloned, true, same.note);
+    assert.equal(git(folder, "status", "--porcelain", "--untracked-files=no"), "", "the work tree is the branch's");
+    assert.equal(readFileSync(join(folder, "notes", "mine.md"), "utf8"), "the agent's own notes\n");
+  });
+
   test(`${mode}: the token is in the environment of the git calls that reach GitHub alone, never in an argument, the script's environment, the log or a git call that reads the workspace`, { timeout: 120_000 }, async (t) => {
     const dir = await scratch(t);
     const gh = await privateRepo(t, dir);
@@ -184,6 +217,27 @@ const FAKEROOT = (() => {
     return undefined;
   }
 })();
+
+test("Mode 1: a file of the clone's the workspace already holds is compared in bounded reads, so one past a whole read's bound (a local Workspace's 64 MiB) with the same bytes is no conflict", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = await privateRepo(t, dir);
+  const { folder, workspace } = await agentWorkspace(dir);
+  await ownTmp(t, dir);
+  writeFileSync(join(folder, "main.txt"), "base 1\n");
+  // The workspace refuses to read a file whole, as it does one past its bound: only a ranged read is answered.
+  const read = workspace.read.bind(workspace);
+  const ranges = [];
+  workspace.read = async (path, range) => {
+    if (range?.length === undefined) throw Object.assign(new Error(`${path} is too large to read whole`), { code: "TOO_LARGE" });
+    ranges.push([path, range.offset ?? 0, range.length]);
+    return read(path, range);
+  };
+  assert.equal(localFolderOf(workspace), folder, "still the local Workspace: Mode 1");
+  const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+  assert.equal(made.cloned, true, made.note);
+  assert.deepEqual(ranges, [["main.txt", 0, "base 1\n".length]], "read in a bounded range, never whole");
+  assert.equal(git(folder, "status", "--porcelain", "--untracked-files=no"), "", "the work tree is the branch's");
+});
 
 test("Mode 2 as root (Archil's exec): every file and folder the clone writes, its .git whole, is the tool user's (2510:2510) as written; the workspace's own files keep their owner", { timeout: 120_000, skip: FAKEROOT ? false : "fakeroot is not installed" }, async (t) => {
   const dir = await scratch(t);

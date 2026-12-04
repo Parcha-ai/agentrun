@@ -225,9 +225,10 @@ const choiceOf = (answer: Record<string, unknown>): Record<string, number> | und
   answer.type === "choice" && isRecord(answer.probabilities) && Object.values(answer.probabilities).every(isUnit) ? (answer.probabilities as Record<string, number>) : undefined;
 
 /** What a host hands jevWebDecider: TypeSafe's key, agentrun-jev's jevProvider (web depends on no provider), Jev's price
- *  for the run's cap, and the fetch its requests go through when not the global one (a test's fake). */
+ *  for the run's cap, and the fetch its requests go through when not the global one (a test's fake). `key` may be read
+ *  straight from the environment: a missing or blank one throws. */
 export type JevWeb = {
-  key: string;
+  key: string | undefined;
   jevProvider: (options: { apiKey: string; fetch?: typeof fetch }) => DecisionAsker;
   price: DecisionPrice;
   fetch?: typeof fetch;
@@ -235,6 +236,9 @@ export type JevWeb = {
 /** The web decider Jev gives on TypeSafe's route, as a host's web tools run it (WebConfig.judge.decider): JEV_MODEL on
  *  every request. Built from what it is handed alone, never from the process's environment: `null` (no TypeSafe key, or
  *  Jev turned off) gives none. */
+export function jevWebDecider(jev: JevWeb): { decider: WebDecider; model: typeof JEV_MODEL };
+export function jevWebDecider(jev: null): undefined;
+export function jevWebDecider(jev: JevWeb | null): { decider: WebDecider; model: typeof JEV_MODEL } | undefined;
 export function jevWebDecider(jev: JevWeb | null): { decider: WebDecider; model: typeof JEV_MODEL } | undefined {
   if (jev === null) return undefined;
   if (typeof jev?.key !== "string" || jev.key.trim() === "") throw new TypeError("jevWebDecider needs TypeSafe's key, or null for no Jev");
