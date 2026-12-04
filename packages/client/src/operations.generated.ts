@@ -1012,6 +1012,7 @@ export type RunCreateInline = {
     }>;
   };
   cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1100,6 +1101,7 @@ export type RunCreate = {
     }>;
   };
   cap_pricing?: "expected";
+  ceiling_usd?: number;
   raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
@@ -1279,6 +1281,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    ceiling?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -5528,6 +5531,7 @@ export type PauseRunResponse = {
 
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
+  ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;

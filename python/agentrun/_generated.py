@@ -8073,6 +8073,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     quote_id: str
     limits: RunCreateInlineLimits
     cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -8519,6 +8520,7 @@ class PauseRunResponse(TypedDict):
 
 
 class RaiseRunCapBody(TypedDict, total=False):
+    ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
 
@@ -8582,6 +8584,7 @@ class RunCreate(_RunCreateRequired, total=False):
     quote_id: str
     limits: RunCreateLimits
     cap_pricing: Literal["expected"]
+    ceiling_usd: float
     raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
@@ -9444,6 +9447,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    ceiling: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
