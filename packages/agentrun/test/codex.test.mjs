@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { cli, scratch as scratchOf } from "./support.mjs";
 
@@ -485,4 +485,8 @@ test("a codex of another version: the pinned one runs from the cache; a package 
   assert.equal(given.code, 0, given.err);
   assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(bin, "codex"));
   assert.doesNotMatch(given.err, /your codex is/);
+  // A relative path names a file from where the command was run, though the TUI runs in a folder of its own.
+  const relativeCodex = await cli(env, ["codex", "--codex", `./${relative(dir, join(bin, "codex"))}`, "--agent", "coder", "--base-url", base], { cwd: dir });
+  assert.equal(relativeCodex.code, 0, relativeCodex.err);
+  assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(bin, "codex"));
 });

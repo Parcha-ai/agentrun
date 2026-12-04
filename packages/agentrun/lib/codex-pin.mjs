@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, createWriteStream, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -130,8 +130,11 @@ export async function pinnedCodex({ env, io, platform = `${process.platform}-${p
  *  the pinned one (pinnedCodex). Off the pinned platforms, a codex on PATH of another version is run as it is, said.
  *  The codex on PATH is run by its path, never by name: found in PATH's absolute folders only (onPath). */
 export async function codexToRun({ given, env, io, platform = `${process.platform}-${process.arch}`, get = fetch }) {
-  if (given !== undefined) return given;
-  if (env.CODEX_BIN) return env.CODEX_BIN;
+  // A path given relative is read from where the command was run: the TUI runs in a folder of its own. A bare name is
+  // left for PATH.
+  const named = (path) => (!isAbsolute(path) && /[\\/]/.test(path) ? resolve(path) : path);
+  if (given !== undefined) return named(given);
+  if (env.CODEX_BIN) return named(env.CODEX_BIN);
   // Windows has no pinned package and no execute bit to find one by: its codex is found as it was.
   if (platform.startsWith("win32-")) return "codex";
   // The pinned one already in the cache (checked when it was fetched) runs first: found by a stat, where the codex on PATH
