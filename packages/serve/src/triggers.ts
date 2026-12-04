@@ -1412,6 +1412,9 @@ export class Triggers {
    *  other answer skips it with the host's code. Each write is only while it is due: a delivery during the hand sent it
    *  already. The server's stop leaves it due, handed again under the same webhook-id at the next start. */
   private async handMessage(trigger: Trigger, firing: FiringRow, runId: string, conversation: string | null, hook: LaunchHook): Promise<void> {
+    // A firing settled since drive read it (a host start of it, or another drive) is handed nothing: the host's delivery
+    // of it would be refused anyway.
+    if ((await this.store.triggers.firing(trigger.id, firing.key))?.status !== "due" || this.closed) return;
     const sent: HookMessage = {
       kind: "message", firing_id: firing.key, trigger_id: trigger.id, agent_id: trigger.agentId, run_id: runId, conversation,
       input: this.inputOf(trigger, firing, conversation !== null), fired_at: second(firing.nominalAt),
