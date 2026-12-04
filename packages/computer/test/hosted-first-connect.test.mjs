@@ -431,10 +431,41 @@ test("network none: a probe that never answers, on create's connection or on a b
 	assert.equal(fake.bridges, 2);
 });
 
-test("network none: a probe the daemon answers is never tried again, whatever it says: one that ran out its own time, or reached an outside address, deletes the computer with no second bridge", async () => {
+test("network none: a probe held past its bound whose bridge of its own does not open deletes the computer, in words that say both", async () => {
+	const asked = deferred();
+	let [runs, hellos] = [0, 0];
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+			// The second hello is the retry's bridge's (create's is the first, and the first connect takes create's
+			// connection with none): it never answers, so that bridge does not open.
+			if (method === "hello" && ++hellos === 2) await new Promise(() => {});
+		},
+	});
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /the probe in computer-[0-9a-f]{12} did not answer within 0\.3 s on create's connection, and a bridge of its own did not open: .*hello/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	assert.equal(probesTried(fake, ref.id), 1, "tried once: its own bridge never opened");
+	assert.equal(fake.bridges, 2, "create's bridge and the one that did not open");
+	await connection.close();
+});
+
+test("network none: a probe the daemon answers is never tried again, whatever it says: one that ran out its own time, reached an outside address, errored, exited non-zero or wrote no report deletes the computer with no second bridge", async () => {
 	for (const [box, words] of [
 		[{ tripwire: "timed out" }, /the probe in computer-[0-9a-f]{12} did not end within 0\.3 s$/],
 		[{ reached: ["1.1.1.1:443"] }, /read back an answer from 1\.1\.1\.1:443/],
+		[{ tripwire: "error" }, /the probe in computer-[0-9a-f]{12} failed: exec\.run: the probe could not be started$/],
+		[{ tripwire: "exit 1" }, /the probe in computer-[0-9a-f]{12} exited with 1: computerd probe: socket: too many open files$/],
+		[{ tripwire: "garbage" }, /the probe in computer-[0-9a-f]{12} /],
 	]) {
 		const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, box });
 		const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
