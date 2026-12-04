@@ -448,12 +448,13 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
  *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
  *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
 async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
+  // The row first, kept with the instant it was read: the build judges its lease at that instant (storedAt), however
+  // long the reads after it take (a running run's whole journal among them).
+  const { at } = await storedAt(store, runId, deps.now ?? Date.now);
   const context = BACKGROUND_CONTEXT;
   const read = await readRun(store, runId, context);
   const stored = await store.runs.get(runId);
   if (!read || !stored) return;
-  // The instant the row was read, kept with that read for the build, which judges the lease at it (storedAt).
-  const { at } = await storedAt(store, runId, deps.now ?? Date.now);
   // The run's journal, read once: runReflect and wholeAnswers read it again by the same calls, which find it kept.
   const records = await journalRecords(store.readJournal(runId), context);
   // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
@@ -477,9 +478,10 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Prom
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
 async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
+  // The row first, with the instant it was read (storedAt): the read-ahead's own, or, built inside one snapshot, this one.
+  const { stored, at: readAt } = await storedAt(store, runId, deps.now ?? Date.now);
   const read = await readRun(store, runId, context);
   if (!read) return undefined;
-  const { stored, at: readAt } = await storedAt(store, runId, deps.now ?? Date.now);
   if (!stored) return undefined;
   // The run's root records (the turns it took, its asks, its ends), and its command rows, read once for what needs them:
   // the end it keeps while it looks back, a stop or a cancel asked for, a hand-over's answers, the person's messages not

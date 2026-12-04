@@ -1,8 +1,9 @@
 // A run's view serves its claim (the runner holding it, its lease) as of the instant its row was read. A long run's view
-// takes a while to build (its timeline renders after the row is read), and a lease has at most its length left when the
-// row is read: judged at the end of the build, a lease a runner renews on time would read as run out, and every read of a
-// run whose view takes longer than a lease would say no runner holds it. Pinned on both build paths (outside the snapshot,
-// and the old path, reads and build in one snapshot) by a clock the render itself moves past the lease.
+// takes a while to read and build (its whole journal is read after the row, and its timeline renders after that), and a
+// lease has at most its length left when the row is read: judged later, a lease a runner renews on time would read as
+// run out, and every read of a run whose view takes longer than a lease would say no runner holds it. Pinned on both
+// build paths (outside the snapshot, and the old path, reads and build in one snapshot) by a clock moved past the lease
+// while the journal is read, and while the timeline renders.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -33,11 +34,26 @@ async function heldRun(t) {
   return { store, clock, claim };
 }
 
-/** The view of run-1 read at `at`, its timeline's render moving the clock `render` ms on (a build that long). */
-async function viewAt({ store, clock }, at, render, inside) {
+/** `store` whose every journal read moves `clock` `ms` on (reads that long), in its snapshots too. */
+function slowJournals(store, clock, ms) {
+  const wrap = (target) =>
+    new Proxy(target, {
+      get(of, prop) {
+        const value = Reflect.get(of, prop, of);
+        if (prop === "readJournal") return (...args) => ((clock.now += ms), value.apply(of, args));
+        if (prop === "snapshot") return (read) => value.call(of, (inside) => read(wrap(inside)));
+        return typeof value === "function" ? value.bind(of) : value;
+      },
+    });
+  return wrap(store);
+}
+
+/** The view of run-1 read at `at`, its journal reads or its timeline's render (`during`) moving the clock `by` ms on. */
+async function viewAt({ store: plain, clock }, at, by, inside, during = "render") {
   clock.now = at;
+  const store = during === "journal" ? slowJournals(plain, clock, by) : plain;
   const deps = { origin: "https://run.test", serverSecrets: () => [], now: () => clock.now };
-  timelineRenders.seen = () => (clock.now += render);
+  timelineRenders.seen = () => (clock.now += during === "render" ? by : 0);
   readAheadTest.inside = inside;
   const missed = readAheadFallbacks.missed;
   try {
@@ -52,12 +68,14 @@ async function viewAt({ store, clock }, at, render, inside) {
 
 for (const inside of [false, true]) {
   const path = inside ? "the old path, inside one snapshot" : "built outside the snapshot";
-  test(`a held run's view serves its claim as of its row's read, though the build outlasts the lease's time left (${path})`, async (t) => {
-    const held = await heldRun(t);
-    const view = await viewAt(held, T0 + 10_000, LEASE + 1_000, inside);
-    assert.ok(held.clock.now > T0 + LEASE, "the build ran past the lease");
-    assert.deepEqual(view.claim, { runner: "runner-a", epoch: held.claim.epoch, until: iso(T0 + LEASE) });
-  });
+  for (const during of ["journal", "render"]) {
+    test(`a held run's view serves its claim as of its row's read, though its ${during === "journal" ? "journal reads outlast" : "timeline render outlasts"} the lease's time left (${path})`, async (t) => {
+      const held = await heldRun(t);
+      const view = await viewAt(held, T0 + 10_000, LEASE + 1_000, inside, during);
+      assert.ok(held.clock.now > T0 + LEASE, "the view's read ran past the lease");
+      assert.deepEqual(view.claim, { runner: "runner-a", epoch: held.claim.epoch, until: iso(T0 + LEASE) });
+    });
+  }
 
   test(`a run whose lease ran out before its row was read serves no claim (${path})`, async (t) => {
     const held = await heldRun(t);
