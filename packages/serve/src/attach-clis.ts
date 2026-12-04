@@ -30,6 +30,13 @@ export const CLAUDE_HARNESS = claudeFacts.id;
  *  CLI: it runs whole on the runner under the pane's terminal host (runner/agy-attach.ts), and `agentrun agy` is a
  *  terminal of it. */
 export const AGY_CLI: AttachCli = "agy";
+/** The harness each pane CLI's process is: what this server must offer (harness-allow.ts) for a pane of it to start and to
+ *  be claimed, whatever the agent's own harness is. agy's pane is the agy harness's pinned CLI, Claude Code's is
+ *  claude-agent's, and Codex's and pi's are their harnesses'. */
+export const PANE_HARNESS: Readonly<Record<AttachCli, string>> = { [CODEX_CLI]: codexFacts.id, [PI_CLI]: PI_CLI, [CLAUDE_CLI]: CLAUDE_HARNESS, [AGY_CLI]: AGY_CLI } as Record<AttachCli, string>;
+/** The harness a pane of `cli` runs (PANE_HARNESS). */
+export const paneHarnessOf = (cli: AttachCli): string => PANE_HARNESS[cli];
+
 /** The CLIs a pane runs. */
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI, CLAUDE_CLI, AGY_CLI];
 
