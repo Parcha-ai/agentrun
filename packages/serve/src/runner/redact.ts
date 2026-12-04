@@ -10,6 +10,7 @@ import { cutAt, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
+import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
 
 /** Text with every secret value the redactor holds cut out. `heldValues()`, when the redactor knows them: every value it
@@ -319,7 +320,8 @@ export interface HeldRedact extends Redact {
    *  (run-keys.ts), erased at its turn's end, so no read after it could cut them. */
   carry(runId: string, values: readonly string[]): void;
   /** The cut of what run `runId` carried (`carry`), or undefined while it carried none. It cuts in place (requestCut):
-   *  each carried value, in each form found in place, put as "[redacted]", and the rest of the text as it came. What it
+   *  each carried value, in each form found in place, put as "[redacted]", and the rest of the text as it came; and a
+   *  text's head or tail that is a piece of one (endsCut), as a value split across two texts leaves it. What it
    *  cuts is the run's journal as written, which holds a harness's own state too (a CLI's mirrored rollout, a record kept
    *  as pieces named by its text's sha256): text that holds no carried value must reach the store as it came. */
   carried(runId: string): Redact | undefined;
@@ -368,7 +370,12 @@ export function heldRedactor(base: Redact): HeldRedact {
     if (!run) return undefined;
     if (!run.cut) {
       const values = secretRedactor([...run.values]);
-      run.cut = withHeldValues(requestCut(values), () => values.heldValues?.() ?? []);
+      const inPlace = requestCut(values);
+      const ends = endsCut(values.heldValues?.() ?? []);
+      run.cut = withHeldValues((text) => {
+        const once = inPlace(text);
+        return once === "[redacted]" ? once : ends(once);
+      }, () => values.heldValues?.() ?? []);
     }
     return run.cut;
   };
@@ -380,6 +387,104 @@ export function heldRedactor(base: Redact): HeldRedact {
   return cut;
 }
 
+/** The shortest piece of a carried value endsCut cuts: MIN_SECRET, the shortest whole value any redactor cuts. A shorter
+ *  head of a key is mostly its vendor's fixed prefix (`sk-`, `tvly-`), which prose and code name as text; from this
+ *  length on a head reaches into the key's own characters (`sk-proj-` is the one common 8-character head, cut at a
+ *  text's very end only). A piece of fewer characters is left: the rest of the value, in the next text, is as long or
+ *  longer and is cut there. */
+export const FRAGMENT_MIN = MIN_SECRET;
+
+/** The cut of a value split across two texts (two strings of a record, two records, a stream's deltas): `text` with its
+ *  tail put as "[redacted]" where it is the head of a value of `values` (as written, or percent-encoded) of FRAGMENT_MIN
+ *  characters or more, and its head where it is such a tail. A whole value is the in-place cut's; this reads a text's two
+ *  ends alone, so text inside it is never touched. A text it cuts ends and starts with "[redacted]", which no value's
+ *  piece is, so a second pass changes nothing. */
+function endsCut(values: readonly string[]): (text: string) => string {
+  const forms = [...new Set(values.flatMap((value) => [value, encodeURIComponent(value)]))].filter((form) => form.length > FRAGMENT_MIN);
+  if (!forms.length) return (text) => text;
+  return (text) => {
+    if (text.length < FRAGMENT_MIN) return text;
+    const last = text.charCodeAt(text.length - 1);
+    const first = text.charCodeAt(0);
+    let head = 0;
+    let tail = 0;
+    for (const form of forms) {
+      for (let n = Math.min(form.length - 1, text.length); n >= FRAGMENT_MIN && n > tail; n--) {
+        if (form.charCodeAt(n - 1) === last && text.endsWith(form.slice(0, n))) tail = n;
+      }
+      for (let n = Math.min(form.length - 1, text.length); n >= FRAGMENT_MIN && n > head; n--) {
+        if (form.charCodeAt(form.length - n) === first && text.startsWith(form.slice(form.length - n))) head = n;
+      }
+    }
+    if (!head && !tail) return text;
+    if (head + tail >= text.length) return "[redacted]";
+    return `${head ? "[redacted]" : ""}${text.slice(head, text.length - tail)}${tail ? "[redacted]" : ""}`;
+  };
+}
+
+/** A native journal's record kept as pieces (run-adapters' blobs.ts): one piece of the text of `hash`. */
+type BlobPiece = { hash: string; piece: number; count: number; text: string };
+const isBlobPiece = (one: unknown): one is { kind: string; data: BlobPiece } => {
+  if (one === null || typeof one !== "object" || (one as { kind?: unknown }).kind !== BLOB_RECORD) return false;
+  const data = (one as { data?: Partial<BlobPiece> }).data;
+  return typeof data?.hash === "string" && typeof data.text === "string" && Number.isInteger(data.piece) && Number.isInteger(data.count);
+};
+
+/** `value` with each blob piece's text put through `text` (its data copied); every other part as it is. */
+function mapPieces(value: unknown, text: (piece: BlobPiece) => string): unknown {
+  if (isBlobPiece(value)) return { ...value, data: { ...value.data, text: text(value.data) } };
+  if (Array.isArray(value)) return value.map((one) => mapPieces(one, text));
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapPieces(one, text)]));
+}
+
+/** What the runner writes of a commit of run's journal that carries keys (runner.ts carriedOut): cutDeep with `cut`, names
+ *  too, except that the pieces of each blob in it (a native journal's record over its inline limit, all its pieces in
+ *  one commit) are cut as the one record they hold, never piece by piece: their text joined, read as the JSON it is, cut
+ *  with cutDeep as the journal cuts a record before it names it (carriedRecordCut). A value split across two pieces is
+ *  then found whole, and a piece's end is no text's end (endsCut reads a text's ends). Where that cut changes nothing,
+ *  the pieces are written as they came, so their name still holds; where it changes the record, its cut text is written
+ *  in the same number of pieces, which no longer join to the name (the read then fails in words that say so) and hold no
+ *  carried value. A blob whose pieces are not all in the commit, or whose text is not JSON, is cut piece by piece. */
+export function cutCarriedWrites<T>(given: T, cut: Redact): T {
+  const groups = new Map<string, Map<number, string>>();
+  mapPieces(given, (piece) => {
+    const layout = `${piece.hash}/${piece.count}`;
+    const parts = groups.get(layout) ?? new Map<number, string>();
+    parts.set(piece.piece, piece.text);
+    groups.set(layout, parts);
+    return piece.text;
+  });
+  if (!groups.size) return cutDeep(given, cut, true);
+  const written = new Map<string, string[]>();
+  for (const [layout, parts] of groups) {
+    const count = Number(layout.slice(layout.lastIndexOf("/") + 1));
+    if (parts.size !== count || ![...parts.keys()].every((at) => at >= 0 && at < count)) continue;
+    const text = Array.from({ length: count }, (_, at) => parts.get(at)!).join("");
+    let record: unknown;
+    try {
+      record = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    const again = JSON.stringify(cutDeep(record, cut, true));
+    if (again === text) {
+      written.set(layout, Array.from({ length: count }, (_, at) => parts.get(at)!));
+      continue;
+    }
+    const size = Math.max(1, Math.ceil(again.length / count));
+    written.set(layout, Array.from({ length: count }, (_, at) => again.slice(at * size, (at + 1) * size)));
+  }
+  // The pieces read whole are left out of the deep cut (put as "", which every cut keeps), then put back as written.
+  const kept = (piece: BlobPiece) => written.get(`${piece.hash}/${piece.count}`)?.[piece.piece];
+  const deep = cutDeep(mapPieces(given, (piece) => (kept(piece) === undefined ? piece.text : "")), cut, true);
+  return mapPieces(deep, (piece) => kept(piece) ?? piece.text) as T;
+}
+
+/** Each held redactor's runs that carry a name their process was not handed (carryNamed): no record of theirs is cut
+ *  short of it, so none is written. */
+const unhanded = new WeakMap<object, Map<string, readonly string[]>>();
+
 /** The cut of a record's data a native journal on run `runId`'s sessions makes before it names and writes the record
  *  (SessionWriter.cut): the runner's own cut of the run's journal (runner.ts carriedOut, cutDeep with names) over what
  *  the run carries, read at each record, so a value carried after the session opened is cut too. The runner cuts the
@@ -388,6 +493,8 @@ export function heldRedactor(base: Redact): HeldRedact {
  *  come. */
 export function carriedRecordCut(redact: Pick<HeldRedact, "carried">, runId: string): (data: unknown) => unknown {
   return (data) => {
+    const missing = unhanded.get(redact)?.get(runId);
+    if (missing?.length) throw new Error(`run ${runId} carries ${missing.join(", ")}, which its process was not handed, so its journal cannot be cut of ${missing.length === 1 ? "it" : "them"}: nothing more is written`);
     const carried = redact.carried(runId);
     return carried ? cutDeep(data, carried, true) : data;
   };
@@ -406,12 +513,17 @@ export function carriedNamesOf(redact: Pick<HeldRedact, "carried">, runId: strin
 
 /** In a run's own process: carry into `redact`, for run `runId`, the values `env` holds under the names CARRIED_NAMES_ENV
  *  lists, so the native journals of the run's sessions cut them before they name a record (carriedRecordCut), as its
- *  runner cuts them from every commit. The variable is taken off `env`. */
-export function carryNamed(redact: Pick<HeldRedact, "carry">, runId: string, env: NodeJS.ProcessEnv): void {
+ *  runner cuts them from every commit. The variable is taken off `env`. A name `env` holds no value for fails closed:
+ *  every record the run's native journals would write is refused (carriedRecordCut), never written uncut. Returns the
+ *  names it found no value for. */
+export function carryNamed(redact: Pick<HeldRedact, "carry">, runId: string, env: NodeJS.ProcessEnv): string[] {
   const names = (env[CARRIED_NAMES_ENV] ?? "").split(",").filter(Boolean);
   delete env[CARRIED_NAMES_ENV];
   const values = names.flatMap((name) => (env[name] ? [env[name]] : []));
+  const missing = names.filter((name) => !env[name]);
+  if (missing.length) unhanded.set(redact, new Map([...(unhanded.get(redact) ?? []), [runId, missing]]));
   if (values.length) redact.carry(runId, values);
+  return missing;
 }
 
 /** Every string inside `value` cut by `cut`: what the run's process writes, as the runner's redactor would cut it in a

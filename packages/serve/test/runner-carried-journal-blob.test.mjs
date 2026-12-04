@@ -42,7 +42,7 @@ const outputLine = (rows, extra = "") =>
 /** Runs one claim of RUN, which carries `carried`, whose loop writes `lines` to a native journal and reads them back on a
  *  fresh drive: what it saw (how many lines are blobs, the lines read back or the read's error), and whether any of the
  *  store's files holds `carried` or `control` as written (SQLite only: on Postgres, undefined). */
-async function writeThenRead(t, carried, lines, control) {
+async function writeThenRead(t, carried, lines, control, { journalCut = true } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, RUN);
   const redact = heldRedactor(secretRedactor([]));
@@ -54,7 +54,7 @@ async function writeThenRead(t, carried, lines, control) {
       const harness = await Harness.open(deps.journal(claim), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
       try {
         // As the adapter loop opens the run's sessions: each writer hands its native journal the run's carried cut.
-        const sessions = journalSessions(harness, ctx, { flush: () => deps.flush(), cut: carriedRecordCut(redact, claim.runId) });
+        const sessions = journalSessions(harness, ctx, { flush: () => deps.flush(), ...(journalCut ? { cut: carriedRecordCut(redact, claim.runId) } : {}) });
         // The turn that mirrors the rollout: its drive's journal writes each line.
         const first = await openDrive({ writer: await sessions.open(KEY), signal: deps.signal });
         const journal = new NativeJournal(first);
@@ -150,4 +150,50 @@ test("a run carrying its own key: a line past the cut's read bound (more percent
   if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: false }, "none of the line reaches the store");
   assert.equal(seen.error, undefined, `the next drive reads the rollout back: ${seen.error}`);
   assert.equal(seen.read?.[0], "[redacted]", "the line, withheld whole");
+});
+
+/** A rollout line of `rows` of a tool's output with `key` put so it straddles the first blob piece boundary (2 MiB of
+ *  the record's JSON text), compact or spaced. */
+function straddling(key, spaced) {
+  const items = [];
+  for (let i = 0; JSON.stringify(items).length < 2 * 1024 * 1024 + 100_000; i++) {
+    for (let j = 0; j < 500; j++, i++) items.push({ id: i, title: spaced ? `result number ${i} about things` : `result_${i}_about_things`, url: `https://example.com/p/${i}` });
+  }
+  const line = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: JSON.stringify(items) } });
+  // The record's text is the line JSON-escaped: the place in the line whose escaped head is half the key short of 2 MiB.
+  const PIECE = 2 * 1024 * 1024;
+  const headOf = (at) => JSON.stringify(line.slice(0, at)).length - 1;
+  let low = 0;
+  let high = line.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (headOf(mid) <= PIECE - Math.floor(key.length / 2)) low = mid;
+    else high = mid - 1;
+  }
+  const out = line.slice(0, low) + key + line.slice(low);
+  const text = JSON.stringify(out);
+  assert.ok(text.includes(key) && !text.slice(0, PIECE).includes(key) && !text.slice(PIECE).includes(key), "the key straddles the first piece boundary");
+  return out;
+}
+const SHAPED = { tvly: () => `tvly-dev-${randomBytes(14).toString("hex")}`, sk: () => `sk-proj-${randomBytes(24).toString("hex")}` };
+
+for (const [what, shape, spaced] of [["compact", "tvly", false], ["spaced", "sk", true]]) {
+  test(`a run carrying its own key: a ${what} line over 2 MiB with the key across its first piece boundary is cut before it is named, reads back cut, and no piece holds the key`, async (t) => {
+    const carried = SHAPED[shape]();
+    const line = straddling(carried, spaced);
+    const seen = await writeThenRead(t, carried, [line], "result");
+    assert.equal(seen.blobs, 1);
+    if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: true }, "no piece in the store holds the key");
+    assert.equal(seen.error, undefined, `the next drive reads the rollout back: ${seen.error}`);
+    assert.equal(seen.read?.[0], line.replace(carried, "[redacted]"));
+  });
+}
+
+test("a run carrying its own key, its journal handed no cut: the runner cuts a key across a blob's piece boundary from the pieces read as one record, and the read fails closed", async (t) => {
+  const carried = SHAPED.sk();
+  const line = straddling(carried, false);
+  const seen = await writeThenRead(t, carried, [line], "result", { journalCut: false });
+  assert.equal(seen.blobs, 1);
+  if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: true }, "no piece in the store holds the key, nor either half of it whole");
+  assert.match(seen.error ?? "", /pieces no longer join to text with that hash/);
 });
