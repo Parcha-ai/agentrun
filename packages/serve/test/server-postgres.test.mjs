@@ -297,7 +297,7 @@ test("a server on Postgres whose store stops reading (its schema renamed under i
   await admin(`ALTER SCHEMA ${schema} RENAME TO ${unavailable}`);
   const startedAt = Date.now();
   const broken = await fetch(`http://127.0.0.1:${port}/v2/health`);
-  assert.deepEqual({ status: broken.status, body: await broken.json() }, { status: 503, body: { status: "failing", checks: { store: "does_not_open", disk: "ok" } } });
+  assert.deepEqual({ status: broken.status, body: await broken.json() }, { status: 503, body: { status: "failing", checks: { store: "does_not_open", disk: "ok" }, read_ahead: { missed: 0, failed: 0 } } });
   assert.ok(Date.now() - startedAt < 5_000, `answered within the health bound, not ${Date.now() - startedAt} ms`);
 });
 
