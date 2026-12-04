@@ -4,7 +4,7 @@ import { parsePointerWarning } from "@dsl/pointer-warning";
 import { CircleAlert, Plus, Redo2, TriangleAlert, Undo2 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { CanvasLayer, type CanvasEdit } from "./CanvasLayer";
-import { NodeForm, type NodeFormIssue } from "./NodeForm";
+import { NodeForm, type NodeFormIssue, type NodeFormOptions } from "./NodeForm";
 import { NodePalette } from "./NodePalette";
 import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
@@ -69,7 +69,7 @@ function useServerCheck(text: string, value: Json | undefined, ok: boolean, tool
  *  carries the keys that read it), one step of the canvas's undo, and the errors found on the node are on their fields.
  *  `nodeForm={false}` leaves the form to the host, which hears the selection through `onSelectNode`; a text the host
  *  sets is then a step of the undo of its own, apart from the typing. */
-export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true }: {
+export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, readOnly = false, validate, tools, onSelectNode, kinds, nodeForm = true, nodeFormOptions }: {
   text: string;
   onText: (text: string) => void;
   /** The current revision's workflow: the diff is against it. None for a new agent. */
@@ -90,6 +90,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
   kinds?: readonly string[];
   /** Whether the editor draws the selected node's form beside the canvas. False when the host draws its own. */
   nodeForm?: boolean;
+  /** What the form offers beyond the document: the host's GET /v2/capabilities answer, as it is (NodeForm's `options`). */
+  nodeFormOptions?: NodeFormOptions;
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLDivElement>(null);
@@ -330,7 +332,7 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
         </div>
         {!readOnly && nodeForm && <aside aria-label="Node properties" className="max-h-[70vh] min-w-0 overflow-auto border-t p-4 2xl:max-h-none 2xl:w-96 2xl:shrink-0 2xl:border-l 2xl:border-t-0">
           {!parsed.ok ? <p role="status" className="font-mono text-small text-muted-foreground">Fix the JSON to edit a node's properties.</p>
-            : selectedPath ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} />
+            : selectedPath ? <NodeForm key={formSeen.current.key} doc={parsed.value as WorkflowDocument} path={selectedPath} onDoc={formEdit} issues={formIssues} options={nodeFormOptions} />
               : <p className="font-mono text-small text-muted-foreground">Pick a node on the canvas to edit its properties.</p>}
         </aside>}
         </div>

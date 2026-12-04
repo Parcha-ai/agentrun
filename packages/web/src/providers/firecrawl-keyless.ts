@@ -11,7 +11,7 @@ import { type Bounded, callTool, MAX_BYTES, RATE_LIMITED, textBlocks, type Words
 export const FIRECRAWL_MCP_URL = "https://mcp.firecrawl.dev/v2/mcp";
 export const FIRECRAWL_SEARCH_TOOL = "firecrawl_search";
 export const FIRECRAWL_SCRAPE_TOOL = "firecrawl_scrape";
-/** The most one call to Firecrawl takes: half a keyless search's deadline. */
+/** The most one call to Firecrawl takes: half a search's deadline (SEARCH_MS). */
 export const FIRECRAWL_MS = 30_000;
 /** Firecrawl's keyless refusal codes. KEY_QUOTA_CODES are the host's whole allowance and hold both tools;
  *  KEYLESS_TOOL_NOT_AVAILABLE holds one tool. */
@@ -146,7 +146,7 @@ export const firecrawlKeyless = defineProvider(
   ({ endpoint, send, words, now, bounds }): ProviderRun => {
     const options: Omit<FirecrawlOptions, "signal"> = { ...(endpoint ? { endpoint } : {}), ...(send ? { send } : {}), ...(words ? { words } : {}), now };
     return {
-      async search(ask, deadline, _signal, called) {
+      async search({ ask, deadline, bounds: called }) {
         const firecrawlMs = called?.firecrawlMs ?? bounds?.firecrawlMs;
         // The limit is for the breaker; the words for it are the model's, so the breaker passes them on (worded).
         const searched = await searchTyped(ask, { ...options, signal: deadline, ...(firecrawlMs === undefined ? {} : { timeoutMs: firecrawlMs }) });

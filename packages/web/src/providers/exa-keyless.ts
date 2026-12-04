@@ -99,7 +99,7 @@ async function searchTyped(ask: SearchAsk, { send, signal, pause = sleep, words 
     await pause(retryPause(first.retryAfterS), deadline);
     return await once();
   } catch (error) {
-    return thrownFailure(error, { who: "Exa", what: "search", signal, timeout: "Exa's search did not answer within 60 s", stopped: "the search was stopped", failedWith: (said) => `Exa's search failed: ${said}` });
+    return thrownFailure(error, { who: "Exa", what: "search", signal, timeout: `Exa's search did not answer within ${TIMEOUT_MS / 1000} s`, ranOut: "Exa's search did not answer before the search's time ran out", stopped: "the search was stopped", failedWith: (said) => `Exa's search failed: ${said}` });
   } finally {
     await own?.close().catch(() => undefined);
   }
@@ -114,7 +114,7 @@ export function exaLimitOf(found: ExaLimited): Limit | undefined {
 
 /** Keyless Exa, web_search only. */
 export const exaKeyless = defineProvider({ id: "exa-keyless", label: "Exa", keyless: true, ops: ["search"] }, ({ send, words }): ProviderRun => ({
-  async search(ask, deadline) {
+  async search({ ask, deadline }) {
     const found = await searchTyped(ask, { ...(send ? { send } : {}), ...(words ? { words } : {}), signal: deadline });
     if (!("failure" in found)) return { answer: found };
     const limit = "limit" in found ? exaLimitOf(found) : undefined;

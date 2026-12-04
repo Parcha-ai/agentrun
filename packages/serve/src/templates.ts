@@ -38,6 +38,7 @@ import { webFixtureOf } from "./web-fake.js";
 import { workspaceNow } from "./workspace-scope.js";
 import { APPROVALS, type Approvals } from "./approvals.js";
 import { agreeOnOf, type LearningSetting, learningSettingIssue, learningSettingOf, pathSegments } from "./learning-setting.js";
+import { BODY_FIELDS } from "./body-fields.js";
 import { serveFile } from "./serve-file.js";
 
 /** The packages this server ships. */
@@ -1170,7 +1171,7 @@ export class TemplateRegistry {
  *  read: the agent's current revision and the package's sha, each held to them (412 when another). 422 naming every field
  *  that is wrong. */
 export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants: string[]; servers: Record<string, string>; model?: string; choice?: ModelChoice; approvals?: Approvals; agentId?: string; revision?: string; sha?: string; dryRun: boolean } {
-  const issues: InputIssue[] = unknownFields(body, ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"]);
+  const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.applyTemplate);
   if (body.dry_run !== undefined && typeof body.dry_run !== "boolean") issues.push({ field: "dry_run", reason: "wrong_type", message: "dry_run is true or false: true answers the apply's plan and writes nothing" });
   // The agent an update writes onto (the server checks it was made from this package): text, else a 422 with the rest.
   if (body.agent_id !== undefined && !(typeof body.agent_id === "string" && body.agent_id.trim())) issues.push({ field: "agent_id", reason: "wrong_type", message: `agent_id is the id of an agent the ${p.name} template made: the apply writes a new revision of it in place of making another` });

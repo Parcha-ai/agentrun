@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { SEARCH_UNAVAILABLE } from "../dist/search.js";
 import { EXA_CANARY, EXA_HITS, exaPage, exaResults, exaUnread, FIRECRAWL_CANARY, FIRECRAWL_HITS, firecrawlResults, keyedServer, ok, refused } from "./fixtures/fake-keyed.mjs";
 import { network } from "./fixtures/fake-network.mjs";
@@ -31,7 +31,7 @@ const keyless = (label, ...said) => assert.ok(!JSON.stringify(said).includes(EXA
 
 test("a search is one paid request to Exa's /search on the run's key: auto, the n asked, each result's highlights bare (Exa sizes them to the query, as its guidance asks); the hits in the one search shape", async (t) => {
   const { exa, w, fees, logs } = await exaWeb(t, () => exaResults(EXA_HITS));
-  const { answer, receipt } = await w.search(" widgets ", { n: 3 });
+  const { answer, receipt } = await w.search({ objective: " widgets " }, { n: 3 });
   assert.equal(exa.got.length, 1);
   assert.equal(exa.got[0].path, "/search");
   assert.equal(exa.got[0].headers["x-api-key"], EXA_CANARY);
@@ -50,7 +50,7 @@ test("a search is one paid request to Exa's /search on the run's key: auto, the 
 test("Exa's settings shape the request and its fee: type, text or highlights and their length, freshness, domains, category", async (t) => {
   const rows = [{ url: "https://first.example/widgets", title: "Widgets", text: "Whole   text of the page." }];
   const { exa, w, fees } = await exaWeb(t, () => exaResults(rows), { settings: { type: "instant", snippet: "text", snippetChars: 500, maxAgeHours: 24, includeDomains: ["first.example"], excludeDomains: ["spam.example"], category: "news" } });
-  const { answer } = await w.search("widgets");
+  const { answer } = await w.search({ objective: "widgets" });
   assert.deepEqual(exa.got[0].body, { query: "widgets", type: "instant", numResults: 10, includeDomains: ["first.example"], excludeDomains: ["spam.example"], category: "news", contents: { text: { maxCharacters: 500 }, maxAgeHours: 24 } });
   assert.deepEqual(answer.results, [{ url: "https://first.example/widgets", title: "Widgets", snippet: "Whole text of the page." }]);
   assert.deepEqual(fees.map((fee) => fee.usd), [0.004], "$0.004 an instant search, its text in that price");
@@ -58,7 +58,7 @@ test("Exa's settings shape the request and its fee: type, text or highlights and
 
 test("highlights with snippetChars set: Exa is asked for that many characters of them", async (t) => {
   const { exa, w } = await exaWeb(t, () => exaResults(EXA_HITS), { settings: { snippetChars: 800 } });
-  await w.search("widgets");
+  await w.search({ objective: "widgets" });
   assert.deepEqual(exa.got[0].body.contents, { highlights: { maxCharacters: 800 } });
 });
 
@@ -70,7 +70,7 @@ test("a setting given as undefined keeps its default, for a search and a fetch: 
   const plain = await exaWeb(t, answer);
   const given = await exaWeb(t, answer, { settings: unset });
   for (const { w } of [plain, given]) {
-    await w.search("widgets");
+    await w.search({ objective: "widgets" });
     await w.fetch(PUBLIC);
   }
   assert.deepEqual(given.exa.got.map((one) => [one.path, one.body]), plain.exa.got.map((one) => [one.path, one.body]));
@@ -85,26 +85,26 @@ test("settings Exa does not take are refused when the Web is made, never sent", 
 
 test("Exa's limits, read by status: a 429 holds it for its Retry-After, a 402 (credit spent) turns it off for the run, unasked", async (t) => {
   const { exa, w, clock } = await exaWeb(t, (_path, _body, n) => (n === 1 ? refused(429, { error: "rate limit", tag: "RATE_LIMIT" }, { "retry-after": "30" }) : n === 2 ? refused(402, { error: "out of credits", tag: "NO_MORE_CREDITS" }) : exaResults(EXA_HITS)));
-  const first = await w.search("widgets");
+  const first = await w.search({ objective: "widgets" });
   assert.deepEqual(first.receipt.tries.map((one) => [one.provider, one.outcome, one.limit]), [["exa", "error", { kind: "rate", retryAfter: "30" }]]);
   clock.now += 10_000;
-  const held = await w.search("gadgets");
+  const held = await w.search({ objective: "gadgets" });
   assert.deepEqual(held.receipt.tries.map((one) => [one.provider, one.outcome]), [["exa", "held"]]);
   assert.equal(exa.got.length, 1, "unasked within the wait");
   clock.now += 21_000;
-  const spent = await w.search("gadgets");
+  const spent = await w.search({ objective: "gadgets" });
   assert.deepEqual(spent.receipt.tries.map((one) => [one.provider, one.outcome, one.limit]), [["exa", "error", { kind: "quota" }]]);
   clock.now += 3_600_000;
-  const off = await w.search("sprockets");
+  const off = await w.search({ objective: "sprockets" });
   assert.deepEqual(off.answer, { error: SEARCH_UNAVAILABLE });
   assert.equal(exa.got.length, 2, "off for the run");
 });
 
 test("a 401 says the run's key is refused, and Exa is not asked again by either tool", async (t) => {
   const { exa, w, logs } = await exaWeb(t, () => refused(401, { error: "Invalid API key", tag: "INVALID_API_KEY" }), { order: { search: ["exa"], fetch: ["exa", "direct"] } });
-  const first = await w.search("widgets");
+  const first = await w.search({ objective: "widgets" });
   assert.match(first.answer.error, /Exa refused this run's key \(401\)/);
-  const again = await w.search("gadgets");
+  const again = await w.search({ objective: "gadgets" });
   assert.match(again.answer.error, /Exa refused this run's key/);
   const page = await w.fetch(PUBLIC);
   assert.deepEqual([page.answer.via, page.receipt.tries.map((one) => [one.provider, one.outcome, one.failure?.code])], ["direct", [["exa", "error", "KEY_REFUSED"], ["direct", "ok", undefined]]], "Exa's turn, unsent, says why");
@@ -114,7 +114,7 @@ test("a 401 says the run's key is refused, and Exa is not asked again by either 
 
 test("no Exa key: the search says so, unsent; the fetch's turn says so, unsent", async (t) => {
   const { exa, w } = await exaWeb(t, () => exaResults(EXA_HITS), { key: null, order: { search: ["exa"], fetch: ["exa", "direct"] } });
-  const { answer } = await w.search("widgets");
+  const { answer } = await w.search({ objective: "widgets" });
   assert.match(answer.error, /no Exa key \(EXA_API_KEY\)/);
   const page = await w.fetch(PUBLIC);
   assert.deepEqual(page.receipt.tries.map((one) => [one.provider, one.outcome]), [["exa", "error"], ["direct", "ok"]]);
@@ -132,7 +132,7 @@ test("a fetch is one paid request to Exa's /contents: the page's text to the mos
   assert.deepEqual([first.answer.ok, first.answer.via, first.answer.title, first.answer.text, first.answer.links], [true, "exa", "Read by Exa", text, []], "the link its text writes is not listed again");
   assert.deepEqual([first.receipt.provider, first.receipt.tries.map((one) => [one.provider, one.outcome]), first.receipt.cost.usd], ["exa", [["exa", "ok"]], 0.001]);
   assert.deepEqual(fees.map((fee) => [fee.name, fee.usd]), [["Exa's contents", 0.001]]);
-  const again = await w.fetch(PUBLIC, { offset: 10 });
+  const again = await w.fetch(PUBLIC, { part: { offset: 10 } });
   assert.equal(again.receipt.cache, "hit");
   assert.equal(exa.got.length, 1, "the page is read once a run");
 });
@@ -184,7 +184,7 @@ test("Exa's page url whose password runs past where a url is cut: the page web_f
 
 test("Exa's answer of something other than its results is a failed turn, never thrown", async (t) => {
   const { w } = await exaWeb(t, () => ok({ unexpected: true }));
-  const { answer, receipt } = await w.search("widgets");
+  const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.match(answer.error, /Exa's search answered no results/);
   assert.deepEqual(receipt.tries.map((one) => one.outcome), ["error"]);
 });
@@ -244,7 +244,7 @@ test("Exa's answer whose body breaks after its 200 headers is a failed turn type
     const w = brokenWeb(brokenSend(200, breaks).send);
     const page = await w.fetch(PUBLIC);
     assert.deepEqual([page.answer.ok, page.answer.via, turns(page.receipt)], [true, "direct", [["exa", "error", "infra", code], ["direct", "ok", undefined, undefined]]], `fetch, ${how}`);
-    const found = await w.search("widgets");
+    const found = await w.search({ objective: "widgets" });
     assert.deepEqual([found.answer.provider, turns(found.receipt)], ["firecrawl", [["exa", "error", "infra", code], ["firecrawl", "ok", undefined, undefined]]], `search, ${how}`);
   }
 });
@@ -254,10 +254,10 @@ test("Exa's 402 or 429 whose body breaks after its headers is still read by its 
     const quota = brokenWeb(brokenSend(402, breaks).send);
     const page = await quota.fetch(PUBLIC);
     assert.deepEqual(turns(page.receipt), [["exa", "error", "quota", "HTTP_402"], ["direct", "ok", undefined, undefined]], `402, ${code}`);
-    const found = await quota.search("widgets");
+    const found = await quota.search({ objective: "widgets" });
     assert.deepEqual(turns(found.receipt), [["exa", "held", "quota", "HELD"], ["firecrawl", "ok", undefined, undefined]], `402 holds search too, ${code}`);
     const rate = brokenWeb(brokenSend(429, breaks).send);
-    const limited = await rate.search("widgets");
+    const limited = await rate.search({ objective: "widgets" });
     assert.deepEqual(turns(limited.receipt), [["exa", "error", "rate", "HTTP_429"], ["firecrawl", "ok", undefined, undefined]], `429, ${code}`);
   }
 });
@@ -267,7 +267,7 @@ test("a search stopped while Exa's body is read: the call answers, its Exa turn 
   const w = brokenWeb(exa.send);
   const call = new AbortController();
   exa.waiting = () => call.abort();
-  const found = await w.search("widgets", { signal: call.signal });
+  const found = await w.search({ objective: "widgets" }, { signal: call.signal });
   assert.ok("error" in found.answer, "no results from a stopped search");
   assert.deepEqual(turns(found.receipt), [["exa", "error", "infra", "STOPPED"]], "Firecrawl is not started on a spent deadline");
   assert.equal(exa.asked, 1);
@@ -279,7 +279,7 @@ test("a fetch turn Exa is not asked, its key refused earlier or the URL refused 
   assert.deepEqual(turns(first.receipt), [["exa", "error", "refused", "INVALID_API_KEY"], ["direct", "ok", undefined, undefined]]);
   const second = await w.fetch(NOTES);
   assert.deepEqual(turns(second.receipt), [["exa", "error", "refused", "KEY_REFUSED"], ["direct", "ok", undefined, undefined]], "refused earlier: a turn, unsent");
-  const found = await w.search("widgets");
+  const found = await w.search({ objective: "widgets" });
   assert.deepEqual(turns(found.receipt), [["exa", "error", "refused", "KEY_REFUSED"]], "search's turn, for the same refusal");
   assert.equal(exa.got.length, 1);
   const { w: fresh } = await exaWeb(t, (_path, body) => exaPage(body.urls[0], "never"), { order: { search: [], fetch: ["exa", "direct"] } });
@@ -290,12 +290,12 @@ test("a fetch turn Exa is not asked, its key refused earlier or the URL refused 
 test("Exa's 402 or 429 whose body breaks keeps what its status said: the 402 a quota of the whole key, the 429 its Retry-After, and the next search held by it", async () => {
   for (const [code, breaks] of Object.entries(BROKEN)) {
     const quota = brokenWeb(brokenSend(402, breaks).send);
-    const spent = await quota.search("widgets");
+    const spent = await quota.search({ objective: "widgets" });
     assert.deepEqual([turns(spent.receipt)[0], spent.receipt.tries[0].limit, spent.receipt.tries[0].failure.covers], [["exa", "error", "quota", "HTTP_402"], { kind: "quota" }, "key"], `402, ${code}`);
     const rate = brokenWeb(brokenSend(429, breaks, { "retry-after": "30" }).send);
-    const limited = await rate.search("widgets");
+    const limited = await rate.search({ objective: "widgets" });
     assert.deepEqual([turns(limited.receipt)[0], limited.receipt.tries[0].limit], [["exa", "error", "rate", "HTTP_429"], { kind: "rate", retryAfter: "30" }], `429, ${code}`);
-    const next = await rate.search("gadgets");
+    const next = await rate.search({ objective: "gadgets" });
     assert.deepEqual(turns(next.receipt), [["exa", "held", "rate", "HELD"], ["firecrawl", "ok", undefined, undefined]], `held for its Retry-After, ${code}`);
   }
 });
@@ -320,7 +320,7 @@ test("a search the run stops with a reason of its own (an Error, not an AbortErr
     const w = brokenWeb(exa.send);
     const call = new AbortController();
     exa.waiting = () => call.abort(new Error("the run was stopped"));
-    const found = await w.search("widgets", { signal: call.signal });
+    const found = await w.search({ objective: "widgets" }, { signal: call.signal });
     assert.deepEqual(turns(found.receipt), [["exa", "error", "infra", "STOPPED"]], label);
     assert.equal(exa.asked, 1);
   }

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 import { network } from "./fixtures/fake-network.mjs";
 
@@ -41,7 +41,7 @@ test("a read the admission refuses sends nothing to a provider or the host and a
   assert.deepEqual(reached(), { firecrawl: 1, dialled: 0 });
 
   refuse = true;
-  const part = await w.fetch(PUBLIC, { offset: 10 });
+  const part = await w.fetch(PUBLIC, { part: { offset: 10 } });
   assert.equal(part.answer.ok, true, "a part of a page the run holds still reads");
   assert.equal(part.receipt.cache, "hit");
   assert.deepEqual(asked, ["public.example"], "never asked about a part the run holds");

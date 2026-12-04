@@ -14,7 +14,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 after(closeOpenSessions);

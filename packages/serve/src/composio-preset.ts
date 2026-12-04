@@ -14,6 +14,7 @@ import { ApiError, invalid, type InputIssue } from "./errors.js";
 import { priceValid } from "./mcp-probe.js";
 import { MCP_SERVER_NAME } from "./tool-names.js";
 import { isObject, type Json, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** Another Composio than the real one, and its fetch: a test's fake (the same seam as `archilControl`). `listDeadline`:
  *  the signal that ends the toolkit listing (composioToolkits), a test's own; else LIST_MS from its start. */
@@ -21,7 +22,7 @@ export type ComposioControl = { readonly baseUrl?: string; readonly fetch?: type
 
 const BASE = COMPOSIO_ORIGIN;
 /** The fields a Composio save takes (composioSave): no `url`, no `headers`. */
-const SAVE_FIELDS = ["api_key", "api_key_env", "toolkit", "tools", "user_id", "auth_config_id", "price_usd"] as const;
+const SAVE_FIELDS = BODY_FIELDS.saveComposioServer;
 /** The one Composio user a server's actions run as, unless the owner names another. */
 export const COMPOSIO_USER = "agentrun";
 /** The namespace an API token's Composio users are kept in at Composio: its save names `ops`, Composio knows
@@ -245,7 +246,7 @@ const MAX_TOOLKIT_PAGES = 20;
  *  name. Stores nothing. */
 export async function composioToolkits(body: unknown, control: ComposioControl, signal?: AbortSignal): Promise<{ toolkits: ComposioToolkit[] }> {
   if (!isObject(body)) throw invalid([issue("body", "invalid", "The body is {api_key} or {api_key_env}.")]);
-  const issues = unknownFields(body, ["api_key", "api_key_env"]);
+  const issues = unknownFields(body, BODY_FIELDS.listComposioToolkits);
   const { key } = keyOf(body, issues);
   if (issues.length) throw invalid(issues);
   const within = control.listDeadline?.() ?? AbortSignal.timeout(LIST_MS);

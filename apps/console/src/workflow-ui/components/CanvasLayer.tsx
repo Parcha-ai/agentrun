@@ -4,6 +4,7 @@ import { type CSSProperties, Fragment, useEffect, useLayoutEffect, useMemo, useR
 import { Button } from "../ui/button";
 import { branchAdder, type InsertPoint, insertPoints, movesTo, nodeActions, nodeAt, type NodeAction, tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
+import { MARGIN, placement, viewOf } from "../lib/placement";
 import { freshBranch } from "../lib/palette";
 import type { GraphLayout } from "../lib/wfGraph";
 import { NodePalette, panelClass, panelKeys, type Run } from "./NodePalette";
@@ -18,24 +19,8 @@ export type IssueMarks = Record<string, { severity: "error" | "warning"; message
 const nameOf = (n: GraphNode | undefined, path: string) => (n ? n.label ?? n.kind : path);
 /** Half an insert point's side, in pixels; the points sit this far (in the drawing's units) off a node's box. */
 const HALF = 10, ABOVE = 16, BELOW = 14;
-/** The least room, in pixels, a panel keeps between itself and the edge of the view. */
-const MARGIN = 8;
 const GROUPS: NodeAction["group"][] = ["edit", "move", "wrap", "unwrap", "branch", "delete"];
 type Open = { palette: InsertPoint } | { menu: string } | { branch: string } | null;
-
-/** The part of the view an element inside `el` shows in: the window, cut by each ancestor that clips or scrolls. What
- *  is past a scrolling ancestor's bottom is reached by scrolling it; what is over its top is not. */
-function viewOf(el: Element): { top: number; bottom: number } {
-  let top = 0, bottom = window.innerHeight;
-  for (let p = el.parentElement; p; p = p.parentElement) {
-    const overflow = getComputedStyle(p).overflowY;
-    if (!overflow || overflow === "visible") continue;
-    const r = p.getBoundingClientRect();
-    top = Math.max(top, r.top);
-    bottom = Math.min(bottom, r.bottom);
-  }
-  return { top, bottom };
-}
 
 /** The editing controls drawn over the workflow's graph: a button on each node's card that selects it and drags it, the
  *  insert points between and around the nodes, the selected node's menu, the palette an insert point opens, and a mark
@@ -103,19 +88,15 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onE
   // the panel starts when it opens downward.
   const paletteAt = open && "palette" in open ? spot(open.palette) : null;
   const anchor = paletteAt ? { left: paletteAt.x + HALF + 4, top: paletteAt.y - HALF, below: 0 } : menuAt ? { ...menuAt, below: 32 } : null;
-  // A panel opens downward when the view has the room for it there, else upward when it has the room above; with room
-  // for neither, downward, raised as far as the view's top lets it, as what is over the view's top cannot be scrolled
-  // to. A panel sits beside what opened it, so raising it hides no insert point.
+  // A panel opens where the view has the room for it (lib/placement.ts). It sits beside what opened it, so raising it
+  // hides no insert point.
   const [place, setPlace] = useState({ up: false, raise: 0 });
   useLayoutEffect(() => {
     const panel = layer.current?.querySelector(":is([role=dialog], [role=menu])[data-canvas-panel]");
     if (!panel || !anchor || !layer.current) return;
     const height = panel.getBoundingClientRect().height + MARGIN;
     const top = layer.current.getBoundingClientRect().top + anchor.top;
-    const view = viewOf(layer.current);
-    const below = view.bottom - (top + anchor.below), above = top - view.top;
-    const next = height <= below ? { up: false, raise: 0 } : height <= above ? { up: true, raise: 0 }
-      : { up: false, raise: Math.max(0, Math.min(height - below, top + anchor.below - view.top)) };
+    const next = placement(height, top, anchor.below, viewOf(layer.current));
     setPlace((was) => (was.up === next.up && was.raise === next.raise ? was : next));
   }, [open, anchor?.top, anchor?.below, layout, scale]); // eslint-disable-line react-hooks/exhaustive-deps
   const panelAt = ({ left, top, below }: { left: number; top: number; below: number }) =>

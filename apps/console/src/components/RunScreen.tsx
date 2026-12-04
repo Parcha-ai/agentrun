@@ -176,7 +176,8 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
    *  finished one is exported through the run files route (`fileUrl`, a path's URL there) with ?download=1. A run that
    *  can no longer open its computer plays a finished one where its live screen was (the same URL, inline). */
   recordings?: readonly RunRecording[];
-  fileUrl?: (path: string) => string;
+  /** None for a path the host refuses to address (a "." or ".." segment): that recording has no Export and no player. */
+  fileUrl?: (path: string) => string | undefined;
   /** The run's timeline: the live screen has the run's steps so far beside it (RunLiveSteps), and the recording a
    *  finished run plays has its own, each a jump to its time on the video (RunVideoSteps), where the timeline says when
    *  the recording began. */
@@ -217,7 +218,9 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
   useEffect(() => { if (!showing) setFull(false); }, [showing]);
   // A run that can no longer open its computer plays its recording where the live screen was: a finished file, through
   // the run files route inline (Export's URL without ?download=1), muted; with several, the one picked in the header.
-  const done = recordings.filter((r) => r.finished);
+  // Each finished one with its URL there; one the host gives no URL for (a "." or ".." segment) is neither played nor
+  // exported, and the rest are.
+  const done = fileUrl ? recordings.flatMap((r) => { const url = r.finished ? fileUrl(r.path) : undefined; return url === undefined ? [] : [{ ...r, url }]; }) : [];
   const [picked, setPicked] = useState(0);
   const reel = !opens && !live && screen?.state !== "signed_out" && fileUrl ? done[Math.min(picked, done.length - 1)] : undefined;
   const player = useRef<HTMLVideoElement | null>(null);
@@ -323,8 +326,8 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
           <Segmented size="sm" label="Recording to play" name={`recording-${runId}`} value={String(done.indexOf(reel))} onChange={(i) => setPicked(Number(i))}
             options={done.map((r, i) => ({ value: String(i), label: String(i + 1), title: r.path }))} />
         )}
-        {fileUrl && recordings.filter((r) => r.finished).map((r, i, done) => (
-          <a key={r.path} href={`${fileUrl(r.path)}?download=1`} download className={buttonVariants({ variant: "ghost", size: "sm" })} aria-label={`Export ${r.path} (${bytes(r.bytes)})`}>
+        {done.map((r, i) => (
+          <a key={r.path} href={`${r.url}?download=1`} download className={buttonVariants({ variant: "ghost", size: "sm" })} aria-label={`Export ${r.path} (${bytes(r.bytes)})`}>
             <Download aria-hidden /> Export{done.length > 1 ? ` ${i + 1}` : ""}
           </a>
         ))}
@@ -353,11 +356,11 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
           </div>
           {watched && <RunLiveSteps rows={rows} working={working} />}
           </div>
-        : reel && fileUrl
+        : reel
           // One box whether or not the steps are known yet: the timeline's pages arrive after the player is drawn, and the
           // player stays the same element (its place in the video kept) when its steps come.
           ? <div className={told.length ? SCREEN_WITH_STEPS : undefined}>
-              <video ref={playerRef} src={fileUrl(reel.path)} controls muted playsInline preload="metadata" aria-label={`The run's recording, ${reel.path}`} className={screenBox} style={screenHeight} />
+              <video ref={playerRef} src={reel.url} controls muted playsInline preload="metadata" aria-label={`The run's recording, ${reel.path}`} className={screenBox} style={screenHeight} />
               {told.length > 0 && <RunVideoSteps key={reel.path} video={video} steps={told} onOpenCall={onOpenCall} />}
             </div>
           : <p className="px-4 py-12 text-center font-mono text-body text-muted-foreground">{words(kind, screen, machine, opens, followUp, waitsFor, keptUntil)}</p>}
