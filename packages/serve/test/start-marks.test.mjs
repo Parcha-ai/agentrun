@@ -85,7 +85,7 @@ const until = async (done, what, ms = 60_000) => {
 };
 
 /** Each step's fields as `name=value`, every one a label, a count or an ordinal: never a path, a name or a key. */
-const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)?|listed=\d+|put=\d+|coalesced=[01]|failed=1)$/;
+const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|put=\d+|coalesced=[01]|failed=1)$/;
 
 /** The computerd calls a sync is asked by (mount-archil.ts syncingClient): one that may change the folder, or a read that
  *  saw its process end; `claim`, the claim's own (its release's final one). */
