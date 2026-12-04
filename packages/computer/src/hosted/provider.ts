@@ -876,7 +876,7 @@ export class HostedProvider implements ComputerProvider {
 		const launched = await this.#launch(spec, name, signal, mark);
 		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched, mark) : launched;
 		const { ref, made } = launched.value;
-		if (unique) return this.#createUnique(spec, name, ref, made, signal, mark);
+		if (this.#beside(spec)) return this.#createBeside(spec, name, ref, made, signal, mark);
 		// From here the machine exists: every step takes the caller's signal, and a failure or an abort deletes it.
 		// Another provider instance's create of this request may have made one too (#converge): the oldest is kept. This
 		// first look may narrow by this spec's run and epoch (nameAsk: Render's one page by the whole name, not every page of
@@ -913,25 +913,53 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #createOnce from the vendor's answer on a host whose names are unique: no second machine of the request can be made
-	 * there, so the convergence reads (#converge, as on any host) run beside the start instead of before and after it.
-	 * The first from the vendor's answer, the last from the bridge's hello sent (#bridged; else once the start ends);
-	 * create answers once both have. Where either keeps another, older machine of the request, this one is deleted and
-	 * that one answered (#again), whatever the start came to.
+	 * Whether a create of spec reads the request's name beside its start (#createBeside) rather than before and after it:
+	 * on a host whose names are unique; and on any other that is not dialed (a dial machine's token and socket go by the
+	 * name, #converge) and does not look a name up whole (facts.labels.named: the first read narrows by the run and epoch,
+	 * nameAsk, and so does the listing's check after the answer), for a computer with no Archil mount (its folder is
+	 * mounted before init, never beside a delete of its machine).
 	 */
-	async #createUnique(spec: ComputerSpec, name: string, ref: ComputerRef, made: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+	#beside(spec: ComputerSpec): boolean {
+		if (this.host.facts.uniqueNames === true) return true;
+		return !this.#dialing && this.host.facts.labels?.named !== true && spec.mount?.kind !== "archil";
+	}
+
+	/**
+	 * #createOnce from the vendor's answer where the convergence reads (#converge, as on any host) run beside the start
+	 * instead of before and after it (#beside). The first from the vendor's answer, the last from the bridge's hello sent
+	 * (#bridged; else once the start ends); create answers once both have. Where either keeps another, older machine of
+	 * the request (that read deleted this one), the start is cut short, this one is deleted and that one answered
+	 * (#again), whatever the start came to. A start that failed where neither kept another reads the name once more, as
+	 * the serial path does (#createOnce), on a host whose names are not unique: an older instance's delete of this machine
+	 * may have failed the start after the last read began.
+	 *
+	 * Against the serial path, each read is at the same moment or earlier, but for one: a machine of another instance
+	 * first listed between the bridge's hello and the end of the reads from inside is settled by the listing's check from
+	 * the answer on (#checkListed), not before it, so the newer may be answered and then deleted (#lost). The two
+	 * machines run together less than one listing longer than on the serial path.
+	 */
+	async #createBeside(spec: ComputerSpec, name: string, ref: ComputerRef, made: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+		const unique = this.host.facts.uniqueNames === true;
 		const began = performance.now();
-		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec)).then((read) => (marked(mark, "converge", began), read));
+		// The start's own signal: the caller's, and cut once a read keeps another machine.
+		const cut = new AbortController();
+		const within = signal === undefined ? cut.signal : AbortSignal.any([signal, cut.signal]);
+		const another = (read: Result<Machine | undefined>): read is { ok: true; value: Machine } => read.ok && read.value !== undefined && read.value.id !== ref.id;
+		const cutOn = (read: Result<Machine | undefined>) => {
+			if (another(read)) cut.abort();
+			return read;
+		};
+		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec)).then((read) => (marked(mark, "converge", began), cutOn(read)));
 		let last: Promise<Result<Machine | undefined>> | undefined;
 		const startLast = (): Promise<Result<Machine | undefined>> => {
 			const at = performance.now();
-			last ??= this.#converge(name, ref.id, signal).then((read) => (marked(mark, "converge.last", at), read));
+			last ??= this.#converge(name, ref.id, signal).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
 			return last;
 		};
-		this.#bridged.set(ref.id, () => void startLast());
+		if (unique) this.#bridged.set(ref.id, () => void startLast());
 		let prepared: Result<string[]>;
 		try {
-			prepared = await this.#prepare(spec, ref, made, signal, mark);
+			prepared = await this.#prepare(spec, ref, made, within, mark);
 		} finally {
 			this.#bridged.delete(ref.id);
 		}
@@ -943,12 +971,21 @@ export class HostedProvider implements ComputerProvider {
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
 		// Another instance's machine of this request, older: this one goes (the convergence may have deleted it already).
 		for (const read of [looked, settled]) {
-			if (read.ok && read.value !== undefined && read.value.id !== ref.id) {
+			if (another(read)) {
 				await this.#kill(ref.id);
 				return this.#again(spec, name, read.value, signal);
 			}
 		}
-		if (!prepared.ok) return this.#abandon(ref, prepared.error, signal);
+		if (!prepared.ok) {
+			if (!unique) {
+				const kept = await this.#converge(name, ref.id, signal);
+				if (another(kept)) {
+					await this.#kill(ref.id);
+					return this.#again(spec, name, kept.value, signal);
+				}
+			}
+			return this.#abandon(ref, prepared.error, signal);
+		}
 		if (!settled.ok) return this.#abandon(ref, settled.error, signal, true);
 		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
 	}
