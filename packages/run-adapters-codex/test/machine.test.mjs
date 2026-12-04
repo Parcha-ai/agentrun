@@ -476,6 +476,46 @@ test("processes that find the same stale lease at once never hold the directory 
   for (let i = 0; i < lines.length; i += 2) assert.equal(lines[i + 1], lines[i].replace('in', 'out'), `two machines held the directory at once:\n${lines.join('\n')}`);
 });
 
+test("a lease file the harness cannot have made is refused at once, the process not held: a FIFO, a link, a number past the safe range", async () => {
+  // Each acquire runs in a child: one that blocks or loops without yielding holds its whole process, and the bound ends it.
+  const attempt = async (dir) => {
+    const script = `
+      const { localMachine } = await import(${JSON.stringify(new URL('../dist/host/machine.js', import.meta.url).href)});
+      const { CODEX_ROUTES, gatewayHandler } = await import(${JSON.stringify(new URL('../dist/host/process.js', import.meta.url).href)});
+      const route = { routes: CODEX_ROUTES, models: { model: 'luna-test' }, credential: () => 'k', target: 'https://provider.invalid' };
+      const acquire = localMachine({ dir: ${JSON.stringify(dir)}, proxy: { hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, tools: [] }, leaseWaitMs: 0 });
+      try {
+        const machine = await acquire({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+        await machine.close();
+        process.stdout.write('acquired');
+      } catch (err) {
+        process.stdout.write('refused: ' + err.message);
+      }
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15_000);
+    const code = await exited;
+    clearTimeout(timer);
+    return code === 0 ? out : `held, killed after 15 s (${code ?? 'signal'})`;
+  };
+  const fifo = scratch();
+  execFileSync('mkfifo', [join(fifo, '.lease-1')]);
+  const link = scratch();
+  execFileSync('mkfifo', [join(link, 'pipe')]);
+  symlinkSync(join(link, 'pipe'), join(link, '.lease-1'));
+  const huge = scratch();
+  writeFileSync(join(huge, '.lease-9007199254740992'), '');
+  const results = await Promise.all([fifo, link, huge].map(attempt));
+  assert.match(results[0], /^refused: .*\.lease-1 in the session directory .* is not a lease file this harness made \(it is not a regular file\)/);
+  assert.match(results[1], /^refused: .*\.lease-1 in the session directory .* is not a lease file this harness made \(it is a link\)/);
+  assert.match(results[2], /^refused: .*\.lease-9007199254740992 in the session directory .* is not a lease file this harness made \(its number is past the last one a lease takes\)/);
+  // Nothing was taken: no lease file of this harness's was made beside them.
+  assert.deepEqual([fifo, link, huge].map((dir) => readdirSync(dir).filter((name) => name.startsWith('.lease')).sort()), [['.lease-1'], ['.lease-1'], ['.lease-9007199254740992']]);
+});
+
 test("a machine whose acquire fails after it took the lease lets the directory go: the next one is given it at once", async () => {
   const dir = scratch();
   const acquire = localMachine({ dir, proxy: { hooks, tools: [] }, leaseWaitMs: 0 });
