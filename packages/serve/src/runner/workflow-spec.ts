@@ -926,8 +926,9 @@ function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Cl
 /** The environment a call node's effect runs with: the runner's run environment (never this process's whole one), with
  *  the run's tool plane (which provider each web tool resolves to), as a non-hand tool's ToolHost.env carries it. */
 function callEnvOf(env: NodeJS.ProcessEnv, claimed: Claimed): NodeJS.ProcessEnv {
-  // The server's documents folder named to the tools that read one (pdf_pages), as it is never the run's work folder.
-  const documents = claimed.documents === undefined ? {} : { [DOCUMENTS_ENV]: claimed.documents };
+  // The server's documents folder named to the tools that read one (pdf_pages), when it is not the run's work folder. A run
+  // that works in it (one begun before, or on Archil) gets the call env it began with, so its pages keep their names.
+  const documents = claimed.documents === undefined || claimed.workRoot === claimed.documents ? {} : { [DOCUMENTS_ENV]: claimed.documents };
   return claimed.plane === undefined ? { ...env, ...documents } : { ...env, ...documents, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
 }
 
