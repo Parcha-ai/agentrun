@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
 
+const { RUNNER_LEASE_MS, RUNNER_POLL_MS } = await import("../dist/runner/runner.js");
+
 /** A fake's key: a stand-in it never checks, held in a name so no key literal sits beside a key variable. */
 const STAND_IN = "faux-test-placeholder";
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
@@ -98,10 +100,11 @@ async function pauseMidMap(api, id, hold) {
   return graph;
 }
 
-/** On the next server: the run reads paused and stands still, then resumed it completes. Its counts, with the faux's. */
-async function readsPausedThenResumes(api, id, asked) {
+/** On the next server: the run reads paused and stands still until `standUntil` (ms since the epoch), at least 1.5 s,
+ *  then resumed it completes. Its counts, with the faux's. */
+async function readsPausedThenResumes(api, id, asked, standUntil = 0) {
   assert.equal((await api("GET", `/runs/${id}`)).body.status, "paused", "the run still reads paused after the restart");
-  await sleep(1500);
+  await sleep(Math.max(1500, standUntil - Date.now()));
   const standing = await graphOf(api, id);
   assert.deepEqual([standing.run.status, counts(standing).effects, counts(standing).decisions, await asked()], ["paused", 2, 2, 2], "nothing of it runs while it is paused");
   assert.equal((await api("POST", `/runs/${id}/resume`)).status, 200);
@@ -181,10 +184,13 @@ test("a workflow run paused mid-map whose server is killed: a new server on its 
   const id = (await first.api("POST", "/agents/judged/runs", { input: INPUT })).body.run_id;
   const parked = await pauseMidMap(first.api, id, hold);
   assert.deepEqual([counts(parked).effects, counts(parked).decisions, await asked()], [2, 2, 2]);
-  // Killed where it stands: no stop, no drain, nothing closed.
+  // Killed where it stands: no stop, no drain, nothing closed. Its claim on the run may outlive the saved pause (a kill
+  // between the two writes): the run stands until that claim has lapsed and the new runner has polled once more, so a
+  // paused run it would wrongly take up once free is seen running.
   await first.kill();
+  const lapsed = Date.now() + RUNNER_LEASE_MS + RUNNER_POLL_MS + 1000;
   const next = await cli(t, { data, docs, env });
-  const resumed = await readsPausedThenResumes(next.api, id, asked);
+  const resumed = await readsPausedThenResumes(next.api, id, asked, lapsed);
   const never = await control(next.api, asked);
   assert.deepEqual(resumed, { effects: never.effects, decisions: never.decisions, cost_usd: never.cost_usd }, "the paused run's calls, decisions and cost are a never-paused run's");
 });
