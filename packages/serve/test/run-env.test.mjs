@@ -14,11 +14,12 @@ import { SECOND_LOGS_ENDPOINT } from "../dist/otel/logs-on.js";
 
 const RUNNER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
 
-// In the child: runEnv given the environment its process started with, and what it made, said as JSON.
+// In the child: runEnv given the environment its process started with (read from its stdin), and what it made, said as
+// JSON.
 const CHILD = `
 const { runEnv } = await import(${JSON.stringify(new URL("../dist/runner/run-env.js", import.meta.url).href)});
-const given = JSON.parse(process.argv[1]);
-const names = JSON.parse(process.argv[2]);
+const { readFileSync } = await import("node:fs");
+const { given, names } = JSON.parse(readFileSync(0, "utf8"));
 const env = runEnv(given);
 process.stdout.write(JSON.stringify({
   read: Object.fromEntries(names.map((name) => [name, env[name] ?? null])),
@@ -33,7 +34,7 @@ test("a run's environment holds none of the runner's own secrets, by any way a r
   assert.equal(LAUNCH_HOOK_SECRET_ENV, "AGENTRUN_LAUNCH_HOOK_SECRET");
   const given = { PATH: process.env.PATH ?? "/usr/bin", OPENAI_API_KEY: `not-a-secret-${"k"}` };
   for (const name of RUNNER_ONLY) given[name] = `runner-only-${name}-0123456789`;
-  const out = spawnSync(process.execPath, ["--input-type=module", "-e", CHILD, JSON.stringify(given), JSON.stringify(RUNNER_ONLY)], { env: given, encoding: "utf8" });
+  const out = spawnSync(process.execPath, ["--input-type=module", "-e", CHILD], { env: given, input: JSON.stringify({ given, names: RUNNER_ONLY }), encoding: "utf8" });
   assert.equal(out.status, 0, out.stderr);
   const seen = JSON.parse(out.stdout);
   for (const name of RUNNER_ONLY) assert.equal(seen.read[name], null, `${name} read by name`);
