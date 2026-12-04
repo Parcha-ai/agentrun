@@ -79,11 +79,12 @@ test('branch names are own properties, and escaped child paths survive recovery'
   for (const action of ['toString', '__proto__', 'constructor']) {
     await assert.rejects(runWorkflow(flow(node), { policy: { action } }, { runEffect: async () => { throw new Error('must not run'); } }), e => e.reason === 'route_unknown', action);
   }
-  // A branch so named (JSON gives "__proto__" as an own key) is refused before anything runs: no branch, label, as or
-  // failedAs is a prototype's name.
+  // A branch so named (JSON gives "__proto__" as an own key) is a reserved name: a save's check refuses it, saying to
+  // rename it. A document stored before that still runs, and its own "__proto__" branch is the one taken.
   const proto = { ...route, branches: JSON.parse('{"__proto__":{"body":{}},"plain":{"body":{}}}') };
   for (const name of Object.keys(proto.branches)) proto.branches[name].body = effect(name === '__proto__' ? 'own' : name);
-  await assert.rejects(runWorkflow(flow(proto), { policy: { action: '__proto__' } }, { runEffect: async () => { throw new Error('must not run'); } }), /branch "__proto__" is a name an object's prototype has/);
+  assert.match(validateWorkflow(flow(proto)).errors.join('\n'), /branch "__proto__" is a reserved name, one an object's prototype has; rename it/);
+  assert.equal((await runWorkflow(flow(proto), { policy: { action: '__proto__' } }, { runEffect: async p => ({ called: p.node.tool }) })).output.called, 'own');
 });
 
 test('a route by value needs no judge; policy, capability checks, writes and inspection still see every branch', async () => {

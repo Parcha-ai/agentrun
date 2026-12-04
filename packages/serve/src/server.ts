@@ -4996,7 +4996,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A workflow run's input against its workflow's input schema, as the DSL checks it before the first node. */
   function workflowInputIssues(validateWorkflow: typeof import("@parcha/agentrun-dsl").validateWorkflow, revision: Revision, input: Json): InputIssue[] {
     if (revision.kind !== "workflow") return [];
-    const checked = validateWorkflow(revision.body.workflow, { executeCode: false, input });
+    // The revision is stored: a reserved name its save would now refuse is no reason to refuse its run.
+    const checked = validateWorkflow(revision.body.workflow, { executeCode: false, input, reservedNames: "warn" });
     if (checked.ok) return [];
     return checked.issues.map((i) => {
       // An input problem has no path of its own; its message names the schema's path and why (the DSL's schemaProblems

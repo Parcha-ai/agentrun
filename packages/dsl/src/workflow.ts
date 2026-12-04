@@ -727,6 +727,10 @@ export type ValidationCode =
  *  supplied to validation. It never names a key that is missing. */
 export type ValidationIssue = { path: string; code: ValidationCode; message: string };
 
+/** A reserved name (vocabulary.ts isPrototypeName: Object.prototype's own names, and "prototype") where a document puts a
+ *  name: a node's `label`, `as` or `failedAs`, or a route's branch. `path` is the node's JSON Pointer. */
+export type ReservedName = { path: string; field: "label" | "as" | "failedAs" | "branch"; name: string };
+
 const pointerKey = (key: string): string => key.replace(/~/g, "~0").replace(/\//g, "~1");
 
 /** The names `retry.on` accepts: a call's retry classes and the effect-failure codes. */
@@ -771,9 +775,14 @@ export type ValidateWorkflowOptions = {
   /** The host's tool names. Given, a node that names a tool outside them (a model or artifact node's `tools`, a call
    *  node's `tool`) is refused here. Absent, tool names are not checked until a node runs. */
   tools?: readonly string[];
+  /** A reserved name as a label, `as`, `failedAs` or route branch (ReservedName). "refuse" (the default, a save's check):
+   *  each is a NODE_FIELD_INVALID issue saying to rename it. "warn" (a run's check of a document already stored): none is
+   *  an issue; each is a warning, and `reserved` lists them in document order. The engine reads every name as an own key,
+   *  so a stored document that has one runs as written. */
+  reservedNames?: "refuse" | "warn";
 };
 
-export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOptions): { ok: true; warnings?: string[] } | { ok: false; errors: string[]; issues: ValidationIssue[]; warnings?: string[] } {
+export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOptions): { ok: true; warnings?: string[]; reserved?: ReservedName[] } | { ok: false; errors: string[]; issues: ValidationIssue[]; warnings?: string[]; reserved?: ReservedName[] } {
   const bounded = workflowDocumentError(workflow);
   if (bounded) return { ok: false, errors: [bounded], issues: [{ path: "", code: "DOCUMENT_INVALID", message: bounded }] };
   const shapeIssues = workflowShapeIssues(workflow);
@@ -782,6 +791,15 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   const errors: string[] = [];
   const issues: ValidationIssue[] = [];
   const fail = (code: ValidationCode, path: string, message: string): void => { errors.push(message); issues.push({ path, code, message }); };
+  // Reserved names, refused where they are, or (reservedNames "warn") kept to warn of once the walk is done.
+  const warnReserved = opts?.reservedNames === "warn";
+  const reserved: { hit: ReservedName; message: string }[] = [];
+  const reservedWords = (field: ReservedName["field"], name: string): string => `${field} "${name}" is a reserved name, one an object's prototype has; rename it`;
+  const reservedAt = (at: string, path: string, shown: string, field: ReservedName["field"], name: string): void => {
+    const message = `${path} (${shown}): ${reservedWords(field, name)}`;
+    if (warnReserved) reserved.push({ hit: { path: at, field, name }, message: `${message} on your next save` });
+    else fail("NODE_FIELD_INVALID", at, message);
+  };
   // Each node's walk path (the text its messages begin with) to its JSON Pointer. Desugaring replaces nodes in place, so
   // the pointer names the same node in the document as written.
   const pointers = new Map<string, string>();
@@ -1113,15 +1131,15 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       // Only an unaliased generative or code node writes under its label; every other label is a name, not a key.
       const labelIsKey = ((node as any).node === "agent" || (node as any).node === "decide" || (node as any).node === "extract" || (node as any).node === "code") && (node as any).as === undefined;
       if (labelIsKey && typeof (node as any).label === "string" && holdsDollar((node as any).label)) fail("STATE_KEY_RESERVED", ptrOf(path), `${path} (${(node as any).label}): label must not contain "$" — an unaliased ${(node as any).node} node writes under its label, and "$" keys are engine-owned`);
-      // No label, `as`, `failedAs` or route branch is a name an object's prototype has (vocabulary.ts isPrototypeName): a read
-      // of one that nothing wrote would find the prototype's value. The editor refuses to write one (edit.ts); a document
-      // written by hand is refused here, a label that is only a name as well as one that is the node's key.
+      // No label, `as`, `failedAs` or route branch is a reserved name (vocabulary.ts isPrototypeName), a label that is only a
+      // name as well as one that is the node's key: the editor refuses to write one (edit.ts), and so does a save. The
+      // engine reads each as an own key, so a document stored with one still runs (reservedNames "warn").
       for (const field of ["label", "as", "failedAs"] as const) {
         const name = (node as any)[field];
-        if (typeof name === "string" && isPrototypeName(name)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${(node as any).label || (node as any).node}): ${field} "${name}" is a name an object's prototype has; a read of it that nothing wrote finds the prototype's value`);
+        if (typeof name === "string" && isPrototypeName(name)) reservedAt(ptrOf(path), path, (node as any).label || (node as any).node, field, name);
       }
       if ((node as any).node === "route" && isRecord((node as any).branches)) {
-        for (const name of Object.keys((node as any).branches)) if (isPrototypeName(name)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${(node as any).label || "route"}): branch "${name}" is a name an object's prototype has; a read of it that nothing wrote finds the prototype's value`);
+        for (const name of Object.keys((node as any).branches)) if (isPrototypeName(name)) reservedAt(ptrOf(path), path, (node as any).label || "route", "branch", name);
       }
       // A generative or code node's write key must be a real state key, never blank: the interpreter writes under
       // `as || label` (`as` wins when it is any non-empty string, whitespace included), so a blank or whitespace-only
@@ -1394,8 +1412,10 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         else {
           if (containsReportNode(child.root)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a child cannot render a report or deliver an artifact; the parent owns the terminal`);
           if (typeof child.input?.schemaId !== "string" || !Object.hasOwn(child.schemas, child.input.schemaId)) fail("WORKFLOW_FIELD_INVALID", `${ptrOf(path)}/workflow`, `${path} (${label}): the child must declare input.schemaId in its own schemas`);
-          const validated = validateWorkflow(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}) });
+          const validated = validateWorkflow(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}), ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}) });
           if (!validated.ok) for (const issue of validated.issues) fail(issue.code, `${ptr}/workflow${issue.path}`, `${path} (${label}) child: ${issue.message}`);
+          // Warned (reservedNames "warn"), the child's reserved names are the parent's, at their paths in the parent.
+          for (const hit of validated.reserved ?? []) reserved.push({ hit: { ...hit, path: `${ptr}/workflow${hit.path}` }, message: `${path} (${label}) child: ${hit.path}: ${reservedWords(hit.field, hit.name)} on your next save` });
           for (const step of steps) if (step.node === "call" && Array.isArray(step.produces)) for (const file of step.produces) producedFiles.add(String(file));
         }
         if (node.input && typeof node.input === "object") checkInterpolations(node.input, label, path);
@@ -1554,8 +1574,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     }
   }
   if (!errors.length) for (const issue of workflowShapeIssues(workflow, true)) fail("SHAPE_INVALID", issue.path, issue.message);
-  const warnings = workflowWarnings(workflow);
-  return errors.length ? { ok: false, errors, issues, ...(warnings.length ? { warnings } : {}) } : { ok: true, ...(warnings.length ? { warnings } : {}) };
+  const warnings = [...workflowWarnings(workflow), ...reserved.map(({ message }) => message)];
+  const named = reserved.length ? { reserved: reserved.map(({ hit }) => hit) } : {};
+  return errors.length ? { ok: false, errors, issues, ...(warnings.length ? { warnings } : {}), ...named } : { ok: true, ...(warnings.length ? { warnings } : {}), ...named };
 }
 
 /** The value a `{path}` placeholder reads from state, in interpolation's lookup order: the path as written, else, for a
@@ -2957,10 +2978,11 @@ async function runNodeBody(node: WorkflowNode, state: Record<string, unknown>, w
             const itemState = snapshotState({ ...state, item: items[i], item_index: i });
             const out = await runNodeOnState(node.body, itemState, workflow, itemDeps);
             if (node.resultPath !== undefined) {
-              const selected = node.resultPath.split(".").reduce<unknown>((value, key) => value == null ? undefined : (value as Record<string, unknown>)[key], out);
+              // Each key read is the value's own (an array's positions and length among them), never its prototype's.
+              const selected = node.resultPath.split(".").reduce<unknown>((value, key) => value == null || !Object.hasOwn(Object(value), key) ? undefined : (value as Record<string, unknown>)[key], out);
               if (selected === undefined) throw new WorkflowStateError(`map node "${node.label}": resultPath "${node.resultPath}" is missing from item ${i}`, node.label, node.resultPath, "missing_map_result");
               results[i] = structuredClone(selected);
-            } else results[i] = (node.body as any).as ? (out as any)[(node.body as any).as] : out;
+            } else results[i] = (node.body as any).as ? (Object.hasOwn(out, (node.body as any).as) ? (out as any)[(node.body as any).as] : undefined) : out;
           } catch (error) {
             // An item failure ends its item, and a decision that went to review marks it for review; the map's stop and
             // every other failure stop the map.
@@ -3113,9 +3135,7 @@ async function runNodeBody(node: WorkflowNode, state: Record<string, unknown>, w
     case "escalate": {
       const evaluated = await evaluatePredicate(node.when, state, deps, { label: node.label, kind: "escalate" }, workflow);
       const fired = evaluated.holds;
-      const pathValue = (node.when as { path?: string })?.path
-        ? String((node.when as { path?: string }).path).split(".").reduce<any>((acc, key) => (acc == null ? acc : acc[key]), state)
-        : undefined;
+      const pathValue = (node.when as { path?: string })?.path ? getPath(state, String((node.when as { path?: string }).path)) : undefined;
       deps.onEvent?.({ type: "escalate.evaluated", label: node.label, detail: { fired, path: (node.when as { path?: string })?.path ?? null, path_resolved: pathValue !== undefined, ...(evaluated.detail ?? {}) } });
       if (fired) {
         throw new EscalationSignal({ kind: node.kind, stage: node.stage, summary: interpolate(node.summary, state), state, label: node.label, executionPath: executionPath(deps) });
@@ -3286,14 +3306,15 @@ export async function runWorkflow(workflow: Workflow, input: Record<string, unkn
   if (!isRecord(input)) throw new WorkflowInputInvalidError(String(workflow?.name), ["input must be a JSON object"]);
   // A host that executes code nodes itself never has them executed here, not even as validation probes.
   const executeCode = deps.runCode ? false : undefined;
-  const valid = validateWorkflow(workflow, { executeCode });
+  // A run takes a document already stored: a reserved name a save would refuse is a warning here, never a refusal.
+  const valid = validateWorkflow(workflow, { executeCode, reservedNames: "warn" });
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
   workflow = desugarWorkflow(workflow);
   if (workflow.input) {
     const validator = Compile(resolveSchemaForWorkflow(workflow, workflow.schemas[workflow.input.schemaId]) as never);
     if (!validator.Check(input)) throw new WorkflowInputInvalidError(workflow.name, schemaProblems(validator, input));
   }
-  const reachable = validateWorkflow(workflow, { executeCode, inputKeys: Object.keys(input) });
+  const reachable = validateWorkflow(workflow, { executeCode, inputKeys: Object.keys(input), reservedNames: "warn" });
   if (!reachable.ok) throw new WorkflowInvalidError(workflow.name, reachable.errors, reachable.issues);
   assertWorkflowCapabilities(workflow.root, deps, workflow);
   if (needsComposedRecovery(workflow.root)) deps = { ...deps, [SCOPED_EFFECTS]: true } as LocatedDeps;
@@ -3324,7 +3345,7 @@ export async function runWorkflowSlice(
   focus: { from: string; to?: string; seed?: Record<string, unknown> },
   deps: WorkflowDeps,
 ): Promise<{ status: "complete"; state: Record<string, unknown>; focus: { from: string; to: string } } | { status: "escalated"; state: Record<string, unknown>; escalation: Escalation }> {
-  const valid = validateWorkflow(workflow, { executeCode: deps.runCode ? false : undefined });
+  const valid = validateWorkflow(workflow, { executeCode: deps.runCode ? false : undefined, reservedNames: "warn" });
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
   const desugared = desugarWorkflow(workflow);
   const root = desugared.root.node === "chain" ? desugared.root.steps : [desugared.root];
