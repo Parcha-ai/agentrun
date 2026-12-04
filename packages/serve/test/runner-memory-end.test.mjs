@@ -612,46 +612,52 @@ test("a run whose own end lands as the end for memory comes reads as ended on it
   assert.equal(await runner.endable()[0].end(memoryEndCause(94, 700 * MIB)), false);
 });
 
-test("a run a person's cancel ends as the end for memory fails it reads as the cancel's end: end() resolves cancelled", async (t) => {
-  const opened = await stores();
-  await queue(opened.server, "run-1");
-  let claimed;
-  const held = new Promise((resolve) => (claimed = resolve));
-  let fail;
-  let released;
-  const out = new Promise((resolve) => (released = resolve));
-  let stopped;
-  const stop = new Promise((resolve) => (stopped = resolve));
-  // As a run's own process's loop (run-child-host.ts childLoop): endFor marks the cause before it waits on anything, and
-  // from then the loop's start throws PlatformEnded in it, whatever stop comes.
-  let endedFor;
-  const loop = () => ({
-    start: async () => new Promise((_resolve, reject) => (fail = reject)),
-    command: async () => ({ later: "held" }),
-    stop: async () => {
-      stopped();
-      fail(endedFor === undefined ? new Error("stopped") : new PlatformEnded(endedFor));
-    },
-    processes: () => ({ root: 4242 }),
-    // The person's cancel is written as the end for memory fails the loop: the runner's end of the run is the cancel's.
-    // Its stop is let in first (the runner's command poll sees the cancel before the end for memory fails the loop), the
-    // order that came 1 in about 18 under load.
-    endFor: async (cause) => {
-      endedFor = cause;
-      await opened.server.command("run-1", { kind: "cancel", body: {} });
-      await stop;
-      fail(new PlatformEnded(cause));
-    },
+// The two orders a person's cancel and the end for memory land in: the runner's stop first (its command poll sees the
+// cancel before the end for memory fails the loop, the order that came 1 in about 18 under load), or the end for memory's
+// failure first. Either reads as the cancel's end.
+for (const first of ["stop", "ended"]) {
+  test(`a run a person's cancel ends as the end for memory fails it reads as the cancel's end, ${first} first: end() resolves cancelled`, async (t) => {
+    const opened = await stores();
+    await queue(opened.server, "run-1");
+    let claimed;
+    const held = new Promise((resolve) => (claimed = resolve));
+    let fail;
+    let released;
+    const out = new Promise((resolve) => (released = resolve));
+    let stopped;
+    const stop = new Promise((resolve) => (stopped = resolve));
+    const order = [];
+    // As a run's own process's loop (run-child-host.ts childLoop): endFor marks the cause before it waits on anything, and
+    // from then the loop's start throws PlatformEnded in it, whatever stop comes.
+    let endedFor;
+    const loop = () => ({
+      start: async () => new Promise((_resolve, reject) => (fail = reject)),
+      command: async () => ({ later: "held" }),
+      stop: async () => {
+        order.push("stop");
+        stopped();
+        fail(endedFor === undefined ? new Error("stopped") : new PlatformEnded(endedFor));
+      },
+      processes: () => ({ root: 4242 }),
+      endFor: async (cause) => {
+        endedFor = cause;
+        await opened.server.command("run-1", { kind: "cancel", body: {} });
+        if (first === "stop") await stop;
+        order.push("ended");
+        fail(new PlatformEnded(cause));
+      },
+    });
+    const runner = startRunner({ store: opened.runners[0], name: "runner-1", ...TIMING, createLoop: loop, onEvent: (event) => (event.type === "claimed" && claimed(), event.type === "released" && released(event)) });
+    t.after(() => runner.close());
+    await held;
+    const ended = await runner.endable()[0].end(memoryEndCause(94, 700 * MIB));
+    const release = await out;
+    const row = await opened.server.runs.get("run-1");
+    assert.equal(order[0], first, `the order under test: ${order.join(", ")}`);
+    assert.equal(release.end, "stopped", `the cancel's end: ${JSON.stringify(row)}`);
+    assert.equal(ended, "cancelled", "its processes killed for memory, its end the cancel's");
   });
-  const runner = startRunner({ store: opened.runners[0], name: "runner-1", ...TIMING, createLoop: loop, onEvent: (event) => (event.type === "claimed" && claimed(), event.type === "released" && released(event)) });
-  t.after(() => runner.close());
-  await held;
-  const ended = await runner.endable()[0].end(memoryEndCause(94, 700 * MIB));
-  const release = await out;
-  const row = await opened.server.runs.get("run-1");
-  assert.equal(release.end, "stopped", `the cancel's end: ${JSON.stringify(row)}`);
-  assert.equal(ended, "cancelled", "its processes killed for memory, its end the cancel's");
-});
+}
 
 test("a run whose loop knows none of its processes (a loop in the runner's own process) is never endable", async (t) => {
   const opened = await stores();
@@ -805,6 +811,16 @@ s.on("data", (chunk) => { buf = Buffer.concat([buf, chunk]); while (buf.length >
 const m = v8.deserialize(buf.subarray(4, 4 + n)); buf = buf.subarray(4 + n);
 if (m.t === "call" && m.to === "loop" && m.m === "start") { ${before}; setTimeout(() => { const b = v8.serialize({ t: "ok", id: m.id, v: ${JSON.stringify(end)} }); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); s.write(Buffer.concat([h, b])); }, ${ms}); } } });`;
 
+/** A process's state and parent from its /proc stat (procRows reads every process, too slow to poll on a busy host):
+ *  "gone" once there is none. */
+const stateOf = (pid) => {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ").slice(0, 2).join(" ");
+  } catch {
+    return "gone";
+  }
+};
+
 test("at a run's own end its process is alive while what it left is killed: a daemon it started (parent and group leader gone) never escapes to init", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
   const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
   if (subreaperPrefix() === undefined) return t.skip("no perl to make the run's process a subreaper");
@@ -830,22 +846,26 @@ test("at a run's own end its process is alive while what it left is killed: a da
       }
     }
   });
-  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, 1500, { state: "interrupted" })]);
+  const { treeRows } = await import("../dist/runner/memory-pressure.js");
+  const walks = [];
+  let rootPid;
+  const walk = async () => {
+    const state = rootPid === undefined ? "gone" : stateOf(rootPid);
+    walks.push(state === "gone" || state.startsWith("Z ") ? "exited" : "alive");
+    return treeRows();
+  };
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, 1500, { state: "interrupted" })], { walk });
   const root = await until(() => loop.processes()?.root);
+  rootPid = root;
   assert.ok(root, "R is up");
   const daemon = await until(() => daemons().find((one) => one.ppid === root));
   assert.ok(daemon, "T is up, R's child (its subreaper), B gone");
   assert.deepEqual(await started, { state: "interrupted" }, "the run's loop ended on its own");
-  // Its state and parent from /proc (procRows reads every process, too slow to poll on a busy host): gone, or a zombie.
-  const stateOf = (pid) => {
-    try {
-      return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ").slice(0, 2).join(" ");
-    } catch {
-      return "gone";
-    }
-  };
   const gone = await until(() => (/^(gone|Z )/.test(stateOf(daemon.pid)) ? "gone" : undefined));
   assert.equal(gone, "gone", `the daemon is killed with its run, never left to another parent: ${stateOf(daemon.pid)}`);
+  // One walk of /proc while the run's process is alive (what it left under it), one once it has exited (what its last
+  // moments left); each read off the event loop (treeRows), never procRows' synchronous one.
+  assert.deepEqual(walks, ["alive", "exited"]);
 });
 
 test("a shim the kernel refuses (prctl failing) is dropped once, said on the runner's log, and the run's process starts without it", { timeout: 30_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
@@ -861,7 +881,7 @@ test("a shim the kernel refuses (prctl failing) is dropped once, said on the run
   const argv = readFileSync(`/proc/${root}/cmdline`, "utf8").split("\0");
   assert.equal(argv[0], process.execPath, "it is the run's own program, no shim in front of it");
   assert.equal(lines.filter((line) => /subreaper/.test(line)).length, 1, lines.join("\n"));
-  assert.match(lines.find((line) => /subreaper/.test(line)), /could not make/);
+  assert.match(lines.find((line) => /subreaper/.test(line)), /failed its probe \(agentrun: the run.s process could not be made its tree.s subreaper/);
 });
 
 test("perl's own startup variables never reach the shim, and the run's process has them as the runner gave them", { timeout: 30_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
@@ -873,8 +893,9 @@ test("perl's own startup variables never reach the shim, and the run's process h
   const out = join(mkdtempSync(join(tmpdir(), "perl5-")), "env.json");
   // A module no perl has: perl dies before -e runs when PERL5OPT reaches it.
   // A shim's name the runner's own environment has (stale, or set by hand) is dropped: no PERLLIB is made from it.
-  const env = { PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib", AGENTRUN_SHIM_PERLLIB: "/nonexistent/perllib" };
-  const program = `require("node:fs").writeFileSync(${JSON.stringify(out)}, JSON.stringify([["PERL5OPT", "PERL5LIB", "PERLLIB"].map((n) => process.env[n]), Object.keys(process.env).filter((n) => n.startsWith("AGENTRUN_SHIM_"))])); setInterval(() => {}, 60000);`;
+  // PERL_UNICODE and PERL_SIGNALS with values perl refuses: it exits 25 before -e runs when either reaches it.
+  const env = { PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib", AGENTRUN_SHIM_PERLLIB: "/nonexistent/perllib", PERL_UNICODE: "XYZ", PERL_SIGNALS: "bogus" };
+  const program = `require("node:fs").writeFileSync(${JSON.stringify(out)}, JSON.stringify([["PERL5OPT", "PERL5LIB", "PERLLIB", "PERL_UNICODE", "PERL_SIGNALS"].map((n) => process.env[n]), Object.keys(process.env).filter((n) => n.startsWith("AGENTRUN_SHIM_"))])); setInterval(() => {}, 60000);`;
   const lines = [];
   await childLoopOn(t, [process.execPath, "-e", program], { env, log: (line) => lines.push(line) });
   const said = await until(() => {
@@ -886,7 +907,7 @@ test("perl's own startup variables never reach the shim, and the run's process h
   });
   assert.ok(said, `the run's process started: ${lines.join("\n")}`);
   const [given, shims] = JSON.parse(said);
-  assert.deepEqual(given, [env.PERL5OPT, env.PERL5LIB, null]);
+  assert.deepEqual(given, [env.PERL5OPT, env.PERL5LIB, null, env.PERL_UNICODE, env.PERL_SIGNALS]);
   assert.deepEqual(shims, [], "nothing of the shim's is left in the run's environment");
 });
 
@@ -894,7 +915,7 @@ test("the shim's probe: kept where prctl answers, whatever perl's startup variab
   const { probeSubreaper, subreaperPrefix } = await import("../dist/runner/subreaper.js");
   const shim = subreaperPrefix();
   if (shim === undefined) return t.skip("no perl here");
-  const poisoned = { ...process.env, PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib" };
+  const poisoned = { ...process.env, PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib", PERL_UNICODE: "XYZ", PERL_SIGNALS: "bogus" };
   assert.deepEqual(await probeSubreaper(shim, { env: poisoned }), { ok: true });
   const refused = await probeSubreaper([...shim.slice(0, 3), "999999"]);
   assert.equal(refused.ok, false);
@@ -905,6 +926,65 @@ test("the shim's probe on a host that refuses to start it at all (spawn throws, 
   const { probeSubreaper } = await import("../dist/runner/subreaper.js");
   const run = () => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM", syscall: "spawn" }); };
   assert.deepEqual(await probeSubreaper(["/usr/bin/perl", "-e", "shim", "36"], { run }), { ok: false, why: "spawn EPERM" });
+});
+
+test("the shim's probe tries once more after a timeout or a spawn error, never after the shim's own refusal, and starts the runner's own node", async () => {
+  const { probeSubreaper } = await import("../dist/runner/subreaper.js");
+  const shim = ["/usr/bin/perl", "-e", "shim", "36"];
+  const scripted = (...answers) => {
+    const calls = [];
+    const run = (file, args, _options, done) => {
+      calls.push([file, ...args]);
+      const answer = answers[Math.min(calls.length, answers.length) - 1];
+      if (answer === "throw") throw Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN", syscall: "spawn" });
+      setImmediate(() => done(answer?.error ?? null, "", answer?.stderr ?? ""));
+    };
+    return { calls, run };
+  };
+  const ok = {};
+  const timedOut = { error: Object.assign(new Error("timed out"), { killed: true, signal: "SIGTERM", code: null }) };
+  const spawnFailed = { error: Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN", syscall: "spawn" }) };
+  const refused = { error: Object.assign(new Error("exit 38"), { code: 38 }), stderr: "agentrun: the run's process could not be made its tree's subreaper: Function not implemented\n" };
+  for (const [name, answers, want, tries] of [
+    ["a timeout, then an answer", [timedOut, ok], { ok: true }, 2],
+    ["a spawn error, then an answer", [spawnFailed, ok], { ok: true }, 2],
+    ["a spawn that throws, then an answer", ["throw", ok], { ok: true }, 2],
+    ["two timeouts", [timedOut, timedOut], { ok: false, why: "signal SIGTERM" }, 2],
+    ["the shim's refusal", [refused, ok], { ok: false, why: "agentrun: the run's process could not be made its tree's subreaper: Function not implemented" }, 1],
+  ]) {
+    const { calls, run } = scripted(...answers);
+    assert.deepEqual(await probeSubreaper(shim, { run }), want, name);
+    assert.equal(calls.length, tries, name);
+    for (const call of calls) assert.deepEqual(call.slice(-3), [process.execPath, "-e", "0"], `${name}: the shim execs the runner's own node, never /bin/true`);
+  }
+});
+
+test("treeRows: each process's parent and group from its stat alone, its command's parentheses read past, a vanished one left out, the loop let run between reads", async () => {
+  const { treeRows } = await import("../dist/runner/memory-pressure.js");
+  const names = ["1", "self", "200", "201", "202", ...Array.from({ length: 500 }, (_, i) => String(1000 + i))];
+  const stats = { "/proc/1/stat": "1 (init) S 0 1 1", "/proc/200/stat": "200 (a (b) c) S 1 200 200", "/proc/201/stat": "201 (node) S 200 200 200" };
+  let reads = 0;
+  let ticks = 0;
+  let open = 0;
+  let mostOpen = 0;
+  const tick = setInterval(() => ticks++, 0);
+  const read = async (path) => {
+    reads++;
+    mostOpen = Math.max(mostOpen, ++open);
+    await new Promise((resolve) => setImmediate(resolve));
+    open--;
+    if (path in stats) return stats[path];
+    if (path === "/proc/202/stat") throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    return `${path.split("/")[2]} (x) S 1 1 1`;
+  };
+  const rows = await treeRows("/proc", read, async () => names);
+  clearInterval(tick);
+  assert.deepEqual(rows.slice(0, 3), [{ pid: 1, ppid: 0, pgid: 1 }, { pid: 200, ppid: 1, pgid: 200 }, { pid: 201, ppid: 200, pgid: 200 }]);
+  assert.equal(rows.length, 503, "the vanished process and the non-pid name left out");
+  assert.equal(reads, 504, "one read a process: its stat, never its status");
+  assert.ok(ticks > 0, "timers ran while the tree was read");
+  assert.ok(mostOpen > 1 && mostOpen <= 64, `reads a batch at a time, never every file at once: ${mostOpen} open at most`);
+  assert.deepEqual(await treeRows("/proc", read, async () => { throw new Error("no procfs"); }), []);
 });
 
 test("a slot's hold reads settled once settled: the slot's processes are a run's no more", async () => {

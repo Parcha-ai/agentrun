@@ -92,7 +92,7 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
-import { processesOf, procRows, type RunProcesses } from "./memory-pressure.js";
+import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { registerRunErrors } from "./run-errors.js";
@@ -140,9 +140,6 @@ const commandGraceMs = (releaseBound: number, releaseMargin: number): number => 
 /** How long a run's process has to exit once its loop ended, at the least: a lost create's recovery under way in it ends
  *  first (run-child.ts), so its exit is given the release's bound when that is longer (LoopDeps.releaseBoundMs). */
 const EXIT_GRACE_MS = 5_000;
-
-/** How many times killBelow reads the tree again after a kill. */
-const KILL_BELOW_ROUNDS = 3;
 
 /** How this runner's runs are kept apart: each a process of its own, and with the helper each a uid of its own. */
 export type RunIsolation =
@@ -1306,6 +1303,9 @@ export interface ChildLoopsOptions {
   /** The argv in front of it that makes a run's process (process isolation) its tree's subreaper (subreaper.ts); default
    *  subreaperPrefix(), false for none. */
   readonly subreaper?: readonly string[] | false;
+  /** How a run's tree is read for a kill (its own end, an end for memory): memory-pressure.ts treeRows, off the event loop,
+   *  by default. A test counts its walks. */
+  readonly walk?: () => Promise<readonly TreeRow[]>;
   /** The runs' GenAI tracing: this runner's (otel/tracer.ts), from its OTEL_* env, by default. A run's process posts its
    *  trace's calls here (tracePosts) and exports nothing itself. A test gives its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
@@ -1388,13 +1388,13 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   if (options.isolation.kind !== "uid" && options.subreaper !== false && process.platform === "linux" && given === undefined) {
     options.log(`runner: no ${SUBREAPER_PERL} to make each run's process its tree's subreaper: a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
   }
-  // The shim tried once here (subreaper.ts probeSubreaper): where the kernel refuses its prctl, every run under it would
-  // fail to start, so the runner says so once and starts its runs without it.
+  // The shim tried here (subreaper.ts probeSubreaper, once more after a timeout or a spawn error): where it fails, every
+  // run under it would fail to start, so the runner says so once and starts its runs without it.
   const reaper: Promise<readonly string[] | undefined> = given === undefined
     ? Promise.resolve(undefined)
     : probeSubreaper(given).then((probe) => {
         if (probe.ok) return given;
-        options.log(`runner: ${given[0]} could not make a run's process its tree's subreaper (${probe.why}): runs start without it, and a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
+        options.log(`runner: the subreaper shim (${given[0]}) failed its probe (${probe.why}): runs start without it, and a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
         return undefined;
       });
   // Each slot locked on the data directory too: another runner on it whose range overlaps this one's never runs a run
@@ -1519,6 +1519,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let hold: SlotHold | undefined;
   /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
   let endedFor: string | undefined;
+  const walk = options.walk ?? (() => treeRows());
   /** Kills the run's process and every process it started: under process isolation its group, and every process and
    *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
    *  the tools that CLI starts are in that CLI's group, and an orphan is the run's process's child, its subreaper), all
@@ -1528,9 +1529,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
    *  while it holds the slot (never a slot it gave back, which another run may hold). */
   const kill = async (): Promise<void> => {
     if (isolation.kind === "uid") return hold?.kill();
-    if (child?.pid === undefined) return;
-    const tree = processesOf({ root: child.pid }, procRows());
-    const groups = new Set([child.pid, ...tree.map((row) => row.pgid)].filter((group) => group > 1 && group !== process.pid));
+    const root = child?.pid;
+    if (root === undefined) return;
+    const tree = treeUnder(root, await walk());
+    const groups = new Set([root, ...tree.map((row) => row.pgid)].filter((group) => group > 1 && group !== process.pid));
     for (const group of groups) {
       try {
         process.kill(-group, "SIGKILL");
@@ -1544,31 +1546,32 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   };
   /** Kills every process under the run's process while it is alive (process isolation), it left alone: its tree's
    *  subreaper (subreaper.ts), it holds the orphans of its tree, a daemon's among them, until it exits, and init holds them
-   *  after. Read again after each kill, a few times, for a process forked between the read and the kill. */
-  const killBelow = (): void => {
+   *  after. One walk, off the event loop (walk): a process forked into a group the walk read dies with the group; one
+   *  that made a session of its own after the walk is left to kill(), best effort. */
+  const killBelow = async (): Promise<void> => {
     const proc = child;
     const root = proc?.pid;
-    if (proc === undefined || root === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
-    for (let round = 0; round < KILL_BELOW_ROUNDS; round++) {
-      const below: ReturnType<typeof procRows> = processesOf({ root }, procRows()).filter((row) => row.pid !== root && row.pid !== process.pid);
-      if (below.length === 0) return;
-      for (const group of new Set<number>(below.map((row) => row.pgid))) {
-        if (group <= 1 || group === root || group === process.pid) continue;
-        try {
-          process.kill(-group, "SIGKILL");
-        } catch {}
-      }
-      for (const row of below) {
-        try {
-          process.kill(row.pid, "SIGKILL");
-        } catch {}
-      }
+    const alive = () => proc !== undefined && proc.exitCode === null && proc.signalCode === null;
+    if (root === undefined || !alive()) return;
+    const rows = await walk();
+    if (!alive()) return;
+    const below: TreeRow[] = treeUnder(root, rows).filter((row) => row.pid !== root && row.pid !== process.pid);
+    for (const group of new Set<number>(below.map((row) => row.pgid))) {
+      if (group <= 1 || group === root || group === process.pid) continue;
+      try {
+        process.kill(-group, "SIGKILL");
+      } catch {}
+    }
+    for (const row of below) {
+      try {
+        process.kill(row.pid, "SIGKILL");
+      } catch {}
     }
   };
   /** Ends the run's process: what it left under it killed while it is alive (killBelow), its channel closed (its loop
    *  ended), a grace to exit, then everything left killed and, on a slot, the slot reaped. */
   const end = async (slot: number | undefined, tops: readonly string[]): Promise<boolean> => {
-    if (isolation.kind !== "uid") killBelow();
+    if (isolation.kind !== "uid") await killBelow();
     let timer: NodeJS.Timeout | undefined;
     const grace = Math.max(EXIT_GRACE_MS, loopDeps.releaseBoundMs ?? releaseBoundMs());
     const gone = exited ? Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, grace)))]) : Promise.resolve();
