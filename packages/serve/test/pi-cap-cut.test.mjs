@@ -1,7 +1,8 @@
 // A pi run whose final answer stopped at the output its cap left it (its request sent with less output than it asked,
 // and cut there) was cut by its cap, not by the model's output limit: the run fails in the cap's words, naming the cap
-// that lets it finish, as a CLI run its cap cut does (adapter-cli-output-limit.test.mjs), and its read says no
-// result.cut. The same cut on an uncapped run is the model's output limit: completed on its answer, with result.cut
+// that lets it finish, as a CLI run its cap cut does (adapter-cli-output-limit.test.mjs), with `details.reason`
+// `cap_cut`, and its read says no result.cut. The same cut on an uncapped run, or on a capped one whose request the cap
+// left at the output it asked, is the model's output limit: completed on its answer, with result.cut
 // (output-limit-answer.test.mjs). pi through a gateway (a Responses endpoint on loopback whose every answer stops at its
 // length), priced on output only, so the cap buys a known output.
 import assert from "node:assert/strict";
@@ -39,13 +40,22 @@ test("pi: an answer cut at the output its cap left it fails the run in the cap's
   assert.equal(run.result?.cut, undefined, `the cap cut it, not the model's output limit: ${JSON.stringify(run.result)}`);
   assert.deepEqual([run.status, run.error?.code], ["failed", "run_failed"], JSON.stringify(run.error));
   assert.match(run.error.message, CUT_BY_CAP);
-  assert.ok(!("details" in run.error), `no output_limit reason: ${JSON.stringify(run.error)}`);
+  assert.deepEqual(run.error.details, { reason: "cap_cut" }, `the cap's cut, read from the answer's stop: ${JSON.stringify(run.error)}`);
 });
 
 test("pi: the same cut on an uncapped run is the model's output limit: completed on its answer, with result.cut", async (t) => {
   const { api, endpoint } = await cutGateway(t);
   const run = await ended(api, "limit-cut");
   assert.equal(endpoint.bodies[0]?.max_output_tokens, GATEWAY_MAX_OUTPUT, "uncapped: the request asks for the ceiling");
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.equal(run.result?.cut?.reason, "output_limit", JSON.stringify(run.result));
+});
+
+test("pi: a capped run whose request the cap left at the output it asked, cut there, is the model's output limit: completed, with result.cut", async (t) => {
+  const { api, endpoint } = await cutGateway(t);
+  // $1 buys 1,000,000 output tokens: the cap leaves the request at the ceiling it asks.
+  const run = await ended(api, "roomy-cut", { max_cost_usd: 1 });
+  assert.equal(endpoint.bodies[0]?.max_output_tokens, GATEWAY_MAX_OUTPUT, "the cap did not limit the request's output");
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.equal(run.result?.cut?.reason, "output_limit", JSON.stringify(run.result));
 });
