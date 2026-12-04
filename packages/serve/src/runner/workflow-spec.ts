@@ -26,7 +26,11 @@ import { codeRunner } from "./code-wasm.js";
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
 import { decisionProvidersIn } from "../decisions.js";
-import { imageLoader } from "../pdf-pages.js";
+import { loadArchilSettings } from "../archil-settings.js";
+import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
+import { filesToCopy, placeRunInputs } from "../uploads.js";
+import { runFolder } from "../workspace/paths.js";
+import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
 import { answersCutInside, CALL_TOOLS, type EffectRun, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
@@ -197,7 +201,11 @@ interface Claimed {
   readonly capUsd: number | undefined;
   /** The launch's budgets (run-launch.ts RunLaunch.limits): its allowances bind the run's cap. Absent: none given. */
   readonly limits?: RunLaunch["limits"];
+  /** The run's work folder: its own folder (workFolderOf), where its calls write (pdf_pages's pages) and its decisions'
+   *  images load from, and the one GET /runs/{id}/files serves. */
   readonly workRoot: string;
+  /** The server's documents folder (--documents), when it has one: read-only, where pdf_pages looks for a document first. */
+  readonly documents?: string;
   /** The launch's tool plane (which web tools resolve to Parallel), for scoping the run's decision keys. */
   readonly plane: RunLaunch["plane"];
   /** The launch's hold, which with a --faux runner says whether the run's model nodes send a model key at all
@@ -910,7 +918,9 @@ function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Cl
 /** The environment a call node's effect runs with: the runner's run environment (never this process's whole one), with
  *  the run's tool plane (which provider each web tool resolves to), as a non-hand tool's ToolHost.env carries it. */
 function callEnvOf(env: NodeJS.ProcessEnv, claimed: Claimed): NodeJS.ProcessEnv {
-  return claimed.plane === undefined ? env : { ...env, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
+  // The server's documents folder named to the tools that read one (pdf_pages), as it is never the run's work folder.
+  const documents = claimed.documents === undefined ? {} : { [DOCUMENTS_ENV]: claimed.documents };
+  return claimed.plane === undefined ? { ...env, ...documents } : { ...env, ...documents, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
 }
 
 /** `cap` with a call node's recorded tool failure thrown as the node's failure, as main's `failing` (app.ts:417-420):
@@ -1266,6 +1276,21 @@ function toolsOf(workflow: Workflow): string[] {
 
 const providerId = (tier: Tier): string => `workflow-session-${tier}`;
 
+/**
+ * The run's work folder, its own as an agentic run's is: on a server that keeps runs' folders on this machine (Mode 1),
+ * the run's folder under the data directory (openRunWorkspace), made at the claim, with the launch's uploaded files
+ * copied into its inputs/ once (placeRunInputs; a resumed claim finds inputs/ and copies nothing). It is the folder
+ * GET /runs/{id}/files serves, so the pages a run draws are its files. A server whose runs' folders are on an Archil disk
+ * (Mode 2), or a runner given no data directory, keeps the folder a workflow run worked in before it had one of its own:
+ * the documents folder, else /tmp.
+ */
+async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<string> {
+  if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) return documents ?? "/tmp";
+  const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data: deps.data, log: () => {} });
+  await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
+  return runFolder(deps.data, agentId, runId);
+}
+
 /** The run's revision, launch and work folder, read at the claim. */
 async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed> {
   const run = await deps.store.runs.get(runId);
@@ -1276,12 +1301,14 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const launch = launchRow.body as { input?: unknown; max_cost_usd?: unknown; documents?: unknown; plane?: unknown } | null;
   const input = launch && typeof launch.input === "object" && launch.input !== null ? (launch.input as Record<string, unknown>) : {};
   const capUsd = typeof launch?.max_cost_usd === "number" ? launch.max_cost_usd : undefined;
-  const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
+  const documents = typeof launch?.documents === "string" ? launch.documents : undefined;
   // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
   const read = readLaunchBody(launchRow.body);
   // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
   if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
+  // Its folder opened, and its inputs placed, only for a claim that goes on.
+  const workRoot = await workFolderOf(deps, run.agentId, runId, read, documents);
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, ...(documents !== undefined ? { documents } : {}), plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
 }
 
 export { BACKGROUND_CONTEXT };
