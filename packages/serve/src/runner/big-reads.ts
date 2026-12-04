@@ -10,7 +10,7 @@
 // asked for in READ_PIECE_MS, whichever is first, and holds at most READ_MAX bytes of them for a run at once. One answer
 // past READ_MAX is not held: its read fails in words naming its size (FrameTooLarge, as a page past the frame did).
 import { deserialize } from "node:v8";
-import { FrameTooLarge } from "./run-channel.js";
+import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { JournalReads } from "../store/store.js";
 
 const MIB = 1024 * 1024;
@@ -119,6 +119,20 @@ export async function readWhole(answer: unknown): Promise<unknown> {
     bytes.set(got, at);
   }
   return deserialize(bytes);
+}
+
+/** A commit of the run's journal as its process sends it (`send`): one the channel refused as past its frame (a turn with
+ *  several full-size images, every tool result's text being bounded) fails as TurnTooLarge, in words naming its bytes and
+ *  the frame, so the run ends saying so. Measured by the channel as it sends it: nothing is serialized twice. */
+export async function commitWithin<T>(send: () => Promise<T>): Promise<T> {
+  try {
+    return await send();
+  } catch (error) {
+    if (error instanceof FrameTooLarge && typeof error.bytes === "number" && typeof error.frame === "number") {
+      throw new TurnTooLarge(`turn result too large (${error.bytes} bytes, frame ${error.frame})`);
+    }
+    throw error;
+  }
 }
 
 /** A journal's reads for run `runId` as its process makes them: each `call(read, args)` to the runner with the arguments

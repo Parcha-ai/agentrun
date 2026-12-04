@@ -13,8 +13,8 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
 import { heldRedactor, processSecretRedactor } from "./redact.js";
-import { journalReaderOf as readerOf } from "./big-reads.js";
-import { Channel } from "./run-channel.js";
+import { commitWithin, journalReaderOf as readerOf } from "./big-reads.js";
+import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
@@ -54,12 +54,20 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
 
+/** A turn's commit the channel refused as past its frame (commitWithin): it failed the run's Session (pi: any commit error
+ *  is final), and the loop then ends or throws in the Session's words ("Session failed after a storage error"). The
+ *  claim's start answers this instead, so the runner ends the run failed saying what was too large. */
+let turnTooLarge: TurnTooLarge | undefined;
+
 /** The run's journal, the runner's of the claim: every write and read made there, under its fence. */
 function remoteJournal(claim: Claim): Journal {
   return {
     ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args)),
     async commit(batches, receive) {
-      const { result, seqs } = (await channel.call("journal", "commit", [batches])) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
+      const { result, seqs } = (await commitWithin(() => channel.call("journal", "commit", [batches])).catch((error: unknown) => {
+        if (error instanceof TurnTooLarge) turnTooLarge ??= error;
+        throw error;
+      })) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
       for (const [index, seq] of seqs) receive(index, seq);
       return result;
     },
@@ -138,7 +146,12 @@ channel.expose("loop", async (method, args) => {
         channel.post("runner", "live", [state, keeps]);
       }, LIVE_POLL_MS);
       try {
-        return await loop.start(init.claim);
+        // A loop that ended or threw after its Session failed on a turn past the frame (SessionFailed) answers that.
+        const end = await loop.start(init.claim).catch((error: unknown) => {
+          throw turnTooLarge ?? error;
+        });
+        if (turnTooLarge) throw turnTooLarge;
+        return end;
       } finally {
         clearInterval(poll);
       }

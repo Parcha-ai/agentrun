@@ -24,7 +24,7 @@ import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, PlatformEnded, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
-import { FrameTooLarge } from "./run-channel.js";
+import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { FINAL_STATES, type Fenced, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
@@ -105,11 +105,14 @@ const CLAIM_REFUSED = "claim-refused";
  *  its journal is read in pages that fit, so it is one record larger than a frame): every try reads the same record, so
  *  none can go on. */
 const TOO_LARGE = "frame-too-large";
+/** A failed end's code when a turn's journal commit was past the channel's frame (run-channel's TurnTooLarge): it failed
+ *  the run's Session, nothing of the commit written, so the run ends saying what was too large. */
+const TURN_TOO_LARGE = "turn-too-large";
 /** The failed ends no resume can mend: a parked run that ends with one of these fails, never tries again. */
 /** A failed end's code when the runner ended the run for the machine's cause (PlatformEnded: memory-pressure.ts
  *  memoryEnder): a resume would start the run the runner just ended. */
 const PLATFORM_ENDED = "platform-ended";
-const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, PLATFORM_ENDED]);
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, PLATFORM_ENDED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -1489,7 +1492,9 @@ export function startRunner(options: RunnerOptions): Runner {
         threw = true;
         // A claim refused before any loop could start (the dispatch's ClaimRefused: a harness this host never holds) is
         // for good: the run fails in its words, whatever woke it.
-        end = error instanceof FrameTooLarge
+        end = error instanceof TurnTooLarge
+          ? { state: "failed", error: { code: TURN_TOO_LARGE, message: error.message } }
+          : error instanceof FrameTooLarge
           ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
           : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : "loop-threw", message: message(error) } };
       }
