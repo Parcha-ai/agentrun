@@ -11,6 +11,7 @@
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -1436,24 +1437,44 @@ type WorkFolder = { readonly workRoot: string; readonly markOwnFolder: boolean; 
  * Which run gets a folder of its own is the run's journal's to say (own-folder-mark.ts), never a folder's being there. A
  * run marked as working in one always does, its folder made again where it is gone. A run whose workflow began
  * unmarked began before runs had folders of their own, and keeps the folder it began in, where the pages its finished
- * calls answered are: the documents folder, else /tmp. A run neither marked nor begun gets its folder, and this claim
+ * calls answered are: the documents folder, else /tmp. One begun unmarked on the build that marked runs on disk instead
+ * (markedOnDisk) is its own, and this claim marks it. A run neither marked nor begun gets its folder, and this claim
  * marks it before its workflow begins.
  */
 async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<WorkFolder> {
   const before = documents ?? deps.oldWorkRoot ?? "/tmp";
   if (deps.buildBefore) return { workRoot: before, markOwnFolder: false };
   const { begun, marked } = await readOwnFolderMark(deps.store, runId);
-  if (begun && !marked) return { workRoot: before, markOwnFolder: false };
+  const data = deps.data !== undefined && (await loadArchilSettings(deps.store, deps.env)) === undefined ? deps.data : undefined;
+  if (begun && !marked && !(await markedOnDisk(deps, data, agentId, runId, documents))) return { workRoot: before, markOwnFolder: false };
   const markOwnFolder = !marked;
-  if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) {
+  if (data === undefined) {
     if (documents !== undefined) return { workRoot: documents, markOwnFolder };
     const tempFolder = await tempWorkFolderOf(deps, runId);
     return { workRoot: tempFolder, markOwnFolder, tempFolder };
   }
-  const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data: deps.data, log: () => {} });
-  if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
-  return { workRoot: runFolder(deps.data, agentId, runId), markOwnFolder };
+  const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data, log: () => {} });
+  if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(data, runId, workspace, filesToCopy(launch ?? {}), "");
+  return { workRoot: runFolder(data, agentId, runId), markOwnFolder };
 }
+
+/** The mark the build before the journal's laid on disk at a run's first claim: a file of this name beside the run's
+ *  folder (in its top folder, so GET /runs/{id}/files never lists it). */
+const DISK_OWN_FOLDER_MARK = "workflow-own-folder";
+
+/** Whether a run begun with no journal mark began on the build that marked runs on disk, with a folder of its own: where
+ *  runs' folders are on this machine (`data`), the file mark beside its run folder; elsewhere, with no documents folder,
+ *  its own folder under the temporary folder (tempWorkFolderOf refuses one that is not this server's own). Its claim then
+ *  marks its journal, so no later claim reads the disk. */
+async function markedOnDisk(deps: WorkflowSpecDeps, data: string | undefined, agentId: string, runId: string, documents: string | undefined): Promise<boolean> {
+  if (data !== undefined) return isThere(join(dirname(runFolder(data, agentId, runId)), DISK_OWN_FOLDER_MARK));
+  return documents === undefined && isThere(runTempFolder(tempRootOf(deps), runId));
+}
+
+const isThere = (path: string): Promise<boolean> => lstat(path).then(() => true, (error: NodeJS.ErrnoException) => {
+  if (error.code === "ENOENT") return false;
+  throw error;
+});
 
 /** The machine's temporary folder, a run's own folder's parent: deps.oldWorkRoot, else os.tmpdir(). */
 const tempRootOf = (deps: Pick<WorkflowSpecDeps, "oldWorkRoot">): string => deps.oldWorkRoot ?? tmpdir();
