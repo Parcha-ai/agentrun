@@ -308,7 +308,7 @@ test("Mode 2: a workflow agent's run that names file_ids is refused at file_ids,
     assert.equal(answer.status, 422, JSON.stringify(answer.body));
     assert.equal(answer.body.error?.code, "input_invalid");
     assert.deepEqual(answer.body.error.fields.map((issue) => [issue.field, issue.reason]), [["file_ids", "not_allowed"]]);
-    assert.match(answer.body.error.fields[0].message, /^A workflow run on this server can't read attached files yet/);
+    assert.equal(answer.body.error.fields[0].message, "Attached files can't reach a workflow run on this server yet: they are placed in the run's folder on Archil, and a workflow run here reads files on this machine only.");
   };
   refusedAs(await api("POST", "/agents/mode2-flow/runs", { input: { question: "Six times seven?" }, file_ids: [file.file_id] }));
   refusedAs(await api("POST", "/runs", { external: { source: "host", kind: "flow", id: "inline-flow", version: 1 }, definition: { name: "Flow", description: "Answers.", workflow: answerFlow() }, input: { question: "Six times seven?" }, file_ids: [file.file_id] }));

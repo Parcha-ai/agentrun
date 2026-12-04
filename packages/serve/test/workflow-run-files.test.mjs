@@ -10,10 +10,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
-import { flowAgent, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
+import { flowAgent, follow, scratch, serve, startRun, withEnv } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -24,12 +24,23 @@ const { setHeld } = await import("../dist/runner/held.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { runFolder, runTempFolder } = await import("../dist/workspace/paths.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
+const { readOwnFolderMark } = await import("../dist/runner/own-folder-mark.js");
 const { UPLOADS_DIR } = await import("../dist/uploads.js");
 
 /** A fake's key: a stand-in it never checks, held in a name so no key literal sits beside a key variable. */
 const STAND_IN = "faux-test-placeholder";
 const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import.meta.url).pathname;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Waits up to 10 s, 50 ms apart, for `path` to be gone. A run's end is written before its folder goes (workflow-loop.ts
+ *  writeEnd commits the end, then calls the spec's `ended`; the runner's runEnded runs once the row is final), so a test
+ *  that saw the row at rest can look before the removal ran. */
+async function goneWithin(path, words) {
+  for (const end = Date.now() + 10_000; existsSync(path); ) {
+    assert.ok(Date.now() < end, `${words}, within 10 s`);
+    await sleep(50);
+  }
+}
 
 /** A two-page PDF drawn with Ghostscript. */
 function pdf(file, title) {
@@ -180,7 +191,7 @@ test("a file attached to a workflow run with file_ids is read from its inputs/ o
 });
 
 /** A workflow run with a file attached, paused before it starts and resumed: its attached file copied once across both
- *  claims, its folder marked at the first, and the run completed. `more`: the server's options. The lines its runner
+ *  claims, and the run completed. `more`: the server's options. The lines its runner
  *  logged. */
 async function claimedAgain(t, more = {}) {
   const dir = await scratch(t);
@@ -206,9 +217,9 @@ async function claimedAgain(t, more = {}) {
   }
   const inputsOf = async () => (await server.api("GET", `/runs/${id}/files`)).body.files.map((f) => f.path).filter((path) => path.startsWith("inputs/"));
   assert.deepEqual(await inputsOf(), ["inputs/attached.pdf"], "its first claim placed the attached file");
-  // Beside its folder, never among its files: the mark its first claim laid before the workflow began. That a later claim
-  // of a begun run reads it is the next case's ("the mark"): this run resumes before its workflow has begun.
-  assert.ok(existsSync(join(runDir(server.data, id), "workflow-own-folder")), "its first claim marked it a run with a folder of its own");
+  // Paused before its workflow began, its first claim marked nothing on its journal: its next claim, the workflow still
+  // not begun, gives it its folder all the same and marks it. A later claim of a begun run reading the mark is the next
+  // case's ("the mark").
   const resumed = await server.api("POST", `/runs/${id}/resume`);
   assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
   await completes(server, id);
@@ -223,6 +234,47 @@ test("a workflow run in a process of its own, claimed again after a pause: its r
   const lines = [];
   await claimedAgain(t, { childRuns: { log: (line) => void lines.push(line) } });
   assert.ok(lines.some((line) => /child\.spawn/.test(line)), `each claim ran in a process of its own: ${lines.slice(0, 20).join("\n")}`);
+});
+
+test("a workflow run whose workflow begins in a process of its own is marked there: paused after drawing its second page and resumed, in a process of its own again, it decides on that page from its own folder", async (t) => {
+  const dir = await scratch(t);
+  for (const name of ["a", "b"]) pdf(join(dir, `${name}.pdf`), `Document ${name}`);
+  // Each decision is filed in calls.jsonl as it is asked, then answered 3 s later: a pause sent meanwhile is applied at
+  // the next one, the second document's, its page drawn.
+  fakeDecisions(t, dir, "3000");
+  // Set here, not left to the faux decisions' first load in this process, which keeps an earlier case's.
+  withEnv(t, { AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "3000", AGENTRUN_FAUX_SYSTEM_ONE_CALLS: join(dir, "calls.jsonl") });
+  const lines = [];
+  // No documents folder: a workflow run given one stays in its runner's process (run-child-host.ts staysInRunner).
+  const server = await serve(t, { fauxJev: FAUX_DECISIONS, childRuns: { log: (line) => void lines.push(line) } });
+  assert.equal((await server.api("POST", "/agents", flowAgent("marked", pagesFlow, { tools: ["pdf_pages"] }))).status, 201);
+  const fileIds = [await uploaded(server, "a.pdf", await readFile(join(dir, "a.pdf"))), await uploaded(server, "b.pdf", await readFile(join(dir, "b.pdf")))];
+  const started = await server.api("POST", "/agents/marked/runs", { input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] }, file_ids: fileIds });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const id = started.body.run_id;
+  const asked = async () => (await readFile(join(dir, "calls.jsonl"), "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  for (const end = Date.now() + 120_000; (await asked()) === 0; ) {
+    const run = (await server.api("GET", `/runs/${id}`)).body;
+    if (["completed", "failed", "cancelled"].includes(run.status)) assert.fail(`the run ended ${run.status} before its first decision: ${JSON.stringify(run.error ?? null)}`);
+    assert.ok(Date.now() < end, `its first decision is asked within two minutes: ${run.status}`);
+    await sleep(100);
+  }
+  assert.equal((await server.api("POST", `/runs/${id}/pause`)).status, 200);
+  for (const end = Date.now() + 60_000; ; ) {
+    const graph = (await server.api("GET", `/runs/${id}/graph`)).body;
+    if (graph.run?.status === "paused") break;
+    if (graph.run?.endedAt) assert.fail(`the run ended before it parked: ${JSON.stringify((await server.api("GET", `/runs/${id}`)).body)}`);
+    assert.ok(Date.now() < end, "the run parks within a minute");
+    await sleep(100);
+  }
+  assert.equal(await asked(), 1, "parked before its second decision");
+  assert.deepEqual(await readOwnFolderMark(server.store, id), { begun: true, marked: true }, "its first claim, in a process of its own, marked it on its journal");
+  assert.equal((await server.api("POST", `/runs/${id}/resume`)).status, 200);
+  await completes(server, id);
+  assert.equal(await asked(), 2, "its second decision asked once, at the resume");
+  const listed = (await server.api("GET", `/runs/${id}/files`)).body;
+  assert.equal(pagesOf(listed.files).length, 2, `both pages are the run's files: ${JSON.stringify(listed.files.map((f) => f.path))}`);
+  assert.ok(lines.filter((line) => /child\.spawn/.test(line)).length >= 2, `each claim ran in a process of its own: ${lines.filter((line) => /step=/.test(line)).join("\n")}`);
 });
 
 test("an image in the documents folder passed straight to a decision loads from there, read-only, and the run completes", async (t) => {
@@ -321,19 +373,23 @@ const atRest = (row) => ["ended", "failed", "stopped"].includes(row.state) && ro
 
 /**
  * run-1 of pageThenJudge, begun before runs had folders of their own and resumed on this build, with no documents
- * folder. Runner A, given no data directory, works the run outside any run folder: in a folder of the run's own under
- * its temporary folder, `old`, laid here with the run's document in it. `old` stands in for the folder a run of the
- * build before worked in when given no documents folder (/tmp), and runner B is given it as that folder. Runner A
- * draws the page there and parks the run at its decision, whose hold the run's cap does not fit. Then `between(data)`
+ * folder. Runner A stands in for a runner of the build before (buildBefore): the run works in `old`, which stands in
+ * for the folder such a run worked in (/tmp), and no claim marks it as working in a folder of its own. Runner A draws
+ * the page there and parks the run at its decision, whose hold the run's cap does not fit. Then `between(data)`
  * runs, the run is raised, and runner B, given the data directory as this build's runners are, claims it. The run's
  * row at rest, the images its decision saw, and the run's folder.
  */
-async function begunBefore(t, between = async () => {}) {
+async function begunBefore(t, between = async () => {}, { fileMarkBuild = false } = {}) {
   const data = await scratch(t);
-  const temp = await scratch(t);
-  const old = runTempFolder(temp, "run-1");
-  await mkdir(old, { mode: 0o700 });
-  pdf(join(old, "doc.pdf"), "Begun before");
+  const old = await scratch(t);
+  // On the build whose mark was a file beside the run folder, the run began in its run folder, the file laid beside it.
+  const folder = runFolder(data, "agent-1", "run-1");
+  const where = fileMarkBuild ? folder : old;
+  if (fileMarkBuild) {
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(dirname(folder), "workflow-own-folder"), "This run's workflow works in work/, its own folder.\n");
+  }
+  pdf(join(where, "doc.pdf"), "Begun before");
   const server = await openSqliteStore({ dataDir: data, role: "server" });
   const stores = [await openSqliteStore({ dataDir: data, role: "runner" }), await openSqliteStore({ dataDir: data, role: "runner" })];
   const runners = [];
@@ -346,16 +402,17 @@ async function begunBefore(t, between = async () => {}) {
   const specOf = (store, more = {}) => workflowSpecOf({ store, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, ...more });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pageThenJudge, tools: ["pdf_pages"] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "doc.pdf" }, title: "t", place: { mode: "runner" }, max_cost_usd: 1e-6 } });
-  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0], { oldWorkRoot: temp })), name: "runner-a", ...TIMING }));
+  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0], { buildBefore: true, oldWorkRoot: where })), name: "runner-a", ...TIMING }));
   await rowWhen(server, (row) => row.state === "parked" && row.runner === null, "the run parks at its decision");
   await runners[0].close();
-  assert.ok(existsSync(join(old, "pages")), "runner A drew the page in the folder the run began in");
+  assert.ok(existsSync(join(where, "pages")), "runner A drew the page in the folder the run began in");
+  assert.deepEqual(await readOwnFolderMark(server, "run-1"), { begun: true, marked: false }, "a run of the build before: begun, and unmarked");
   assert.deepEqual(seen, [], "nothing was decided before the park");
   await between(data);
   await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 100 } });
   runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1], { data, oldWorkRoot: old })), name: "runner-b", ...TIMING }));
   const row = await rowWhen(server, atRest, "the raised run comes to rest");
-  return { row, seen, folder: runFolder(data, "agent-1", "run-1") };
+  return { row, seen, folder, old, mark: await readOwnFolderMark(server, "run-1") };
 }
 
 /** The resumed run ended, its decision having seen the page runner A drew, by the path pdf_pages answered. */
@@ -370,6 +427,14 @@ test("a workflow run that began before runs had folders of their own keeps the f
   const got = await begunBefore(t);
   sawTheOldPage(got);
   assert.ok(!existsSync(got.folder), "the run's claim on this build opens no folder of its own");
+});
+
+test("a workflow run begun on the build whose mark was a file beside its run folder keeps its run folder: resumed, its decision sees the page drawn there, and its journal is marked", async (t) => {
+  const got = await begunBefore(t, undefined, { fileMarkBuild: true });
+  sawTheOldPage(got);
+  assert.ok(existsSync(join(got.folder, "pages")), "its page is in its run folder");
+  assert.ok(!existsSync(join(got.old, "pages")), "nothing was drawn in the folder a run of the build before that works in");
+  assert.deepEqual(got.mark, { begun: true, marked: true }, "its claim on this build marked it on its journal");
 });
 
 test("a workflow run that began before runs had folders of their own keeps the folder it began in, even where its runner made it a run folder at an earlier claim", async (t) => {
@@ -449,8 +514,9 @@ const imageJudge = {
 };
 
 /** run-1 of `workflow` on input `input`, claimed by a runner with no data directory, so no run folder on this machine;
- *  `temp` stands in for the machine's temporary folder. The run's row at rest and the images its decision saw. */
-async function noRunFolder(t, temp, workflow, input) {
+ *  `temp` stands in for the machine's temporary folder, `more` the spec's other deps and `runnerMore` the runner's other
+ *  options. The run's row at rest, the images its decision saw, the server's store, and the runner's close. */
+async function noRunFolder(t, temp, workflow, input, more = {}, runnerMore = {}) {
   const data = await scratch(t);
   const server = await openSqliteStore({ dataDir: data, role: "server" });
   const store = await openSqliteStore({ dataDir: data, role: "runner" });
@@ -460,19 +526,54 @@ async function noRunFolder(t, temp, workflow, input) {
   const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input, title: "t", place: { mode: "runner" } } });
-  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: temp })), name: "runner-a", ...TIMING });
-  return { row: await rowWhen(server, atRest, "the run comes to rest"), seen };
+  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: temp, ...more })), name: "runner-a", ...TIMING, ...runnerMore });
+  return { row: await rowWhen(server, atRest, "the run comes to rest"), seen, server, close: () => runner.close() };
 }
 
-test("a run with no run folder on this machine never reads the shared temporary folder: a file planted there is no file of its, and its own folder is made there, private", async (t) => {
+test("a run with no run folder on this machine never reads the shared temporary folder: a file planted there is no file of its, and the folder of its own it worked in goes with its end", async (t) => {
   const temp = await scratch(t);
   png(join(temp, "planted.png"), "Planted");
   const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "planted.png" });
   assert.deepEqual(seen, [], "the decision was never handed the planted file");
   assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.match(row.summary ?? "", /the run's work directory has no file planted\.png/);
+  await goneWithin(runTempFolder(temp, "run-1"), "the folder of its own, made at its claim, went with its end");
+  assert.ok(existsSync(join(temp, "planted.png")), "the shared folder's own file is left");
+});
+
+test("a run with no run folder on this machine makes its own folder the server user's alone (0700), whatever the process's umask", async (t) => {
+  const temp = await scratch(t);
+  const umask = process.umask(0o022);
+  t.after(() => process.umask(umask));
   const own = runTempFolder(temp, "run-1");
-  assert.equal(statSync(own).mode & 0o777, 0o700, "its own folder, made at its claim, is this user's alone");
+  const modes = [];
+  // The decision's image is where the run is mid-claim: its folder's mode read there, the image refused.
+  const loadImage = async () => {
+    modes.push(statSync(own).mode & 0o777);
+    throw new Error("the folder's mode is read; no image is loaded");
+  };
+  await noRunFolder(t, temp, imageJudge, { ref: "page.png" }, { loadImage });
+  assert.deepEqual(modes, [0o700], "made 0700 at its claim, where a folder made under this umask would be 0755");
+});
+
+test("a run with no run folder on this machine refuses a real folder of its name that is open to others, and leaves it, its runner's end too", async (t) => {
+  const { removingWorkflowTemp } = await import("../dist/runner/workflow-temp.js");
+  const temp = await scratch(t);
+  const own = runTempFolder(temp, "run-1");
+  await mkdir(own);
+  await chmod(own, 0o755);
+  png(join(own, "page.png"), "Laid there");
+  // The runner's end of the run, as a server's runner has it (runner/beside.ts, runner/main.ts), said after it is done.
+  let said;
+  const ended = new Promise((resolve) => (said = resolve));
+  const onEvent = (event) => void (event.type === "ended" && event.runId === "run-1" && said());
+  const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "page.png" }, {}, { runEnded: removingWorkflowTemp(temp), onEvent });
+  assert.deepEqual(seen, [], "nothing in the open folder reached the decision");
+  assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.match(row.summary ?? "", /is not this server's own/);
+  let timer;
+  await Promise.race([ended, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error("the runner said the run's end within 10 s")), 10_000)))]).finally(() => clearTimeout(timer));
+  assert.ok(existsSync(join(own, "page.png")), "a folder the claim refused is left as it was, by the end its runner writes too");
 });
 
 test("a run with no run folder on this machine refuses a folder of its name that is not the server's own: a link there is never followed", async (t) => {
@@ -488,12 +589,14 @@ test("a run with no run folder on this machine refuses a folder of its name that
 
 /**
  * run-1 of pageThenJudge on Archil (Mode 2: no run folder on this machine, whatever the runner's data directory), with no
- * documents folder. The run's own folder under the temporary folder `temp` is laid with the document its workflow reads,
- * as a node of it before would have saved it there. Runner A draws the page there and parks the run at its decision,
- * whose hold the run's cap does not fit. Then `between({ own, temp })` runs, the run is raised, and runner B claims it.
- * The run's row at rest, the images its decision saw, and the folders.
+ * documents folder; `temp` stands in for the machine's temporary folder. Runner A claims it first: a runner of this
+ * build, or, with `buildBefore`, one of the build before runs had folders of their own (the run works in `temp` itself,
+ * unmarked). The run's document is laid where runner A's run works, as a node of it before would have saved it there:
+ * in the run's own folder under `temp`, else in `temp`. Runner A draws the page there and parks the run at its
+ * decision, whose hold the run's cap does not fit. Then `between({ own, temp })` runs, the run is raised, and runner B,
+ * of this build, claims it. The run's row at rest, the images its decision saw, and the folders.
  */
-async function onArchil(t, between = async () => {}) {
+async function onArchil(t, { between = async () => {}, buildBefore = false, folderMarkBuild = false } = {}) {
   const data = await scratch(t);
   const temp = await scratch(t);
   const server = await openSqliteStore({ dataDir: data, role: "server" });
@@ -505,23 +608,27 @@ async function onArchil(t, between = async () => {}) {
   });
   await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const own = runTempFolder(temp, "run-1");
-  await mkdir(own, { mode: 0o700 });
-  pdf(join(own, "doc.pdf"), "Saved by the run");
+  const worked = buildBefore ? temp : own;
+  if (!buildBefore) await mkdir(own, { mode: 0o700 });
+  pdf(join(worked, "doc.pdf"), "Saved by the run");
   const seen = [];
   const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
-  const specOf = (store) => workflowSpecOf({ store, data, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: temp });
+  const specOf = (store, more = {}) => workflowSpecOf({ store, data, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: temp, ...more });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pageThenJudge, tools: ["pdf_pages"] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "doc.pdf" }, title: "t", place: { mode: "runner" }, max_cost_usd: 1e-6 } });
-  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0])), name: "runner-a", ...TIMING }));
+  // The build whose mark was the run's own folder under the temporary folder: the run works there, its journal unmarked.
+  const first = buildBefore ? { buildBefore: true } : folderMarkBuild ? { buildBefore: true, oldWorkRoot: own } : {};
+  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0], first)), name: "runner-a", ...TIMING }));
   await rowWhen(server, (row) => row.state === "parked" && row.runner === null, "the run parks at its decision");
   await runners[0].close();
-  assert.ok(existsSync(join(own, "pages")), "the page was drawn in the run's own folder");
-  assert.deepEqual(readdirSync(temp), ["agentrun-workflow-run-1"], "nothing beside it in the temporary folder");
+  assert.ok(existsSync(join(worked, "pages")), "the page was drawn where the run works");
+  assert.deepEqual(await readOwnFolderMark(server, "run-1"), { begun: true, marked: !buildBefore && !folderMarkBuild }, buildBefore || folderMarkBuild ? "a run of a build before the journal's mark: begun, and unmarked" : "begun, and marked");
+  if (!buildBefore) assert.deepEqual(readdirSync(temp), ["agentrun-workflow-run-1"], "nothing beside its folder in the temporary folder");
   await between({ own, temp });
   await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 100 } });
   runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1])), name: "runner-b", ...TIMING }));
   const row = await rowWhen(server, atRest, "the raised run comes to rest");
-  return { row, seen, own, folder: runFolder(data, "agent-1", "run-1") };
+  return { row, seen, own, temp, folder: runFolder(data, "agent-1", "run-1"), mark: await readOwnFolderMark(server, "run-1") };
 }
 
 /** The resumed run ended, its decision having seen the page runner A drew, by the path pdf_pages answered. */
@@ -530,20 +637,37 @@ function sawItsPage({ row, seen }) {
   assert.deepEqual(seen.map((image) => [/^pages\/.+\.png$/.test(image.ref), image.png]), [[true, true]], "its decision saw the page it drew, by the path pdf_pages answered");
 }
 
-test("on Archil, a run with no documents folder works in a folder of its own under the temporary folder: parked after drawing its page and resumed by another runner, it finds its page there", async (t) => {
+test("on Archil, a run with no documents folder works in a folder of its own under the temporary folder: parked after drawing its page and resumed by another runner, it finds its page there, and the folder goes with its end", async (t) => {
   const got = await onArchil(t);
   sawItsPage(got);
   assert.ok(!existsSync(got.folder), "no run folder in the data directory");
+  await goneWithin(got.own, "its folder under the temporary folder went with its end");
 });
 
-test("on Archil, a run begun in the shared temporary folder before runs had folders of their own keeps it: resumed with no folder of its own there, it finds its page where it drew it, and is made none", async (t) => {
-  // What a run begun before this change leaves: its page in the temporary folder itself, and no folder of its own there.
-  const got = await onArchil(t, async ({ own, temp }) => {
+test("on Archil, a run begun on this build whose folder under the temporary folder is gone when it resumes (another machine's claim, a restart, a cleanup) works in a fresh folder of its own, never in the shared temporary folder: a page planted there under its page's name is no page of its", async (t) => {
+  // The run's folder gone, and a page laid in the shared temporary folder under the name its page has there.
+  const got = await onArchil(t, { between: async ({ own, temp }) => {
     await rename(join(own, "pages"), join(temp, "pages"));
     await rm(own, { recursive: true });
-  });
+  } });
+  assert.deepEqual(got.seen, [], "the page in the shared temporary folder never reached the decision");
+  assert.equal(got.row.state, "failed", JSON.stringify({ state: got.row.state, summary: got.row.summary }));
+  assert.match(got.row.summary ?? "", /the run's work directory has no file pages\/doc-[0-9a-f]+\/40\/1\.png/, "its decision looked in its own fresh folder, where its page no longer is");
+  assert.ok(existsSync(join(got.temp, "pages")), "the shared folder's files are left");
+});
+
+test("on Archil, a run begun in the shared temporary folder before runs had folders of their own keeps it: resumed, it finds its page where it drew it, and is made no folder of its own", async (t) => {
+  const got = await onArchil(t, { buildBefore: true });
   sawItsPage(got);
-  assert.ok(!existsSync(got.own), "its claim makes it no folder of its own");
+  assert.ok(!existsSync(got.own), "its claims made it no folder of its own");
+});
+
+test("on Archil, a run begun on the build whose mark was its own folder under the temporary folder keeps that folder: resumed, it finds its page there, its journal is marked, and the folder goes with its end", async (t) => {
+  const got = await onArchil(t, { folderMarkBuild: true });
+  sawItsPage(got);
+  assert.ok(!existsSync(join(got.temp, "pages")), "nothing was drawn in the shared temporary folder");
+  assert.deepEqual(got.mark, { begun: true, marked: true }, "its claim on this build marked it on its journal");
+  await goneWithin(got.own, "its folder under the temporary folder went with its end");
 });
 
 test("on Archil, a run given a documents folder works in it, and its calls find a document there as one of its work files: its pages keep the names they had before runs had folders of their own", async (t) => {
@@ -569,4 +693,109 @@ test("on Archil, a run given a documents folder works in it, and its calls find 
   assert.deepEqual(readdirSync(join(docs, "pages")), [asWork], `the page is drawn under the work file's name ${asWork}, not the documents file's ${pagesStem({ base: "documents", rel: "doc.pdf" })}`);
   assert.equal(seen.length, 1, `one image decided on: ${JSON.stringify(seen)}`);
   assert.ok(seen[0].ref.startsWith(`pages/${asWork}/`), `the decision saw it by that name: ${seen[0].ref}`);
+});
+
+test("a run whose claim fails after its folder under the temporary folder was made loses the folder with the end its runner writes", async (t) => {
+  const { removingWorkflowTemp } = await import("../dist/runner/workflow-temp.js");
+  const temp = await scratch(t);
+  const own = runTempFolder(temp, "run-1");
+  const made = [];
+  const words = "the decision providers could not be built here";
+  const decisionProvidersOf = async () => {
+    made.push(existsSync(own));
+    throw new Error(words);
+  };
+  // The runner's end of the run, as a server's runner has it (runner/beside.ts, runner/main.ts).
+  const { row } = await noRunFolder(t, temp, imageJudge, { ref: "page.png" }, { decisionProvidersOf }, { runEnded: removingWorkflowTemp(temp) });
+  assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok((row.summary ?? "").includes(words), `failed in the failure's words: ${row.summary}`);
+  assert.deepEqual(made, [true], "its folder was made before its claim failed");
+  // The runner ends the run, then lets go of what the run kept: the folder goes just after the row is final.
+  await goneWithin(own, "its runner's end of the run removed its folder");
+});
+
+test("a server's runner, beside it or in a process of its own, removes a run's folder under the temporary folder once the run has ended", { timeout: 180_000 }, async (t) => {
+  const { runnerBeside } = await import("../dist/runner/beside.js");
+  const { startRunnerProcess } = await import("../dist/runner/main.js");
+  const { uuidv7 } = await import("../dist/ids.js");
+  // The server's temporary folder, read when its runner starts.
+  const temp = await scratch(t);
+  withEnv(t, { TMPDIR: temp });
+  const starts = [["beside", (data) => runnerBeside(data, { drainMs: 100 })], ["own-process", (data) => startRunnerProcess({ dataDir: data, drainMs: 100, warn: () => {} })]];
+  for (const [where, start] of starts) {
+    const server = await serve(t, { runner: false, harnesses: false });
+    const runner = await start(server.data);
+    let closing;
+    const close = () => (closing ??= runner.close());
+    t.after(close);
+    // The run's id is the caller's, so its folder is there before the run is: as one a claim of it made.
+    const id = uuidv7();
+    const own = runTempFolder(temp, id);
+    await mkdir(own, { mode: 0o700 });
+    await writeFile(join(own, "page.png"), "a page");
+    assert.equal((await server.api("POST", "/agents", flowAgent(`flow-${where}`))).status, 201);
+    const started = await server.api("POST", `/agents/flow-${where}/runs`, { input: { question: "What is six times seven?" }, run_id: id });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(server.api, id, ["completed", "failed", "stopped", "cancelled", "escalated"], { deadlineMs: 60_000 });
+    await goneWithin(own, `${where}: the runner's end of the run removed its folder`);
+    await close();
+    await server.stop();
+  }
+});
+
+test("a run's DELETE, and its agent's, removes its folder under the server's temporary folder", async (t) => {
+  const temp = await scratch(t);
+  const server = await serve(t);
+  const ran = [];
+  for (const agent of ["keeper", "kept-with-agent"]) {
+    const { run_id: id, agent_id: agentId } = await startRun(server.api, agent, "hi");
+    await follow(server.api, id, ["completed", "failed", "cancelled"]);
+    ran.push({ id, agentId });
+  }
+  // The folder a workflow run with no run folder on this machine works in (on Archil, with no documents folder), under
+  // the server's temporary folder, which `temp` stands in for.
+  withEnv(t, { TMPDIR: temp });
+  const folders = [];
+  for (const { id } of ran) {
+    const own = runTempFolder(temp, id);
+    await mkdir(own, { mode: 0o700 });
+    await writeFile(join(own, "page.png"), "a page");
+    folders.push(own);
+  }
+  // The first run deleted alone (agent-delete.ts purgeRun); the second with its agent (purgeAgent).
+  const deleted = await server.api("DELETE", `/runs/${ran[0].id}`);
+  assert.ok(deleted.status < 300, JSON.stringify(deleted.body));
+  const archived = await server.api("POST", `/agents/${ran[1].agentId}/archive`);
+  assert.ok(archived.status < 300, JSON.stringify(archived.body));
+  const agentDeleted = await server.api("DELETE", `/agents/${ran[1].agentId}`);
+  assert.equal(agentDeleted.status, 204, JSON.stringify(agentDeleted.body));
+  assert.deepEqual(folders.map((folder) => existsSync(folder)), [false, false], "each run's folder there went with it: [the run's delete, its agent's]");
+});
+
+test("a runner's start removes the folders under the temporary folder of runs that ended, and keeps a live run's and one of a run its store doesn't know", async (t) => {
+  const { sweepEndedWorkflowTemp } = await import("../dist/runner/workflow-temp.js");
+  const temp = await scratch(t);
+  // run-1 ends (failed: its image is nowhere); run-2 is started once no runner is left to claim it, so it stays queued.
+  const { row, server, close } = await noRunFolder(t, temp, imageJudge, { ref: "page.png" });
+  assert.equal(row.state, "failed");
+  await close();
+  await server.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { ref: "page.png" }, title: "t", place: { mode: "runner" } } });
+  // Each run's folder as a runner that died before the run's end left it, and one of a run another server keeps.
+  for (const run of ["run-1", "run-2", "run-elsewhere"]) {
+    await mkdir(runTempFolder(temp, run), { mode: 0o700 });
+    await writeFile(join(runTempFolder(temp, run), "page.png"), "a page");
+  }
+  await writeFile(join(temp, "unrelated"), "not a run's");
+  const swept = await sweepEndedWorkflowTemp(server, temp);
+  assert.deepEqual(readdirSync(temp).sort(), ["agentrun-workflow-run-2", "agentrun-workflow-run-elsewhere", "unrelated"], "the ended run's folder removed, the rest left");
+  assert.deepEqual(swept, { examined: 3, swept: 1, kept: 2, failed: 0 });
+});
+
+test("an image in the documents folder is opened without following a link: one swapped in after its path was checked is refused", async (t) => {
+  const { readCapped } = await import("../dist/pdf-pages.js");
+  const dir = await scratch(t);
+  await writeFile(join(dir, "real.png"), "png bytes");
+  await symlink(join(dir, "real.png"), join(dir, "link.png"));
+  await assert.rejects(readCapped(join(dir, "link.png"), 64), { code: "ELOOP" }, "the link is not followed");
+  assert.equal(Buffer.from(await readCapped(join(dir, "real.png"), 64)).toString(), "png bytes", "the file itself reads");
 });
