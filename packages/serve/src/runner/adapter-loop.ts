@@ -2128,7 +2128,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const besideNow = async (): Promise<number | null> => (specNow?.runCap?.beside ? await specNow.runCap.beside() : 0);
         const sessions = Object.assign(journalSessions(harness, withAbortSignal(ledgerAbort.signal, BACKGROUND_CONTEXT), { flush: () => deps.flush(), claim }), { beside: besideNow });
         // The same sessions as the run's cap reads them, for the readers of the spend it judges beside it (the end past the
-        // cap, a paid call's pause as it lands): on a run with rates (its spec's runCap.rateOf, limits.rates), each charge
+        // cap, a paid call's pause as it lands, the wrap-up's gate and its note's rest): on a run with rates (its spec's runCap.rateOf, limits.rates), each charge
         // at its provider's rate and what was spent beside them at the rate of a charge naming none (the kernel's
         // ratedSessions, which runCap reads its own booking through). Without rates, `sessions` itself. What is booked and
         // reported reads `sessions`.
@@ -2186,8 +2186,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...keyed, keyGrows, judged, capUsd: capNow, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
         };
         const flushed = { flush: () => deps.flush() };
-        const earlierDecisions = sessionSpendOf(await sessions.read(DECISION_SESSION)).spentUsd;
-        const earlierPaid = sessionSpendOf(await sessions.read(TOOL_SESSION)).spentUsd;
+        const decisionsBefore = await sessions.read(DECISION_SESSION);
+        const paidBefore = await sessions.read(TOOL_SESSION);
+        const earlierDecisions = sessionSpendOf(decisionsBefore).spentUsd;
+        const earlierPaid = sessionSpendOf(paidBefore).spentUsd;
+        // The same as the run's cap reads them: on a run with rates, at their providers' rates (ratedRecords), read once
+        // the spec gives the rates. Before it, or without rates, the figures above.
+        let earlierAtCap: { decisions: number | null; paid: number | null } | undefined;
+        const earlierCapOf = (): { decisions: number | null; paid: number | null } => {
+          const config = specNow?.runCap;
+          if (!config) return { decisions: earlierDecisions, paid: earlierPaid };
+          const rateOf = config.rateOf;
+          return (earlierAtCap ??= rateOf
+            ? { decisions: sessionSpendOf(ratedRecords(decisionsBefore, rateOf, config.servedBy)).spentUsd, paid: sessionSpendOf(ratedRecords(paidBefore, rateOf, config.servedBy)).spentUsd }
+            : { decisions: earlierDecisions, paid: earlierPaid });
+        };
         let decisionsReady: RunDecisions | undefined;
         let decisionsOpen: Promise<RunDecisions> | undefined;
         const decisionsOf = () => (decisionsOpen ??= sessions.open(DECISION_SESSION).then((w) => theCap().decisions(w, flushed)).then((d) => (decisionsReady = d)));
@@ -2210,12 +2223,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             settle: async (id, settled) => (await decisionsOf()).settle(id, settled),
             spentUsd: () => (decisionsReady ? decisionsReady.spentUsd() : earlierDecisions),
             heldUsd: (flying) => decisionsReady?.heldUsd(flying) ?? 0,
+            capSpentUsd: () => (decisionsReady ? decisionsReady.capSpentUsd() : earlierCapOf().decisions),
+            capHeldUsd: (flying) => decisionsReady?.capHeldUsd(flying) ?? 0,
           },
           paid: {
             admit: async (request) => (await paidOf()).admit(request),
             settle: async (id, usd, options) => (await paidOf()).settle(id, usd, options),
             spentUsd: () => (paidReady ? paidReady.spentUsd() : earlierPaid),
             heldUsd: (flying) => paidReady?.heldUsd(flying) ?? 0,
+            capSpentUsd: () => (paidReady ? paidReady.capSpentUsd() : earlierCapOf().paid),
+            capHeldUsd: (flying) => paidReady?.capHeldUsd(flying) ?? 0,
           },
           // Lazy, as main's process takes them (portModels(() => sessionPort?.(...))): a spec takes them at its build, and
           // each request reads the session's port then, there once the session is open.
@@ -2555,14 +2572,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // What the run spent on its sessions other than this claim's model session, its decisions' and its paid calls' (an
         // earlier session's, a grade's), summed as overCap sums them; null while any is unknown. Read at the claim and again
         // after each request is admitted (the note is placed before its own request's admission, so it reads the last).
+        // On a run with rates, each charge at its provider's rate (capSessions), as the cap and the ledgers' cap readers
+        // (capSpentUsd) count them.
         const restOf = async (): Promise<number | null> => {
           // And what was spent beside the run on its behalf (its audit's shadow run).
-          const beside = await besideNow();
+          const beside = await capSessions.beside();
           if (beside === null) return null;
           let rest = beside;
           const absorbed = absorbedProviders(process.env);
-          for (const key of await sessions.keys()) {
-            const records = await sessions.read(key);
+          for (const key of await capSessions.keys()) {
+            const records = await capSessions.read(key);
             if (key === DECISION_SESSION || key === TOOL_SESSION) {
               // Their ledgers' spend is added beside this; what an absorbed provider charged there is not the cap's.
               const all = sessionSpendOf(records).spentUsd;
@@ -2600,8 +2619,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         freeMade = madeBefore;
         localMade = localBefore;
+        // The typical cost is the cap's: on a run with rates, each answer at its provider's rate (ratedRecords; a live one at
+        // its booking's capRate), as the reserve's other figures (requestFigures) are.
+        const claimRateOf = specNow?.runCap?.rateOf;
+        const costRecords = claimRateOf ? ratedRecords(claimRecords, claimRateOf, specNow?.runCap?.servedBy) : claimRecords;
         const capNote: { costs: number[]; restUsd: number | null; live?: true; lastFigures?: RequestFigures; lastModel?: string; lastEffort?: string } = {
-          costs: claimRecords.flatMap((record) => {
+          costs: costRecords.flatMap((record) => {
             if (record.kind !== RUNNER_RECORDS.turn) return [];
             const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
             const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
@@ -2704,9 +2727,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (reflecting) return undefined;
           const config = specNow?.runCap;
           const capModel = config?.modelOf(model);
-          const sessionSpent = bookingNow?.spentUsd();
-          const decided = ledger.decisions.spentUsd();
-          const paidSpent = ledger.paid.spentUsd();
+          // Each as the cap reads it: on a run with rates, every charge at its provider's rate (capSpentUsd, capHeldUsd).
+          const sessionSpent = bookingNow?.capSpentUsd();
+          const decided = ledger.decisions.capSpentUsd();
+          const paidSpent = ledger.paid.capSpentUsd();
           const rest = capNote.restUsd;
           const capUsd = capNow();
           if (!config || !capModel) return undefined;
@@ -2718,8 +2742,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // held (hold-only or pending) at its hold. Unknown gives none.
           const pool: number[] = [];
           const into = (holdsUsd: readonly number[]): number => (pool.push(...holdsUsd), 0);
-          const stays = bookingNow?.heldUsd(into);
-          const inFlight = stays == null ? stays : stays + ledger.decisions.heldUsd(into) + ledger.paid.heldUsd(into) + inFlightAt(pool, reserveUsd);
+          const stays = bookingNow?.capHeldUsd(into);
+          const inFlight = stays == null ? stays : stays + ledger.decisions.capHeldUsd(into) + ledger.paid.capHeldUsd(into) + inFlightAt(pool, reserveUsd);
           // The free-model limit's wrap-up (free.ts): the same note and offer, one per run and limit, on a request of a free
           // model. The dollar cap's note, when it is due on this request, goes first: one note per request, and it is told
           // once, so the free one waits for the next request (or never comes, the run having answered).
@@ -2762,6 +2786,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           label: spec.session.label,
           beforeRequest,
           note: takeNote,
+          // On a run with rates, the booking keeps the cap's reading of its spend and holds beside its own (capSpentUsd):
+          // the wrap-up's note counts it, as the cap does.
+          ...(spec.runCap?.rateOf ? { rateOf: spec.runCap.rateOf, ...(spec.runCap.servedBy ? { servedBy: spec.runCap.servedBy } : {}) } : {}),
           // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(deps.redact),
           // A request that took it and left before its admission gives it back: the next request may take it at once.
@@ -2773,7 +2800,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the harness's own is not one of them).
             // (A price from the host's table, `estimated`, is a cost; what bookCut tells of an earlier claim's requests, owed
             // at their hold or cut, comes before `capNote.live` and is never one.)
-            if (capNote.live && event.type === "request_end" && event.host === undefined && !notOwn.has(event.turn) && typeof event.usage.usd === "number" && event.usage.usd > 0 && !event.usage.cut && !event.usage.givenBack) capNote.costs.push(event.usage.usd);
+            if (capNote.live && event.type === "request_end" && event.host === undefined && !notOwn.has(event.turn) && typeof event.usage.usd === "number" && event.usage.usd > 0 && !event.usage.cut && !event.usage.givenBack) capNote.costs.push(event.usage.usd * (bookingNow?.capRate(event.turn) ?? 1));
             // A request that billed more input than the bound its hold was priced on (the booking's holdShort): one warn
             // line, ids and figures only (print.ts warnHoldShort). Its booking, the hold and the cap are as they were.
             warnHoldShort(claim.runId, spec.adapter.id, event);
@@ -2850,10 +2877,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // What the run keeps back to answer, priced on the main model's last request admitted on this claim (its next one
           // is priced at least as high): none yet, no wrap-up, as no tool call comes before a request.
           const reserveUsd = reserveOf(capNote.lastFigures);
-          // What was spent beside the run on its behalf counts as taken, as its sessions' spend does.
-          const beside = await besideNow();
+          // What was spent beside the run on its behalf counts as taken, as its sessions' spend does. On a run with rates,
+          // each at its provider's rate (capSessions), as the cap counts them.
+          const beside = await capSessions.beside();
           const reads: WrapUpRead[] = [];
-          for (const key of await sessions.keys()) reads.push({ read: sessionSpendOf(await sessions.read(key)) });
+          for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(await capSessions.read(key)) });
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
           const reachUsd = capReachOf(capUsd, ceilingNow())!;
           if (!wrappingUp(reachUsd, wrapUpTaken(reads, beside, reserveUsd), reserveUsd)) return undefined;
