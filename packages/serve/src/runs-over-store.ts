@@ -471,6 +471,9 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  cannot run), the uploads check, the place fallback, the title's redaction, the plane's settings and key environment, and
  *  the per-server run choices (approvers, documents, box reach). The switch wires the server's own to each; a start calls
  *  them in the old order, with the old words. */
+/** Why a workflow run's start with file_ids is refused on a server that keeps runs' folders on Archil. */
+export const WORKFLOW_FILES_ON_ARCHIL = "A workflow run on this server can't read attached files yet: this server keeps runs' folders on Archil, and a workflow run doesn't work in its folder there.";
+
 export interface StartDeps {
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
@@ -507,6 +510,9 @@ export interface StartDeps {
   /** The uploaded files named by file_ids, ready to copy; throws when one is not ready (server.ts uploads.readyFiles). The
    *  copy into the run's work/ is the runner's at its claim; this only checks they are ready before the run starts. */
   readyFiles(ids: readonly unknown[]): Promise<unknown>;
+  /** Whether this server keeps runs' folders on Archil (Mode 2): `loadArchilSettings(store, env) !== undefined`, the test a
+   *  workflow run's claim chooses its work folder by (runner/workflow-spec.ts workFolderOf). Absent: it does not. */
+  runFoldersOnArchil?(): Promise<boolean>;
   /** Holds the run's files for it (uploads.ts Uploads.hold) before its row is written, so a file deleted after the start
    *  is still the run's at its claim; `release` lets go of a hold whose run was never written (or was another's). */
   readonly files?: {
@@ -1005,6 +1011,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);
   // A native job's tool calls are its source's own, past this server's gate: its quotas could be kept by nothing.
   if (native && body.tool_quotas !== undefined) throw invalid([{ field: "tool_quotas", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_quotas.", fix: "Remove tool_quotas." }]);
+  // A workflow run never works in its folder on Archil (runner/workflow-spec.ts workFolderOf), so files placed there would
+  // never reach it: refused before anything is held or placed (withHeldFiles).
+  if (fileIds.length && revision.kind === "workflow" && (await deps.runFoldersOnArchil?.())) throw invalid([{ field: "file_ids", reason: "not_allowed", message: WORKFLOW_FILES_ON_ARCHIL, fix: "Start the run without file_ids." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
