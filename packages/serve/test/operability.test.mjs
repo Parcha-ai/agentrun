@@ -122,6 +122,50 @@ test("one log line per request (method, path without its query, status, ms), per
   assert.deepEqual(of("step").map((s) => [s.run, s.step]), [[run.run_id, "run.create"], [run.run_id, "run.queued"]]);
 });
 
+test("a request the server answers 5xx is said at error (its line's level=error, which ships it as an error record); one answered 2xx or 4xx says no level", { timeout: 120_000 }, async (t) => {
+  const { openStore } = await import("../dist/store/index.js");
+  // The server's own store, through a double that passes every call through until `broken`, then throws on any (the
+  // double of live-route.test.mjs): a read the route makes fails, and the route answers 500.
+  let broken = false;
+  const guarded = (fn, self) => (...args) => {
+    if (broken) throw new Error("the store is down");
+    return fn.apply(self, args);
+  };
+  const breaking = async (options) => {
+    const real = await openStore(options);
+    const part = (value) => new Proxy(value, {
+      get(target, key) {
+        const inner = Reflect.get(target, key);
+        if (typeof inner === "function") return guarded(inner, target);
+        return inner !== null && typeof inner === "object" ? part(inner) : inner;
+      },
+    });
+    return new Proxy(real, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value === "function") return guarded(value, target);
+        return value !== null && typeof value === "object" && value !== target ? part(value) : value;
+      },
+    });
+  };
+  const lines = [];
+  const server = await serve(t, { runner: false, openStore: breaking, log: (line) => lines.push(line) });
+  const api = client(server.baseUrl, server.token);
+  assert.equal((await api("GET", "/runs")).status, 200);
+  assert.equal((await client(server.baseUrl, "wrong-token-value")("GET", "/agents")).status, 401);
+  broken = true;
+  try {
+    assert.equal((await api("GET", "/runs")).status, 500);
+  } finally {
+    broken = false;
+  }
+  const requests = () => lines.filter((line) => line.includes(" event=request ")).map(fields);
+  for (let i = 0; i < 100 && requests().filter((r) => r.path === "/v2/runs").length < 2; i++) await sleep(20);
+  const said = requests().map((r) => [r.method, r.path, r.status, r.level]);
+  assert.deepEqual(said.filter(([, path]) => path === "/v2/runs"), [["GET", "/v2/runs", "200", undefined], ["GET", "/v2/runs", "500", "error"]], JSON.stringify(said));
+  assert.deepEqual(said.filter(([, path]) => path === "/v2/agents"), [["GET", "/v2/agents", "401", undefined]], "a refused credential is the caller's doing: no level");
+});
+
 test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers, start relist, run and refused-credential lines stay", async (t) => {
   withEnv(t, { AGENTRUN_LOG: "quiet" });
   const lines = [];
