@@ -26,10 +26,24 @@ const PLACEHOLDER: Record<string, unknown> = {
   state: {}, when: { predicate: "" }, deadline_s: 0,
 };
 
-/** Every label and state key the document names, so a new node's name is fresh. */
+const own = (value: unknown, key: string): unknown =>
+  value && typeof value === "object" && Object.prototype.hasOwnProperty.call(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+
+/** Every name a new node's key could take from another: each label and state key the document names, and, for the
+ *  document and each child workflow, the keys its run starts with (its input schema's properties, and the keys a
+ *  workflow node passes into its child) and the head of its output path. A node named after an input would overwrite
+ *  it. */
 function namesIn(value: unknown, into = new Set<string>()): Set<string> {
   if (Array.isArray(value)) for (const inner of value) namesIn(inner, into);
   else if (value && typeof value === "object") {
+    if (own(value, "root") !== undefined) {
+      const properties = own(own(own(value, "schemas"), String(own(own(value, "input"), "schemaId"))), "properties");
+      if (properties && typeof properties === "object") for (const key of Object.keys(properties)) into.add(key);
+      const path = own(own(value, "output"), "path");
+      if (typeof path === "string") into.add(path.split(".")[0]);
+    }
+    const passed = own(value, "node") === "workflow" ? own(value, "input") : undefined;
+    if (passed && typeof passed === "object") for (const key of Object.keys(passed)) into.add(key);
     for (const [key, inner] of Object.entries(value)) {
       if ((key === "label" || key === "as" || key === "failedAs") && typeof inner === "string") into.add(inner);
       else namesIn(inner, into);

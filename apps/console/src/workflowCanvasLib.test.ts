@@ -60,6 +60,17 @@ const code = (label: string) => ({ node: "code", label, code: "(s) => s" });
 const flow = (root: unknown) => ({ v: 2, name: "t", root });
 
 describe("the palette", () => {
+  it("names a new node with no name a workflow already starts with, passes into a child, or ends on", () => {
+    // The input's properties are the state the run starts with: an agent named after one would overwrite it.
+    const withInput = { v: 2, name: "t", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { agent_1: { type: "string" } } } }, root: code("a") };
+    expect(minimalNode("agent", withInput).label).toBe("agent_2");
+    // A child workflow starts with the keys its parent passes in, and its own input's properties.
+    const withChild = { v: 2, name: "t", root: { node: "workflow", label: "sub", input: { agent_1: "{a}" }, out: "o",
+      workflow: { v: 2, name: "c", input: { schemaId: "CIn" }, schemas: { CIn: { type: "object", properties: { agent_2: {} } } }, root: code("b") } } };
+    expect(minimalNode("agent", withChild).label).toBe("agent_3");
+    // The output path's head is the key the workflow answers with.
+    expect(minimalNode("agent", { v: 2, name: "t", output: { schemaId: "Out", path: "agent_1.text" }, root: code("a") }).label).toBe("agent_2");
+  });
   it("offers the vocabulary's kinds but the containers, which wrapping makes", () => {
     const offered = PALETTE.flatMap((g) => g.kinds);
     expect(offered.length).toBeGreaterThan(0);
