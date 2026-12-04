@@ -484,59 +484,47 @@ describe("NodeForm, choices from the server", () => {
     expect(options.find((option) => option.value === "strong")!.text).toContain("acme/large-3");
   });
   /** A tools field's boxes: each one's tool, whether it is ticked or shut, and its words. */
-  const boxesOf = (host: Element) => [...fieldOf(host, "tools").querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not([data-unset])')]
+  const boxesOf = (host: Element) => [...fieldOf(host, "tools").querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
     .map((box) => ({ value: box.value, checked: box.checked, disabled: box.disabled, text: box.closest("label")?.textContent ?? "" }));
-  /** The box ticked while the field is not set, which gives the node every tool its host gives a node. */
-  const everyTool = (host: Element) => fieldOf(host, "tools").querySelector<HTMLInputElement>("input[data-unset]");
-  const tick = async (host: Element, tool: string) => { await act(async () => { fieldOf(host, "tools").querySelector<HTMLInputElement>(`input[value="${tool}"]:not([data-unset])`)!.click(); }); };
-  const tickEvery = async (host: Element) => { await act(async () => { everyTool(host)!.click(); }); };
+  const tick = async (host: Element, tool: string) => { await act(async () => { fieldOf(host, "tools").querySelector<HTMLInputElement>(`input[value="${tool}"]`)!.click(); }); };
   it("offers a model node's tools among those the server lets a node name, one that does not run here shut with its reason", () => {
     for (const path of ["/root/steps/1", "/root/steps/2", "/root/steps/3", "/root/steps/13"]) {
       const host = mount(allKinds, path, { options: { capabilities } });
       expect(fieldOf(host, "tools").getAttribute("data-choice"), path).toBe("many");
-      // Not set: the node gets every tool its host gives a node, each one here that runs, which the boxes show, shut.
-      expect(everyTool(host)?.checked, path).toBe(true);
-      expect(everyTool(host)!.closest("label")?.textContent).toContain("Every tool this host gives a node");
+      // Left out, a node's tools are none: the server's runner gives a model node only the tools it names. So nothing
+      // shows ticked, and no box stands for the field left out.
+      expect(fieldOf(host, "tools").querySelector("[data-unset]"), path).toBeNull();
       const boxes = boxesOf(host);
-      expect(boxes.map((box) => [box.value, box.checked, box.disabled]), path).toEqual([["read", true, true], ["web_fetch", true, true], ["browser", false, true]]);
+      expect(boxes.map((box) => [box.value, box.checked, box.disabled]), path).toEqual([["read", false, false], ["web_fetch", false, false], ["browser", false, true]]);
+      expect(fieldOf(host, "tools").textContent).toContain("None ticked: the node runs without tools.");
       expect(boxes[1]!.text).toContain("Reads a web page.");
       expect(boxes[0]!.text).toContain("Read a file.");
       expect(boxes[2]!.text).toContain("Needs BROWSERBASE_API_KEY.");
       drop(host);
     }
   });
-  it("names only the tools ticked once every tool is unticked, none ticked being no tools, and every tool ticked again removing the field", async () => {
+  it("writes the tools ticked and no other, none ticked as an empty list", async () => {
     const onDoc = vi.fn<Edit>();
     const path = "/root/steps/1";
     const host = mount(allKinds, path, { onDoc, options: { capabilities } });
-    await tickEvery(host);
-    const given = setField(allKinds, path, "tools", ["read", "web_fetch"]);
-    expect(onDoc.mock.calls[0]).toEqual([given.doc, given]);
-    expect(boxesOf(host).map((box) => [box.value, box.checked, box.disabled])).toEqual([["read", true, false], ["web_fetch", true, false], ["browser", false, true]]);
-    await tick(host, "read");
-    const one = setField(given.doc, path, "tools", ["web_fetch"]);
-    expect(onDoc.mock.calls[1]).toEqual([one.doc, one]);
     await tick(host, "web_fetch");
-    // An empty list gives the node no tools; leaving the field out would give it every one.
+    const one = setField(allKinds, path, "tools", ["web_fetch"]);
+    expect(onDoc.mock.calls[0]).toEqual([one.doc, one]);
+    await tick(host, "web_fetch");
     const none = setField(one.doc, path, "tools", []);
-    expect(onDoc.mock.calls[2]).toEqual([none.doc, none]);
-    expect(at(none.doc, path).tools).toEqual([]);
-    expect(everyTool(host)!.checked).toBe(false);
+    expect(onDoc.mock.calls[1]).toEqual([none.doc, none]);
     expect(fieldOf(host, "tools").textContent).toContain("None ticked: the node runs without tools.");
     await tick(host, "read");
-    const back = setField(none.doc, path, "tools", ["read"]);
-    expect(onDoc.mock.calls[3]).toEqual([back.doc, back]);
-    await tickEvery(host);
-    const every = setField(back.doc, path, "tools", undefined);
-    expect(onDoc.mock.calls[4]).toEqual([every.doc, every]);
-    expect(at(every.doc, path).tools).toBeUndefined();
+    await tick(host, "web_fetch");
+    await tick(host, "read");
+    // Each write names what is ticked then, in the order ticked: never a tool nobody ticked.
+    expect(onDoc.mock.calls.map(([doc]) => at(doc, path).tools)).toEqual([["web_fetch"], [], ["read"], ["read", "web_fetch"], ["web_fetch"]]);
   });
   it("keeps a tool the node names that the server does not list, or does not run, ticked and open", async () => {
     const onDoc = vi.fn<Edit>();
     const path = "/root/steps/1";
     const doc = setField(allKinds, path, "tools", ["browser", "mystery"]).doc;
     const host = mount(doc, path, { onDoc, options: { capabilities } });
-    expect(everyTool(host)!.checked).toBe(false);
     expect(boxesOf(host).map((box) => [box.value, box.checked, box.disabled])).toEqual([["read", false, false], ["web_fetch", false, false], ["browser", true, false], ["mystery", true, false]]);
     await tick(host, "mystery");
     const expected = setField(doc, path, "tools", ["browser"]);

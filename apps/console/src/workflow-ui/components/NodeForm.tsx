@@ -293,30 +293,22 @@ const OTHER = "*";
 /** A field whose value is one of a known set: a picker of the set, with Not set first for a field the node may leave
  *  out, and where the set may lack a value, a last choice that opens a text field for it, which writes once the focus
  *  leaves it or Enter is pressed; or some of one: a box for each, a new one ticked going last, and none ticked removing
- *  the field. Where leaving the list out means something other than none (`unset`), a first box stands for that: ticked
- *  while the field is left out, the boxes below then showing what the node gets (each choice that can be picked), shut;
- *  unticking it names those, and none ticked below is an empty list. A choice writes at once. */
+ *  the field, or, with `none`, writing an empty list and saying what that means. A choice writes at once. */
 function ChoiceControl({ field, choices, value, onValue }: { field: NodeField; choices: FieldChoices; value: unknown; onValue: (value: unknown) => void }) {
   const [typed, setTyped] = React.useState<string>();
   if (choices.many) {
     const ticked = Array.isArray(value) ? (value as string[]) : [];
-    const unset = choices.unset !== undefined && value === undefined;
-    const given = choices.options.filter((option) => !option.disabled).map((option) => option.value);
     return (
       <div className="space-y-2">
-        {choices.unset !== undefined && (
-          <Checkbox data-unset="" value="" label={choices.unset} checked={unset} note={unset ? "Untick to name only some." : undefined}
-            onChange={(event) => onValue(event.target.checked ? undefined : given)} />
-        )}
         {choices.options.map((option) => (
-          <Checkbox key={option.value} value={option.value} label={<span className="font-mono">{option.label}</span>} note={option.description} disabled={unset || option.disabled}
-            checked={unset ? !option.disabled : ticked.includes(option.value)}
+          <Checkbox key={option.value} value={option.value} label={<span className="font-mono">{option.label}</span>} note={option.description} disabled={option.disabled}
+            checked={ticked.includes(option.value)}
             onChange={(event) => {
               const next = event.target.checked ? [...ticked, option.value] : ticked.filter((name) => name !== option.value);
-              onValue(next.length || choices.unset !== undefined ? next : undefined);
+              onValue(next.length || choices.none !== undefined ? next : undefined);
             }} />
         ))}
-        {choices.none && !unset && ticked.length === 0 && <p className="text-small text-muted-foreground">{choices.none}</p>}
+        {choices.none && ticked.length === 0 && <p className="text-small text-muted-foreground">{choices.none}</p>}
       </div>
     );
   }
