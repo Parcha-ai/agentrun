@@ -302,6 +302,40 @@ test("a host whose bridge carries ready, whose log stream breaks before ready sa
 	await provider.release(next, "delete");
 });
 
+test("a refused build is refused by its own id, never its name: once forgotten, a new build under the same name is taken, and the next create starts from it", async () => {
+	const { fake, provider } = inBridge();
+	const image = made(await provider.bakeImage("img"));
+	const first = fake.images.get(image).build;
+	fake.tamper(image);
+	assert.equal((await create(provider)).ok, false, "refused for the daemon it holds");
+	assert.deepEqual(fake.forgotten, [image]);
+	assert.equal(made(await provider.bakeImage("img")), image, "built again under the same name");
+	assert.notEqual(fake.images.get(image).build, first, "a build of its own");
+	const next = made(await create(provider));
+	assert.equal(fake.machines.get(next.id).request.image, image, "the next create starts from the new build");
+	assert.deepEqual(runsOf(fake, next.id), ["run ready-stdio"], "no install");
+	await provider.release(next, "delete");
+});
+
+test("a refused build whose delete failed is never taken again: find and the build both answer it, by its id, so creates install the daemon", async () => {
+	const { fake, provider } = inBridge({
+		onStep: (step) => {
+			if (step === "forget") throw new Error("500: the delete failed");
+		},
+	});
+	const image = made(await provider.bakeImage("img"));
+	const first = fake.images.get(image).build;
+	fake.tamper(image);
+	assert.equal((await create(provider)).ok, false, "refused for the daemon it holds");
+	assert.equal(fake.images.get(image).build, first, "its delete failed: the vendor still holds it");
+	const again = await provider.bakeImage("img");
+	assert.equal(again.ok, false, "the same build, answered again, is never the image");
+	assert.match(again.error.message, /refused here/);
+	const next = made(await create(provider));
+	assert.equal(fake.machines.get(next.id).request.image, "img", "the next create installs");
+	await provider.release(next, "delete");
+});
+
 test("a host whose names are unique and whose create answers the machine: nothing is listed or read before the create, and nothing read of the machine before its first command (ready)", async () => {
 	const { fake, provider } = setup({ answersMachine: true, facts: { uniqueNames: true } });
 	made(await provider.bakeImage("img"));

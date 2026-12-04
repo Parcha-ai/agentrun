@@ -196,7 +196,9 @@ const START = Date.now();
  *    before builds over it: the same id, now the new build's.
  *  - build: with bake, the hook has build (MachineBake.build), Daytona's way: "ok" (the image, named the bake's name,
  *    holds the daemon given and the entrypoint's script, which only idles: a machine of it starts as a baked one does),
- *    "fail" (it throws), or "hold" (it answers once fake.releaseBake() is called). Each build is in fake.builds.
+ *    "fail" (it throws), or "hold" (it answers once fake.releaseBake() is called). Each build is in fake.builds. Each
+ *    build has an id of its own (BakedImage.build, Daytona's snapshot id), which find answers too; a build of a name the
+ *    fake holds answers that build, as Daytona's 409 does, and builds nothing.
  *  - answersMachine: create answers the machine as the vendor's answer reads it ({ id, machine }), as Daytona's POST does.
  *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
  *  - oneShot: the host has run (MachineHost.run), Daytona's process/execute: one call runs a whole command as exec
@@ -1073,7 +1075,7 @@ export function fakeHost({
 										await step("find", ctx);
 										fake.finds.push(name);
 										const held = [...fake.images.entries()].find(([, one]) => one.name === name);
-										return held === undefined ? undefined : { image: held[0] };
+										return held === undefined ? undefined : { image: held[0], ...(held[1].build === undefined ? {} : { build: held[1].build }) };
 									},
 								}
 							: {}),
@@ -1118,8 +1120,12 @@ export function fakeHost({
 											await wait.promise;
 										}
 										if (build === "fail") throw new Error("500: the build failed");
-										fake.images.set(req.name, { daemon: { path: DAEMON, bytes: Buffer.from(req.daemon) }, name: req.name, built: true, script: req.entrypoint.script, from: req.image });
-										return { image: req.name };
+										// A name the vendor holds is that build's (Daytona's 409, then that snapshot polled): no new build.
+										const had = fake.images.get(req.name);
+										if (had !== undefined) return { image: req.name, build: had.build };
+										const id = `build-${++counter}`;
+										fake.images.set(req.name, { daemon: { path: DAEMON, bytes: Buffer.from(req.daemon) }, name: req.name, built: true, build: id, script: req.entrypoint.script, from: req.image });
+										return { image: req.name, build: id };
 									},
 								}),
 						async forget(image, ctx) {
