@@ -160,6 +160,67 @@ test("a start that fails after hello because an older instance deleted this mach
 	made(await provider.release(answer, "delete"));
 });
 
+test("the last convergence read starts at the bridge's hello: its listing is asked while the reads from inside are still held", async () => {
+	const requestId = requestOf();
+	let ctx;
+	let seen;
+	ctx = await setup({
+		onStep: async (step, machine) => {
+			if (step !== "exec.run" || machine?.labels?.[NAME] !== nameOf(requestId) || seen !== undefined) return;
+			// The gate's probe inside, held: the request's listing, the first read and the last are asked before it ends.
+			await whenOr(() => ctx.listed() >= 3, 1_000);
+			seen = ctx.listed();
+		},
+	});
+	const ref = made(await ctx.provider.create(SPEC, { requestId }));
+	assert.equal(seen, 3, "the last read's listing was asked while the probe inside was held");
+	made(await ctx.provider.release(ref, "delete"));
+});
+
+test("a racing instance's older machine first listed at the last read is settled before the answer: the older answered, this create's machine deleted", async () => {
+	const requestId = requestOf();
+	let ctx;
+	let other;
+	ctx = await setup({
+		onStep: (step) => {
+			if (step === "list" && ctx.listed() === 3 && other === undefined) other = racer(ctx.fake, ctx.donor, requestId);
+		},
+	});
+	const answer = made(await ctx.provider.create(SPEC, { requestId }));
+	assert.equal(answer.id, other.id, "the older machine is the request's computer");
+	assert.deepEqual(ctx.fake.live().map((m) => m.id), [other.id], "one machine of the request left");
+	made(await ctx.provider.release(answer, "delete"));
+});
+
+test("a racing instance's older machine first listed after the last read began and before the reads from inside end: this create answers its own, and the listing's check from the answer on deletes it, with a note", async () => {
+	const requestId = requestOf();
+	const marks = [];
+	const notes = [];
+	let told;
+	const said = new Promise((done) => (told = done));
+	let ctx;
+	let other;
+	ctx = await setup({
+		onNote: (note) => {
+			if (!note.note.startsWith("the listing by the labels")) return;
+			notes.push(note);
+			told(note);
+		},
+		onStep: async (step, machine) => {
+			if (step !== "exec.run" || machine?.labels?.[NAME] !== nameOf(requestId) || other !== undefined) return;
+			await whenOr(() => marks.includes("converge.last"), 300);
+			other = racer(ctx.fake, ctx.donor, requestId);
+		},
+	});
+	const answer = made(await ctx.provider.create(SPEC, { requestId, mark: (step) => marks.push(step) }));
+	assert.notEqual(answer.id, other.id, "the last read had listed before the other machine was, so this create answered its own");
+	const note = await Promise.race([said, pause(3_000).then(() => undefined)]);
+	assert.ok(note !== undefined, "the listing's check said what it settled");
+	assert.match(note.note, new RegExp(`shows ${other.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${answer.name} \\(machine ${answer.id}\\) was deleted$`));
+	assert.deepEqual(ctx.fake.live().map((m) => m.id), [other.id], "the older alone is left");
+	assert.equal(notes.length, 1);
+});
+
 test("a host that looks a name up whole (facts.labels.named) and an Archil computer keep the reads before and after the start: the first read ends before the machine is read, the last after the inside reads", async () => {
 	const TOKEN = "tok-hosted-archil-0123456789abcdef";
 	const ARCHIL = { image: "agentrun-archil", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: "agents/a1/runs/r1/work", token: TOKEN } };
