@@ -21,6 +21,8 @@ import { realProcesses } from "./workspace-fake-processes.mjs";
 const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed } = await import("../dist/runner/claude-attach.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf } = await import("../dist/runner/pane-drivers.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
+const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
+const { MCP_SERVER_NAME } = await import("../dist/tool-names.js");
 const { CLAUDE_CLI, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 
@@ -63,6 +65,17 @@ test("a Claude Code pane: its CLI's words, its driver, its conversations' folder
   assert.equal(PANE_SH, fileURLToPath(new URL("../dist/runner/pane-sh.js", import.meta.url)), "the prefix's program is the package's own dist/runner/pane-sh.js");
   assert.equal(linkScript("/workspace"), "");
   assert.match(linkScript("/srv/it's"), /ln -s \/workspace '\/srv\/it'\\''s'/);
+});
+
+test("the session's file server has a name no agent's MCP server can take, so an agent's server named `sandbox` sits beside it and never replaces it", () => {
+  assert.ok(!MCP_SERVER_NAME.test(SANDBOX_MCP), `${SANDBOX_MCP} is no name a saved MCP server can have`);
+  const mcp = { name: "agentrun", url: "http://127.0.0.1:4100/mcp", token: "pane-token", tools: ["web_search"], servers: [{ name: "sandbox", url: "http://127.0.0.1:4100/mcp/sandbox", tools: ["read"] }] };
+  const config = claudeMcpConfig({ name: SANDBOX_MCP, url: "http://127.0.0.1:4200/mcp", token: "files-token" }, mcp);
+  assert.deepEqual(config.mcpServers[SANDBOX_MCP], { type: "http", url: "http://127.0.0.1:4200/mcp", headers: { Authorization: "Bearer files-token" } }, "the session's file server, on its own token");
+  assert.equal(config.mcpServers.sandbox.url, "http://127.0.0.1:4100/mcp/sandbox", "the agent's server, beside it");
+  const offered = claudeOffered(["read", "write", "edit"], SANDBOX_MCP, mcp);
+  for (const tool of ["read", "write", "edit"]) assert.ok(offered.includes(`mcp__${SANDBOX_MCP}__${tool}`), tool);
+  assert.ok(offered.includes("mcp__sandbox__read"), "the agent's own tool, by its own server's name");
 });
 
 test("a Claude pane of an agent with its own MCP server: the driver hands it on, the policy offers its granted tool, its settings allow it, and its MCP config names it on the pane's token", async (t) => {
@@ -109,7 +122,7 @@ function script() {
     const answer = request.tools.includes("Bash");
     if (!answer || !request.text.includes("RUN-IT")) return { text: "Pane title" };
     if (toolResults(request.messages).length === 0) return { tool: { name: "Bash", input: { command: "echo from-box > made.txt && cat made.txt && pwd", description: "Make a file" } } };
-    if (toolResults(request.messages).length === 1) return { tool: { name: "mcp__sandbox__read", input: { path: "made.txt" } }, text: "READ-BACK" };
+    if (toolResults(request.messages).length === 1) return { tool: { name: `mcp__${SANDBOX_MCP}__read`, input: { path: "made.txt" } }, text: "READ-BACK" };
     return { text: "ALL-DONE in the box" };
   };
 }
@@ -192,7 +205,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
 
   const answers = model.messages().filter((r) => r.tools.includes("Bash"));
   const offered = [...new Set(answers.flatMap((r) => r.tools))].sort();
-  assert.deepEqual(offered, [...CLAUDE_PANE_BUILTINS, "mcp__sandbox__edit", "mcp__sandbox__read", "mcp__sandbox__write"].sort(), "its tools: the pane's built-ins and the sandbox's files, nothing that reads the runner");
+  assert.deepEqual(offered, [...CLAUDE_PANE_BUILTINS, ...["edit", "read", "write"].map((tool) => `mcp__${SANDBOX_MCP}__${tool}`)].sort(), "its tools: the pane's built-ins and the sandbox's files, nothing that reads the runner");
   assert.ok(answers.some((r) => (r.headers["anthropic-beta"] ?? "").includes(CLAUDE_PANE_BETA)), "the terminal UI's beta passed the policy");
   assert.ok(model.messages().every((r) => r.status === 200), JSON.stringify(model.messages().map((r) => [r.status, r.refused])));
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
