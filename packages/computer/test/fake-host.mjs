@@ -201,6 +201,8 @@ const START = Date.now();
  *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
  *  - oneShot: the host has run (MachineHost.run), Daytona's process/execute: one call runs a whole command as exec
  *    would, its output whole once it ends. Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
+ *  - readyBreaks: how many ready-stdio bridges have their streams break before ready says a word, as a vendor's log
+ *    stream that dropped: nothing on stderr, stdout failed, whatever ready did in the machine.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -247,6 +249,7 @@ export function fakeHost({
 	build,
 	answersMachine = false,
 	oneShot = false,
+	readyBreaks = 0,
 } = {}) {
 	const machines = new Map();
 	const held = [];
@@ -721,6 +724,10 @@ export function fakeHost({
 			// ready-stdio: [d, r, then ready's arguments]: ready with every word of it on stderr (none on stdout, where the
 			// protocol's first frame goes), and only once it passed, the done line, then the bridge.
 			queueMicrotask(() => {
+				if (readyBreaks > 0) {
+					readyBreaks--;
+					return proc.break(new Error("the log stream broke"));
+				}
 				const [code, stderr] = readyOn(m, { out: proc.err }, script.args.slice(2));
 				if (stderr) proc.err.push(stderr);
 				if (code !== 0) return proc.exit(code);

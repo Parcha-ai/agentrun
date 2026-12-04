@@ -284,6 +284,24 @@ test("a host whose bridge carries ready, whose bridge never answers: a hello tim
 	assert.deepEqual(fake.forgotten, [], `the image stands: ${image}`);
 });
 
+test("a host whose bridge carries ready, whose log stream breaks before ready says a word: the create fails, never refused, and the image and its pool are kept (forget is never called); the next create starts from it", async () => {
+	const { fake, provider } = inBridge({ readyBreaks: 1 });
+	const image = made(await provider.bakeImage("img"));
+	const failed = await create(provider);
+	assert.equal(failed.ok, false);
+	assert.notEqual(failed.error.code, "refused", failed.error.message);
+	assert.match(failed.error.message, /before ready said a word/);
+	assert.doesNotMatch(failed.error.message, /forgotten/);
+	assert.deepEqual(fake.forgotten, [], "forget never called: the image and its pool stand");
+	assert.equal(fake.images.has(image), true);
+	const machine = [...fake.machines.values()].find((one) => one.request?.image === image);
+	assert.equal(machine.deleted, true, "its machine deleted");
+	const next = made(await create(provider));
+	assert.equal(fake.machines.get(next.id).request.image, image, "the next create starts from the baked image");
+	assert.deepEqual(runsOf(fake, next.id), ["run ready-stdio"]);
+	await provider.release(next, "delete");
+});
+
 test("a host whose names are unique and whose create answers the machine: nothing is listed or read before the create, and nothing read of the machine before its first command (ready)", async () => {
 	const { fake, provider } = setup({ answersMachine: true, facts: { uniqueNames: true } });
 	made(await provider.bakeImage("img"));
