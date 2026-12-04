@@ -36,7 +36,7 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { AGY_CLI } from "../attach-clis.js";
-import { linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
+import { claudeBinOf, linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
 import { BOX_CWD } from "./codex-attach.js";
 import { installOf, portOf } from "./pane-jail.js";
 import type { PtyAsk, PtyProgram } from "./pty-host.js";
@@ -91,14 +91,14 @@ const AGY_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
  *  without the jail then, saying so (pty-pane.ts ptyIsolation), with the same scrubbed environment. */
 export const AGY_UNJAILED = "agy's language server listens on loopback, and the pane jail takes no listening socket";
 
-/** What the pane's jail would let agy reach (its install, the system's programs and libraries, node and the sandbox
- *  shell's folder; its home and its working directory to write; the pane's MCP server's port), and why it runs without
- *  it (AGY_UNJAILED). Its version answers with no /proc, so it never asks for it. */
-export function agyJailed(opts: Pick<AgyAttachOptions, "binary" | "home" | "cwd" | "path" | "mcp">): PtyPaneJailed {
+/** What the pane's jail would let agy reach (its install, the system's programs and libraries, node, the sandbox
+ *  shell's program (claudeBinOf) and its script's folder; its home and its working directory to write; the pane's MCP
+ *  server's port), and why it runs without it (AGY_UNJAILED). Its version answers with no /proc, so it never asks for it. */
+export function agyJailed(opts: Pick<AgyAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp">): PtyPaneJailed {
   return {
     probe: opts.binary,
     path: opts.path ?? "/usr/bin:/bin",
-    read: [installOf(opts.binary), ...AGY_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH)],
+    read: [installOf(opts.binary), ...AGY_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
     unjailed: AGY_UNJAILED,
     write: [opts.home, opts.cwd],
     ...(opts.mcp ? { connect: [portOf(opts.mcp.url)] } : {}),
@@ -250,9 +250,14 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
       await mkdir(join(opts.home, ".gemini", "config"), { recursive: true, mode: 0o700 });
       await writeFile(mcpConfig, agyMcpConfig(servers), { mode: 0o600 });
 
-      // agy's `!` lines run in $SHELL (`$SHELL -c <line>`): the sandbox's shell (pane-sh.ts), never the runner's.
-      const shell = join(opts.dir, "pane-sh");
-      await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o700 });
+      // agy's `!` lines run in $SHELL (`$SHELL -c <line>`): the sandbox's shell (pane-sh.ts), never the runner's. Its
+      // program sits in claudeBinOf's folder, as Claude's does: beneath no folder the CLI may write, so it still runs the
+      // day agy runs jailed (a jail never executes beneath a write path). Not secret (two paths).
+      const bin = claudeBinOf(opts.dir);
+      if ([opts.home, opts.cwd, opts.dir].some((write) => bin === write || bin.startsWith(`${write}/`))) throw new Error(`The sandbox shell's folder ${bin} is beneath one the CLI may write.`);
+      await mkdir(bin, { recursive: true, mode: 0o755 });
+      const shell = join(bin, "pane-sh");
+      await writeFile(shell, `#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(PANE_SH)} "$@"\n`, { mode: 0o755 });
 
       const env: Record<string, string> = {
         PATH: opts.path ?? "/usr/bin:/bin",

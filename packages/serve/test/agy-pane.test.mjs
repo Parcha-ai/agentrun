@@ -17,7 +17,8 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startAgyAttach, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
+const { claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { startAgyAttach, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
@@ -329,6 +330,14 @@ test("an agy pane leaks nothing of the runner: a runner-only file and a runner e
   const names = environ.map((entry) => entry.slice(0, entry.indexOf("=")));
   assert.ok(!environ.some((entry) => entry.includes(ENV_MARK)) && !names.includes("AGENTRUN_RUNNER_ONLY_MARK"), "no runner variable in the CLI's environment");
   assert.deepEqual(names.filter((name) => !/^(PATH|HOME|LANG|SHELL|TMPDIR|TERM|COLORTERM|PWD|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL|AGY_CLI_DISABLE_AUTO_UPDATE|HTTPS?_PROXY|NO_PROXY|AGENTRUN_PANE_[A-Z_]+)$/.test(name)), [], `only the setup's names: ${names.join(" ")}`);
+  // Its $SHELL program sits beside the private folder, beneath none it may write, and on the jail's read list: it would
+  // still run the day agy runs jailed.
+  const shell = environ.find((entry) => entry.startsWith("SHELL=")).slice("SHELL=".length);
+  const bin = claudeBinOf(join(base, "private"));
+  assert.equal(shell, join(bin, "pane-sh"));
+  assert.ok(statSync(shell).mode & 0o111, "the sandbox shell is executable");
+  assert.ok(![home, cwd, join(base, "private")].some((write) => shell.startsWith(`${write}/`)), "beneath no folder agy may write");
+  assert.ok(agyJailed({ binary, home, cwd, dir: join(base, "private") }).read.includes(bin), "on the jail's read list");
 
   // A `!` line runs in the sandbox (here a stand-in on this machine, so it is asked where it ran, not to read the runner's
   // file): its working folder the sandbox's, its environment the sandbox's, the runner's marker not in it.
