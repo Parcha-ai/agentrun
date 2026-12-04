@@ -16,6 +16,7 @@ const { viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { runTimelines } = await import("../dist/run-reads-over-store.js");
 const { forgetServedAnswers, rendersKeptOf, timelineRenders } = await import("../dist/store-reads/journal.js");
+const { spendsRead } = await import("../dist/store-reads/cap.js");
 
 const context = BACKGROUND_CONTEXT;
 const ROOT = 1;
@@ -132,4 +133,25 @@ test("what a kept render costs counts every string its rows hold, a long tool na
   assert.ok(held >= 1, "a row keeps the name and the call id whole");
   const { bytes } = rendersKeptOf(store);
   assert.ok(bytes >= held * 2 * (name.length + callId.length), `counted ${bytes} bytes for ${held} such rows`);
+});
+
+test("a running run's spend is summed once per journal revision: an unchanged read sums none, a new entry sums again", async (t) => {
+  const { store, journal, entry } = await runningRun(t);
+  const { viewDeps, timelines } = served();
+  const sums = [];
+  spendsRead.seen = (runId) => sums.push(runId);
+  try {
+    const first = await timelines.page(store, "run-1", 0, 0, 1_000);
+    assert.equal(sums.length, 1, "the first tick sums it once");
+    const before = await viewOverStore(store, "run-1", viewDeps);
+    await timelines.page(store, "run-1", first.next_after, 0, 1_000);
+    assert.equal(sums.length, 1, "read again unchanged, by the view and a tick: no sum");
+    await commitWrites(journal, [await entry("pi.assistant", { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "More." }], usage: { cost: { total: 0.02 } }, timestamp: T0 + 2_000 })], context);
+    const after = await viewOverStore(store, "run-1", viewDeps);
+    assert.equal(sums.length, 2, "a new entry sums again");
+    assert.equal(before.cost?.usd, 0.01, `before: ${JSON.stringify(before.cost)}`);
+    assert.equal(after.cost?.usd, 0.03, `after: ${JSON.stringify(after.cost)}`);
+  } finally {
+    spendsRead.seen = undefined;
+  }
 });
