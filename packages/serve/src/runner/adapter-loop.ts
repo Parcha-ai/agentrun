@@ -3862,7 +3862,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // That end is kept before the step's first ask, so a claim that finds its turn open ends the run on it (jobEndKept).
         // Kept with its time: from then on every reader serves it, and the run's end is written at it (writeEnd `keptAt`).
         if (!lookingBack && !feedbackNow) keptAt = await keepJobEnd(harness, root, spec, data, failedWith);
-        const step = await endOfRunStep(claim, spec, data.state === "failed" ? "failed" : "completed", overCap, keptAt);
+        // A cut answer (OUTPUT_LIMIT) ends the run on an answer it did not finish: its learning reads it failed, as every
+        // route does, so it compiles nothing and counts toward no compile (learn/compile.ts completedRun).
+        const step = await endOfRunStep(claim, spec, data.state === "failed" || data.stop === OUTPUT_LIMIT ? "failed" : "completed", overCap, keptAt);
         // A stop or cancel the runner took during the step (one that raced the read refusing it, its row written while the
         // run still read as going on) cuts the look-back alone: the run ends on its job's end, the row taken by that end.
         // A step that runs always has its job's end kept (`keptAt`), so a stop there never ends the run stopped.
@@ -4622,7 +4624,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
     };
     try {
-      const [patch, read] = await Promise.all([patched(), cost]);
+      const [answered, read] = await Promise.all([patched(), cost]);
+      // A cut end's metrics keep its stop, which learning reads off the run's row (learn/compile.ts cutRun); metrics
+      // unknown (null) or absent are left as they are.
+      const metrics = answered.metrics;
+      const patch = data.stop === OUTPUT_LIMIT && metrics !== null && typeof metrics === "object" && !Array.isArray(metrics) ? { ...answered, metrics: { ...metrics, stop: OUTPUT_LIMIT } } : answered;
       return read ? { ...patch, ...read } : patch;
     } finally {
       bound.clearTimeout(timer);

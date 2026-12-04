@@ -201,9 +201,13 @@ export function compileStoppedOf(records: readonly PromotionRecord[]): boolean {
   return last !== undefined && draftFailedOf(last) && last.check?.stopped === true;
 }
 
+/** Whether a store run's end was cut: its answer cut at the model's output limit, as its end's metrics keep it
+ *  (`stop`: runner/loop-contract.ts OUTPUT_LIMIT, written by runner/adapter-loop.ts endPatchOf). */
+export const cutRun = (run: { readonly metrics?: unknown }) => (run.metrics as { stop?: unknown } | null | undefined)?.stop === "output_limit";
 /** Whether a store run ended completed (its state `ended`, a plain completion), and is no audit's shadow run (an
- *  agent's answer kept for an audit, never a run of the agent's own to learn from). */
-export const completedRun = (run: { readonly id: string; readonly state: string; readonly outcome: string | null }) => run.state === "ended" && (run.outcome === null || run.outcome === "completed") && !isShadowRun(run.id);
+ *  agent's answer kept for an audit, never a run of the agent's own to learn from). A run whose end was cut (cutRun) did
+ *  not complete: the answer it ended on is not one to learn from, and it counts toward no compile. */
+export const completedRun = (run: { readonly id: string; readonly state: string; readonly outcome: string | null; readonly metrics?: unknown }) => run.state === "ended" && (run.outcome === null || run.outcome === "completed") && !cutRun(run) && !isShadowRun(run.id);
 /** Whether a store run is a completed run of the agent's own (completedRun), not one its learned workflow answered alone
  *  nor a check's replay run (nor an audit's shadow, completedRun): what compile_after counts. */
 export const agentRun = (run: { readonly id: string; readonly state: string; readonly outcome: string | null; readonly metrics?: unknown }) => {
