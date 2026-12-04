@@ -17,8 +17,8 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
   const [error, setError] = React.useState<string>();
   const [adding, setAdding] = React.useState(false);
   const view = inputView(doc);
-  // Each row's key is its field's, carried through a rename here: the row (and the keyboard on its name) stays, and a
-  // draft held in one row stays with its field when another is removed.
+  // Each row's key is its field's, moved to the new name by a rename here: the row (and the keyboard on its name) stays,
+  // a draft held in one row stays with its field when another is removed, and no two names share a key.
   const rows = React.useRef({ keys: new Map<string, number>(), next: 0 });
   const rowOf = (name: string) => {
     if (!rows.current.keys.has(name)) rows.current.keys.set(name, rows.current.next++);
@@ -32,7 +32,7 @@ export function WorkflowInputForm({ doc, onDoc }: { doc: WorkflowDocument; onDoc
       return false;
     }
     setError(undefined);
-    if (result && what.op === "rename") rows.current.keys.set(what.to, rowOf(what.name));
+    if (result && what.op === "rename") { const row = rowOf(what.name); rows.current.keys.delete(what.name); rows.current.keys.set(what.to, row); }
     if (result) onDoc(result.doc, result);
     return true;
   };

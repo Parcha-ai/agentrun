@@ -544,6 +544,20 @@ describe("the canvas: the workflow's input", () => {
     expect(nameOf("c").value).toBe("c");
     expect(panel()!.querySelector<HTMLInputElement>("[data-input-field=b] input")!.value).toBe("a");
   });
+  it("gives a name a rename freed a row of its own", async () => {
+    const said = vi.spyOn(console, "error");
+    const { text } = await mount(json(withInput({ type: "object", properties: { a: { type: "string" }, c: { type: "string" } } })));
+    await typeInto(nameOf("a"), "b");
+    await leave(nameOf("a"));
+    await press(buttonWith("Add a field"));
+    await typeInto(named("new input field") as HTMLInputElement, "a");
+    await keyOn(named("new input field")!, { key: "Enter" });
+    await press(named("Remove b"));
+    expect(Object.keys(JSON.parse(text()).schemas.Input.properties)).toEqual(["c", "a"]);
+    expect([...panel()!.querySelectorAll<HTMLInputElement>("[data-input-field] input[aria-label^='input field']")].map((input) => input.value)).toEqual(["c", "a"]);
+    expect(said.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+    said.mockRestore();
+  });
   it("leaves to the JSON a schema with rules beyond its fields, and draws nothing for JSON that is not a workflow", async () => {
     await mount(json(withInput({ type: "object", properties: { task: { type: "string" } }, allOf: [{ required: ["task"] }] })));
     expect(panel()!.textContent).toContain("rules beyond its fields (allOf)");
