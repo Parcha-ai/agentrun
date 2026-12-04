@@ -1,0 +1,5 @@
+# Fake names only: capabilities-diff.mjs sets each to a placeholder (not-a-secret-NAME), never a key.
+# b-names.txt holds the same names in another order, so the two servers offer the same.
+ANTHROPIC_API_KEY
+BROWSERBASE_API_KEY
+BROWSERBASE_PROJECT_ID
