@@ -19,6 +19,7 @@ import { invalid, type InputIssue } from "./errors.js";
 import { hostKey } from "./mcp-meta.js";
 import type { Settings } from "./store/index.js";
 import { unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** The store.settings key the list lives under: `{ hosts: string[] }`, each a URL's hostname as hostKey (mcp-meta.ts)
  *  keeps it: lowercase, every final dot gone, an IPv6 literal in its URL form (`[fd00::1]`). */
@@ -183,7 +184,7 @@ function entryOf(value: unknown, field: string): { host: string } | { issue: Inp
 /** A PUT body `{ hosts }` checked: the list as kept (each entry hostKey'd, the first of any repeat kept), or 422 with
  *  every entry that is not a host name or an IP address on a private network, in words. */
 export function checkPrivateHosts(body: Record<string, unknown>, env: NodeJS.ProcessEnv = process.env): string[] {
-  const issues: InputIssue[] = unknownFields(body, ["hosts"]);
+  const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.putMcpPrivateHosts);
   const { hosts } = body;
   if (!Array.isArray(hosts)) {
     issues.push({ field: "hosts", reason: hosts === undefined ? "missing" : "wrong_type", message: "hosts is a list of host names or IP addresses (an empty list allows none)." });

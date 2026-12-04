@@ -291,6 +291,7 @@ import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHom
 import { keyReader } from "./key-meta.js";
 import { redacted, redactedOutput } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
+import { BODY_FIELDS, HANDED_SECRET_FIELDS, MESSAGE_FIELDS, RUN_FIELDS } from "./body-fields.js";
 
 export const CONTRACT = "agentrun.v2/0";
 
@@ -5033,8 +5034,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  run's workspace (its agent's: null for none), whose servers its claim reads (mcp-workspace.ts runMcp), so each entry
    *  is checked against the server the run calls by that name, whoever starts it; omitted, the request's. */
   function handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed: (workspace?: string | null) => Promise<Handed> } {
-    if (body.mcp_auth === undefined && body.model_key === undefined && body.keys === undefined) return { body, handed: async () => ({}) };
-    const { mcp_auth, model_key, keys: given, ...rest } = body;
+    // What is taken off the body is HANDED_SECRET_FIELDS (body-fields.ts), the list body-fields.test.mjs holds to the
+    // documented bodies: a field read here but not listed there stays on the body, and its field check refuses it.
+    const secret = (field: string) => (HANDED_SECRET_FIELDS as readonly string[]).includes(field);
+    if (HANDED_SECRET_FIELDS.every((field) => body[field] === undefined)) return { body, handed: async () => ({}) };
+    const rest: Json = Object.fromEntries(Object.entries(body).filter(([field]) => !secret(field)));
+    const { mcp_auth, model_key, keys: given } = body;
     const handed = async (workspace?: string | null): Promise<Handed> => {
       const target = workspace === undefined ? workspaceNow() : (workspace ?? undefined);
       if (target !== workspaceNow()) return target === undefined ? outsideWorkspace(() => handed()) : inWorkspace(target, () => handed());
@@ -5375,7 +5380,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"]);
+    const issues = unknownFields(body, RUN_FIELDS);
     issues.push(...holdIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
@@ -6346,7 +6351,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "resolveSourceSync": {
         const body = await bodyOf(req);
-        if (Object.keys(body).some(key => !["revision", "snapshot"].includes(key)) || typeof body.revision !== "string" || typeof body.snapshot !== "string") throw new ApiError("input_invalid", "Choose the source snapshot and current agent revision you reviewed.");
+        if (Object.keys(body).some(key => !(BODY_FIELDS.resolveSourceSync as readonly string[]).includes(key)) || typeof body.revision !== "string" || typeof body.snapshot !== "string") throw new ApiError("input_invalid", "Choose the source snapshot and current agent revision you reviewed.");
         try {
           const entry = await agentWrite(id, () => sources.sync.useSource(id, { revision: body.revision as string, snapshot: body.snapshot as string }));
           return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
@@ -6514,7 +6519,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = await bodyOf(req);
         const moved = await agentWrite(id, async () => {
           const entry = await needAgent(id);
-          const extra = unknownFields(body, ["revision"]);
+          const extra = unknownFields(body, BODY_FIELDS.setCurrent);
           if (extra.length) throw invalid(extra);
           const revision = body.revision;
           if (typeof revision !== "string" || !ID.test(revision)) throw invalid([{ field: "revision", reason: revision === undefined ? "missing" : "wrong_type", message: "revision is a revision id of this agent" }]);
@@ -6633,7 +6638,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
           const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
           const seal = await messageSeal(run, secrets);
-          const extra = unknownFields(body, ["content", "said", "learn"]);
+          const extra = unknownFields(body, MESSAGE_FIELDS);
           if (extra.length) throw invalid(extra);
           const given = body.content;
           if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
@@ -6672,7 +6677,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["max_cost_usd", "limits", "ceiling_usd"]);
+        const extra = unknownFields(body, BODY_FIELDS.raiseRunCap);
         if (extra.length) throw invalid(extra);
         // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the
         // raised cap alone.
@@ -6722,7 +6727,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
         const run = await needRun(id);
         const body = await bodyOf(req);
-        const issues: InputIssue[] = Object.keys(body).filter((k) => k !== "decision" && k !== "note" && k !== "confirm_destructive").map((k) => ({ field: k, reason: "not_allowed", message: `The body keeps no field ${k}.` }));
+        const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.answerApproval);
         if (body.confirm_destructive !== undefined && body.confirm_destructive !== true) issues.push({ field: "confirm_destructive", reason: "wrong_type", message: "confirm_destructive is true when sent: the second confirm of a destructive call's allow" });
         if (body.decision !== "allow" && body.decision !== "deny") issues.push({ field: "decision", reason: body.decision === undefined ? "missing" : "not_an_option", message: "decision is allow or deny" });
         if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) issues.push({ field: "note", reason: "wrong_type", message: "note is a string of at most 2000 characters" });
@@ -6737,7 +6742,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const row = ID.test(id) ? await store.runs.get(id) : undefined;
         if (!row) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["correct", "expected", "source", "label"]);
+        const extra = unknownFields(body, BODY_FIELDS.gradeRun);
         if (extra.length) throw invalid(extra);
         if (typeof body.correct !== "boolean") throw invalid([{ field: "correct", reason: body.correct === undefined ? "missing" : "wrong_type", message: "correct is true or false: whether the run's answer was right" }]);
         if (body.expected !== undefined && !isObject(body.expected)) throw invalid([{ field: "expected", reason: "wrong_type", message: "expected is an object: the fields a right answer's JSON holds" }]);
@@ -6837,7 +6842,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // runner reads and applies.
         const run = await needRun(id);
         const body = await bodyOf(req);
-        const issues = unknownFields(body, ["outcome"]);
+        const issues = unknownFields(body, BODY_FIELDS.handBackRunBrowser);
         if (body.outcome !== "done" && body.outcome !== "cancelled") issues.push({ field: "outcome", reason: body.outcome === undefined ? "missing" : "not_an_option", message: "outcome is done or cancelled" });
         if (issues.length) throw invalid(issues);
         // The ask this answer targets, read over the run's hand-over entries and the hand-back commands before this write;
@@ -6864,7 +6869,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!options.apiOnly) throw new ApiError("not_found", "A run's viewer link is minted on an API-only server alone (AGENTRUN_API_ONLY=1): here its owner opens the live view in the console.");
         const run = await needRun(id);
         const body = await bodyOf(req);
-        const issues = unknownFields(body, []);
+        const issues = unknownFields(body, BODY_FIELDS.createRunComputerViewer);
         if (issues.length) throw invalid(issues);
         if (!options.publicUrl) throw new ApiError("unsupported_here", "A run's viewer link is on this server's public address, and AGENTRUN_PUBLIC_URL is unset: set it to the address your users' browsers open this server at.");
         if (await runOver(store, run.id)) throw new ApiError("computer_not_live", "This run has ended: its computer has no live view.");
@@ -6974,7 +6979,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "validateWorkflow": {
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["workflow", "tools"]);
+        const extra = unknownFields(body, BODY_FIELDS.validateWorkflow);
         if (extra.length) throw invalid(extra);
         if (!isObject(body.workflow)) throw invalid([{ field: "workflow", reason: body.workflow === undefined ? "missing" : "wrong_type", message: "workflow is the workflow definition, an object" }]);
         if (body.tools !== undefined && !(Array.isArray(body.tools) && body.tools.every((t) => typeof t === "string"))) throw invalid([{ field: "tools", reason: "wrong_type", message: "tools is a list of tool names" }]);
@@ -7650,7 +7655,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = await bodyOf(req);
         // An archived agent starts no run: refused before the replay is reserved, as a person's start is.
         const entry = await needRunnableAgent(id);
-        const extra = unknownFields(body, ["inputs"]);
+        const extra = unknownFields(body, BODY_FIELDS.startLearnedWorkflowReplay);
         if (extra.length) throw invalid(extra);
         const inputs = body.inputs === undefined ? "held" : body.inputs;
         if (inputs !== "held" && !(typeof inputs === "number" && Number.isInteger(inputs) && inputs >= 1 && inputs <= COMPILE_AFTER_MAX)) {

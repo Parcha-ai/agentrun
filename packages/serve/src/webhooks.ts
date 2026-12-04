@@ -24,6 +24,7 @@ import { webhookSecretMeta } from "./trigger-secrets-shown.js";
 import type { TriggerFailed } from "./triggers.js";
 import { restartToAllow, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** A run's two notices, which the server's run-change follower tells. */
 export const RUN_EVENTS = ["run.needs_input", "run.ended"] as const;
@@ -290,7 +291,7 @@ export class Webhooks {
    *  receiver. One that keeps the URL keeps the secret. A URL on a private network or this machine is refused (unless the
    *  operator allows it), by name or by any address its name resolves to; each try checks again (tryOnce). */
   async save(body: Record<string, unknown>): Promise<{ created: boolean; view: ReturnType<Webhooks["view"]>; secret?: string }> {
-    const issues = unknownFields(body, ["url"]);
+    const issues = unknownFields(body, BODY_FIELDS.saveWebhook);
     const url = typeof body.url === "string" && body.url.length <= MAX_URL ? URL.parse(body.url) : null;
     if (body.url === undefined) issues.push({ field: "url", reason: "missing", message: "url is the http or https address to POST each message to" });
     else if (!url || !["http:", "https:"].includes(url.protocol)) issues.push({ field: "url", reason: "invalid", message: `url is an http or https address of at most ${MAX_URL} characters` });

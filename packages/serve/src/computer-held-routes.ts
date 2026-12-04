@@ -20,6 +20,7 @@ import { type RunLaunch, readLaunchBody } from "./run-launch.js";
 import type { Store } from "./store/index.js";
 import { unknownFields } from "./validate.js";
 import { readKept } from "./workspace/computer-kept.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export { holdIssues };
 
@@ -112,7 +113,7 @@ export async function heldRoute(name: string, runId: string, body: unknown, stor
     if (issues.length) throw invalid(issues);
     return callComputer(store, runId, { method: fields.method as string, params: (fields.params ?? {}) as Record<string, unknown> }, options);
   }
-  const issues = unknownFields(fields, []);
+  const issues = unknownFields(fields, name === "startRun" ? BODY_FIELDS.startRun : BODY_FIELDS.releaseRunComputer);
   if (issues.length) throw invalid(issues);
   const hold = await holdOfRun(store, runId);
   if (!hold) throw new ApiError("not_found", `run ${runId} holds no computer: a run started with hold: true holds one`);

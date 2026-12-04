@@ -16,6 +16,7 @@ import { rowSecrets, rowUnlocks, SEAL_KEY_ENV, sealKeyIn, type StartCheck, TOOL_
 import { toolsView } from "./tools.js";
 import { type SealedKeys, sealColumn, sealedAt, type Settings } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 /** Where the per-key checks and seal-key fingerprints live in store.settings: one row, outside the sealed values. */
 export const TOOL_KEY_CHECKS_KEY = "tool-key-checks";
@@ -233,7 +234,7 @@ class ToolKeysOverStore {
    *  holds a value. */
   private admit(id: string, body: Record<string, unknown>) {
     const row = this.row(id);
-    const issues = unknownFields(body, ["values"]);
+    const issues = unknownFields(body, BODY_FIELDS.saveToolKey);
     const values = isObject(body.values) ? body.values : {};
     if (!Object.keys(values).length) issues.push({ field: "values", reason: body.values === undefined ? "missing" : "wrong_type", message: `values holds one or more of ${row.fields.join(", ")}, by name` });
     for (const [name, value] of Object.entries(values)) {

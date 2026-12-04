@@ -22,6 +22,7 @@ import { UUIDV7, uuidv7 } from "./ids.js";
 import { registerSecretPage, registerSecretWrite, type SecretMeta, secretMeta, secretName } from "./secret-writes.js";
 import type { Settings } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 registerSecretWrite("createApiKey", () => true);
 registerSecretWrite("revokeApiKey", () => true);
@@ -153,7 +154,7 @@ export class ApiKeys {
    *  the write; its words are the 403's. */
   async create(body: unknown, refused?: () => Promise<string | undefined>): Promise<ApiKeyView & { api_key: string }> {
     if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object: {\"name\": \"...\"}." }]);
-    const unknown = unknownFields(body, ["name"]);
+    const unknown = unknownFields(body, BODY_FIELDS.createApiKey);
     if (unknown.length) throw invalid(unknown);
     const name = typeof body.name === "string" ? body.name.trim() : undefined;
     if (name === undefined) throw invalid([{ field: "name", reason: body.name === undefined ? "required" : "wrong_type", message: "name is what this key is for, in a few words: the app or the person that will hold it." }]);
