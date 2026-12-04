@@ -213,7 +213,8 @@ export function fakeRest({ key = KEY, settleMs = 0 } = {}) {
  * teardown (which would leave what it stopped stopped). hangup, when set, ends a session's command as an sshd that
  * hangs it up when its channel closes: its pipes closed and its process group sent SIGHUP. holdKills (ms), when given,
  * holds each kill command mid-walk, as a loaded host's scheduler can: once the pid it kills reads stopped, the kill's
- * group is stopped for ms, then continued; state.held counts the kills held. authorized(id), when given, is
+ * group is stopped, then continued right after its hangup when hangup is set, or after ms at the latest; state.held
+ * counts the kills held, state.hungUpHeld the held kills hung up while still stopped. authorized(id), when given, is
  * the public lines instance id's sshd takes as root now (fakeRest's authorizedFor: the workspace's registered keys), the
  * instance named by the client's port in routes, which fakeWebSocket fills; state.denied counts the logins refused.
  * hostKey is the server's host key, its OpenSSH public line, which a client pins by its sha256 (fingerprintOf).
@@ -225,7 +226,7 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes, han
 	const runs = [];
 	const children = new Set();
 	const clients = new Set();
-	const state = { connections: 0, logins: 0, live: 0, sessions: 0, refusing: 0, denied: 0, held: 0 };
+	const state = { connections: 0, logins: 0, live: 0, sessions: 0, refusing: 0, denied: 0, held: 0, hungUpHeld: 0 };
 	const server = new Server({ hostKeys: [host.private] }, (client, info) => {
 		state.connections++;
 		clients.add(client);
@@ -267,6 +268,9 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes, han
 					running.stdout.destroy();
 					running.stderr.destroy();
 					signalGroup(running.pid, "SIGHUP");
+					if (running.resume === undefined) return;
+					state.hungUpHeld++;
+					running.resume();
 				});
 				session.on("exec", (acceptExec, _reject, { command }) => {
 					commands.push(command);
@@ -279,7 +283,13 @@ export async function fakeSshd({ publicKey, accept, run, authorized, routes, han
 					if (holdKills !== undefined && isKill(command) && stoppedSoon(Number(/ (\d+) \d+$/.exec(command)?.[1]))) {
 						signalGroup(child.pid, "SIGSTOP");
 						state.held++;
-						setTimeout(() => signalGroup(child.pid, "SIGCONT"), holdKills);
+						child.resume = () => {
+							if (child.resume === undefined) return;
+							child.resume = undefined;
+							signalGroup(child.pid, "SIGCONT");
+						};
+						// Under hangup the kill is continued once its hangup is sent (above); the timer is only a cap.
+						setTimeout(() => child.resume?.(), holdKills);
 					}
 					child.stdout.pipe(stream, { end: false });
 					child.stderr.pipe(stream.stderr, { end: false });

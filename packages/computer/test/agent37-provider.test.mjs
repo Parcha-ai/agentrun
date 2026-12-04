@@ -538,8 +538,9 @@ function stateOf(pid) {
 
 test("a kill whose walk outlasts the grace, on an sshd that hangs up a closed channel's command, still ends every process it stopped: none is left stopped", async (t) => {
 	// The kill is held mid-walk past the adapter's 2 s grace, as a loaded host's scheduler held it (2.6-6.1 s at nice 19),
-	// so its channel is closed under it, and this sshd hangs up the command of a channel that closes.
-	const fake = await fakeAgent37({ hangup: true, holdKills: 3_000 });
+	// so its channel is closed under it, and this sshd hangs up the command of a channel that closes. The kill stays
+	// stopped until that hangup reaches it (10 s at the latest), so it can't finish before the hangup it must survive.
+	const fake = await fakeAgent37({ hangup: true, holdKills: 10_000 });
 	t.after(() => fake.sshd.close());
 	const host = new Agent37Provider(fake.options).host;
 	const value = await host.create(request(), CTX);
@@ -559,6 +560,7 @@ test("a kill whose walk outlasts the grace, on an sshd that hangs up a closed ch
 	await proc.kill();
 	assert.equal(await proc.wait(), -1);
 	assert.equal(fake.sshd.state.held, 1, "the kill was held mid-walk, past the grace");
+	assert.ok(await until(() => fake.sshd.state.hungUpHeld === 1, 15_000), "the held kill was hung up while still stopped");
 	// The command's own sh, the pid the kill was given (its last two words: pid and start time), which it stops first.
 	const kill = fake.sshd.runs.find(({ command }) => isKill(command));
 	const sh = Number(/ (\d+) \d+$/.exec(kill.command)[1]);
