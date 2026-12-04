@@ -339,7 +339,7 @@ export function inspectDrift(spec: ComputerSpec, inspected: DockerInspect | null
 		const { Labels: labels, ...rest } = options as Record<string, unknown>;
 		if (!Object.values(rest).every(blank) || typeof labels !== "object" || labels === null) return false;
 		const want = egressVolumeLabels(computer, expected.deadline);
-		return Object.keys(want).every((key) => key in labels) && Object.entries(labels).every(([key, value]) => value === (key in want ? want[key] : ownLabels[key]));
+		return Object.keys(want).every((key) => Object.hasOwn(labels, key)) && Object.entries(labels).every(([key, value]) => value === (Object.hasOwn(want, key) ? want[key] : Object.hasOwn(ownLabels, key) ? ownLabels[key] : undefined));
 	};
 	const hostMounts = (host.Mounts ?? []).map((mount) => {
 		if (!allowed || mount.Type !== "volume" || mount.Target !== EGRESS_MOUNT || !egressLabels(mount.VolumeOptions)) return mount;

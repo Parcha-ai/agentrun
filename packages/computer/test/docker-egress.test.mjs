@@ -241,6 +241,15 @@ test("the egress mount's volume-labels read back as the volume's own or none (a 
 	}
 });
 
+test("a label named like an Object property (constructor, toString) reads back as the computer's own, not drift", async () => {
+	const deadline = new Date(Date.now() + 600_000).toISOString();
+	const labels = { constructor: "worker", toString: "x" };
+	const volumeLabels = { "agentrun.computer.egress": A, "agentrun.computer.deadline": deadline, ...labels };
+	const { provider } = fakeDocker(allowed({ name: A, allow: ALLOW, deadline, labels, volumeLabels }));
+	const attached = await provider.attach({ id: A });
+	assert.equal(attached.ok, true, JSON.stringify(attached));
+});
+
 test("a label with a comma or a quote reaches the volume a late computer run makes: the egress mount quotes it as CSV", async () => {
 	const { provider, calls, program, names, volumeNames } = fakeDocker();
 	const labels = { team: 'a,"b"', note: "x=y" };
