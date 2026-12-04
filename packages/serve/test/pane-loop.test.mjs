@@ -73,6 +73,22 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
   assert.equal(paneOf({}, "sandbox"), undefined);
 });
 
+// A pane's session works in the agent's workspace, and its one budget is its cap, which every model request is judged by:
+// what its loop never applies is refused at the start in words, never taken and ignored.
+test("a pane start refuses what a pane never applies: uploads (file_ids), budgets beside the cap (limits), cap_pricing and ceiling_usd", () => {
+  const on = { [CODEX_TUI_FLAG]: "1" };
+  const refused = (body) => paneIssues({ pane: "codex", max_cost_usd: 5, ...body }, on).map((i) => [i.field, i.reason]);
+  assert.deepEqual(refused({ file_ids: ["file_1"] }), [["file_ids", "not_an_option"]], "an upload is never put in the agent's workspace");
+  assert.deepEqual(refused({ file_ids: [] }), [], "no file asked");
+  assert.deepEqual(refused({ limits: { time_usd: 1, other_usd: 2, allowances: [{ provider: "openrouter", usd: 2 }] } }), [["limits", "not_an_option"]], "allowances");
+  assert.deepEqual(refused({ limits: { time_usd: 4, other_usd: 1, rates: { openrouter: 1.5 } } }), [["limits", "not_an_option"]], "rates");
+  assert.deepEqual(refused({ cap_pricing: "expected" }), [["cap_pricing", "not_an_option"]]);
+  assert.deepEqual(refused({ ceiling_usd: 10 }), [["ceiling_usd", "not_an_option"]]);
+  assert.deepEqual(refused({}), [], "the cap alone");
+  for (const issue of paneIssues({ pane: "codex", file_ids: ["file_1"], limits: {}, cap_pricing: "expected", ceiling_usd: 10 }, on)) assert.ok(issue.fix, `${issue.field} says what to do`);
+  assert.deepEqual(paneIssues({ file_ids: ["file_1"], limits: {}, cap_pricing: "expected" }, on), [], "a run that is no pane is not judged here");
+});
+
 test("a pane's model goes where a Codex run's goes: on OpenRouter's key alone, OpenRouter's own Responses API, priced by its catalog entry", async () => {
   const asked = [];
   const price = () => 0.5;
