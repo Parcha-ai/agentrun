@@ -94,6 +94,13 @@ const sampleOf = (spec: { type?: unknown; enum?: unknown; format?: unknown }): u
 /** A composio trigger's fields this server sets when it makes the trigger on Composio (composio-triggers.ts). */
 /** A value for each parameter, as the validator compiles a package with: its default, else a sample of its type. */
 const samplesOf = (fields: Record<string, Json>): Json => Object.fromEntries(Object.entries(fields).map(([key, spec]) => [key, spec.default ?? (spec.type === "array" ? [sampleOf(spec.items as Json)] : sampleOf(spec))]));
+/** Other samples, for the check of a workflow package's workflow (workflowPackageProblems): a parameter with no default
+ *  is given a value no other parameter's is where its kind leaves room (a text with no choice or format, its own name; a
+ *  number, its place), its last choice where it has choices; else its sample. */
+const otherSamplesOf = (fields: Record<string, Json>): Json => Object.fromEntries(Object.entries(fields).map(([key, spec], i) => {
+  const other = (one: Json): unknown => (Array.isArray(one.enum) ? one.enum.at(-1) : one.format === undefined && one.type === "string" ? key : one.type === "number" || one.type === "integer" ? i + 2 : sampleOf(one));
+  return [key, spec.default ?? (spec.type === "array" ? [other(spec.items as Json)] : other(spec))];
+}));
 const COMPOSIO_SET = ["instance_id", "hook", MOVE_FIELD] as const;
 
 /** An agent id in the shape an apply gives a trigger's target, for that check. */
@@ -1149,19 +1156,28 @@ export async function workflowTriggerInputIssues(workflow: Json, made: readonly 
 /** What a workflow package's workflow and triggers would be refused at apply, checked as the validator checks the rest
  *  (readPackage) but asynchronously, since the DSL loads on use: its workflow compiled with each parameter's default or a
  *  sample, checked as a save checks a workflow revision (workflow-run.ts workflowIssues: the DSL's checks and the durable
- *  runner's refusal), each at its path in the workflow's file; then each trigger's input against the workflow's input.
- *  None for an agentic package. */
+ *  runner's refusal), each at its path in the workflow's file, and again with other samples, so that what only the
+ *  samples make is the apply's; then each trigger's input against the workflow's input. None for an agentic package. */
 export async function workflowPackageProblems(p: Package): Promise<string[]> {
   if (!p.workflow) return [];
-  const made = compiled(p, samplesOf(fieldsOf(p.parameters)), { mcp: [], defaultTools: [], grants: [] });
-  const workflow = (made.agent.definition as Json).workflow as Json;
+  const fields = fieldsOf(p.parameters);
+  const workflowOf = (made: { agent: Json }) => (made.agent.definition as Json).workflow as Json;
+  const made = compiled(p, samplesOf(fields), { mcp: [], defaultTools: [], grants: [] });
+  const workflow = workflowOf(made);
   const { workflowIssues } = await import("./workflow-run.js");
   const { issues } = await workflowIssues(workflow);
-  if (issues.length) return issues.map(({ path, message }) => `${p.workflowFile}${path}: ${message}`);
+  // A parameter with no default holds a sample here, never the owner's value, and two of them can hold one sample (two
+  // nodes' labels, each "x"): what hangs on the values is the apply's, which checks the workflow again with the values
+  // given (saveRefusals). So the workflow is checked again with other samples (otherSamplesOf), and only an issue it has
+  // with both is refused here.
+  const key = ({ path, code }: { path: string; code: string }) => `${path}\n${code}`;
+  const unset = Object.values(fields).some((spec) => spec.default === undefined);
+  const again = unset && issues.length ? new Set((await workflowIssues(workflowOf(compiled(p, otherSamplesOf(fields), { mcp: [], defaultTools: [], grants: [] })))).issues.map(key)) : undefined;
+  const own = again ? issues.filter((issue) => again.has(key(issue))) : issues;
+  if (own.length) return own.map(({ path, message }) => `${p.workflowFile}${path}: ${message}`);
   // A trigger whose input takes a parameter with no default holds a sample here, never the owner's value: what hangs on
   // the value (a length, a pattern, a choice) is the apply's, which checks the input again with the value given. So only
   // a trigger whose input this check knows whole is refused here.
-  const fields = fieldsOf(p.parameters);
   const sampled = (i: number) => {
     const target = p.triggers[i]?.target;
     return strings(isObject(target) ? target.input : undefined).some((text) => [...text.matchAll(PLACEHOLDER)].some((m) => Object.hasOwn(fields, m[1]!) && fields[m[1]!]!.default === undefined));

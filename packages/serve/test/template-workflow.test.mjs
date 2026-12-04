@@ -149,6 +149,32 @@ test("a trigger input filled from a parameter with no default is the apply's to 
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
 });
 
+test("two parameters with no default that name two nodes are the apply's to check: the validator takes the package though both samples are one text, a parameter that names both nodes is refused, and apply refuses one name given to both", { timeout: 120_000 }, async (t) => {
+  // Each node's label is a parameter with no default: both samples are "x", two nodes of one label, which no owner's
+  // values need be.
+  const step = (label, as) => ({ ...FLOW.root.steps[0], label, as });
+  const flow = { ...FLOW, root: { node: "chain", steps: [step("${parameters.first}", "answer"), step("${parameters.second}", "again")] } };
+  const manifest = MANIFEST().replace("  name: { type: string, required: false, default: Arun, description: The assistant's name. }\n", "  name: { type: string, required: false, default: Arun, description: The assistant's name. }\n  first: { type: string, description: The first node's name. }\n  second: { type: string, description: The second node's name. }\n");
+  const dir = await pkg(t, { manifest, flow });
+  assert.deepEqual(await workflowPackageProblems(readPackage(dir)), [], "a label only the samples share is no problem of the package's");
+  const cli = spawnSync(process.execPath, [CLI, "validate-template", dir], { encoding: "utf8" });
+  assert.equal(cli.status, 0, cli.stderr);
+  // One parameter naming both nodes makes two nodes of one label whatever its value: the package's own problem.
+  const both = { ...flow, root: { node: "chain", steps: [step("${parameters.first}", "answer"), step("${parameters.first}", "again")] } };
+  const twice = await workflowPackageProblems(readPackage(await pkg(t, { manifest, flow: both })));
+  assert.equal(twice.length, 1, twice.join("\n"));
+  assert.match(twice[0], /^triage\.workflow\.json: .*unique labels/);
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t, { templates: join(dir, "..") });
+  const owner = asOwner(server);
+  const same = await owner("POST", "/templates/triage/apply", { parameters: { first: "Kai", second: "Kai" } });
+  assert.equal(same.status, 422, JSON.stringify(same.body));
+  assert.match(JSON.stringify(same.body.error), /Kai/, "the apply's refusal names the label twice used");
+  assert.equal((await server.api("GET", "/agents")).body.agents.length, 0, "nothing was made");
+  const applied = await owner("POST", "/templates/triage/apply", { parameters: { first: "Kai", second: "Ana" } });
+  assert.equal(applied.status, 201, JSON.stringify(applied.body));
+});
+
 test("a trigger's input is checked as a firing gives it to the run, its content followed by the payload and the line saying what fired it: a workflow wanting more content than the trigger's own takes it", async (t) => {
   // The workflow takes a content of at least 40 characters; the webhook's own is "A note arrived." and the schedule's
   // "Go", and each run is given more: a pushed payload's block, then the line saying what fired it.
