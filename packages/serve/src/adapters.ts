@@ -6,14 +6,17 @@
 // install beside serve, or, when serve runs from npx, the npx line that runs it with the missing package.
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { calculateCost, type Model, type ModelCost, type Usage } from "@earendil-works/pi-ai";
 import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parcha/agentrun-kernel";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { CODEX_VERSION, facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
+import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
+import { dropHeldCodexStateSeed, holdCodexStateSeed } from "./codex-seed-held.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
 import type { ModelRef } from "./model.js";
@@ -298,8 +301,9 @@ export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>
  *  by its name alone. `installRoot`: the folder of the harness's install its claim's look already found holding
  *  (cli-run-spec.ts: the image's install, held to its seal), loaded from without another look. `cliVouch`: the claim's
  *  runner's pass of claude-agent's CLI there (harness-table.ts vouch), which a run's own process keeps in place of its own
- *  sha256 read and `claude --version` while the CLI is the same file. */
-export type AdapterNeeds = { model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string };
+ *  sha256 read and `claude --version` while the CLI is the same file. `codexStateSeed`: the seed of Codex's state databases
+ *  its runner holds in memory (startCodexStateSeed, for runs of its own user), asked for by codexOf alone. */
+export type AdapterNeeds = { model: ModelRef; models: { getModel(provider: string, id: string): { cost?: Partial<ModelCost>; contextWindow?: number; maxTokens?: number } | undefined }; confine?: ConfineChild; skills?: readonly SkillFiles[]; unpriced?: ReadonlySet<string>; now?: () => Date; zone?: string; heldRefusal?: string; skillArgs?: boolean; installRoot?: string; cliVouch?: string; codexStateSeed?: () => Promise<HeldStateSeed | undefined> };
 
 /** The limits of a model the route translates onto a harness's wire (`provider.fetch`: provider.ts routedProvider), for
  *  an adapter that takes them: its window and its most output tokens, from the model's pi-ai entry in the run's models
@@ -572,9 +576,11 @@ export function reachableBySlots(dir: string): void {
 
 /** What makeCodexStateSeed is given beside its data: the adapter's module (tests hand their own) and a stop. */
 export interface CodexStateSeedOptions {
-  /** How the runner's runs run (run-child-host.ts RunIsolation): only runs of a uid of their own (`uid`) are given a
-   *  seed, as only they can't write it; with `process` (every run as the runner's user) none is made. */
-  runsAs: "uid" | "process";
+  /** How the runner's runs run (run-child-host.ts RunIsolation): with `uid` (each run a user of its own, which can't
+   *  write it) the seed is made on disk, in codexStateSeedRoot; with `process` (each run a process of the runner's own
+   *  user, which could write any file of the seed) it is held in this process's memory alone (heldCodexStateSeed), and
+   *  each run's process is handed a copy over its channel. None (runs in this process): none is made. */
+  runsAs?: "uid" | "process";
   load?: () => Promise<typeof import("@parcha/agentrun-harness-codex")>;
   signal?: AbortSignal;
 }
@@ -605,9 +611,16 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
     if (!binary) return;
     const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
     if (!sha256) return;
-    // A seed is shared by every run after the one that reads it: a run of the data owner's own uid could rewrite it, so
-    // with every run as this runner's user there is none. Said only after the binary checks, so a runner with no Codex
-    // of its pinned build hears nothing of a seed.
+    // A seed on disk is shared by every run after the one that reads it: a run of the data owner's own uid could rewrite
+    // it. So with every run a process of this runner's user it is held in memory, never left on disk; with runs in this
+    // process, none. Said only after the binary checks, so a runner with no Codex of its pinned build hears nothing of a seed.
+    if (runsAs === "process") {
+      const out = await codex.holdStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, tmp: tmpdir(), ...(signal ? { signal } : {}) });
+      if (signal?.aborted) return;
+      if ("why" in out) return log(`no state seed for Codex ${codex.CODEX_VERSION} (${out.why}): each Codex run makes its own databases`);
+      holdCodexStateSeed(data, out.seed);
+      return log(`Codex ${codex.CODEX_VERSION}'s state seed made in ${out.ms} ms, held by this runner: each Codex run starts on a copy of it`);
+    }
     if (runsAs !== "uid") return log(`no state seed for Codex ${codex.CODEX_VERSION}: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases`);
     reachableBySlots(harnessesOf(dataOf(env)));
     const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)), ...(signal ? { signal } : {}) });
@@ -619,21 +632,42 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
   }
 }
 
+/** How long a runner whose runs are its own user's waits for its seed before its first claim (`ready`): many times a
+ *  make's (a Codex start and five migrations: 0.3 to 0.7 s on one busy core), and short beside a runner's start. A make
+ *  not done by then is stopped, not left to finish beside the claims: a run claimed beside it could write its folder
+ *  before it is read. That runner's runs then start without one, as without a seed. */
+export const CODEX_SEED_WAIT_MS = 5_000;
+
 /**
- * makeCodexStateSeed started beside a runner's claims, never ahead of them: the runner claims at once, a Codex run it
- * claims while the make is under way starts without a seed (Codex makes its own databases, as without one), and the runs
- * after it start on copies. A make costs a Codex start and five migrations (about a third of a second, more on one core)
- * and may wait up to 40 s on a Codex that hangs; no claim waits on it. `stop` (the runner's close) kills a make under way
- * and waits for it, so nothing of it outlives the runner. `done` settles when the make ends; it never rejects.
+ * makeCodexStateSeed started at a runner's start. With runs of a uid of their own, beside the runner's claims, never ahead
+ * of them: the runner claims at once, a Codex run it claims while the make is under way starts without a seed (Codex
+ * makes its own databases, as without one), and the runs after it start on copies. With runs of the runner's own user,
+ * the runner waits for it (`ready`) before its first claim, so no run of its own is there to write the make's folder; at
+ * most `waitMs` (CODEX_SEED_WAIT_MS), and a make not done by then is stopped and said once. A make costs a Codex start
+ * and five migrations (about a third of a second, more on one core) and may wait up to 40 s on a Codex that hangs.
+ * `stop` (the runner's close) kills a make under way and waits for it, so nothing of it outlives the runner, and lets go
+ * of a seed it holds. `done` settles when the make ends; neither it nor `ready` ever rejects.
  */
-export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, options: Omit<CodexStateSeedOptions, "signal">): { readonly done: Promise<void>; stop(): Promise<void> } {
+export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, options: Omit<CodexStateSeedOptions, "signal"> & { waitMs?: number } = {}): { readonly done: Promise<void>; ready(): Promise<void>; stop(): Promise<void> } {
   const stopping = new AbortController();
-  const done = makeCodexStateSeed(data, given, log, { ...options, signal: stopping.signal });
+  const { waitMs = CODEX_SEED_WAIT_MS, ...rest } = options;
+  const done = makeCodexStateSeed(data, given, log, { ...rest, signal: stopping.signal });
+  let ready: Promise<void> | undefined;
   return {
     done,
+    ready: () => (ready ??= (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = await Promise.race([done.then(() => false), new Promise<boolean>((resolve) => (timer = setTimeout(resolve, waitMs, true)))]);
+      clearTimeout(timer);
+      if (!late) return;
+      stopping.abort();
+      await done;
+      log(`no state seed for Codex ${CODEX_VERSION}: not made in ${waitMs / 1000} s, and a make beside this runner's claims could be written by a run of its own user before it is read; each Codex run makes its own databases`);
+    })()),
     stop: async () => {
       stopping.abort();
       await done;
+      dropHeldCodexStateSeed(data);
     },
   };
 }
@@ -647,6 +681,11 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   const runsAs = process.getuid?.();
   const owner = binary && runsAs !== undefined ? statSync(dataOf(env), { throwIfNoEntry: false })?.uid : undefined;
   const stateSeed = binary && owner !== undefined && runsAs !== owner ? { root: codexStateSeedRoot(dataOf(env)), owner } : undefined;
+  // A run of the data owner's own uid (a process of its runner's user) takes the copy its runner holds in memory, asked
+  // for over its channel; the adapter writes it into the session only when it is for the binary checked here.
+  // One the runner can't hand (its channel failing) is none: the run starts as without one.
+  const asked = binary && !stateSeed ? needs.codexStateSeed : undefined;
+  const heldSeed = asked ? await Promise.resolve().then(asked).catch(() => undefined) : undefined;
   // The id as the provider's endpoint names it (providerFor): a gateway's own name for the model as model.ts chose it,
   // whole (AGENT_MODEL_GATEWAY_IDS says whether it is provider-qualified), OpenAI's model id, which chooseModel has
   // already taken out of "openai/<id>", or OpenRouter's whole slug.
@@ -656,7 +695,7 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   // A model the route translates onto the wire (an Ollama model): both of its proxies forward with the route's own fetch,
   // Codex's live web search, which the translation cannot run, is not offered, and its window and output ceiling are the route's (routedLimits).
   // One on this machine says nothing while it loads or reads a long prompt, so Codex waits it out (claudeOf's streamIdleMs).
-  return codex.codexAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : {}) });
+  return codex.codexAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}) });
 }
 
 /** Why an API-only server runs no OpenCode: each session's OpenCode installs its plugin package from npm when it starts,

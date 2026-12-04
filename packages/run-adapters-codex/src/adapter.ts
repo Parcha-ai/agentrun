@@ -25,6 +25,7 @@ import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
 import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
+import type { HeldStateSeed } from "./state-seed.js";
 import { serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
@@ -107,8 +108,11 @@ export interface CodexAdapterOptions {
    *  each session's CODEX_HOME so app-server starts on them instead of making its own: used only when the seed's folder
    *  and files are `owner`'s (the host's uid) and no one else's to write, and its stamp names the checked binary
    *  (state-seed.ts), and only in a process whose uid is not `owner`: a process of the owner's own uid could rewrite the
-   *  seed for every run after it, so it is given none (and `log` says so). Default none: Codex makes its own at each start. */
-  stateSeed?: { root: string; owner: number };
+   *  seed for every run after it, so it is given none (and `log` says so). Or the seed as bytes the host holds in memory
+   *  (holdStateSeed: `{ codex, sha256, files }`), for a process of any uid: a copy of them is written into each session,
+   *  and only when `codex` and `sha256` are the checked binary's pins (else none, and `log` says why). Default none: Codex
+   *  makes its own at each start. */
+  stateSeed?: { root: string; owner: number } | HeldStateSeed;
   /** For tests: the fetch the model proxy forwards with. */
   fetch?: typeof fetch;
 }
@@ -167,9 +171,16 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   // can't write it. The owner's own uid (every run as the host's user), or one this process can't name, starts as without
   // a seed, and the host is told once.
   const runsAs = process.getuid?.();
-  const ownersOwn = options.stateSeed !== undefined && (runsAs === undefined || runsAs === options.stateSeed.owner);
-  if (ownersOwn) options.log?.(`codex: no state seed: this process runs as ${runsAs === undefined ? "a user it can't name" : `uid ${runsAs}, the seed's owner`}, so a run could rewrite it for the runs after it; Codex makes its own databases`, { root: options.stateSeed!.root });
-  const stateSeed = !ownersOwn && checked !== undefined && options.stateSeed && pinnedSha ? { ...options.stateSeed, version: CODEX_VERSION, sha256: pinnedSha, ...(options.log ? { log: options.log } : {}) } : undefined;
+  const onDisk = options.stateSeed && "root" in options.stateSeed ? options.stateSeed : undefined;
+  const ownersOwn = onDisk !== undefined && (runsAs === undefined || runsAs === onDisk.owner);
+  if (ownersOwn) options.log?.(`codex: no state seed: this process runs as ${runsAs === undefined ? "a user it can't name" : `uid ${runsAs}, the seed's owner`}, so a run could rewrite it for the runs after it; Codex makes its own databases`, { root: onDisk!.root });
+  const stateSeed = !ownersOwn && checked !== undefined && onDisk && pinnedSha ? { ...onDisk, version: CODEX_VERSION, sha256: pinnedSha, ...(options.log ? { log: options.log } : {}) } : undefined;
+  // The seed as the host's bytes: written into each session as they are, only when the binary they were made by is the
+  // one checked above (a stand-in's sessions take none).
+  const held = options.stateSeed && "files" in options.stateSeed ? options.stateSeed : undefined;
+  const heldWhy = !held ? undefined : checked === undefined || !pinnedSha ? "no checked binary" : held.codex !== CODEX_VERSION ? `it was made by Codex ${JSON.stringify(String(held.codex).slice(0, 40))}, and this binary is ${CODEX_VERSION}` : held.sha256 !== pinnedSha ? `it was made by another binary (sha256 ${String(held.sha256).slice(0, 12)}), not this one (${pinnedSha.slice(0, 12)})` : undefined;
+  if (held && heldWhy) options.log?.(`codex: no state seed (${heldWhy}); Codex makes its own databases`, { version: CODEX_VERSION });
+  const heldSeed = held && !heldWhy ? { files: held.files } : undefined;
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;
@@ -276,7 +287,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             ...(io.cwd ? { cwd: io.cwd } : {}),
             ...(options.confine ? { confine: options.confine } : {}),
             ...(seed ? { seed } : {}),
-            ...(stateSeed ? { stateSeed } : {}),
+            ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model
             // (catalog.ts). A stand-in runs no Codex, so it has no catalog to read.
             ...(checked !== undefined ? { catalog: { command: checked, ...(options.log ? { log: options.log } : {}) } } : {}),
