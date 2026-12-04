@@ -3774,20 +3774,20 @@ A schedule starts an agent's runs with no one there. `POST /v2/triggers` with a 
 ```json
 { "name": "nightly triage",
   "source": { "kind": "schedule", "cron": "30 1 * * *", "timezone": "America/Los_Angeles" },
-  "target": { "kind": "start_run", "agent_id": "triage", "input": { "content": "Triage last night's issues." },
-              "max_cost_usd": 2 } }
+  "target": { "kind": "start_run", "agent_id": "triage", "input": { "content": "Triage last night's issues." } } }
 ```
 
 A source is a cron line of five fields in an IANA zone (default UTC), `{at}` for one time (the trigger turns itself off
 after it fires), or `{every_s, start_at?}` for every N seconds, from 60 to a year and a day, on the grid from `start_at`. A time a clock
 change repeats fires once, at its first pass; one it skips fires at the first time after the gap. Each next time is
-reckoned from the last nominal one, so a timer that wakes late does not drift. Every run a trigger starts is capped: by
-the target's `max_cost_usd`, else by the agent's default (its definition's `max_cost_usd`) as it stands when the firing
-starts. A target with neither is `422`, and a firing that finds neither (the default removed since) fails, so no trigger
-starts an uncapped run, a workflow agent's included ([workflow runs](#a-workflow-run-under-its-cap)). The one
-exception is a connected agent ([native agents](../../docs/native-agents.md)): its own CLI keeps its own limits and
-AgentRun cannot hold it to a dollar cap, so a trigger on one takes no `max_cost_usd` (on the target or as the agent's
-default) and no `effort`, each `422 not_allowed`, and its runs start uncapped, as the ones a caller starts do. Each run's
+reckoned from the last nominal one, so a timer that wakes late does not drift. A trigger needs no cap, and a target
+names `max_cost_usd` only when the person asks for one. A run it starts is capped by the target's `max_cost_usd`, else
+by the agent's default (its definition's `max_cost_usd`) as it stands when the firing starts, else it starts with no cap,
+as a run a caller starts with none does (a hosted install may apply its own default, named in the run's
+`cost.cap_usd`). A connected agent ([native agents](../../docs/native-agents.md)) is the exception: its own CLI keeps its
+own limits and AgentRun cannot hold it to a dollar cap, so a trigger on one takes no `max_cost_usd` (on the target or as
+the agent's default) and no `effort`, each `422 not_allowed`, and its runs start uncapped, as the ones a caller starts
+do. Each run's
 input ends with a line naming the schedule and the time it fired for, in its zone, and the run's `trigger` names the
 trigger and the firing, in the run's view and in the runs lists (`GET /v2/runs`, `GET /v2/agents/{id}/runs`) alike;
 a run a caller started has `trigger: null`.
