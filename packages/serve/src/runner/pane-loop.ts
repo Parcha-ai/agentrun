@@ -36,7 +36,7 @@ import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
-import { adapterRunGate, capModelOf, claimLiveAt, mcpReachOf, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf, modelAskOf, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
@@ -361,8 +361,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                   hold: (values) => deps.redact.hold(values),
                   redact,
                   githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
-                  ...(host.githubMcpOrigin ? { githubMcpOrigin: host.githubMcpOrigin } : {}),
-                  ...(host.composioMcpOrigin ? { composioMcpOrigin: host.composioMcpOrigin } : {}),
+                  ...mcpOriginsOf(host),
                   ...(await mcpReachOf(host)),
                   say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
                   ...claimMetering(host, undefined, launch),
