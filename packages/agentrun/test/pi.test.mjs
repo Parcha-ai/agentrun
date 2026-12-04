@@ -134,8 +134,8 @@ async function pane(t, dir, { extensions = [] } = {}) {
   t.after(() => pi.kill("SIGKILL"));
   let piErr = "";
   pi.stderr.on("data", (chunk) => (piErr += chunk));
-  // `from`: the attach (1, 2, ...) each of `commands` came on.
-  const seen = { commands: [], from: [], attaches: 0, refusedUntil: 0, authorizations: [] };
+  // `from`: the attach (1, 2, ...) each of `commands` came on; `events`, the type of each line pi sent.
+  const seen = { commands: [], from: [], events: [], attaches: 0, refusedUntil: 0, authorizations: [] };
   const clients = new Set();
   let out = "";
   pi.stdout.on("data", (chunk) => {
@@ -144,6 +144,10 @@ async function pane(t, dir, { extensions = [] } = {}) {
     while ((at = out.indexOf("\n")) >= 0) {
       const line = out.slice(0, at);
       out = out.slice(at + 1);
+      try {
+        const event = JSON.parse(line);
+        seen.events.push(event.type === "message_end" ? `message_end ${event.message.role} ${event.message.stopReason ?? ""}`.trim() : event.type);
+      } catch {}
       for (const client of clients) client.send(line);
     }
   });
@@ -371,6 +375,30 @@ test("agentrun pi: the TUI on a pi session over the attach route; a turn, a tool
   third.ended("cancelled");
   assert.deepEqual(await third.result, { ended: "cancelled" });
   assert.equal(waitingOn?.aborted, true, "the wait for the session is called off at the run's end");
+});
+
+test("Esc on a running command says the abort once: the command's own (Command aborted), not pi's again for the request it ends at once after; drawn so again by the next TUI", { timeout: 120_000 }, async (t) => {
+  t.gw = await gateway(t);
+  const { dir } = scratch("pi-abort");
+  const stand = await pane(t, dir);
+  const { term } = tui(t, stand);
+  const say = () => `${term.text().slice(-3000)}\n--- pi's stderr: ${stand.piErr().slice(-2000)}`;
+  await until(() => term.text().includes("fake-model"), `the footer drawn: ${say()}`);
+  await typed(term, "RUN:echo started-$((2*3)) && sleep 30");
+  await typed(term, "\r");
+  await until(() => term.text().includes("started-6"), `the command runs: ${say()}`);
+  await typed(term, "\x1b");
+  await until(() => term.text().includes("Command aborted"), `the command drawn as aborted: ${say()}`);
+  await until(() => stand.seen.events.includes("agent_end"), `the turn's end: ${stand.seen.events.join(", ")}`);
+  // Another turn, so every event of the aborted one is drawn before it.
+  await typed(term, "after the abort");
+  await typed(term, "\r");
+  await until(() => /Answer \d+\./.test(term.text()), `the next turn's answer: ${say()}\n--- events: ${stand.seen.events.join(", ")}`);
+  assert.doesNotMatch(term.text(), /Operation aborted/, say());
+  const next = tui(t, stand);
+  await until(() => next.term.text().includes("after the abort") && /Answer \d+\./.test(next.term.text()), `the session drawn whole: ${next.term.text().slice(-3000)}`);
+  assert.match(next.term.text(), /Command aborted/);
+  assert.doesNotMatch(next.term.text(), /Operation aborted/);
 });
 
 test("the wait for a pane's session that finds the run ended hands the end over when asked (the TUI ends with it), and fails otherwise", { timeout: 30_000 }, async (t) => {

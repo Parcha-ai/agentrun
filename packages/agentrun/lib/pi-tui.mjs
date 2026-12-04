@@ -138,6 +138,15 @@ const count = (n) => (n < 1_000 ? `${n}` : n < 1_000_000 ? `${(n / 1_000).toFixe
 export const usageLine = (stats) =>
   [`in ${count(stats.tokens.input)}`, `out ${count(stats.tokens.output)}`, ...(stats.tokens.cacheRead ? [`R${count(stats.tokens.cacheRead)}`] : []), ...(stats.tokens.cacheWrite ? [`W${count(stats.tokens.cacheWrite)}`] : []), `$${stats.cost.toFixed(3)}`].join(" ");
 
+/** An aborted reply that says nothing but the abort, after a tool call that failed: the call's own abort said it (bash's
+ *  "Command aborted"), and pi, its signal already aborted, still asks the model once more and has that request end at
+ *  once. Drawn as nothing, so the abort is said once. */
+export const saidByTool = (message, before) =>
+  message.stopReason === "aborted" &&
+  before?.role === "toolResult" &&
+  before.isError === true &&
+  !message.content.some((part) => part.type === "toolCall" || (part.type === "text" && part.text.trim()) || (part.type === "thinking" && part.thinking?.trim()));
+
 const userText = (message) => (typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""));
 
 /** A tool result's text, its text parts joined. */
@@ -540,11 +549,14 @@ export class PiScreen {
     this.chat.clear();
     this.tools.clear();
     this.streaming = undefined;
+    this.last = undefined;
     for (const message of messages) this.addMessage(message);
     this.ui.requestRender();
   }
 
   addMessage(message) {
+    const before = this.last;
+    this.last = message;
     switch (message.role) {
       case "user": {
         const text = userText(message);
@@ -554,6 +566,7 @@ export class PiScreen {
         return;
       }
       case "assistant": {
+        if (saidByTool(message, before)) return;
         this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
         const failed = message.stopReason === "aborted" || message.stopReason === "error";
         for (const part of message.content) {
@@ -630,7 +643,8 @@ export class PiScreen {
         if (event.message.role === "assistant") {
           const message = { ...event.message, content: [...(event.message.content ?? [])] };
           const component = new P.AssistantMessageComponent(undefined, false, this.md);
-          this.streaming = { message, component };
+          this.streaming = { message, component, before: this.last };
+          this.last = message;
           this.chat.addChild(component);
           component.updateContent(drawable(message), true);
         } else this.addMessage(event.message);
@@ -639,7 +653,7 @@ export class PiScreen {
         if (!this.streaming) {
           // Attached mid-message: drawn from here on.
           const component = new P.AssistantMessageComponent(undefined, false, this.md);
-          this.streaming = { message: { role: "assistant", content: [] }, component };
+          this.streaming = { message: { role: "assistant", content: [] }, component, before: this.last };
           this.chat.addChild(component);
         }
         const { message, component } = this.streaming;
@@ -655,6 +669,13 @@ export class PiScreen {
       }
       case "message_end": {
         if (event.message.role !== "assistant") return;
+        const before = this.streaming ? this.streaming.before : this.last;
+        this.last = event.message;
+        if (saidByTool(event.message, before)) {
+          if (this.streaming) this.chat.removeChild(this.streaming.component);
+          this.streaming = undefined;
+          return this.ui.requestRender();
+        }
         // An abort is said as pi's interactive mode says it, whatever the stream's own words for its end.
         const message = event.message.stopReason === "aborted" ? { ...event.message, errorMessage: "Operation aborted" } : event.message;
         if (this.streaming) this.streaming.component.updateContent(message, false);
