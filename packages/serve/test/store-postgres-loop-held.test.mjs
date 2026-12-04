@@ -28,10 +28,11 @@ async function connectionFor(t, options) {
 
 test("a new connection whose connect spans a hold of this process's event loop longer than its connect deadline lands: the database answered", ONLY, async (t) => {
   const connection = await connectionFor(t, { connectTimeoutMs: 300 });
-  // The pool has no client yet: this read opens one, its connect under way as the loop is held.
+  // The pool has no client yet: this read opens one, its connect under way as the loop is held 600 ms: past its 300 ms
+  // deadline, inside its 900 ms wall-clock ceiling (GETTING_CEILING).
   const read = connection.get("SELECT 1 AS one");
   read.catch(() => undefined);
-  hold(900);
+  hold(600);
   const row = await read;
   assert.equal(row.one, 1);
 });
@@ -40,14 +41,15 @@ test("a call waiting for a busy pool's one client across a hold of the event loo
   const connection = await connectionFor(t, { poolSize: 1, connectTimeoutMs: 300, poolWaitMs: 300 });
   // The pool's one client, opened before.
   assert.equal((await connection.get("SELECT 1 AS one")).one, 1);
-  // Held by a transaction that lets it go 100 ms on; a read waits for it, and the loop is held past both.
+  // Held by a transaction that lets it go 100 ms on; a read waits for it, and the loop is held past both (600 ms: past
+  // the 300 ms wait, inside its 900 ms wall-clock ceiling, GETTING_CEILING).
   const busy = connection.transaction(async (tx) => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     return tx.step({ sql: "SELECT 1 AS one", params: [] });
   });
   const waiting = connection.get("SELECT 2 AS two");
   waiting.catch(() => undefined);
-  hold(900);
+  hold(600);
   await busy;
   const row = await waiting;
   assert.equal(row.two, 2);

@@ -194,11 +194,37 @@ type OwnerTry = { readonly taken: OwnerSession } | { readonly heldBy: { readonly
  *  open but never answers is destroyed past it, so a wait or a take-back always reaches its own end. */
 const OWNER_ASK_MS = 5_000;
 
-/** A client of the store's whose connect and startup are bounded by `connectMs` of the time this process could run
- *  (runnableDeadline), never by pg's own wall-clock timer: a hold of this process's event loop (a long run's view built
- *  synchronously) is time the database never had, and pg's timer, due during the hold, fires before the database's
- *  answer is read once the hold ends. Past the bound the socket is destroyed in pg's own words ("timeout expired",
- *  CONNECT_TIMEOUT), as pg's timer would. */
+/** How many times its own length of wall-clock time a bound on getting a connection may take at most, however much of
+ *  it the process was held (gettingDeadline): a database that never answers is refused within it even while the event
+ *  loop is held again and again, never hidden for good behind a busy process. 3: a 4 s connect is refused by 12 s of
+ *  wall time, above the longest hold seen in prod (8.4 s, 12-04). */
+export const GETTING_CEILING = 3;
+
+/** The bound on getting a connection: `expire` once `ms` of the time this process could run have passed
+ *  (runnableDeadline), or GETTING_CEILING times `ms` of wall-clock time, whichever comes first; once. `clear()` stops
+ *  both. */
+function gettingDeadline(ms: number, expire: () => void): { clear(): void } {
+  let done = false;
+  const once = () => {
+    if (done) return;
+    done = true;
+    clear();
+    expire();
+  };
+  const runnable = runnableDeadline(ms, once);
+  const ceiling = setTimeout(once, ms * GETTING_CEILING);
+  const clear = () => {
+    runnable.clear();
+    clearTimeout(ceiling);
+  };
+  return { clear };
+}
+
+/** A client of the store's whose connect and startup are bounded by `connectMs` of the time this process could run, and
+ *  by GETTING_CEILING times it of wall time (gettingDeadline), never by pg's own wall-clock timer: a hold of this
+ *  process's event loop (a long run's view built synchronously) is time the database never had, and pg's timer, due
+ *  during the hold, fires before the database's answer is read once the hold ends. Past the bound the socket is
+ *  destroyed in pg's own words ("timeout expired", CONNECT_TIMEOUT), as pg's timer would. */
 function storeClient(connectMs: number): typeof pg.Client {
   return class StoreClient extends pg.Client {
     constructor(config?: string | pg.ClientConfig) {
@@ -208,7 +234,7 @@ function storeClient(connectMs: number): typeof pg.Client {
     override connect(): Promise<pg.Client>;
     override connect(callback: (err: Error) => void): void;
     override connect(callback?: (err: Error) => void): Promise<pg.Client> | void {
-      const deadline = runnableDeadline(connectMs, () => {
+      const deadline = gettingDeadline(connectMs, () => {
         const connection = (this as unknown as { connection?: { _ending?: boolean; stream?: { destroy(error?: Error): void } } }).connection;
         if (!connection) return;
         connection._ending = true;
@@ -226,11 +252,11 @@ function storeClient(connectMs: number): typeof pg.Client {
   };
 }
 
-/** A pool whose wait for a client, while every one is in use, is bounded by `waitMs` of the time this process could run
- *  (runnableDeadline), never by pg-pool's wall-clock timer, for the reason storeClient's connect is. Past it the call is
- *  refused in pg-pool's words (POOL_WAIT_TIMEOUT), and a client that comes free for it later goes back to the pool at
- *  once. A call that finds an idle client or room for a new one waits for no other: a new client's connect keeps its own
- *  bound (storeClient), never cut short as a busy pool's wait. */
+/** A pool whose wait for a client, while every one is in use, is bounded by `waitMs` of the time this process could run,
+ *  and by GETTING_CEILING times it of wall time (gettingDeadline), never by pg-pool's wall-clock timer, for the reason
+ *  storeClient's connect is. Past it the call is refused in pg-pool's words (POOL_WAIT_TIMEOUT), and a client that comes
+ *  free for it later goes back to the pool at once. A call that finds an idle client or room for a new one waits for no
+ *  other: a new client's connect keeps its own bound (storeClient), never cut short as a busy pool's wait. */
 class StorePool extends pg.Pool {
   readonly #waitMs: number;
 
@@ -246,7 +272,7 @@ class StorePool extends pg.Pool {
     if (this.idleCount > 0 || this.totalCount < (this.options.max ?? 10)) return super.connect();
     return new Promise<pg.PoolClient>((resolve, reject) => {
       let late = false;
-      const deadline = runnableDeadline(this.#waitMs, () => {
+      const deadline = gettingDeadline(this.#waitMs, () => {
         late = true;
         reject(new Error("timeout exceeded when trying to connect"));
       });
