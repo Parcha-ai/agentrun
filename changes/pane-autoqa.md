@@ -1,0 +1,5 @@
+---
+packages: repo
+kind: ci
+---
+`scripts/autoqa/panes/` is one QA harness for all four pane kinds: codex, pi, Claude Code (`claude-agent`) and agy. It runs a single set of scenarios against a live server through each kind's own wire: pi's RPC, Codex's app-server, or the terminal host's PTY wire. It also walks the real `agentrun <kind>` CLI in tmux and cleans up what it made, Archil sandboxes included. Cleanup cancels every pane run before it deletes anything, then checks that the server removed each run's sandbox within a set time of the cancel. The output is TAP, plus `report.json`, `summary.md`, and screens for the rubric in `GRADER.md`. A check that a kind can't be driven through, or a kind the server refuses, is a SKIP that gives the reason. `test:release` runs its driver tests (`scripts/autoqa/panes/test/drivers.test.mjs`), which need no server and no model. Status: codex and pi are proven live against an earlier pane server. Against the computers provider (#4520) the harness is tested at unit level only: the provider's label scheme and the cancel-first cleanup, against fakes. Claude Code and agy are not yet proven against a live server.
