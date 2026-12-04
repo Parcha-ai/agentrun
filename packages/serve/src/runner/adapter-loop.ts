@@ -2566,16 +2566,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           let rest = beside;
           const absorbed = absorbedProviders(process.env);
           for (const key of await sessions.keys()) {
+            // The decisions' and paid calls' spend is their ledgers', added beside this as it stands, what an absorbed
+            // provider charged there taken out at once (absorbedSpendOf): never here too, read at the last admission.
+            if (key === DECISION_SESSION || key === TOOL_SESSION || key === spec.session.key) continue;
             const records = await sessions.read(key);
-            if (key === DECISION_SESSION || key === TOOL_SESSION) {
-              // Their ledgers' spend is added beside this; what an absorbed provider charged there is not the cap's.
-              const all = sessionSpendOf(records).spentUsd;
-              const own = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
-              if (all === null || own === null) return null;
-              rest -= all - own;
-              continue;
-            }
-            if (key === spec.session.key) continue;
             const spent = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
             if (spent === null) return null;
             rest += spent;
