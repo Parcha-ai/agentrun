@@ -1,13 +1,22 @@
 // A workflow run's files: its own folder, the one GET /runs/{id}/files serves. The pages pdf_pages draws land there (never
 // in the server's read-only documents folder), so the page a decision saw opens from the run; a file attached with
-// file_ids is copied into its inputs/ at its claim, as an agentic run's is, and a later claim copies nothing again.
+// file_ids is copied into its inputs/ at its claim, as an agentic run's is, and a later claim copies nothing again. A
+// run's own process copies nothing: its runner placed the files before it started.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 import { flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
+const { setHeld } = await import("../dist/runner/held.js");
+const { heldRedactor } = await import("../dist/runner/redact.js");
+const { runFolder } = await import("../dist/workspace/paths.js");
+const { UPLOADS_DIR } = await import("../dist/uploads.js");
 
 /** A fake's key: a stand-in it never checks, held in a name so no key literal sits beside a key variable. */
 const STAND_IN = "faux-test-placeholder";
@@ -228,4 +237,46 @@ test("a decision's image loads from the run's folder first, then the documents f
   await assert.rejects(load("../outside.png"), /not a path under the run's work directory or the documents directory/, "a .. never leaves either root");
   await assert.rejects(load("link.png"), /has no file link\.png, nor has the documents directory/, "a link out of the documents folder is not followed out");
   await assert.rejects(imageLoader(work)("inside.png"), /the run's work directory has no file inside\.png$/, "with no documents folder, only the run's folder");
+});
+
+/** Root reads every file: the cases that shut a folder to the run's user do not run as root. */
+const ROOT = process.getuid?.() === 0 && "root reads every file";
+
+/** A model provider no node of these flows asks. */
+const idleProvider = () => ({
+  modelId: "faux-idle", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"i"}`,
+  policy: anthropicPolicy({ model: "faux-idle", tools: [] }), price: () => 0,
+  capModel: { id: "faux-idle", api: "anthropic-messages", price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 16_384 },
+  fetch: async () => { throw new Error("a flow of a call and a decision asked a model"); },
+});
+
+test("a workflow claim in a run's own process places nothing: its runner placed the run's files before the process started, and the server's uploads are shut to the run's user", { skip: ROOT }, async (t) => {
+  const data = await scratch(t);
+  const server = await openSqliteStore({ dataDir: data, role: "server" });
+  const store = await openSqliteStore({ dataDir: data, role: "runner" });
+  const uploads = join(data, UPLOADS_DIR);
+  let spec;
+  t.after(async () => {
+    setHeld(undefined);
+    await spec?.release?.().catch(() => {});
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    await chmod(uploads, 0o700).catch(() => {});
+  });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pagesFlow, tools: ["pdf_pages"] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { documents: ["inputs/attached.pdf"] }, title: "t", place: { mode: "runner" }, files: ["file-attached"] } });
+  await server.flush?.();
+  // What its runner did before the process started (run-child-host.ts heldFor inputs): the file copied into the run's
+  // inputs/ and its hold let go. The server's uploads stay its user's alone, shut to the run's user (another uid's 0700,
+  // as this test's own user finds them here).
+  const inputs = join(runFolder(data, "agent-1", "run-1"), "inputs");
+  await mkdir(inputs, { recursive: true });
+  await writeFile(join(inputs, "attached.pdf"), "the runner's copy");
+  await mkdir(join(uploads, ".held"), { recursive: true });
+  await chmod(uploads, 0o000);
+  // The runner's seam as the run's process holds it, with no seal key: it answers nothing this claim asks.
+  setHeld(new Proxy({}, { get: (_, name) => (name === "then" || typeof name !== "string" ? undefined : async () => undefined) }));
+  spec = await workflowSpecOf({ store, data, env: { PATH: process.env.PATH }, providerOf: idleProvider })({ runId: "run-1", runner: "runner-a" }, { redact: heldRedactor((text) => text) });
+  assert.deepEqual(await readdir(inputs), ["attached.pdf"], "the runner's copy stands as it placed it");
+  assert.equal(await readFile(join(inputs, "attached.pdf"), "utf8"), "the runner's copy");
 });

@@ -30,6 +30,7 @@ import { loadArchilSettings } from "../archil-settings.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { runFolder } from "../workspace/paths.js";
+import { held as runnerSeam } from "./held.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
@@ -1280,14 +1281,15 @@ const providerId = (tier: Tier): string => `workflow-session-${tier}`;
  * The run's work folder, its own as an agentic run's is: on a server that keeps runs' folders on this machine (Mode 1),
  * the run's folder under the data directory (openRunWorkspace), made at the claim, with the launch's uploaded files
  * copied into its inputs/ once (placeRunInputs; a resumed claim finds inputs/ and copies nothing). It is the folder
- * GET /runs/{id}/files serves, so the pages a run draws are its files. A server whose runs' folders are on an Archil disk
- * (Mode 2), or a runner given no data directory, keeps the folder a workflow run worked in before it had one of its own:
- * the documents folder, else /tmp.
+ * GET /runs/{id}/files serves, so the pages a run draws are its files. A run's own process copies nothing: its runner
+ * placed the files before the process started (run-child-host.ts heldFor inputs), and the uploads are not its user's. A
+ * server whose runs' folders are on an Archil disk (Mode 2), or a runner given no data directory, keeps the folder a
+ * workflow run worked in before it had one of its own: the documents folder, else /tmp.
  */
 async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<string> {
   if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) return documents ?? "/tmp";
   const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data: deps.data, log: () => {} });
-  await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
+  if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
   return runFolder(deps.data, agentId, runId);
 }
 
