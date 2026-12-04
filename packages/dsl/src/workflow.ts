@@ -729,7 +729,9 @@ export type ValidationCode =
 export type ValidationIssue = { path: string; code: ValidationCode; message: string };
 
 /** A reserved name (vocabulary.ts isPrototypeName: Object.prototype's own names, and "prototype") where a document puts a
- *  name: a node's `label`, `as` or `failedAs`, or a route's branch. `path` is the node's JSON Pointer. */
+ *  name: a node's `label`, `as` or `failedAs`, or a route's branch. Or a label holding "/", which a run puts between a
+ *  child workflow's label and its steps' (`<child>/<step>`): a label `a/b` beside a child `a`'s step `b` would name two
+ *  nodes. `path` is the node's JSON Pointer. */
 export type ReservedName = { path: string; field: "label" | "as" | "failedAs" | "branch"; name: string };
 
 const pointerKey = (key: string): string => key.replace(/~/g, "~0").replace(/\//g, "~1");
@@ -779,10 +781,11 @@ export type ValidateWorkflowOptions = {
   /** The host's tool names. Given, a node that names a tool outside them (a model or artifact node's `tools`, a call
    *  node's `tool`) is refused here. Absent, tool names are not checked until a node runs. */
   tools?: readonly string[];
-  /** A reserved name as a label, `as`, `failedAs` or route branch (ReservedName). "refuse" (the default, a save's check):
-   *  each is a NODE_FIELD_INVALID issue saying to rename it. "warn" (a run's check of a document already stored): none is
-   *  an issue; each is a warning, and `reserved` lists them in document order. The engine reads every name as an own key,
-   *  so a stored document that has one runs as written. */
+  /** A reserved name as a label, `as`, `failedAs` or route branch, or a label holding "/" (ReservedName). "refuse" (the
+   *  default, a save's check): each is a NODE_FIELD_INVALID issue saying to rename it. "warn" (a run's check of a document
+   *  already stored): none is an issue; each is a warning, and `reserved` lists them in document order. The engine reads
+   *  every name as an own key, so a stored document that has one runs as written; one whose "/" label names a node twice
+   *  is still refused where a run needs each name once (recovery's duplicate-label check). */
   reservedNames?: "refuse" | "warn";
 };
 
@@ -798,7 +801,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   // Reserved names, refused where they are, or (reservedNames "warn") kept to warn of once the walk is done.
   const warnReserved = opts?.reservedNames === "warn";
   const reserved: { hit: ReservedName; message: string }[] = [];
-  const reservedWords = (field: ReservedName["field"], name: string): string => `${field} "${name}" is a reserved name, one an object's prototype has; rename it`;
+  const reservedWords = (field: ReservedName["field"], name: string): string => isPrototypeName(name)
+    ? `${field} "${name}" is a reserved name, one an object's prototype has; rename it`
+    : `${field} "${name}" holds "/", which a run names a child workflow's steps with (<child>/<step>); rename it`;
   const reservedAt = (at: string, path: string, shown: string, field: ReservedName["field"], name: string): void => {
     const message = `${path} (${shown}): ${reservedWords(field, name)}`;
     if (warnReserved) reserved.push({ hit: { path: at, field, name }, message: `${message} on your next save` });
@@ -1156,6 +1161,10 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       if ((node as any).node === "route" && isRecord((node as any).branches)) {
         for (const name of Object.keys((node as any).branches)) if (isPrototypeName(name)) reservedAt(ptrOf(path), path, (node as any).label || "route", "branch", name);
       }
+      // Nor does a label hold "/": a run names a child workflow's steps `<child>/<step>`, so a label `a/b` beside a child
+      // `a`'s step `b` would name two nodes in its events, receipts and step records. The editor refuses one (edit.ts) and
+      // so does a save; a document stored with one that names no node twice still runs (reservedNames "warn").
+      if (typeof (node as any).label === "string" && (node as any).label.includes("/")) reservedAt(ptrOf(path), path, (node as any).label, "label", (node as any).label);
       // A generative or code node's write key must be a real state key, never blank: the interpreter writes under
       // `as || label` (`as` wins when it is any non-empty string, whitespace included), so a blank or whitespace-only
       // `as`, or a label that is the key and is whitespace-only, would write under a key no other node can name and hide

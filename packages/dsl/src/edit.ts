@@ -67,7 +67,7 @@
 //     show. So is a renamed code node's own code when it names the old key: a record it returns with that key still
 //     writes the old name. The validator does not see a read inside code, so that list is the only warning.
 //   - rename refuses a name another node's label or key holds in its workflow, or that a reference (as `<name>$...`
-//     too), an input or a code source in scope already uses. A label in another workflow (a sibling child's) is free. It also refuses to rename a key another node in scope or the input also writes, since it
+//     too), an input or a code source in scope already uses. A label in another workflow (a sibling child's) is free. No label holds "/" (a run names a child's steps `<child>/<step>`). It also refuses to rename a key another node in scope or the input also writes, since it
 //     can't tell whose readers are whose.
 // - renameKey renames the key a node writes: its `as` when it has one (any kind, a map's and a decision node's
 //   included), else its label when that is the key, where it gives the document rename gives; with
@@ -507,6 +507,7 @@ const nodeOf = (value: unknown, path: string): Json => {
   for (const { node } of entriesOf({ root: value })) {
     for (const name of [node.label, node.as, node.failedAs]) refusePrototypeName(name, path);
     if (node.node === "route" && isObject(node.branches)) for (const name of Object.keys(node.branches)) refusePrototypeName(name, path);
+    refuseSlashLabel(node.label, path);
   }
   return value;
 };
@@ -584,6 +585,11 @@ const mentions = (text: string, word: string): boolean => new RegExp(`(^|[^A-Za-
  *  label, an `as`, a `failedAs` or a route branch (vocabulary.ts isPrototypeName, the validator's rule too). */
 const refusePrototypeName = (name: unknown, path: string): void => {
   if (typeof name === "string" && isPrototypeName(name)) throw new EditError("NAME_INVALID", path, `"${name}" is a name an object's prototype has`);
+};
+/** Refuse a label holding "/": a run names a child workflow's steps `<child>/<step>`, so a label `a/b` beside a child
+ *  `a`'s step `b` would name two nodes (the validator's rule too). */
+const refuseSlashLabel = (name: unknown, path: string): void => {
+  if (typeof name === "string" && name.includes("/")) throw new EditError("NAME_INVALID", path, `a label holds no "/", which a run names a child workflow's steps with (<child>/<step>): ${JSON.stringify(name)}`);
 };
 
 /** A rewrite of state paths: given a path's head (its first dotted segment), the JSON Pointer, from the node, of the
@@ -1036,6 +1042,7 @@ export function setField(doc: WorkflowDocument, path: string, field: string, val
   if (value === undefined && requiredFields(entry.node).includes(field)) throw new EditError("FIELD_INVALID", path, `a ${kind} node needs "${field}"; it cannot be removed`);
   // Writing the value the field already holds is no change, whatever the name.
   if ((field === "label" || field === "as" || field === "failedAs") && value !== entry.node[field]) refusePrototypeName(value, path);
+  if (field === "label" && value !== entry.node.label) refuseSlashLabel(value, path);
   const draft = new Draft();
   return finish(draft, before, draft.update(before, [...entry.keys, field], () => value === undefined ? DELETE : clone(value)));
 }
@@ -1066,6 +1073,7 @@ export function rename(doc: WorkflowDocument, path: string, name: string): Renam
   if (name === node.label) return { ...finish(draft, before, before), mentions: [] };
   if (typeof name !== "string" || !name.trim() || name.includes("$")) throw new EditError("NAME_INVALID", path, `a label is a non-empty name with no "$": ${JSON.stringify(name)}`);
   refusePrototypeName(name, path);
+  refuseSlashLabel(name, path);
   const keyed = labelIsKey(node) && typeof node.label === "string";
   if (keyed && !KEY_NAME.test(name)) throw new EditError("NAME_INVALID", path, `the label of ${path} is the key it writes, so it takes letters, digits and "_" only: ${JSON.stringify(name)}`);
   const holder = labelHolder(entries, entry, name);

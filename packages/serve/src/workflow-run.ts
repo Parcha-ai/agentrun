@@ -71,18 +71,22 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
 
 /**
  * The one warning a run of `workflow` carries for its reserved names (the DSL's ReservedName: a label, `as`, `failedAs` or
- * route branch that is one of Object.prototype's own names, or "prototype"), or undefined when it has none. A save refuses
- * such a name; a document stored before that runs as written, since the engine reads each name as an own key. Each field
- * and name is said once, in document order. Its words are those names alone, a closed set, and the field each is in: no
- * label, value or path of the run's own.
+ * route branch that is one of Object.prototype's own names, or "prototype"; or a label holding "/", which a run names a
+ * child workflow's steps with), or undefined when it has none. A save refuses such a name; a document stored before that
+ * runs as written. Each reserved field and name is said once, in document order, and the labels holding "/" are counted:
+ * its words are a closed set of names, the field each is in and a count, never a label, value or path of the run's own.
  */
 export async function reservedNamesNote(workflow: Workflow): Promise<string | undefined> {
   const { validateWorkflow } = await import("@parcha/agentrun-dsl");
   const named = validateWorkflow(workflow, { executeCode: false, reservedNames: "warn" }).reserved ?? [];
-  const said = [...new Set(named.map(({ field, name }) => `${field} "${name}"`))];
-  if (!said.length) return undefined;
-  if (said.length === 1) return `${said[0]} is a reserved name; rename it on your next save`;
-  return `${said.slice(0, -1).join(", ")} and ${said.at(-1)} are reserved names; rename them on your next save`;
+  const said = [...new Set(named.filter(({ name }) => !name.includes("/")).map(({ field, name }) => `${field} "${name}"`))];
+  const slashed = named.filter(({ name }) => name.includes("/")).length;
+  const parts = [
+    ...(said.length === 1 ? [`${said[0]} is a reserved name`] : said.length ? [`${said.slice(0, -1).join(", ")} and ${said.at(-1)} are reserved names`] : []),
+    ...(slashed ? [`${slashed === 1 ? "a label holds" : `${slashed} labels hold`} "/", which a run names a child workflow's steps with`] : []),
+  ];
+  if (!parts.length) return undefined;
+  return `${parts.join(", and ")}; rename ${said.length + slashed === 1 ? "it" : "them"} on your next save`;
 }
 
 /** How a run of a workflow revision ended, as the store's `carryBack` takes it. */
