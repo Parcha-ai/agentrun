@@ -379,9 +379,9 @@ describe("a new schedule", () => {
     const posted = calls.find((c) => c.method === "POST")?.body as { target: Record<string, unknown> } | undefined;
     expect(posted?.target).toEqual({ kind: "start_run", agent_id: "story", input: { content: "Say hello." } });
   });
-  it("says the server's refusal under the cap when the agent's default was taken away meanwhile", async () => {
-    const message = "Every run a trigger starts is capped: give the trigger's target a max_cost_usd or set the agent's.";
-    const { v2 } = server({ write: () => refuse([{ field: "target.max_cost_usd", reason: "missing", message }]) });
+  it("says the server's refusal of the cap under the cap", async () => {
+    const message = "max_cost_usd must be a number above 0.";
+    const { v2 } = server({ write: () => refuse([{ field: "target.max_cost_usd", reason: "invalid", message }]) });
     const t = await open(v2, { trigger: null });
     await t.set("cron", "* * * * *");
     await t.set("agent", "story");
