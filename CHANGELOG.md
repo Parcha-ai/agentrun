@@ -2,6 +2,473 @@
 
 ## Unreleased
 
+## 0.1.0-beta.184 (2026-12-04)
+
+- Web search and fetch are built in (web_search and web_fetch). Runs are now told to use them, and a monid endpoint that does the same work is no longer offered beside them. Parallel, Firecrawl and Exa stay the engines behind them, in the same order. <!-- changes/web-tools-built-in-words.md -->
+  - Every run with `web_search` or `web_fetch` on (granted, not left unavailable by the server's tool settings, and not set to deny) gets a `# Web` section in its system prompt, after the agent's instructions, on every harness (pi, Codex, Claude Agents, opencode): "web_search and web_fetch are this platform's own web tools, built for agents. Use web_search for every web search and web_fetch to read a public page, not another tool that searches the web or reads a public page. web_fetch keeps no session: a page behind a sign-in, or one that needs an earlier page, goes through the browser where you have one." It names only the tools that are on; a run whose search is the harness's own search is told about `web_fetch` alone. A built-in tool set to deny keeps the monid endpoints granted beside it.
+  - Such a run is no longer offered the monid endpoints that do a built-in tool's work, from one table: every endpoint of Exa, keenable, Parallel and SerpAPI (Exa's `contents` counts as a page read), plus dataforseo's `serp/google-organic`, go beside `web_search`; `exa/contents` and dataforseo's `onpage/content-parsing` go beside `web_fetch`. A harness's own search counts as `web_search`. Every other monid endpoint is still offered, and a run without the matching built-in tool still gets all of them.
+  - Saving an agent that grants one of those endpoints beside the built-in tool that does its work gives a warning, `reason` `built_in_web`: "monid:exa/answer searches the web; web_search is built in, so the agent doesn't need it." The save still succeeds. The console's monid card shows the same warning before the save.
+  - The served OpenAPI document carries the table as `info.x-agentrun-serve.monid_web`, each provider or `<provider>/<endpoint>` with the built-in tool it does the work of, for a host that grants monid endpoints by name.
+  - When the keyless search is rate-limited, its words now say "Try again in a minute, or add a Firecrawl key (or a Parallel key) in Settings → API Keys → Tool keys to search with a key." They no longer suggest adding Parallel's MCP server for search.
+  - `WEB_SEARCH_DESCRIPTION` and `WEB_FETCH_DESCRIPTION` now say each is the built-in search (fetch), to use rather than any third-party search (fetch) tool. The capabilities' summaries of both say what the tool is first and name the vendors as its engine.
+  - The console's Settings → Tools help for `auto` leads with "Built in (our web_search)" or "(our web_fetch)", then names the engine order. The MCP server presets for Parallel and Firecrawl come after the others, and their notes say web search is already built in.
+
+## 0.1.0-beta.183 (2026-12-04)
+
+- Pausing a workflow run lets the work it already has in flight finish before the run parks. A call node's paid call (an `llm` call, a page draw, a search) and a decision already sent complete and keep their answers. A paid call is never cut or asked twice, so a resumed run no longer sends decisions to review or refuses to resume an effect left unknown. An agent node finishes the model request it has out, and its next request waits until the resume. Nothing new starts while the pause waits. The run reads `working` until the work in flight has ended, then `paused`. A resume sent while the pause waits is kept: the run parks, then resumes. A stop sent while the pause waits ends the run stopped. The recovery driver's new `hold()` counts work a host runs outside the driver's records as in flight, so a pause waits for it. <!-- changes/serve-workflow-pause-in-flight.md -->
+
+## 0.1.0-beta.182 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.181 (2026-12-04)
+
+- A hosted computer's first connect after its create answers the connection create opened and checked from inside, with no read of the machine, no new bridge and no new hello. That connection is bound to the computer's machine id and name, shared with network none's tripwire probe, and closed once the caller (by the connection's close or its client's) and the probe are done with it, or when the computer is released or deleted. Once its bridge ends, as when the vendor ends the machine, nothing is kept, and a later connect reads the machine. A dial machine's connection is the hub's socket, so it stays as before. Create's inside check sends the daemon's own reads (its status, working directory and binary) and the network gate's probe together. Under open or a list it tries the outside addresses and the relay only once all four have passed, and reads the egress proxy's policy beside them. Each read keeps its own refusal, in its own words. <!-- changes/computer-first-connect-kept.md -->
+
+## 0.1.0-beta.180 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.179 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.178 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.177 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.176 (2026-12-04)
+
+- The package gate also accepts cross-spawn GHSA-m6qr-m48x-3xhh (published 2026-12-04: on Windows, backslashes before a double quote can inject an argument), under the same exact pin and until the same date as GHSA-ghv9-86vm-4v8m. pi-coding-agent and pi-mcp 1.5.2 pin cross-spawn 7.0.6, inside both advisories' ranges, and both are fixed in 7.1.0. A copy that any other package requires still blocks. <!-- changes/cross-spawn-m6qr-audit-exception.md -->
+- The docs, the setup skill, the CLI skill and the `/v2` OpenAPI run examples no longer put a spend cap on every run. Coding agents copied those caps onto ordinary runs, and a cap too small for the task pauses the run partway. Each skill now says once: don't set `max_cost_usd` or `--max-cost-usd` unless the person explicitly asks for a spending cap. The `createRun` and `createInlineRun` examples have no `max_cost_usd`; the trigger example keeps its $1, since every run a trigger starts needs a cap (the target's or the agent's default). The CLI skill's cap recipe now applies to a cap the person set. Nothing about how caps work changed. <!-- changes/no-default-run-caps.md -->
+
+## 0.1.0-beta.175 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.174 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.173 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.172 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.171 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.170 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.169 (2026-12-04)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.168 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.167 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.166 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.165 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.164 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.163 (2026-12-03)
+
+- A run whose final answer the model's own output limit cut now ends `completed` on that answer. Before, it ended `failed` (`run_failed`, `details.reason` `output_limit`). Its read serves the answer as the model wrote it in `result.final_answer`, and says it was cut in a new optional `result.cut`: `{ reason: "output_limit", output_tokens, message }` (openapi `cutanswer/1`; `reason` is a closed set, `output_limit` alone; absent, never null, on any other run), for example "The answer was cut at the model's output limit (32000 tokens)." The console shows that line under the answer. <!-- changes/run-completes-on-output-limit-cut.md -->
+  - It holds on every harness whose answer can be cut: pi, Codex, Claude Agents once the CLI's own recovery of the cut is spent, and the ACP and OpenCode harnesses. The cut request is booked once, as any request is.
+  - An answer cut at the output the run's cap left it still fails in the cap's words, naming the cap that lets it finish. A provider's other stop (a content filter) and any error still fail the run.
+  - With an `output_schema`, a cut answer is not asked again. A json block finished before the cut is the run's `output`; one the cut broke reads `completed` with `output_error` beside `result.cut`.
+  - The run's timeline shows the cut text as its answer row, which audits and learning read. A grade's feedback round keeps the cut.
+
+## 0.1.0-beta.162 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.161 (2026-12-03)
+
+- A host can send a run's keyed Firecrawl calls through its own Firecrawl relay on a short-lived web token, booked at $0. <!-- changes/firecrawl-web-token.md -->
+  Who sees a change, and what to do:
+  - `FIRECRAWL_PROXY_BASE_URL`, set where the runner runs, is the base of the host's Firecrawl relay. With it set, the run's `FIRECRAWL_API_KEY` must be a Firecrawl web token (`fwt1.<route id>.<route generation>.<expiry>.<job id>.<signature>`): search and scrape go to `<base>/r/<route id>/op/firecrawl_search` and `/op/firecrawl_scrape`, the token unchanged as the bearer, no redirect followed. A Route bearer (`cfr1.`) or any other key is refused before anything is sent. Each call is booked at $0 by `firecrawl` (Firecrawl bills the connection's account), so the spend cap never holds or fits it. Unset, nothing changes: keyed Firecrawl calls Firecrawl's API on its key, priced at the key's plan.
+  - `@parcha/agentrun-web`: `WebConfig.ownerPaid: ["firecrawl"]` books keyed Firecrawl at $0 (`firecrawlOwnerFeeOf`, `firecrawlOwnerChargeOf`, `OWNER_PAID`); `FIRECRAWL_API_URL` is exported.
+
+## 0.1.0-beta.160 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.159 (2026-12-03)
+
+- A run with allowances that pauses at its cap now says, in `pending.allowance`, what the refused step could draw: `{provider, allowance_left_usd, pool_left_usd}`, to a millionth. A host can tell from the numbers, without reading `said`, what a raise must add to: the pool, or that provider's allowance (an allowance for it when it has none). A raise of another provider's allowance does not help the step. Runs without allowances, and pauses written before this change, carry no `allowance`. <!-- changes/budget-pending-allowance.md -->
+
+## 0.1.0-beta.158 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.157 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.156 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.155 (2026-12-03)
+
+- `agentrun deploy` no longer waits on its optional reads one after another. The workspace read (capabilities, then `GET /caller`) now goes out alongside the plan, after the upload. A folder's deploy onto an agent it already knows (its lock's, or `--agent`'s) also reads that agent's console page alongside the apply. On a hosted target that saves about one round trip each, roughly 0.5 s per deploy plus 0.5 s when the agent is known. What a deploy prints, writes and answers is unchanged. The upload is still the first request, so a deploy refused there sends nothing more. A plan the target refuses may now have read the workspace beside it, and nothing beyond that read is sent. `--pause-source` still pauses the source's schedules before the console read. <!-- changes/deploy-overlap-reads.md -->
+
+## 0.1.0-beta.154 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.153 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.152 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.151 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.150 (2026-12-03)
+
+- Modal and E2B computers start from an image with the daemon already in it: no upload and no install on create. The first create of an image installs the daemon as before, and the provider then bakes an image once per account, image and daemon build in the process, from a seed machine made only for that. The seed has no network, no computer's labels, nothing started, lives at most 300 s, and is deleted by its id once the image is made. Modal bakes with `snapshotFilesystem` (kept a day), E2B with a full `createSnapshot` (memory and disk), taken when the install has exited and init has never started. Each later create is a new machine made from that image. One command reads the daemon there back and checks it against the create's sha256 before init starts: `verify` on Modal, and on E2B `ready`, which also closes the session buses and starts init. If the daemon reads another sha256, the create is refused (`refused`), its machine is deleted and the image is dropped, so the next create installs and bakes again. Archil computers, GPU computers, dial machines and Daytona computers still install. An image's name is `<prefix>-<account, image, 8 hex>-<daemon's sha256, 12>`, the same in every process, so after a restart E2B finds the image it holds by name and bakes nothing (`MachineBake.find`). E2B keeps a snapshot until it is deleted, so after each bake the provider deletes the same account and image's snapshots of other daemon builds made (or last started, where E2B says) more than 7 days ago, by the id E2B's listing gave, never the current one (`MachineBake.images`). `HostedOptions.bake` turns this off (`false`), names the images (`{ prefix }`, default `agentrun-seed`) and sets that age (`{ sweepAfterMs }`, default 7 days), and `bakeImage(image)` bakes ahead of a create. `E2BProviderOptions.fetch` is the fetch of the two E2B calls the SDK has no method for (a snapshot's template, by its name, for its age). <!-- changes/computer-start-from-baked-image.md -->
+
+## 0.1.0-beta.149 (2026-12-03)
+
+- `agentrun deploy` of a package folder with no `--to` and no lock now goes to the server `agentrun login --to URL` signed the CLI in to, and says which one (`To <address>, the server this CLI is signed in to`). Before, a first deploy right after `agentrun login` refused with "Where to? Pass --to URL" (exit 2). Signed in nowhere, that refusal now names both fixes: `--to URL`, or `agentrun login --to URL`. A deploy after the first still reads its target from the lock, `--to` still wins, and an agent of an install (`agentrun deploy AGENT_ID`) still needs `--to`. <!-- changes/deploy-signed-in-target.md -->
+
+## 0.1.0-beta.148 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.147 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.146 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.145 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.144 (2026-12-03)
+
+- A hosted computer's create no longer waits for the vendor's listing to show the new computer: it answers once the computer is checked from inside, a second or more sooner on every start (the listing needed two polls at least 1 s apart). Until the listing shows the computer, `list()`, every sweep through it and a retry of its request read it by its id, and a check after create polls the listing. A computer still unlisted after `listedMs` is read by its id: one running with its labels is kept, any other is deleted, and either is said on `onNote` (create used to answer the first with a note and fail the second as `timeout`). Release, or create's signal ending, stops the check. <!-- changes/hosted-create-no-listing-wait.md -->
+- The release's publish job uploads the launcher, `@parcha/agentrun`, alongside every other package. It goes up under a holding tag that nobody installs from (`release-<run id>`), so npm lists it while it lists serve instead of after. The next step waits until npm lists the launcher and every release package its install needs (`scripts/verify-published.mjs --pins --self`), then the older releases' launcher steps as before. Then it moves the launcher's own tag (latest, next or superseded, as its check picked) to the version with `npm dist-tag add`, and removes the holding tag. npm showed a moved tag in about 6 seconds in beta.136 and beta.137; listing the launcher took 2.5 to 4 minutes after serve. <!-- changes/launcher-holding-tag.md -->
+  - A re-run that finds the launcher on npm with no record of its tag moving moves the tag again: the dist-tag pick and the wait for older launchers still apply, and nothing is uploaded twice.
+  - npm's package page shows the README of the last launcher uploaded as latest: a moved tag carries no README.
+
+## 0.1.0-beta.143 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.142 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.141 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.140 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.139 (2026-12-03)
+
+- The network gate that proves a hosted computer offline before the run's first call now runs on every start, under network open and a list as well as none. Under open and a list the programs' namespace is the one network none has, and they reach out only through init's relay on their own loopback to the egress proxy outside, where names resolve. So the gate holds every form to the same rule: no interface up but `lo`, no default route (IPv4 or IPv6), no route on another interface, nothing listening on port 53, and anything it cannot read refuses. A refusal deletes the computer and fails `create` as `refused` in words naming the network declared: `network: declared open, …`, or a list by its count, `network: declared allow (3 hosts), …`. Network none's words are unchanged. Open and a list still try the outside addresses and the relay before `create` answers, now after the gate. Orgo's Linux desktop runs the same gate at create, and its outside-address probe (with Orgo's agent's ports on both loopbacks) now comes back as `CreatedComputer.tripwire` instead of running before `create` answers; targets that accepted with no answer go to the new `onNote` option. An attach that installs an agent's computer's daemon again runs the gate, then the outside addresses, before it answers. Attach and `network(ref)` read-backs are unchanged. <!-- changes/network-gate-every-form.md -->
+
+## 0.1.0-beta.138 (2026-12-03)
+
+- A computer on a child host (Daytona, E2B and the rest whose vendor agent is the machine's first process) starts faster. After the daemon's upload, installing it, closing `/tmp`'s session buses and starting init are now one command in the machine, not three. The daemon is moved into place only once it reads the uploaded sha256. A failed install or a bus that stays open still starts nothing, and each failure keeps its own words. An Archil computer keeps its install as a command of its own, marked `install`, because its folder is mounted before init starts. On Daytona, an exit code the session listing hasn't shown yet is read again after 20 ms, with each pause doubling up to `pollMs`, where before it waited a fixed `pollMs` (1 s by default). A command whose exit was read no longer waits for its session's removal. That removal is still sent, a failed one is reported through `onNote`, and the sandbox's delete waits for removals still in flight. <!-- changes/child-start-one-command.md -->
+
+## 0.1.0-beta.137 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.136 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.135 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.134 (2026-12-03)
+
+- A hosted computer started with network none is proven offline from its own state before the run's first call, and the outside-address probe now runs beside that call instead of before `create` answers. The proof rides on the probe `create` already ran for the computer's uid, gid and kernel: no interface up but `lo`, no default route (IPv4 or IPv6) and no route on another interface, and no resolver the namespace can reach. Anything it cannot read refuses alike. A refusal deletes the computer and fails `create` as `refused` in words. The outside-address probe comes back as `CreatedComputer.tripwire`. The run's calls go out at once and their answers wait for it. On any answer from outside, or a probe that could not be run, the computer is deleted and the run fails in the tripwire's words, with no new computer made in its place, even when the tripwire failed before the claim's connect answered; a call made after that is refused before it is sent, so nothing more reaches a computer whose delete failed. The conformance run treats a computer as ready only once its tripwire passed, and fails the case that needed it in the tripwire's words. This takes one exec round trip and about 10 ms off a network-none start. A provider's targets accepted with no answer now reach `onNote` once the tripwire passes, not create's `notes`. <!-- changes/network-none-gate-and-tripwire.md -->
+  `computerd probe` always prints `routes` (from rtnetlink; `null` with `routesError` when the dump could not be read whole), `nameservers` and `dns` (the port-53 listeners). Open and allow starts, attach and `network(ref)` are unchanged.
+
+## 0.1.0-beta.133 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.132 (2026-12-03)
+
+- A run's start takes `raises: "never"` (POST /agents/{agent_id}/runs and POST /runs, `capabilities.budgets.raises`, raises/1). It is for a host that never raises a run's budget while the run is paused at its cap (it ends such a run instead). A paid tool call the run's cap or its provider's allowance refuses for room is then answered to the agent with the refusal, and the run goes on without it. Without the field, the run pauses and waits for a raise that never comes. This covers a fal job, a priced MCP or monid call, a web call and a browser call, on an agent's run and on a workflow's call node. <!-- changes/run-raises-never.md -->
+  - The agent reads `spend_cap_reached: Not sent: <call> could cost up to $X (<basis>), more than this run has left for it`. On a run with allowances it also reads the provider's allowance and the run's remaining budget. It ends `Nothing was sent or charged, and this run's budget will not be raised: go on without <call>.` No raise is named.
+  - Unchanged either way: a refused model request still parks the run for a raise; computer or browser time the cap no longer covers still winds the run down; a refusal for good still ends it. A run without the field pauses in the same words as before.
+  - A raise (PATCH /runs/{run_id}) is still taken. The run read serves `raises` when the start gave it. Any other value is 422 `not_an_option` at `raises`, and a server without `capabilities.budgets.raises` refuses the field (422 `not_allowed`).
+
+## 0.1.0-beta.131 (2026-12-03)
+
+- The Python connector is on PyPI: `pipx install parcha-agentrun-connector` (or `uv tool install parcha-agentrun-connector`) installs 0.1.11, the first version published under the name. Its version moves off the development version 0.1.11.dev0, so this release's `pypi` job uploads it beside the client. <!-- changes/connector-first-pypi-release.md -->
+
+## 0.1.0-beta.130 (2026-12-03)
+
+- Each release times one dist-tag move on the launcher it uploaded. A throwaway tag goes on the uploaded version, both packuments are read every 2 seconds until each shows it, and the tag comes off. The step summary and `.release/tag-move.json` say how long npm took, or that npm refused the move. `latest` and the package page stay as the upload left them, and the step never fails the release. <!-- changes/release-tag-move-timing.md -->
+
+## 0.1.0-beta.129 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.128 (2026-12-03)
+
+- A runner says how each census went, and a run whose end wrote "unscanned" can be counted again, so its files read again with `?cut=run`, in a share and in an export. <!-- changes/census-telemetry-recensus.md -->
+  - Each census made prints `runner_census runner run ms files bytes capped` (`retry=1` for the retry below). `runner_census_failed` keeps its name and its `runner run cause` fields, and adds `ms files bytes` after them: how long the end waited and how far the count got. A retry that fails prints `runner_census_retry_failed runner run cause ms files bytes`, its own event, so `runner_census_failed` still counts one line per end. The lines hold counts and causes only, never a path, a file name or a value.
+  - An end with no census now writes a recoverable marker in the place of the bare "unscanned": a keyed MAC (under the seal key) of each value the end erased, never a value, and the census before it. Every reader still reads it as "unscanned": the run's files stay withheld until a count replaces it.
+  - After such an end the runner counts once more in the background, within its own 60 s, with the values it opened before the end erased them. A count still going when the end stopped waiting is awaited, not started again. The census is written only while the run's launch still holds that marker and no sealed secrets (the store's new `runs.recensus`), so it never replaces a newer census or a continued run's secrets.
+  - A continued run whose earlier end left the marker is counted in full at its next end when its message hands every value the marker recorded. When it hands other values, the end writes the marker again, holding both sets and locked, and `runner_census_failed` says `cause=uncovered`. A locked marker is never counted by a run's own end again (`cause=locked`), whatever a later message hands, so messages can't be used to test guesses at what the run was handed; only `agentrun-serve recensus` counts it. When the earlier end left the bare marker, `cause=unscanned`. Before, that end wrote "unscanned" and said nothing.
+  - `agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]` (also `agentrun recensus ...`, which passes it on) counts an ended run again from the values its caller handed it, as JSON on stdin or in FILE (`model_key`, `keys`, `mcp_auth`, and `values` for any other one), never on the command line. It refuses, in words, a run that has not ended, one that holds secrets again, one with a census, values that don't cover the marker, and a run whose end left the bare marker. A run that ended "unscanned" before this release kept no record of what it was handed, so neither path can count it: it stays withheld.
+
+## 0.1.0-beta.127 (2026-12-03)
+
+- The root build (`pnpm run build`) builds the workspaces at once instead of one after another. Each package starts as soon as every workspace package it names has built, up to one build per CPU (`--jobs <n>`). The console builds beside them, and the server, which copies the console into its dist, starts after it (`--console`). Each build's output prints whole when it ends. On 4 CPUs the console and workspaces built in 112 s instead of 168 s, which is the release verify job's build and the merge queue's. <!-- changes/build-workspaces-parallel.md -->
+- A release's verify job starts with its gate instead of after it, which takes the gate's 20 to 28 seconds off every release. The verify job holds a read token and no secret, and publishes nothing. `publish`, `pypi` and `box` now wait for both jobs, so nothing publishes and no approval is asked for until the gate has passed. <!-- changes/release-verify-beside-gate.md -->
+
+## 0.1.0-beta.126 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.125 (2026-12-03)
+
+- Every server runs a workflow's `code` nodes, each in a fresh JavaScript engine compiled to WebAssembly (QuickJS), in a worker thread of the runner. There is nothing to set and no sandbox to rent: a workflow with a code node saves with no warning and runs on a self-hosted (Mode 1) or a hosted (Mode 2) server alike. The engine is the boundary. It holds the language's own globals and nothing of the host: no `require`, `process`, `fetch`, timers, environment, files or module loader, and no host function. A node's state and context go in as one JSON string, and its value comes back as one. <!-- changes/code-nodes-wasm.md -->
+  - Limits: 30 s of time (a loop is interrupted at its next instruction, and its thread ended a second later if not), a 256 MiB heap, the engine's largest stack, and 8 MiB of JSON in and out. A node over any of them fails the run with the new run error code `code_node_failed`, in words naming the node and the limit. The next node, and the next run, run as before.
+  - The contract is unchanged: a synchronous function of `(state, ctx)` returning JSON data, with the same shadowed names. Its clock is fixed (`Date.now()` is 2000-01-01T00:00:00Z) and `Math.random` draws from the run, the node and its map item, so a replay computes the same. The engine has the language's built-ins only: `Intl`, `URL`, `TextEncoder` and `structuredClone` are not there.
+  - Each code node's run is on the run's graph (`GET /v2/runs/{id}/graph`) as an effect with `tool: "code"`: its output says the engine (`quickjs-wasm`), its start (`vm_ms`), its run (`run_ms`), and the bytes in and out.
+  - `--allow-code-nodes` and `AGENTRUN_SERVE_CODE_NODES` are no longer read: no code node runs in the runner's own process. A start line that names the flag still starts, and says so.
+  - The DSL exports `transformScript(source)`: a code node's function as one script for a host's own JavaScript engine, called with the JSON of `{ state, ctx }` and answering the JSON of a `TransformOutcome`, with the same checks as the in-process executor.
+
+## 0.1.0-beta.124 (2026-12-03)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.123 (2026-12-03)
+
+- The listing-lag table reads npm's time for each upload up to four times, 15 seconds apart, instead of twice back to back. The launcher is read seconds after npm lists it, and its full packument can still be the cached copy from before. Two reads in a row both got that copy, which left the launcher's lag unread. <!-- changes/release-listing-lag-spaced-tries.md -->
+
+## 0.1.0-beta.122 (2026-12-03)
+
+- `web_fetch` and `web_save` read a host's robots.txt once a run is past its first 10 new pages of that host. Past them, a page goes only where the host's robots.txt allows it for `AgentRun`, or for `*` where it names no group for `AgentRun`, as RFC 9309 reads it: the longest matching rule decides, Allow on a tie, with `*` and `$` patterns, and an escaped unreserved character in a rule or a path (`%70` for `p`) compares as that character. A page it does not allow is refused before anything is sent, and the tool answers a failed page or save whose `refused` names robots.txt. The run goes on, and pages robots.txt allows, and other hosts, are fetched as before. <!-- changes/fetch-robots.md -->
+  - robots.txt is fetched through the public-host guard with AgentRun's User-Agent, at most 512 KiB of it, once an origin a run, and kept an hour. A web_save's wait for it counts against the save's time, and a stopped save stops waiting. A 4xx allows every page. A timeout, a 5xx or a failure allows every page too, and robots.txt is asked again after 5 minutes.
+  - A run's first 10 pages of a host are counted by hostname, across web_fetch and web_save. A redirect to another host is checked before it is followed. A redirect within a host is followed unchecked.
+  - A page robots.txt refuses is not counted against web_fetch's budget of new pages per host. The first refusal per origin is logged once as `web_robots_refused`, with the run. The log line never carries the host or the URL.
+  - `@parcha/agentrun-web`: `WebConfig.admit` is asked with the URL as parsed as well as the host: `admit(host, url)`.
+
+## 0.1.0-beta.121 (2026-12-03)
+
+- Each release's publish job now shows how long npm took to list each package it uploaded. The upload steps record when npm accepted each upload, the launcher's included. Once every package is verified, a table in the step summary sets that time against npm's own time for the version, slowest first. `.release/listing-lag.json` in the release's evidence holds the same rows, so lags can be compared across releases. It only measures: a lag that can't be read leaves a warning and never fails the release. <!-- changes/release-listing-lag.md -->
+
+## 0.1.0-beta.120 (2026-12-03)
+
+- A release no longer waits for the merge queue's archives before it starts building. The verify job builds the tag first, while the queue's `release-archives` job may still run. Then it waits up to 3 more minutes for that job, about what its own checks and verification take, and takes the queue's archives when its build packs each one byte for byte. Before, the gate waited up to 12 minutes ahead of the build, which made a release later than building its own whenever the queue's job finished late. The gate is back to its checks alone, in 10 minutes. <!-- changes/release-verify-overlaps-queue-wait.md -->
+
+## 0.1.0-beta.119 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.118 (2026-12-02)
+
+- `web_fetch` has a budget of new pages per destination host: 600 a minute and 6,000 an hour for one run, and 1,200 a minute and 12,000 an hour for one workspace's runs together. A read past it is refused before anything is sent, to a provider or to the host. The tool answers a failed page whose `refused` names the limit, the host and when it lifts, and the run goes on. A part of a page the run already holds is never counted, and other hosts are fetched as before. A model reading pages one call at a time never comes near the budget. What reaches it is a script or a wide map fetching one host as fast as it can, or a crawl of thousands of one site's pages. <!-- changes/web-fetch-host-budget.md -->
+  - A run in a process of its own asks its runner, which counts the claim's run and the workspace it reads from the store. A run cannot name another run's workspace. A run in no workspace is held to its own budget alone.
+  - Counts are kept in memory by each runner process. A host is its whole hostname, so a site's subdomains are counted apart.
+  - Each refusal is logged once as `web_fetch_budget`, with the run, the scope, the window, the limit and when it lifts. The line never carries the host or the URL.
+  - A redirect to another host is counted against that host before it is followed, once a read. A redirect to a host whose budget is spent is refused in the same words, and that host is never dialled.
+  - Where a run's tools run in the server's own process, a refusal's log line names the run's id, and a run's counts carry across its claims.
+  - `@parcha/agentrun-web`: `WebConfig.admit(host)` is asked before a fetch sends a read. Words refuse the read; a throw refuses it too, and so does no answer within `bounds.admitMs` (`ADMIT_MS`, 10 seconds). A URL no read sends (another port, a user name or password, an href past `URL_MAX`) is never asked about, so it spends no host's budget. `hostOf(url)` gives the host it is asked with. It is asked again before the direct fetch follows a redirect to a host the read was not admitted for.
+  - `@parcha/pi-browser`: `publicFetch` and `publicDownload` take `beforeRedirect(url)`, asked with each redirect's target once its checks pass and before it is dialled. What it throws ends the fetch there.
+
+## 0.1.0-beta.117 (2026-12-02)
+
+- A workflow's `code` nodes run in a sandbox of the run's own, never in the server's or runner's process. The first code node a run reaches starts the sandbox (a run that reaches none starts nothing), each node's function runs there with `node`, and the run's end or park lets it go. The sandbox gets no network, whatever the server lets an agent's computer reach. Its time is booked and priced as an agent run's sandbox time is, and a cap with no room for its first stretch parks the run for a raise. <!-- changes/code-nodes-in-sandbox.md -->
+  - `AGENTRUN_CODE_NODES_SANDBOX` names the sandbox provider for code nodes; a self-hosted (Mode 1) server falls back to Docker. A hosted (Mode 2) server has no fallback: with none named, a run of a workflow with a code node is refused at its start, `409 agent_not_runnable` with `details.code_nodes_need_sandbox: true`.
+  - `--allow-code-nodes` (`AGENTRUN_SERVE_CODE_NODES=1`) stays, as an unsafe escape hatch for a self-hosted server: code nodes run in the runner's own process, which is not a security boundary, and the server says so in its log at every start. A hosted (Mode 2) server ignores it.
+  - A code node's own failure is the same `WorkflowCodeError` it is in process. A node that runs past 30 s, a state or result over 8 MiB, or a sandbox with no `node` fails the run with the new run error code `code_node_failed`, in words naming the node. A value JSON cannot carry (a function, a symbol, a BigInt) is an error rather than a silent drop.
+  - The DSL exports `transformProgram(source)` and `TRANSFORM_FILES`: a code node's function as a standalone Node.js program with the same shadowed globals and checks as the in-process executor, for a host that runs it in a sandbox through `deps.runCode`.
+
+## 0.1.0-beta.116 (2026-12-02)
+
+- Show the AgentRun setup choices explicitly in Codex. Use selectable options when supported and a numbered list when the question tool is unavailable. <!-- changes/codex-setup-options.md -->
+
+## 0.1.0-beta.115 (2026-12-02)
+
+- The release gate finds the CI run of a commit GitHub has not yet indexed by sha: when the sha-filtered listing of ci.yml runs holds none, it reads the newest 100 runs and keeps that commit's. A cut that starts as its commit reaches main is no longer refused with "no push run on main" while the merge-queue run that put it there has passed. <!-- changes/release-gate-fresh-runs.md -->
+
+## 0.1.0-beta.114 (2026-12-02)
+
+- Releases overlap in the publish job. It holds no concurrency group: a newer release's verify job waits until every older release has uploaded its release packages, not for its launcher, which waits minutes for npm to list its pins (beta.101 waited 564 s for beta.100's). The launcher's upload is its own step, which waits for every older release's launcher step to end first (`release-cut.mjs --wait-for-older-launchers`), so `latest` only moves forward. After the verification, a launcher published as `latest` reads npm's `latest` back; if an older version holds it, the step fails and names the `npm dist-tag add` an npm owner runs. A re-run of an older release whose wait finds a newer release's launcher out already uploads its launcher under `superseded`, and a re-run that finds its launcher on npm already reads the tag it went out under from the earlier attempt's log, and reads `latest` back only when that tag was `latest`. serve goes up alone before the other release packages. `pypi` and `box` queue every pending job (`queue: max`), and a cut no longer fails behind a release held at the npm-release approval: it goes on, and after 40 minutes of any other wait it goes on with a warning. <!-- changes/release-ordered-uploads.md -->
+
+## 0.1.0-beta.113 (2026-12-02)
+
+- A saved model key that its check accepted and a run's request then finds refused, its account out of credit or the key revoked since, now reads so in Settings → API Keys: `GET /v2/settings/tool-keys` gives each key `run_refusal`, the provider's words as the run's harness was sent them (the key cut), its status, when, and the run, and the console shows it beside the check with what to do and a link to the run. A key's check is a call that costs nothing (a list of models), so it cannot see credit, and it is made only when the key is saved or the server starts: an Anthropic key with no credit read "accepted" while every run on it failed with "Your credit balance is too low". <!-- changes/key-refused-on-run.md -->
+  - What counts: a 401 (`refused`), and Anthropic's 400 "credit balance is too low", OpenAI's 429 `insufficient_quota` or a 402 (`no_credit`). A rate limit, an overload or a bad request says nothing of the key. A 401 or a 402 that says no words (an empty body, a page) counts by its status: `words` is then empty, and the console says the status in their place.
+  - Heard by a pi run's model proxy and a workflow model node's, on a route that sends the server's own key: an Anthropic model on its own key, never a run's model key or the model gateway's. The Claude Agent, Codex and OpenCode harnesses' requests are not heard yet.
+  - Kept in one store row by the runner, for the run's own claim: a run in its own process tells its runner over the run's channel (`keyHeard`, a known key's id and these fields alone), and writes no row of the server's. Each write is a compare-and-set of the row, so runs at once never lose one another's. Each refusal is of the key its claim opened, by that key's version (the environment's key, or a saved key by when it was saved; never the key or a hash of it): a run still on a key replaced since neither shows its refusal on the new key, nor clears the new key's, nor puts its own in its place. A request its provider takes on that key clears it: told at once after a refusal, then at most once a minute per run while requests keep being taken. A key saved again (or a server started with another) hides one heard before. `null` for a tool's key, and when no run has heard one.
+  - The kernel's model proxy takes `providerError`, told once per paid request the provider answered with an error status (never a gateway's 504 or 524), after its client has the answer: the status, the provider's words as the harness was sent them (empty when its answer says none), and its error's type, cut as its words are.
+- `SENTRY_DSN` sends errors, traces and logs to one Sentry project. A fault the server did not answer on purpose becomes an issue, tagged `service` (`OTEL_SERVICE_NAME`, else `agentrun`), `where` and its route (a share's id masked): a request's or an MCP call's error that the log prints with its stack and answers with a 5xx. So does a crash of the runner or server process. A crash's exit waits at most 2 s for its issue. <!-- changes/serve-sentry-dsn.md -->
+  With no OTLP endpoint of its own, the server reads the DSN's OTLP endpoint and `x-sentry-auth` header from it, for traces and logs. These go into a view of the environment that is never written back, so no process the server starts holds the header. Errors, traces and logs share one environment: `SENTRY_ENVIRONMENT`, else `deployment.environment.name`, else `production`.
+  Issues are sent with `@sentry/core` alone (MIT): no global handler without a DSN, no instrumentation, no OpenTelemetry provider. Every string in an issue is cut by the runner's redactor, and a share's id is cut from issues and log records alike. A stop waits up to 2 s for issues still being sent. The DSN's key is held and cut like an OTLP header value, and `SENTRY_*` variables are never handed to a run. Unset, nothing of Sentry loads. `agentrun-serve sentry-check` sends one test issue the way a fault goes and says whether Sentry took it, to prove a DSN where the server or a runner runs.
+
+## 0.1.0-beta.112 (2026-12-02)
+
+- A call's retry honors the provider's Retry-After. A host that parsed one passes it as `retryAfterMs` on the `EffectFailure` (a finite number >= 0; anything else is dropped), and the next attempt waits the longer of it and the linear `retry.backoff_s` × attempt, still capped by the poll window. The attempt's `effect.failed` event carries it as `retry_after_ms`. A failure without it waits exactly as before. <!-- changes/call-retry-after.md -->
+
+## 0.1.0-beta.111 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.110 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.109 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.108 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.107 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.106 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.105 (2026-12-02)
+
+- The release's registry waits ask every 5 seconds while npm has not listed a version, its tarball, or a packument yet, instead of backing off to every 30: each wait now ends within 5 seconds of npm, where the launcher's wait for its pins ended 25 to 30 s late and the tarball check up to 28 s late. A packument once listed is not asked again. A registry in trouble (429, 5xx, no answer, a body it can't read) still gets the backoff. <!-- changes/release-registry-polls.md -->
+
+## 0.1.0-beta.104 (2026-12-02)
+
+- The merge queue's archive job also builds the release cut that follows the earlier unreleased commits, each released alone, under its own tree's name. A release merged right behind another one now uses the queue's verified archives whether or not the two were released together, instead of building and verifying its own. <!-- changes/release-queue-both-cuts.md -->
+
+## 0.1.0-beta.103 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.102 (2026-12-02)
+
+- A new route, `GET /v2/live`, is the server's liveness check, and `GET /v2/health` is its readiness check. `GET /v2/live` takes no credential and answers from the server's memory alone, with no read of the store, a file or the network. It answers `200 {status: "ok", checks: {event_loop: "ok"}}` while the server's event loop turns. It answers `503` with `status: "failing"` and `event_loop: "stalled"` while the loop was held for `AGENTRUN_LIVE_STALL_MS` (default 2000) or more within the last 5 s. While the server is still starting it answers `200`. Before, `/v2/health` was the only check: when a busy server's requests held every connection of its Postgres pool, health's read waited behind them and answered `503`, and a platform's liveness check restarted a server that was working. Point the liveness check at `GET /v2/live` and the readiness check at `GET /v2/health`; the Helm chart's liveness probe now does. A platform with one check keeps `GET /v2/health`. The TypeScript client calls it as `client.capabilities.getLive()`, the Python client as `client.capabilities.get_live()`, and the CLI as `agentrun capabilities get-live`. <!-- changes/serve-live-route.md -->
+
+  `GET /v2/health` keeps its status codes, its body and its warming answer. On Postgres its reads now take a connection the store keeps for them alone, a pool of one beside the store's pool, like the connection for renewing claims. A full pool no longer makes it fail. A server holds one more Postgres connection than before, opened at its first health check: a server with a runner beside it holds up to twice `AGENTRUN_STORE_POOL_SIZE` plus four. SQLite is unchanged.
+
+## 0.1.0-beta.101 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.100 (2026-12-02)
+
+- A release holds only its upload jobs: publish, pypi and box each have their own concurrency group in place of one group for the whole run. The next release's gate, verify job and images run while the one before it uploads, and the jobs after the uploads (fresh-install, chart, GitHub release, website) hold nothing. The server image's `:beta` tag only moves forward, as npm's `latest` does. The verify job waits last for every older release's uploads to finish, so the three upload jobs start together under one approval. A cut tags once every release run has started its uploads, so no more than one run waits for a group. <!-- changes/release-upload-locks.md -->
+
+## 0.1.0-beta.99 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.98 (2026-12-02)
+
+- A run's start takes `tool_quotas` (POST /agents/{agent_id}/runs and POST /runs, `capabilities.features.tool_quotas`, toolquotas/1): an operator's limits on some of the run's tools, kept by the run's gate at every call. Each quota names its `tools` by their settings keys (`email_send`, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/*`) and gives `most`, `ask: true`, or both, with an optional `reason`. <!-- changes/run-tool-quotas.md -->
+  - `most`: at most that many covered calls run in the run, its subagents and served workflows included. The next call is refused before it runs, never parked, in words naming the quota and its reason. A failed or refused call frees its slot, and a call run again after a crash is not counted twice.
+  - `ask: true`: every covered call is put to a person with the quota's reason on its card, whatever the tool's setting or the agent's `approvals: "never"` says. A server with no one to approve refuses the call at once, in words that give the quota's reason, the tool's own ask setting included.
+  - `writes: true`: an MCP tool the run's pin marks read-only is not covered.
+  - A deny still refuses first. A workflow run's node cannot count or wait, so its call of a covered tool is refused. A native job takes no quotas (422).
+  - The run read serves `tool_quotas` with `used` for each quota. A malformed quota is 422 under `tool_quotas[i].<field>`.
+
+## 0.1.0-beta.97 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.96 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.95 (2026-12-02)
+
+- A built-in `agy` harness runs Antigravity's CLI (1.5.14, pinned) on Gemini models of the server's model gateway, Gemini 4 Neon by default. Its owner installs it with `agentrun harness install agy`. Each agy process gets a Gemini model proxy of its own, which books every request against the run's cap. The proxy offers the model AgentRun's tools alone, never agy's own (with none left, function calling is off), and refuses hosted tools, provider-fetched parts and cached contexts. The recipe refuses agy's own tools, starts it in a fresh folder, turns its update check off and sends its other traffic to a dead proxy. agy is off on a server that serves others until `AGENTRUN_SERVE_HARNESSES` names it. <!-- changes/agy-gemini-gateway.md -->
+  - The kernel's model proxy matches a route whose path holds a colon (Gemini's `models/<model>:generateContent`), and a route may forward to another upstream path (`ProxyRoute.upstreamPath`).
+
+## 0.1.0-beta.94 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.93 (2026-12-02)
+
+- A release cut's wait for an unfinished release also reads the newest release runs, each with its own status. GitHub's status filter listed beta.90's run, in progress between its jobs, under no unfinished status, so beta.91 was tagged and dispatched while beta.90 still ran. <!-- changes/release-cut-wait-reads-newest.md -->
+
+## 0.1.0-beta.92 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.91 (2026-12-02)
+
+- A release cut creates its tag and dispatches the release only once no release run is unfinished, waiting up to 40 minutes. Every release run shares one concurrency group, where GitHub keeps one run pending, so a release dispatched while another waited cancelled that one: beta.86 was tagged, and its run was cancelled when beta.87's was dispatched, so npm never got beta.86. beta.87 carries its changes. <!-- changes/release-cut-waits-for-release.md -->
+
+## 0.1.0-beta.90 (2026-12-02)
+
+- The release's npm publish job no longer runs code resolved fresh from the registry while it holds the npm OIDC token. A new `verify` job builds the archives and runs every check, including the clean consumer install, with no token and no environment secret, and hands the archives to `publish`. `publish` installs only npm at an exact version, runs actions pinned by commit, and publishes those archives. A new `fresh-install` job, again without the token, installs the published packages from the registry. The jobs the `npm-release` environment holds still ask for one approval together, now once `verify` has passed, so `pypi` and `box` start after it. `scripts/check-workflows.mjs` now also refuses a workflow that can hold an OIDC token (`id-token: write`) and runs an action by a tag or a branch, not by a full commit SHA. <!-- changes/release-publish-job-holds-no-floating-code.md -->
+
+## 0.1.0-beta.89 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.88 (2026-12-02)
+
+- The release's publish step publishes the launcher, `@parcha/agentrun`, only once npm lists the serve it pins exactly and every release package that serve's install needs. Every other package still goes out at once. Published with them, the launcher reached `latest` before serve was listed, and `npx @parcha/agentrun` failed with ETARGET for everyone until it was: 6 minutes 8 seconds in beta.84. `scripts/verify-published.mjs --pins` is back, and only the launcher's publish runs it. <!-- changes/release-launcher-after-pins.md -->
+
+## 0.1.0-beta.87 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.86 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.85 (2026-12-02)
+
+- The merge queue builds and verifies the archives of the release its commit will be cut into, and a release whose tree matches publishes those instead of building them again after the merge. <!-- changes/release-prebuilt-archives.md -->
+
+## 0.1.0-beta.84 (2026-12-02)
+
+- A push to `main` that carries a change fragment cuts the next beta itself, with no release pull request. The release commit holds only the version bump and the changelog fold, on the `main` commit the merge queue tested. It reads its versions from the newest release tag. The release gate holds that commit to its parent. <!-- changes/release-cut-off-main.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `AGENT_MODEL_PI` names pi's own default model, the way `AGENT_MODEL_CODEX` names codex's: a pi agent that names no model runs on it, priced by `AGENT_MODEL_PI_PRICE`, and capabilities list it as pi's `default_model`. claude-agent keeps `AGENT_MODEL` and codex keeps `AGENT_MODEL_CODEX`. Behind a gateway claude-agent runs any id, so setting `AGENT_MODEL` to a pi model would move claude-agent with it; set `AGENT_MODEL_PI` instead. Unset, pi runs on `AGENT_MODEL` as before. `agentrun service install --env` takes both names, and a separate runner is handed them with the server's other model settings. <!-- changes/serve-pi-own-default-model.md -->
