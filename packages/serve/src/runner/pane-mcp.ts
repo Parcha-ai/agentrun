@@ -23,7 +23,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { createMcpHandler, fromJsonSchema, McpServer } from "@modelcontextprotocol/server";
 import { WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS, WEB_SEARCH_DESCRIPTION, WEB_SEARCH_PARAMETERS } from "@parcha/agentrun-web";
 import { openPullRequest, pushBranch, type PushOptions } from "./agent-repo.js";
 import { KINDS } from "./journal-kinds.js";
@@ -133,6 +132,9 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
     return next;
   };
 
+  // The MCP SDK, loaded by a pane's start alone: a run's own process, which loads this module with the pane loop, never
+  // loads it (run-child-start.test.mjs).
+  const { createMcpHandler, fromJsonSchema, McpServer } = await import("@modelcontextprotocol/server");
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: PANE_MCP_NAME, version: "1.0.0" });
     const web = opts.web;
