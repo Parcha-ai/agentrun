@@ -1967,9 +1967,9 @@ test("a drive whose overlap check skipped its firing, its write landing after th
 
 /** A webhook trigger with conversations, its runs started as run-1, run-2, ... (their states in `states`), and every
  *  message the engine sends kept in `sent`. `before()`: awaited by each start before it makes its run (a start that
- *  throws starts none). `deps`: the engine's others. A restart's engine: `again`, the first one's, whose store, trigger,
+ *  throws starts none). `deps`: the engine's others; `on`, the store they share (shared). A restart's engine: `again`, the first one's, whose store, trigger,
  *  states and messages it takes over. */
-async function talking(t, { message, cap, before, deps = {}, again } = {}) {
+async function talking(t, { message, cap, before, deps = {}, again, on: given } = {}) {
   const states = again?.states ?? new Map();
   const sent = again?.sent ?? [];
   let n = states.size;
@@ -1986,7 +1986,7 @@ async function talking(t, { message, cap, before, deps = {}, again } = {}) {
       sent.push(args);
       return message?.(...args);
     },
-  }, again ? { on: again } : {});
+  }, again ? { on: again } : given ? { on: given } : {});
   const hook = again?.hook ?? await on.triggers.create({ name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "a", input: { content: "Answer the thread." }, max_cost_usd: 0.5 }, ...(cap ? { max_active_runs: cap } : {}) });
   const settledFiring = async (key) => {
     await until(async () => (await on.store.triggers.firing(hook.id, key))?.status !== "due", `firing ${key} settled`);
@@ -2248,4 +2248,40 @@ test("conversationState: none, opening or open from the row, its opener firing a
     ["run gone", row({ runId: "run-1" }), undefined, null, "none"],
   ];
   for (const [what, r, opener, status, want] of cases) assert.equal(conversationState(r, opener, status, now), want, what);
+});
+
+test("a follower whose read of its conversation straddles the opener's start reads the row again: it reaches the run, never skipped as no conversation", async (t) => {
+  const host = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => res.writeHead(req.method === "POST" ? 200 : 404).end());
+  });
+  await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    host.closeAllConnections();
+    host.close(() => resolve());
+  }));
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  // The host's start of the opener, run once, between the follower's read of the row and its read of the opener firing.
+  const between = { key: undefined, start: undefined };
+  const store = through(on.store, { triggers: { firing: async (read, id, key) => {
+    if (between.start && key === between.key) {
+      const start = between.start;
+      between.start = undefined;
+      await start();
+    }
+    return read();
+  } } });
+  const { triggers, hook, states, sent, ticks } = await talking(t, { on, deps: { store, launchHook: { url: `http://127.0.0.1:${host.address().port}/agentrun/firings`, secret: mintSecret() } } });
+  const firing = (key) => on.store.triggers.firing(hook.id, key);
+  const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C15:1.0", opens: true });
+  await until(async () => (await firing(opener.firing.key)).status === "sent", "the host took it with no run");
+  const reply = await triggers.receive(hook.id, "msg_2", "Also", undefined, { key: "C15:1.0", opens: false });
+  await until(async () => (await firing(reply.firing.key))?.reason === BEHIND_OPENER, "the reply waits behind the opener");
+  states.set("run-host", "working");
+  between.key = opener.firing.key;
+  between.start = () => triggers.handedStart({ trigger_id: hook.id, firing_id: opener.firing.key }, "a", hostRun(on.store, opener.firing.key, "run-host"));
+  await ticks(async () => (await firing(reply.firing.key)).status !== "due", "the reply settled");
+  assert.equal(between.start, undefined, "the host's start ran between the reads");
+  const row = await firing(reply.firing.key);
+  assert.deepEqual([row.status, row.runId, sent.length], ["sent", "run-host", 1], JSON.stringify(row));
 });

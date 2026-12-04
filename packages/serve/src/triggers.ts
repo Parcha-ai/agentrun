@@ -737,8 +737,17 @@ export class Triggers {
   /** Conversation `key` of trigger `triggerId` as the store holds it now: its row, its run's status (an open row's) and
    *  its state (conversationState). */
   private async conversationOf(triggerId: string, key: string): Promise<{ row: ConversationRow | undefined; runStatus: string | null | undefined; state: ConversationState }> {
-    const row = await this.store.triggers.conversation(triggerId, key);
-    const opener = row?.opener ? await this.store.triggers.firing(triggerId, row.opener) : undefined;
+    let row = await this.store.triggers.conversation(triggerId, key);
+    let opener: FiringRow | undefined;
+    // The opener's start writes its firing and the row in one write: the firing goes with the row only when the row,
+    // read again, is unchanged (else a start between the two reads would read as an opener that ended with no run).
+    while (row?.opener) {
+      opener = await this.store.triggers.firing(triggerId, row.opener);
+      const again = await this.store.triggers.conversation(triggerId, key);
+      if (again?.opener === row.opener && again.runId === row.runId) break;
+      row = again;
+      opener = undefined;
+    }
     const runStatus = row?.runId && row.opener === null ? await this.deps.statusOf(row.runId) : undefined;
     return { row, runStatus, state: conversationState(row, opener, runStatus, this.clock.now()) };
   }
