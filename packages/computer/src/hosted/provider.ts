@@ -983,6 +983,8 @@ export class HostedProvider implements ComputerProvider {
 		const cut = new AbortController();
 		const within = signal === undefined ? cut.signal : AbortSignal.any([signal, cut.signal]);
 		const another = (read: Result<Machine | undefined>): read is { ok: true; value: Machine } => read.ok && read.value !== undefined && read.value.id !== ref.id;
+		// A read's kept machine that a read since deleted (a later read listed an older one) is no longer the request's.
+		const keeps = (read: Result<Machine | undefined>): read is { ok: true; value: Machine } => another(read) && !deleted.has(read.value.id);
 		const cutOn = (read: Result<Machine | undefined>) => {
 			if (another(read)) cut.abort();
 			return read;
@@ -1015,11 +1017,13 @@ export class HostedProvider implements ComputerProvider {
 		const wire = this.#wires.get(ref.id);
 		this.#wires.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
-		for (const read of [looked, settled]) if (another(read)) return yieldTo(read.value);
+		// The later read decides: it saw what the first saw and since. A kept machine a read deleted is passed over; where
+		// no read's kept machine is left, the start was cut, and a failed start reads the name once more, as below.
+		for (const read of [settled, looked]) if (keeps(read)) return yieldTo(read.value);
 		if (!prepared.ok) {
 			if (!unique) {
 				const kept = await this.#converge(name, ref.id, signal, undefined, deleted);
-				if (another(kept)) return yieldTo(kept.value);
+				if (keeps(kept)) return yieldTo(kept.value);
 			}
 			return this.#abandon(ref, prepared.error, signal);
 		}
