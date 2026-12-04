@@ -26,6 +26,8 @@ export const CWD = "/workspace";
 const DIM = (text) => `\x1b[2m${text}\x1b[22m`;
 const RED = (text) => `\x1b[31m${text}\x1b[39m`;
 const YELLOW = (text) => `\x1b[33m${text}\x1b[39m`;
+/** The methods of pi's extension_ui_request that are a dialog pi waits on an answer to. */
+const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
 
 /** The keys of pi's interactive mode this TUI has, on pi's default keys. */
 const APP_KEYS = {
@@ -305,6 +307,8 @@ export class PiScreen {
     this.bashes = new Map();
     this.dialogs = [];
     this.syncing = undefined;
+    /** The dialogs pi asked while the screen was read anew, shown once the read is answered. */
+    this.held = [];
     this.lastClear = 0;
     this.n = 0;
     this.tag = crypto.randomUUID().slice(0, 8);
@@ -419,9 +423,11 @@ export class PiScreen {
     this.refreshStats();
   }
 
-  /** The connection went: the editor stays, what is sent waits for the session. */
+  /** The connection went: the editor stays, what is sent waits for the session. A dialog held through the read is
+   *  dropped: the next attach sends the open ones again. */
   detached(why) {
     this.syncing = undefined;
+    this.held = [];
     this.setLink(why);
   }
 
@@ -620,10 +626,16 @@ export class PiScreen {
       if (event.id === this.syncing) {
         this.syncing = undefined;
         if (event.success) this.rebuild(event.data.messages);
+        for (const request of this.held.splice(0)) this.event(request);
       }
       return;
     }
-    if (this.syncing) return;
+    if (this.syncing) {
+      // A dialog pi waits on is not in the messages (the server sends the open ones at an attach, as the read begins):
+      // held, and shown once the read is answered, or pi would wait on it with nobody shown it.
+      if (event.type === "extension_ui_request" && DIALOGS.has(event.method)) this.held.push(event);
+      return;
+    }
     this.event(event);
   }
 

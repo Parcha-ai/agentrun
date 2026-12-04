@@ -332,6 +332,31 @@ test("a stopped bash command says how long it ran: pi's own measure from the run
   assert.match(drawn, /Took 3\.4s/, drawn);
 });
 
+test("a dialog the session sends again at an attach, while the screen is read anew, is shown once the read is answered, not dropped with the events the messages hold", () => {
+  const sent = [];
+  const screen = new PiScreen({ terminal: terminal(), send: async (command) => (sent.push(command), {}), raw: () => undefined, quit: () => undefined, runId: "run-1" });
+  screen.attached();
+  const read = sent.find((command) => command.type === "get_messages");
+  assert.ok(read, "the attach reads the session's messages");
+  // What the server sends at the attach, before the messages are answered: the open dialog pi waits on, and an event.
+  screen.line({ type: "extension_ui_request", id: "pick-1", method: "select", title: "Resume a session", options: ["  first", "* second"] });
+  screen.line({ type: "message_start", message: { role: "assistant", content: [] } });
+  assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), [], "nothing drawn until the messages are answered");
+  screen.line({ type: "response", id: read.id, command: "get_messages", success: true, data: { messages: [] } });
+  assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), ["pick-1"], "the dialog is shown after the read");
+  assert.equal(screen.streaming, undefined, "an event the messages hold is still dropped");
+  // A dialog held through a read that the connection lost is not shown: the next attach sends it again.
+  screen.attached();
+  const again = sent.filter((command) => command.type === "get_messages").at(-1);
+  screen.line({ type: "extension_ui_request", id: "pick-2", method: "confirm", title: "Sure?" });
+  screen.detached("reconnecting");
+  screen.attached();
+  const third = sent.filter((command) => command.type === "get_messages").at(-1);
+  assert.notEqual(third.id, again.id);
+  screen.line({ type: "response", id: third.id, command: "get_messages", success: true, data: { messages: [] } });
+  assert.deepEqual(screen.dialogs.map((dialog) => dialog.id), [], "the lost read's dialog is not shown from it");
+});
+
 test("agentrun pi: the TUI on a pi session over the attach route; a turn, a tool call, a person's command, a dialog, Esc; a dropped connection attached again; leaving leaves the session to the next TUI, drawn whole", { timeout: 120_000 }, async (t) => {
   t.gw = await gateway(t);
   const { dir } = scratch("pi-tui");
