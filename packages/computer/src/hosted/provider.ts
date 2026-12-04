@@ -965,8 +965,8 @@ export class HostedProvider implements ComputerProvider {
 	 * #createOnce from the vendor's answer where the convergence reads (#converge, as on any host) run beside the start
 	 * instead of before and after it (#beside). The first from the vendor's answer, the last from the bridge's hello sent
 	 * (#bridged; else once the start ends); create answers once both have. Where either keeps another, older machine of
-	 * the request (that read deleted this one), the start is cut short, this one is deleted and that one answered
-	 * (#again), whatever the start came to. A start that failed where neither kept another reads the name once more, as
+	 * the request, the start is cut short, this one is deleted (once: by the read where it read this one, else here) and
+	 * that one answered (#again), whatever the start came to. A start that failed where neither kept another reads the name once more, as
 	 * the serial path does (#createOnce), on a host whose names are not unique: an older instance's delete of this machine
 	 * may have failed the start after the last read began.
 	 *
@@ -986,12 +986,20 @@ export class HostedProvider implements ComputerProvider {
 			if (another(read)) cut.abort();
 			return read;
 		};
-		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec)).then((read) => (marked(mark, "converge", began), cutOn(read)));
+		// The machines the reads deleted: this one, where a read listed it (or read it by get) beside the older.
+		const deleted = new Set<string>();
+		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec), deleted).then((read) => (marked(mark, "converge", began), cutOn(read)));
 		let last: Promise<Result<Machine | undefined>> | undefined;
 		const startLast = (): Promise<Result<Machine | undefined>> => {
 			const at = performance.now();
-			last ??= this.#converge(name, ref.id, signal).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
+			last ??= this.#converge(name, ref.id, signal, undefined, deleted).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
 			return last;
+		};
+		// Another instance's machine of this request, older, is answered: this one goes, by its own delete where no read
+		// deleted it.
+		const yieldTo = async (older: Machine): Promise<Result<CreatedComputer>> => {
+			if (!deleted.has(ref.id)) await this.#kill(ref.id);
+			return this.#again(spec, name, older, signal);
 		};
 		this.#bridged.set(ref.id, () => void startLast());
 		let prepared: Result<string[]>;
@@ -1006,20 +1014,11 @@ export class HostedProvider implements ComputerProvider {
 		const wire = this.#wires.get(ref.id);
 		this.#wires.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
-		// Another instance's machine of this request, older: this one goes (the convergence may have deleted it already).
-		for (const read of [looked, settled]) {
-			if (another(read)) {
-				await this.#kill(ref.id);
-				return this.#again(spec, name, read.value, signal);
-			}
-		}
+		for (const read of [looked, settled]) if (another(read)) return yieldTo(read.value);
 		if (!prepared.ok) {
 			if (!unique) {
-				const kept = await this.#converge(name, ref.id, signal);
-				if (another(kept)) {
-					await this.#kill(ref.id);
-					return this.#again(spec, name, kept.value, signal);
-				}
+				const kept = await this.#converge(name, ref.id, signal, undefined, deleted);
+				if (another(kept)) return yieldTo(kept.value);
 			}
 			return this.#abandon(ref, prepared.error, signal);
 		}
@@ -1086,9 +1085,10 @@ export class HostedProvider implements ComputerProvider {
 	 * kept and the other answered exists. `also` narrows the first look after the vendor's answer alone (#createOnce).
 	 * Across processes this settles the vendor's machines alone. A dial machine's token and hub socket go by the name,
 	 * not the machine, so a delete here revokes the name's token and drops the name's socket in this process's hub, and
-	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn).
+	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn). `deleted` is
+	 * given each machine it deleted and read back gone.
 	 */
-	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine | undefined>> {
+	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>, deleted?: Set<string>): Promise<Result<Machine | undefined>> {
 		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal, also);
 		if (!listed.ok) return listed;
 		const holders = listed.value.filter((machine) => ours(machine.labels, name) && alive(machine.state));
@@ -1102,6 +1102,7 @@ export class HostedProvider implements ComputerProvider {
 			const { letGo, gone } = await this.#remove({ id: other.id, name }, other, signal);
 			if (!letGo.ok) this.#onNote?.({ computer: name, note: `${other.id}, a second machine of one request, was deleted, and ${letGo.error.message}` });
 			if (!gone.ok) return this.#fail(gone.error.code, `${holders.length} machines carry the name ${name}: ${kept?.id}, the oldest, is kept, and ${other.id} could not be deleted (${gone.error.message})`);
+			deleted?.add(other.id);
 		}
 		return ok(kept);
 	}
