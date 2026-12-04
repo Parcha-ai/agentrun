@@ -2,7 +2,7 @@ import { act, createElement, type ReactElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
-import { EditError, editableFields, insert, placeholderNode, rename, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
+import { EditError, editableFields, insert, placeholderNode, rename, renameBranch, setBranchCriteria, setSchema, renameKey, requiredFields, setField, type EditResult, type RenameResult, type WorkflowDocument, type WorkflowNodeJson } from "@dsl/edit";
 // The edits as they are, renameKey counted: the form asks it whether a node writes under its label.
 vi.mock("@dsl/edit", async (actual) => {
   const edit = await actual<typeof import("@dsl/edit")>();
@@ -20,7 +20,7 @@ import { Picker } from "@/workflow-ui/ui/picker";
 import { Switch } from "@/workflow-ui/ui/switch";
 import { editField, nodeFields, writesUnderLabel } from "@/workflow-ui/lib/nodeFields";
 import { completions } from "@/workflow-ui/lib/stateNames";
-import { optionsOf, pick, picker } from "@/test/picker";
+import { optionsOf, pick, picker, wordsOf } from "@/test/picker";
 import * as stories from "@/components/WorkflowNodeForm.stories";
 // The edit module's own fixtures, read as text so the console's build never reads them (a `?raw` read in a test is
 // handed to the test's run alone).
@@ -572,10 +572,96 @@ describe("NodeForm, choices from the server", () => {
       drop(host);
     }
   });
-  it("keeps a decision node's model a text field: the server lists no models for a decision provider", () => {
-    const host = mount(allKinds, "/root/steps/4", { options: { capabilities } });
-    expect(fieldOf(host, "model").querySelector("input")).toBeTruthy();
+  // A server whose providers list the models a decision node may name: Jev's and Parallel's here, OpenRouter's catalog
+  // not read yet.
+  const modelled: NonNullable<NodeFormOptions["capabilities"]> = {
+    ...capabilities,
+    workflows: {
+      ...capabilities.workflows,
+      decisions: { providers: [
+        { id: "jev", available: true, models: ["jev-latest", "jev-2026-10", "jev-preview"] },
+        { id: "parallel", available: true, models: ["parallel-fast"] },
+        { id: "openrouter", available: true },
+      ] },
+    },
+  };
+  const withProvider = (provider: string | undefined, model?: string) => {
+    const named = setField(allKinds, "/root/steps/4", "provider", provider).doc;
+    return model === undefined ? named : setField(named, "/root/steps/4", "model", model).doc;
+  };
+  const modelPicker = (host: Element) => picker(fieldOf(host, "model"), "Model")!;
+  it("offers a decision node's model among those its provider lists, Jev's when it names none, with another model typed", async () => {
+    for (const path of DECISIONS) {
+      const host = mount(allKinds, path, { options: { capabilities: modelled } });
+      expect(fieldOf(host, "model").getAttribute("data-choice"), path).toBe("one");
+      expect((await optionsOf(modelPicker(host))).map((option) => option.value), path).toEqual(["", "jev-latest", "jev-2026-10", "jev-preview", "*"]);
+      drop(host);
+    }
+  });
+  it("offers Parallel's models alone, its list being the only models it takes, and keeps one off it with a note", async () => {
+    const host = mount(withProvider("parallel"), "/root/steps/4", { options: { capabilities: modelled } });
+    expect((await optionsOf(modelPicker(host))).map((option) => option.value)).toEqual(["", "parallel-fast"]);
+    drop(host);
+    const off = mount(withProvider("parallel", "parallel-ultra"), "/root/steps/4", { options: { capabilities: modelled } });
+    expect(modelPicker(off).getAttribute("data-value")).toBe("parallel-ultra");
+    const options = await optionsOf(modelPicker(off));
+    expect(options.map((option) => [option.value, option.disabled])).toEqual([["", false], ["parallel-fast", false], ["parallel-ultra", false]]);
+    expect(options.find((option) => option.value === "parallel-ultra")!.text).toContain("Not a model parallel takes.");
+  });
+  it("writes the model picked through setField, and Not set removes it", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/4", { onDoc, options: { capabilities: modelled } });
+    await pick(modelPicker(host), "jev-preview");
+    const picked = setField(allKinds, "/root/steps/4", "model", "jev-preview");
+    expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
+    await pick(modelPicker(host), "");
+    const removed = setField(picked.doc, "/root/steps/4", "model", undefined);
+    expect(onDoc.mock.calls[1]).toEqual([removed.doc, removed]);
+  });
+  it("opens a model its provider does not list under another model, with its text, and writes what is typed there", async () => {
+    const onDoc = vi.fn<Edit>();
+    const doc = withProvider("jev", "jev-2025-01");
+    const host = mount(doc, "/root/steps/4", { onDoc, options: { capabilities: modelled } });
+    expect(modelPicker(host).getAttribute("data-value")).toBe("*");
+    expect((await optionsOf(modelPicker(host))).map((option) => option.value)).toEqual(["", "jev-latest", "jev-2026-10", "jev-preview", "*"]);
+    const own = fieldOf(host, "model").querySelector<HTMLInputElement>("input")!;
+    expect(own.value).toBe("jev-2025-01");
+    await leave(own);
+    expect(onDoc).not.toHaveBeenCalled();
+    await type(own, "jev-2025-06");
+    await enter(own);
+    const expected = setField(doc, "/root/steps/4", "model", "jev-2025-06");
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+    expect(modelPicker(host).getAttribute("data-value")).toBe("*");
+    expect(fieldOf(host, "model").querySelector<HTMLInputElement>("input")!.value).toBe("jev-2025-06");
+  });
+  it("takes another model typed for a node that names none yet", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, "/root/steps/4", { onDoc, options: { capabilities: modelled } });
+    expect(fieldOf(host, "model").querySelector("input")).toBeNull();
+    await pick(modelPicker(host), "*");
+    const own = fieldOf(host, "model").querySelector<HTMLInputElement>("input")!;
+    expect(own.value).toBe("");
+    await type(own, "jev-2025-06");
+    await enter(own);
+    const expected = setField(allKinds, "/root/steps/4", "model", "jev-2025-06");
+    expect(onDoc.mock.calls[0]).toEqual([expected.doc, expected]);
+  });
+  it("draws the model's choices again for the provider picked", async () => {
+    const host = mount(allKinds, "/root/steps/4", { options: { capabilities: modelled } });
+    await pick(picker(fieldOf(host, "provider"), "Provider")!, "parallel");
+    expect((await optionsOf(modelPicker(host))).map((option) => option.value)).toEqual(["", "parallel-fast"]);
+    await pick(picker(fieldOf(host, "provider"), "Provider")!, "openrouter");
     expect(fieldOf(host, "model").hasAttribute("data-choice")).toBe(false);
+    expect(fieldOf(host, "model").querySelector("input")).toBeTruthy();
+  });
+  it("keeps a decision node's model a text field where its provider lists no models: one not read yet, one that does not run here, one not listed", () => {
+    for (const [caps, provider] of [[modelled, "openrouter"], [capabilities, undefined], [capabilities, "parallel"], [modelled, "acme"]] as const) {
+      const host = mount(withProvider(provider), "/root/steps/4", { options: { capabilities: caps } });
+      expect(fieldOf(host, "model").querySelector("input"), provider).toBeTruthy();
+      expect(fieldOf(host, "model").hasAttribute("data-choice"), provider).toBe(false);
+      drop(host);
+    }
   });
   it("keeps the plain fields when the host gives no capabilities", async () => {
     const host = mount(allKinds, "/root/steps/4");
@@ -911,6 +997,125 @@ describe("NodeForm, a judged route's branches", () => {
     const host = mount(allKinds, ROUTE, { readOnly: true });
     expect(host.querySelector("[data-branch-criteria] textarea")).toBeNull();
     expect(host.querySelector('[data-branch="quick"]')!.textContent).toContain("It is plain.");
+  });
+});
+
+describe("NodeForm, a route's branch names", () => {
+  const ROUTE = "/root/steps/7";
+  const VALUE = "/root/steps/8";
+  const nameOf = (host: Element, branch: string) => host.querySelector<HTMLInputElement>(`[data-branch="${branch}"] input`)!;
+  const criteriaOf = (host: Element, branch: string) => host.querySelector<HTMLTextAreaElement>(`[data-branch="${branch}"] textarea`)!;
+  const refusal = (edit: () => unknown) => { try { edit(); } catch (error) { return (error as EditError).message; } throw new Error("the edit wrote"); };
+  it("renames a route by value's branch, the text that takes it, through renameBranch, under its valuePath", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, VALUE, { onDoc });
+    const section = host.querySelector("[data-branches]")!;
+    expect(fieldOf(host, "valuePath").nextElementSibling).toBe(section);
+    expect([...section.querySelectorAll("[data-branch]")].map((branch) => branch.getAttribute("data-branch"))).toEqual(["known", "other"]);
+    expect(section.querySelector('[data-branch="known"]')!.textContent).toContain("The text at topic that takes this branch, matched exactly.");
+    expect(nameOf(host, "known").value).toBe("known");
+    await leave(nameOf(host, "known"));
+    expect(onDoc).not.toHaveBeenCalled();
+    await type(nameOf(host, "other"), "billing");
+    await leave(nameOf(host, "other"));
+    const renamed = renameBranch(allKinds, VALUE, "other", "billing");
+    expect(onDoc.mock.calls[0]).toEqual([renamed.doc, renamed]);
+    expect(at(renamed.doc, VALUE).otherwise).toBe("billing");
+    expect(nameOf(host, "billing").value).toBe("billing");
+  });
+  it("keeps the focus in a branch's name once Enter renames it", async () => {
+    const host = mount(allKinds, VALUE);
+    const name = nameOf(host, "other");
+    act(() => name.focus());
+    await type(name, "billing");
+    await enter(name);
+    expect(nameOf(host, "billing").value).toBe("billing");
+    expect(document.activeElement).toBe(nameOf(host, "billing"));
+  });
+  it("takes the keyboard to the renamed branch's criteria when Tab renames it, and leaves a focus that went elsewhere", async () => {
+    const host = mount(allKinds, ROUTE);
+    await act(async () => nameOf(host, "quick").focus());
+    await type(nameOf(host, "quick"), "fast");
+    await act(async () => criteriaOf(host, "quick").focus());
+    expect(document.activeElement).toBe(criteriaOf(host, "fast"));
+    await act(async () => nameOf(host, "fast").focus());
+    await type(nameOf(host, "fast"), "plain");
+    const elsewhere = textControl(host, "instructions");
+    await act(async () => elsewhere.focus());
+    expect(nameOf(host, "plain").value).toBe("plain");
+    expect(document.activeElement).toBe(elsewhere);
+  });
+  it("takes a refused name's reason away once the name is put back, by Escape or typed", async () => {
+    const host = mount(allKinds, VALUE);
+    const alertOf = () => host.querySelector('[data-branch="known"] [role="alert"]');
+    await type(nameOf(host, "known"), "other");
+    await leave(nameOf(host, "known"));
+    expect(alertOf()).not.toBeNull();
+    await act(async () => { nameOf(host, "known").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(nameOf(host, "known").value).toBe("known");
+    expect(alertOf()).toBeNull();
+    await type(nameOf(host, "known"), "other");
+    await leave(nameOf(host, "known"));
+    expect(alertOf()).not.toBeNull();
+    await type(nameOf(host, "known"), "known");
+    await leave(nameOf(host, "known"));
+    expect(alertOf()).toBeNull();
+  });
+  it("refuses a branch name another branch has, inline, keeps what was typed, and writes nothing", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, VALUE, { onDoc });
+    await type(nameOf(host, "known"), "other");
+    await leave(nameOf(host, "known"));
+    expect(onDoc).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-branch="known"] [role="alert"]')!.textContent).toBe(refusal(() => renameBranch(allKinds, VALUE, "known", "other")));
+    expect(nameOf(host, "known").value).toBe("other");
+  });
+  it("picks a route by value's otherwise among its branches through setField, and Not set removes it", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, VALUE, { onDoc });
+    expect((await optionsOf(picker(fieldOf(host, "otherwise"), "Otherwise")!)).map((option) => option.value)).toEqual(["", "known", "other"]);
+    await pick(picker(fieldOf(host, "otherwise"), "Otherwise")!, "known");
+    const picked = setField(allKinds, VALUE, "otherwise", "known");
+    expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
+    await pick(picker(fieldOf(host, "otherwise"), "Otherwise")!, "");
+    const removed = setField(picked.doc, VALUE, "otherwise", undefined);
+    expect(onDoc.mock.calls[1]).toEqual([removed.doc, removed]);
+  });
+  it("writes a branch named * picked as otherwise, with no box to type one: the picker takes no value off its list", async () => {
+    const onDoc = vi.fn<Edit>();
+    const starred = renameBranch(allKinds, VALUE, "known", "*").doc;
+    const host = mount(starred, VALUE, { onDoc });
+    await pick(picker(fieldOf(host, "otherwise"), "Otherwise")!, "*");
+    const picked = setField(starred, VALUE, "otherwise", "*");
+    expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
+    expect(labelled(host, "Otherwise, typed")).toBeNull();
+  });
+  it("shows an otherwise that names a branch called * as that branch, with no box to type one, and picks another as ever", async () => {
+    const onDoc = vi.fn<Edit>();
+    const starred = renameBranch(allKinds, VALUE, "known", "*").doc;
+    const named = setField(starred, VALUE, "otherwise", "*").doc;
+    const host = mount(named, VALUE, { onDoc });
+    const otherwise = picker(fieldOf(host, "otherwise"), "Otherwise")!;
+    expect(otherwise.getAttribute("data-value")).toBe("*");
+    expect(wordsOf(otherwise)).toBe("*");
+    expect(labelled(host, "Otherwise, typed")).toBeNull();
+    await pick(otherwise, "other");
+    const picked = setField(named, VALUE, "otherwise", "other");
+    expect(onDoc.mock.calls[0]).toEqual([picked.doc, picked]);
+    expect(labelled(host, "Otherwise, typed")).toBeNull();
+  });
+  it("renames a judged route's branch with its criteria, and still edits the criteria under each name", async () => {
+    const onDoc = vi.fn<Edit>();
+    const host = mount(allKinds, ROUTE, { onDoc });
+    await type(nameOf(host, "quick"), "fast");
+    await leave(nameOf(host, "quick"));
+    const renamed = renameBranch(allKinds, ROUTE, "quick", "fast");
+    expect(onDoc.mock.calls[0]).toEqual([renamed.doc, renamed]);
+    expect(criteriaOf(host, "fast").value).toBe("It is plain.");
+    await type(criteriaOf(host, "fast"), "It is short.");
+    await leave(criteriaOf(host, "fast"));
+    const written = setBranchCriteria(renamed.doc, ROUTE, "fast", "It is short.");
+    expect(onDoc.mock.calls[1]).toEqual([written.doc, written]);
   });
 });
 

@@ -285,6 +285,7 @@ export interface components {
           reason?: string;
           note?: string;
           route?: "parallel" | "openrouter";
+          models?: string[];
         }[];
       };
     };
@@ -1263,7 +1264,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    pane?: "codex";
+    pane?: "codex" | "pi";
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1313,7 +1314,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    pane?: "codex";
+    pane?: "codex" | "pi";
   };
   RunError: {
     code: components["RunErrorCode"];
@@ -1321,7 +1322,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "workflow_failed";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
     };
     limit?: "usd" | "requests";
   };

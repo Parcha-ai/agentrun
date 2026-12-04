@@ -650,7 +650,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "workflow_failed";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
   };
   limit?: "usd" | "requests";
 };
@@ -1040,7 +1040,7 @@ export type RunCreateInline = {
     ask?: boolean;
     reason?: string;
   }>;
-  pane?: "codex";
+  pane?: "codex" | "pi";
 };
 
 export type ExternalRef = {
@@ -1151,7 +1151,7 @@ export type RunCreate = {
     ask?: boolean;
     reason?: string;
   }>;
-  pane?: "codex";
+  pane?: "codex" | "pi";
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1426,6 +1426,7 @@ export type Capabilities = {
         reason?: string;
         note?: string;
         route?: "parallel" | "openrouter";
+        models?: Array<string>;
       }>;
     };
   };

@@ -3897,7 +3897,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "workflow_failed"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -8194,7 +8194,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
-    pane: Literal["codex"]
+    pane: Literal["codex", "pi"]
 
 
 class ExternalRef(TypedDict):
@@ -8775,7 +8775,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
-    pane: Literal["codex"]
+    pane: Literal["codex", "pi"]
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -9803,6 +9803,7 @@ class CapabilitiesWorkflowsDecisionsProvidersItem(_CapabilitiesWorkflowsDecision
     reason: str
     note: str
     route: Literal["parallel", "openrouter"]
+    models: list[str]
 
 
 class CapabilitiesLinks(TypedDict):
