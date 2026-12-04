@@ -1344,9 +1344,10 @@ function tiersOf(workflow: Workflow): Tier[] {
 
 /** The tools the workflow may call, for the host to register. */
 /** A node naming a tool the runner does not bind for a model node yet (one outside tools.ts NODE_TOOLS: its file tools
- *  need the run's Workspace and its browser a computer, which the workflow loop does not claim yet): the run is refused
- *  at its claim in these words, the tool never offered and never silently dropped. A save refuses such a node first, in
- *  the same reason (runnable.ts); this holds a revision stored before that. */
+ *  are bound from the run's Workspace, which a claim opens for its call nodes and decisions but hands no model node, and
+ *  its browser from a computer, which the workflow loop never claims): the run is refused at its claim in these words,
+ *  the tool never offered and never silently dropped. A save refuses such a node first, in the same reason
+ *  (runnable.ts); this holds a revision stored before that. */
 export const nodeToolUnboundText = (tool: string): string => `${nodeToolUnbound(tool)}; this run cannot start here.`;
 
 /** The model nodes' tools bound for this claim (main's app.ts:243-249, 301-302): each through `host`, the run's

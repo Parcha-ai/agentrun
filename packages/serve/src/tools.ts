@@ -292,8 +292,8 @@ const webFetchEntry = (name: string): ToolEntry => ({
 });
 
 /** A file or shell tool: listed here for its words and its rules, bound by the run's workspace registry
- *  (workspace/run-tools.ts), never by this table. No workflow model node takes one: the workflow loop claims no
- *  workspace, so the runner binds none for a node. */
+ *  (workspace/run-tools.ts), never by this table. No workflow model node takes one: a workflow run's claim opens its
+ *  Workspace for its call nodes and decisions alone, so the runner binds none for a node. */
 const fileTool = (summary: string, sandboxOnly = false): ToolEntry => ({
   summary,
   needs: [],
