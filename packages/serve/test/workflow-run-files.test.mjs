@@ -2,10 +2,12 @@
 // in the server's read-only documents folder), so the page a decision saw opens from the run; a file attached with
 // file_ids is copied into its inputs/ at its claim, as an agentic run's is, and a later claim copies nothing again. A
 // run's own process copies nothing (its runner placed the files before it started), and a run that began before runs
-// had folders of their own keeps the folder it began in.
+// had folders of their own keeps the folder it began in. Where the server keeps no run folder on this machine (Archil,
+// or a runner with no data directory) and has no documents folder, a run works in a folder of its own under the
+// machine's temporary folder, never in the shared temporary folder itself.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
@@ -20,7 +22,8 @@ const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
-const { runFolder } = await import("../dist/workspace/paths.js");
+const { runFolder, runTempFolder } = await import("../dist/workspace/paths.js");
+const { saveArchilSettings } = await import("../dist/archil-settings.js");
 const { UPLOADS_DIR } = await import("../dist/uploads.js");
 
 /** A fake's key: a stand-in it never checks, held in a name so no key literal sits beside a key variable. */
@@ -315,16 +318,19 @@ async function rowWhen(server, done, what) {
 const atRest = (row) => ["ended", "failed", "stopped"].includes(row.state) && row.runner === null;
 
 /**
- * run-1 of pageThenJudge, begun before runs had folders of their own and resumed on this build. Its document is in
- * `old`, which stands in for the folder such a run worked in when no documents folder was given (/tmp). Runner A is a
- * runner of the build before: given no data directory, the run works in `old`, as every workflow run did. It draws the
- * page there and parks the run at its decision, whose hold the run's cap does not fit. Then `between(data)` runs, the
- * run is raised, and runner B, given the data directory as this build's runners are, claims it. The run's row at rest,
- * the images its decision saw, and the run's folder.
+ * run-1 of pageThenJudge, begun before runs had folders of their own and resumed on this build, with no documents
+ * folder. Runner A, given no data directory, works the run outside any run folder: in a folder of the run's own under
+ * its temporary folder, `old`, laid here with the run's document in it. `old` stands in for the folder a run of the
+ * build before worked in when given no documents folder (/tmp), and runner B is given it as that folder. Runner A
+ * draws the page there and parks the run at its decision, whose hold the run's cap does not fit. Then `between(data)`
+ * runs, the run is raised, and runner B, given the data directory as this build's runners are, claims it. The run's
+ * row at rest, the images its decision saw, and the run's folder.
  */
 async function begunBefore(t, between = async () => {}) {
   const data = await scratch(t);
-  const old = await scratch(t);
+  const temp = await scratch(t);
+  const old = runTempFolder(temp, "run-1");
+  await mkdir(old, { mode: 0o700 });
   pdf(join(old, "doc.pdf"), "Begun before");
   const server = await openSqliteStore({ dataDir: data, role: "server" });
   const stores = [await openSqliteStore({ dataDir: data, role: "runner" }), await openSqliteStore({ dataDir: data, role: "runner" })];
@@ -335,17 +341,17 @@ async function begunBefore(t, between = async () => {}) {
   });
   const seen = [];
   const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
-  const specOf = (store, more = {}) => workflowSpecOf({ store, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: old, ...more });
+  const specOf = (store, more = {}) => workflowSpecOf({ store, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, ...more });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pageThenJudge, tools: ["pdf_pages"] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "doc.pdf" }, title: "t", place: { mode: "runner" }, max_cost_usd: 1e-6 } });
-  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0])), name: "runner-a", ...TIMING }));
+  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0], { oldWorkRoot: temp })), name: "runner-a", ...TIMING }));
   await rowWhen(server, (row) => row.state === "parked" && row.runner === null, "the run parks at its decision");
   await runners[0].close();
   assert.ok(existsSync(join(old, "pages")), "runner A drew the page in the folder the run began in");
   assert.deepEqual(seen, [], "nothing was decided before the park");
   await between(data);
   await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 100 } });
-  runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1], { data })), name: "runner-b", ...TIMING }));
+  runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1], { data, oldWorkRoot: old })), name: "runner-b", ...TIMING }));
   const row = await rowWhen(server, atRest, "the raised run comes to rest");
   return { row, seen, folder: runFolder(data, "agent-1", "run-1") };
 }
@@ -429,4 +435,85 @@ test("a run begun on this build, parked after drawing its page and resumed by an
   assert.equal(seen.length, 1);
   assert.ok(seen[0].png);
   assert.deepEqual(readdirSync(docs).sort(), ["doc.pdf", "doc.pdf.ps"], "the resumed claim wrote nothing into documents");
+});
+
+/** One image judged by a priced provider, the image named by the run's input. */
+const imageJudge = {
+  v: 2, name: "image-judge",
+  schemas: { In: { type: "object", required: ["ref"], properties: { ref: { type: "string" } } }, Verdict: imageFlow.schemas.Verdict },
+  input: { schemaId: "In" },
+  output: { schemaId: "Verdict", path: "verdict" },
+  root: { node: "judge", label: "check", provider: "openrouter", model: "openai/gpt-6.1-sol", state: { name: "{ref}", page: "page" }, images: { page: "{ref}" }, out: "Verdict", as: "verdict" },
+};
+
+/** run-1 of `workflow` on input `input`, claimed by a runner with no data directory, so no run folder on this machine;
+ *  `temp` stands in for the machine's temporary folder. The run's row at rest and the images its decision saw. */
+async function noRunFolder(t, temp, workflow, input) {
+  const data = await scratch(t);
+  const server = await openSqliteStore({ dataDir: data, role: "server" });
+  const store = await openSqliteStore({ dataDir: data, role: "runner" });
+  let runner;
+  t.after(async () => { await runner?.close().catch(() => {}); for (const one of [store, server]) await one.close().catch(() => {}); });
+  const seen = [];
+  const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input, title: "t", place: { mode: "runner" } } });
+  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: temp })), name: "runner-a", ...TIMING });
+  return { row: await rowWhen(server, atRest, "the run comes to rest"), seen };
+}
+
+test("a run with no run folder on this machine never reads the shared temporary folder: a file planted there is no file of its, and its own folder is made there, private", async (t) => {
+  const temp = await scratch(t);
+  png(join(temp, "planted.png"), "Planted");
+  const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "planted.png" });
+  assert.deepEqual(seen, [], "the decision was never handed the planted file");
+  assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.match(row.summary ?? "", /the run's work directory has no file planted\.png/);
+  const own = runTempFolder(temp, "run-1");
+  assert.equal(statSync(own).mode & 0o777, 0o700, "its own folder, made at its claim, is this user's alone");
+});
+
+test("a run with no run folder on this machine refuses a folder of its name that is not the server's own: a link there is never followed", async (t) => {
+  const temp = await scratch(t);
+  const elsewhere = await scratch(t);
+  png(join(elsewhere, "page.png"), "Elsewhere");
+  await symlink(elsewhere, runTempFolder(temp, "run-1"));
+  const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "page.png" });
+  assert.deepEqual(seen, [], "nothing behind the link reached the decision");
+  assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.match(row.summary ?? "", /is not this server's own/);
+});
+
+test("on Archil, a run with no documents folder works in a folder of its own under the temporary folder: parked after drawing its page and resumed by another runner, it finds its page there", async (t) => {
+  const data = await scratch(t);
+  const temp = await scratch(t);
+  const server = await openSqliteStore({ dataDir: data, role: "server" });
+  const stores = [await openSqliteStore({ dataDir: data, role: "runner" }), await openSqliteStore({ dataDir: data, role: "runner" })];
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    for (const store of [...stores, server]) await store.close().catch(() => {});
+  });
+  // Runs' folders on Archil (Mode 2): no run folder on this machine, whatever the runner's data directory.
+  await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  // The run's own folder, holding the document its workflow reads, as a node of it before would have saved it there.
+  const own = runTempFolder(temp, "run-1");
+  await mkdir(own, { mode: 0o700 });
+  pdf(join(own, "doc.pdf"), "Saved by the run");
+  const seen = [];
+  const providers = { providers: { openrouter: decider(seen) }, default: "openrouter" };
+  const specOf = (store) => workflowSpecOf({ store, data, providerOf: idleProvider, decisionProvidersOf: () => providers, env: { PATH: process.env.PATH }, oldWorkRoot: temp });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: pageThenJudge, tools: ["pdf_pages"] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { doc: "doc.pdf" }, title: "t", place: { mode: "runner" }, max_cost_usd: 1e-6 } });
+  runners.push(startRunner({ store: stores[0], createLoop: createWorkflowLoop(specOf(stores[0])), name: "runner-a", ...TIMING }));
+  await rowWhen(server, (row) => row.state === "parked" && row.runner === null, "the run parks at its decision");
+  await runners[0].close();
+  assert.ok(existsSync(join(own, "pages")), "the page was drawn in the run's own folder");
+  assert.deepEqual(readdirSync(temp), ["agentrun-workflow-run-1"], "nothing beside it in the temporary folder");
+  await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 100 } });
+  runners.push(startRunner({ store: stores[1], createLoop: createWorkflowLoop(specOf(stores[1])), name: "runner-b", ...TIMING }));
+  const row = await rowWhen(server, atRest, "the raised run comes to rest");
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(seen.map((image) => [/^pages\/.+\.png$/.test(image.ref), image.png]), [[true, true]], "its decision saw the page it drew, by the path pdf_pages answered");
+  assert.ok(!existsSync(runFolder(data, "agent-1", "run-1")), "no run folder in the data directory");
 });

@@ -9,7 +9,8 @@
 // (CapModel.price = model.cost), and the proxy books an answered request at pi-ai's calculateCost, tiered (the provider's
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
 import { randomBytes } from "node:crypto";
-import { lstat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -31,7 +32,7 @@ import { decisionProvidersIn } from "../decisions.js";
 import { loadArchilSettings } from "../archil-settings.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
-import { runFolder } from "../workspace/paths.js";
+import { runFolder, runTempFolder } from "../workspace/paths.js";
 import { held as runnerSeam } from "./held.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
@@ -184,7 +185,8 @@ export interface WorkflowSpecDeps {
   /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's work folder, then the documents folder,
    *  when the workflow has a decision node; a test gives its own. */
   readonly loadImage?: LoadImage;
-  /** The folder a workflow run worked in, given no documents folder, before each run had a folder of its own: /tmp. A
+  /** The folder a workflow run worked in, given no documents folder, before each run had a folder of its own: /tmp. Where
+   *  the server keeps no run folder on this machine, a run's own folder is made under it (absent: under os.tmpdir()). A
    *  test gives its own. */
   readonly oldWorkRoot?: string;
 }
@@ -1306,12 +1308,15 @@ async function begun(store: Pick<Store, "readJournal">, runId: string): Promise<
  * A run that began before workflow runs had folders of their own (its workflow has begun, and its claims never laid the
  * mark) keeps the folder it began in, where the pages its finished calls answered are: the documents folder, else /tmp.
  * Its runner may have made it a run folder at an earlier claim (one in a process of its own), so the folder being there
- * says nothing; this claim opens none. A server whose runs' folders are on an Archil disk (Mode 2), or a runner given no
- * data directory, keeps that folder for every run.
+ * says nothing; this claim opens none.
+ *
+ * A server whose runs' folders are on an Archil disk (Mode 2), or a runner given no data directory, has no run folder on
+ * this machine: a run there works in the documents folder when the server has one, else in a folder of its own under the
+ * machine's temporary folder (tempWorkFolderOf), never in the shared temporary folder itself.
  */
 async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<string> {
   const before = documents ?? deps.oldWorkRoot ?? "/tmp";
-  if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) return before;
+  if (deps.data === undefined || (await loadArchilSettings(deps.store, deps.env)) !== undefined) return documents ?? (await tempWorkFolderOf(deps, runId, before));
   const folder = runFolder(deps.data, agentId, runId);
   const mark = join(dirname(folder), OWN_FOLDER_MARK);
   const marked = await lstat(mark).then(() => true, (error: NodeJS.ErrnoException) => {
@@ -1322,6 +1327,28 @@ async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: stri
   const { workspace } = await openRunWorkspace({ mode: 1, agentId, runId, data: deps.data, log: () => {} });
   if (!marked) await writeFile(mark, "This run's workflow works in work/, its own folder.\n");
   if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "");
+  return folder;
+}
+
+/** Run `runId`'s own folder under the machine's temporary folder (deps.oldWorkRoot, else os.tmpdir()), for a run with no
+ *  run folder on this machine and no documents folder: made at its first claim, this user's alone (0700). Its being there
+ *  is the run's mark: a run whose workflow has begun with none began in the shared temporary folder (`before`) and keeps
+ *  it. One there that is a link, another user's, or open to others is no folder of the run's: the claim fails in words. */
+async function tempWorkFolderOf(deps: WorkflowSpecDeps, runId: string, before: string): Promise<string> {
+  const folder = runTempFolder(deps.oldWorkRoot ?? tmpdir(), runId);
+  const there = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (there === undefined) {
+    if (await begun(deps.store, runId)) return before;
+    await mkdir(folder, { mode: 0o700 });
+    return folder;
+  }
+  const uid = process.getuid?.();
+  if (!there.isDirectory() || (uid !== undefined && there.uid !== uid) || (there.mode & 0o077) !== 0) {
+    throw new Error(`The run's work folder ${folder} is not this server's own (a link, another user's, or open to others): remove it, then resume the run.`);
+  }
   return folder;
 }
 
