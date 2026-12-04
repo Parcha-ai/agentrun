@@ -635,7 +635,7 @@ describe("the canvas: the workflow's output", () => {
   const out = () => named("Workflow output")!;
   it("writes the JSON typing it writes, a path the workflow sets and a new schema, each one step of the canvas's undo", async () => {
     const { texts, text } = await mount(json(mapped));
-    expect((await optionsOf(picker(out(), "output path")!)).map((o) => o.value)).toEqual(["", "documents", "verdicts"]);
+    expect((await optionsOf(picker(out(), "output path")!)).map((o) => o.value)).toEqual(["", "documents", "verdicts", "$other"]);
     await pick(picker(out(), "output path")!, "verdicts");
     await press(buttonWith("New schema: a list"));
     // Typed by hand.
@@ -666,10 +666,39 @@ describe("the canvas: the workflow's output", () => {
     await press(buttonWith("New schema: a list"));
     expect(JSON.parse(box("Output").value)).toEqual({ type: "array" });
   });
-  it("keeps a path and a schema off the lists, and drops the path for the whole state", async () => {
-    const { text } = await mount(json({ ...mapped, output: { schemaId: "Gone", path: "verdicts.0" } }));
-    expect(valueOf(picker(out(), "output path")!)).toBe("verdicts.0");
+  const typed = () => out().querySelector<HTMLInputElement>("input[aria-label='output path, typed']");
+  const note = () => out().querySelector("[data-path-note]")?.textContent;
+  it("types a path only a code node's record sets under Other, one step of the canvas's undo", async () => {
+    const coded = { v: 2, name: "t", schemas: { Answer: { type: "object" } }, output: { schemaId: "Answer" },
+      root: { node: "chain", steps: [{ node: "code", label: "sum", code: "(s) => ({ summary: 'ok' })" }] } };
+    const { texts, text } = await mount(json(coded));
+    expect((await optionsOf(picker(out(), "output path")!)).map((o) => o.value)).toEqual(["", "sum", "$other"]);
+    await pick(picker(out(), "output path")!, "$other");
+    expect([texts, typed()?.value]).toEqual([[], ""]);
+    await typeInto(typed()!, " summary ");
+    await keyOn(typed()!, { key: "Enter" });
+    expect(texts).toEqual([json({ ...coded, output: { schemaId: "Answer", path: "summary" } })]);
+    expect([valueOf(picker(out(), "output path")!), typed()?.value]).toEqual(["$other", "summary"]);
+    expect(note()).toBe("Not a name the panel sees set. A code node's returned record may set it. If none does, the run ends with no answer, and fails unless the output schema takes anything.");
+    await keyOn(canvas(), { key: "z", ctrlKey: true });
+    expect(text()).toBe(json(coded));
+  });
+  it("keeps a path and a schema off the lists, edits the path under Other, and drops it for the whole state", async () => {
+    const { texts, text } = await mount(json({ ...mapped, output: { schemaId: "Gone", path: "verdicts.0" } }));
+    expect([valueOf(picker(out(), "output path")!), typed()?.value, note()]).toEqual(["$other", "verdicts.0", "A path into verdicts."]);
     expect(wordsOf(picker(out(), "output schema"))).toBe("Gone");
+    await typeInto(typed()!, "verdicts.1");
+    await leave(typed()!);
+    expect(JSON.parse(text()).output).toEqual({ schemaId: "Gone", path: "verdicts.1" });
+    await typeInto(typed()!, "nope");
+    await keyOn(typed()!, { key: "Escape" });
+    expect(typed()?.value).toBe("verdicts.1");
+    await typeInto(typed()!, "  ");
+    await leave(typed()!);
+    expect([texts.length, typed()?.value, out().querySelector("[role=alert]")?.textContent]).toEqual([1, "  ", "Type a path, or pick the whole state."]);
+    await typeInto(typed()!, "documents");
+    await keyOn(typed()!, { key: "Enter" });
+    expect([JSON.parse(text()).output.path, valueOf(picker(out(), "output path")!), typed(), note()]).toEqual(["documents", "documents", null, undefined]);
     await pick(picker(out(), "output path")!, "");
     expect(JSON.parse(text()).output).toEqual({ schemaId: "Gone" });
   });
