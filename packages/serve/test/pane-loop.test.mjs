@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -42,6 +42,8 @@ const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-pane";
@@ -129,6 +131,59 @@ test("threads: what was mirrored is restored as it was; a partial last line wait
   const again = [];
   await mirrorThreads(b, restored, async (path, text) => void again.push(text));
   assert.deepEqual(again, []);
+});
+
+test("threads: the mirror reads, as the runner, only regular files beneath Codex's own sessions/: a link the CLI makes there (sessions/ itself moved aside for one, a file, a folder, a hard link) mirrors nothing it names", async (t) => {
+  // The CLI writes its home (pane-jail.ts) and the runner mirrors what it finds there: whatever the CLI links in would
+  // go to the journal and come back where the CLI reads it at the next claim.
+  const outside = scratch(t, "pane-threads-runner");
+  writeFileSync(join(outside, "rollout-secret.jsonl"), '{"runner":"secret"}\n');
+  mkdirSync(join(outside, "keys"));
+  writeFileSync(join(outside, "keys", "k.jsonl"), '{"runner":"key"}\n');
+  const home = scratch(t, "pane-threads-links");
+  const sessions = join(home, "sessions");
+  mkdirSync(join(sessions, "2026"), { recursive: true });
+  writeFileSync(join(sessions, "2026", "own.jsonl"), '{"own":1}\n');
+  const mirrored = async () => {
+    const out = [];
+    await mirrorThreads(home, new Map(), async (path, text) => void out.push({ path, text }));
+    return out;
+  };
+  assert.deepEqual(await mirrored(), [{ path: "2026/own.jsonl", text: '{"own":1}\n' }], "its own thread, mirrored");
+  symlinkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "file-link.jsonl"));
+  symlinkSync(join(outside, "keys"), join(sessions, "dir-link"));
+  linkSync(join(outside, "rollout-secret.jsonl"), join(sessions, "2026", "hard.jsonl"));
+  assert.deepEqual((await mirrored()).map((m) => m.path), ["2026/own.jsonl"], "a linked file, a linked folder and a hard link: none read");
+  // A folder on the way that is a link (what a folder swapped mid-walk is): the handle's path is not the one looked up.
+  const via = join(scratch(t, "pane-threads-via"), "home-link");
+  symlinkSync(home, via);
+  const through = [];
+  await mirrorThreads(via, new Map(), async (path) => void through.push(path));
+  assert.deepEqual(through, [], "a file reached through a link on the way: none read");
+  renameSync(sessions, join(home, "moved"));
+  symlinkSync(outside, sessions);
+  assert.deepEqual(await mirrored(), [], "sessions/ itself a link: nothing read");
+});
+
+test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
+  const home = scratch(t, "pane-threads-long");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  // Past 16 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
+  const long = `{"a":"${"x".repeat(16 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
+  const file = join(home, "sessions", "rollout-long.jsonl");
+  writeFileSync(file, long);
+  const sizes = new Map();
+  const pieces = [];
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  for (let pass = 0; pass < 3; pass++) await mirrorThreads(home, sizes, put);
+  appendFileSync(file, '{"after":1}\n');
+  for (let pass = 0; pass < 2; pass++) await mirrorThreads(home, sizes, put);
+  assert.ok(pieces.length >= 2, "the long line went in more than one piece");
+  assert.ok(pieces.every((p) => !p.data.text.includes("\uFFFD")), "no piece cut inside a character");
+  assert.equal(pieces.map((p) => p.data.text).join(""), `${long}{"after":1}\n`, "every byte, in order, the line after it too");
+  const back = scratch(t, "pane-threads-long-back");
+  await restoreThreads(back, pieces);
+  assert.ok(readFileSync(join(back, "sessions", "rollout-long.jsonl")).equals(readFileSync(file)), "restored byte for byte");
 });
 
 test("the shared sandbox: made once for every need, let go only once nothing has worked on the clock for its idle time, each user told; a failed make is made again at the next need", async () => {
@@ -393,7 +448,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, launched = {}, hoste
     computerDeps: {},
     log: (line) => logged.push(line),
     paneTimes: { idleMs, mirrorMs },
-    paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex" },
+    paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL },
     ...hosted,
   };
   // The store the runner claims through: each claim's journal as `journalOf` hands it (the pane writes its entries there).
@@ -458,6 +513,26 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
   const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
+  const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(async () => (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) !== undefined, `the pane is handed over: ${said()}`);
+  assert.match(said(), /codex-attach: pane_isolation: none \(gate: a pane's CLI must signal its own processes and no other.*nothing ran\)/, said());
+  assert.notEqual((await server.runs.get(RUN)).state, "failed");
+
+  // A jail that fails for anything else (here a layer, on a host that has the tiers) fails the pane: it never runs bare.
+  const broken = join(scratch(t, "pane-broken-jail"), "jail");
+  writeFileSync(broken, `#!/bin/sh\necho "agentrun-jail: files: landlock_add_rule /opt: permission denied; nothing ran" >&2\nexit 126\n`, { mode: 0o755 });
+  const failing = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: broken } } });
+  await until(async () => (await failing.server.runs.get(RUN)).state === "failed", `the pane fails: ${failing.logged.join("\n")}`);
+  assert.match((await failing.server.runs.get(RUN)).summary, /the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule/);
+  assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
+
+  const jailed = await paneRun(t, {});
+  await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
+  assert.match(jailed.logged.join("\n"), /codex-attach: pane_isolation: B\b/);
 });
 
 test("a mirror whose journal write failed is tried again at the next tick: the thread's lines land once, none lost or doubled", { timeout: 120_000 }, async (t) => {
@@ -807,7 +882,7 @@ test("the runner's Codex is fetched into the server's data directory while the a
     fetched.push({ cache, cloned: existsSync(join(workspace, ".git")) });
     return APP_SERVER;
   };
-  const { server, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url, paneCodex: { fetch, boxBinary: "/fake/codex" } } });
+  const { server, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url, paneCodex: { fetch, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
   workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
   const said = () => logged.join("\n");
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));

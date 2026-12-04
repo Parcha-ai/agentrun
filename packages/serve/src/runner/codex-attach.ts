@@ -1,9 +1,10 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1, a run started with `pane: "codex"`, pane-loop.ts): a pane's live Codex
 // session, for the person's own Codex TUI to attach to through the server (agent-attach.ts).
 //
-// Three places: the TUI on the person's machine is a client alone; the agent loop is `codex app-server`, headless, in the
-// runner's process, at the attach pin (ATTACH_CODEX_VERSION, checked against its npm integrity); every command runs in a
-// sandbox, never here. Codex's only execution environment is `codex exec-server --listen stdio` started in the sandbox
+// Three places: the TUI on the person's machine is a client alone; the agent loop is `codex app-server`, headless, on the
+// runner in the pane's jail (pane-jail.ts: its install to read, its home and folder to write, its proxy, bridge and MCP
+// ports to connect to, none of the runner's environment), at the attach pin (ATTACH_CODEX_VERSION, checked against its
+// npm integrity); every command runs in a sandbox, never here. Codex's only execution environment is `codex exec-server --listen stdio` started in the sandbox
 // through its computer client (process.start / write / read), behind a loopback WebSocket that the session's
 // environments.toml names (`include_local = false`).
 //
@@ -16,21 +17,24 @@
 // and booked by the pane's booking (`hooks`): on the run's ledger and under its cap. The proxy holds the provider's
 // credential; Codex holds only the proxy's key.
 //
-// The session answers on an ephemeral port behind a capability token minted here (32 random bytes): handed over sealed
-// under the run's claim (`hand`), never written where the run's folder or a sandbox can read it (the token file sits in
-// this process's private folder, 0600, gone with the session).
+// The session answers on the front's ephemeral port (codex-front.ts) behind a capability token minted here (32 random
+// bytes): handed over sealed under the run's claim (`hand`), checked by the front, held in this process's memory alone.
+// app-server listens on nothing: it speaks on its stdin and stdout (`--listen stdio://`), one connection the front
+// shares among the TUIs it lets in (codex-upstream.ts).
 import { randomBytes } from "node:crypto";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
+import { startUpstream } from "./codex-upstream.js";
 import type { CallOptions, ComputerClient } from "@parcha/agentrun-computer";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
+import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
@@ -64,7 +68,7 @@ export type CodexAttachOptions = {
   readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** Codex's home on the runner (CODEX_HOME): its threads under sessions/, kept by the caller. Never removed here. */
   readonly home: string;
-  /** A private folder of this claim's: the token file. Removed at the stop. */
+  /** A private folder of this claim's: app-server's working folder. Removed at the stop. */
   readonly dir: string;
   readonly model: CodexAttachModel;
   /** The pane's booking of each model request. */
@@ -88,6 +92,9 @@ export type CodexAttachOptions = {
   /** For tests: the Codex binary (else the pinned one, fetched and checked), and the box's (else fetched and checked in the box). */
   readonly binary?: string;
   readonly boxBinary?: string;
+  /** For tests: the pane's jail program (else the image's, PANE_JAIL). app-server runs under `<jail> pane ...` wherever
+   *  the jail holds (pane-jail.ts paneIsolation), and without it only for what the host can't give. */
+  readonly jail?: string;
   /** For tests: the policy maker (else Codex's own, from the codex harness's package). */
   readonly policy?: (tools: readonly string[]) => ProviderPolicy;
   /** EXPERIMENTAL: words every thread of the session is given (Codex's developer_instructions): the agent's own
@@ -474,6 +481,10 @@ export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy,
 /** Starts the pane's Codex session: the bridge, the run's model proxy, app-server behind its token over `home`, the front,
  *  then the hand-over. No sandbox is made until the session needs one. A failure at any step leaves nothing running and
  *  throws. */
+/** How long a stopped app-server has, after the end of its input, before its jail is sent SIGTERM; then SIGKILL. */
+const STOP_DRAIN_MS = 5_000;
+const STOP_KILL_MS = 3_000;
+
 export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
   const { log } = opts;
   const codex = await import("@parcha/agentrun-harness-codex");
@@ -559,39 +570,62 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     );
     await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const token = randomBytes(32).toString("base64url");
-    const tokenFile = join(opts.dir, "attach-token");
-    await writeFile(tokenFile, token, { mode: 0o600 });
     stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
-    // Port 0: app-server says the port it took ("listening on ws://<bind>:<port>"). On loopback alone: the front
-    // (codex-front.ts) is what the server reaches.
+    // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
+    // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
+    // logged as pane_isolation): it reads its own install, writes its home and its working folder (its temp folder in
+    // it), and connects to the model proxy, the bridge and the pane's MCP server alone. Where it doesn't, without it.
     const bind = opts.live?.bind ?? "127.0.0.1";
-    const app: ChildProcess = spawn(binary, ["app-server", "--listen", "ws://127.0.0.1:0", "--ws-auth", "capability-token", "--ws-token-file", tokenFile], {
+    const tmp = join(opts.dir, "tmp");
+    await mkdir(tmp, { recursive: true, mode: 0o700 });
+    const jail = opts.jail ?? PANE_JAIL;
+    const path = opts.path ?? "/usr/bin:/bin";
+    const isolation = await paneIsolation(jail, { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] });
+    log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
+    const app: ChildProcess = spawnPane({
+      program: binary,
+      args: ["app-server", "--listen", "stdio://"],
       cwd: opts.dir,
-      env: { PATH: opts.path ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: home, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+      env: { PATH: path, HOME: home, CODEX_HOME: home, TMPDIR: tmp, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
+      read: [installOf(binary)],
+      write: [home, opts.dir],
+      connect: [portOf(proxy.url), bridgePort, ...(opts.mcp ? [portOf(opts.mcp.url)] : [])],
+    }, isolation, jail);
+    const spawned = new Promise<never>((_resolve, reject) => app.once("error", reject));
+    spawned.catch(() => undefined);
+    // Its stop, as Codex ends itself: the end of its input, on which app-server drains and exits (its status the jail's).
+    // A signal to the jail kills the whole pane at once (pane.go reapPane), so it comes only if that end doesn't: SIGTERM
+    // after STOP_DRAIN_MS, SIGKILL STOP_KILL_MS after that.
     stops.push(async () => {
       if (app.exitCode !== null || app.signalCode !== null) return;
       const gone = new Promise<void>((resolve) => app.once("exit", () => resolve()));
-      app.kill("SIGTERM");
-      const late = setTimeout(() => app.kill("SIGKILL"), 3_000);
+      app.stdin?.end();
+      const term = setTimeout(() => app.kill("SIGTERM"), STOP_DRAIN_MS);
+      const late = setTimeout(() => app.kill("SIGKILL"), STOP_DRAIN_MS + STOP_KILL_MS);
       await gone;
+      clearTimeout(term);
       clearTimeout(late);
     });
+    // Its stderr is its log, never read as protocol: the last of it says why, when it ends before it answers.
     let tail = "";
-    const port = await new Promise<number>((resolve, reject) => {
-      const onData = (d: Buffer) => {
-        tail = (tail + d.toString()).slice(-4000);
-        const m = /listening on:?\s*ws:\/\/[^\s:]+:(\d+)/.exec(tail);
-        if (m) resolve(Number(m[1]));
-      };
-      app.stdout!.on("data", onData);
-      app.stderr!.on("data", onData);
-      app.once("exit", (code) => reject(new Error(`codex app-server exited (${code}): ${tail.slice(-600)}`)));
-      setTimeout(() => reject(new Error(`codex app-server did not listen in 30 s: ${tail.slice(-600)}`)), 30_000).unref();
+    app.stderr!.on("data", (d: Buffer) => (tail = (tail + d.toString()).slice(-4000)));
+    const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, ...(log ? { log } : {}) });
+    stops.push(async () => upstream.close());
+    // An end before the answer: its output's end comes before its exit, so the reason waits for the exit (and the last of
+    // its stderr) a moment, and is the jail's refusal when it was one (its probe held, and the start did not).
+    const closed = new Promise<number | null | NodeJS.Signals>((resolve) => app.once("close", (code, signal) => resolve(code ?? signal)));
+    const why = async (fallback: () => Error): Promise<Error> => {
+      const code = await Promise.race([closed, new Promise<undefined>((resolve) => void setTimeout(() => resolve(undefined), 2_000).unref())]);
+      const refused = typeof code === "number" ? jailRefusal(code, tail) : undefined;
+      return refused ? new Error(`the pane's jail refused to start codex app-server: ${refused}`) : fallback();
+    };
+    await new Promise<void>((resolve, reject) => {
+      upstream.ready.then(() => resolve(), (error: unknown) => void why(() => new Error(`${(error as Error).message}: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)).then(reject));
+      spawned.catch(reject);
+      void closed.then((code) => why(() => new Error(`codex app-server exited (${code}): ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)).then(reject));
+      setTimeout(() => reject(new Error(`codex app-server did not answer its initialize in 30 s: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)), 30_000).unref();
     });
-    app.stdout!.resume();
     const ended = new Promise<string>((resolve) => app.once("exit", (code, signal) => {
       if (!stopping) resolve(`app-server exited (${code ?? signal})`);
     }));
@@ -612,7 +646,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // The front: the TUI's methods that app-server is offered (each screened, every other refused), and a person's
     // `!command`, which it runs in the sandbox.
     const front = await startCodexFront({
-      upstream: port,
+      upstream,
+      token,
       bind,
       model: bareModel(opts.model.model),
       cwd: BOX_CWD,
@@ -631,7 +666,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const handed = await opts.hand.put({ cli: CODEX_CLI, port: front.port, token, ...(opts.live ? { host: opts.live.host } : {}) });
     if (!handed) throw new Error("the run's claim is no longer this runner's: no session was handed over");
     stops.push(() => opts.hand.drop());
-    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server on ${port})`);
+    log?.(`codex-attach: Codex session for run ${opts.runId} on port ${front.port} (app-server ${app.pid} on its stdio)`);
     return { stop: stopOnce, ended };
   } catch (error) {
     await stopAll();
