@@ -154,19 +154,30 @@ async function drawn(args: Record<string, unknown>, where: PdfWhere, scratch: st
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const MAX_IMAGE_BYTES = 16 << 20;
 
-/** A decision node's image by its ref, a path under the run's work directory (a page pdf_pages drew), read through the
- *  run's Workspace (the run's process still hands its folder's path). */
-export const imageLoader = (given: Workspace | string) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
+/** A decision node's image by its ref, a relative path found as pdf_pages finds a document, in the other order: the run's
+ *  work directory first (a page pdf_pages drew, a file under inputs/), read through the run's Workspace (the run's process
+ *  still hands its folder's path), then the server's documents directory (`documents`, --documents), read-only, links
+ *  resolved and never outside it (confined). Neither root is left by a `..` or a link. */
+export const imageLoader = (given: Workspace | string, documents?: string) => async (ref: string): Promise<{ bytes: Uint8Array; mime: string }> => {
   const work = workspaceAt(given);
   const mime = IMAGE_TYPES[extname(String(ref)).toLowerCase()];
   if (!mime) throw new Error(`the image ${ref} is not a PNG, JPEG, WebP or GIF file`);
-  const rel = typeof ref === "string" && !isAbsolute(ref) ? pdfWorkPath(ref) : undefined;
-  if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory`);
+  const named = typeof ref === "string" && !isAbsolute(ref);
+  const rel = named ? pdfWorkPath(ref) : undefined;
   // One byte past the cap tells a file over it from one at it.
-  const bytes = await work.read(rel, { length: MAX_IMAGE_BYTES + 1 }).catch((error: unknown) => {
-    if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") throw new Error(`the run's work directory has no file ${ref}`);
+  const bytes = rel === undefined ? undefined : await work.read(rel, { length: MAX_IMAGE_BYTES + 1 }).catch((error: unknown) => {
+    if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") return undefined;
     throw error;
   });
-  if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
-  return { bytes, mime };
+  if (bytes !== undefined) {
+    if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    return { bytes, mime };
+  }
+  const found = named && documents ? await confined(documents, ref) : undefined;
+  if (found !== undefined) {
+    if ((await stat(found)).size > MAX_IMAGE_BYTES) throw new Error(`the image ${ref} is over 16 MiB`);
+    return { bytes: new Uint8Array(await readFile(found)), mime };
+  }
+  if (rel === undefined) throw new Error(`the image ${ref} is not a path under the run's work directory${documents ? " or the documents directory" : ""}`);
+  throw new Error(`the run's work directory has no file ${ref}${documents ? ", nor has the documents directory" : ""}`);
 };

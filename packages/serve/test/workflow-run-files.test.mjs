@@ -3,7 +3,7 @@
 // file_ids is copied into its inputs/ at its claim, as an agentic run's is, and a later claim copies nothing again.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -20,6 +20,35 @@ function pdf(file, title) {
   execFileSync("sh", ["-c", `cat > '${ps}'`], { input: `%!PS\n/Helvetica findfont 20 scalefont setfont\n72 700 moveto (${title}) show\nshowpage\n72 700 moveto (Page two) show\nshowpage\n` });
   execFileSync("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", `-sOutputFile=${file}`, ps]);
 }
+
+/** A one-page PNG drawn with Ghostscript. */
+function png(file, title) {
+  const ps = `${file}.ps`;
+  execFileSync("sh", ["-c", `cat > '${ps}'`], { input: `%!PS\n/Helvetica findfont 20 scalefont setfont\n72 700 moveto (${title}) show\nshowpage\n` });
+  execFileSync("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=png16m", "-r20", `-sOutputFile=${file}`, ps]);
+}
+
+/** Each image judged as it is, by its name and the image itself: no pdf_pages between the documents and the decision. */
+const imageFlow = {
+  v: 2, name: "images",
+  schemas: {
+    In: { type: "object", required: ["documents"], properties: { documents: { type: "array", items: { type: "string" } } } },
+    Verdict: { type: "object", additionalProperties: false, required: ["valid"], properties: { valid: { type: "boolean", description: "Does page show a whole document?" } } },
+    Out: { type: "object", required: ["count"], properties: { count: { type: "integer" } } },
+  },
+  input: { schemaId: "In" },
+  output: { schemaId: "Out", path: "result" },
+  root: {
+    node: "chain",
+    steps: [
+      {
+        node: "map", label: "each", itemsPath: "documents", as: "verdicts", resultPath: "verdict", maxConcurrency: 1,
+        body: { node: "judge", label: "check", state: { name: "{item}", page: "page" }, images: { page: "{item}" }, out: "Verdict", as: "verdict" },
+      },
+      { node: "code", label: "result", code: "(s) => ({ result: { count: s.verdicts.length } })" },
+    ],
+  },
+};
 
 /** Each document's first page drawn, then judged by its text and that page's image, one document at a time. */
 const pagesFlow = {
@@ -161,4 +190,42 @@ test("a workflow run claimed again after a pause copies its attached file once, 
   assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
   await completes(server, id);
   assert.deepEqual(await inputsOf(), ["inputs/attached.pdf"], "one copy of the attached file across both claims");
+});
+
+test("an image in the documents folder passed straight to a decision loads from there, read-only, and the run completes", async (t) => {
+  const dir = await scratch(t);
+  const docs = join(dir, "docs");
+  await mkdir(join(docs, "scans"), { recursive: true });
+  png(join(docs, "scans", "scan.png"), "Scanned page");
+  const before = (await readdir(docs, { recursive: true })).sort();
+  fakeDecisions(t, dir);
+  const server = await serve(t, { documents: docs, fauxJev: FAUX_DECISIONS });
+  assert.equal((await server.api("POST", "/agents", flowAgent("images", imageFlow))).status, 201);
+  const id = (await server.api("POST", "/agents/images/runs", { input: { documents: ["scans/scan.png"] } })).body.run_id;
+  await completes(server, id);
+  const graph = (await server.api("GET", `/runs/${id}/graph`)).body;
+  assert.equal(graph.decisions.length, 1, "one decision");
+  assert.deepEqual(graph.decisions[0].images.map((image) => image.ref), ["scans/scan.png"], "its receipt names the image it saw");
+  assert.deepEqual((await readdir(docs, { recursive: true })).sort(), before, "the documents folder gains nothing");
+});
+
+test("a decision's image loads from the run's folder first, then the documents folder, and never from outside either", async (t) => {
+  const { imageLoader } = await import("../dist/pdf-pages.js");
+  const dir = await scratch(t);
+  const [work, docs] = [join(dir, "work"), join(dir, "docs")];
+  await mkdir(join(work, "pages"), { recursive: true });
+  await mkdir(docs);
+  png(join(dir, "outside.png"), "Outside");
+  png(join(docs, "inside.png"), "Inside");
+  await writeFile(join(work, "pages", "both.png"), "the run's own");
+  await writeFile(join(docs, "both.png"), "the documents' own");
+  await mkdir(join(docs, "pages"));
+  await writeFile(join(docs, "pages", "both.png"), "the documents' own");
+  await symlink(join(dir, "outside.png"), join(docs, "link.png"));
+  const load = imageLoader(work, docs);
+  assert.equal(Buffer.from((await load("inside.png")).bytes).subarray(1, 4).toString(), "PNG", "an image in the documents folder loads");
+  assert.equal(Buffer.from((await load("pages/both.png")).bytes).toString(), "the run's own", "the run's folder first");
+  await assert.rejects(load("../outside.png"), /not a path under the run's work directory or the documents directory/, "a .. never leaves either root");
+  await assert.rejects(load("link.png"), /has no file link\.png, nor has the documents directory/, "a link out of the documents folder is not followed out");
+  await assert.rejects(imageLoader(work)("inside.png"), /the run's work directory has no file inside\.png$/, "with no documents folder, only the run's folder");
 });

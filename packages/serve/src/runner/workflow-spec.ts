@@ -178,8 +178,8 @@ export interface WorkflowSpecDeps {
    *  the claim's own sealed keys (claim-secrets.ts + decisions.ts decisionProvidersIn) when `sealKey` is given, so a workflow
    *  decision runs on the run's stored provider key; a test gives a scripted resolver. */
   readonly decisionProvidersOf?: () => DecisionProviders | undefined | Promise<DecisionProviders | undefined>;
-  /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's work folder, when the workflow has a
-   *  decision node; a test gives its own. */
+  /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's work folder, then the documents folder,
+   *  when the workflow has a decision node; a test gives its own. */
   readonly loadImage?: LoadImage;
 }
 
@@ -407,7 +407,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       ? (await deps.decisionProvidersOf()) ?? undefined
       : (await decisionProvidersIn(claimedEnv)) ?? undefined;
     // A decision's images load from the run's work folder, unless a test gives its own loader.
-    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageLoader(claimed.workRoot) : undefined);
+    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageLoader(claimed.workRoot, claimed.documents) : undefined);
     let decisionCap: RunDecisions | undefined;
     // The run's paid tool calls on its one cap (TOOL_SESSION), wired at harnessReady: a call node's hold and its request.
     let paidTools: RunTools | undefined;
