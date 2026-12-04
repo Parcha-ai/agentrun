@@ -28,6 +28,7 @@ const { viewOverStore } = await import("../dist/store-view.js");
 const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
@@ -380,6 +381,15 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
   const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
+  const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
+  const envs = [];
+  const { logged, entries } = await paneRun(t, { launched: { plane }, hosted: { paneWeb: (env) => (envs.push(env), { web_search: async () => ({ ok: true, text: "" }), web_fetch: async () => ({ ok: true, text: "" }) }) } });
+  await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the session's MCP line mirrored: ${logged.join("\n")}`);
+  assert.equal(envs.length, 1);
+  assert.deepEqual(JSON.parse(envs[0][TOOL_PLANE_ENV]), plane, "the launch's plane is the web tools' env's");
 });
 
 test("a pane of an agent with a repository: cloned into the agent's workspace at the claim, every thread told so, and Codex given the agentrun MCP server with its tools", { timeout: 120_000 }, async (t) => {
