@@ -20,7 +20,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { createPaneLoop, mirrorThreads, paneModel, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+const { createPaneLoop, mirrorThreads, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
@@ -192,6 +192,43 @@ test("the shared sandbox: a drop for one sandbox (`only`) lets it go while it is
   assert.equal(await box.get(() => {}), second, "the new one serves on");
   await box.drop("test");
   assert.deepEqual(released, [1, 2]);
+});
+
+test("a push through the session's sandbox is work on its clock from before it picks where to read until it ends: the sandbox's idle time passing under a slow copy lets nothing go; once the push ends, it goes at its idle time", async () => {
+  const clock = activityClock();
+  const released = [];
+  let live;
+  const box = sharedBox(async () => {
+    live = "box 1";
+    return { client: {}, codex: "/c", release: async () => void (live = undefined, released.push(1)) };
+  }, 40, clock);
+  await box.get(() => {});
+  let copied;
+  const read = async (held) => (await new Promise((resolve) => (copied = resolve)), { workspace: held, where: "copy" });
+  const pushFrom = pushThroughBox(() => clock, () => live, () => undefined, read);
+  const pushing = pushFrom(async (from) => (await new Promise((resolve) => setTimeout(resolve, 150)), { from, releasedBeforeItEnded: [...released] }));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(released, [], "kept while the push copies the workspace through it, past its idle time");
+  copied();
+  assert.deepEqual(await pushing, { from: { workspace: "box 1", where: "copy" }, releasedBeforeItEnded: [] }, "read through the live sandbox, kept until the push ended");
+  assert.equal(clock.busy(), false, "the push's work ended with it");
+  await until(() => released.length === 1, "let go at its idle time once the push ended", 2_000);
+  await assert.rejects(pushThroughBox(() => clock, () => undefined, () => undefined, read)(async () => { throw new Error("no push"); }), /no push/);
+  assert.equal(clock.busy(), false, "a push that threw ended its work too");
+  await box.drop("test");
+});
+
+test("a push while the last sandbox is still being let go waits for that release before it picks where to read: the disk, once its mount is gone, never a push queued behind the mount", async () => {
+  const events = [];
+  let finish;
+  const going = new Promise((resolve) => (finish = () => (events.push("release ends"), resolve())));
+  const pushFrom = pushThroughBox(() => activityClock(), () => undefined, () => going, async () => assert.fail("no sandbox is live"));
+  const pushing = pushFrom(async (from) => (events.push(`push from ${from === undefined ? "the disk" : "a sandbox"}`), "pushed"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(events, [], "nothing is pushed while the release runs");
+  finish();
+  assert.equal(await pushing, "pushed");
+  assert.deepEqual(events, ["release ends", "push from the disk"]);
 });
 
 /** A WebSocket's stand-in for the bridge: frames in by emit, out into `sent`. */

@@ -70,9 +70,10 @@ type WebTool = (typeof WEB_TOOLS)[number];
 export interface PaneMcpOptions {
   /** The run's repository, its workspace and GitHub: what each push reads (agent-repo.ts PushOptions, its branch aside). */
   readonly repo?: Omit<PushOptions, "branch">;
-  /** Where a push reads the workspace, asked at each push: the session's live sandbox, whose mount holds the folder
-   *  (pane-loop.ts), so its git is read through it rather than over a disk its mount holds. Undefined, or absent: `repo`'s. */
-  readonly pushFrom?: () => Promise<Pick<PushOptions, "workspace" | "where"> | undefined>;
+  /** Each push runs inside it, told where to read the workspace: the session's live sandbox, whose mount holds the folder
+   *  (pane-loop.ts), so its git is read through it rather than over a disk its mount holds. It keeps that sandbox from
+   *  being let go until the push ends. Told undefined, or absent: `repo`'s. */
+  readonly pushFrom?: <T>(push: (from: Pick<PushOptions, "workspace" | "where"> | undefined) => Promise<T>) => Promise<T>;
   /** The web, reached by the server: a search (web_search's arguments) and one page read (web_fetch's), each answering
    *  the text the model reads and whether it was done. Absent: neither tool is offered. */
   readonly web?: { readonly [tool in WebTool]: (args: Record<string, unknown>, signal: AbortSignal) => Promise<{ ok: boolean; text: string }> };
@@ -161,8 +162,9 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       const given = (args ?? {}) as { branch?: unknown };
       return call("push_branch", given as Record<string, unknown>, ctx.mcpReq.signal, async () => {
         if (given.branch !== undefined && typeof given.branch !== "string") return { ok: false, refused: true, text: "Nothing was pushed: branch is a branch's name, a string." };
-        const from = await opts.pushFrom?.();
-        const answer = await pushBranch({ ...repo, ...from, signal: ctx.mcpReq.signal, ...(given.branch !== undefined ? { branch: given.branch } : {}) });
+        const branch = given.branch;
+        const push = (from?: Pick<PushOptions, "workspace" | "where">) => pushBranch({ ...repo, ...from, signal: ctx.mcpReq.signal, ...(branch !== undefined ? { branch } : {}) });
+        const answer = await (opts.pushFrom ? opts.pushFrom(push) : push());
         if (answer.ok) pushed = { branch: answer.branch, base: answer.base };
         return answer;
       }) as never;
