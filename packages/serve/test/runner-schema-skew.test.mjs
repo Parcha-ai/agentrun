@@ -346,16 +346,31 @@ test("the runner floor (0037) is breaking for runners and changes no table: this
   const all = migrationsIn();
   const floor = all.find((m) => m.version === 37);
   assert.deepEqual([floor?.name, floor?.breaking], ["runner_floor", true], "0037_runner_floor.sql, -- runners: breaking");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [36, 37], "0036 then 0037, in order");
+  assert.deepEqual(all.filter((m) => m.version === 36 || m.version === 37).map((m) => m.version), [36, 37], "0036 then 0037, in order");
   const statements = floor.sql.replace(/--.*$/gm, "").split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
   assert.deepEqual(statements, ["UPDATE store_meta SET schema_version = 37 WHERE singleton = 1"], "no statement but the version store_meta keeps, as every migration sets it");
-  const latest = Math.max(...all.map((m) => m.version));
-  assert.equal(latest, 37);
-  const state = { version: latest, runnerFloor: floorAt(latest) };
+  const state = { version: 37, runnerFloor: floorAt(37) };
   assert.equal(state.runnerFloor, 37);
   assert.equal(runnerOn(state, 36), "refused", "a runner of a build before the floor (every release through this one's predecessor)");
   assert.throws(() => refuseBelowFloor("agentrun", state, 36), (error) => error instanceof RunnerBelowFloor && error.floor === 37 && error.known === 36);
   assert.equal(runnerOn(state, 37), "opens", "this build's runner opens it");
+});
+
+// The panes' tables (0038, EXPERIMENTAL) are additive: no earlier build reads or writes them, so the floor stays at 37 and
+// a runner of the build before them keeps claiming. Their `cli` check admits the four CLIs a pane is built for in one
+// migration, so a later pane needs none of its own.
+test("the panes' migration (0038) is additive: the floor stays 37, a runner that knows 37 opens it, and its CLI check admits codex, pi, claude and agy", () => {
+  const all = migrationsIn();
+  const panes = all.find((m) => m.version === 38);
+  assert.deepEqual([panes?.name, panes?.breaking], ["agent_panes", false], "0038_agent_panes.sql, additive");
+  assert.equal(all.filter((m) => m.version === 37).length, 1, "one 0037, the runner floor");
+  assert.deepEqual(all.slice(-2).map((m) => m.version), [37, 38], "0037 then 0038, in order");
+  assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_attaches[\s\S]*CHECK \(cli IN \('codex', 'pi', 'claude', 'agy'\)\)/);
+  assert.match(panes.sql, /CREATE TABLE IF NOT EXISTS agent_panes/);
+  const state = { version: 38, runnerFloor: floorAt(38) };
+  assert.equal(state.runnerFloor, 37);
+  assert.equal(runnerOn(state, 37), "opens", "a runner of the build before the panes");
+  assert.equal(runnerOn(state, 38), "opens", "this build's runner");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

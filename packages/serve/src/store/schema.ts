@@ -364,14 +364,14 @@ export const LEARNING_ROWS: readonly string[] = [
 ];
 
 /** A pane's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
- *  run and CLI (`cli`: "codex"), where the session answers (`host`, a runner's live host, none for the server's own
+ *  run and CLI (`cli`: "codex"; the check admits every CLI a pane is built for, the API only the ones this build ships), where the session answers (`host`, a runner's live host, none for the server's own
  *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
  *  `epoch`. Gone with the run's end, a take or reclaim at a newer epoch, the session's stop, and the run. A table no
  *  earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build of this version made, as
  *  HAND_BACKS is; a runner that finds none hands over no session (the attach is refused, the run goes on). */
 export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
     run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
-    cli TEXT NOT NULL CHECK (cli IN ('codex')),
+    cli TEXT NOT NULL CHECK (cli IN ('codex', 'pi', 'claude', 'agy')),
     host TEXT,
     port INTEGER NOT NULL,
     sealed BLOB NOT NULL,
