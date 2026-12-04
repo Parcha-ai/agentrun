@@ -257,6 +257,10 @@ test("a pause that lands while a map's other decisions are in flight keeps their
     await sleep(100);
   }
   assert.equal((await api("POST", `/runs/${id}/pause`)).status, 200);
+  // The pause waits for the four decisions, held in flight: until they end the run reads working, in it and its graph.
+  await sleep(500);
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "working", "the run reads working while the pause waits");
+  assert.equal((await graphOf()).run.status, "working", "the graph reads working while the pause waits");
   await rm(hold);
   let graph;
   for (const end = Date.now() + 120_000; ; ) {
