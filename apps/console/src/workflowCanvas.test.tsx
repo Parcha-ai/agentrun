@@ -6,6 +6,7 @@ import { exampleInput } from "@/lib/runStart";
 import { WORKFLOW_STARTER } from "@/lib/workflowStarter";
 import { pick, picker } from "@/test/picker";
 import { WorkflowEditor } from "@/workflow-ui/components/WorkflowEditor";
+import { lintWorkflow } from "@/workflow-ui/lib/workflowDoc";
 import type { WorkflowCheck } from "@/workflow-ui/client";
 
 // Editing the workflow on its graph: every action on the canvas is one of the DSL's pure edits, and the text the editor
@@ -186,6 +187,28 @@ describe("the canvas: inserting from the palette", () => {
     expect(texts).toEqual([json(insert(doc, "/root", "steps", 2, placeholderNode(doc, "agent")).doc)]);
     expect(selectedPath()).toBe("/root/steps/2");
     expect(onSelectNode).toHaveBeenLastCalledWith("/root/steps/2");
+  });
+  it.each(["judge", "sift"])("gives a %s its first question, as Add a question does, in the same edit: one undo takes both away", async (kind) => {
+    const doc = chain("a");
+    const { texts, text } = await mount(json(doc));
+    await press(named("Insert after a"));
+    await press(buttonWith(kind));
+    expect(texts).toHaveLength(1);
+    const written = JSON.parse(text());
+    const id = `${kind[0]!.toUpperCase()}${kind.slice(1)}`;
+    expect(written.root.steps[1]).toMatchObject({ node: kind, label: kind, out: id });
+    expect(written.schemas).toEqual({ [id]: { type: "object", additionalProperties: false, required: ["question"], properties: { question: { type: "boolean" } } } });
+    // The console's own check finds nothing on the fresh node: its out names a schema that is there.
+    expect(lintWorkflow(written).filter((issue) => issue.path.startsWith("/root/steps/1"))).toEqual([]);
+    await press(named("Undo"));
+    expect(text()).toBe(json(doc));
+  });
+  it("leaves a pick as the DSL makes it: its one question is its instructions, not a schema", async () => {
+    const doc = chain("a");
+    const { texts } = await mount(json(doc));
+    await press(named("Insert after a"));
+    await press(buttonWith("pick"));
+    expect(texts).toEqual([json(insert(doc, "/root", "steps", 1, placeholderNode(doc, "pick")).doc)]);
   });
   it("lists the kinds the host's server runs, and holds back one the structure refuses there, saying why", async () => {
     const doc = chain("a", "b");
