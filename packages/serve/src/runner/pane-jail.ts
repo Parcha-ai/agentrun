@@ -110,7 +110,8 @@ const HOST_CANT = [/^gate: Landlock is not available here\b/, /^gate: a pane's n
 /** Whether the jail holds on this runner for `probe` (the CLI's own binary, asked its version, with its install to read
  *  and the PATH it starts with): the jail's tier from its own words; none, with why, where the host can't give a pane
  *  the jail (no jail installed, or one of HOST_CANT's refusals). Rejects for anything else (another refusal, a jail
- *  that can't be run, a crash, no tier said, no answer in PROBE_MS): the pane fails then, never runs without the jail. */
+ *  that can't be run, a crash, a probe that didn't exit 0, even after its tier was said, no tier said, no answer in
+ *  PROBE_MS): the pane fails then, never runs without the jail. */
 export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | "args" | "cwd" | "read"> & { readonly env?: PaneJailed["env"] }): Promise<PaneIsolation> {
   return new Promise((resolve, reject) => {
     const failed = (words: string) => reject(new Error(`the pane's jail (${jail}) failed its probe, so the pane doesn't run: ${words}`));
@@ -138,6 +139,8 @@ export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | 
       clearTimeout(timer);
       const refused = jailRefusal(code, said);
       if (refused) return HOST_CANT.some((fact) => fact.test(refused)) ? resolve({ tier: "none", why: refused }) : failed(refused);
+      // The jail says its tier at its gate, before the probe runs: a tier counts only from a probe that then ended well.
+      if (code !== 0 || signal !== null) return failed(`its probe ended with ${code !== null ? `exit ${code}` : signal}: ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}`);
       const tier = said.split("\n").filter((line) => line.startsWith("agentrun-jail:")).map((line) => /\btier (A\+B|A|B)\b/.exec(line)?.[1]).find(Boolean);
       if (tier) resolve({ tier: tier as "A" | "B" | "A+B" });
       else failed(`it named no tier (${code ?? signal}): ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}`);
