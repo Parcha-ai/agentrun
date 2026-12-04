@@ -476,6 +476,7 @@ test("codemode's description declares `computer` for the run's desktop, with onl
   const { requests } = await codemodeRun(t, [{ call: CODEMODE, args: { script } }, { say: "done" }], tools, () => "allow", undefined, { computer: run.computer });
   const described = (requests[0].tools ?? []).find((tool) => tool.name === CODEMODE)?.description ?? "";
   assert.match(described, /declare const computer: Computer;/, described);
+  assert.doesNotMatch(described, /no shell/, "a run whose scripts have a computer is never told it has no shell");
   assert.match(described, /files: /, "the card's files namespace is declared");
   assert.doesNotMatch(described, /shell: /, "no shell on an agent whose exec is off");
   const result = lastResult(requests);
