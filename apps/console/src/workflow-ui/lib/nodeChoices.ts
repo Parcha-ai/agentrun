@@ -1,7 +1,7 @@
 // The fields of a node whose value is one of a known set, or some of one, and that set: a node's out among its workflow's
-// schemas, a decision node's provider among the server's decision providers, a model node's tier with the model it runs
-// on here, the tools a model node names among those a node may name, the tool a call node calls among those call nodes
-// call. The schemas come from the document; the rest from what the host hands on of the server's capabilities, and a
+// schemas, a decision node's provider among the server's decision providers and its model among those that provider
+// lists, a model node's tier with the model it runs on here, the tools a model node names among those a node may name,
+// the tool a call node calls among those call nodes call. The schemas come from the document; the rest from what the host hands on of the server's capabilities, and a
 // field with no such set, or a host that hands on none, keeps its plain input.
 
 import { type EditResult, locate, schemaUsers, setField, setSchema, type WorkflowDocument } from "@dsl/edit";
@@ -19,8 +19,9 @@ export type NodeFormCapabilities = {
   workflows?: {
     /** The tools a workflow's model node may name. */
     node_tools?: readonly string[];
-    /** The providers a decision node's questions run on: whether each runs here, and why not. */
-    decisions?: { providers?: readonly { id: string; available: boolean; reason?: string; note?: string }[] };
+    /** The providers a decision node's questions run on: whether each runs here, and why not, and the models a node may
+     *  name on each here (`models`, absent where it does not run or none are known yet). */
+    decisions?: { providers?: readonly { id: string; available: boolean; reason?: string; note?: string; models?: readonly string[] }[] };
   };
 };
 
@@ -34,6 +35,12 @@ export type FieldChoices = { many: boolean; options: Choice[]; other?: string; n
 
 const TIERS = ["fast", "default", "strong"] as const;
 const isTier = (value: string): value is typeof TIERS[number] => (TIERS as readonly string[]).includes(value);
+
+/** The provider a decision node that names none runs on: serve's DEFAULT_DECISION_PROVIDER (packages/serve/src/decisions.ts). */
+const DEFAULT_DECISION_PROVIDER = "jev";
+/** The providers whose `models` are the only models they take, as GET /v2/capabilities' contract says of them: Parallel,
+ *  one a mode. Every other provider's list is suggestions, so a model off it may be typed. */
+const CLOSED_MODEL_LISTS: readonly string[] = ["parallel"];
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -99,6 +106,17 @@ export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeFie
   const calls = tools.filter((tool) => tool.calls && !tool.meta);
   if (field.name === "tool" && calls.length) {
     return { ...keep(value, calls.map((tool) => toolChoice(tool, tool.name === value)), "Not a tool this server's call nodes call."), other: "Another tool…" };
+  }
+  // A decision node's model among those its provider lists here, its provider being the default where it names none. A
+  // closed list keeps a model off it as the document names it; another's opens one off it under the choice to type one.
+  if (field.name === "model") {
+    const named = nodeAt(doc, path)?.provider;
+    const provider = typeof named === "string" ? named : DEFAULT_DECISION_PROVIDER;
+    const listed = capabilities?.workflows?.decisions?.providers?.find((offer) => offer.id === provider)?.models ?? [];
+    if (listed.length) {
+      const options = listed.map((model) => ({ value: model, label: model }));
+      return CLOSED_MODEL_LISTS.includes(provider) ? keep(value, options, `Not a model ${provider} takes.`) : { many: false, options, other: "Another model…" };
+    }
   }
   const providers = capabilities?.workflows?.decisions?.providers ?? [];
   if (field.name === "provider" && providers.length) {
