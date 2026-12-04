@@ -412,9 +412,10 @@ export async function cutAfter({ root = defaultRoot, sha, date, when }) {
   }
   const same = { skip: true, reason: `${carrying ? 'one commit' : 'no commit'} before ${commits.at(-1)} since the last release has a fragment to release: released together first, they are ${carrying ? "cutAlone's" : "cutHere's"} cut` };
   if (!carrying) return same;
-  const forget = async tags => { if (tags.length) await gitIn(root)(['tag', '-d', ...tags]); };
+  const forget = async tags => { tags = tags.filter(Boolean); if (tags.length) await gitIn(root)(['tag', '-d', ...tags]); };
   const alone = carrying === 1 ? await cutAlone({ root, sha, date, when }) : undefined;
-  if (alone && !alone.skip) await forget([...alone.before, alone.tag]);
+  // cutAlone tags the commits before `sha` even when `sha` has nothing to release (a skip with `before`): those go too.
+  if (alone) await forget([...(alone.before ?? []), alone.tag]);
   const first = await cutHere({ root, sha: earlier.at(-1), date, when });
   const cut = await cutHere({ root, sha: commits.at(-1), date, when });
   if (cut.skip || (alone && !alone.skip && alone.tree === cut.tree)) {
