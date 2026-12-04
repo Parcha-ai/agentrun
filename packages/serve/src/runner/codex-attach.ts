@@ -603,7 +603,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       return (typeof code === "number" ? jailRefusal(code, tail) : undefined) ?? fallback();
     };
     await new Promise<void>((resolve, reject) => {
-      upstream.ready.then(() => resolve(), (error: unknown) => void why(() => error as Error).then(reject));
+      upstream.ready.then(() => resolve(), (error: unknown) => void why(() => new Error(`${(error as Error).message}: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)).then(reject));
       spawned.catch(reject);
       void closed.then((code) => why(() => new Error(`codex app-server exited (${code}): ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)).then(reject));
       setTimeout(() => reject(new Error(`codex app-server did not answer its initialize in 30 s: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)), 30_000).unref();

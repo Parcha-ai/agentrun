@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { WebSocket } from "ws";
 import { ATTACH_CODEX_VERSION, RUNNER_FEATURES_OFF, sessionConfig } from "../dist/runner/codex-attach.js";
 import { PANE_METHODS, PANE_NOTIFICATIONS, configKeyAllowed, screen } from "../dist/runner/codex-front-methods.js";
-import { startCodexFront } from "../dist/runner/codex-front.js";
+import { closeReason, startCodexFront } from "../dist/runner/codex-front.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
 
 const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-surface.json", import.meta.url), "utf8"));
@@ -168,7 +168,7 @@ async function standIn(t) {
   await new Promise((resolve) => setImmediate(resolve));
   ready = true;
   t.after(() => upstream.close());
-  return { upstream, got, say, bytes: () => bytes, token: randomBytes(32).toString("base64url") };
+  return { upstream, got, say, output, bytes: () => bytes, token: randomBytes(32).toString("base64url") };
 }
 
 test("the front: a refused request never reaches app-server and the TUI is told why; an unknown notification and a binary frame are dropped; a TUI's reply to app-server's own request (an approval) goes through", { timeout: 30_000 }, async (t) => {
@@ -434,4 +434,23 @@ test("two TUIs on one pane: each request is answered to the TUI that asked, unde
   assert.ok(one.got.some((m) => m.method === "turn/started"), "the thread's own TUI gets its events");
   assert.ok(!two.got.some((m) => m.method === "turn/started"), "the other doesn't");
   assert.ok(two.got.some((m) => m.method === "thread/status/changed"), "a broadcast reaches both");
+});
+
+test("app-server's end closes a TUI with 1011 and the reason, cut to a close frame's 123 bytes at a character, whatever the reason's script", { timeout: 30_000 }, async (t) => {
+  assert.equal(closeReason("short"), "short");
+  for (const text of ["a".repeat(300), "é".repeat(200), "日本語".repeat(80), "😀".repeat(70), `x${"é".repeat(61)}`]) {
+    const cut = closeReason(text);
+    assert.ok(Buffer.byteLength(cut) <= 123 && Buffer.byteLength(cut) > 119, `${text.slice(0, 4)}: ${Buffer.byteLength(cut)} bytes`);
+    assert.ok(text.startsWith(cut) && !cut.includes("\uFFFD"), "a prefix, cut at a character");
+  }
+  const app = await standIn(t);
+  const front = await startCodexFront({ upstream: app.upstream, token: app.token, bind: "127.0.0.1", cwd: "/workspace", home: CTX.home, run: async () => assert.fail("no run") });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${app.token}` } });
+  await once(ws, "open");
+  app.output.destroy(new Error("é".repeat(200)));
+  const [code, reason] = await once(ws, "close");
+  assert.equal(code, 1011);
+  assert.match(reason.toString(), /^app-server ended: its output failed: é+$/);
+  assert.ok(reason.length <= 123);
 });

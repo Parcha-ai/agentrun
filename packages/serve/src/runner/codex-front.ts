@@ -125,6 +125,13 @@ const parse = (data: RawData): Record<string, unknown> | undefined => {
   }
 };
 
+/** A close frame's reason: at most 123 bytes of UTF-8 (RFC 6455; ws throws past it), cut at a character. */
+export const closeReason = (text: string): string => {
+  let out = text;
+  while (Buffer.byteLength(out) > 123) out = [...out].slice(0, -1).join("");
+  return out;
+};
+
 export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFront> {
   const { log } = opts;
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 256 << 20 });
@@ -168,7 +175,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       message: (message) => fromUpstream(message),
       ended: (reason) => {
         settle();
-        if (client.readyState === WebSocket.OPEN) client.close(1011, `app-server ended: ${reason}`.slice(0, 120));
+        if (client.readyState === WebSocket.OPEN) client.close(1011, closeReason(`app-server ended: ${reason}`));
         else client.terminate();
       },
     });
