@@ -1,14 +1,10 @@
 // The values of an environment's key-shaped variables, cut out of text this server keeps: the rule of the harness log's
 // cut, for what the importer writes (a transcript can hold a key a tool printed or was given). The import adds the keys
 // secretlint finds in what it reads (`secretsIn`): keys of a known format, whoever's they are.
-import { lintSource } from "@secretlint/core";
-// The recommended preset's rules, built into core since secretlint v14 (the preset's own package is deprecated).
-import { recommendedRules as recommended } from "@secretlint/core/builtin";
-import { secretLintProfiler } from "@secretlint/profiler";
-
-// No performance marks: the profiler would leave about 14 a call in the process's global buffer.
-secretLintProfiler.setEnabled(false);
-
+// secretlint itself is loaded apart (loadSecretlint), when a scan first needs it or when a process starts it early: a
+// run's own process starts it once its own imports are done (run-child.ts), so its ~80 modules are not part of that start.
+import type * as SecretlintCore from "@secretlint/core";
+import type * as SecretlintBuiltin from "@secretlint/core/builtin";
 import { keyShaped } from "./secret-name.js";
 import { secretValues } from "./api-token.js";
 import { MIN_SECRET, valueMatcher } from "./learn/secrets.js";
@@ -105,10 +101,44 @@ export function secretCut(envs: NodeJS.ProcessEnv | readonly NodeJS.ProcessEnv[]
  *  no load-time check of its own: the exact @secretlint/core pin and that test stand for it. A consumer that forces
  *  another core through npm overrides is outside both, and could load no rules and cut nothing. */
 const FILTER_COMMENTS = "@secretlint/secretlint-rule-filter-comments";
-const SECRETLINT = { rules: recommended.filter((rule) => rule.meta.id !== FILTER_COMMENTS).map((rule) => ({ id: rule.meta.id, rule })) };
-/** The ids of the rules the scan runs, in order. Only the ids are exported: the rules' own types come from a secretlint
+type Rule = (typeof SecretlintBuiltin.recommendedRules)[number];
+type Secretlint = { readonly lintSource: typeof SecretlintCore.lintSource; readonly config: { readonly rules: { id: string; rule: Rule }[] } };
+/** The load of secretlint in this process (loadSecretlint): kept once it loaded. A load that failed is dropped, so the
+ *  next scan tries again (a failure can pass, such as too many open files under load). */
+let secretlint: Promise<Secretlint> | undefined;
+
+/** secretlint's scan, with the recommended rules but the comment filter, and its profiler off before any scan runs, loaded
+ *  once a process. A load that fails (a module missing, a rule set that would not build) rejects here, for each scan
+ *  that waited for it: a scan never reads a failed load as "no secrets" (lintFinds throws, and a checkpoint that asked
+ *  refuses). The next scan loads it again. */
+export function loadSecretlint(): Promise<Secretlint> {
+  return (secretlint ??= (async () => {
+    const [{ lintSource }, { recommendedRules }, { secretLintProfiler }] = await Promise.all([
+      import("@secretlint/core"),
+      // The recommended preset's rules, built into core since secretlint v14 (the preset's own package is deprecated).
+      import("@secretlint/core/builtin"),
+      import("@secretlint/profiler"),
+    ]);
+    // No performance marks: the profiler would leave about 14 a call in the process's global buffer.
+    secretLintProfiler.setEnabled(false);
+    return { lintSource, config: { rules: recommendedRules.filter((rule) => rule.meta.id !== FILTER_COMMENTS).map((rule) => ({ id: rule.meta.id, rule })) } };
+  })().catch((error: unknown) => {
+    secretlint = undefined;
+    throw error;
+  }));
+}
+
+/** Starts loadSecretlint and does not wait for it: for a process that scans later (a run's own, as its start ends). If
+ *  that load fails, the first scan loads again, and throws if that fails too. */
+export function startSecretlint(): void {
+  loadSecretlint().catch(() => undefined);
+}
+
+/** The ids of the rules the scan runs, in order. Only the ids are given: the rules' own types come from a secretlint
  *  types package that serve doesn't depend on. */
-export const SECRETLINT_RULE_IDS: readonly string[] = SECRETLINT.rules.map((rule) => rule.id);
+export async function secretlintRuleIds(): Promise<readonly string[]> {
+  return (await loadSecretlint()).config.rules.map((rule) => rule.id);
+}
 /** How many passes `secretsIn` has made in this process: for a test that a path makes none. */
 export const secretlintCalls = { count: 0 };
 
@@ -123,8 +153,9 @@ export async function secretsIn(content: string): Promise<string[]> {
  *  label-anchored message apart from a format's). */
 export async function lintFinds(content: string): Promise<LintFind[]> {
   if (!content) return [];
+  const { lintSource, config } = await loadSecretlint();
   secretlintCalls.count += 1;
-  const { messages } = await lintSource({ source: { content, filePath: "/import.txt", ext: ".txt", contentType: "text" }, options: { config: SECRETLINT, maskSecrets: false } });
+  const { messages } = await lintSource({ source: { content, filePath: "/import.txt", ext: ".txt", contentType: "text" }, options: { config, maskSecrets: false } });
   const decoded = (value: string): string | undefined => {
     try {
       const out = JSON.parse(`"${value}"`) as unknown;

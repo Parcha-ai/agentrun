@@ -1425,7 +1425,7 @@ do, whatever `bash`'s, `read`'s or `write`'s setting. Where `write` is granted, 
 even with no URL or path: an app reads its config from the user's home (computerd's `HOME`, which `write` reaches), so
 the agent can write the config of an app it then opens. To deny all of that, don't grant input ops or apps on that
 desktop; to deny only the input ops' reach, use an image with neither a terminal nor a file manager. A script's call of a computer tool answers the
-tool's value. Codex's code mode takes no binding of ours, so a Codex run is offered
+tool's value. Codex's code mode takes no binding of ours, so a Codex run on a model Codex runs its own code mode for is offered
 `computer_op` beside the computer's tools and its scripts call them as nested calls, each answering the tool's value as
 JSON. A run whose `codemode` is set to deny lists them the same way, so its computer stays in reach. `computerMcp` (`src/workspace/computer-mcp.ts`) serves the same tools to an MCP
 client, each answer with its value as `structuredContent`.
@@ -2603,10 +2603,13 @@ A run lists every tool to the model in full until its catalog tools (an MCP serv
 (`DEFER_CATALOG_OVER`, `defersCatalog` in the kernel). Then they are deferred: not listed, found with `tools_search` and
 run with `tools_call` (built-ins and pi's own tools are always listed). Under 20, there is no search or call: they
 would find tools the model already has, at about 640 tokens on every request. Claude Code defers MCP tools itself (its
-ToolSearch), so it is offered neither of the two; Codex has them and keeps its own code mode. The server makes one
+ToolSearch), so it is offered neither of the two; Codex has them. The server makes one
 decision for every harness (`SessionSpec.deferCatalog`: past 20, with both `tools_search` and `tools_call` allowed), and
 Claude Code's adapter turns its ToolSearch on exactly then (`ENABLE_TOOL_SEARCH`, `claudeToolSearch`). `codemode` is
-offered on every run (not Codex). Each of the three has a tool-settings key of its own, allow by default: set to `deny`,
+offered on every run but a Codex run on a model Codex runs its own code mode for: one its pinned catalog marks
+code-mode only (gpt-6-luna, gpt-6.1-sol, ...), whose model calls every tool from a script of Codex's own. A Codex run on
+any other model (gpt-6.1-terra, gpt-6.2-sol, a route's model) has no code mode of Codex's, and gets `codemode` as every
+other harness does (the adapter's `ownCodemode`). Each of the three has a tool-settings key of its own, allow by default: set to `deny`,
 it is not offered at all, and a call to it is refused. A deny of `tools_search` or `tools_call` therefore lists every
 tool in full, on Claude Code too, where its ToolSearch is off. Settings → Tools lists the three (in
 `capabilities.tools` with `meta: true`), each allow or deny; no agent grants them, so the agent editor does not offer
@@ -3140,7 +3143,8 @@ cap allows." What one such call costs is known only after it has run, and monid'
 which such a call can pass. Which endpoints an agent may call is the control: grant them by name or by provider, and
 set each to deny or ask in tool settings. Web search and fetch are built in (`web_search`, `web_fetch`): a monid endpoint
 that searches the web or reads its pages is in one table (every endpoint of Exa, keenable, Parallel and SerpAPI, and
-dataforseo's `serp/google-organic` and `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`).
+dataforseo's `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`). dataforseo's
+`serp/google-organic` is not in it: it gives Google's ranking for a location, which `web_search` does not return.
 Granted beside the built-in tool that does its work, it saves with a warning (`reason` `built_in_web`): "monid:exa/answer
 searches the web; web_search is built in, so the agent doesn't need it." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
 harness, named on the wire with `__` for `:` and `/` (`monid__apollo__people__match`), asked about by default, and set by
