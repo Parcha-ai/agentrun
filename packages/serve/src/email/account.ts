@@ -13,6 +13,7 @@ import { getSealedKey, putSealedKey, removeSealedKey } from "../server-keys.js";
 import type { SealedKeys } from "../store/index.js";
 import { isObject, unknownFields } from "../validate.js";
 import { EMAIL_ADDRESS, PASSWORD_MAX } from "./names.js";
+import { BODY_FIELDS } from "../body-fields.js";
 
 /** The one account name accepted now. */
 export const DEFAULT_ACCOUNT = "default";
@@ -67,7 +68,7 @@ function endpointOf(value: unknown, field: string, issues: InputIssue[]): Endpoi
 /** A PUT or a test's body, checked: the account and its password, or 422 naming each field. `saved`: the account kept
  *  now, whose password a test body may leave out. */
 export function accountOf(body: Record<string, unknown>, saved?: OpenedAccount): OpenedAccount {
-  const issues = unknownFields(body, ["preset", "address", "user", "password", "imap", "smtp"]);
+  const issues = unknownFields(body, BODY_FIELDS.saveEmailAccount);
   const preset = body.preset === undefined ? "other" : body.preset;
   if (preset === "outlook") throw invalid([{ field: "preset", reason: "not_an_option", message: OUTLOOK_REFUSAL, fix: "Use another account (gmail, fastmail, icloud, or other with its own servers)." }]);
   if (typeof preset !== "string" || !Object.hasOwn(PRESETS, preset)) issues.push({ field: "preset", reason: "not_an_option", message: `preset is one of ${PRESET_NAMES.join(", ")}` });

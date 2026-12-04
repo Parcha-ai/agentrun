@@ -182,10 +182,9 @@ async function bashRun(t) {
 /** The new steps of a first tool call on a synced sandbox, in the order their lines are said (each as its step ends),
  *  among the computer's steps they sit between: the gate's parts and the whole, pi's checkpoint and the flush; inside the
  *  call, the hop to the runner, the folder's listing, the image, the folder pushed in, the provider's read of the
- *  machine under the attach, the attach and the scratch folder; then the beforeResult point and the result. Not here:
- *  loop.tool.calls, the call's COMPUTER_CALLS commit, which a Mode 2 run never writes (its folder is attached through the
- *  runner's Workspace, whose calls come back to the run's process outside the tool call's recording scope, so none is
- *  recorded): run-step-marks.test.mjs says it, on a Mode 1 run that records them. */
+ *  machine under the attach, the attach and the scratch folder; then the call's COMPUTER_CALLS commit (a Mode 2 run's
+ *  computer calls come back from the runner's Workspace into the run's process as the tool call's, so they are recorded
+ *  on its row), the beforeResult point and the result. */
 const FIRST_CALL = [
   "loop.gate.intent",
   "loop.gate.wrap_up",
@@ -200,6 +199,7 @@ const FIRST_CALL = [
   "computer.provider_attach",
   "computer.attach",
   "computer.scratch",
+  "loop.tool.calls",
   "loop.tool.before_result",
   "loop.tool.result",
 ];
@@ -213,7 +213,7 @@ test("a Mode 2 run on a synced sandbox in a process of its own: its first bash c
   const marks = stepMarksOf(steps.join("\n"));
   assert.equal(marks.length, steps.length, `every step line parses:\n${steps.join("\n")}`);
   assert.ok(marks.every((mark) => mark.run === RUN), `each line its run's:\n${steps.join("\n")}`);
-  const said = marks.map((mark) => mark.step).filter((step) => FIRST_CALL.includes(step) || step === "loop.tool.calls");
+  const said = marks.map((mark) => mark.step).filter((step) => FIRST_CALL.includes(step));
   assert.deepEqual(said, FIRST_CALL, `each step once, in order:\n${steps.join("\n")}`);
   const one = (step) => marks.find((mark) => mark.step === step);
   // The folder's listing on the disk: every page its recursive listing read, and the entries it found.

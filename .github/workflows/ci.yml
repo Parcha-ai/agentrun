@@ -457,6 +457,12 @@ jobs:
         env:
           AGENTRUN_PYTHON_REQUIRE_SERVER: '1'
         run: python -m unittest discover -s python/tests -v
+      - name: The release's hash-pinned Python requirements are this tree's, and each installs whole on the release's Python
+        if: matrix.python == '3.13'
+        run: |
+          node scripts/python-release-lock.mjs --check
+          python -m pip install --dry-run --ignore-installed --disable-pip-version-check --require-hashes -r scripts/python-release/build-requirements.txt
+          python -m pip install --dry-run --ignore-installed --disable-pip-version-check --require-hashes --only-binary :all: -r scripts/python-release/connector-smoke-requirements.txt
 
   import-wasm:
     # @parcha/agentrun-import's scanner travels as a WebAssembly module in base64, src/scan-wasm.ts. Rebuilt here from

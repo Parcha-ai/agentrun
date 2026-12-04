@@ -4,8 +4,8 @@
 // request goes to faux monid.
 import fakeMonid, { KEY } from "./faux-monid.mjs";
 
-/** exa's endpoints as this fake lists them: three that search the web or read its pages, and its research agent, which
- *  is not on the list. */
+/** exa's endpoints as this fake lists them: two searches, the page read (exa/contents) and its research agent
+ *  (agent/runs), which no row of MONID_WEB names: the exa provider row covers it, as every exa endpoint. */
 export const EXA = ["/search", "/answer", "/contents", "/agent/runs"];
 const PRICE = { type: "PER_CALL", amount: { value: 0.005, currency: "USD" } };
 

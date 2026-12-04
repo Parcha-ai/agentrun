@@ -80,6 +80,9 @@ export const markOf = (s: string | undefined): string | undefined =>
 
 const seg = (k: string) => k.replace(/~/g, "~0").replace(/\//g, "~1");
 export const isFinal = (status: string) => ["completed", "failed", "cancelled", "stopped", "escalated"].includes(status);
+/** A run that stands still with work begun: paused, or parked at its cap waiting for more budget (input_required, which
+ *  the server serves with `paused` false). Its begun nodes and items show the server's "working" with nothing in flight. */
+export const isHeld = (run: RunGraph["run"]) => run.paused || run.status === "paused" || run.status === "input_required";
 
 /** Every node's meta, from the graph node when it carries it, else from the workflow. */
 export function metaOf(workflow: unknown, graph: WorkflowGraph): Record<string, NodeMeta> {
@@ -203,9 +206,9 @@ export function runMarks(g: RunGraph, selected: Selection): GraphMarks {
     }
     for (const d of g.decisions) if (d.node && d.item === selected.item && d.node.startsWith(`${selected.path}/body`)) { const v = verdictOf(d); if (v) verdict[d.node] = v; }
   }
-  // A paused run's working nodes and items are held: nothing new starts until it resumes. Last, so a selected item's
-  // own states are held too.
-  if (g.run.paused) {
+  // A paused or cap-parked run's working nodes and items are held: nothing new starts until it resumes. Last, so a
+  // selected item's own states are held too.
+  if (isHeld(g.run)) {
     for (const [p, s] of Object.entries(status)) if (s === "working") status[p] = "held";
     for (const list of Object.values(items)) for (const it of list) if (it.status === "working") it.status = "held";
   }
