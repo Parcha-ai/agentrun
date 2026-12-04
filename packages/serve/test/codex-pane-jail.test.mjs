@@ -109,9 +109,18 @@ test("the pane runs without the jail only for what the host can't give; any othe
     ["a jail that can't be run", (() => { const f = jail("not-executable", "exit 0"); chmodSync(f, 0o644); return f; })()],
     ["a crash", jail("crash", "kill -SEGV $$")],
     ["no tier said", jail("silent", "exit 0")],
+    // Its tier is said at its gate, before the probe runs: a probe that fails after it is no answer.
+    ["a tier said, then a failed probe", jail("said-failed", `echo "agentrun-jail: gate: tier B: then failed" >&2; exit 1`)],
+    ["a tier said, then a crash", jail("said-crash", `echo "agentrun-jail: gate: tier B: then a crash" >&2; kill -SEGV $$`)],
   ]) {
     await assert.rejects(paneIsolation(file, probe), /pane's jail/, what);
   }
+  // The stand-in jail (its tier said at its gate) holding, and the CLI asked its version failing inside it.
+  const failing = join(root, "failing-cli");
+  writeFileSync(failing, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const standIn = join(root, "stand-in");
+  writeFileSync(standIn, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"\n`, { mode: 0o755 });
+  await assert.rejects(paneIsolation(standIn, { ...probe, program: failing }), /pane's jail.*exit 1/, "a probe that fails under the jail");
 });
 
 test("with no jail (pane_isolation: none) the CLI's environment is still the driver's names alone, never a runner variable", { timeout: 30_000 }, async (t) => {

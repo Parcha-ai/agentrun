@@ -845,8 +845,9 @@ test("a computer the listing shows late, within listedMs, is left alone: no note
 
 // The check must never hold a process open past the computer it checks: a script that creates and releases, or whose
 // create's signal ends, exits at once, though the vendor's listing never shows the computer and listedMs is a minute.
-// The check's pauses grow to pollMs (1 s here), so a pause it was not stopped in is a timer still there.
-test("create's background listing check stops when its computer is released or create's signal aborts: no timer is left, and the process exits", () => {
+// The check's pauses grow to pollMs (1 s here), so a pause it was not stopped in, and that held the process, is a timer
+// still there. Create's signal does not stop the check (hosted-create-beside.test.mjs): its pauses hold nothing open.
+test("create's background listing check stops when its computer is released, and runs on past create's signal holding no timer: the process exits", () => {
 	const script = `
 		import { HostedProvider } from ${JSON.stringify(new URL("../dist/hosted/provider.js", import.meta.url).href)};
 		import { fakeHost } from ${JSON.stringify(new URL("./fake-host.mjs", import.meta.url).href)};

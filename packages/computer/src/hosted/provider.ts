@@ -7,7 +7,7 @@
 // for the listing, list and attach, the network (fixed at create), the deadline and extend, delete-then-wait-gone, the
 // sweep of a create whose answer never came, and the words of every refusal.
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { type BigIntStats, closeSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -99,22 +99,60 @@ import {
 import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
 /**
- * The daemon binary read once per file as it is now (its device, inode, size and mtime), with its sha256: every create
- * and bake of the process reads it, and a binary rebuilt in place is another file to stat, so it is read again.
+ * The daemon binary read once per file as it is now, with its sha256: every create and bake of the process reads it.
+ * The file is known by its device, inode, size, mtime and ctime: a writer may put the size and mtime back (npm's fixed
+ * mtime, rsync -t, cp -p, a reused inode), but no writer sets the ctime, and every write moves it.
  */
-const DAEMONS = new Map<string, { stat: string; daemon: Buffer; sha256: string }>();
+const DAEMONS = new Map<string, { key: string; daemon: Buffer; sha256: string }>();
 
-/** The daemon at path, from DAEMONS where its stat is unchanged; throws where there is no file to read. */
+/**
+ * How old a file's ctime is before a read of it is kept: a write in the same tick of the filesystem's clock as the
+ * read leaves every number the same, so a file written that recently is read again by the next create.
+ */
+const DAEMON_SETTLED_NS = 3_000_000_000n;
+
+const daemonKey = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) => `${dev} ${ino} ${size} ${mtimeNs} ${ctimeNs}`;
+
+/**
+ * The daemon at path, from DAEMONS where the file is the one read; else read through one descriptor, statted before and
+ * after its bytes, and kept only where both stats agree and its ctime is DAEMON_SETTLED_NS old. Throws where there is
+ * no file to read.
+ */
 function daemonAt(path: string): { daemon: Buffer; sha256: string } {
-	const { dev, ino, size, mtimeMs } = statSync(path);
-	const stat = `${dev} ${ino} ${size} ${mtimeMs}`;
 	const known = DAEMONS.get(path);
-	if (known?.stat === stat) return known;
-	const daemon = readFileSync(path);
-	const read = { stat, daemon, sha256: createHash("sha256").update(daemon).digest("hex") };
-	DAEMONS.set(path, read);
-	return read;
+	if (known !== undefined && known.key === daemonKey(statSync(path, { bigint: true }))) return known;
+	const fd = openSync(path, "r");
+	try {
+		const before = fstatSync(fd, { bigint: true });
+		const daemon = readFileSync(fd);
+		const after = fstatSync(fd, { bigint: true });
+		const key = daemonKey(after);
+		const read = { key, daemon, sha256: createHash("sha256").update(daemon).digest("hex") };
+		if (key === daemonKey(before) && BigInt(Date.now()) * 1_000_000n - after.ctimeNs >= DAEMON_SETTLED_NS) DAEMONS.set(path, read);
+		else DAEMONS.delete(path);
+		return read;
+	} finally {
+		closeSync(fd);
+	}
 }
+
+/**
+ * A pause that ends early when signal aborts, never rejects, and holds no process open (its timer unref'd): between
+ * its polls, the listing's check after create answers (#untilListed), which no caller's signal stops, keeps no script
+ * running. A listing call in flight still does until it returns, within listMs; no new one starts after listedMs.
+ */
+const idle = (ms: number, signal: AbortSignal) =>
+	new Promise<void>((done) => {
+		const timer = setTimeout(finish, ms);
+		timer.unref();
+		function finish() {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", finish);
+			done();
+		}
+		if (signal.aborted) finish();
+		else signal.addEventListener("abort", finish, { once: true });
+	});
 
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
 const SEED_MARGIN_MS = 20_000;
@@ -477,8 +515,8 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	readonly #built: { script: string; sha256: string } | undefined;
 	/**
-	 * Each create's start of its last convergence, on a host whose names are unique (#createOnce), by machine id: called
-	 * once the bridge's hello is sent, so the listing runs beside the reads from inside.
+	 * Each create's start of its last convergence, where the reads run beside the start (#createBeside), by machine id:
+	 * called once the bridge's hello is sent, so the listing runs beside the reads from inside.
 	 */
 	readonly #bridged = new Map<string, () => void>();
 
@@ -888,7 +926,7 @@ export class HostedProvider implements ComputerProvider {
 		const launched = await this.#launch(spec, name, signal, mark);
 		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched, mark) : launched;
 		const { ref, made } = launched.value;
-		if (unique) return this.#createUnique(spec, name, ref, made, signal, mark);
+		if (this.#beside(spec)) return this.#createBeside(spec, name, ref, made, signal, mark);
 		// From here the machine exists: every step takes the caller's signal, and a failure or an abort deletes it.
 		// Another provider instance's create of this request may have made one too (#converge): the oldest is kept. This
 		// first look may narrow by this spec's run and epoch (nameAsk: Render's one page by the whole name, not every page of
@@ -921,29 +959,73 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
-		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+		return this.#answer(spec, ref, made, prepared.value, given, wire);
 	}
 
 	/**
-	 * #createOnce from the vendor's answer on a host whose names are unique: no second machine of the request can be made
-	 * there, so the convergence reads (#converge, as on any host) run beside the start instead of before and after it.
-	 * The first from the vendor's answer, the last from the bridge's hello sent (#bridged; else once the start ends);
-	 * create answers once both have. Where either keeps another, older machine of the request, this one is deleted and
-	 * that one answered (#again), whatever the start came to.
+	 * Whether a create of spec reads the request's name beside its start (#createBeside) rather than before and after it:
+	 * on a host whose names are unique; and on any other that is not dialed (a dial machine's token and socket go by the
+	 * name, #converge) and does not look a name up whole (facts.labels.named: the first read narrows by the run and epoch,
+	 * nameAsk, and so does the listing's check after the answer), for a computer with no Archil mount (its folder is
+	 * mounted before init, never beside a delete of its machine).
 	 */
-	async #createUnique(spec: ComputerSpec, name: string, ref: ComputerRef, made: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+	#beside(spec: ComputerSpec): boolean {
+		if (this.host.facts.uniqueNames === true) return true;
+		return !this.#dialing && this.host.facts.labels?.named !== true && spec.mount?.kind !== "archil";
+	}
+
+	/**
+	 * #createOnce from the vendor's answer where the convergence reads (#converge, as on any host) run beside the start
+	 * instead of before and after it (#beside). The first from the vendor's answer, the last from the bridge's hello sent
+	 * (#bridged; else once the start ends); create answers once both have. Where either keeps another, older machine of
+	 * the request, the start is cut short, this one is deleted (once: by the read where it read this one, else here) and
+	 * that one answered (#again), whatever the start came to. A start that failed where neither kept another reads the name once more, as
+	 * the serial path does (#createOnce), on a host whose names are not unique: an older instance's delete of this machine
+	 * may have failed the start after the last read began.
+	 *
+	 * Against the serial path, each read is at the same moment or earlier, but for one: a machine of another instance
+	 * first listed between the bridge's hello and the end of the reads from inside is settled by the listing's check from
+	 * the answer on (#checkListed), not before it, so the newer may be answered and then deleted (#lost). The two
+	 * machines run together less than one listing longer than on the serial path.
+	 */
+	async #createBeside(spec: ComputerSpec, name: string, ref: ComputerRef, made: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+		const unique = this.host.facts.uniqueNames === true;
 		const began = performance.now();
-		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec)).then((read) => (marked(mark, "converge", began), read));
+		// The start's own signal: the caller's, and cut once a read keeps another machine.
+		const cut = new AbortController();
+		const within = signal === undefined ? cut.signal : AbortSignal.any([signal, cut.signal]);
+		const another = (read: Result<Machine | undefined>): read is { ok: true; value: Machine } => read.ok && read.value !== undefined && read.value.id !== ref.id;
+		// A read's kept machine that a read since deleted (a later read listed an older one) is no longer the request's.
+		const keeps = (read: Result<Machine | undefined>): read is { ok: true; value: Machine } => another(read) && !deleted.has(read.value.id);
+		// Of the machines the reads kept and no read deleted, the oldest, as #converge picks: a listing may leave out a
+		// machine an earlier read kept, so no one read's verdict decides alone.
+		const oldestKept = (...reads: Result<Machine | undefined>[]): Machine | undefined => {
+			const kept = reads.filter(keeps).map((read) => read.value);
+			return kept.sort(oldestFirst(kept))[0];
+		};
+		const cutOn = (read: Result<Machine | undefined>) => {
+			if (another(read)) cut.abort();
+			return read;
+		};
+		// The machines the reads deleted: this one, where a read listed it (or read it by get) beside the older.
+		const deleted = new Set<string>();
+		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec), deleted).then((read) => (marked(mark, "converge", began), cutOn(read)));
 		let last: Promise<Result<Machine | undefined>> | undefined;
 		const startLast = (): Promise<Result<Machine | undefined>> => {
 			const at = performance.now();
-			last ??= this.#converge(name, ref.id, signal).then((read) => (marked(mark, "converge.last", at), read));
+			last ??= this.#converge(name, ref.id, signal, undefined, deleted).then((read) => (marked(mark, "converge.last", at), cutOn(read)));
 			return last;
+		};
+		// Another instance's machine of this request, older, is answered: this one goes, by its own delete where no read
+		// deleted it.
+		const yieldTo = async (older: Machine): Promise<Result<CreatedComputer>> => {
+			if (!deleted.has(ref.id)) await this.#kill(ref.id);
+			return this.#again(spec, name, older, signal);
 		};
 		this.#bridged.set(ref.id, () => void startLast());
 		let prepared: Result<string[]>;
 		try {
-			prepared = await this.#prepare(spec, ref, made, signal, mark);
+			prepared = await this.#prepare(spec, ref, made, within, mark);
 		} finally {
 			this.#bridged.delete(ref.id);
 		}
@@ -953,24 +1035,27 @@ export class HostedProvider implements ComputerProvider {
 		const wire = this.#wires.get(ref.id);
 		this.#wires.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
-		// Another instance's machine of this request, older: this one goes (the convergence may have deleted it already).
-		for (const read of [looked, settled]) {
-			if (read.ok && read.value !== undefined && read.value.id !== ref.id) {
-				await this.#kill(ref.id);
-				return this.#again(spec, name, read.value, signal);
+		// The oldest machine either read kept is answered; a kept machine a read deleted is passed over. Where no read's kept
+		// machine is left, the start was cut, and a failed start reads the name once more, as below, by the same rule.
+		const older = oldestKept(looked, settled);
+		if (older !== undefined) return yieldTo(older);
+		if (!prepared.ok) {
+			if (!unique) {
+				const kept = oldestKept(await this.#converge(name, ref.id, signal, undefined, deleted));
+				if (kept !== undefined) return yieldTo(kept);
 			}
+			return this.#abandon(ref, prepared.error, signal);
 		}
-		if (!prepared.ok) return this.#abandon(ref, prepared.error, signal);
 		if (!settled.ok) return this.#abandon(ref, settled.error, signal, true);
-		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+		return this.#answer(spec, ref, made, prepared.value, given, wire);
 	}
 
 	/**
 	 * A create's answer once its machine passed and no other of its request is kept: the listing's check started, the
 	 * tripwire read once its probe ends, and the image baked for the creates after it.
 	 */
-	#answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined, signal?: AbortSignal): Result<CreatedComputer> {
-		this.#checkListed(ref, made.labels, signal, nameAsk(this.host, spec));
+	#answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined): Result<CreatedComputer> {
+		this.#checkListed(ref, made.labels, nameAsk(this.host, spec));
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
 		// Once this computer answers, never in its way: the image baked for the creates after it.
 		// Nothing of the bake's is create's failure, which has answered: a throw ends the bake there.
@@ -1024,9 +1109,10 @@ export class HostedProvider implements ComputerProvider {
 	 * kept and the other answered exists. `also` narrows the first look after the vendor's answer alone (#createOnce).
 	 * Across processes this settles the vendor's machines alone. A dial machine's token and hub socket go by the name,
 	 * not the machine, so a delete here revokes the name's token and drops the name's socket in this process's hub, and
-	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn).
+	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn). `deleted` is
+	 * given each machine it deleted and read back gone.
 	 */
-	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine | undefined>> {
+	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>, deleted?: Set<string>): Promise<Result<Machine | undefined>> {
 		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal, also);
 		if (!listed.ok) return listed;
 		const holders = listed.value.filter((machine) => ours(machine.labels, name) && alive(machine.state));
@@ -1040,6 +1126,7 @@ export class HostedProvider implements ComputerProvider {
 			const { letGo, gone } = await this.#remove({ id: other.id, name }, other, signal);
 			if (!letGo.ok) this.#onNote?.({ computer: name, note: `${other.id}, a second machine of one request, was deleted, and ${letGo.error.message}` });
 			if (!gone.ok) return this.#fail(gone.error.code, `${holders.length} machines carry the name ${name}: ${kept?.id}, the oldest, is kept, and ${other.id} could not be deleted (${gone.error.message})`);
+			deleted?.add(other.id);
 		}
 		return ok(kept);
 	}
@@ -2172,7 +2259,8 @@ export class HostedProvider implements ComputerProvider {
 	 * (and on every poll between): a listing that showed it once and then not starts over. The polls are 150 ms apart at
 	 * first, the pause doubling up to pollMs, so a vendor slow to list costs a few calls. One not settled by listedMs is
 	 * read by its id (#unlisted). The check stops, with nothing said, once release or a failed tripwire lets the computer
-	 * go (#unkeep), or create's signal aborts.
+	 * go (#unkeep). Create's signal never stops it: a caller that aborts as create answers must not end the one read that
+	 * settles a racing instance's machine listed after the last convergence. Its pauses hold no process open.
 	 *
 	 * create no longer waits for the listing, so two instances' creates of one request can each answer its own machine
 	 * before the listing shows either. The check holds convergence's rule in their place: a poll that lists another machine
@@ -2180,12 +2268,11 @@ export class HostedProvider implements ComputerProvider {
 	 * not the one kept, it was deleted, and its request ends as at listedMs (#lost). A poll whose settling failed never
 	 * counts as one that showed it, so the check does not end with two machines listed.
 	 */
-	#checkListed(ref: ComputerRef, labels: Record<string, string>, signal?: AbortSignal, also?: Record<string, string>): void {
+	#checkListed(ref: ComputerRef, labels: Record<string, string>, also?: Record<string, string>): void {
 		this.#keptUnlisted.set(ref.name, { id: ref.id, labels: { ...labels } });
 		const stop = new AbortController();
 		this.#listing.set(ref.id, stop);
-		const stopped = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
-		void this.#untilListed(ref, stopped, also)
+		void this.#untilListed(ref, stop.signal, also)
 			// Nothing of the check's is create's failure, which has answered: a throw ends the check there.
 			.catch(() => {})
 			.finally(() => {
@@ -2221,7 +2308,7 @@ export class HostedProvider implements ComputerProvider {
 				return;
 			}
 			if (Date.now() >= until) return this.#unlisted(ref, { ...seen, ms: Date.now() - began }, signal);
-			await pause(Math.min(delay, until - Date.now()), signal);
+			await idle(Math.min(delay, until - Date.now()), signal);
 			if (signal.aborted) return;
 		}
 	}

@@ -86,6 +86,6 @@ async function main(): Promise<void> {
   process.stdout.write("", () => process.exit(code));
 }
 
-// import.meta.main, not argv[1] against this module's URL: through a symlinked path those differ, and the command would
-// exit 0 having run nothing. Serve requires a Node that sets it (>=24.22.3).
+// The package requires Node >=24.22.3, which sets import.meta.main; served as a file of its own, it imports nothing
+// (not even scripts/is-main.mjs). scripts/entry-points.test.mjs lists the site.
 if (import.meta.main) void main();
