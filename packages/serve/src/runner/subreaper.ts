@@ -67,17 +67,23 @@ const PROBE_MS = 10_000;
 
 /** Whether `prefix` makes a process its tree's subreaper here: the shim run once in front of /bin/true, with none of perl's
  *  startup variables. A kernel or seccomp policy that refuses prctl ends every run's start under the shim, so a refusal
- *  is told once (its first line of stderr, or how it ended) and its runner starts runs without it. */
+ *  is told once (its first line of stderr, or how it ended) and its runner starts runs without it. A host that refuses to
+ *  start the probe at all (spawn throwing EPERM before any callback) is the same refusal, in the error's words: the
+ *  promise never rejects, as each run's start awaits it. */
 export function probeSubreaper(prefix: readonly string[], { env = process.env, run = execFile }: { env?: NodeJS.ProcessEnv; run?: typeof execFile } = {}): Promise<{ readonly ok: true } | { readonly ok: false; readonly why: string }> {
   const [program, ...args] = prefix;
   const clean: NodeJS.ProcessEnv = { ...env };
   for (const name of PERL_STARTUP_ENV) delete clean[name];
   return new Promise((resolve) => {
-    run(program!, [...args, "/bin/true"], { env: clean, timeout: PROBE_MS, encoding: "utf8" }, (error, _stdout, stderr) => {
-      if (!error) return resolve({ ok: true });
-      const said = String(stderr ?? "").split("\n").find((line) => line.trim() !== "")?.trim();
-      const how = (error as { code?: unknown; signal?: unknown }).signal ? `signal ${String((error as { signal?: unknown }).signal)}` : `status ${String((error as { code?: unknown }).code)}`;
-      resolve({ ok: false, why: (said ?? how).slice(0, 300) });
-    });
+    try {
+      run(program!, [...args, "/bin/true"], { env: clean, timeout: PROBE_MS, encoding: "utf8" }, (error, _stdout, stderr) => {
+        if (!error) return resolve({ ok: true });
+        const said = String(stderr ?? "").split("\n").find((line) => line.trim() !== "")?.trim();
+        const how = (error as { code?: unknown; signal?: unknown }).signal ? `signal ${String((error as { signal?: unknown }).signal)}` : `status ${String((error as { code?: unknown }).code)}`;
+        resolve({ ok: false, why: (said ?? how).slice(0, 300) });
+      });
+    } catch (error) {
+      resolve({ ok: false, why: (error instanceof Error ? error.message : String(error)).slice(0, 300) });
+    }
   });
 }

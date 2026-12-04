@@ -901,6 +901,12 @@ test("the shim's probe: kept where prctl answers, whatever perl's startup variab
   assert.match(refused.why, /could not be made its tree's subreaper/);
 });
 
+test("the shim's probe on a host that refuses to start it at all (spawn throws, no callback) is a refusal in words, never a rejection", async () => {
+  const { probeSubreaper } = await import("../dist/runner/subreaper.js");
+  const run = () => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM", syscall: "spawn" }); };
+  assert.deepEqual(await probeSubreaper(["/usr/bin/perl", "-e", "shim", "36"], { run }), { ok: false, why: "spawn EPERM" });
+});
+
 test("a slot's hold reads settled once settled: the slot's processes are a run's no more", async () => {
   const { SlotHold } = await import("../dist/runner/run-child-host.js");
   const hold = new SlotHold(3, "/nonexistent-helper", () => {});
