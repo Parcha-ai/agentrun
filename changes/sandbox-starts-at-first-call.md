@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: feature
----
-A run's sandbox now starts at the run's first tool call that uses it, not when a runner claims the run. A run whose model answers without touching the sandbox, or uses only `web_search` and `web_fetch`, rents no machine and books no computer time. The first call that needs it (bash, a file tool, a background program) starts it, with the Timeline's starting and ready rows landing inside that call, and the run's folder is synced in or mounted at that point. Concurrent first calls share one start. A sandbox that can't be had ends the run with the same words and code as before (`computer_unavailable` for a capacity refusal), only now at the first call that needs it rather than before the model's first request. Until the sandbox is made, the run's end and a park let nothing go and keep nothing, and the run's next claim starts its sandbox at the first call again. A held run, a checkout where Archil has no serverless exec, `computer.needs`, a persistent setting, a paired computer and a sandbox kept at a park still start at the claim, as desktops and phones do.
