@@ -135,14 +135,16 @@ function deferred() {
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
  * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["pause", id],
  * ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake host), spawned (the real processes it
- * started), machineOf(id), exits() (a promise of every shell exit pending now).
+ * started), machineOf(id), exits(ms) (a promise of every shell exit pending now, rejected after ms naming each shell
+ * still open: its command's kind, its sandbox, whether it is attached and whether its process ended).
  */
 export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
 	const records = new Map();
 	const spawned = new Set();
 	const timers = new Set();
-	const pending = new Set();
+	/** Each shell not yet exited, by its exit promise: what it runs and how far it got. */
+	const pending = new Map();
 	const fake = fakeHost(hostOptions);
 	const now = () => new Date();
 	const missing = (id) => new ArchilApiError(404, "sandbox_not_found", `Sandbox ${id} not found`);
@@ -206,7 +208,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			timers.add(timer);
 			return code;
 		});
-		pending.add(exit.promise);
+		const open = { kind: kind ?? "command", sandbox: rec.name, ended: false };
+		pending.set(exit.promise, () => ({ ...open, attached }));
+		void inner.code.then(() => (open.ended = true));
 		void exit.promise.then(() => pending.delete(exit.promise));
 		const output = {
 			async *[Symbol.asyncIterator]() {
@@ -406,8 +410,18 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		machineOf,
 		/** Every call of a name, as recorded. */
 		named: (name) => calls.filter(([what]) => what === name),
-		/** Every shell exit pending now, settled: each process's grace run out. */
-		exits: () => Promise.all([...pending]),
+		/** Every shell exit pending now, settled: each process's grace run out. A shell that never exits fails it in words. */
+		exits: (ms = 20_000) => {
+			const now = [...pending];
+			let timer;
+			const late = new Promise((_, fail) => {
+				timer = setTimeout(() => {
+					const open = now.filter(([promise]) => pending.has(promise)).map(([, state]) => state());
+					fail(new Error(`${open.length} shell(s) still open after ${ms} ms: ${JSON.stringify(open)}`));
+				}, ms);
+			});
+			return Promise.race([Promise.all(now.map(([promise]) => promise)), late]).finally(() => clearTimeout(timer));
+		},
 		/** Every real process this fake started, ended, and every shell's grace timer cleared. */
 		cleanup: () => {
 			for (const child of spawned) killGroup(child);
