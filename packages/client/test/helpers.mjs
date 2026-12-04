@@ -81,14 +81,16 @@ export async function listener(t, answer = () => [200, { "content-type": "applic
 export async function refusedPort(t) {
   const accepted = new Set();
   const listener = createTcpServer((socket) => accepted.add(socket));
-  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
-  const holder = connect({ host: "127.0.0.1", port: listener.address().port });
-  await new Promise((resolve, reject) => holder.once("connect", resolve).once("error", reject));
+  let holder;
+  // Registered first, so a listen or connect that fails (a runner out of file descriptors) leaves nothing open.
   t.after(() => {
-    holder.destroy();
+    holder?.destroy();
     for (const socket of accepted) socket.destroy();
     listener.close();
   });
+  await new Promise((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+  holder = connect({ host: "127.0.0.1", port: listener.address().port });
+  await new Promise((resolve, reject) => holder.once("connect", resolve).once("error", reject));
   return holder.localPort;
 }
 
