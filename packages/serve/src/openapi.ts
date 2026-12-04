@@ -51,7 +51,7 @@ import { PLACE_MODES } from "./place.js";
 import { TOOL_FIELDS, TOOL_KEYS, UNREADABLE } from "./tool-keys.js";
 import { MAX_KEY as MAX_RUN_KEY } from "./run-keys.js";
 import { MCP_AUTH_TYPES } from "./mcp-probe.js";
-import { CATALOG_KEY_PATTERN, MCP_SERVER_NAME } from "./tool-names.js";
+import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME, MONID_WEB } from "./tool-names.js";
 import { MAX_PRIVATE_HOSTS } from "./mcp-private-hosts.js";
 import { COMPOSIO_KEY_ENVS, COMPOSIO_ORIGIN } from "./composio-made.js";
 import { COMPOSIO_AUTH_CONFIG_ID, COMPOSIO_USER_ID } from "./composio-preset.js";
@@ -5665,6 +5665,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     issueReason.enum = [...issueReason.enum, PRICED_BY_USAGE];
     fields.push(`InputIssue.reason.${PRICED_BY_USAGE}`);
   }
+  // A save's warning for each monid endpoint the built-in web_search or web_fetch granted beside it already covers
+  // (tool-names.ts builtInWebWords).
+  if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(BUILT_IN_WEB_REASON)) {
+    issueReason.enum = [...issueReason.enum, BUILT_IN_WEB_REASON];
+    fields.push(`InputIssue.reason.${BUILT_IN_WEB_REASON}`);
+  }
   // template-plan/2: an apply's warning, and its plan's, for MCP tools of its package it leaves ungranted (server.ts prepareApply).
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(NOT_GRANTED)) {
     issueReason.enum = [...issueReason.enum, NOT_GRANTED];
@@ -5802,6 +5808,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     unsupported,
     not_served: notServed,
     contract_servers: doc.servers,
+    // The monid providers and endpoints a `built_in_web` warning names, with the built-in tool each does the work of
+    // (tool-names.ts MONID_WEB): a host that grants monid endpoints by name reads which ones a run with that tool on is
+    // not offered.
+    monid_web: MONID_WEB as unknown as Json,
   };
   // This document is read from the server it describes, wherever it is published: a client generated from it calls
   // that server, not the first of the contract's.
