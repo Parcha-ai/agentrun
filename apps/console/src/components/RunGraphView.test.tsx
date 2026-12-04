@@ -2,9 +2,9 @@ import { workflowGraph } from "@dsl/graph";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RunGraphView, useRunGraph } from "@/components/RunGraphView";
+import { RunGraphView, useRunGraph } from "@/workflow-ui/components/RunGraphView";
 import { ClientError } from "@/lib/client";
-import type { RunGraph } from "@/lib/runGraph";
+import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import escalated from "@/fixtures/run.escalated.graph.json";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

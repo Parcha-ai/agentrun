@@ -17,7 +17,7 @@ import { nativeReadinessOf, nativeRuntimeLabel, nativeStateLabel } from "@/lib/n
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { waitingOf, waitingWords } from "@/lib/learning";
 import { cn } from "@/lib/utils";
-import { agentKindWords, workflowShape } from "@/lib/workflowDoc";
+import { agentKindWords, workflowShape } from "@/workflow-ui/lib/workflowDoc";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { newAgentEditorHref } from "@/lib/agentEditorRoute";
 import { runsHere } from "@/lib/runHere";

@@ -75,7 +75,13 @@ export function maxRunsOf(env: NodeJS.ProcessEnv, given?: number): number {
  *  `runner_refused` their words, runner/presence.ts); answered 200 like ok, since a platform whose health check restarts a
  *  service it reads as down would restart it in a loop, and a restart changes no runner's setting. `failing` (503) is the
  *  store or the disk. */
-export type Health = { status: "ok" | "degraded" | "failing"; checks: { store: "ok" | "does_not_open"; disk: "ok" | "below_floor" | "cannot_check"; runner?: "refused" }; runner_refused?: string };
+export type Health = { status: "ok" | "degraded" | "failing"; checks: { store: "ok" | "does_not_open"; disk: "ok" | "below_floor" | "cannot_check"; runner?: "refused" }; runner_refused?: string; read_ahead?: ReadAheadCounts };
+
+/** The read-aheads of a run's view that went wrong since the server started (read-ahead.ts readAheadFallbacks), as
+ *  GET /v2/health says them: counts alone. `missed`: a read the read-ahead's list did not make, so the view was built
+ *  again inside a snapshot (a bug in the list; an alert fires on any). `failed`: a read-ahead the store failed, tried
+ *  once more and then thrown. */
+export type ReadAheadCounts = { readonly missed: number; readonly failed: number };
 
 /** How long health waits for the store's one read before it reads as failing (ms). */
 export const HEALTH_STORE_MS = 2_000;

@@ -440,6 +440,7 @@ __all__ = [
     "GetGitHubConnectionResponseObject2InstallationsItem",
     "GetHealthResponse",
     "GetHealthResponseChecks",
+    "GetHealthResponseReadAhead",
     "GetLearnedWorkflowReplayResponse",
     "GetLearnedWorkflowReplayResponseOutcomes",
     "GetLearnedWorkflowReplayResponseScore",
@@ -2033,7 +2034,7 @@ class AgentRunBlockers(TypedDict):
 
 class _InputIssueRequired(TypedDict):
     field: str
-    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "not_granted", "fallback_metadata"]
+    reason: Literal["missing", "wrong_type", "not_allowed", "not_an_option", "too_short", "too_long", "too_few", "too_many", "bad_format", "duplicate", "invalid", "not_set_up_here", "redirect", "not_https", "too_many_tools", "tools_too_large", "reserved", "expired", "registration_unavailable", "priced_by_usage", "built_in_web", "not_granted", "fallback_metadata"]
     message: str
 
 
@@ -9632,6 +9633,7 @@ class _GetHealthResponseRequired(TypedDict):
 
 class GetHealthResponse(_GetHealthResponseRequired, total=False):
     runner_refused: str
+    read_ahead: GetHealthResponseReadAhead
 
 
 class _GetHealthResponseChecksRequired(TypedDict):
@@ -9641,6 +9643,11 @@ class _GetHealthResponseChecksRequired(TypedDict):
 
 class GetHealthResponseChecks(_GetHealthResponseChecksRequired, total=False):
     runner: Literal["refused"]
+
+
+class GetHealthResponseReadAhead(TypedDict):
+    missed: int
+    failed: int
 
 
 class _CallMcpBodyRequired(TypedDict):

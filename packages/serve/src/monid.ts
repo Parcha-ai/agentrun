@@ -13,7 +13,9 @@
 // An endpoint priced by usage (per result, per unit, metered, a matrix or tier with a usage part) is pinned too, with no
 // fixed price, and the save's warnings name it (usageWords): monid can't cap what such a call charges. Its maxCost
 // checks only monid's estimate, which such a call can pass (monid's API reference, POST /v1/run). Which endpoints an
-// agent may call is the control: named grants, a provider's wildcard, and deny or ask per tool.
+// agent may call is the control: named grants, a provider's wildcard, and deny or ask per tool. An endpoint that searches
+// the web or reads its pages (tool-names.ts MONID_WEB), granted beside the built-in web_search or
+// web_fetch, is pinned too, and the save's warnings say the built-in tools already do it (builtInWebWords).
 //
 // At a run (runner/monid-run.ts): each pinned endpoint is one host tool, by its catalog name (its wire name on the
 // harness, catalog.ts wireName). The gate asks about it by that name, its card shows what it is held at, and a call is a
@@ -31,7 +33,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { wireName } from "./catalog.js";
-import { formatToolName, monidNameOf, parseToolName, sameWireWords, type ToolName } from "./tool-names.js";
+import { BUILT_IN_WEB_REASON, builtInWebWords, formatToolName, monidNameOf, parseToolName, sameWireWords, type ToolName } from "./tool-names.js";
 import { redacted } from "./key-refusal.js";
 import type { MonidPinBody } from "./store/agent-body.js";
 import { isObject, type Json } from "./validate.js";
@@ -300,8 +302,9 @@ function inputSchema(input: unknown): Json {
 }
 
 /** Why a save's monid grants cannot be pinned, each by its grant; or the pin, with a warning for each endpoint priced by
- *  usage it holds (`warnings`, by the grant that named it or its wildcard: the save's warnings). */
-type MonidPinOutcome = { pin: MonidPinBody; warnings: { tool: string; message: string }[] } | { refused: { tool: string; message: string }[] };
+ *  usage it holds (PRICED_BY_USAGE) and for each that does what the built-in web_search or web_fetch granted beside it
+ *  does (BUILT_IN_WEB_REASON), each by the grant that named it or its wildcard: the save's warnings. */
+type MonidPinOutcome = { pin: MonidPinBody; warnings: { tool: string; reason: string; message: string }[] } | { refused: { tool: string; message: string }[] };
 
 /** One server's reads of monid's listing and inspects, shared by its saves (monidReads). */
 export type MonidReads = Map<string, { answer: Promise<unknown>; at?: number }>;
@@ -376,7 +379,13 @@ export async function pinMonid(grants: readonly string[], options: { key: string
   const endpoints = Object.keys(pin).sort();
   // An endpoint priced by usage, said at the grant that names it, else at its provider's wildcard.
   const grantOf = (endpoint: string) => (grants.includes(endpoint) ? endpoint : `monid:${monidNameOf(endpoint)!.provider}/*`);
-  return { pin: Object.fromEntries(endpoints.map((tool) => [tool, pin[tool]!])), warnings: endpoints.filter((tool) => pin[tool]!.usd === null).map((tool) => ({ tool: grantOf(tool), message: usageWords(tool) })) };
+  const usage = endpoints.filter((tool) => pin[tool]!.usd === null).map((tool) => ({ tool: grantOf(tool), reason: PRICED_BY_USAGE, message: usageWords(tool) }));
+  // An endpoint the built-in web tools already cover (tool-names.ts MONID_WEB), granted beside one: a warning.
+  const web = endpoints.flatMap((tool) => {
+    const message = builtInWebWords(tool, grants);
+    return message ? [{ tool: grantOf(tool), reason: BUILT_IN_WEB_REASON, message }] : [];
+  });
+  return { pin: Object.fromEntries(endpoints.map((tool) => [tool, pin[tool]!])), warnings: [...usage, ...web] };
 }
 
 /** The grants `reads` read against monid's listing into `pin`; why each that could not be is refused. */

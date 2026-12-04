@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { kybWorkflow } from "@/demo/dwf/workflows";
 import { DECISION_STARTER } from "./decisionStarter";
 import { WORKFLOW_STARTER } from "./workflowStarter";
-import { isDecisionWorkflow, lineCol, lintWorkflow, nodeAtOffset, nodeMeta, parseWithSpans, spanOf } from "./workflowDoc";
+import { isDecisionWorkflow, lineCol, lintWorkflow, nodeAtOffset, nodeMeta, parseWithSpans, spanOf } from "@/workflow-ui/lib/workflowDoc";
 
 describe("parseWithSpans", () => {
   it("parses as JSON.parse does, with each value's span by its pointer", () => {

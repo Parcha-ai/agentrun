@@ -10,7 +10,8 @@ const files = Object.entries(sources)
 
 /** `tag`: the rule reads a whole opening tag of these elements, however many lines it is written on, as one line. */
 type Rule = { id: string; says: string; fix: string; find: RegExp; unless?: RegExp; skip?: (path: string) => boolean; tag?: boolean; near?: number };
-const outsideUi = (path: string) => path.startsWith("components/ui/");
+// Where a control is built by hand: the console's primitives, and the workflow views' own (workflow-ui/ui/).
+const outsideUi = (path: string) => path.startsWith("components/ui/") || path.startsWith("workflow-ui/ui/");
 const PALETTE = "slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
 const RULES: Rule[] = [
   { id: "literal-colour", says: "A colour is a token, never a hex, rgb() or hsl() value.", fix: "a token class (bg-card, text-muted-foreground, border-border-strong); see the guide's colour table",
@@ -51,8 +52,10 @@ const RULES: Rule[] = [
 const ALLOWED: { rule: string; file: string; has: string; why: string }[] = [
   { rule: "rounded", file: "components/ui/button.tsx", has: "!rounded-action", why: "Every action button uses the shared action radius, including links and menu triggers." },
   { rule: "rounded", file: "components/ui/nav-item.tsx", has: "!rounded-action", why: "The active sidebar item uses the shared action radius around its tint; other surfaces stay square." },
-  { rule: "palette-colour", file: "components/NodeDrawer.tsx", has: "bg-white", why: "A page of a document is shown on paper white in both themes, as the document is." },
+  { rule: "rounded", file: "workflow-ui/ui/button.tsx", has: "!rounded-action", why: "The workflow views' own action button, on the same shared action radius as the console's." },
+  { rule: "palette-colour", file: "workflow-ui/components/NodeDrawer.tsx", has: "bg-white", why: "A page of a document is shown on paper white in both themes, as the document is." },
   { rule: "focus-removed", file: "components/ui/field.tsx", has: "bareFieldClass", why: "A bare control sits in a fieldBoxClass box, which draws the ring while the control has the focus." },
+  { rule: "focus-removed", file: "workflow-ui/ui/field.tsx", has: "bareFieldClass", why: "The console's bare text class, for the workflow views' own field: a bare control sits in a box its caller draws." },
   { rule: "focus-removed", file: "components/ui/menu.tsx", has: "shadow-float outline-none", why: "An open menu holds the focus itself and shows it on the active item (data-[focus]:bg-accent)." },
   { rule: "focus-removed", file: "components/ui/picker.tsx", has: "shadow-float outline-none", why: "An open list holds the focus itself and shows it on the active option (data-[focus]:bg-accent)." },
   { rule: "shadow", file: "lib/learningBill.ts", has: 'row.source === "shadow"', why: "An audit ledger row's source, the API's word for an audit's shadow run, not a class." },

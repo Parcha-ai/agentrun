@@ -43,6 +43,10 @@ export interface BeforeRequestOptions {
    *  with an output share (OutputShare) is sized to it too, so the gateway never holds more than the key has, whatever
    *  the harness. Undefined: the cap alone. */
   modelKeyUsd?(): number | undefined;
+  /** Whether `provider`'s charges are billed off the run's model key (computer and browser time, a paid tool sent on
+   *  its own provider's key): what it spent and holds is left out of the key's spend beside modelKeyUsd, as its
+   *  allowance is left out of the key's budget. Undefined: every charge counts against the key. */
+  offModelKey?(provider: string): boolean;
   /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
    *  allowance. It is booked as ever, under its provider. Undefined: none. */
@@ -161,8 +165,13 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // is judged against that key as well as the cap.
     // A decision (DECISION_KEY) or paid call is billed on its own provider's credentials, never on the run's model key.
     const keyUsd = request.model.startsWith(DECISION_KEY) ? undefined : options.modelKeyUsd?.();
-    const keySpent = isFigure(request.spentUsd) ? request.spentUsd - absorbedUsd : null;
-    const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: keySpent, heldUsd: inFlight } : undefined;
+    // What a provider billed off the key spent or holds is not the key's (offModelKey): a monid call never spends it.
+    const offKey = (by: string | undefined): boolean => by !== undefined && !absorbed(by) && options.offModelKey?.(by) === true;
+    const offKeySpent = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (offKey(by) ? sum + usd : sum), 0);
+    const keyHeld = flights.reduce((sum, flight) => (offKey(flight.chargedBy) ? sum : sum + flight.figure), 0);
+    // Summed in another order than the run's total, the off-key part can pass it by a float's tail: never below $0.
+    const keySpent = isFigure(request.spentUsd) ? Math.max(0, request.spentUsd - absorbedUsd - offKeySpent) : null;
+    const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: keySpent, heldUsd: keyHeld } : undefined;
     const unspent = Math.min(room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0), key ? key.capUsd - key.spentUsd : Infinity);
     const share = request.outputShare && spentUsd !== null ? sharedOutput(asked, request.outputShare, unspent) : undefined;
     const judge = (input: number | undefined) => {

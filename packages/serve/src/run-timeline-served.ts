@@ -105,7 +105,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       const names = new Map<string, string | undefined>();
       for (const row of own) if (row.trigger && !names.has(row.trigger.id)) names.set(row.trigger.id, (await snapshot.triggers.get(row.trigger.id))?.name);
       return { run, own, end, dropped, names };
-    }, readAheadSaid("timeline_read_ahead_miss", `run=${runId}`))) };
+    }, readAheadSaid("timeline", runId))) };
   });
   if (!read) return [];
   const { values, redact, run, own, end, dropped, names } = read;
