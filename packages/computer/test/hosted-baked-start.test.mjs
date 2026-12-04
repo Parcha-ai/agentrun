@@ -196,6 +196,94 @@ test("a built image whose ready read our daemon but closed no session bus: refus
 	assert.equal(fake.images.has(image), true);
 });
 
+// A host whose bridge carries ready (HostFacts.readyInBridge, Daytona): ready runs in the bridge's own command, ready
+// && the daemon's stdio, so the start is one command, never a one-shot ready and then a bridge.
+const inBridge = (hostOptions = {}, options = {}) => setup({ oneShot: true, facts: { readyInBridge: true }, ...hostOptions }, options);
+const commandsOf = (fake, id) => fake.calls.filter(([name, machine]) => machine === id && (name.startsWith("once ") || name.startsWith("exec "))).map(([name]) => name);
+
+test("a host whose bridge carries ready: the create's one command is the bridge, ready && the daemon's stdio; the daemon held to this create's sha256 (its argument), the folders made, the buses closed, init started; ready's words read from stderr", async () => {
+	const { fake, provider } = inBridge({ sockets: ["/tmp/dbus-Y8OW6E3FDx"] });
+	made(await provider.bakeImage("img"));
+	fake.calls.length = 0;
+	const marks = [];
+	const ref = made(await create(provider, SPEC, (step) => marks.push(step)));
+	const m = fake.machines.get(ref.id);
+	assert.equal(m.request.env, undefined, "no env");
+	assert.deepEqual(commandsOf(fake, ref.id), ["exec ready-stdio"], "one command: no one-shot ready, no second bridge");
+	assert.deepEqual(
+		fake.verified.filter(({ machine }) => machine === ref.id).map(({ expected }) => expected),
+		[SHA256],
+		"held inside to this create's sha256, its argument",
+	);
+	assert.deepEqual(m.made, ["/work", "/run/agentrun"]);
+	assert.equal(m.init?.user, "2510:2510", "init started by ready");
+	assert.deepEqual(ref.notes, ["session buses in /tmp closed to the computer's user: /tmp/dbus-Y8OW6E3FDx"], "ready's words, read from the bridge's stderr");
+	assert.ok(marks.includes("hello") && marks.includes("inside"), marks.join(", "));
+	await provider.release(ref, "delete");
+});
+
+test("ready-stdio's argv: the daemon and its socket folder, then ready's own arguments, the same as a one-shot ready's", () => {
+	const commands = scripts.hostedCommands({ sha256: SHA256, sockets: ["/tmp/dbus-*"] });
+	const fused = commands.readyStdio;
+	assert.ok(Array.isArray(fused), "hostedCommands gives readyStdio");
+	assert.equal(fused[0], "sh");
+	assert.match(fused[2], /^# agentrun-computer: ready-stdio\n/);
+	assert.deepEqual(fused.slice(4, 6), ["/opt/agentrun/computerd", "/run/agentrun"]);
+	assert.deepEqual(fused.slice(6), commands.ready.slice(4), "ready's arguments, whole");
+});
+
+test("a host whose bridge carries ready, whose daemon reads another sha256: refused in ready's words (never a hello timeout), the image forgotten, no bridge tried again; the next create installs", async () => {
+	const { fake, provider } = inBridge({}, { timeouts: { ...TIMEOUTS, helloMs: 8_000 } });
+	const image = made(await provider.bakeImage("img"));
+	fake.tamper(image);
+	const began = Date.now();
+	const refused = await create(provider);
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "refused", refused.error.message);
+	assert.match(refused.error.message, new RegExp(`the daemon in the baked image ${image} reads sha256 ${"1".repeat(64)}, not ${SHA256}, so it was not started; the image is forgotten, and the next create installs the daemon`));
+	assert.ok(Date.now() - began < 3_000, `refused as the bridge ended, never by waiting out helloMs: ${Date.now() - began} ms`);
+	assert.deepEqual(fake.forgotten, [image], "the image forgotten");
+	const machine = [...fake.machines.values()].find((one) => one.request?.image === image);
+	assert.deepEqual(runsOf(fake, machine.id), ["run ready-stdio"], "ready's bridge alone: no stdio tried again, no install");
+	assert.equal(machine.init, undefined, "init never started");
+	assert.equal(machine.deleted, true, "its machine deleted");
+	const next = made(await create(provider));
+	assert.equal(fake.machines.get(next.id).request.image, "img", "the next create installs");
+	await provider.release(next, "delete");
+});
+
+test("a host whose bridge carries ready, whose ready read our daemon but closed no session bus: refused in its words, init never started, the image kept", async () => {
+	const { fake, provider } = inBridge({ sockets: ["/tmp/dbus-held"], socketsFail: "/tmp/dbus-held" });
+	const image = made(await provider.bakeImage("img"));
+	const refused = await create(provider);
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "refused");
+	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed/);
+	assert.match(refused.error.message, /failed \/tmp\/dbus-held/);
+	const machine = [...fake.machines.values()].find((one) => one.request?.image === image);
+	assert.equal(machine.init, undefined, "init never started");
+	assert.deepEqual(runsOf(fake, machine.id), ["run ready-stdio"]);
+	assert.deepEqual(fake.forgotten, [], "the image stands");
+});
+
+test("a host whose bridge carries ready, whose ready passed but whose daemon did not listen yet: the bridge is tried again as stdio alone, so ready (and init's start) runs once", async () => {
+	const { fake, provider } = inBridge({ notListening: 1 });
+	made(await provider.bakeImage("img"));
+	const ref = made(await create(provider));
+	assert.deepEqual(runsOf(fake, ref.id), ["run ready-stdio", "run stdio"], "ready's bridge, then stdio alone");
+	assert.equal(fake.verified.filter(({ machine }) => machine === ref.id).length, 1, "ready ran once");
+	await provider.release(ref, "delete");
+});
+
+test("a host whose bridge carries ready, whose bridge never answers: a hello timeout, never refused, and the image kept", async () => {
+	const { fake, provider } = inBridge({ hang: "ready-stdio" }, { timeouts: { ...TIMEOUTS, helloMs: 300 } });
+	const image = made(await provider.bakeImage("img"));
+	const failed = await create(provider);
+	assert.equal(failed.ok, false);
+	assert.equal(failed.error.code, "timeout", failed.error.message);
+	assert.deepEqual(fake.forgotten, [], `the image stands: ${image}`);
+});
+
 test("a host whose names are unique and whose create answers the machine: nothing is listed or read before the create, and nothing read of the machine before its first command (ready)", async () => {
 	const { fake, provider } = setup({ answersMachine: true, facts: { uniqueNames: true } });
 	made(await provider.bakeImage("img"));

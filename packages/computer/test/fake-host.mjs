@@ -32,6 +32,8 @@ const STDIN_VERBS = new Set(["mount", "revoke"]);
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 /** What boot says, after install's own words, when install failed: nothing else ran. */
 const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
+/** What ready-stdio says on stderr once ready passed, before the bridge: init was started. */
+const READY_DONE = "ready: the daemon read back and init started";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -693,26 +695,21 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "ready") {
-			// ready: [r, r root-only paths, init's home and socket folder, verify's five, then start's]: each step only once
-			// the one before passed. The folders made are m.made.
-			const args = [...script.args];
-			const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
-			const folders = args.splice(0, 2);
-			const verify = args.splice(0, 5);
 			queueMicrotask(() => {
-				if (rootOnly.length > 0) {
-					if (rootOnlyFail !== undefined) {
-						proc.out.push(`${rootOnlyFail}\n`);
-						return proc.exit(5);
-					}
-					m.rootOnly = rootOnly;
-				}
-				const said = verified(m, verify);
-				proc.out.push(said.out);
-				if (said.code !== 0) return proc.exit(said.code);
-				m.made = folders;
-				const [code, stderr] = startOn(m, proc, args);
+				const [code, stderr] = readyOn(m, proc, script.args);
 				proc.exit(code, stderr);
+			});
+			return proc;
+		}
+		if (kind === "ready-stdio") {
+			// ready-stdio: [d, r, then ready's arguments]: ready with every word of it on stderr (none on stdout, where the
+			// protocol's first frame goes), and only once it passed, the done line, then the bridge.
+			queueMicrotask(() => {
+				const [code, stderr] = readyOn(m, { out: proc.err }, script.args.slice(2));
+				if (stderr) proc.err.push(stderr);
+				if (code !== 0) return proc.exit(code);
+				proc.err.push(`${READY_DONE}\n`);
+				bridgeOn(m, proc);
 			});
 			return proc;
 		}
@@ -761,38 +758,66 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "stdio") {
-			fake.bridges = (fake.bridges ?? 0) + 1;
-			const listening = m.init !== undefined && !(waitingBridges > 0);
-			if (m.init !== undefined && waitingBridges > 0) waitingBridges--;
-			if (!listening) {
-				queueMicrotask(() => proc.exit(1, "computerd stdio: no daemon listens at /run/agentrun/computerd.sock (connect: no such file or directory)\n"));
-				return proc;
-			}
-			m.bridges = [...(m.bridges ?? []), proc];
-			let buffered = "";
-			proc.onWrite = async (bytes) => {
-				// A machine that vanished under a hung transport: what is sent is taken, and nothing ever answers.
-				if (m.hung) return;
-				buffered += bytes.toString("utf8");
-				let at;
-				while ((at = buffered.indexOf("\n")) >= 0) {
-					const request = JSON.parse(buffered.slice(0, at));
-					buffered = buffered.slice(at + 1);
-					if (typeof request.id !== "number") continue;
-					fake.requests.push({ machine: m.id, method: request.method, params: request.params });
-					fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
-					// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
-					// never holds the requests sent after it on the same connection.
-					void Promise.resolve(onStep(request.method, m)).then(() => {
-						const reply = answer(m, request);
-						if (reply !== undefined) proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
-					});
-				}
-			};
+			bridgeOn(m, proc);
 			return proc;
 		}
 		queueMicrotask(() => proc.exit(127, `the fake host runs only the adapter's scripts, not ${argv.join(" ").slice(0, 80)}`));
 		return proc;
+	}
+
+	/**
+	 * ready's work on m, its words on proc.out: [exit code, stderr]. ready: [r, r root-only paths, init's home and socket
+	 * folder, verify's five, then start's]: each step only once the one before passed. The folders made are m.made.
+	 */
+	function readyOn(m, proc, scriptArgs) {
+		const args = [...scriptArgs];
+		const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
+		const folders = args.splice(0, 2);
+		const verify = args.splice(0, 5);
+		if (rootOnly.length > 0) {
+			if (rootOnlyFail !== undefined) {
+				proc.out.push(`${rootOnlyFail}\n`);
+				return [5, ""];
+			}
+			m.rootOnly = rootOnly;
+		}
+		const said = verified(m, verify);
+		proc.out.push(said.out);
+		if (said.code !== 0) return [said.code, ""];
+		m.made = folders;
+		return startOn(m, proc, args);
+	}
+
+	/** The daemon's stdio bridge on proc: one whose requests a computerd answers, once init listens. */
+	function bridgeOn(m, proc) {
+		fake.bridges = (fake.bridges ?? 0) + 1;
+		const listening = m.init !== undefined && !(waitingBridges > 0);
+		if (m.init !== undefined && waitingBridges > 0) waitingBridges--;
+		if (!listening) {
+			queueMicrotask(() => proc.exit(1, "computerd stdio: no daemon listens at /run/agentrun/computerd.sock (connect: no such file or directory)\n"));
+			return;
+		}
+		m.bridges = [...(m.bridges ?? []), proc];
+		let buffered = "";
+		proc.onWrite = async (bytes) => {
+			// A machine that vanished under a hung transport: what is sent is taken, and nothing ever answers.
+			if (m.hung) return;
+			buffered += bytes.toString("utf8");
+			let at;
+			while ((at = buffered.indexOf("\n")) >= 0) {
+				const request = JSON.parse(buffered.slice(0, at));
+				buffered = buffered.slice(at + 1);
+				if (typeof request.id !== "number") continue;
+				fake.requests.push({ machine: m.id, method: request.method, params: request.params });
+				fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
+				// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
+				// never holds the requests sent after it on the same connection.
+				void Promise.resolve(onStep(request.method, m)).then(() => {
+					const reply = answer(m, request);
+					if (reply !== undefined) proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+				});
+			}
+		};
 	}
 
 	/** A pid1 machine's entrypoint becomes init once the daemon is in place with its marker this create's nonce, and the

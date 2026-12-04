@@ -383,6 +383,11 @@ test("run: a whole command is one POST of process/execute, its line piped to the
 	assert.equal(dial.host.run, undefined, "dial: no command of the adapter's runs in the machine");
 });
 
+test("on connect exec a Daytona bridge carries ready: ready && stdio, one session command (HostFacts.readyInBridge)", () => {
+	const { fetch } = recorder();
+	assert.equal(provider(fetch).host.facts.readyInBridge, true);
+});
+
 // --- the warm pool on a bake's snapshot (warmPool): its own bake's alone ---
 
 /** fd101f0d: the account's permanent pool on agentrun-box (prod's), which nothing here may ever touch. */
