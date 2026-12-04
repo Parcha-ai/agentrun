@@ -19,7 +19,7 @@ import type { Revision } from "./agent-rows.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
-import { capOfBody, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { heldRefused, holdOf } from "./computer-held.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
@@ -307,7 +307,7 @@ async function raiseRows(store: RunsStore, runId: string): Promise<{ capUsd: num
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
  *  row `limits` were built on (0: none), the row written only while it is still the newest (CommandRaced). */
-export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   const from = moment.maxCostUsd;
@@ -334,7 +334,8 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
   }
   if (!(cap > from + CAP_TOLERANCE)) throw invalid([limits ? { field: "limits", reason: "invalid", message: `A raise raises a budget: the run's budgets add up to ${money(from)}, and these to no more.`, fix: "Send a higher figure for at least one budget." } : { field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
   try {
-    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
+    // `ceilingUsd`: the ceiling the run stands under from this raise (ceiling/1); a raise naming none leaves it the cap alone.
+    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
     // until a message reopens it: refused in words, nothing written. (Main took the raise and held it for the run's next
@@ -358,7 +359,7 @@ const RAISE_TRIES = 3;
  *  written, taken or not (limitsAfterRaisesOf), and written only while that raise is still the newest, so a raise its
  *  runner has not taken yet, or one written at the same moment, is never lost. A run started without budgets gains none.
  *  `known`: the providers an allowance may name. */
-export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }, known: KnownProviders): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
+export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown }, known: KnownProviders): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
@@ -367,8 +368,11 @@ export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { 
     const newest = commands.findLast((command) => command.kind === "raise")?.id ?? 0;
     const raised = raisedLimits(limitsAfterRaisesOf(moment.limits, commands), body, known);
     if ("issues" in raised) throw invalid(raised.issues);
+    // Its ceiling (ceiling/1), at or above the cap the budgets add up to.
+    const ceilingIssued = ceilingIssues(body, raised.capUsd);
+    if (ceilingIssued.length) throw invalid(ceilingIssued);
     try {
-      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest)), capUsd: raised.capUsd, limits: raised.limits };
+      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest, typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined)), capUsd: raised.capUsd, limits: raised.limits };
     } catch (error) {
       if (!(error instanceof CommandRaced)) throw error;
       if (tries >= RAISE_TRIES) throw new ApiError("precondition_failed", "Other raises of this run kept landing while this one was written, so it was not: read the run's limits and send it again.");
@@ -567,8 +571,8 @@ export interface StartDeps {
   shown?(): Shown;
 }
 
-/** How a run is asked to start, beyond its create body: a trigger and its firing, an idempotency or firing origin, whether
- *  it must have a cap (a trigger's), and who its first message is from when the person did not write it. */
+/** How a run is asked to start, beyond its create body: a trigger and its firing, an idempotency or firing origin, and who
+ *  its first message is from when the person did not write it. */
 export interface StartOptions {
   readonly trigger?: RunTrigger;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
@@ -578,7 +582,6 @@ export interface StartOptions {
   /** The run's title when its starter names one (a trigger's: "<Source> <name>"), else it is made from its input. */
   readonly title?: string;
   readonly origin?: RunOrigin;
-  readonly capped?: boolean;
   readonly from?: MessageOrigin;
   /** The names of the tool keys the run carries (`keys`, run-keys.ts; their values go only into `sealed`). */
   readonly keys?: readonly string[];
@@ -730,7 +733,7 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
  *  runner's. Under `origin`, a key that already started a run gets that run (the store's one-run-per-key), so a retry never
  *  starts a second. */
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, capped = false, from, title, sealed, keys, firing, ownModelKey }: StartOptions = {}): Promise<RunRow> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey }: StartOptions = {}): Promise<RunRow> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -747,7 +750,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
-  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
+  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -980,7 +983,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, capped = false, from, title: given, revision: onRevision, keys, ownModelKey }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -1020,7 +1023,6 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const limits = runLimitsOf(body.limits);
   // The run's tool quotas (tool-quotas.ts), checked with the body's fields (runBodyIssues): kept in its launch for its gate.
   const toolQuotas = toolQuotasOf(body.tool_quotas);
-  if (capped && cap === undefined) throw invalid([{ field: "max_cost_usd", reason: "missing", message: "Every run a trigger starts is capped: give the trigger's target a max_cost_usd or set the agent's." }]);
   // A run no runner here can claim is never taken to wait for good: refused in the runners' words, once the request reads
   // right and before anything is pinned or made for it (runner/presence.ts).
   const refused = await deps.runnersRefused?.();
@@ -1093,6 +1095,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // Its host never raises it (RunCreate `raises`, checked with the body's fields): a paid tool call its cap refuses for
     // room answers the agent, and the run goes on.
     ...(body.raises === "never" ? { raises: "never" as const } : {}),
+    // Its cap prices its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`,
+    // checked with the body's fields).
+    ...(body.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
+    // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
+    ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),

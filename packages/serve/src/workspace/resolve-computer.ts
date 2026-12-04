@@ -22,13 +22,13 @@
 // it), and the claim's runTools takes the same rule over the computer it started.
 import { noExecWords } from "../archil-settings.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imagesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, type ProviderEntry, type Result, type SettingKindSpec, syncingClient } from "@parcha/agentrun-computer";
+import { type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imagesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
 import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
 import { recordedClient, TripwireRefused } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
-import type { MountCheck } from "./attach.js";
+import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
@@ -77,7 +77,7 @@ export type LaunchedComputer = {
    *  run's next call starts the new one. Absent where `client` is it. */
   readonly own?: ComputerClient;
   readonly hello?: HelloResult;
-  readBack?(options?: { readonly signal?: AbortSignal }): Promise<Result<MountReadBack>>;
+  readBack?(options?: ReadBackOptions): Promise<Result<MountReadBack>>;
   readonly browser?: ClaimBrowser;
   /** A sandbox made at the run's first call of it, not yet made at the claim (ClaimSide.launch's `lazy`): whether it is
    *  made, and its making. Until then it has no id or hello. */
@@ -635,7 +635,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         await emptied();
         if (store) {
           try {
-            stored = await storedFolder(store);
+            const storedAt = stepNow();
+            stored = await storedFolder(store, (listing) => mark("computer.stored", storedAt, listing));
           } catch (error) {
             // A folder over a cap is serve's own words (synced-folder.ts storedFolder), as is a key no synced folder takes;
             // the disk's listing or sync.json read failing is said on the disk's side already (archil.ts syncStore), and
@@ -709,7 +710,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // Not made yet (a lazy sandbox): its folder is neither recorded nor synced, and nothing of it is let go.
       const unmade = async (): Promise<boolean> => launched.lazy !== undefined && !(await launched.lazy.made());
       // One that can't hold the folder lets the computer go.
-      let sync: (() => Promise<Result<void>>) | undefined;
+      let sync: ((asked?: SyncAsked) => Promise<Result<void>>) | undefined;
       const own = launched.own ?? launched.client;
       if (store && own) {
         if (!launched.lazy) {
@@ -720,8 +721,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
             throw error;
           }
         }
-        const synced = syncOf(held);
-        sync = launched.lazy ? async () => ((await unmade()) ? { ok: true, value: undefined } : synced()) : synced;
+        // Each sync a step mark (computer.sync), with the call that asked it.
+        const synced = syncOf(held, mark);
+        sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync);
@@ -765,7 +767,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
  *  exec, as its agent's setting says them. `sync`: a synced folder's delta, which lands on the disk after every call
  *  that may change the folder, before it answers (syncingClient); the tools, the attached Workspace and the owner's door
  *  share the one client, and each call's recorded time holds its sync. */
-function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: () => Promise<Result<void>>): RunComputer | string {
+function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: (asked?: SyncAsked) => Promise<Result<void>>): RunComputer | string {
   // The run's browser tool opens a browser's sessions through its provider.
   if (kind === "browser") return launched.browser ? { kind, browser: launched.browser } : "it gave no CDP connection";
   const { hello } = launched;
@@ -774,7 +776,7 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   const client = recordedClient(sync ? syncingClient(launched.client, sync) : launched.client);
   if (kind === "phone") return hello ? { kind, computer: { client }, hello, ...agent } : "it gave no hello";
   if (check && !launched.readBack) return "it gave no read-back of its mount";
-  const readBack = launched.readBack ? (options?: { readonly signal?: AbortSignal }) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
+  const readBack = launched.readBack ? (options?: ReadBackOptions) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
   // A sandbox made at the run's first call of it has its id from then: read when asked.
   const computer = launched.lazy ? { get id() { return launched.id; }, client, readBack } : { id: launched.id, client, readBack };
   if (kind === "sandbox") return check ? { kind, computer, check, ...(launched.lazy ? { lazy: launched.lazy } : {}) } : "a sandbox mounts the run's folder";

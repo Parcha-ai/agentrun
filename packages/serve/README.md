@@ -292,6 +292,18 @@ lines as a trace export's (`[otel] a log export to ... failed at ...; its record
 minute), and an endpoint the rule refuses leaves logs off with one line (`[otel] logs are off: ...`). Unset, nothing of
 OpenTelemetry loads for them.
 
+A second endpoint takes every record as well: set `AGENTRUN_OTLP_LOGS_ENDPOINT` to a collector of your own
+(`http://collector.example:4318`; records go to its `/v1/logs`) and the records also go there, beside the backend the
+`OTEL_EXPORTER_OTLP_*` variables or `SENTRY_DSN` name, which keeps its records, its headers and the traces. It turns
+logs on by itself too, and `OTEL_LOGS_EXPORTER=none` and `OTEL_SDK_DISABLED=true` keep it off as well. It takes the
+same endpoint rule and no header: no `OTEL_EXPORTER_OTLP_*HEADERS` value and no DSN key is sent to it. Because the
+OpenTelemetry exporter sends `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_LOGS_HEADERS` from the process's
+environment to every endpoint, the second endpoint is off while either is set, said once (`[otel] logs are off at
+AGENTRUN_OTLP_LOGS_ENDPOINT: it takes no header, and ... is set`); a DSN's key is never in the environment, so
+`SENTRY_DSN` and the second endpoint go together. Each endpoint says on its own that logs are on and where they go, and
+a refused one names its variable when both are set. A run's environment never holds the variable, as it holds no
+`OTEL_` or `SENTRY_` one.
+
 ## Traces (OpenTelemetry)
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and each run on a pi or CLI harness, each
@@ -2479,8 +2491,8 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `bash_signal` | Send a background process's group `TERM`, `INT` or `KILL`: `{id, signal}` | an agentic definition whose place is a sandbox | no, no |
 | `bash_list` | List the run's background processes: id, state or exit code, output size, start time and command | an agentic definition whose place is a sandbox | no, no |
 | `ask_person` | Ask the person who started the run; the turn ends until a message answers | nothing | no, no |
-| `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
-| `web_search` | Search the web, natively where the harness or the model's provider can, else through Firecrawl where the server holds its key, else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
+| `web_fetch` | The built-in web fetch: one web page from a public host. Its engine is Firecrawl's scrape where the server holds a Firecrawl key (the default, `auto`), else Parallel's extract where it holds a Parallel key, else keyless Firecrawl, with the guarded direct fetch behind each, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
+| `web_search` | The built-in web search. Its engine is Firecrawl where the server holds its key (the default, `auto`), else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
 | `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, or, on a server that names no gateway, on fal with the server's own `FAL_KEY`, at the agent's own price for the model (`tool_settings.fal.models`): `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}`, `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` or `FAL_KEY` | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
@@ -2869,8 +2881,8 @@ Exa takes keyless use only over IPv4, straight to its endpoint (through a proxy 
 free limit Exa answers a `429` with a Retry-After, or a tool result it marks rate-limited (`ai.exa/rateLimited`); the
 search is tried once more after a jittered 1 to 3 s, or the Retry-After Exa names when it is 5 s or less (a longer one, as
 for its daily limit, is not waited out). Still limited, the tool answers `{error}` in our words: `Free web search is
-rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant
-the agent its web_search; or add a Parallel key in Settings → Tool keys to search with a key.` Any
+rate-limited right now. Try again in a minute, or add a Parallel key in Settings → API Keys → Tool keys to search with a
+key.` Any
 other failure Exa answers reads `Free web search failed. Exa said: "<the first sentence of its text>"`, cut at 120
 characters; Exa's own instructions (a key for its MCP URL) are never passed on.
 
@@ -3126,7 +3138,11 @@ named or from a wildcard, and the save's `warnings` name each one (`reason` `pri
 is priced by usage: monid can't cap what it charges, so a call can cost more than its estimate and more than the run's
 cap allows." What one such call costs is known only after it has run, and monid's `maxCost` checks only its estimate,
 which such a call can pass. Which endpoints an agent may call is the control: grant them by name or by provider, and
-set each to deny or ask in tool settings. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
+set each to deny or ask in tool settings. Web search and fetch are built in (`web_search`, `web_fetch`): a monid endpoint
+that searches the web or reads its pages is in one table (every endpoint of Exa, keenable, Parallel and SerpAPI, and
+dataforseo's `serp/google-organic` and `onpage/content-parsing`; served in the OpenAPI document as `info.x-agentrun-serve.monid_web`).
+Granted beside the built-in tool that does its work, it saves with a warning (`reason` `built_in_web`): "monid:exa/answer
+searches the web; web_search is built in, so the agent doesn't need it." A run with that tool on is not offered it. An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
 harness, named on the wire with `__` for `:` and `/` (`monid__apollo__people__match`), asked about by default, and set by
 its own name or its provider's wildcard in tool settings.
 Each run is paid per call from the monid workspace's wallet, and is sent once, never retried. An async provider's
@@ -3758,20 +3774,20 @@ A schedule starts an agent's runs with no one there. `POST /v2/triggers` with a 
 ```json
 { "name": "nightly triage",
   "source": { "kind": "schedule", "cron": "30 1 * * *", "timezone": "America/Los_Angeles" },
-  "target": { "kind": "start_run", "agent_id": "triage", "input": { "content": "Triage last night's issues." },
-              "max_cost_usd": 2 } }
+  "target": { "kind": "start_run", "agent_id": "triage", "input": { "content": "Triage last night's issues." } } }
 ```
 
 A source is a cron line of five fields in an IANA zone (default UTC), `{at}` for one time (the trigger turns itself off
 after it fires), or `{every_s, start_at?}` for every N seconds, from 60 to a year and a day, on the grid from `start_at`. A time a clock
 change repeats fires once, at its first pass; one it skips fires at the first time after the gap. Each next time is
-reckoned from the last nominal one, so a timer that wakes late does not drift. Every run a trigger starts is capped: by
-the target's `max_cost_usd`, else by the agent's default (its definition's `max_cost_usd`) as it stands when the firing
-starts. A target with neither is `422`, and a firing that finds neither (the default removed since) fails, so no trigger
-starts an uncapped run, a workflow agent's included ([workflow runs](#a-workflow-run-under-its-cap)). The one
-exception is a connected agent ([native agents](../../docs/native-agents.md)): its own CLI keeps its own limits and
-AgentRun cannot hold it to a dollar cap, so a trigger on one takes no `max_cost_usd` (on the target or as the agent's
-default) and no `effort`, each `422 not_allowed`, and its runs start uncapped, as the ones a caller starts do. Each run's
+reckoned from the last nominal one, so a timer that wakes late does not drift. A trigger needs no cap, and a target
+names `max_cost_usd` only when the person asks for one. A run it starts is capped by the target's `max_cost_usd`, else
+by the agent's default (its definition's `max_cost_usd`) as it stands when the firing starts, else it starts with no cap,
+as a run a caller starts with none does (a hosted install may apply its own default, named in the run's
+`cost.cap_usd`). A connected agent ([native agents](../../docs/native-agents.md)) is the exception: its own CLI keeps its
+own limits and AgentRun cannot hold it to a dollar cap, so a trigger on one takes no `max_cost_usd` (on the target or as
+the agent's default) and no `effort`, each `422 not_allowed`, and its runs start uncapped, as the ones a caller starts
+do. Each run's
 input ends with a line naming the schedule and the time it fired for, in its zone, and the run's `trigger` names the
 trigger and the firing, in the run's view and in the runs lists (`GET /v2/runs`, `GET /v2/agents/{id}/runs`) alike;
 a run a caller started has `trigger: null`.
@@ -4433,7 +4449,7 @@ serves these routes alone:
   `GET /runs`), timeline, messages, stop, cancel, kill (`501` here, as above), cap raise (`PATCH /runs/{id}`) and grade
   (`PUT /runs/{id}/grade`);
 - a run's usage lines (`GET /runs/{id}/usage`): what its `cost.usd` joins, by meter, cut of the host's secrets as the
-  run's read is;
+  run's read is; and its trace (`GET /runs/{id}/trace`), whose model and tool spans are cut as its timeline is;
 - its files (`GET /runs/{id}/files`, `GET /runs/{id}/files/{path}`) and [uploads](#uploads) (`/files`);
 - an ended run's share bundle (`GET /runs/{id}/export`, with its `?restore=`), the `agentrun.share/1` document the full
   server answers, cut by the same scrubber: `409` before the run ends. A workflow run's bundle carries its graph, cut,

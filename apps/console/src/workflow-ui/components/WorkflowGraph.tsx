@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { cn } from "@/lib/utils";
-import { drawWorkflowGraph, type GraphInput, type GraphMarks, hitOf } from "@/lib/wfGraph";
+import { cn } from "../lib/cn";
+import { drawWorkflowGraph, type GraphInput, type GraphMarks, hitOf } from "../lib/wfGraph";
 
 const PULSE_MS = 1600;
 

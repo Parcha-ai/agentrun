@@ -1,11 +1,12 @@
 import { Pause, Play } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { NodeDrawer } from "@/components/NodeDrawer";
-import { GraphLegend, WorkflowGraph } from "@/components/WorkflowGraph";
-import { Button } from "@/components/ui/button";
-import { Chip } from "@/components/ui/chip";
-import { costOf, elapsed, elapsedNow, isFinal, itemCounts, type RunGraph, runMarks, type Selection, usd } from "@/lib/runGraph";
-import { cn } from "@/lib/utils";
+import { NodeDrawer } from "./NodeDrawer";
+import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
+import { Button } from "../ui/button";
+import { Chip } from "../ui/chip";
+import { costOf, elapsed, elapsedNow, isFinal, itemCounts, type RunGraph, runMarks, type Selection, usd } from "../lib/runGraph";
+import { cn } from "../lib/cn";
+import type { GraphActions, LoadRunGraph, ReadRunFile } from "../client";
 
 /** A refusal asking again cannot change: the route or the run is not there, or the request is not allowed. */
 export const isPermanent = (e: unknown) => [400, 401, 403, 404, 405, 410, 422].includes((e as { status?: number } | null)?.status ?? 0);
@@ -13,7 +14,7 @@ export const isPermanent = (e: unknown) => [400, 401, 403, 404, 405, 410, 422].i
 /** Reads a workflow run's graph now and again every `everyMs` until the run has ended (a paused run is still read: it
  *  can be resumed elsewhere). A retryable refusal (the store busy with the run's own write) is asked again after the wait
  *  the server names, and the last graph read stays shown; `readAt` says when that was. */
-export function useRunGraph(load: (signal: AbortSignal) => Promise<RunGraph>, { everyMs = 1000, key = "", enabled = true }: { everyMs?: number; key?: string; enabled?: boolean } = {}) {
+export function useRunGraph(load: LoadRunGraph, { everyMs = 1000, key = "", enabled = true }: { everyMs?: number; key?: string; enabled?: boolean } = {}) {
   const [data, setData] = useState<RunGraph | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [readAt, setReadAt] = useState(0);
@@ -49,11 +50,11 @@ export function useRunGraph(load: (signal: AbortSignal) => Promise<RunGraph>, { 
   return { data, error, readAt, reload: () => setNudge((n) => n + 1) };
 }
 
-export type GraphActions = { onPause?: () => void; onResume?: () => void; busy?: "pause" | "resume" | null };
+export type { GraphActions };
 
 /** A workflow run as a live graph: the totals, pause and resume, the graph with each node's and item's state, and the
- *  drawer for the node or item picked. */
-export function RunGraphView({ data, actions = {}, fileUrl, initial = null, lastRead, shared = false }: { data: RunGraph; actions?: GraphActions; fileUrl: (ref: string) => string; initial?: Selection; lastRead?: number; shared?: boolean }) {
+ *  drawer for the node or item picked. `readFile`: the host's read of a run file, for the drawer's images. */
+export function RunGraphView({ data, actions = {}, readFile, initial = null, lastRead, shared = false }: { data: RunGraph; actions?: GraphActions; readFile: ReadRunFile; initial?: Selection; lastRead?: number; shared?: boolean }) {
   const [selected, setSelected] = useState<Selection>(initial);
   const marks = useMemo(() => runMarks(data, selected), [data, selected]);
   const final = isFinal(data.run.status);
@@ -95,7 +96,7 @@ export function RunGraphView({ data, actions = {}, fileUrl, initial = null, last
         </div>
         {selected && (
           <div data-node-drawer className="relative flex min-h-0 shrink-0 flex-col border-t lg:w-[460px] lg:border-l lg:border-t-0 lg:shadow-drawer">
-            <NodeDrawer data={data} selected={selected} onSelect={setSelected} onClose={() => setSelected(null)} fileUrl={fileUrl} shared={shared} />
+            <NodeDrawer data={data} selected={selected} onSelect={setSelected} onClose={() => setSelected(null)} readFile={readFile} shared={shared} />
           </div>
         )}
       </div>
