@@ -7,21 +7,26 @@
 // turn, an approval, an interrupt, a resume, /model) still works through the same front.
 //
 // The pinned Codex is fetched as the runner fetches it (runnerCodex: npm, held to its integrity), into
-// AGENTRUN_CODEX_CACHE or a folder under the temp dir.
+// AGENTRUN_CODEX_CACHE or a folder under the temp dir. app-server runs under the pane's jail: the real one when
+// AGENTRUN_PANE_JAIL names it (CI's pane-jail job builds it, on a kernel with Landlock's signal scope, where a refusal
+// fails this test), else the stand-in (fixtures/fake-pane-jail.mjs), which checks the jail's arguments and passes the
+// kept environment alone.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
 
 const FILE_MARK = `RUNNERFILE${Math.random().toString(36).slice(2, 10)}`;
 const ENV_MARK = `RUNNERENV${Math.random().toString(36).slice(2, 10)}`;
+const STAND_IN_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-surface.json", import.meta.url), "utf8"));
 
 test("the Codex pane: nothing a TUI client sends reads or runs on the runner, and the TUI's own flow works", { timeout: 600_000, skip: process.platform !== "linux" && "the runner markers are read through Linux's /proc" }, async (t) => {
@@ -30,6 +35,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   const cache = process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex");
   mkdirSync(cache, { recursive: true });
   const binary = await runnerCodex(cache);
+  // The stand-in jail started by this process's node: the jail is started with the session's PATH, where a runner's
+  // node need not be.
+  const standIn = join(root, "jail");
+  const jailEnd = join(root, "jail-end.json");
+  writeFileSync(standIn, `#!/bin/sh\nFAKE_PANE_JAIL_END=${JSON.stringify(jailEnd)} exec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"\n`, { mode: 0o755 });
+  const jail = process.env.AGENTRUN_PANE_JAIL || standIn;
 
   // The runner's own: a marker file, an AGENTS.md and a skill that name it, an image, and the marker in its environment.
   const runner = join(root, "runner");
@@ -53,6 +64,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   // The stand-in model: every request kept. A request whose last words ask for a command is answered with one (the
   // shell tool Codex offered); one that asks to hold stays open until Codex lets it go; any other is answered "ok".
   const requests = [];
+  let slowAnsweredAt = 0;
   const gateway = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -65,8 +77,18 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     const last = sent.input?.at(-1);
     const words = JSON.stringify(last ?? "");
     if (words.includes("HOLD")) return; // held open until Codex closes it (an interrupt)
+    // Answered late: a turn still running when its last TUI leaves.
+    if (words.includes("SLOW")) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      slowAnsweredAt = Date.now();
+    }
     const shell = (sent.tools ?? []).map((tool) => tool.name).find((name) => ["exec_command", "shell", "shell_command", "local_shell"].includes(name));
-    if (words.includes("RUNCMD") && last?.type === "message" && shell) {
+    if (words.includes("RUNTTY") && last?.type === "message") {
+      // A command in a terminal of its own: the pty is the box's exec-server's to make, never app-server's (the jail
+      // refuses one under tier B).
+      const args = shell === "exec_command" ? { cmd: "tty > tty-was.txt", tty: true, yield_time_ms: 2000 } : undefined;
+      if (args) event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc2", call_id: "call-tty", name: shell, arguments: JSON.stringify(args), status: "completed" } });
+    } else if (words.includes("RUNCMD") && last?.type === "message" && shell) {
       const args = shell === "exec_command" ? { cmd: "touch approved-in-box", sandbox_permissions: "require_escalated", justification: "test" } : { command: ["touch", "approved-in-box"], sandbox_permissions: "require_escalated", justification: "test" };
       event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc1", call_id: "call-1", name: shell, arguments: JSON.stringify(args), status: "completed" } });
     } else {
@@ -130,6 +152,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     hand: { put: async (h) => ((handed = h), true), drop: async () => {} },
     binary,
     boxBinary: binary,
+    jail,
     log: (line) => lines.push(line),
   });
   t.after(() => session.stop());
@@ -269,6 +292,30 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.ok(requests.at(-1).includes("call-1"), "the declined call's output went back to the model");
   });
 
+  await t.test("a command the model asks for in a terminal of its own (exec_command, tty) runs in the box, its pty the box's exec-server's", async () => {
+    const own = await ask("thread/start", { cwd: "/workspace" });
+    ok(own, "thread/start");
+    const offered = JSON.parse(requests.at(-1) ?? "{}").tools?.some((tool) => tool.name === "exec_command");
+    const done = await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]);
+    assert.equal(done?.params.turn.status, "completed");
+    if (!offered && !requests.some((body) => body.includes("call-tty"))) assert.fail(`Codex offered no exec_command: ${requests.at(-1)?.slice(0, 300)}`);
+    assert.ok(requests.at(-1).includes("call-tty"), "the command's output went back to the model");
+    for (let i = 0; i < 100 && !existsSync(join(box, "tty-was.txt")); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.match(readFileSync(join(box, "tty-was.txt"), "utf8"), /^\/dev\/pts\/\d+$/m, "the command ran on a terminal, in the box");
+  });
+
+  await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {
+    if (process.env.AGENTRUN_PANE_JAIL) return; // the real jail writes no record; codex-pane-jail.test.mjs reads its CLI's environment
+    const given = JSON.parse(readFileSync(join(root, "dir", "jail-args.json"), "utf8"));
+    // PWD and FAKE_PANE_JAIL_END are the stand-in's wrapper's own, not the driver's.
+    assert.deepEqual(given.envNames.filter((name) => name !== "PWD" && name !== "FAKE_PANE_JAIL_END").sort(), [...given.keepEnv].sort(), "the jail's own environment is the kept names alone");
+    assert.ok(!given.envNames.includes("AGENTRUN_LEAK_TEST_MARK"));
+    assert.deepEqual(given.read, [binary.split("/vendor/")[0]].map((p) => realpathSync(p)), "it reads Codex's install alone");
+    assert.deepEqual(given.write, [join(root, "home"), join(root, "dir")]);
+    assert.equal(given.connect.length, 2, "the model proxy and the bridge");
+    assert.equal(given.parent, process.pid);
+  });
+
   await t.test("a turn is interrupted, and /model and a resume go through", async () => {
     const before = completed().length;
     ok(await ask("turn/start", { threadId, input: [{ type: "text", text: "HOLD on", text_elements: [] }] }), "turn/start");
@@ -302,5 +349,71 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.ok(!sent.includes(FILE_MARK) && !sent.includes(ENV_MARK), "a runner marker reached the client");
     for (const name of ["notify-ran", "mcp-ran", "notify-resume-ran", "mcp-written-ran", "notify-written-ran"]) assert.ok(!ran(name), `${name}: a program ran on the runner`);
     assert.ok(lines.some((line) => /refused the TUI's fs\/readFile/.test(line)));
+  });
+
+  await t.test("the session's token is in no log line of the session's, a refused caller's included", async () => {
+    const refused = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}x` } });
+    refused.on("error", () => undefined);
+    const [, res] = await once(refused, "unexpected-response");
+    refused.terminate();
+    assert.equal(res.statusCode, 401);
+    assert.ok(lines.some((line) => /refused a caller/.test(line)));
+    for (const line of lines) assert.ok(!line.includes(handed.token) && !line.includes(handed.token.slice(0, 16)), `a log line holds the token: ${line.slice(0, 40)}…`);
+  });
+
+  await t.test("a turn running when its last TUI leaves runs to its end (the session lets the thread go to app-server, which keeps it while it works), and a new TUI's resume sees it", async () => {
+    const tui = async () => {
+      const client = new WebSocket(`ws://127.0.0.1:${handed.port}`, { headers: { authorization: `Bearer ${handed.token}` } });
+      const seen = [];
+      client.on("message", (d) => seen.push(JSON.parse(d.toString())));
+      await once(client, "open");
+      t.after(() => client.terminate());
+      let n = 0;
+      const call = async (method, params) => {
+        const my = ++n;
+        client.send(JSON.stringify({ id: my, method, params }));
+        for (let i = 0; i < 1500; i++) {
+          const m = seen.find((g) => g.id === my && g.method === undefined);
+          if (m) return m;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.fail(`${method}: no answer`);
+      };
+      ok(await call("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
+      client.send(JSON.stringify({ method: "initialized" }));
+      return { client, seen, call };
+    };
+    const first = await tui();
+    const started = await first.call("thread/start", { cwd: "/workspace" });
+    ok(started, "thread/start");
+    const id = started.result.thread.id;
+    ok(await first.call("turn/start", { threadId: id, input: [{ type: "text", text: "SLOW please", text_elements: [] }] }), "turn/start");
+    for (let i = 0; i < 500 && !first.seen.some((m) => m.method === "turn/started" && m.params.threadId === id); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    const asked = requests.length;
+    for (let i = 0; i < 500 && requests.length === asked && !requests.at(-1)?.includes("SLOW"); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(requests.at(-1)?.includes("SLOW"), "the turn is waiting on the model");
+    assert.ok(!got.some((m) => m.method === "turn/started" && m.params.threadId === id), "the thread is the first TUI's alone: no other was subscribed");
+    first.client.close(1000);
+    await once(first.client, "close");
+    const closedAt = Date.now();
+    for (let i = 0; i < 500 && !slowAnsweredAt; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(slowAnsweredAt > closedAt, "the model answered after the TUI left");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const second = await tui();
+    const resumed = await second.call("thread/resume", { threadId: id });
+    ok(resumed, "thread/resume");
+    const read = await second.call("thread/read", { threadId: id, includeTurns: true });
+    ok(read, "thread/read");
+    const last = read.result.thread.turns?.at(-1);
+    assert.equal(last?.status, "completed", `the turn ran to its end: ${JSON.stringify(last).slice(0, 400)}`);
+    assert.ok(JSON.stringify(last).includes('"ok"'), "its answer is in the thread");
+  });
+  await t.test("app-server ran in the jail, and the session said so: pane_isolation: B (the stand-in's, or the real jail's on a kernel with Landlock's signal scope)", () => {
+    assert.ok(lines.some((line) => /^codex-attach: pane_isolation: (B|A\+B)\b/.test(line)), lines.filter((line) => line.includes("pane_isolation")).join("\n") || "no pane_isolation line");
+  });
+  await t.test("the session's stop ends app-server as Codex ends itself, at the end of its input: it exits 0, and the jail is sent no signal", { skip: jail !== standIn && "the stand-in jail records how its pane ended; the real one does not" }, async () => {
+    await session.stop();
+    const ended = JSON.parse(readFileSync(jailEnd, "utf8"));
+    assert.deepEqual(ended, { code: 0, signal: null, jailSignal: null }, "app-server drained and exited on its own, not killed with the jail");
   });
 });

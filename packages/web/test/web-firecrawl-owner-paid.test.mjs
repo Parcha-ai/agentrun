@@ -17,18 +17,17 @@ const START = Date.parse("2026-12-02T12:00:00Z");
 const guardOf = (net) => ({ fetch: (url, options) => publicFetch(url, { lookup: net.lookup, fetchImpl: net.fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup: net.lookup, ...options }), html: readPage });
 
 /** A cap as serve's paidRequest books: it holds `heldOf(fee)` (the fee's price where it says none), and settles a 2xx at
- *  what `charged` says, never above the hold, a 4xx at $0. Each fee it was asked and each booking kept. */
+ *  what its send says it cost (settledUsd), never above the hold, a 4xx at $0. Each fee it was asked and each booking
+ *  kept. */
 function capOf(heldOf = () => undefined) {
   const fees = [];
   const booked = [];
-  const pay = async (fee, send, charged, settled) => {
+  const pay = async (fee, send) => {
     fees.push(fee);
     const held = heldOf(fee) ?? fee.usd;
-    const response = await send(held);
-    const said = charged?.();
-    booked.push({ by: fee.by, usd: response.status >= 400 && response.status < 500 ? 0 : typeof said === "number" ? Math.min(said, held) : held });
-    settled?.(true);
-    return response;
+    const said = await send(held);
+    booked.push({ by: fee.by, usd: web.settledUsd(said, held) });
+    return web.settledCharge(said, held);
   };
   return { pay, fees, booked };
 }

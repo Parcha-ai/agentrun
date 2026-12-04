@@ -15,12 +15,9 @@
 import { boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
-import { HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
-import { readFile } from "node:fs/promises";
+import { daemonAt, HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
 import { dateOf, isWhole } from "./hosted/values.js";
-import { createHash, randomBytes } from "node:crypto";
-import { promisify } from "node:util";
-import { gzip as gzipCallback } from "node:zlib";
+import { randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
 import type { ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
@@ -134,32 +131,19 @@ const LABEL_VALUE_BYTES = 63;
 const LABEL_COUNT = 32;
 const ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
 const ARGV = (i: number) => `AGENTRUN_ARGV_${i}`;
-/** The daemon files a provider of this process compressed ahead of its first create (primeUpload). */
-const primed = new Set<string>();
-/** Reads and compresses the daemon at `path` in the background, once per path in this process, so the server's first
- *  create uploads it as fast as its later ones (the compression took 0.2 s to 2.9 s of the first create's upload under
- *  load, 12-03). A file that is not there is create's to say (daemon_read), never this. */
+/** Reads the daemon at `path` and starts its gzip (daemonAt's, the one every create uploads) after the constructor
+ *  returns, so the server's first create finds it made (the compression took 0.2 s to 2.9 s of the first create's
+ *  upload under load, 12-03). A file that is not there is create's to say (daemon_read), never this. */
 function primeUpload(path: string): void {
-	if (primed.has(path)) return;
-	primed.add(path);
-	readFile(path).then((bytes) => compressedOf(bytes)).catch(() => primed.delete(path));
+	setImmediate(() => {
+		try {
+			daemonAt(path).gz().catch(() => {});
+		} catch {
+			// No daemon to read: create says so.
+		}
+	});
 }
 const UPLOAD_PIECE_CHARS = 1 << 20;
-/** The last content an upload compressed, by its sha256, and its gzip (level 3: within 5% of level 6's size at half
- *  its time). One entry: a server uploads one daemon per architecture, so a second content replaces the first. */
-let compressed: { readonly sha: string; readonly gzip: Promise<Buffer> } | undefined;
-/** Compressed on libuv's pool, never on the event loop: a server's other runs go on while its first create compresses. */
-const compressedOf = (bytes: Uint8Array): Promise<Buffer> => {
-	const sha = createHash("sha256").update(bytes).digest("hex");
-	if (compressed?.sha !== sha) {
-		const gzip = promisify(gzipCallback)(bytes, { level: 3 });
-		compressed = { sha, gzip };
-		gzip.catch(() => {
-			if (compressed?.gzip === gzip) compressed = undefined;
-		});
-	}
-	return compressed.gzip;
-};
 
 /** Archil's states as the adapter's (T SandboxStatus). */
 const STATES: Readonly<Record<string, Machine["state"] | "none">> = {
@@ -363,15 +347,12 @@ export class ArchilHost implements MachineHost {
 	}
 
 	/**
-	 * Puts bytes at path as root: gzip-compressed, then base64 text through exec's stdin in pieces, decoded and
-	 * decompressed by root (the box image is Debian's, with gzip). For the daemon, about a third of the bytes the
-	 * adapter's default (uploadThroughExec, base64 alone) sends: the upload was the longest step of a create (1.2 s of
-	 * 8.5 MB, 12-03). The compressed bytes are kept for the last content uploaded (compressedOf), so a server's creates
-	 * after its first compress nothing.
+	 * Puts bytes at path as root: base64 text through exec's stdin in 1 MiB pieces, decoded by root. The daemon comes
+	 * here already as its gzip (the adapter's, unpacked by install), so nothing is compressed again.
 	 */
 	async upload(id: string, path: string, bytes: Uint8Array, ctx: HostCall): Promise<void> {
-		const text = (await compressedOf(bytes)).toString("base64");
-		const proc = await this.exec(id, ["sh", "-c", 'umask 077 && head -c "$2" | base64 -d | gzip -dc > "$1"', "sh", path, String(text.length)], ctx);
+		const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+		const proc = await this.exec(id, ["sh", "-c", 'umask 077 && head -c "$2" | base64 -d > "$1"', "sh", path, String(text.length)], ctx);
 		const said: Uint8Array[] = [];
 		const drained = Promise.all([proc.stdout, proc.stderr].map(async (stream) => {
 			for await (const chunk of stream) said.push(chunk);

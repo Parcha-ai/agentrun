@@ -556,7 +556,7 @@ Route: `PUT /files/{file_id}`.
 
 ### `agentrun harness install HARNESS`
 
-Install a harness AgentRun runs only once its owner installs it (goose, cursor, agy, antigravity, or a recipe file's), then restart AgentRun.
+Install a harness AgentRun runs only once its owner installs it (by a name its server installs, or a recipe file's), then restart AgentRun.
 
 Route: none, it runs on this machine.
 
@@ -1518,6 +1518,15 @@ Route: none, it runs on this machine.
 - `--dir DIR` (string, this CLI's own): into DIR/agentrun-cli (a project's .claude/skills or .agents/skills, say)
 
 ## slack
+
+### `agentrun slack bridge`
+
+Put an agent in Slack: run the Slack bridge (agentrun-slack) against this AgentRun; a mention starts a run, it streams into the thread, replies steer it.
+
+Route: none, it runs on this machine.
+
+- `--base-url URL` (string, this CLI's own): the AgentRun the bridge talks to (default: as every command finds it)
+- `--data DIR` (string, this CLI's own): the data directory of the AgentRun on this machine (default ~/.agentrun)
 
 ### `agentrun slack deliveries`
 
