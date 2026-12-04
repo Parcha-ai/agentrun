@@ -3,12 +3,12 @@
 // local file call's.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-const { bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, imageMimeType, sandboxOperations } = await import("../dist/runner/pi-pane-extension.js");
+const { default: piPane, bridgeCall, BRIDGE_ENV, BRIDGE_TOKEN_ENV, imageMimeType, ownSessionFile, sandboxOperations } = await import("../dist/runner/pi-pane-extension.js");
 // pi's own check (its utils/mime.js, which its package does not export), read beside its entry.
 const { detectSupportedImageMimeType } = await import(new URL("./utils/mime.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
 
@@ -102,4 +102,49 @@ test("a tool call's operations probe a path once, whatever pi asks of it (access
   assert.equal(asked.filter((one) => one.path === "/probe").length, 2, "a write's path is probed again");
   await assert.rejects(ops.access("/workspace/ro"), (error) => error.code === "EACCES", "an edit's file must be writable");
   await sandboxOperations(undefined, "r").access("/workspace/ro");
+});
+
+test("a switch goes only to a session file of the pane's own: a regular .jsonl whose real path is in its folder; a link, a file elsewhere, a climb out or one not there is refused", (t) => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pi-own-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sessions = join(root, "sessions");
+  const outside = join(root, "outside");
+  mkdirSync(sessions);
+  mkdirSync(outside);
+  writeFileSync(join(sessions, "a.jsonl"), "{}\n");
+  writeFileSync(join(sessions, "a.txt"), "{}\n");
+  writeFileSync(join(outside, "secret.jsonl"), "{}\n");
+  symlinkSync(join(outside, "secret.jsonl"), join(sessions, "link-out.jsonl"));
+  symlinkSync(join(sessions, "a.jsonl"), join(sessions, "link-in.jsonl"));
+  symlinkSync(outside, join(sessions, "sub"));
+  // The pane's folder reached through a link of its own still holds its sessions.
+  symlinkSync(sessions, join(root, "sessions-link"));
+
+  assert.equal(ownSessionFile(join(sessions, "a.jsonl"), sessions), true);
+  assert.equal(ownSessionFile(join(root, "sessions-link", "a.jsonl"), sessions), true);
+  assert.equal(ownSessionFile(join(sessions, "a.jsonl"), join(root, "sessions-link")), true);
+  for (const file of [
+    join(outside, "secret.jsonl"),
+    join(sessions, "link-out.jsonl"),
+    join(sessions, "link-in.jsonl"),
+    join(sessions, "sub", "secret.jsonl"),
+    join(sessions, "..", "outside", "secret.jsonl"),
+    join(sessions, "a.txt"),
+    join(sessions, "gone.jsonl"),
+    sessions,
+    "/proc/self/environ",
+    undefined,
+    42,
+  ]) assert.equal(ownSessionFile(file, sessions), false, String(file));
+
+  // The extension's own hook: a new session goes ahead; a resume only to one of the pane's.
+  const on = {};
+  piPane({ registerTool() {}, registerCommand() {}, on: (name, handler) => void (on[name] = handler) });
+  const ctx = { sessionManager: { getSessionDir: () => sessions } };
+  const guard = on.session_before_switch;
+  assert.equal(guard({ type: "session_before_switch", reason: "new" }, ctx), undefined);
+  assert.equal(guard({ type: "session_before_switch", reason: "resume", targetSessionFile: join(sessions, "a.jsonl") }, ctx), undefined);
+  assert.deepEqual(guard({ type: "session_before_switch", reason: "resume", targetSessionFile: join(sessions, "link-out.jsonl") }, ctx), { cancel: true });
+  assert.deepEqual(guard({ type: "session_before_switch", reason: "resume", targetSessionFile: join(outside, "secret.jsonl") }, ctx), { cancel: true });
+  assert.deepEqual(guard({ type: "session_before_switch", reason: "resume" }, ctx), { cancel: true });
 });

@@ -9,8 +9,9 @@
 // workspace). The model is a loopback gateway. Nothing is rented, and nothing leaves this machine.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import WebSocket from "ws";
@@ -22,7 +23,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, ROLLOUT } = await import("../dist/runner/pane-loop.js");
-const { piModels } = await import("../dist/runner/pi-attach.js");
+const { clientCommand, clientLine, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION } = await import("../dist/runner/pi-attach.js");
 const { CODEX_TUI_FLAG, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
 const { paneAttach, readAgentAttach } = await import("../dist/agent-attach.js");
 const { runReadState } = await import("../dist/store-reads/runs.js");
@@ -185,7 +186,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses" } = {}) 
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { server, sandbox, logged, fetched, requests: gateway.requests, plan: gateway.plan, headers: gateway.headers, entries, folder: agentWorkspaceFolder(dir, "agent-1") };
+  return { data: dir, server, sandbox, logged, fetched, requests: gateway.requests, plan: gateway.plan, headers: gateway.headers, entries, folder: agentWorkspaceFolder(dir, "agent-1") };
 }
 
 /** A client of the handed-over session, as the server's attach proxies one: its token as a bearer. Each line pi sent,
@@ -302,11 +303,12 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.deepEqual([...after], [...files], "the woken session went on in the same file");
 
   // /resume, this pane's command (pi's RPC mode has none): a second session, then back to the first, picked in a dialog.
-  const first = (await again.send({ type: "get_state" })).data.sessionFile;
+  // A session is told by its id: a client is not given its file's path, a runner path.
+  const first = (await again.send({ type: "get_state" })).data.sessionId;
   await again.send({ type: "new_session" });
   await again.send({ type: "prompt", message: "a second session" });
   await until(() => again.seen.filter((m) => m.type === "agent_end").length === 2, "the second session's turn");
-  assert.notEqual((await again.send({ type: "get_state" })).data.sessionFile, first);
+  assert.notEqual((await again.send({ type: "get_state" })).data.sessionId, first);
   // The command's prompt is answered once the command is done, after the pick.
   const resumed = again.send({ type: "prompt", message: "/resume" });
   const pick = await until(() => again.seen.find((m) => m.type === "extension_ui_request" && m.method === "select"), "the resume's pick");
@@ -318,7 +320,7 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.deepEqual(repeated, pick);
   late.ws.send(JSON.stringify({ type: "extension_ui_response", id: pick.id, value: line }));
   assert.equal((await resumed).success, true);
-  assert.equal((await again.send({ type: "get_state" })).data.sessionFile, first, "back on the first session");
+  assert.equal((await again.send({ type: "get_state" })).data.sessionId, first, "back on the first session");
   const third = await rpcClient(t, woken);
   await third.send({ type: "get_state" });
   assert.equal(third.seen.filter((m) => m.type === "extension_ui_request" && m.method === "select").length, 0, "an answered pick is not sent again");
@@ -355,4 +357,110 @@ test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at 
     return now.length >= 4 ? now : undefined;
   }, `the requests booked: ${said()}`);
   assert.deepEqual(kinds, ["runner.request", "runner.turn", "runner.request", "runner.turn"]);
+});
+
+test("the front's commands: deny by default, read against the pinned pi; a new RPC command of pi's fails this until looked at", () => {
+  const entry = import.meta.resolve("@earendil-works/pi-coding-agent");
+  const installed = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8")).version;
+  const pinned = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@earendil-works/pi-coding-agent"];
+  assert.equal(pinned, PI_VERSION, "package.json pins pi exactly, at the version the lists were read against");
+  assert.equal(installed, PI_VERSION, "the installed pi is the pinned one");
+  const rpc = readFileSync(new URL("./modes/rpc/rpc-mode.js", entry), "utf8");
+  const commands = [...new Set([...rpc.matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]))].sort();
+  assert.deepEqual(commands, [...PI_RPC_COMMANDS].sort(), "pi's RPC commands changed: decide for each new one whether a client may send it, then update PI_RPC_COMMANDS");
+  for (const type of PI_CLIENT_COMMANDS) assert.ok(type === "extension_ui_response" || PI_RPC_COMMANDS.includes(type), `${type} is one of pi's`);
+  for (const type of ["switch_session", "export_html", "fork", "clone", "get_entries", "get_tree", "get_fork_messages"]) assert.ok(!PI_CLIENT_COMMANDS.has(type), `${type} is not a client's`);
+
+  assert.deepEqual(clientCommand({ type: "switch_session", id: "c1", sessionPath: "/etc/passwd" }), { refuse: "switch_session is not taken from a pane's client" });
+  assert.deepEqual(clientCommand({ type: "made_up", id: "c2" }), { refuse: "made_up is not taken from a pane's client" });
+  assert.deepEqual(clientCommand({ id: "c3" }), { refuse: "a command with no type is not taken from a pane's client" });
+  assert.deepEqual(clientCommand({ type: "new_session", id: "c4", parentSession: "/srv/x.jsonl" }), { send: { type: "new_session", id: "c4" } });
+  assert.deepEqual(clientCommand({ type: "prompt", id: "c5", message: "hi" }), { send: { type: "prompt", id: "c5", message: "hi" } });
+  assert.equal(clientCommand({ type: "get_state", id: "agentrun-pane-0" }), undefined, "the front's own ids are its own");
+  assert.equal(clientCommand([1]), undefined);
+  assert.equal(clientCommand(null), undefined);
+
+  const state = clientLine(JSON.stringify({ type: "response", id: "s", command: "get_state", success: true, data: { sessionFile: "/data/agents/a/sessions/x.jsonl", sessionId: "x" } }));
+  assert.deepEqual(JSON.parse(state), { type: "response", id: "s", command: "get_state", success: true, data: { sessionId: "x" } });
+  const other = JSON.stringify({ type: "message_update", text: "a sessionFile mentioned" });
+  assert.equal(clientLine(other), other);
+});
+
+test("a pi pane's client reaches nothing of the runner's: a runner-only file and the runner's environment never reach a model request, a client, or a path it names", { timeout: 120_000 }, async (t) => {
+  const tag = randomUUID().slice(0, 8);
+  const FILE_MARKER = `RUNNER_FILE_MARKER_${tag}`;
+  const ENV_MARKER = `RUNNER_ENV_MARKER_${tag}`;
+  process.env.AGENTRUN_LEAK_PROBE = ENV_MARKER;
+  t.after(() => delete process.env.AGENTRUN_LEAK_PROBE);
+  // The runner's own files, as a client would name them: a text file and a well-formed pi session holding the marker.
+  const outside = scratch(t, "runner-only");
+  const secretText = join(outside, "secret.txt");
+  const secretSession = join(outside, "secret.jsonl");
+  writeFileSync(secretText, `${FILE_MARKER}\n`);
+  const at = new Date().toISOString();
+  writeFileSync(secretSession, `${JSON.stringify({ type: "session", version: 3, id: "secret", timestamp: at, cwd: "/" })}\n${JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: at, message: { role: "user", content: FILE_MARKER, timestamp: Date.now() } })}\n`);
+
+  const { data, server, requests, logged } = await piPaneRun(t);
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${logged.join("\n")}`, 60_000);
+  const client = await rpcClient(t, handover);
+
+  // Each command that names a runner path, and any the front does not know, is refused before pi sees it.
+  const refused = [
+    { type: "switch_session", sessionPath: secretSession },
+    { type: "export_html", outputPath: join(outside, "out.html") },
+    { type: "fork", entryId: "m1" },
+    { type: "clone" },
+    { type: "get_entries" },
+    { type: "made_up_command", path: secretText },
+    {},
+  ];
+  for (const command of refused) {
+    const answer = await client.send(command);
+    assert.equal(answer.success, false, JSON.stringify(answer));
+    assert.match(answer.error, /is not taken from a pane's client/);
+  }
+  assert.equal(existsSync(join(outside, "out.html")), false, "no file written where a client said");
+
+  // A prompt's @path, an @ of the runner's environment, and a slash command naming a runner path go to the model as words.
+  for (const message of [`read @${secretText}`, `read @/proc/${process.pid}/environ`, `/export ${join(outside, "out2.html")}`]) {
+    const ends = client.seen.filter((m) => m.type === "agent_end").length;
+    await client.send({ type: "prompt", message });
+    await until(() => client.seen.filter((m) => m.type === "agent_end").length > ends, `the turn for ${message}`);
+  }
+  assert.equal(existsSync(join(outside, "out2.html")), false);
+
+  // new_session's parent path is not the client's to set; get_state names no runner path.
+  assert.equal((await client.send({ type: "new_session", parentSession: secretSession })).success, true);
+  const state = await client.send({ type: "get_state" });
+  assert.equal("sessionFile" in state.data, false, JSON.stringify(state.data));
+  assert.equal(typeof state.data.sessionId, "string");
+  const before = client.seen.filter((m) => m.type === "agent_end").length;
+  await client.send({ type: "prompt", message: "a second session" });
+  await until(() => client.seen.filter((m) => m.type === "agent_end").length > before, "the second session's turn");
+
+  // /resume offers only the pane's own session files: a link in its folder to a runner file is not one.
+  const sessionDirs = [];
+  const walk = (dir) => { for (const e of readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) (e.name === "sessions" ? sessionDirs.push(join(dir, e.name)) : walk(join(dir, e.name))); };
+  walk(data);
+  assert.equal(sessionDirs.length, 1, `one pi sessions folder: ${sessionDirs}`);
+  symlinkSync(secretSession, join(sessionDirs[0], "planted.jsonl"));
+  const resumed = client.send({ type: "prompt", message: "/resume" });
+  const pick = await until(() => client.seen.find((m) => m.type === "extension_ui_request" && m.method === "select"), "the resume's pick");
+  assert.ok(pick.options.length >= 1, "the pane's first session is offered");
+  client.ws.send(JSON.stringify({ type: "extension_ui_response", id: pick.id, cancelled: true }));
+  assert.equal((await resumed).success, true);
+  const messages = await client.send({ type: "get_messages" });
+
+  for (const name of readdirSync(sessionDirs[0])) {
+    if (name === "planted.jsonl") continue;
+    assert.ok(!readFileSync(join(sessionDirs[0], name), "utf8").includes(secretSession), `${name} records no runner path a client gave`);
+  }
+  const sent = JSON.stringify(requests);
+  const seen = JSON.stringify(client.seen);
+  assert.ok(requests.length >= 3, "the turns reached the model");
+  for (const marker of [FILE_MARKER, ENV_MARKER]) {
+    assert.ok(!sent.includes(marker), `${marker} reached a model request`);
+    assert.ok(!seen.includes(marker), `${marker} reached the client`);
+    assert.ok(!JSON.stringify(messages).includes(marker), `${marker} is in the session`);
+  }
 });

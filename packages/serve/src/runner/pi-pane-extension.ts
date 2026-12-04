@@ -11,7 +11,8 @@
 //
 // /resume and /tree are pi's interactive commands, which its RPC mode has none of: here as commands of this extension,
 // each a pick (ctx.ui.select, a dialog any RPC client draws) then pi's own switchSession or navigateTree.
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { sep } from "node:path";
 import type { BashOperations, EditOperations, ExtensionAPI, ExtensionCommandContext, ReadOperations, SessionTreeNode, WriteOperations } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, SessionManager } from "@earendil-works/pi-coding-agent";
 
@@ -223,6 +224,19 @@ function treeLines(roots: SessionTreeNode[], onBranch: ReadonlySet<string>): { l
   return out;
 }
 
+/** Whether `file` is a session file of this pane's: a regular file (not a link) ending in .jsonl whose real path is in
+ *  `dir`'s real path, links resolved. pi opens any path it is told to switch to as the runner's user; only the pane's
+ *  own sessions are ever its to open. */
+export function ownSessionFile(file: unknown, dir: string): boolean {
+  if (typeof file !== "string" || !file.endsWith(".jsonl")) return false;
+  try {
+    if (!lstatSync(file).isFile()) return false;
+    return realpathSync(file).startsWith(realpathSync(dir) + sep);
+  } catch {
+    return false;
+  }
+}
+
 export default function piPane(pi: ExtensionAPI): void {
   // Each call's operations are its own: a path probed once per call, the call's signal stopping its programs.
   const tools = [
@@ -234,6 +248,12 @@ export default function piPane(pi: ExtensionAPI): void {
   ];
   for (const tool of tools) pi.registerTool(tool as never);
   pi.on("user_bash", () => ({ operations: sandboxBash(CWD) }));
+  // A switch goes only to a session of this pane's (its /resume's pick, from its own folder): pi's switchSession opens
+  // whatever path it is given, so one named another way (another run's session, a file a link points at) is refused.
+  pi.on("session_before_switch", (event, ctx) => {
+    if (event.reason === "new" && event.targetSessionFile === undefined) return undefined;
+    return ownSessionFile(event.targetSessionFile, ctx.sessionManager.getSessionDir()) ? undefined : { cancel: true };
+  });
   pi.on("before_agent_start", (event) => {
     (event as { systemPromptOptions: { cwd: string } }).systemPromptOptions.cwd = CWD;
   });
@@ -241,7 +261,8 @@ export default function piPane(pi: ExtensionAPI): void {
     description: "Resume another session of this pane",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
       const here = ctx.sessionManager.getSessionFile();
-      const sessions = (await SessionManager.listAll(ctx.sessionManager.getSessionDir())).filter((info) => info.path !== here).sort((a, b) => b.modified.getTime() - a.modified.getTime());
+      const dir = ctx.sessionManager.getSessionDir();
+      const sessions = (await SessionManager.listAll(dir)).filter((info) => info.path !== here && ownSessionFile(info.path, dir)).sort((a, b) => b.modified.getTime() - a.modified.getTime());
       if (sessions.length === 0) return void ctx.ui.notify("This pane has no other session.", "info");
       const lines = sessions.map(sessionLine);
       const picked = await ctx.ui.select("Resume a session", lines);

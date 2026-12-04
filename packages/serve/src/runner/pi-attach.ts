@@ -23,8 +23,10 @@
 // credential.
 //
 // pi's RPC stream (LF-delimited JSON on its stdin and stdout) is relayed by a front on an ephemeral port behind a
-// capability token minted here (32 random bytes), handed over sealed under the run's claim (`hand`): every frame a
-// client sends goes to pi's stdin, every line pi writes goes to every client. The bridge's token sits in this process's
+// capability token minted here (32 random bytes), handed over sealed under the run's claim (`hand`): a frame a client
+// sends goes to pi's stdin if its command is one a client may send (PI_CLIENT_COMMANDS, deny by default: pi runs as the
+// runner's user, and its commands that name a runner path are not a client's), and every line pi writes goes to every
+// client, get_state's session file path taken out. The bridge's token sits in this process's
 // private folder (0600), read by pi's extension, gone with the session; the sandbox never sees either.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -108,6 +110,49 @@ const START_MS = 60_000;
 const OWN = "agentrun-pane-";
 /** The methods of pi's extension_ui_request that are a dialog pi waits on an answer to. */
 const DIALOGS = new Set(["select", "confirm", "input", "editor"]);
+
+/** The pi this pane's lists below were read against (package.json pins it exactly); a test fails when the installed pi
+ *  is another one, or when its RPC mode's commands are not PI_RPC_COMMANDS. */
+export const PI_VERSION = "1.5.2";
+/** Every command the pinned pi's RPC mode takes (its rpc-mode.js), so that one a newer pi adds is looked at, not let
+ *  through: what a client may send is PI_CLIENT_COMMANDS, and everything else is refused. */
+export const PI_RPC_COMMANDS = [
+  "abort", "abort_bash", "abort_retry", "bash", "clear_queue", "clone", "compact", "cycle_model", "cycle_thinking_level",
+  "export_html", "follow_up", "fork", "get_available_models", "get_available_thinking_levels", "get_commands",
+  "get_entries", "get_fork_messages", "get_last_assistant_text", "get_messages", "get_session_stats", "get_state",
+  "get_tree", "new_session", "prompt", "set_auto_compaction", "set_auto_retry", "set_follow_up_mode", "set_model",
+  "set_session_name", "set_steering_mode", "set_thinking_level", "steer", "switch_session",
+] as const;
+/** What a pane's client may send pi: what `agentrun pi`'s TUI sends, and its answers to pi's dialogs. pi runs as the
+ *  runner's user, and some of its commands name a runner path it then reads or writes (switch_session opens any session
+ *  file, export_html writes anywhere, fork and clone copy one), so the front lets through these alone, deny by default.
+ *  A session is switched to with the pane's /resume, which picks from its own folder (pi-pane-extension.ts). */
+export const PI_CLIENT_COMMANDS: ReadonlySet<string> = new Set([
+  "prompt", "steer", "follow_up", "abort", "bash", "abort_bash", "compact", "new_session", "set_session_name",
+  "get_state", "get_messages", "get_session_stats", "get_available_models", "set_model", "get_available_thinking_levels",
+  "set_thinking_level", "cycle_thinking_level", "extension_ui_response",
+]);
+
+/** A client's frame, as the front takes it: the command to write to pi's stdin, or why it is refused. A command keeps
+ *  only what is the client's to say: new_session's parentSession (a path pi records as the new session's parent) goes. */
+export function clientCommand(command: unknown): { send: Record<string, unknown> } | { refuse: string } | undefined {
+  if (command === null || typeof command !== "object" || Array.isArray(command)) return undefined;
+  const { id, type } = command as { id?: unknown; type?: unknown };
+  if (typeof id === "string" && id.startsWith(OWN)) return undefined;
+  if (typeof type !== "string" || !PI_CLIENT_COMMANDS.has(type)) return { refuse: `${typeof type === "string" ? type : "a command with no type"} is not taken from a pane's client` };
+  const { parentSession: _dropped, ...send } = command as Record<string, unknown>;
+  return { send: type === "new_session" ? send : (command as Record<string, unknown>) };
+}
+
+/** A line of pi's, as a client gets it: get_state's answer without the session file's path, a runner path no client
+ *  needs. Any other line as pi wrote it. */
+export function clientLine(line: string): string {
+  if (!line.includes('"sessionFile"')) return line;
+  const message = JSON.parse(line) as { type?: unknown; data?: { sessionFile?: unknown } };
+  if (message.type !== "response" || message.data === null || typeof message.data !== "object") return line;
+  delete message.data.sessionFile;
+  return JSON.stringify(message);
+}
 
 /** The pinned pi's CLI: the bundle of this package's pi-coding-agent. */
 function pinnedPi(): string {
@@ -362,7 +407,8 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
             continue;
           }
         }
-        for (const client of clients) if (client.readyState === client.OPEN) client.send(line);
+        const sent = clientLine(line);
+        for (const client of clients) if (client.readyState === client.OPEN) client.send(sent);
       }
     });
     const ask = (command: Record<string, unknown>, ms: number) => new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -405,11 +451,12 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
           } catch {
             return;
           }
-          if (command === null || typeof command !== "object" || Array.isArray(command)) return;
+          const taken = clientCommand(command);
+          if (!taken) return;
           const { id, type } = command as { id?: unknown; type?: unknown };
-          if (typeof id === "string" && id.startsWith(OWN)) return;
+          if ("refuse" in taken) return void client.send(JSON.stringify({ type: "response", ...(typeof id === "string" ? { id } : {}), command: type, success: false, error: taken.refuse }));
           if (type === "extension_ui_response" && typeof id === "string") asking.delete(id);
-          pi.stdin!.write(`${JSON.stringify(command)}\n`);
+          pi.stdin!.write(`${JSON.stringify(taken.send)}\n`);
         });
       });
     });
