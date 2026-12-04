@@ -1,14 +1,19 @@
-// EXPERIMENTAL (runner/pane-jail.ts): a pane's CLI starts under `agentrun-jail pane`, given its install to read, its
-// folders to write, its ports to connect to and its environment by name alone. The real jail runs here when
-// AGENTRUN_PANE_JAIL names it (CI's pane-jail job builds it on a kernel with Landlock's signal scope, Linux 6.12, and sets
-// AGENTRUN_JAIL_TIER_B=required): there a refusal fails; elsewhere a host with neither tier skips, saying so.
+// EXPERIMENTAL (runner/pane-jail.ts): a pane's CLI starts under `agentrun-jail pane` where the jail holds (tier A or
+// B), given its install to read, its folders to write, its ports to connect to and its environment by name alone; where
+// it doesn't, without it, with the same environment. The real jail runs here when AGENTRUN_PANE_JAIL names it (CI's
+// pane-jail job builds it on a kernel with Landlock's signal scope, Linux 6.12, and sets AGENTRUN_JAIL_TIER_B=required):
+// there it must hold; elsewhere a host with neither tier skips, saying so.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { installOf, jailMissing, jailRefusal, JAIL_REFUSED, PANE_ISOLATION_UNAVAILABLE, PaneIsolationUnavailable, paneJailArgs, portOf, spawnPaneJailed } from "../dist/runner/pane-jail.js";
+import { installOf, jailRefusal, JAIL_REFUSED, paneIsolation, paneIsolationLine, paneJailArgs, portOf, spawnPane, spawnPaneJailed } from "../dist/runner/pane-jail.js";
+
+const STAND_IN_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
+const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 
 const JAIL = process.env.AGENTRUN_PANE_JAIL;
 const REQUIRED = process.env.AGENTRUN_JAIL_TIER_B === "required";
@@ -26,9 +31,9 @@ test("the jail's arguments: --parent the caller, each read, write and port once,
   assert.equal(paneJailArgs({ program: "/p", args: [], cwd: "/", env: {}, read: [], write: [], connect: [] })[2], String(process.pid), "the caller is this process by default");
 });
 
-test("a port below 1024 (the metadata service, the web) is refused before the jail starts, with the pane's code", () => {
+test("a port below 1024 (the metadata service, the web) is refused before the jail starts", () => {
   for (const port of [80, 443, 1023, 0, 70_000]) {
-    assert.throws(() => paneJailArgs({ program: "/p", args: [], cwd: "/", env: {}, read: [], write: [], connect: [port] }), (error) => error instanceof PaneIsolationUnavailable && error.code === PANE_ISOLATION_UNAVAILABLE && error.message.startsWith(`${PANE_ISOLATION_UNAVAILABLE}: `));
+    assert.throws(() => paneJailArgs({ program: "/p", args: [], cwd: "/", env: {}, read: [], write: [], connect: [port] }), /connects only to ports 1024 and above/);
   }
   assert.equal(portOf("http://127.0.0.1:41234/v1"), 41234);
   assert.equal(portOf("http://127.0.0.1/mcp"), 80);
@@ -48,16 +53,41 @@ test("a CLI's install: a vendored binary's npm package (Codex's), a package unde
   assert.equal(installOf(join(plain, "tool")), plain, "a folder named vendor above no target triple grants nothing above the binary");
 });
 
-test("the jail's refusal is the pane's error, in the jail's words; any other end is not", () => {
+test("the jail's refusal, in its own words; any other end is none", () => {
   const said = "agentrun-jail: pane: tier none\nagentrun-jail: gate: a pane's CLI must signal its own processes and no other; nothing ran\n";
-  const refused = jailRefusal(JAIL_REFUSED, said);
-  assert.ok(refused instanceof PaneIsolationUnavailable);
-  assert.match(refused.message, /^pane_isolation_unavailable: .*gate: a pane's CLI must signal its own processes and no other; nothing ran\. It needs/);
+  assert.equal(jailRefusal(JAIL_REFUSED, said), "gate: a pane's CLI must signal its own processes and no other; nothing ran");
   assert.equal(jailRefusal(1, said), undefined, "another status");
   assert.equal(jailRefusal(JAIL_REFUSED, "codex: some error of its own\n"), undefined, "126 without the jail's words: the CLI's own");
   assert.equal(jailRefusal(JAIL_REFUSED, "agentrun-jail: pane: tier B\n"), undefined, "the jail's words, but no refusal");
-  assert.ok(jailMissing(Object.assign(new Error("spawn"), { code: "ENOENT" }), "/usr/local/bin/agentrun-jail") instanceof PaneIsolationUnavailable);
-  assert.equal(jailMissing(Object.assign(new Error("spawn"), { code: "EMFILE" }), "/x"), undefined);
+});
+
+test("the pane's isolation, from the jail's own words: its tier where it holds, none with why where it refuses or is missing; never a refusal of the pane", async (t) => {
+  const root = scratch(t, "pane-probe");
+  const program = join(root, "cli");
+  writeFileSync(program, "#!/bin/sh\necho 1.0\n");
+  chmodSync(program, 0o755);
+  const probe = { program, args: ["--version"], cwd: root, read: [root] };
+  const standIn = join(root, "jail");
+  writeFileSync(standIn, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(STAND_IN_JAIL)} "$@"\n`, { mode: 0o755 });
+  assert.deepEqual(await paneIsolation(standIn, probe), { tier: "B" });
+  const refused = await paneIsolation(REFUSING_JAIL, probe);
+  assert.equal(refused.tier, "none");
+  assert.match(paneIsolationLine(refused), /^pane_isolation: none \(gate: a pane's CLI must signal its own processes and no other.*nothing ran\)$/);
+  const missing = await paneIsolation(join(root, "no-jail"), probe);
+  assert.equal(missing.tier, "none");
+  assert.match(missing.why, /^no jail at .*no-jail \(ENOENT\)$/);
+});
+
+test("with no jail (pane_isolation: none) the CLI's environment is still the driver's names alone, never a runner variable", { timeout: 30_000 }, async (t) => {
+  const work = scratch(t, "pane-bare-env");
+  process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
+  t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
+  const cli = spawnPane({ program: "/usr/bin/env", args: [], cwd: work, env: { PATH: "/usr/bin:/bin", KEPT_ONE: "kept-value" }, read: ["/usr"], write: [work], connect: [] }, { tier: "none", why: "a test" }, "/nowhere/agentrun-jail");
+  let out = "";
+  cli.stdout.on("data", (d) => (out += d));
+  const [code] = await once(cli, "close");
+  assert.equal(code, 0);
+  assert.deepEqual(out.split("\n").filter(Boolean).map((line) => line.split("=")[0]).sort(), ["KEPT_ONE", "PATH"], out);
 });
 
 test("the real jail: its CLI's environment is the kept names alone, never a runner variable", { timeout: 30_000, skip: !JAIL && "AGENTRUN_PANE_JAIL names no built jail (CI's pane-jail job builds one)" }, async (t) => {
@@ -71,11 +101,17 @@ test("the real jail: its CLI's environment is the kept names alone, never a runn
   cli.stderr.on("data", (d) => (err += d));
   const [code] = await once(cli, "close");
   const refused = jailRefusal(code, err);
-  if (refused && !REQUIRED) return t.skip(`this host has neither tier: ${refused.message.slice(0, 300)}`);
+  if (refused && !REQUIRED) return t.skip(`this host has neither tier: ${refused.slice(0, 300)}`);
   assert.equal(code, 0, `the jail ran env: ${err}`);
   assert.match(err, /pane: tier (B|A|A\+B)/, err);
   const names = out.split("\n").filter(Boolean).map((line) => line.split("=")[0]).sort();
   assert.deepEqual(names, ["KEPT_ONE", "PATH"], out);
   assert.ok(out.includes("KEPT_ONE=kept-value"));
   assert.ok(!out.includes("runner-only-value") && !out.includes("AGENTRUN_RUNNER_ONLY_MARK"));
+});
+
+test("the real jail's probe: the tier it holds on (CI: B, required), or none with its words", { timeout: 30_000, skip: !JAIL && "AGENTRUN_PANE_JAIL names no built jail (CI's pane-jail job builds one)" }, async (t) => {
+  const isolation = await paneIsolation(JAIL, { program: "/usr/bin/true", args: [], cwd: scratch(t, "pane-real-probe"), env: { PATH: "/usr/bin:/bin" }, read: ["/usr"] });
+  if (isolation.tier === "none" && !REQUIRED) return t.skip(`this host has neither tier: ${isolation.why.slice(0, 300)}`);
+  assert.match(isolation.tier, REQUIRED ? /^(B|A\+B)$/ : /^(A|B|A\+B)$/, paneIsolationLine(isolation));
 });

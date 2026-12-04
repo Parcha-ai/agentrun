@@ -408,6 +408,9 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.equal(last?.status, "completed", `the turn ran to its end: ${JSON.stringify(last).slice(0, 400)}`);
     assert.ok(JSON.stringify(last).includes('"ok"'), "its answer is in the thread");
   });
+  await t.test("app-server ran in the jail, and the session said so: pane_isolation: B (the stand-in's, or the real jail's on a kernel with Landlock's signal scope)", () => {
+    assert.ok(lines.some((line) => /^codex-attach: pane_isolation: (B|A\+B)\b/.test(line)), lines.filter((line) => line.includes("pane_isolation")).join("\n") || "no pane_isolation line");
+  });
   await t.test("the session's stop ends app-server as Codex ends itself, at the end of its input: it exits 0, and the jail is sent no signal", { skip: jail !== standIn && "the stand-in jail records how its pane ended; the real one does not" }, async () => {
     await session.stop();
     const ended = JSON.parse(readFileSync(jailEnd, "utf8"));

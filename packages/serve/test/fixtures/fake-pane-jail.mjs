@@ -35,6 +35,8 @@ const inside = (path, roots) => roots.some((root) => path === root || path.start
 if (!inside(realpathSync(program), given.read.map((p) => realpathSync(p)))) refuse(`${program} is outside its read set`);
 for (const port of given.connect) if (!(port >= 1024 && port <= 65535)) refuse(`--connect ${port}: below 1024`);
 for (const arg of rest) if (/^[A-Z_][A-Z0-9_]*=/.test(arg)) refuse(`an environment value on its command line: ${arg.split("=")[0]}`);
+// Its tier, as the real one says it once its gate holds (runner/pane-jail.ts paneIsolation reads it).
+process.stderr.write("agentrun-jail: gate: tier B: a stand-in's\n");
 const env = Object.fromEntries(given.keepEnv.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 writeFileSync(join(process.cwd(), "jail-args.json"), JSON.stringify({ ...given, program, args, envNames: Object.keys(process.env) }));
 const child = spawn(program, args, { env, stdio: "inherit" });

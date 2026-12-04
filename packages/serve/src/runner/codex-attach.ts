@@ -34,7 +34,7 @@ import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/ho
 import type { AttachHandover } from "../agent-attach.js";
 import { CODEX_CLI } from "../attach-clis.js";
 import { startCodexFront } from "./codex-front.js";
-import { installOf, jailMissing, jailRefusal, PANE_JAIL, portOf, spawnPaneJailed } from "./pane-jail.js";
+import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
@@ -568,23 +568,27 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const token = randomBytes(32).toString("base64url");
     stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
-    // app-server in the pane's jail (pane-jail.ts), on its stdin and stdout, each a pipe of this process's: it inherits
-    // nothing of the runner's own stdio. It reads its own install, writes its home and its working folder (its temp
-    // folder in it), and connects to the model proxy, the bridge and the pane's MCP server alone.
+    // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
+    // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
+    // logged as pane_isolation): it reads its own install, writes its home and its working folder (its temp folder in
+    // it), and connects to the model proxy, the bridge and the pane's MCP server alone. Where it doesn't, without it.
     const bind = opts.live?.bind ?? "127.0.0.1";
     const tmp = join(opts.dir, "tmp");
     await mkdir(tmp, { recursive: true, mode: 0o700 });
     const jail = opts.jail ?? PANE_JAIL;
-    const app: ChildProcess = spawnPaneJailed({
+    const path = opts.path ?? "/usr/bin:/bin";
+    const isolation = await paneIsolation(jail, { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] });
+    log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
+    const app: ChildProcess = spawnPane({
       program: binary,
       args: ["app-server", "--listen", "stdio://"],
       cwd: opts.dir,
-      env: { PATH: opts.path ?? "/usr/bin:/bin", HOME: home, CODEX_HOME: home, TMPDIR: tmp, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
+      env: { PATH: path, HOME: home, CODEX_HOME: home, TMPDIR: tmp, [keyEnv]: proxyKey, ...(opts.mcp ? { [opts.mcp.tokenEnv]: opts.mcp.token } : {}), NO_COLOR: "1", RUST_LOG: "warn" },
       read: [installOf(binary)],
       write: [home, opts.dir],
       connect: [portOf(proxy.url), bridgePort, ...(opts.mcp ? [portOf(opts.mcp.url)] : [])],
-    }, jail);
-    const spawned = new Promise<never>((_resolve, reject) => app.once("error", (error: NodeJS.ErrnoException) => reject(jailMissing(error, jail) ?? error)));
+    }, isolation, jail);
+    const spawned = new Promise<never>((_resolve, reject) => app.once("error", reject));
     spawned.catch(() => undefined);
     // Its stop, as Codex ends itself: the end of its input, on which app-server drains and exits (its status the jail's).
     // A signal to the jail kills the whole pane at once (pane.go reapPane), so it comes only if that end doesn't: SIGTERM
@@ -605,11 +609,12 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const upstream = startUpstream({ input: app.stdin!, output: app.stdout!, version, ...(log ? { log } : {}) });
     stops.push(async () => upstream.close());
     // An end before the answer: its output's end comes before its exit, so the reason waits for the exit (and the last of
-    // its stderr) a moment, and is the jail's refusal when it was one.
+    // its stderr) a moment, and is the jail's refusal when it was one (its probe held, and the start did not).
     const closed = new Promise<number | null | NodeJS.Signals>((resolve) => app.once("close", (code, signal) => resolve(code ?? signal)));
     const why = async (fallback: () => Error): Promise<Error> => {
       const code = await Promise.race([closed, new Promise<undefined>((resolve) => void setTimeout(() => resolve(undefined), 2_000).unref())]);
-      return (typeof code === "number" ? jailRefusal(code, tail) : undefined) ?? fallback();
+      const refused = typeof code === "number" ? jailRefusal(code, tail) : undefined;
+      return refused ? new Error(`the pane's jail refused to start codex app-server: ${refused}`) : fallback();
     };
     await new Promise<void>((resolve, reject) => {
       upstream.ready.then(() => resolve(), (error: unknown) => void why(() => new Error(`${(error as Error).message}: ${(opts.redact ?? ((t: string) => t))(tail).slice(-600)}`)).then(reject));

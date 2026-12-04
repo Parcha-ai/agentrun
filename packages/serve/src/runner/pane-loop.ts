@@ -47,7 +47,6 @@ import type { ModelRoute } from "./model-route.js";
 import { bookedSpend } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { deniedText } from "../refusal-words.js";
-import { PANE_ISOLATION_UNAVAILABLE, PaneIsolationUnavailable } from "./pane-jail.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
@@ -514,7 +513,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               return { state: "stopped" as const };
             }
             await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
-            return { state: "failed" as const, error: { code: error instanceof PaneIsolationUnavailable ? PANE_ISOLATION_UNAVAILABLE : "pane_failed", message } };
+            return { state: "failed" as const, error: { code: "pane_failed", message } };
           } finally {
             // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.

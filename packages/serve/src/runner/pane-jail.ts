@@ -12,8 +12,10 @@
 //   - signals: to its own processes alone, held by the kernel: a uid of its own (tier A) or Landlock's signal scope (tier
 //     B, Linux 6.12). The jail refuses to start a CLI where neither holds.
 //
-// There is no switch to turn the jail off. A runner where it can't start, or that it refuses, refuses the pane with
-// PANE_ISOLATION_UNAVAILABLE and the jail's own words.
+// Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where it doesn't (an older kernel with no uid of
+// the pane's own, or no jail installed) the CLI runs without it, as the runner's user, and the runner logs
+// `pane_isolation: none` with the jail's words. What holds either way: the CLI's environment is the driver's names
+// alone (never a runner key), its stdio three pipes, and every method a client sends screened before the CLI sees it.
 import { spawn, type ChildProcess } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { dirname, sep } from "node:path";
@@ -21,20 +23,15 @@ import { dirname, sep } from "node:path";
 /** Where the image puts the jail (packages/serve/docker/Dockerfile): root's, no capabilities. */
 export const PANE_JAIL = "/usr/local/bin/agentrun-jail";
 
-/** The error code of a pane refused because its CLI can't be jailed on this runner. */
-export const PANE_ISOLATION_UNAVAILABLE = "pane_isolation_unavailable";
-
 /** The exit status the jail refuses with: it ran nothing (pane.go, exitRefused). */
 export const JAIL_REFUSED = 126;
 
-/** A pane refused because its CLI can't be jailed here. Its words lead with its code: a run's summary is all a person
- *  sees of a failed pane. */
-export class PaneIsolationUnavailable extends Error {
-  readonly code = PANE_ISOLATION_UNAVAILABLE;
-  constructor(words: string) {
-    super(`${PANE_ISOLATION_UNAVAILABLE}: ${words}`);
-  }
-}
+/** How a pane's CLI is confined on this runner: the jail's tier (A, a uid of its own; B, Landlock's signal scope; or
+ *  both), or none, with why. */
+export type PaneIsolation = { readonly tier: "A" | "B" | "A+B" } | { readonly tier: "none"; readonly why: string };
+
+/** The line a runner logs for a pane's isolation. */
+export const paneIsolationLine = (isolation: PaneIsolation): string => `pane_isolation: ${isolation.tier}${isolation.tier === "none" ? ` (${isolation.why})` : ""}`;
 
 /** A CLI to start in a pane's jail: its program and arguments, its working folder, its whole environment, and what the
  *  jail lets it reach. */
@@ -77,7 +74,7 @@ export function paneJailArgs(cli: PaneJailed, parent = process.pid): string[] {
   for (const path of new Set(cli.read)) args.push("--read", path);
   for (const path of new Set(cli.write)) args.push("--write", path);
   for (const port of new Set(cli.connect)) {
-    if (!Number.isInteger(port) || port < 1024 || port > 65_535) throw new PaneIsolationUnavailable(`A pane's CLI connects only to ports 1024 and above (the jail refuses the rest), and this one needs ${port}.`);
+    if (!Number.isInteger(port) || port < 1024 || port > 65_535) throw new Error(`A pane's CLI connects only to ports 1024 and above (the jail refuses the rest), and this one needs ${port}.`);
     args.push("--connect", String(port));
   }
   for (const name of Object.keys(cli.env)) args.push("--keep-env", name);
@@ -91,18 +88,54 @@ export function spawnPaneJailed(cli: PaneJailed, jail = PANE_JAIL): ChildProcess
   return spawn(jail, paneJailArgs(cli), { cwd: cli.cwd, env: { ...cli.env }, stdio: ["pipe", "pipe", "pipe"] });
 }
 
-/** Whether a jailed CLI's end before it answered was the jail's refusal: its status JAIL_REFUSED and its own words that
- *  nothing ran. Then the pane's error, with the jail's last words. */
-export function jailRefusal(code: number | null, stderr: string): PaneIsolationUnavailable | undefined {
+/** The jail's refusal, when a jailed CLI's end was one: its status JAIL_REFUSED and its own last words that nothing ran.
+ *  Then those words. */
+export function jailRefusal(code: number | null, stderr: string): string | undefined {
   if (code !== JAIL_REFUSED) return undefined;
-  const said = stderr.split("\n").filter((line) => line.startsWith("agentrun-jail:"));
-  const refusal = said.findLast((line) => line.endsWith("nothing ran"));
-  if (!refusal) return undefined;
-  return new PaneIsolationUnavailable(`A pane's CLI runs in a jail of its own on the runner, and the jail refused to start it here: ${refusal.slice("agentrun-jail:".length).trim().slice(0, 600)}. It needs a uid of its own or Linux 6.12's Landlock signal scope (packages/serve/README.md, "A pane's jail").`);
+  const refusal = stderr.split("\n").filter((line) => line.startsWith("agentrun-jail:")).findLast((line) => line.endsWith("nothing ran"));
+  return refusal?.slice("agentrun-jail:".length).trim().slice(0, 600);
 }
 
-/** The pane's error when the jail itself can't be started (not installed, not executable). */
-export function jailMissing(error: NodeJS.ErrnoException, jail: string): PaneIsolationUnavailable | undefined {
-  if (error.code !== "ENOENT" && error.code !== "EACCES") return undefined;
-  return new PaneIsolationUnavailable(`A pane's CLI runs in a jail of its own on the runner, and the jail can't be started here (${jail}: ${error.code}). The server's image carries it (packages/serve/README.md, "A pane's jail").`);
+/** How long the jail's probe may take before the pane runs without it. */
+const PROBE_MS = 15_000;
+
+/** Whether the jail holds on this runner for `probe` (the CLI's own binary, asked its version, with its install to read
+ *  and the PATH it starts with):
+ *  the jail's tier from its own words, or none, with why (no jail here, its refusal, no answer). Never throws. */
+export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | "args" | "cwd" | "read"> & { readonly env?: PaneJailed["env"] }): Promise<PaneIsolation> {
+  return new Promise((resolve) => {
+    let said = "";
+    let child: ChildProcess;
+    try {
+      child = spawnPaneJailed({ env: {}, ...probe, write: [], connect: [] }, jail);
+    } catch (error) {
+      return resolve({ tier: "none", why: `the jail could not be started: ${(error as Error).message}` });
+    }
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve({ tier: "none", why: `the jail gave no answer in ${PROBE_MS / 1000} s` });
+    }, PROBE_MS);
+    timer.unref();
+    child.stdin?.end();
+    child.stdout?.resume();
+    child.stderr?.on("data", (d: Buffer) => (said = (said + d.toString()).slice(-8000)));
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      resolve({ tier: "none", why: error.code === "ENOENT" || error.code === "EACCES" ? `no jail at ${jail} (${error.code})` : `the jail could not be started: ${error.message}` });
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      const refused = jailRefusal(code, said);
+      if (refused) return resolve({ tier: "none", why: refused });
+      const tier = said.split("\n").filter((line) => line.startsWith("agentrun-jail:")).map((line) => /\btier (A\+B|A|B)\b/.exec(line)?.[1]).find(Boolean);
+      resolve(tier ? { tier: tier as "A" | "B" | "A+B" } : { tier: "none", why: `the jail named no tier (exit ${code}): ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}` });
+    });
+  });
+}
+
+/** Starts `cli` as `isolation` says: in its jail, or, with none, on its own, with the same environment (the driver's
+ *  names alone) and the same three pipes. */
+export function spawnPane(cli: PaneJailed, isolation: PaneIsolation, jail = PANE_JAIL): ChildProcess {
+  if (isolation.tier !== "none") return spawnPaneJailed(cli, jail);
+  return spawn(cli.program, [...cli.args], { cwd: cli.cwd, env: { ...cli.env }, stdio: ["pipe", "pipe", "pipe"] });
 }

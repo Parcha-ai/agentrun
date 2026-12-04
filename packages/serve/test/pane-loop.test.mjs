@@ -494,15 +494,16 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
 });
 
-test("a pane whose jail refuses to start its CLI (a host with neither tier) fails with pane_isolation_unavailable and the jail's words; nothing ran, nothing was handed over", { timeout: 60_000 }, async (t) => {
-  const { server, sandbox, logged, requests } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
+test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
+  const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
   const said = () => logged.join("\n");
-  await until(async () => (await server.runs.get(RUN)).state === "failed", `the pane fails: ${said()}`);
-  const run = await server.runs.get(RUN);
-  assert.match(run.summary, /^pane_isolation_unavailable: A pane's CLI runs in a jail of its own on the runner, and the jail refused to start it here: gate: a pane's CLI must signal its own processes and no other.*nothing ran\. It needs a uid of its own or Linux 6\.12/s, run.summary);
-  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "no session was handed over");
-  assert.equal(sandbox.made.count, 0, "no sandbox was made");
-  assert.equal(requests.length, 0, "no model request");
+  await until(async () => (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) !== undefined, `the pane is handed over: ${said()}`);
+  assert.match(said(), /codex-attach: pane_isolation: none \(gate: a pane's CLI must signal its own processes and no other.*nothing ran\)/, said());
+  assert.notEqual((await server.runs.get(RUN)).state, "failed");
+
+  const jailed = await paneRun(t, {});
+  await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
+  assert.match(jailed.logged.join("\n"), /codex-attach: pane_isolation: B\b/);
 });
 
 test("a mirror whose journal write failed is tried again at the next tick: the thread's lines land once, none lost or doubled", { timeout: 120_000 }, async (t) => {
