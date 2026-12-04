@@ -36,7 +36,8 @@ var amd64 = &arch{name: "amd64", audit: 0xc000003e, x32: true, max: 462, nums: m
 	"prlimit64": 302, "setpriority": 141, "getpriority": 140, "ioprio_set": 251, "ioprio_get": 252,
 	"sched_setaffinity": 203, "sched_setscheduler": 144, "sched_setparam": 142, "sched_setattr": 314,
 	"sched_getparam": 143,
-	"fcntl":          72, "ioctl": 16, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452, "chown": 92, "fchown": 93,
+	"migrate_pages":  256, "move_pages": 279, "get_robust_list": 274, "modify_ldt": 154, "personality": 135, "syslog": 103,
+	"fcntl": 72, "ioctl": 16, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452, "chown": 92, "fchown": 93,
 	"lchown": 94, "fchownat": 260, "utime": 132, "utimes": 235, "futimesat": 261, "utimensat": 280, "setxattr": 188,
 	"lsetxattr": 189, "fsetxattr": 190, "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199, "truncate": 76,
 	"inotify_init": 253, "inotify_init1": 294, "inotify_add_watch": 254, "fanotify_init": 300, "fanotify_mark": 301,
@@ -60,7 +61,8 @@ var arm64 = &arch{name: "arm64", audit: 0xc00000b7, max: 462, nums: map[string]u
 	"prlimit64": 261, "setpriority": 140, "getpriority": 141, "ioprio_set": 30, "ioprio_get": 31,
 	"sched_setaffinity": 122, "sched_setscheduler": 119, "sched_setparam": 118, "sched_setattr": 274,
 	"sched_getparam": 121,
-	"fcntl":          25, "ioctl": 29, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452, "fchown": 55, "fchownat": 54, "utimensat": 88,
+	"migrate_pages":  238, "move_pages": 239, "get_robust_list": 100, "personality": 92, "syslog": 116,
+	"fcntl": 25, "ioctl": 29, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452, "fchown": 55, "fchownat": 54, "utimensat": 88,
 	"setxattr": 5, "lsetxattr": 6, "fsetxattr": 7, "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
 	"truncate": 45, "inotify_init1": 26, "inotify_add_watch": 27, "fanotify_init": 262, "fanotify_mark": 263,
 	"seccomp": 277, "close_range": 436, "landlock_create_ruleset": 444, "landlock_add_rule": 445,
@@ -71,13 +73,13 @@ var arm64 = &arch{name: "arm64", audit: 0xc00000b7, max: 462, nums: map[string]u
 // before the filter), io_uring (which runs calls the filter never sees), every way to read or steer another process,
 // the kernel's other attack surface an unprivileged process can reach, mounts and namespaces, new processes, and the
 // IPC that crosses process lines by name. A name the architecture lacks (arm64 has no fork, vfork, chmod, chown,
-// lchown, utime, utimes, futimesat or inotify_init: only their *at forms) is skipped.
+// lchown, utime, utimes, futimesat or inotify_init, only their *at forms, and no modify_ldt) is skipped.
 var denied = []string{
 	"socket", "socketpair", "connect", "accept", "accept4", "bind", "listen",
 	"io_uring_setup", "io_uring_enter", "io_uring_register",
 	"ptrace", "process_vm_readv", "process_vm_writev", "pidfd_open", "pidfd_getfd", "pidfd_send_signal", "kcmp",
-	"process_madvise", "process_mrelease",
-	"bpf", "perf_event_open", "userfaultfd", "keyctl", "add_key", "request_key",
+	"process_madvise", "process_mrelease", "migrate_pages", "move_pages", "get_robust_list",
+	"bpf", "perf_event_open", "userfaultfd", "keyctl", "add_key", "request_key", "modify_ldt", "syslog",
 	"mount", "umount2", "pivot_root", "unshare", "setns", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
 	"fspick", "mount_setattr", "open_by_handle_at",
 	"fork", "vfork",
@@ -106,6 +108,11 @@ var (
 	fcntlRefused = []uint32{8, 15, 10}      // F_SETOWN, F_SETOWN_EX, F_SETSIG
 	ioctlRefused = []uint32{0x8901, 0x8902} // FIOSETOWN, SIOCSPGRP
 )
+
+// personality takes only the query (0xffffffff) and PER_LINUX (0): no flag for the next exec (ADDR_NO_RANDOMIZE,
+// READ_IMPLIES_EXEC, MMAP_PAGE_ZERO) and no other persona. The kernel reads its argument as an unsigned int, the low
+// 32 bits the filter reads.
+var personalities = []uint32{0xffffffff, 0}
 
 const (
 	bpfLdAbs = 0x20 // BPF_LD | BPF_W | BPF_ABS
@@ -221,6 +228,7 @@ func program(a *arch, self uint32) ([]insn, error) {
 	guard("clone")
 	guard("fcntl")
 	guard("ioctl")
+	guard("personality")
 	p.emit(bpfRet, retAllow, "", "")
 
 	for _, name := range selfOrCaller {
@@ -256,6 +264,12 @@ func program(a *arch, self uint32) ([]insn, error) {
 		}
 		p.emit(bpfRet, retAllow, "", "")
 	}
+	p.label("check personality")
+	p.emit(bpfLdAbs, offArg0, "", "")
+	for _, persona := range personalities {
+		p.emit(bpfJeq, persona, "allow", "")
+	}
+	p.emit(bpfRet, retEPERM, "", "")
 	p.label("check clone")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJset, cloneThread, "allow", "eperm")

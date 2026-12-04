@@ -49,6 +49,7 @@ func confine(p policy) ([]layer, error) {
 		run  func() (string, error)
 	}{
 		{"user", refuseRoot},
+		{"parent", dieWithCaller},
 		// First: CAP_SYS_RESOURCE or CAP_SYS_ADMIN would exempt the count below from RLIMIT_NPROC.
 		{"capabilities", dropCaps},
 		{"threads", func() (string, error) { return capThreads(p.threads) }},
@@ -75,6 +76,23 @@ func refuseRoot() (string, error) {
 	return "uid " + strconv.Itoa(os.Getuid()), nil
 }
 
+// caller is the process that started the jail, as it was when the jail started.
+var caller = os.Getppid()
+
+// dieWithCaller has the kernel SIGKILL the program when its caller goes, so a script that never ends on its own
+// never outlives the run that started it: the parent-death signal, which the exec keeps (the program is no setuid
+// binary, and no_new_privs makes none one). The kernel sends it when the caller's thread that started the jail ends:
+// the run's process starts it from its main thread. A caller already gone gets nothing run.
+func dieWithCaller() (string, error) {
+	if err := prctl(1, uintptr(syscall.SIGKILL), 0, 0, 0); err != nil { // PR_SET_PDEATHSIG
+		return "", err
+	}
+	if now := os.Getppid(); now != caller {
+		return "", fmt.Errorf("its caller, pid %d, has gone (now pid %d)", caller, now)
+	}
+	return "SIGKILL when pid " + strconv.Itoa(caller) + " goes", nil
+}
+
 // capThreads sets RLIMIT_NPROC to the tasks the kernel counts against this uid now plus `headroom`. The kernel counts
 // every task of the real uid in its user namespace at each clone, so the child can start about `headroom` threads,
 // more as the uid's other tasks end and fewer as they start: never a bomb. A pids cgroup, where the pod has one, is
@@ -82,7 +100,8 @@ func refuseRoot() (string, error) {
 // burst of the uid's tasks can't leave it short of them.
 func capThreads(headroom uint64) (string, error) {
 	if headroom == 0 {
-		return "not capped (--threads 0)", nil
+		// No caller turns a layer off: a script runs with every layer or not at all.
+		return "", errors.New("--threads 0 would leave the uid's tasks uncapped")
 	}
 	n, err := kernelTasks()
 	if err != nil {

@@ -57,9 +57,10 @@ func TestHelper(t *testing.T) {
 		out, _ := json.Marshal(fds)
 		fmt.Printf("%s\n", out)
 	case "outer":
-		// `-- outer JAIL SELF filter|noproc`: starts the jail running `fds` as a caller whose kernel answers ENOSYS for
-		// close_range, holding descriptor 100 above an RLIMIT_NOFILE of 64, soft and hard (Go's os package raises the
-		// soft one to the hard one at start); with noproc, under a Landlock that hides /proc as well.
+		// `-- outer JAIL SELF CALL [noproc]`: starts the jail running `fds` as a caller whose kernel answers ENOSYS for
+		// CALL (close_range, landlock_create_ruleset, seccomp), holding descriptor 100 above an RLIMIT_NOFILE of 64,
+		// soft and hard (Go's os package raises the soft one to the hard one at start); with noproc, under a Landlock
+		// that hides /proc as well.
 		runtime.LockOSThread()
 		jail, self := args[1], args[2]
 		null, err := syscall.Open("/dev/null", syscall.O_RDONLY, 0)
@@ -77,17 +78,38 @@ func TestHelper(t *testing.T) {
 		if err == nil {
 			err = prctl(38, 1, 0, 0, 0) // PR_SET_NO_NEW_PRIVS
 		}
-		if err == nil && args[3] == "noproc" {
+		if err == nil && len(args) > 4 && args[4] == "noproc" {
 			_, err = landlock([]string{jail, self})
 		}
 		if err == nil {
-			err = installFilter([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(sysno("close_range"))}, {Code: bpfRet, K: retENOSYS}, {Code: bpfRet, K: retAllow}})
+			err = installFilter([]insn{{Code: bpfLdAbs, K: offNr}, {Code: bpfJeq, Jf: 1, K: uint32(sysno(args[3]))}, {Code: bpfRet, K: retENOSYS}, {Code: bpfRet, K: retAllow}})
 		}
 		if err == nil {
 			err = syscall.Exec(jail, []string{jail, "exec", "--read", self, "--", self, "-test.run=^TestHelper$", "--", "fds"}, []string{})
 		}
 		fmt.Fprintf(os.Stderr, "outer: %v\n", err)
 		os.Exit(3)
+	case "sleep":
+		// A program that never ends on its own; says ready once it runs.
+		fmt.Println("ready")
+		time.Sleep(time.Minute)
+	case "orphan":
+		// `-- orphan JAIL SELF`: starts the jail running `sleep`, says the jailed pid once it runs, and exits without
+		// ending it: a caller that dies with its script still running.
+		cmd := exec.Command(args[1], "exec", "--read", args[2], "--", args[2], "-test.run=^TestHelper$", "--", "sleep")
+		out, err := cmd.StdoutPipe()
+		if err == nil {
+			err = cmd.Start()
+		}
+		line := make([]byte, 6)
+		if err == nil {
+			_, err = io.ReadFull(out, line)
+		}
+		if err != nil || string(line) != "ready\n" {
+			fmt.Fprintf(os.Stderr, "orphan: %v %q\n", err, line)
+			os.Exit(3)
+		}
+		fmt.Println(cmd.Process.Pid)
 	case "threads":
 		// Each goroutine holds an OS thread of its own; the runtime throws when clone fails.
 		var wg sync.WaitGroup
@@ -297,7 +319,7 @@ func TestProbeReportsEveryLayerAndEveryRowBlocked(t *testing.T) {
 			t.Errorf("layer %s: %s", l.Layer, l.Detail)
 		}
 	}
-	if got := strings.Join(names, " "); got != "user capabilities threads session descriptors limits no_new_privs landlock seccomp" {
+	if got := strings.Join(names, " "); got != "user parent capabilities threads session descriptors limits no_new_privs landlock seccomp" {
 		t.Errorf("layers: %s", got)
 	}
 	for _, row := range r.Rows {
@@ -408,29 +430,48 @@ process.stdout.write(JSON.stringify({ bytes: ms.reduce((n, m) => n + m.buffer.by
 	}
 }
 
-// Where close_range has no CLOSE_RANGE_CLOEXEC (before Linux 5.11, or an outer filter that answers ENOSYS), every
-// descriptor the caller holds is still closed at the exec: one above the caller's RLIMIT_NOFILE too, which a loop up
-// to that limit never reaches. With no /proc to list them, the jail refuses and nothing runs.
-func TestDescriptorsCloseWithoutCloseRange(t *testing.T) {
+// outerCaller starts the jail on the `fds` helper from a caller whose kernel answers ENOSYS for one call (TestHelper's
+// outer), and gives its stdout, stderr and exit code.
+func outerCaller(t *testing.T, mode ...string) (string, string, int) {
+	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	outer := func(mode string) (string, string, int) {
-		cmd := exec.Command(self, "-test.run=^TestHelper$", "--", "outer", jailBinary(t), self, mode)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		err := cmd.Run()
-		code := 0
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			code = exit.ExitCode()
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		return strings.TrimSpace(stdout.String()), stderr.String(), code
+	cmd := exec.Command(self, append([]string{"-test.run=^TestHelper$", "--", "outer", jailBinary(t), self}, mode...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err = cmd.Run()
+	code := 0
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		code = exit.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
 	}
-	out, stderr, code := outer("filter")
+	return strings.TrimSpace(stdout.String()), stderr.String(), code
+}
+
+// A kernel (or an outer filter: gVisor's, a container profile's) with no Landlock, or one that refuses the jail's
+// seccomp filter, gets no script: no half-jail runs it with the file system or the system calls open.
+func TestNoLandlockOrNoSeccompRunsNothing(t *testing.T) {
+	for call, says := range map[string]string{
+		"landlock_create_ruleset": "landlock: Landlock is not available here",
+		"seccomp":                 "seccomp: function not implemented",
+	} {
+		out, stderr, code := outerCaller(t, call)
+		if code != exitRefused || out != "" || !strings.Contains(stderr, says) || !strings.Contains(stderr, "nothing ran") {
+			t.Errorf("ENOSYS for %s: exit %d, stdout %q, stderr %q; want %d, nothing run, %q", call, code, out, stderr, exitRefused, says)
+		}
+	}
+}
+
+// Where close_range has no CLOSE_RANGE_CLOEXEC (before Linux 5.11, or an outer filter that answers ENOSYS), every
+// descriptor the caller holds is still closed at the exec: one above the caller's RLIMIT_NOFILE too, which a loop up
+// to that limit never reaches. With no /proc to list them, the jail refuses and nothing runs.
+func TestDescriptorsCloseWithoutCloseRange(t *testing.T) {
+	outer := func(mode ...string) (string, string, int) { return outerCaller(t, mode...) }
+	out, stderr, code := outer("close_range")
 	var fds []int
 	if code != 0 || json.Unmarshal([]byte(out), &fds) != nil {
 		t.Fatalf("jailed fds: exit %d, %q\n%s", code, out, stderr)
@@ -440,9 +481,37 @@ func TestDescriptorsCloseWithoutCloseRange(t *testing.T) {
 			t.Errorf("descriptor 100, above the caller's RLIMIT_NOFILE of 64, reached the jailed program: %v", fds)
 		}
 	}
-	out, stderr, code = outer("noproc")
+	out, stderr, code = outer("close_range", "noproc")
 	if code != exitRefused || out != "" || !strings.Contains(stderr, "/proc/self/fd") || !strings.Contains(stderr, "nothing ran") {
 		t.Errorf("no close_range and no /proc: exit %d, stdout %q, stderr %q; want %d, nothing run, refused in words", code, out, stderr, exitRefused)
+	}
+}
+
+// A script never outlives the process that started it: when that process goes, the jailed program goes too (the
+// parent-death signal, SIGKILL), even one that never ends on its own.
+func TestTheProgramDiesWithItsCaller(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(self, "-test.run=^TestHelper$", "--", "orphan", jailBinary(t), self).Output()
+	pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || perr != nil {
+		t.Fatalf("orphan: %v, %q", err, out)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		// Gone, or dead and not yet reaped by whoever it was handed to.
+		stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return
+		}
+		if at := bytes.LastIndexByte(stat, ')'); at >= 0 && at+2 < len(stat) && stat[at+2] == 'Z' {
+			return
+		}
+		if time.Now().After(deadline) {
+			syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("jailed pid %d still ran 5 s after its caller exited: %s", pid, stat)
+		}
 	}
 }
 
@@ -456,6 +525,7 @@ func TestExecRefusesWhatItCannotConfine(t *testing.T) {
 		{[]string{"exec", "--", "true"}, exitRefused, `program "true" must be an absolute path`},
 		{[]string{"exec", "--read", "lib", "--", "/bin/true"}, exitRefused, `--read "lib" must be an absolute path`},
 		{[]string{"exec", "--threads", "-1", "--", "/bin/true"}, exitRefused, `--threads "-1" is not a decimal`},
+		{[]string{"exec", "--threads", "0", "--", "/bin/true"}, exitRefused, "threads: --threads 0 would leave the uid's tasks uncapped; nothing ran"},
 		{[]string{"exec", "--read", "/nonexistent-agentrun-jail", "--", "/bin/true"}, exitRefused, "landlock: /nonexistent-agentrun-jail: no such file or directory; nothing ran"},
 		{[]string{"exec", "/bin/true"}, exitUsage, "usage: "},
 		{[]string{"bogus"}, exitUsage, "usage: "},

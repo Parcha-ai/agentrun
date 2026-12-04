@@ -58,7 +58,7 @@ func run(t *testing.T, ins []insn, auditArch, nr uint32, args ...uint64) uint32 
 const self = 4242
 
 // The calls arm64 has only in their *at forms (or, for fork and vfork, as clone).
-var amd64Only = map[string]bool{"fork": true, "vfork": true, "chmod": true, "chown": true, "lchown": true, "utime": true, "utimes": true, "futimesat": true, "inotify_init": true}
+var amd64Only = map[string]bool{"fork": true, "vfork": true, "chmod": true, "chown": true, "lchown": true, "utime": true, "utimes": true, "futimesat": true, "inotify_init": true, "modify_ldt": true}
 
 func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
@@ -91,8 +91,20 @@ func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			if a.x32 {
 				want("an x32 read", run(t, ins, a.audit, x32Bit|n("read")), retKill)
 			}
+			// The reads of a pid's scheduling run: a thread asks for its own by its tid, which no filter tells from another
+			// process's pid (glibc's pthread_getschedparam).
 			for _, name := range []string{"read", "write", "futex", "execve", "exit_group", "getpriority", "sched_getparam", "ioprio_get"} {
 				want(name, run(t, ins, a.audit, n(name), 77, 77), retAllow)
+			}
+			// Another process's pages and robust futex list, the LDT, the kernel log: refused whatever the arguments.
+			for _, name := range []string{"migrate_pages", "move_pages", "get_robust_list", "modify_ldt", "syslog"} {
+				if a == amd64 || !amd64Only[name] {
+					want(name, run(t, ins, a.audit, n(name), 77, 77), retEPERM)
+				}
+			}
+			// personality: the query and PER_LINUX only, never a flag (ADDR_NO_RANDOMIZE, READ_IMPLIES_EXEC) for the next exec.
+			for persona, answer := range map[uint64]uint32{0xffffffff: retAllow, 0: retAllow, 0x0040000: retEPERM, 0x0400000: retEPERM, 0x0008: retEPERM} {
+				want("personality "+strconv.FormatUint(persona, 16), run(t, ins, a.audit, n("personality"), persona), answer)
 			}
 			for _, name := range denied {
 				if nr, ok := a.nums[name]; ok {
@@ -132,7 +144,7 @@ func TestFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 			}
 			// Every other call the table reaches runs: the filter takes away only what it names.
 			named := map[uint32]bool{}
-			for _, name := range append(append(append(append([]string{}, denied...), selfOrCaller...), selfOnly...), "setpriority", "ioprio_set", "clone", "clone3", "fcntl", "ioctl") {
+			for _, name := range append(append(append(append([]string{}, denied...), selfOrCaller...), selfOnly...), "setpriority", "ioprio_set", "clone", "clone3", "fcntl", "ioctl", "personality") {
 				if nr, ok := a.nums[name]; ok {
 					named[nr] = true
 				}
