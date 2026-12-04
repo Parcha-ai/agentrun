@@ -642,27 +642,35 @@ test("verify, run by sh: the daemon at its path read back and held to the sha256
 	}
 });
 
-test("ready, run by sh: one command reads the daemon back, closes the session buses, then starts init; a daemon that reads another sha256 starts nothing", async () => {
+test("ready, run by sh: one command reads the daemon back, makes init's home and socket folder, closes the session buses, then starts init; a daemon that reads another sha256 starts nothing and makes nothing", async () => {
 	const { root, daemon, sh } = shellRoot("computer-ready-");
 	try {
 		const started = join(root, "started");
+		// An image Daytona built has neither (no install ran in it): ready makes them, as install does.
+		const home = join(root, "work");
+		const sockets = join(root, "run", "agentrun");
 		const ready = (sha256) => {
 			const words = [...hostedCommands({ sha256, sockets: [`${root}/dbus-*`] }).ready];
 			const at = 5 + Number(words[4]);
-			words[at] = daemon;
-			const sockets = at + 5;
-			assert.equal(words[sockets], "1");
-			assert.equal(words[sockets + 1], `${root}/dbus-*`);
+			assert.deepEqual(words.slice(at, at + 2), ["/work", "/run/agentrun"], "init's home and socket folder, then verify's arguments");
+			words[at] = home;
+			words[at + 1] = sockets;
+			words[at + 2] = daemon;
+			const buses = at + 7;
+			assert.equal(words[buses], "1");
+			assert.equal(words[buses + 1], `${root}/dbus-*`);
 			// start's log, then init: here a stand-in that leaves a file.
-			return [...words.slice(0, sockets + 2), join(root, "init.log"), "touch", started];
+			return [...words.slice(0, buses + 2), join(root, "init.log"), "touch", started];
 		};
 		const wrong = sh(ready("0".repeat(64)));
 		assert.equal(wrong.code, 7, wrong.out);
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		assert.equal(existsSync(started), false, "init never started");
+		assert.equal(existsSync(home) || existsSync(sockets), false, "nothing made for a daemon that did not read back");
 		const good = sh(ready(SHA256));
 		assert.equal(good.code, 0, good.out);
 		assert.match(good.out, new RegExp(`^sha256 ${SHA256}$`, "m"));
+		assert.equal(statSync(home).isDirectory() && statSync(sockets).isDirectory(), true, "init's home and socket folder made");
 		const until = Date.now() + 5_000;
 		while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.equal(existsSync(started), true, "init started, once the daemon read back");
