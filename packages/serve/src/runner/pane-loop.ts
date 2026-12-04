@@ -204,7 +204,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session's home, fresh (Codex's home, pi's agent folder): its files written back from the journal.
             await rm(home, { recursive: true, force: true });
             const sessionHome = join(home, driver.home);
-            const sessions = driver.sessionsOf?.(host) ?? driver.sessions;
+            const paneRun = { agentId: run.agentId, runId: claim.runId };
+            const sessions = driver.sessionsOf?.(host, paneRun) ?? driver.sessions;
             const sizes = sessions !== undefined ? await restoreThreads(sessionHome, previous, sessions) : new Map<string, number>();
             // The files the CLI rewrites in place (agy's SQLite conversations), written back whole from the journal's newest
             // snapshot of each.
@@ -506,7 +507,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // A pane MCP tool call may push or check out a branch (CHECKOUT_MS each way), so it gets their time and some.
             const mcpTimeoutSec = Math.ceil(CHECKOUT_MS / 1000) * 2 + 30;
             const mcp = paneMcp ? { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tokenEnv: PANE_MCP_TOKEN_ENV, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec, servers: paneMcp.servers } : undefined;
-            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, journal: (kind, data) => append(kind, data) });
+            session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) });
             clock.touched(Date.now());
 
             // The threads mirrored as they grow; one read at a time. A mirror that failed (its caller said why) holds up none

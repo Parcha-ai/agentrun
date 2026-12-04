@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { AGY_PIN, AGY_RATER_MODEL, AGY_SIDE_MODEL, agyToolName, geminiPolicy, pinnedRelease, verifyPinnedBinary } from "@parcha/agentrun-harness-acp";
@@ -21,6 +21,7 @@ import { realProcesses } from "./workspace-fake-processes.mjs";
 const { claudeBinOf } = await import("../dist/runner/claude-attach.js");
 const { startAgyAttach, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
+const { runTops } = await import("../dist/runner/run-child-host.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
@@ -67,7 +68,15 @@ test("an agy pane: its CLI's words, its driver, its agent file and its flags", (
   assert.equal(agyDriver.sessions, undefined, "no files it only appends to");
   assert.ok(AGY_STATE_PATHS.includes(".gemini/antigravity-cli/conversations"));
   assert.ok(!AGY_STATE_PATHS.some((path) => /settings|log|mcp|builtin/.test(path)), "settings, logs, schemas and built-ins are never kept");
-  assert.equal(agyCwd({ data: "/data" }, "run-9"), "/data/pane-agy/run-9");
+  // agy's working directory is beneath the run's own folders (its slot's, under uid isolation; the data folder is not),
+  // the same at every claim, and named by the run's id, which -c finds a moved folder's conversation by.
+  const RUN = { agentId: "agt_1", runId: "run_1" };
+  const cwd = agyCwd({ data: "/srv/data" }, RUN);
+  assert.ok(runTops("/srv/data", RUN.agentId, RUN.runId).some((top) => cwd.startsWith(`${top}/`)), `${cwd} is beneath the run's own folders`);
+  assert.equal(agyCwd({ data: "/srv/data" }, RUN), cwd, "the same at the next claim");
+  assert.notEqual(agyCwd({ data: "/srv/data" }, { ...RUN, runId: "run_2" }), cwd, "another run's is its own");
+  assert.equal(basename(cwd), RUN.runId);
+  assert.equal(agyCwd({ data: "/srv/data", paneAgy: { cwds: "/elsewhere" } }, RUN), "/elsewhere/run_1");
 
   const servers = [{ name: "sandbox", url: "http://127.0.0.1:1/mcp", token: "t\"1", tools: ["read", "bash"] }, { name: "agentrun", url: "http://127.0.0.1:2/mcp", token: "t2", tools: ["web_fetch"], timeoutSec: 90 }];
   const file = agyAgentFile(servers, "Be brief.");

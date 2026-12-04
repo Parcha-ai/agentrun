@@ -17,6 +17,7 @@ import type { ActivityClock } from "./activity-clock.js";
 import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import type { SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
+import { scratchFolder } from "../workspace/paths.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 
@@ -44,7 +45,7 @@ export type PaneHost = AdapterSpecDeps & {
   readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string>; readonly jail?: string };
   readonly panePi?: { readonly binary?: string };
   /** Claude Code's pane: its CLI (else the claude-agent install's, harness-install.ts), its working directory on the runner
-   *  (else <data>/pane-workspace), and a test's spawn of its terminals. */
+   *  (else pane-workspace in the run's scratch folder, claudeCwd), and a test's spawn of its terminals. */
   readonly paneClaude?: { readonly binary?: string; readonly cwd?: string; readonly spawn?: unknown };
   /** For tests: agy's pinned binary (else the one its owner installed, checked) and the folder its runs' working
    *  directories are made in (else the data's pane-agy/). */
@@ -115,9 +116,14 @@ export type PaneStart<M, P> = {
   readonly prepared: P | undefined;
   readonly mcp?: PaneMcpHandle;
   readonly host: PaneHost;
+  /** The run the claim is of. */
+  readonly run: PaneRun;
   /** Appends an entry of the driver's own to the run's journal (pi's session switch). */
   readonly journal: (kind: string, data: Record<string, unknown>) => Promise<void>;
 };
+
+/** The run a pane's claim is of. */
+export type PaneRun = { readonly agentId: string; readonly runId: string };
 
 export interface PaneDriver<M = unknown, P = unknown> {
   readonly cli: AttachCli;
@@ -135,7 +141,7 @@ export interface PaneDriver<M = unknown, P = unknown> {
   readonly state?: { readonly paths: readonly string[]; readonly skip?: readonly string[] };
   /** Where they are on this runner, when that depends on it (Claude Code keys them by its working directory): else
    *  `sessions`. */
-  sessionsOf?(host: PaneHost): string;
+  sessionsOf?(host: PaneHost, run: PaneRun): string;
   /** Which files under it are conversations (a path under it, with "/"): else every file. */
   keep?(path: string): boolean;
   /** Started as the claim starts, alongside the workspace's mount and the repository's clone (a binary fetched). */
@@ -233,9 +239,23 @@ export const piDriver: PaneDriver<ModelRoute, undefined> = {
  *  a letter or digit made `-`. */
 export const claudeProjectFolder = (cwd: string) => join(".claude", "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
 
-/** Claude Code's working directory on a runner: an empty folder of the server's, the same at every claim (its
- *  conversations' folder is keyed by it). */
-export const claudeCwd = (host: PaneHost) => host.paneClaude?.cwd ?? join(host.data, "pane-workspace");
+/** Claude Code's working directory on a runner: an empty folder in the run's scratch folder, the same at every claim of
+ *  the run (its conversations' folder is keyed by it), and the run's own: under uid isolation its slot's, which the
+ *  server's data folder (traverse-only to a slot) is not. */
+export const claudeCwd = (host: PaneHost, run: PaneRun) => host.paneClaude?.cwd ?? join(scratchFolder(host.data, run.agentId, run.runId), "pane-workspace");
+
+/** The conversation a wake goes on with: the journal's last written that was restored, a subagent's file
+ *  (<id>/subagents/...) standing for its parent's (<id>.jsonl). */
+export function claudeResumeOf(previous: PaneStart<unknown, unknown>["previous"], restored: PaneStart<unknown, unknown>["restored"]): string | undefined {
+  for (const entry of [...previous].reverse()) {
+    if (entry.kind !== ROLLOUT) continue;
+    const path = (entry.data as { path?: unknown } | undefined)?.path;
+    if (typeof path !== "string" || !path.endsWith(".jsonl")) continue;
+    const top = path.includes("/") ? `${path.slice(0, path.indexOf("/"))}.jsonl` : path;
+    if (top !== ".jsonl" && restored.has(top)) return top.slice(0, -".jsonl".length);
+  }
+  return undefined;
+}
 
 /** The pinned Claude Code CLI of the server's claude-agent install, installed on first use as a Claude Code run's claim
  *  installs it (harness-install.ts), and checked against the harness's pins (its sha256 and version). */
@@ -264,23 +284,21 @@ export const claudeDriver: PaneDriver<ModelRoute, string> = {
   name: "Claude Code",
   home: "claude-home",
   sessions: join(".claude", "projects"),
-  sessionsOf: (host) => claudeProjectFolder(claudeCwd(host)),
+  sessionsOf: (host, run) => claudeProjectFolder(claudeCwd(host, run)),
   keep: (path) => path.endsWith(".jsonl"),
   prepare: async (host) => host.paneClaude?.binary ?? installedClaude(host),
   model: async ({ launch, revisionModel, env, host, redact }) => {
     const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", ["anthropic-messages"], undefined, redact);
     return { model: route, name: route.model, plan: Boolean(route.provider.plan), route };
   },
-  start: async ({ common, home, previous, restored, model, prepared, mcp, host }) => {
+  start: async ({ common, home, previous, restored, model, prepared, mcp, host, run }) => {
     const { startClaudeAttach } = await import("./claude-attach.js");
-    const last = previous.filter((e) => e.kind === ROLLOUT).at(-1)?.data as { path?: unknown } | undefined;
-    const path = typeof last?.path === "string" && restored.has(last.path) ? last.path : undefined;
-    const latest = path && !path.includes("/") && path.endsWith(".jsonl") ? path.slice(0, -".jsonl".length) : undefined;
+    const latest = claudeResumeOf(previous, restored);
     if (prepared === undefined) throw new Error("Claude Code's CLI was not prepared.");
     return startClaudeAttach({
       ...common,
       home,
-      cwd: claudeCwd(host),
+      cwd: claudeCwd(host, run),
       ...(latest ? { latest } : {}),
       route: model,
       binary: prepared,
@@ -290,9 +308,11 @@ export const claudeDriver: PaneDriver<ModelRoute, string> = {
   },
 };
 
-/** agy's working directory on a runner for run `runId`: a folder of the run's own, the same at every claim of the run (agy
- *  keys its last conversation by it), its agent file the claim's alone. */
-export const agyCwd = (host: PaneHost, runId: string) => join(host.paneAgy?.cwds ?? join(host.data, "pane-agy"), runId);
+/** agy's working directory on a runner for a run: a folder in the run's scratch folder, the same at every claim of the
+ *  run (agy keys its last conversation by it), and the run's own: under uid isolation its slot's, which the server's data
+ *  folder (traverse-only to a slot) is not. Its last part is the run's id, which -c finds a conversation by when the
+ *  folder above it moved (agyLastConversation). */
+export const agyCwd = (host: PaneHost, run: PaneRun) => join(host.paneAgy?.cwds ?? join(scratchFolder(host.data, run.agentId, run.runId), "pane-agy"), run.runId);
 
 /** The files of agy's home a conversation is, kept whole (they are rewritten in place: SQLite stores and protobufs), under
  *  its settings folder: each conversation's store and its implicit context, the summaries' store, its artifacts, the
@@ -337,13 +357,13 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
     const cap: ModelRoute | undefined = priced ? { ...priced, model: provider.modelId } : undefined;
     return { model: route, name: route.model, plan: false, ...(cap ? { route: cap } : {}) };
   },
-  start: async ({ common, home, model, prepared, mcp, host }) => {
+  start: async ({ common, home, model, prepared, mcp, host, run }) => {
     const { startAgyAttach } = await import("./agy-attach.js");
     if (prepared === undefined) throw new Error("agy's CLI was not prepared.");
     return startAgyAttach({
       ...common,
       home,
-      cwd: agyCwd(host, common.runId),
+      cwd: agyCwd(host, run),
       route: model,
       binary: prepared,
       ...(host.paneAgy?.spawn ? { spawn: host.paneAgy.spawn as never } : {}),
