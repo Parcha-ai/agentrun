@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { request } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -352,6 +352,11 @@ test("a session's lines reach the app-server unchanged, in order and at once; on
 });
 
 /** What `promise` came to within `ms`, or 'pending': the bound only limits how long a red run takes. */
+/** The lease files in `dir` and what each holds. */
+const leaseFiles = (dir) => Object.fromEntries(readdirSync(dir).filter((name) => name.startsWith('.lease')).sort().map((name) => [name, readFileSync(join(dir, name), 'utf8')]));
+/** The pid of a process that is gone. */
+const gonePid = async () => { const child = spawn('true'); await new Promise((resolve) => child.once('exit', resolve)); return child.pid; };
+
 const within = (promise, ms) => Promise.race([promise.then(() => 'resolved', (err) => `rejected: ${err?.message ?? err}`), new Promise((resolve) => setTimeout(() => resolve('pending'), ms))]);
 
 test("a second machine on a session directory another one holds waits for that one's close: it never makes the live session's codex-home over", async () => {
@@ -374,7 +379,7 @@ test("a second machine on a session directory another one holds waits for that o
   } finally {
     await next.close();
   }
-  assert.equal(existsSync(join(dir, '.lease')), false, 'the lease goes with the last close');
+  assert.deepEqual(leaseFiles(dir), { '.lease-1': '', '.lease-2': '' }, 'each machine had its own lease, released at its close');
 });
 
 test("a machine whose directory stays held past its wait refuses, naming it; one stopped while it waits stops; the holder is untouched", async () => {
@@ -403,7 +408,7 @@ test("a session directory another process holds is waited for; one a process tha
   // Another process's lease: one that is running.
   const other = spawn('sleep', ['30'], { stdio: 'ignore' });
   try {
-    writeFileSync(join(dir, '.lease'), String(other.pid));
+    writeFileSync(join(dir, '.lease-1'), String(other.pid));
     await assert.rejects(acquire(300), /is held by another session's machine/);
   } finally {
     other.kill('SIGKILL');
@@ -412,8 +417,60 @@ test("a session directory another process holds is waited for; one a process tha
   // Its process gone (the host was killed, say): the lease is stale, and taken over.
   const machine = await acquire(0);
   try {
-    assert.equal(readFileSync(join(dir, '.lease'), 'utf8'), String(process.pid));
+    assert.deepEqual(leaseFiles(dir), { '.lease-1': String(other.pid), '.lease-2': String(process.pid) });
   } finally {
     await machine.close();
   }
+});
+
+test("a link to a session directory a machine holds is the same directory: a machine acquired through it waits for that one's close", async () => {
+  const dir = scratch();
+  const alias = `${dir}-alias`;
+  symlinkSync(dir, alias);
+  const first = await localMachine({ dir, proxy: { hooks, tools: [] } })({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  const mark = join(first.dirs['codex-home'], 'live-mark');
+  writeFileSync(mark, 'live');
+  const second = localMachine({ dir: alias, proxy: { hooks, tools: [] }, leaseWaitMs: 60_000 })({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+  try {
+    assert.equal(await within(second, 1_000), 'pending', 'the machine through the link was given the directory while the first held it');
+    assert.ok(existsSync(mark), "the live session's codex-home was made over");
+    assert.deepEqual(leaseFiles(dir), { '.lease-1': String(process.pid) }, "the first machine's lease was taken as stale");
+  } finally {
+    await first.close();
+  }
+  await (await second).close();
+});
+
+test("processes that find the same stale lease at once never hold the directory together", async () => {
+  const dir = scratch();
+  const go = join(dir, 'go');
+  const log = join(ROOT, `race-${n++}.log`);
+  // A lease a killed host left: every contender finds it stale at once.
+  writeFileSync(join(dir, '.lease-1'), String(await gonePid()));
+  const contender = `
+    import { appendFileSync, existsSync } from 'node:fs';
+    const { localMachine } = await import(${JSON.stringify(new URL('../dist/host/machine.js', import.meta.url).href)});
+    const { CODEX_ROUTES, gatewayHandler } = await import(${JSON.stringify(new URL('../dist/host/process.js', import.meta.url).href)});
+    const route = { routes: CODEX_ROUTES, models: { model: 'luna-test' }, credential: () => 'k', target: 'https://provider.invalid' };
+    const acquire = localMachine({ dir: ${JSON.stringify(dir)}, proxy: { hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, tools: [] }, leaseWaitMs: 120_000 });
+    while (!existsSync(${JSON.stringify(go)})) await new Promise((resolve) => setTimeout(resolve, 1));
+    const machine = await acquire({ ctx: { runId: 'r1', signal: new AbortController().signal }, model: gatewayHandler(route) });
+    appendFileSync(${JSON.stringify(log)}, 'in ' + process.pid + '\\n');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    appendFileSync(${JSON.stringify(log)}, 'out ' + process.pid + '\\n');
+    await machine.close();
+  `;
+  const children = Array.from({ length: 6 }, () => spawn(process.execPath, ['--input-type=module', '-e', contender], { stdio: ['ignore', 'ignore', 'inherit'] }));
+  const exits = children.map((child) => new Promise((resolve) => child.once('exit', resolve)));
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    writeFileSync(go, '');
+    assert.deepEqual(await Promise.all(exits), [0, 0, 0, 0, 0, 0]);
+  } finally {
+    for (const child of children) child.kill('SIGKILL');
+  }
+  const lines = readFileSync(log, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 12);
+  // One machine at a time: each one's out comes right after its in.
+  for (let i = 0; i < lines.length; i += 2) assert.equal(lines[i + 1], lines[i].replace('in', 'out'), `two machines held the directory at once:\n${lines.join('\n')}`);
 });
