@@ -179,7 +179,7 @@ test("a request the server answers 500 is said at error and one answered 503 at 
 });
 
 test("a harness install that fails on its own says level=error; one the server's stop cuts says it failed with no level", { timeout: 120_000 }, async (t) => {
-  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret-anthropic" });
+  withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" });
   // The installer of a harness that installs on first use (claude-agent), which an agent's save starts: one that fails
   // at once, as npm exiting 1 does, then one that holds until the server's stop aborts it, as npm's SIGTERM ends it.
   const installed = (installer) => async () => {
