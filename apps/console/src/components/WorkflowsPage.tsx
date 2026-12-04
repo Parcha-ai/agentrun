@@ -9,10 +9,11 @@ import { formColumnsClass } from "@/components/ui/field";
 import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 import { type Agent, createBody, saveError, WORKFLOW } from "@/lib/agentForm";
 import { allPages, type Client, ClientError } from "@/lib/client";
+import { REDACTED } from "@/lib/learning";
 import type { Upload } from "@/lib/uploads";
 import { releaseHold, useUnsavedChangesGuard } from "@/lib/useUnsavedChangesGuard";
 import { cn } from "@/lib/utils";
-import { blankWorkflow, isWorkflow, pastedWorkflow, workflowsHash } from "@/lib/workflowSection";
+import { blankWorkflow, isWorkflow, type LearnedCopy, pastedWorkflow, redactedPaths, workflowsHash } from "@/lib/workflowSection";
 import { workflowShape } from "@/workflow-ui/lib/workflowDoc";
 
 const messageOf = (e: unknown) => (e instanceof ClientError ? saveError(e).message : e instanceof Error ? e.message : String(e));
@@ -20,10 +21,11 @@ const messageOf = (e: unknown) => (e instanceof ClientError ? saveError(e).messa
 /** The Workflows section: the server's workflow agents (`workflow` undefined), a new workflow (null), or one workflow's
  *  editor (its agent id). Everything goes through the same agent routes the agent pages use, so a workflow made here is
  *  an agent there too. In demo mode the client answers from the sample world, so the samples show here and an edit stays
- *  in this page. `capabilities`: the server's GET /v2/capabilities answer, which the editor's node form offers choices from. */
-export function WorkflowsSection({ v2, go, workflow, upload, limits, capabilities }: { v2: Client; go: (hash: string) => void; workflow?: string | null; upload?: Upload; limits?: UploadLimits; capabilities?: NodeFormOptions["capabilities"] }) {
+ *  in this page. `capabilities`: the server's GET /v2/capabilities answer, which the editor's node form offers choices from.
+ *  `learned`: a new workflow filled from a learned workflow's copy (learnedCopyHash). */
+export function WorkflowsSection({ v2, go, workflow, learned, upload, limits, capabilities }: { v2: Client; go: (hash: string) => void; workflow?: string | null; learned?: LearnedCopy; upload?: Upload; limits?: UploadLimits; capabilities?: NodeFormOptions["capabilities"] }) {
   if (workflow === undefined) return <WorkflowsList v2={v2} go={go} />;
-  if (workflow === null) return <NewWorkflow v2={v2} go={go} />;
+  if (workflow === null) return <NewWorkflow v2={v2} go={go} learned={learned} />;
   return <WorkflowEditPage key={workflow} v2={v2} agentId={workflow} go={go} upload={upload} limits={limits} capabilities={capabilities} />;
 }
 
@@ -89,12 +91,25 @@ type Issue = { path: string; message: string };
 /** A new workflow agent: its name and description, and the workflow it starts as. Blank is the general starter, one
  *  agent step; Paste takes a workflow's JSON, refused here when it does not parse and when the server's check
  *  (POST /v2/workflows/validate) finds issues in it. Create sends the body the agent editor's Create sends for a workflow
- *  (createBody), and opens the new workflow's editor. A server without workflow templates offers none here. */
-function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
-  const [name, setName] = useState("");
+ *  (createBody), and opens the new workflow's editor. A server without workflow templates offers none here. `learned`:
+ *  Paste starts with that learned workflow's workflow.json, named as its folder, and each value the server redacted in it
+ *  is listed by its path and holds Create until it is set. */
+function NewWorkflow({ v2, go, learned }: { v2: Client; go: (hash: string) => void; learned?: LearnedCopy }) {
+  const [name, setName] = useState(learned ? /^workflows\/([^/]+)\//.exec(learned.file)?.[1] ?? "" : "");
   const [description, setDescription] = useState("");
-  const [from, setFrom] = useState<From>("blank");
+  const [from, setFrom] = useState<From>(learned ? "paste" : "blank");
   const [pasted, setPasted] = useState("");
+  const [reading, setReading] = useState(!!learned);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [reads, setReads] = useState(0);
+  useEffect(() => {
+    if (!learned) return;
+    let live = true;
+    setReading(true); setReadError(null);
+    v2.readLearningFile(learned.agent, learned.file).then((read) => { if (live) setPasted(read.text); }, (e) => { if (live) setReadError(messageOf(e)); })
+      .finally(() => { if (live) setReading(false); });
+    return () => { live = false; };
+  }, [v2, learned?.agent, learned?.file, reads]); // eslint-disable-line react-hooks/exhaustive-deps
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [issues, setIssues] = useState<Issue[]>([]);
@@ -106,7 +121,10 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
   const guard = useUnsavedChangesGuard(!!(name.trim() || description.trim() || pasted.trim()));
   const read = pastedWorkflow(pasted);
   // What is wrong with the pasted text, said under it once there is text to read.
-  const pasteError = from === "paste" && pasted.trim() && !read.ok ? read.message : undefined;
+  // A learned file the server cut whole (one too long to cut in place, or a secret it could not find whole) is the mark alone.
+  const pasteError = from === "paste" && pasted.trim() && !read.ok ? (learned && pasted.trim() === REDACTED ? "The server redacted this whole workflow: it holds one of the server's secrets. Paste the workflow's JSON yourself." : read.message) : undefined;
+  // A learned copy's values the server cut of the host's secrets: saved, each would run as the mark's text.
+  const redacted = learned && from === "paste" && read.ok ? redactedPaths(read.workflow) : [];
   const create = async () => {
     if (busy) return;
     setProblem(null); setIssues([]);
@@ -146,7 +164,7 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
       <header className={cn(pageToolbarClass, "flex-wrap gap-2 px-5")}>
         <Button size="icon" variant="ghost" aria-label="Back to workflows" title="Back to workflows" onClick={() => go(workflowsHash())}><ArrowLeft aria-hidden /></Button>
         <h1 className={pageTitleClass}><Workflow className="size-4" aria-hidden />New workflow</h1>
-        <Button size="sm" variant="primary" className="ml-auto" onClick={() => void create()} disabled={busy || !name.trim() || (from === "paste" && !read.ok)} aria-busy={busy || undefined}>{busy ? "Creating…" : "Create workflow"}</Button>
+        <Button size="sm" variant="primary" className="ml-auto" onClick={() => void create()} disabled={busy || reading || !name.trim() || (from === "paste" && !read.ok) || redacted.length > 0} aria-busy={busy || undefined}>{busy ? "Creating…" : "Create workflow"}</Button>
       </header>
       <div data-page-body className={cn(pageBodyClass, "space-y-6 p-5 md:p-6")}>
         <div className={formColumnsClass}>
@@ -161,7 +179,15 @@ function NewWorkflow({ v2, go }: { v2: Client; go: (hash: string) => void }) {
           <Segmented label="Start from" name="workflow-from" value={from} onChange={(v) => { setFrom(v); setProblem(null); setIssues([]); }}
             options={[{ value: "blank", label: "Blank" }, { value: "paste", label: "Paste JSON" }]} />
         </Field>
-        {from === "paste" && (
+        {learned && readError && <Banner tone="error" role="alert" actions={<Button size="xs" onClick={() => setReads((n) => n + 1)}>Try again</Button>}>The learned workflow could not be read: <span className="font-mono">{readError}</span></Banner>}
+        {learned && reading && <ListSkeleton label="Reading the learned workflow" rows={4} />}
+        {learned && from === "paste" && !reading && !readError && <p className="text-body text-muted-foreground">A copy of a workflow the agent {learned.agent} learned. The copy is yours: what the agent learns later does not change it.</p>}
+        {redacted.length > 0 && (
+          <Banner tone="warning" role="alert" title={`The server redacted ${redacted.length === 1 ? "a value" : `${redacted.length} values`} in this copy. Set each before creating it.`}>
+            <ul className="mt-1 list-disc pl-5 font-mono text-small" aria-label="Redacted values">{redacted.map((p) => <li key={p}><span className="text-muted-foreground">{p} </span>this value was redacted in the learned copy; set it before saving</li>)}</ul>
+          </Banner>
+        )}
+        {from === "paste" && !reading && (
           <Field label="Workflow JSON" id="workflow-json" error={pasteError}>
             <Textarea value={pasted} onChange={(e) => { setPasted(e.target.value); setIssues([]); setProblem(null); }} rows={16} spellCheck={false} wrap="off" className="leading-[1.6]" />
           </Field>

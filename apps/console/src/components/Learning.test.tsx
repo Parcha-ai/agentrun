@@ -591,6 +591,13 @@ describe("the Learning tab's workflows", () => {
     expect(t.calls).toContain(`read ${DRAFT_FILE}`);
     expect(card.textContent).toContain('"name": "check-refunds"');
     expect(t.button(/^Edit check-refunds$/)).toBeUndefined();
+    // Its copy opens as a new workflow agent's form, filled from its workflow.json.
+    expect(card.querySelector('a[aria-label="Open check-refunds as a new workflow"]')?.getAttribute("href")).toBe("#/workflows/new?learned=refunds&file=workflows%2Fcheck-refunds%2Fworkflow.json");
+  });
+
+  it("offers no copy of a workflow whose name the server redacted", async () => {
+    const t = await open(agent(true), { learning: async () => view({ workflows: [flow("serving", { name: "[redacted]" })] }) });
+    expect(t.card("[redacted]")!.querySelector('a[href^="#/workflows/new"]')).toBeNull();
   });
 
   it("an agent with none shows no workflows section", async () => {
