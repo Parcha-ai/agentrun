@@ -435,7 +435,25 @@ export async function summary({ root = defaultRoot, tag, parent, version }) {
   ].join('\n');
 }
 
-/** POSTs JSON to the GitHub API: three attempts 10 s apart on an answer of 5xx or none; anything else that is not 2xx throws. */
+/**
+ * What GitHub said in a failed answer: its `message` and its `errors` (strings, or objects of resource, field, code and message), as
+ * `: <message> (<errors>)`, at most 1000 characters; '' for an answer with neither, no body, or a body that is not JSON.
+ */
+export async function githubSaid(response) {
+  const text = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+  let answer = {};
+  try { answer = JSON.parse(text) ?? {}; } catch { answer = {}; }
+  const errors = (Array.isArray(answer.errors) ? answer.errors : [])
+    .map(each => (typeof each === 'string' ? each : [each?.resource, each?.field, each?.code, each?.message].filter(Boolean).join(' ')))
+    .filter(Boolean);
+  const words = [typeof answer.message === 'string' ? answer.message : '', errors.length ? `(${errors.join('; ')})` : ''].filter(Boolean).join(' ');
+  return words ? `: ${words}`.slice(0, 1000) : '';
+}
+
+/**
+ * POSTs JSON to the GitHub API: three attempts 10 s apart on an answer of 5xx or none; anything else that is not 2xx throws. The
+ * error names the status and what GitHub said (githubSaid), so a refusal such as a 422 on a tree says why.
+ */
 export async function post(path, body, { token, fetchImpl, wait, retry = true }) {
   const headers = { accept: 'application/vnd.github+json', 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
   for (let attempt = 1; ; attempt += 1) {
@@ -443,7 +461,7 @@ export async function post(path, body, { token, fetchImpl, wait, retry = true })
     if (response.ok) return response.status === 204 ? null : response.json();
     const transient = typeof response.status !== 'number' || response.status >= 500;
     if (!retry || !transient || attempt === 3) {
-      const error = new Error(`GitHub answered ${response.status} for POST ${path}`);
+      const error = new Error(`GitHub answered ${response.status} for POST ${path}${await githubSaid(response)}`);
       error.status = response.status;
       throw error;
     }
