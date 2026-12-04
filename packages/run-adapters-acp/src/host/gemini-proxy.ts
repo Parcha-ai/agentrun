@@ -428,20 +428,78 @@ export function gatewayInputOf(body: Record<string, unknown>): string {
 
 /** The statuses agy 1.5.14 asks its turn's request again on: AGY_TRIES requests in all, over about 2.5 minutes. Measured
  *  on the binary against a recording origin: 408, 429, 502, 503 and 504 are asked again; 400, 401, 403, 404, 409, 422,
- *  500, 501, 524, 529 and an error inside a stream are not. Either way it then ends its turn (`end_turn`) with the error
- *  written up as its answer, so the run would complete on it. */
+ *  500, 501, 524 and 529 are not. An error event inside a stream that began 200 counts as the status it names when no
+ *  words of the model's came before it, and is asked again whatever its code when some did. Either way agy then ends its
+ *  turn (`end_turn`) with the error written up as its answer, so the run would complete on it. */
 export const AGY_RETRIED_STATUSES: ReadonlySet<number> = new Set([408, 429, 502, 503, 504]);
 /** How many requests agy sends for a turn's request that keeps failing with a status it retries. */
 export const AGY_TRIES = 9;
 
+/** How a turn's request failed, past its status: inside a stream that began 200 (`inStream`), and after the model's
+ *  words had come (`afterWords`), which agy asks again whatever the error's code. */
+export interface TurnFailure {
+  inStream?: boolean;
+  afterWords?: boolean;
+}
+
 /** The words the run ends in where agy gives up on its turn's request: at once on a status it does not retry, on the
  *  AGY_TRIES-th failure in a row on one it does (`failedInARow`, this one counted). The status alone: the provider's
  *  words (a gateway's, which can name its user) stay out of the run's. */
-export function agyGivesUp(status: number, failedInARow: number): string | undefined {
+export function agyGivesUp(status: number, failedInARow: number, how: TurnFailure = {}): string | undefined {
   if (status < 400) return undefined;
-  if (!AGY_RETRIED_STATUSES.has(status)) return `model_request_failed: the model gateway failed the turn's request (${status}), and agy does not ask it again.`;
+  const said = how.inStream ? `${status} inside its answer` : String(status);
+  if (!how.afterWords && !AGY_RETRIED_STATUSES.has(status)) return `model_request_failed: the model gateway failed the turn's request (${said}), and agy does not ask it again.`;
   if (failedInARow < AGY_TRIES) return undefined;
-  return `model_request_failed: the model gateway failed the turn's request ${AGY_TRIES} times in a row (${status}), where agy stops asking.`;
+  return `model_request_failed: the model gateway failed the turn's request ${AGY_TRIES} times in a row (${said}), where agy stops asking.`;
+}
+
+/** How much of a turn's stream is kept to read its end by: its last event, and whether any came before it. */
+const STREAM_TAIL = 64 * 1024;
+
+/** The error a stream that began 200 ends in, as Gemini writes one (`data: {"error": {"code", "message", "status"}}`):
+ *  its status (the error's code, else 500) and whether any event came before it (`cut`: the stream was longer than what
+ *  was kept, so some did). Undefined for a stream that ends in anything else, a whole JSON body's included. */
+export function streamFailureOf(text: string, cut = false): { status: number; afterWords: boolean } | undefined {
+  const events = text.replace(/\r\n|\r/g, "\n").split("\n\n")
+    .map((event) => event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("\n"))
+    .filter((data) => data && data !== "[DONE]");
+  const last = events.at(-1);
+  if (last === undefined) return undefined;
+  let error: unknown;
+  try {
+    error = (JSON.parse(last) as Record<string, unknown> | null)?.error;
+  } catch {
+    return undefined;
+  }
+  if (!isPlain(error)) return undefined;
+  const code = error.code;
+  const status = typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599 ? code : 500;
+  return { status, afterWords: cut || events.length > 1 };
+}
+
+/** A turn's 200 body, passed on as it came; once it ends, `ended` is told the error it ended in (streamFailureOf), or
+ *  undefined when it ended clean. A stream that does not end (its reader gone, the proxy's abort) tells nothing. */
+function watchStreamEnd(ended: (failure: { status: number; afterWords: boolean } | undefined) => void): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  let tail = "";
+  let cut = false;
+  const keep = (text: string) => {
+    tail += text;
+    if (tail.length > STREAM_TAIL) {
+      tail = tail.slice(-STREAM_TAIL);
+      cut = true;
+    }
+  };
+  return new TransformStream({
+    transform(chunk, controller) {
+      controller.enqueue(chunk);
+      keep(decoder.decode(chunk, { stream: true }));
+    },
+    flush() {
+      keep(decoder.decode());
+      ended(streamFailureOf(tail, cut));
+    },
+  });
 }
 
 /** The status the proxy answers agy with when the gateway sent no answer (a refused or reset connection): agy asks it
@@ -451,14 +509,15 @@ const NO_ANSWER_STATUS = 502;
 /** The proxy's fetch, watched for where agy gives up on its turn's request (agyGivesUp): `halt` is told then, in those
  *  words, and the run fails instead of completing on the error agy writes up as its answer. Each answer goes to agy
  *  as it came and is booked as it came (a gateway's timeout at an unknown cost). Only the turn's own requests count
- *  (answersTurn): a side call neither fails the turn nor starts its count again; the turn's next answer does. A fetch
+ *  (answersTurn): a side call neither fails the turn nor starts its count again; the turn's next answer, a stream that
+ *  ends clean, does. A stream that began 200 and ends in an error event fails it (streamFailureOf). A fetch
  *  that throws counts as the proxy's 502, unless the proxy aborted it (a stall, which ends the turn itself, or agy gone).
  *  A refusal of the spent budget is the policy's (gatewayFinal) and is left to it. */
 export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fetch = fetch): typeof fetch {
   let failedInARow = 0;
-  const failed = (status: number) => {
+  const failed = (status: number, how: TurnFailure = {}) => {
     failedInARow += 1;
-    const words = agyGivesUp(status, failedInARow);
+    const words = agyGivesUp(status, failedInARow, how);
     if (words) halt(new Error(words));
   };
   return async (input, init) => {
@@ -477,9 +536,45 @@ export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fe
       throw error;
     }
     if (!turn) return response;
-    if (response.status < 400) failedInARow = 0;
-    else if (!gatewayFinal(response.status, await response.clone().text().catch(() => ""))) failed(response.status);
-    return response;
+    if (response.status >= 400) {
+      if (!gatewayFinal(response.status, await response.clone().text().catch(() => ""))) failed(response.status);
+      return response;
+    }
+    if (!response.body) {
+      failedInARow = 0;
+      return response;
+    }
+    // A 200 is the turn's answer only once its stream ends clean: one that ends in an error event failed it.
+    const body = response.body.pipeThrough(watchStreamEnd((failure) => {
+      if (failure) failed(failure.status, { inStream: true, afterWords: failure.afterWords });
+      else failedInARow = 0;
+    }));
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+}
+
+/** The policy, its refusals watched: a turn's request (answersTurn, read from the body agy sent) the policy refuses before
+ *  it is sent (a provider-hosted tool, a provider-fetched part, a cache, a thinking level it does not send) tells `halt`,
+ *  in the policy's own words and status. agy asks no 400 or 403 again and writes it up as its answer, so the run would
+ *  complete on it. A side call's refusal ends nothing; a request refused before its body is read (another model, a key
+ *  not the session's) is no turn's that can be told, and ends nothing either. */
+export function haltOnTurnRefusal(policy: ProviderPolicy, halt: (reason: Error) => void): ProviderPolicy {
+  return {
+    ...policy,
+    apply: (body, route, context) => {
+      const told = (error: unknown): never => {
+        if (error instanceof ProxyRefusal && isPlain(body) && answersTurn(body)) {
+          halt(new Error(`model_request_refused: the runner refused the turn's request before it was sent (${error.status}): ${error.message.slice(0, 200)}`));
+        }
+        throw error;
+      };
+      try {
+        const applied = policy.apply(body, route, context);
+        return applied instanceof Promise ? applied.catch(told) : applied;
+      } catch (error) {
+        return told(error);
+      }
+    },
   };
 }
 
@@ -558,7 +653,7 @@ export interface GeminiProxyOptions {
  *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
-    const policy = geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
+    const policy = haltOnTurnRefusal(geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) }), (reason) => session.halt(reason));
     const proxy = await startModelProxy({
       policy,
       hooks: session.models,
