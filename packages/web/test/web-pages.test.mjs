@@ -127,7 +127,7 @@ test("each call is handed its own page: changing one answer, its links array inc
   assert.deepEqual([third.answer.text, third.answer.links], [`page ${HOST}copy`, [`${HOST}copy`]], "the page as it was read");
   const objects = (answer) => Object.entries(answer).filter(([, value]) => typeof value === "object" && value !== null).map(([key]) => key);
   assert.deepEqual(objects(third.answer), ["links"], "the one array or object a page's answer holds");
-  const part = await w.fetch(`${HOST}copy#a`, { offset: 5 });
+  const part = await w.fetch(`${HOST}copy#a`, { part: { offset: 5 } });
   assert.equal(part.answer.text, `${HOST}copy`);
 });
 
