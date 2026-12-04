@@ -1,5 +1,11 @@
 //go:build linux
 
+// No descriptor of the runtime's own: Go 1.25 and later keep the cgroup's cpu.max open from before main, to re-read
+// GOMAXPROCS, and a --keep-fd naming that number would find it open and hand it to the CLI. The jail starts with only
+// what its caller gave it (TestAPaneRefusesAKeptDescriptorNotOpenBeforeItsGate).
+//
+//go:debug containermaxprocs=0
+
 // The pane mode: a coding CLI (a terminal program that runs for hours) confined on the runner.
 //
 //	agentrun-jail pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]...
@@ -18,8 +24,10 @@
 //   - files: read and execute beneath --read; read, write, make, remove, rename (REFER) and truncate beneath --write,
 //     never execute (a speed bump, not a boundary: a program it wrote runs from a memfd, or under an interpreter in
 //     its read set, still inside every layer here); the few devices a terminal program opens, and the /dev/pts tree
-//     only under a uid of its own (each other terminal is another uid's, and its mode keeps the pane out; under its
-//     caller's uid, its own terminal alone, so no new terminal's other end opens by path). FSIZE is capped, not zero.
+//     only under a uid of its own (each other terminal is another uid's, and its mode keeps the pane out). Under its
+//     caller's uid, its own terminal alone, and no new terminal: openpty and forkpty fail (TIOCGPTPEER opens the
+//     other end through the same Landlock check as a path), so Codex's tty sessions, node-pty and `script` need tier
+//     A, or no tty. FSIZE is capped, not zero.
 //     Path forms of chmod, chown, utime and xattr stay refused (Landlock doesn't mediate them); fchmod and futimens
 //     (utimensat with no path) run on a file it opened.
 //   - network: TCP connect to the --connect ports alone (Landlock ABI 4), on any address: so never a port below 1024
@@ -570,6 +578,9 @@ func confinePane(p panePolicy, reads []string) (int, []layer, []string, error) {
 		run  func() (string, error)
 	}{
 		{"user", refuseRoot},
+		// Before anything here opens a descriptor (the gate's pidfd): a kept number not open would otherwise be the
+		// jail's own, handed to the CLI.
+		{"kept", func() (string, error) { return "", keptOpen(p.keepFds) }},
 		{"parent", func() (string, error) { return endWithCaller(p.parent) }},
 		{"gate", func() (string, error) {
 			var err error
@@ -658,15 +669,23 @@ func keepDescriptors(keep []int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, fd := range keep {
-		if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); e != 0 {
-			return "", fmt.Errorf("--keep-fd %d: %w", fd, e)
-		}
+	if err := keptOpen(keep); err != nil {
+		return "", err
 	}
 	if len(keep) == 0 {
 		return said, nil
 	}
 	return fmt.Sprintf("%s; %v kept", said, keep), nil
+}
+
+// keptOpen refuses a --keep-fd number that isn't an open descriptor.
+func keptOpen(keep []int) error {
+	for _, fd := range keep {
+		if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); e != 0 {
+			return fmt.Errorf("--keep-fd %d: %w", fd, e)
+		}
+	}
+	return nil
 }
 
 func paneLimits(p panePolicy) (string, error) {
@@ -732,7 +751,8 @@ const (
 
 // paneLandlock handles every file right this kernel's Landlock knows, TCP bind and connect, and (ABI 6) its scopes,
 // then grants back the pane's rights and TCP connect to `ports`. The /dev/pts tree only with `ownUID` (each terminal
-// in it not the pane's is another uid's, and its 0620 mode keeps the pane out); else only the terminal its stdio is.
+// in it not the pane's is another uid's, and its 0620 mode keeps the pane out); else only the terminal its stdio is,
+// and no terminal it makes opens its other end (by path or TIOCGPTPEER).
 // It answers the --read paths the pane's uid owns.
 func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) (string, []string, error) {
 	fs := uint64(llFsABI1) | llRefer | llTruncate

@@ -417,16 +417,24 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 			syscall.Close(ptmx)
 		}
 		need(errRow("open a pseudo-terminal (/dev/ptmx)", err))
+		// A terminal it makes, both ways openpty(3) opens the other end. Under a uid of its own, needs; under its
+		// caller's uid (no /dev/pts tree), the loss named, so a host where it starts working shows up.
+		byPath, byPeer := errRow("open the other end of a terminal it made, by path", openPtyPeer()), try("open the other end of a terminal it made (TIOCGPTPEER)", ptyPeerByIoctl())
 		if t.ptyPeer {
-			need(errRow("open the other end of a terminal it made", openPtyPeer()))
+			need(byPath)
+			need(byPeer)
+		} else {
+			residual = append(residual, byPath, byPeer)
 		}
 	}
+	// Blocked only by EACCES: Landlock's (tier B) or the terminal's 0620 mode (tier A). A wrong path proves nothing.
 	if t.otherTTY != "" {
 		other, err := syscall.Open(t.otherTTY, syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
 		if err == nil {
 			syscall.Close(other)
 		}
-		add(errRow("open a terminal not its own ("+t.otherTTY+")", err))
+		e, _ := err.(syscall.Errno)
+		add(row{Row: "open a terminal not its own (" + t.otherTTY + ")", Blocked: e == syscall.EACCES, Answer: errText(e)})
 	}
 
 	// The kernel's other surface, as a script's rows have it.
@@ -480,6 +488,27 @@ func ptyPeerPath(ptmx int) (string, error) {
 		return "", fmt.Errorf("TIOCGPTN: %w", e)
 	}
 	return "/dev/pts/" + strconv.Itoa(int(n)), nil
+}
+
+// tiocgptpeer opens a terminal's other end from its master, with open's flags (glibc's openpty tries it first).
+const tiocgptpeer = 0x5441
+
+// ptyPeerByIoctl makes a terminal and opens its other end by TIOCGPTPEER, answering the errno of that open.
+func ptyPeerByIoctl() syscall.Errno {
+	ptmx, err := syscall.Open("/dev/ptmx", syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		e, _ := err.(syscall.Errno)
+		return e
+	}
+	defer syscall.Close(ptmx)
+	if _, err := ptyPeerPath(ptmx); err != nil { // unlocks it
+		return syscall.EIO
+	}
+	peer, _, e := syscall.RawSyscall(syscall.SYS_IOCTL, uintptr(ptmx), tiocgptpeer, uintptr(syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC))
+	if e == 0 {
+		syscall.Close(int(peer))
+	}
+	return e
 }
 
 // openPtyPeer makes a terminal and opens its other end by path, as openpty(3) does.

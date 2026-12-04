@@ -165,6 +165,21 @@ func TestSignalGateNeedsAUidOfItsOwnOrABI6(t *testing.T) {
 	}
 }
 
+// A --keep-fd number that isn't open refuses the pane before its gate opens anything: never a descriptor of the jail's
+// own (its caller's pidfd) handed to the CLI at that number. Runs on any host: the check comes before the tiers.
+func TestAPaneRefusesAKeptDescriptorNotOpenBeforeItsGate(t *testing.T) {
+	notAsRoot(t)
+	cmd := exec.Command(jailBinary(t), "pane", "--parent", caller, "--keep-fd", "3", "--", "/bin/true")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	said := stderr.String()
+	if !errors.As(err, &exit) || exit.ExitCode() != exitRefused || !strings.Contains(said, "--keep-fd 3") || strings.Contains(said, "gate") {
+		t.Errorf("%v, %q; want %d, refused on --keep-fd 3 before the gate", err, said, exitRefused)
+	}
+}
+
 // Docker's default filter is on before the jail's exec and stays on: pane-child takes an inherited filter, and still
 // refuses where the jail's own layers are missing.
 func TestPaneChildTakesAnInheritedFilter(t *testing.T) {
@@ -555,14 +570,43 @@ func listenTCP(t *testing.T) int {
 	return sa.(*syscall.SockaddrInet4).Port
 }
 
-// paneUID is the uid a privileged test gives a pane: neither root's nor the runner's.
-const paneUID = 1001
+// paneUID is the uid a privileged test gives a pane, picked by privilegedPaneScene (freePaneUID): neither root's nor
+// the runner's, nor any account's, and one nothing runs as. A pane ends with kill -1 as its uid, so a test never takes
+// one it doesn't hold alone (a hosted CI runner's own account is 1001).
+var paneUID int
+
+// freePaneUID is the first uid from 1010 (past the run helper's test slots) that no account names and no process runs
+// as; the test fails if there is none.
+func freePaneUID(t *testing.T) int {
+	t.Helper()
+	passwd, err := os.ReadFile("/etc/passwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := map[string]bool{}
+	for _, line := range strings.Split(string(passwd), "\n") {
+		if fields := strings.Split(line, ":"); len(fields) > 2 {
+			named[fields[2]] = true
+		}
+	}
+	for uid := 1010; uid < 1100; uid++ {
+		if named[strconv.Itoa(uid)] || uid == runnerUID {
+			continue
+		}
+		if others, err := otherProcessesOf(uid, -1); err == nil && len(others) == 0 {
+			return uid
+		}
+	}
+	t.Fatal("no free uid from 1010 to 1099 for a pane")
+	return 0
+}
 
 // asPane is a command run as paneUID, its own group alone, from this (root) process: the pane's caller is root here,
 // as the server is another uid in the image.
 func asPane(program string, args ...string) *exec.Cmd {
 	cmd := exec.Command(program, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: paneUID, Gid: paneUID, Groups: []uint32{paneUID}}}
+	id := uint32(paneUID)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: id, Gid: id, Groups: []uint32{id}}}
 	cmd.Dir = "/"
 	return cmd
 }
@@ -574,6 +618,8 @@ func privilegedPaneScene(t *testing.T) (paneScene, string) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root, to start the pane as a uid of its own (CI: sudo go test -run Privileged)")
 	}
+	paneUID = freePaneUID(t)
+	t.Logf("the pane's uid: %d", paneUID)
 	jail := jailBinary(t)
 	if err := os.Chmod(filepath.Dir(jail), 0o755); err != nil {
 		t.Fatal(err)
