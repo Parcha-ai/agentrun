@@ -435,7 +435,9 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false }:
           </div>
         )}
         {answered && !failure && <details className="group"><summary className="caps flex cursor-pointer list-none items-center gap-1.5 text-micro text-muted-foreground hover:text-foreground"><ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden /> Output</summary><Pre value={raw} small /></details>}
-        {!answered && !failed && !cutBy && <p className="font-mono text-small text-muted-foreground">{e.status === "stopped" ? "Stopped before it answered." : going ? "Running…" : "Finished with no output."}</p>}
+        {/* A cut code node keeps its receipt as output, so a bare "stopped" error says it stopped whatever output holds. */}
+        {stopped && !cutBy && (!answered || failure === "stopped") ? <p className="font-mono text-small text-muted-foreground">Stopped before it answered.</p>
+          : !answered && !failed && !cutBy && <p className="font-mono text-small text-muted-foreground">{going ? "Running…" : "Finished with no output."}</p>}
       </div>
     </section>
   );
