@@ -1,7 +1,7 @@
 import { decidingNow, decisionPlaces, modelsInFlight } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
-import { CODEX_TUI_FLAG, PANE_SANDBOX_ENV, paneIssues } from "./attach-clis.js";
+import { CODEX_TUI_FLAG, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -4097,8 +4097,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  what prices an OpenRouter decision model under that cap; a start's reads OpenRouter's catalog (decisionPrice).
    *  `carried`: the names of the tool keys the run carries (run-keys.ts), each read as one this host holds. `held`: the
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
-   *  returned for its launch, its start to answer it (computer-held.ts). `pane`: the run is a pane (attach-clis.ts). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent, pane = false }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string; pane?: boolean } = {}): Promise<HeldRefusal | undefined> {
+   *  returned for its launch, its start to answer it (computer-held.ts). */
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string } = {}): Promise<HeldRefusal | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -4117,13 +4117,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await refuseHarness(harnessOfBody(revision.body as { harness?: string }));
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
-    // A pane on a server that runs panes in the agent's own Archil sandbox (Mode 2, PANE_SANDBOX_ENV) runs its agent loop
-    // on the runner and its commands in that sandbox, never at the place or on the computer the agent names: neither is
-    // checked for it.
-    const ownSandbox = pane && process.env[PANE_SANDBOX_ENV] === "archil" && (await modeNow()) === 2;
-    const shape = ownSandbox
-      ? { ...shapeOf(revision), place: { mode: "runner" } as Place, computer: undefined }
-      : { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
+    const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
     // An agentic revision's MCP tools are checked as its save pinned them (its pin, never the server's listing now), for
     // a server still saved here; a granted tool its pin does not hold is said first, with how to pin it.
     const pin = ((revision as { mcpPin?: unknown }).mcpPin ?? {}) as McpPin;

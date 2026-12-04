@@ -161,29 +161,6 @@ test("the shared sandbox: a need that comes while the last one is still being le
   await box.drop("test");
 });
 
-test("the shared sandbox: one that can be suspended is suspended once idle, not let go: its users keep it, and the next need takes the same one", async () => {
-  let makes = 0;
-  const events = [];
-  const box = sharedBox(async () => {
-    makes += 1;
-    return { client: { n: makes }, codex: "/c", suspend: async () => void events.push("suspend"), release: async () => void events.push("release") };
-  }, 40);
-  const told = [];
-  const one = await box.get(() => told.push("gone"));
-  await until(() => events.length === 1, "suspended once idle", 2_000);
-  assert.deepEqual(events, ["suspend"]);
-  assert.deepEqual(told, [], "its users are not told it went: their processes live on in it");
-  box.busy();
-  const two = await box.get(() => {});
-  assert.equal(two, one, "the same sandbox, none made");
-  assert.equal(makes, 1);
-  box.idle();
-  await until(() => events.length === 2, "suspended again once idle again", 2_000);
-  await box.drop("session stopped");
-  assert.deepEqual(events, ["suspend", "suspend", "release"]);
-  assert.deepEqual(told, ["gone"], "a drop still tells every user");
-});
-
 /** A WebSocket's stand-in for the bridge: frames in by emit, out into `sent`. */
 const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, sent: [], send(frame) { this.sent.push(frame); }, close() { this.readyState = 3; this.emit("close"); } });
 
@@ -204,8 +181,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
   let release;
   const answered = new Promise((resolve) => (release = resolve));
   const client = {
-    async call(method, params, options) {
-      assert.equal(options?.sync, "background", `${method} waits for no sync of the run's folder`);
+    async call(method, params) {
       if (method === "process.start") return { ok: true, value: { id: "p1" } };
       if (method === "process.write") {
         writes.push(Buffer.from(params.data, "base64").toString("utf8"));

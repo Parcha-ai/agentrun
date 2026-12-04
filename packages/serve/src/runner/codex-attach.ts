@@ -52,10 +52,8 @@ export type CodexAttachModel = {
   readonly headers?: Readonly<Record<string, string>>;
 };
 
-/** A sandbox the session uses, made for it: its protocol client, and its release (it is deleted). One that can be
- *  suspended (a pause whose processes live on, its client waking it at its next call) is suspended when idle instead of
- *  let go, so Codex's exec-server, and Codex's connection to it, outlive an idle pane. */
-export type CodexBox = { readonly client: ComputerClient; release(): Promise<void>; suspend?(): Promise<void> };
+/** A sandbox the session uses, made for it: its protocol client, and its release (it is deleted). */
+export type CodexBox = { readonly client: ComputerClient; release(): Promise<void> };
 
 /** The pane's activity count: something started that keeps the pane up (a TUI connected, a request in flight to the
  *  sandbox, a person's command), and it ended, at its time. */
@@ -113,8 +111,6 @@ async function call<T>(client: ComputerClient, method: string, params: unknown, 
   return r.value;
 }
 
-/** The bridge's calls: none waits for the folder's sync (CallOptions.sync). */
-const BACKGROUND: CallOptions = { sync: "background" };
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 const unb64 = (s: string) => Buffer.from(s ?? "", "base64").toString("utf8");
 const toml = (s: string) => JSON.stringify(s);
@@ -176,21 +172,19 @@ export async function runnerCodex(cache: string): Promise<string> {
 }
 
 async function boxCodex(client: ComputerClient, version: string, integrity: Readonly<Record<string, string>>): Promise<string> {
-  // Its sync goes on in the background (CallOptions.sync): what it may fetch is Codex's own, never the run's work.
-  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-lc", boxCodexScript(version, integrity)], timeoutMs: 300_000 }, BACKGROUND);
+  const r = await call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(client, "exec.run", { argv: ["bash", "-lc", boxCodexScript(version, integrity)], timeoutMs: 300_000 });
   if (r.exitCode !== 0) throw new Error(`Codex ${version} in the box: ${r.timedOut ? "timed out" : unb64(r.stderr).trim().slice(-400)}`);
   return unb64(r.stdout).trim();
 }
 
-/** A sandbox the session holds now, with its Codex, and its suspend when it has one. */
-type Held = { readonly client: ComputerClient; readonly codex: string; suspend?(): Promise<void> };
+/** A sandbox the session holds now, with its Codex. */
+type Held = { readonly client: ComputerClient; readonly codex: string };
 
 /** The session's sandbox: one at a time, made on the first need and shared by every need until it is let go, once nothing
  *  has been asked of it for `idleMs` (`busy` and `idle` count what is in flight). Each user names what it does when the
  *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again.
  *  A need that comes while the last sandbox is being let go waits for that release before a new one is made: both would
- *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused.
- *  A sandbox that can be suspended is suspended at its idle time instead: kept, with its users, until the drop. */
+ *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused. */
 export type SharedBox = {
   get(gone: () => void): Promise<Held>;
   busy(): void;
@@ -209,19 +203,7 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
     clearTimeout(timer);
     timer = undefined;
     if (inFlight > 0 || !current) return;
-    const held = current;
-    timer = setTimeout(() => {
-      const why = `nothing asked of it for ${Math.round(idleMs / 1000)} s`;
-      void held.then(
-        (made) => {
-          if (current !== held) return;
-          if (!made.suspend) return void box.drop(why);
-          log?.(`codex-attach: the sandbox is suspended (${why})`);
-          made.suspend().catch((error: unknown) => log?.(`codex-attach: the sandbox's suspend failed: ${(error as Error)?.message ?? String(error)}`));
-        },
-        () => undefined,
-      );
-    }, idleMs);
+    timer = setTimeout(() => void box.drop(`nothing asked of it for ${Math.round(idleMs / 1000)} s`), idleMs);
     timer.unref?.();
   };
   const box: SharedBox = {
@@ -325,15 +307,14 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   live.add(stop);
   // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the sandbox
   // (over E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip
-  // each. No call of the bridge's waits for the folder's sync (CallOptions.sync): a write only hands exec-server its
-  // input, and what that does to the folder is done when its answer comes back.
+  // each.
   const flush = async () => {
     if (writing || !id || !client) return;
     writing = true;
     try {
       while (queued.length && !closed) {
         const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
-        await call(client, "process.write", { id, data: b64(data) }, BACKGROUND);
+        await call(client, "process.write", { id, data: b64(data) });
       }
     } catch (e) {
       await end(`write: ${(e as Error).message}`);
@@ -347,14 +328,14 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       const made = await box.get(() => void end("the sandbox went"));
       if (closed) return;
       client = made.client;
-      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }, BACKGROUND));
+      ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
       log?.(`codex-attach: the sandbox's exec-server ${id} started`);
       if (closed) return void (await call(made.client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
       void flush();
       let offset = 0;
       let pending = "";
       while (!closed) {
-        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(made.client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 }, BACKGROUND);
+        const r = await call<{ data: string; nextOffset: number; exited: boolean }>(made.client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 });
         offset = r.nextOffset;
         if (r.data) {
           pending += unb64(r.data);
@@ -508,7 +489,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       try {
         const found = opts.boxBinary ?? (await boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY));
         log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
-        return { client: made.client, codex: found, release: () => made.release(), ...(made.suspend ? { suspend: () => made.suspend!() } : {}) };
+        return { client: made.client, codex: found, release: () => made.release() };
       } catch (error) {
         await made.release().catch(() => undefined);
         throw error;

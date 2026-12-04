@@ -7,7 +7,7 @@ import { test } from "node:test";
 const { agent, serve, withEnv } = await import("./support.mjs");
 const { launchOf } = await import("../dist/handed-values.js");
 
-const MODE_2 = { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key", AGENTRUN_PANE_SANDBOX: "archil", E2B_API_KEY: "fake-test-key" };
+const MODE_2 = { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key", E2B_API_KEY: "fake-test-key" };
 const UNSET = ["AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "PARALLEL_API_KEY"];
 
 test("a pane run's plane resolves the web tools its pane offers, though its agent grants none", { timeout: 120_000 }, async (t) => {

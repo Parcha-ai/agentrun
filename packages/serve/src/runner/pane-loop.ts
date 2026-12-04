@@ -21,17 +21,15 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { putAgentAttach } from "../agent-attach.js";
-import { loadArchilSettings, noExecRegionOf, serverIdOf } from "../archil-settings.js";
-import { CODEX_CLI, CODEX_WIRE, PANE_SANDBOX_ENV } from "../attach-clis.js";
+import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { CODEX_CLI, CODEX_WIRE } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import type { ModelRef } from "../model.js";
 import { modelOn, providerFor } from "../provider.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { DEFAULT_BOX_ALLOW } from "../box-settings.js";
-import { agentSandbox } from "../workspace/archil-sandbox.js";
-import { agentWorkspaceKey, scratchFolder } from "../workspace/paths.js";
+import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { cloneAgentRepo } from "./agent-repo.js";
@@ -49,7 +47,6 @@ import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
-export { PANE_SANDBOX_ENV };
 const MARK = "agentrun.pane";
 /** A piece of one of Codex's thread files, as it grew: its path under the home's sessions/, and the text appended. */
 export const ROLLOUT = `${MARK}.rollout`;
@@ -217,23 +214,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               }
               return { box, fresh: computer.fresh === true, release: () => computer.release("ended") };
             };
-            // EXPERIMENTAL (AGENTRUN_PANE_SANDBOX=archil, Mode 2): the agent's own Archil sandbox instead (archil-sandbox.ts),
-            // in its disk's region with its folder mounted, resumed for each need and paused when let go.
-            const sandboxes = archil !== undefined && host.env?.[PANE_SANDBOX_ENV] === "archil" ? archil.disk.sandboxes?.bind(archil.disk) : undefined;
             const makeBox = async (): Promise<CodexBox> => {
-              if (sandboxes !== undefined && archil !== undefined) {
-                const own = await agentSandbox({
-                  sandboxes: await sandboxes(),
-                  diskId: archil.disk.id,
-                  subdirectory: agentWorkspaceKey(run.agentId),
-                  agentId: run.agentId,
-                  server: await serverIdOf(host.store),
-                  allow: launch.boxAllow ?? DEFAULT_BOX_ALLOW,
-                  ...(archil.disk.revokeOrphans ? { revokeOrphans: () => archil.disk.revokeOrphans!() } : {}),
-                  log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
-                });
-                return { client: own.client, release: own.release, suspend: own.suspend };
-              }
               const { box, release } = await claimBox();
               return { client: box.computer.client, release };
             };
