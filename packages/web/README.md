@@ -146,8 +146,8 @@ const web = createWeb({
   guard: { fetch: publicFetch, check: publicCheck, html: readPage },
 });
 
-const { answer } = await web.fetch("http://169.254.169.254/latest/meta-data/");
-console.log(answer.ok, answer.refused); // false "refused: 169.254.169.254 is not a public host"
+const { answer } = await web.fetch("http://[fd00:ec2::254]/latest/meta-data/");
+console.log(answer.ok, answer.refused); // false "refused: fd00:ec2::254 is not a public host"
 ```
 
 Any guard of the same shape works, as long as `guard.check` refuses every URL `guard.fetch` would. To limit reads per
@@ -172,7 +172,8 @@ now. To carry holds from one `web` to the next, keep each `hold` that `onHold(ho
 
 ## Ranking and finding with Jev
 
-A judge scores what the providers return. AgentRun ships Jev, from `@parcha/agentrun-jev` with a TypeSafe key.
+A judge scores what the providers return. AgentRun ships Jev, from `@parcha/agentrun-jev` with a TypeSafe key. Install it
+beside the package: `npm install @parcha/agentrun-jev`.
 
 ```js
 import { createWeb, jevWebDecider } from "@parcha/agentrun-web";
