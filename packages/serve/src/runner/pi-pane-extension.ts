@@ -242,6 +242,10 @@ export function ownSessionFile(file: unknown, dir: string): boolean {
  *  /tree to none, so a TUI reads this key, whatever its text, as "the session changed" and draws it anew. */
 export const SESSION_STATUS = "agentrun.session";
 
+/** /resume's mark of the session the pane is on (picking it stays there), and the others' place for it. */
+export const CURRENT = "* ";
+const NOT_CURRENT = "  ";
+
 export default function piPane(pi: ExtensionAPI): void {
   // Each switch, whoever made it (a TUI's /new, another's /resume, a /tree), said to every TUI attached.
   let switches = 0;
@@ -272,14 +276,15 @@ export default function piPane(pi: ExtensionAPI): void {
   pi.registerCommand("resume", {
     description: "Resume another session of this pane",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
+      // Read at each call: the session it is on now, whichever TUI switched to it.
       const here = ctx.sessionManager.getSessionFile();
       const dir = ctx.sessionManager.getSessionDir();
-      const sessions = (await SessionManager.listAll(dir)).filter((info) => info.path !== here && ownSessionFile(info.path, dir)).sort((a, b) => b.modified.getTime() - a.modified.getTime());
-      if (sessions.length === 0) return void ctx.ui.notify("This pane has no other session.", "info");
-      const lines = sessions.map(sessionLine);
+      const sessions = (await SessionManager.listAll(dir)).filter((info) => ownSessionFile(info.path, dir)).sort((a, b) => b.modified.getTime() - a.modified.getTime());
+      if (!sessions.some((info) => info.path !== here)) return void ctx.ui.notify("This pane has no other session.", "info");
+      const lines = sessions.map((info) => `${info.path === here ? CURRENT : NOT_CURRENT}${sessionLine(info)}`);
       const picked = await ctx.ui.select("Resume a session", lines);
       const at = picked === undefined ? -1 : lines.indexOf(picked);
-      if (at >= 0) await ctx.switchSession(sessions[at]!.path);
+      if (at >= 0 && sessions[at]!.path !== here) await ctx.switchSession(sessions[at]!.path);
     },
   });
   pi.registerCommand("tree", {
