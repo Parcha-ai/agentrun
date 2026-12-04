@@ -60,6 +60,15 @@ test("a FeeLedger's line: billed with no words of its provider's stays the fee",
   assert.deepEqual(fees.lines(), [FEE]);
 });
 
+test("a FeeLedger's line: a Pay of a caller's own that bills less than the hold, with no words, is at what it billed", async () => {
+  const fees = new web.FeeLedger();
+  await fees.pay(async (fee, send) => (await send(fee.usd), { kind: "billed", usd: 0.0005 }), FEE, async () => ({ billed: true }));
+  assert.deepEqual(fees.lines(), [{ ...FEE, usd: 0.0005 }], "the fee's words, at what the cap booked");
+  const over = new web.FeeLedger();
+  await over.pay(async (fee, send) => (await send(fee.usd), { kind: "billed", usd: 9 }), FEE, async () => ({ billed: true }));
+  assert.deepEqual(over.lines(), [FEE], "never above the hold");
+});
+
 test("a FeeLedger's line for an answer its provider does not bill (a 4xx) is what the cap booked, $0, saying why", async () => {
   const fees = new web.FeeLedger();
   await fees.pay(payWith(web.settledCharge), FEE, async () => ({ billed: false, why: "Exa answered 404, which it does not bill" }));
