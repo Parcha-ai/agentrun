@@ -598,8 +598,6 @@ test("agentrun pi imports its TUI (seconds, cold) while the pane starts, not aft
   assert.deepEqual(server.seen.requests.slice(0, 1), ["POST /v2/agents/pi/runs"], "and the start was asked for meanwhile");
 });
 
-const projectServer = (t, opts) => projectServerOf(t, TOKEN, opts);
-const piPaneOf = (base, argv, env, gitDir) => paneOf(piPane, TOKEN, base, argv, env, gitDir);
 
 test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever CLI made it), else one made for pi; a live pane joined; a new session, resume's pick, or with --run the session as left", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("pi-pane-of");

@@ -69,7 +69,7 @@ test("pane: on only with the server's flag, a CLI a pane runs, no hold, and an a
   assert.deepEqual(paneIssues({}, {}), [], "no pane asked");
   assert.deepEqual(paneIssues({ pane: "codex" }, {}).map((i) => [i.field, i.reason]), [["pane", "not_allowed"]]);
   assert.deepEqual(paneIssues({ pane: "codex" }, on), []);
-  assert.deepEqual(paneIssues({ pane: "claude" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
+  assert.deepEqual(paneIssues({ pane: "cursor" }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
   assert.deepEqual(paneIssues({ pane: "codex", hold: true }, on).map((i) => [i.field, i.reason]), [["pane", "not_an_option"]]);
   assert.equal(paneOf({ pane: "codex" }, "sandbox"), "codex");
   assert.equal(paneOf({ pane: "codex" }, "desktop").field, "pane");

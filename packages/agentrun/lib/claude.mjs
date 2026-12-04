@@ -22,6 +22,8 @@ import { runPtyPane, statsLine } from "./pty-pane.mjs";
 
 /** The CLI a run's pane is a session of, as the server names it. */
 const PANE = "claude";
+/** The harness an agent made for this pane runs on: Claude Code's. */
+const HARNESS = "claude-agent";
 /** The agent `agentrun claude` starts a run of when it is given neither --agent nor --run, outside a GitHub checkout. */
 const DEFAULT_AGENT = "claude";
 
@@ -42,7 +44,7 @@ export async function claudePane({ values, args, env, io, cli, target }) {
   // The agent: --agent; else the one bound to this checkout's GitHub repo; else the default Claude Code agent.
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env.AGENTRUN_CLAUDE_AGENT || DEFAULT_AGENT;
-  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "claude", harness: PANE, fallback }) : fallback);
+  const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: "claude", harness: HARNESS, fallback }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `AGENTRUN_CLAUDE_AGENT ${agent}: not an id.`);
   const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
   const body = { input: { content: values.task ?? "Claude Code session" }, pane: PANE, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };

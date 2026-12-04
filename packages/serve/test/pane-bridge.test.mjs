@@ -14,19 +14,23 @@ const { startPaneBridge } = await import("../dist/runner/pane-bridge.js");
 const { commandOf, runInBox } = await import("../dist/runner/pane-sh.js");
 const { startPaneMcp, SANDBOX_TOOLS } = await import("../dist/runner/pane-mcp.js");
 const { sharedBox } = await import("../dist/runner/codex-attach.js");
+const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
 const pi = await import("@earendil-works/pi-coding-agent");
 
-/** A sandbox over a folder of the test's, shared as a session's is, the bridge before it; each touch counted. */
+/** A sandbox over a folder of the test's, shared as a session's is, the bridge before it; each start and end of work on
+ *  the session's clock counted. */
 async function bridged(t, extra = {}) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pane-bridge-"));
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pane-bridge-private-"));
   t.after(() => (rmSync(root, { recursive: true, force: true }), rmSync(dir, { recursive: true, force: true })));
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
-  const box = sharedBox(async () => ((made += 1), { client: computer.client, release: async () => undefined }), 60_000);
+  const clock = activityClock();
+  const box = sharedBox(async () => ((made += 1), { client: computer.client, release: async () => undefined }), 60_000, clock);
   const touches = { start: 0, end: 0 };
-  const bridge = await startPaneBridge({ box, dir, touch: { start: () => (touches.start += 1), end: () => (touches.end += 1) }, ...extra });
+  clock.onWork((working) => (working ? (touches.start += 1) : (touches.end += 1)));
+  const bridge = await startPaneBridge({ box, dir, clock, ...extra });
   t.after(async () => (await bridge.close(), await box.drop("the test's end")));
   return { root, dir, bridge, computer, touches, made: () => made };
 }
