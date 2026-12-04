@@ -183,6 +183,41 @@ test("a read that keeps the older machine without having read this one (left out
 	made(await ctx.provider.release(answer, "delete"));
 });
 
+test("three machines of one request: the first read keeps the middle one, the last read the oldest and deletes the middle; the later read decides: the oldest is answered, the middle and this one each deleted once", async () => {
+	const requestId = requestOf();
+	const marks = [];
+	let ctx;
+	let middle;
+	let oldest;
+	ctx = await setup({
+		onStep: async (step) => {
+			if (step !== "list") return;
+			if (ctx.listed() === 2 && middle === undefined) {
+				// The first read lists another instance's machine, older than this create's.
+				middle = racer(ctx.fake, ctx.donor, requestId);
+				middle.createdAt = new Date(1_000);
+			}
+			if (ctx.listed() === 3 && oldest === undefined) {
+				// The last read, once the first has kept the middle one (and deleted this create's), lists a third, the oldest.
+				await whenOr(() => marks.includes("converge"), 1_000);
+				oldest = ctx.fake.add({ labels: middle.labels, image: middle.image });
+				oldest.daemon = { ...ctx.donor.daemon };
+				oldest.init = { ...ctx.donor.init };
+				oldest.createdAt = new Date(0);
+			}
+		},
+	});
+	const created = await ctx.provider.create(SPEC, { requestId, mark: (step) => marks.push(step) });
+	assert.notEqual(created.ok ? "" : created.error.code, "exists", created.ok ? "" : created.error.message);
+	const answer = made(created);
+	assert.equal(answer.id, oldest.id, "the oldest machine is the request's computer");
+	const deletes = (id) => ctx.fake.calls.filter(([name, of]) => name === "delete" && of === id).length;
+	const mine = ofRequest(ctx.fake, requestId).find((m) => m !== middle && m !== oldest);
+	assert.deepEqual([deletes(mine.id), deletes(middle.id), deletes(oldest.id)], [1, 1, 0], "this one and the middle each deleted once, the oldest never");
+	assert.deepEqual(ctx.fake.live().map((m) => m.id), [oldest.id], "one machine of the request left");
+	made(await ctx.provider.release(answer, "delete"));
+});
+
 test("a start that fails after hello because an older instance deleted this machine, with the reads beside it listing neither, reads the name once more and answers the older", async () => {
 	const requestId = requestOf();
 	const marks = [];
