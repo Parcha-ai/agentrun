@@ -657,6 +657,11 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   `"work": "fresh"` starts agy in an emptied folder of its own.
 - **Off where the server serves others** until `AGENTRUN_SERVE_HARNESSES` names it, as Goose, OpenCode, Cursor and the
   Antigravity recipe are.
+- **Not started while an earlier runner is there**: agy's floor is `0.1.0-beta.105`, the first image it is baked into
+  (`HARNESS_FLOORS`, runner/presence.ts). While a live runner's build is below it and is not the server's own, a start of
+  agy and a message to an agy run get a retryable 503 `unavailable`, and capabilities serve agy `available: false`.
+  Otherwise a deploy that rolls the server first would have that runner claim the run and fail it for good
+  (`harness_not_allowed`). A harness added later names its floor there, in the release that carries it.
 - **Baked into an image**: `node packages/serve/scripts/bake-harnesses.mjs <root> agy` lays the pinned archive for the
   build's platform at `<root>/agy@1.5.14-<platform>`, checked as `agentrun harness install agy` checks it (the
   archive's sha256, then the binary's). The binary is left root's and exec-only (mode 0711), and the seal beside the
