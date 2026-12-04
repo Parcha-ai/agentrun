@@ -76,11 +76,16 @@ type ProbeTry = { readonly ok: true } | { readonly ok: false; readonly why: stri
  *  of perl's startup variables. A kernel or seccomp policy that refuses prctl ends every run's start under the shim, so a
  *  refusal is told once (its first line of stderr, or how it ended) and its runner starts runs without it. A timeout or a
  *  spawn error (EAGAIN under load, a spawn throwing before any callback) is tried once more first: a runner keeps the
- *  shim for its whole life on one answer. The promise never rejects, as each run's start awaits it. */
+ *  shim for its whole life on one answer. The first runs' start awaits it, so two timeouts hold them up to 2 * PROBE_MS
+ *  (20 s) on a host that hangs it. The node it starts has none of the runner's NODE_* variables. The promise never
+ *  rejects, as each run's start awaits it. */
 export async function probeSubreaper(prefix: readonly string[], { env = process.env, run = execFile }: { env?: NodeJS.ProcessEnv; run?: typeof execFile } = {}): Promise<{ readonly ok: true } | { readonly ok: false; readonly why: string }> {
   const [program, ...args] = prefix;
   const clean: NodeJS.ProcessEnv = { ...env };
   for (const name of PERL_STARTUP_ENV) delete clean[name];
+  // The probe's node is the shim's target, not what's tried: a NODE_OPTIONS (or other NODE_*) that breaks a fresh node
+  // would read as the shim's refusal and drop the shim for the runner's life.
+  for (const name of Object.keys(clean)) if (name.startsWith("NODE_")) delete clean[name];
   const once = () => new Promise<ProbeTry>((resolve) => {
     try {
       run(program!, [...args, ...PROBE_TARGET], { env: clean, timeout: PROBE_MS, encoding: "utf8" }, (error, _stdout, stderr) => {

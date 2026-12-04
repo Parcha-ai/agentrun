@@ -7,7 +7,7 @@
 // holds the memory is not a run's. One at a time: none while the last one's processes are still going, and none within a
 // minute of its end. The run ends failed for good (runner.ts PLATFORM_ENDED), never parked again for a retry.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { queue, stores } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
@@ -863,9 +863,114 @@ test("at a run's own end its process is alive while what it left is killed: a da
   assert.deepEqual(await started, { state: "interrupted" }, "the run's loop ended on its own");
   const gone = await until(() => (/^(gone|Z )/.test(stateOf(daemon.pid)) ? "gone" : undefined));
   assert.equal(gone, "gone", `the daemon is killed with its run, never left to another parent: ${stateOf(daemon.pid)}`);
-  // One walk of /proc while the run's process is alive (what it left under it), one once it has exited (what its last
-  // moments left); each read off the event loop (treeRows), never procRows' synchronous one.
-  assert.deepEqual(walks, ["alive", "exited"]);
+  // Walks of /proc while the run's process is alive (what it left under it), each killing what it read, until one finds
+  // nothing left (the daemon's kill, then a walk that finds it gone), then one once it has exited (what its last moments
+  // left); each read off the event loop (treeRows), never procRows' synchronous one.
+  const alive = walks.slice(0, -1);
+  assert.equal(walks.at(-1), "exited", JSON.stringify(walks));
+  assert.ok(alive.length >= 2 && alive.length <= 3 && alive.every((one) => one === "alive"), JSON.stringify(walks));
+});
+
+/** The live processes (no zombie) whose command line carries `mark`. */
+const marked = (mark) => {
+  const found = [];
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      if (!readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0").includes(mark)) continue;
+      if (!/^Z /.test(stateOf(Number(name)))) found.push(Number(name));
+    } catch {
+      // Gone.
+    }
+  }
+  return found;
+};
+
+const killMarked = (mark) => {
+  for (const pid of marked(mark)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Gone.
+    }
+  }
+};
+
+test("at a run's own end a tool that keeps starting processes in sessions of their own through the end leaves none behind: what it started during a walk is found by the next", { timeout: 90_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  if (subreaperPrefix() === undefined) return t.skip("no perl to make the run's process a subreaper");
+  // The run's process R starts S in a session of its own; S starts a sleeper in a session of its own (setsid) every few
+  // ms for seconds, through the end. Each walk is slow (as a /proc read on a busy host is): a sleeper S starts after a
+  // walk's listing is in no group that walk read.
+  const mark = `setsid-end-${process.pid}-${Date.now()}`;
+  const S = `for i in $(seq 1 800); do setsid perl -e 'sleep 600' ${mark} & sleep 0.005; done`;
+  const before = `require("node:child_process").spawn("bash", ["-c", ${JSON.stringify(S)}], { stdio: "ignore", detached: true }).unref()`;
+  t.after(() => killMarked(mark));
+  const { treeRows } = await import("../dist/runner/memory-pressure.js");
+  const walk = async () => {
+    const rows = await treeRows();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return rows;
+  };
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, 1500, { state: "interrupted" })], { walk });
+  assert.ok(await until(() => loop.processes()?.root), "R is up");
+  assert.ok(await until(() => marked(mark).length > 0), "S is starting sleepers");
+  assert.deepEqual(await started, { state: "interrupted" }, "the run's loop ended on its own");
+  const left = await until(() => (marked(mark).length === 0 ? "none" : undefined));
+  assert.equal(left, "none", `sleepers left after the run's end: ${marked(mark).length}`);
+});
+
+test("at a run's own end, a tree that never empties gets 4 rounds of kills while the run's process is alive, then a line on the runner's log", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { treeRows } = await import("../dist/runner/memory-pressure.js");
+  const lines = [];
+  let rootPid;
+  const walks = [];
+  // A process under the run's process that no kill ends: pid 4194304, above the kernel's highest pid_max, so no process has it (its kill throws ESRCH, caught).
+  const walk = async () => {
+    const state = rootPid === undefined ? "gone" : stateOf(rootPid);
+    walks.push(state === "gone" || state.startsWith("Z ") ? "exited" : "alive");
+    const rows = await treeRows();
+    return rootPid === undefined ? rows : [...rows, { pid: 4_194_304, ppid: rootPid, pgid: 4_194_304 }];
+  };
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering("", 500, { state: "interrupted" })], { walk, log: (line) => lines.push(line) });
+  rootPid = await until(() => loop.processes()?.root);
+  assert.ok(rootPid, "R is up");
+  assert.deepEqual(await started, { state: "interrupted" });
+  assert.deepEqual(walks, ["alive", "alive", "alive", "alive", "exited"]);
+  const said = lines.filter((line) => /rounds of kills at its end/.test(line));
+  assert.equal(said.length, 1, JSON.stringify(lines));
+  assert.match(said[0], new RegExp(`the run's process \\(pid ${rootPid}\\) still had 1 process\\(es\\) under it after 4 rounds`));
+});
+
+test("at a run's own end, a run's process that dies during the walk still has what the walk read under it killed", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  if (subreaperPrefix() === undefined) return t.skip("no perl to make the run's process a subreaper");
+  // R starts D in a session of its own. R is killed while the end's walk reads the tree: D is init's by the walk's end,
+  // and only the rows that walk read still name it.
+  const mark = `dies-mid-walk-${process.pid}-${Date.now()}`;
+  const before = `require("node:child_process").spawn("perl", ["-e", "sleep 600", ${JSON.stringify(mark)}], { stdio: "ignore", detached: true }).unref()`;
+  t.after(() => killMarked(mark));
+  const { treeRows } = await import("../dist/runner/memory-pressure.js");
+  let rootPid;
+  let killedRoot = false;
+  const walk = async () => {
+    const rows = await treeRows();
+    if (!killedRoot && rootPid !== undefined) {
+      killedRoot = true;
+      process.kill(rootPid, "SIGKILL");
+      await until(() => /^(gone|Z )/.test(stateOf(rootPid)));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return rows;
+  };
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, 1500, { state: "interrupted" })], { walk });
+  rootPid = await until(() => loop.processes()?.root);
+  assert.ok(rootPid, "R is up");
+  assert.ok(await until(() => marked(mark).length > 0), "D is up");
+  await started.catch(() => undefined);
+  assert.ok(killedRoot, "R died during the walk");
+  const left = await until(() => (marked(mark).length === 0 ? "none" : undefined));
+  assert.equal(left, "none", "D is killed from the rows the walk read before R died");
 });
 
 test("a shim the kernel refuses (prctl failing) is dropped once, said on the runner's log, and the run's process starts without it", { timeout: 30_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
@@ -911,11 +1016,11 @@ test("perl's own startup variables never reach the shim, and the run's process h
   assert.deepEqual(shims, [], "nothing of the shim's is left in the run's environment");
 });
 
-test("the shim's probe: kept where prctl answers, whatever perl's startup variables say; refused in its own words where it does not", { skip: !LINUX && "no prctl off Linux" }, async (t) => {
+test("the shim's probe: kept where prctl answers, whatever perl's startup variables or node's NODE_OPTIONS say; refused in its own words where it does not", { skip: !LINUX && "no prctl off Linux" }, async (t) => {
   const { probeSubreaper, subreaperPrefix } = await import("../dist/runner/subreaper.js");
   const shim = subreaperPrefix();
   if (shim === undefined) return t.skip("no perl here");
-  const poisoned = { ...process.env, PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib", PERL_UNICODE: "XYZ", PERL_SIGNALS: "bogus" };
+  const poisoned = { ...process.env, PERL5OPT: "-MAgentrunNoSuchModule", PERL5LIB: "/nonexistent/perl5lib", PERL_UNICODE: "XYZ", PERL_SIGNALS: "bogus", NODE_OPTIONS: "--require /nonexistent/agentrun-probe.js" };
   assert.deepEqual(await probeSubreaper(shim, { env: poisoned }), { ok: true });
   const refused = await probeSubreaper([...shim.slice(0, 3), "999999"]);
   assert.equal(refused.ok, false);
@@ -959,15 +1064,17 @@ test("the shim's probe tries once more after a timeout or a spawn error, never a
   }
 });
 
-test("treeRows: each process's parent and group from its stat alone, its command's parentheses read past, a vanished one left out, the loop let run between reads", async () => {
+test("treeRows: each process's parent and group from its stat alone, its command's parentheses read past, a vanished one and a zombie left out, a read refused for want of a file tried again and said when it still fails, the loop let run between reads", async (t) => {
   const { treeRows } = await import("../dist/runner/memory-pressure.js");
-  const names = ["1", "self", "200", "201", "202", ...Array.from({ length: 500 }, (_, i) => String(1000 + i))];
-  const stats = { "/proc/1/stat": "1 (init) S 0 1 1", "/proc/200/stat": "200 (a (b) c) S 1 200 200", "/proc/201/stat": "201 (node) S 200 200 200" };
+  const names = ["1", "self", "200", "201", "202", "203", "204", "205", ...Array.from({ length: 500 }, (_, i) => String(1000 + i))];
+  const stats = { "/proc/1/stat": "1 (init) S 0 1 1", "/proc/200/stat": "200 (a (b) c) S 1 200 200", "/proc/201/stat": "201 (node) S 200 200 200", "/proc/203/stat": "203 (sleep) Z 200 203 203" };
   let reads = 0;
   let ticks = 0;
   let open = 0;
   let mostOpen = 0;
+  let refused204 = false;
   const tick = setInterval(() => ticks++, 0);
+  t.after(() => clearInterval(tick));
   const read = async (path) => {
     reads++;
     mostOpen = Math.max(mostOpen, ++open);
@@ -975,16 +1082,28 @@ test("treeRows: each process's parent and group from its stat alone, its command
     open--;
     if (path in stats) return stats[path];
     if (path === "/proc/202/stat") throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    if (path === "/proc/204/stat" && !refused204) {
+      refused204 = true;
+      throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+    }
+    if (path === "/proc/205/stat") throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
     return `${path.split("/")[2]} (x) S 1 1 1`;
   };
-  const rows = await treeRows("/proc", read, async () => names);
-  clearInterval(tick);
+  const said = [];
+  const rows = await treeRows("/proc", read, async () => names, (line) => said.push(line));
   assert.deepEqual(rows.slice(0, 3), [{ pid: 1, ppid: 0, pgid: 1 }, { pid: 200, ppid: 1, pgid: 200 }, { pid: 201, ppid: 200, pgid: 200 }]);
-  assert.equal(rows.length, 503, "the vanished process and the non-pid name left out");
-  assert.equal(reads, 504, "one read a process: its stat, never its status");
+  assert.ok(rows.some((row) => row.pid === 204), "a read refused once is tried again");
+  assert.ok(!rows.some((row) => row.pid === 203), "a zombie is no process to kill");
+  assert.equal(rows.length, 504, "the vanished process, the zombie, the unreadable one and the non-pid name left out");
+  assert.equal(reads, 509, "one read a process (its stat, never its status), and one more for each refused for want of a file");
+  assert.equal(said.length, 1, `said once a walk: ${JSON.stringify(said)}`);
+  assert.match(said[0], /1 of 507 .*EMFILE/);
   assert.ok(ticks > 0, "timers ran while the tree was read");
   assert.ok(mostOpen > 1 && mostOpen <= 64, `reads a batch at a time, never every file at once: ${mostOpen} open at most`);
-  assert.deepEqual(await treeRows("/proc", read, async () => { throw new Error("no procfs"); }), []);
+  const unlisted = [];
+  assert.deepEqual(await treeRows("/proc", read, async () => { throw new Error("no procfs"); }, (line) => unlisted.push(line)), []);
+  assert.equal(unlisted.length, 1);
+  assert.match(unlisted[0], /no procfs/);
 });
 
 test("a slot's hold reads settled once settled: the slot's processes are a run's no more", async () => {

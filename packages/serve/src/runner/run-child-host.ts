@@ -1378,6 +1378,8 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
   if (other !== undefined) throw new ClaimRefused(loginRunnerInProcessWords(other));
   return { stays: false, login };
 }
+/** How many walk-and-kill rounds killBelow makes at most while a run's process is alive. */
+const KILL_BELOW_ROUNDS = 4;
 const STAYS: ClaimPlace = { stays: true };
 const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 
@@ -1519,7 +1521,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let hold: SlotHold | undefined;
   /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
   let endedFor: string | undefined;
-  const walk = options.walk ?? (() => treeRows());
+  const walk = options.walk ?? (() => treeRows(undefined, undefined, undefined, (line) => log(`runner: a run's process tree read for its kill: ${line}; the kill may miss those processes`)));
   /** Kills the run's process and every process it started: under process isolation its group, and every process and
    *  group of the tree under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own,
    *  the tools that CLI starts are in that CLI's group, and an orphan is the run's process's child, its subreaper), all
@@ -1546,26 +1548,37 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   };
   /** Kills every process under the run's process while it is alive (process isolation), it left alone: its tree's
    *  subreaper (subreaper.ts), it holds the orphans of its tree, a daemon's among them, until it exits, and init holds them
-   *  after. One walk, off the event loop (walk): a process forked into a group the walk read dies with the group; one
-   *  that made a session of its own after the walk is left to kill(), best effort. */
+   *  after. A walk reads the tree off the event loop (treeRows, a second or so on a busy host), and the run's processes
+   *  run the while: one that made a session of its own after the walk's listing is in no group it read. So the walk and
+   *  its kill go again, until a walk finds nothing left under the run's process: what the last round missed is the run's
+   *  process's child by then (its parent killed), found by parent. KILL_BELOW_ROUNDS at most, then said on the log and left
+   *  to kill(). A run's process that died during a walk still has that walk's rows killed: its orphans are init's by
+   *  then, and no later walk reaches them. */
   const killBelow = async (): Promise<void> => {
     const proc = child;
     const root = proc?.pid;
     const alive = () => proc !== undefined && proc.exitCode === null && proc.signalCode === null;
     if (root === undefined || !alive()) return;
-    const rows = await walk();
-    if (!alive()) return;
-    const below: TreeRow[] = treeUnder(root, rows).filter((row) => row.pid !== root && row.pid !== process.pid);
-    for (const group of new Set<number>(below.map((row) => row.pgid))) {
-      if (group <= 1 || group === root || group === process.pid) continue;
-      try {
-        process.kill(-group, "SIGKILL");
-      } catch {}
-    }
-    for (const row of below) {
-      try {
-        process.kill(row.pid, "SIGKILL");
-      } catch {}
+    for (let round = 1; ; round++) {
+      const rows = await walk();
+      const below: TreeRow[] = treeUnder(root, rows).filter((row) => row.pid !== root && row.pid !== process.pid);
+      if (below.length === 0) return;
+      for (const group of new Set<number>(below.map((row) => row.pgid))) {
+        if (group <= 1 || group === root || group === process.pid) continue;
+        try {
+          process.kill(-group, "SIGKILL");
+        } catch {}
+      }
+      for (const row of below) {
+        try {
+          process.kill(row.pid, "SIGKILL");
+        } catch {}
+      }
+      if (!alive()) return;
+      if (round === KILL_BELOW_ROUNDS) {
+        log(`runner: the run's process (pid ${root}) still had ${below.length} process(es) under it after ${KILL_BELOW_ROUNDS} rounds of kills at its end; what it starts now is left to the kill after it exits`);
+        return;
+      }
     }
   };
   /** Ends the run's process: what it left under it killed while it is alive (killBelow), its channel closed (its loop
