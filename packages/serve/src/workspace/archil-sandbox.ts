@@ -81,6 +81,14 @@ export type AgentSandbox = SandboxComputer & { readonly id: string; release(): P
 
 const isSandbox = (value: unknown): value is SandboxLike => value !== null && typeof value === "object" && typeof (value as { exec?: unknown }).exec === "function";
 
+/** A sandbox's name for the agent `agentId` made at `at`: Archil's names are 1 to 63 lowercase letters, digits and
+ *  hyphens, a letter or digit at each end, and an agent's id may hold capitals and underscores (an id `agentrun codex`
+ *  makes from a repository's name). Only a person reads it: the sandbox is found by its labels. */
+export function sandboxName(agentId: string, at: number): string {
+  const stem = `agentrun-${agentId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`.replace(/-+$/, "");
+  return `${stem.slice(0, 62 - at.toString(36).length).replace(/-+$/, "")}-${at.toString(36)}`;
+}
+
 /** The agent's sandbox, running, set up for the tool user. */
 export async function agentSandbox(o: AgentSandboxOptions): Promise<AgentSandbox> {
   const labels = { "agentrun.server": o.server, "agentrun.agent": o.agentId, "agentrun.disk": o.diskId };
@@ -98,7 +106,7 @@ export async function agentSandbox(o: AgentSandboxOptions): Promise<AgentSandbox
   if (found === undefined) {
     await revoke();
     sbx = await o.sandboxes.create({
-      name: `agentrun-${o.agentId}-${Date.now().toString(36)}`.slice(0, 63),
+      name: sandboxName(o.agentId, Date.now()),
       baseImage: SANDBOX_IMAGE,
       vcpuCount: SANDBOX_VCPUS,
       memSizeMiB: SANDBOX_MEM_MIB,

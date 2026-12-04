@@ -2,7 +2,7 @@
 // agent's folder mounted; let go by a pause; its process API answering the calls a Codex pane makes of a computer.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentSandbox, sandboxClient, sandboxComputer } from "../dist/workspace/archil-sandbox.js";
+import { agentSandbox, sandboxClient, sandboxComputer, sandboxName } from "../dist/workspace/archil-sandbox.js";
 
 const b64 = (s) => Buffer.from(s).toString("base64");
 const unb64 = (s) => Buffer.from(s, "base64").toString();
@@ -95,6 +95,22 @@ test("archil-sandbox: none yet is made with the agent's folder at /workspace, it
   const setup = sandboxes.all[0].calls.find(([kind]) => kind === "exec");
   assert.match(setup[1], /useradd .*-u 2510/);
   assert.equal(got.id, "sbx-1");
+});
+
+test("archil-sandbox: its name is one Archil takes (1 to 63 lowercase letters, digits and hyphens, a letter or digit at each end) whatever the agent's id holds", async () => {
+  const valid = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const at = Date.UTC(2026, 11, 4);
+  for (const id of ["a1", "Hello-World", "Widget_js", "x__Y--", "A".repeat(128), `${"b".repeat(50)}_${"c".repeat(20)}`]) {
+    const name = sandboxName(id, at);
+    assert.match(name, valid, `${id}: ${name}`);
+    assert.ok(name.startsWith("agentrun-"), name);
+    assert.ok(name.endsWith(`-${at.toString(36)}`), `the time kept at its end: ${name}`);
+  }
+  assert.equal(sandboxName("Hello-World", at), `agentrun-hello-world-${at.toString(36)}`);
+  const sandboxes = fakeSandboxes();
+  await agentSandbox({ ...base, agentId: "Hello-World", sandboxes });
+  assert.match(sandboxes.created[0].name, valid, "the sandbox made for an agent with capitals in its id");
+  assert.equal(sandboxes.created[0].labels["agentrun.agent"], "Hello-World", "found by the agent's own id");
 });
 
 test("archil-sandbox: no network is a firewall that denies everything", async () => {
