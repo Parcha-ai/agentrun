@@ -4433,7 +4433,7 @@ serves these routes alone:
   `GET /runs`), timeline, messages, stop, cancel, kill (`501` here, as above), cap raise (`PATCH /runs/{id}`) and grade
   (`PUT /runs/{id}/grade`);
 - a run's usage lines (`GET /runs/{id}/usage`): what its `cost.usd` joins, by meter, cut of the host's secrets as the
-  run's read is;
+  run's read is; and its trace (`GET /runs/{id}/trace`), whose model and tool spans are cut as its timeline is;
 - its files (`GET /runs/{id}/files`, `GET /runs/{id}/files/{path}`) and [uploads](#uploads) (`/files`);
 - an ended run's share bundle (`GET /runs/{id}/export`, with its `?restore=`), the `agentrun.share/1` document the full
   server answers, cut by the same scrubber: `409` before the run ends. A workflow run's bundle carries its graph, cut,
