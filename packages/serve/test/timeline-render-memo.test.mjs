@@ -16,7 +16,7 @@ const { viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { runTimelines } = await import("../dist/run-reads-over-store.js");
 const { forgetServedAnswers, rendersKeptOf, timelineRenders } = await import("../dist/store-reads/journal.js");
-const { spendsRead } = await import("../dist/store-reads/cap.js");
+const { spendOverStore, spendsRead } = await import("../dist/store-reads/cap.js");
 
 const context = BACKGROUND_CONTEXT;
 const ROOT = 1;
@@ -151,6 +151,25 @@ test("a running run's spend is summed once per journal revision: an unchanged re
     assert.equal(sums.length, 2, "a new entry sums again");
     assert.equal(before.cost?.usd, 0.01, `before: ${JSON.stringify(before.cost)}`);
     assert.equal(after.cost?.usd, 0.03, `after: ${JSON.stringify(after.cost)}`);
+  } finally {
+    spendsRead.seen = undefined;
+  }
+});
+
+test("reads of one journal revision at once share one sum: a second reader waits on the sum under way", async (t) => {
+  const { store, journal, entry } = await runningRun(t);
+  // Past TIMELINE_YIELD_EVERY entries, so the sum yields while it runs and the readers overlap it.
+  const more = [];
+  for (let i = 0; i < 300; i++) more.push(await entry("pi.user", { role: "user", content: `Line ${i}.`, timestamp: T0 + 2_000 + i }));
+  await commitWrites(journal, more, context);
+  const sums = [];
+  spendsRead.seen = (runId) => sums.push(runId);
+  try {
+    const both = await Promise.all([spendOverStore(store, "run-1", context), spendOverStore(store, "run-1", context), viewOverStore(store, "run-1", served().viewDeps)]);
+    assert.equal(sums.length, 1, `one sum for three readers at once: ${sums.length}`);
+    assert.equal(both[0].usd, 0.01);
+    assert.equal(both[1].usd, 0.01);
+    assert.equal(both[2].cost?.usd, 0.01);
   } finally {
     spendsRead.seen = undefined;
   }

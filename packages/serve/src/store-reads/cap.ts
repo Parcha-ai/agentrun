@@ -122,22 +122,28 @@ async function metersOfEntries(store: Store, runId: string, raw: Awaited<ReturnT
 }
 
 /** What each store's readers last summed of a run's spend (spendOverStore's spentOf, a render of its whole journal), by
- *  run: the journal revision it summed (journal.ts journalRevisionOf) and the figure. spentOf reads the entries alone, so
- *  a read of the same journal takes the figure (a running run's view, read again on every Timeline tick, and the runs
- *  list); any new entry sums again. A figure, no text of the run's; the least recently read go first past SPENT_KEPT runs. */
-const spentKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly usd: number | null }>>();
+ *  run: the journal revision it summed (journal.ts journalRevisionOf) and the figure, kept from the moment its sum
+ *  starts, so a reader of the same revision while it runs waits on that sum instead of summing again. spentOf reads the
+ *  entries alone, so a read of the same journal takes the figure (a running run's view, read again on every Timeline
+ *  tick, and the runs list); any new entry sums again. A sum that fails is dropped, for the next read to sum again. A
+ *  figure, no text of the run's; the least recently read go first past SPENT_KEPT runs. */
+const spentKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly usd: Promise<number | null> }>>();
 /** How many runs' figures spentKept keeps per store. */
 const SPENT_KEPT = 4096;
 
 /** spentOf over run `runId`'s journal `entries`, once per journal revision (spentKept). */
-async function spentOnce(store: Store, runId: string, entries: Awaited<ReturnType<typeof runEntries>>): Promise<number | null> {
+function spentOnce(store: Store, runId: string, entries: Awaited<ReturnType<typeof runEntries>>): Promise<number | null> {
   const at = journalRevisionOf(entries);
   let kept = spentKept.get(store.origin);
   const last = kept?.get(runId);
   if (last && last.at === at) return last.usd;
   spendsRead.seen?.(runId);
-  const usd = await spentOf(entries);
   if (!kept) spentKept.set(store.origin, (kept = new ByteLru(() => SPENT_KEPT, () => 1)));
-  kept.set(runId, { at, usd });
-  return usd;
+  const slot = { at, usd: spentOf(entries) };
+  kept.set(runId, slot);
+  const memo = kept;
+  slot.usd.catch(() => {
+    if (memo.get(runId) === slot) memo.delete(runId);
+  });
+  return slot.usd;
 }
