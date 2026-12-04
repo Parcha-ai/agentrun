@@ -1,0 +1,149 @@
+// A run whose host counts its cap in its own dollars (runCap's `rateOf`, serve's `limits.rates`): each charge draws the
+// cap and its provider's allowance at its provider's rate, so the cap and the allowances are the host's figures end to
+// end. What is held, booked and recorded stays in the provider's dollars; the cap's words and figures are the host's. A
+// charge whose provider the rates leave out, or one that names none (what was spent beside the run), counts at the
+// highest rate. Without rates nothing changes.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import * as cap from "../dist/kernel/cap/index.js";
+
+const MODEL_SESSION = "run:run-1";
+/** A model at $1 a million input tokens, its output free, charged by openai: a request of `usd` dollars is usd x 1e6 tokens. */
+const MODEL = { id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 100, chargedBy: "openai" };
+/** The design's rates: openai's model charges at 2, daytona's computer time at 8. */
+const RATES = { openai: 2, daytona: 8 };
+const rateOfMap = (rates) => (provider) => {
+  const highest = Math.max(...Object.values(rates));
+  return provider !== undefined && Object.hasOwn(rates, provider) ? rates[provider] : highest;
+};
+const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
+const capOf = (store, capUsd, options = {}) => cap.runCap({ sessions: store, capUsd: () => capUsd, modelOf: (id) => (id === MODEL.id ? MODEL : undefined), ...options });
+const ask = (run, turn, usd) => run.before({ key: MODEL_SESSION, label: MODEL_SESSION, model: MODEL.id, turn, maxTurns: null, spentUsd: 0, inputTokensMax: Math.round(usd * 1e6) });
+const refused = (verdict) => verdict !== undefined && "refuse" in verdict;
+const refusal = (promise) => promise.then(() => undefined, (error) => error);
+/** Books a model request of `usd` on the run's model session, charged by `chargedBy`, as the runner records it. */
+async function spend(store, turn, usd, chargedBy = "openai") {
+  const writer = await store.open(MODEL_SESSION);
+  await writer.append([
+    { kind: RUNNER_RECORDS.request, data: { turn, model: MODEL.id, heldUsd: usd, charged_by: chargedBy } },
+    { kind: RUNNER_RECORDS.turn, data: { turn, usd } },
+  ]);
+}
+
+/** The verdict on one model request of `usd` (turn 2) on a fresh run of `capUsd` whose model session booked `spentUsd`
+ *  of openai first: each ask its own run, so no earlier admission is in flight beside it. */
+async function verdictOf(capUsd, options, usd, spentUsd = 0) {
+  const store = memorySessionStore();
+  if (spentUsd > 0) await spend(store, 1, spentUsd);
+  return ask(capOf(store, capUsd, options), 2, usd);
+}
+
+test("a $10 cap with rates {openai: 2, daytona: 8} admits $5 of model cost with no time spent", async () => {
+  const rated = { rateOf: rateOfMap(RATES) };
+  const five = await verdictOf(10, rated, 5);
+  assert.ok(!refused(five), `$5 of openai at 2 is the whole $10 cap: ${JSON.stringify(five)}`);
+  near(five.holdUsd, 5, "held in openai's dollars");
+  const more = await verdictOf(10, rated, 5.01);
+  assert.ok(refused(more) && more.forGood === false, `$5.01 at 2 does not fit $10: ${JSON.stringify(more)}`);
+  near(more.figures.needsUsd, 10.02, "what it needs, in the host's dollars");
+  near(more.figures.spentUsd, 0, "nothing spent");
+  assert.match(more.refuse, /cap is \$10\./, "the cap in its words is the host's $10");
+});
+
+test("without rates, the same $10 cap admits $10 of model cost, as ever", async () => {
+  const ten = await verdictOf(10, {}, 10);
+  assert.ok(!refused(ten), JSON.stringify(ten));
+  near(ten.holdUsd, 10, "held at its price");
+  assert.ok(refused(await verdictOf(10, {}, 10.01)));
+});
+
+test("what a rated run spent counts at its provider's rate, and the refusal's figures are the host's", async () => {
+  const rated = { rateOf: rateOfMap(RATES) };
+  const fits = await verdictOf(10, rated, 0.5, 4.5);
+  assert.ok(!refused(fits), `$4.50 + $0.50 of openai at 2 is $10: ${JSON.stringify(fits)}`);
+  near(fits.holdUsd, 0.5, "held in openai's dollars");
+  const over = await verdictOf(10, rated, 0.6, 4.5);
+  assert.ok(refused(over) && over.forGood === false, JSON.stringify(over));
+  near(over.figures.spentUsd, 9, "$4.50 spent at 2");
+  near(over.figures.needsUsd, 1.2, "$0.60 at 2");
+  assert.ok(over.figures.leastCapUsd >= 10.2 - 1e-9, `the least cap that sends it, in the host's dollars: ${over.figures.leastCapUsd}`);
+});
+
+test("computer time at 8: a $1.25 charge is the whole $10 cap; what it holds and books stays daytona's $1.25", async () => {
+  const store = memorySessionStore();
+  const run = capOf(store, 10, { rateOf: rateOfMap(RATES) });
+  const tools = await run.tools(await store.open(cap.TOOL_SESSION));
+  const over = await refusal(tools.admit({ id: "t#0", name: "computer time", holdUsd: 1.26, basis: "daytona's price", chargedBy: "daytona" }));
+  assert.ok(over instanceof cap.CapRefused && over.forGood === false, `$1.26 at 8 does not fit $10: ${over ?? "admitted"}`);
+  near(over.figures.needsUsd, 10.08, "what it needs, in the host's dollars");
+  const admitted = await tools.admit({ id: "t#1", name: "computer time", holdUsd: 1.25, basis: "daytona's price", chargedBy: "daytona" });
+  near(admitted.heldUsd, 1.25, "held in daytona's dollars");
+  await tools.settle("t#1", 1.25);
+  near(tools.spentUsd(), 1.25, "booked in daytona's dollars");
+  const held = (await store.read(cap.TOOL_SESSION)).filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data.heldUsd);
+  assert.deepEqual(held, [1.25], "its record holds daytona's dollars");
+  assert.ok(refused(await ask(run, 1, 0.001)), "the cap is spent: no model request fits");
+});
+
+test("a paid step charged by a provider the rates name counts at that provider's rate, not the highest", async () => {
+  const store = memorySessionStore();
+  const run = capOf(store, 10, { rateOf: rateOfMap(RATES) });
+  const tools = await run.tools(await store.open(cap.TOOL_SESSION));
+  await tools.admit({ id: "o#1", name: "openai's step", holdUsd: 2, basis: "its price", chargedBy: "openai" });
+  await tools.settle("o#1", 2);
+  // $2 of openai at 2 is $4 of the $10: $3 of model cost is left, not none.
+  assert.ok(!refused(await ask(run, 1, 3)), "$4 + $6 fits $10");
+  assert.ok(refused(await ask(capOf(store, 10, { rateOf: rateOfMap(RATES) }), 1, 3.01)), "$4 + $6.02 does not");
+});
+
+test("a charge whose provider the rates leave out, and what was spent beside the run, count at the highest rate", async () => {
+  const store = memorySessionStore();
+  const run = capOf({ ...store, beside: async () => 0.25 }, 10, { rateOf: rateOfMap(RATES) });
+  const tools = await run.tools(await store.open(cap.TOOL_SESSION));
+  await tools.admit({ id: "a#1", name: "anthropic's step", holdUsd: 0.25, basis: "its price", chargedBy: "anthropic" });
+  await tools.settle("a#1", 0.25);
+  // $0.25 beside and $0.25 of anthropic, each at 8: $4 of the $10.
+  const fits = await ask(run, 1, 3);
+  assert.ok(!refused(fits), `$4 + $3 at 2 is $10: ${JSON.stringify(fits)}`);
+  const over = await ask(capOf({ ...store, beside: async () => 0.25 }, 10, { rateOf: rateOfMap(RATES) }), 2, 3.01);
+  assert.ok(refused(over), JSON.stringify(over));
+  near(over.figures.spentUsd, 4, "$0.50 at the highest rate, 8");
+});
+
+test("allowances are the host's dollars: openai's $4 allowance is $2 of its charges, then the pool", async () => {
+  const allowed = { rateOf: rateOfMap(RATES), allowances: () => [{ provider: "openai", usd: 4 }] };
+  // openai's allowance is spent ($2 at 2); the $6 pool is left, $3 of openai.
+  const fits = await verdictOf(10, allowed, 3, 2);
+  assert.ok(!refused(fits), JSON.stringify(fits));
+  near(fits.holdUsd, 3, "held in openai's dollars");
+  const over = await verdictOf(10, allowed, 3.01, 2);
+  assert.ok(refused(over) && over.figures.allowance, `refused in the allowance's words: ${JSON.stringify(over)}`);
+  near(over.figures.allowance.poolLeftUsd, 6, "the pool left, in the host's dollars");
+});
+
+test("a run on its own model key: the key's budget, like the limits it comes from, is the host's dollars", async () => {
+  // A $20 cap whose model key holds $10 of it (its other_usd): $5 of openai at 2.
+  const keyed = { rateOf: rateOfMap(RATES), modelKeyUsd: () => 10, offModelKey: (provider) => provider === "daytona" };
+  const fits = await verdictOf(20, keyed, 0.5, 4.5);
+  assert.ok(!refused(fits), `$0.50 fits the key's $0.50 left: ${JSON.stringify(fits)}`);
+  near(fits.holdUsd, 0.5, "held in openai's dollars");
+  const over = await verdictOf(20, keyed, 0.51, 4.5);
+  assert.ok(refused(over), `the key holds $0.50 more of openai, though the $20 cap holds $5.50: ${JSON.stringify(over)}`);
+  assert.match(over.refuse, /budget for model requests \(\$10\) has \$1 left/, "the key's budget and what it has left, in the host's dollars");
+});
+
+test("rates of 1 change no verdict", async () => {
+  const asks = [0.5, 3, 5.5, 6, 6.01];
+  const verdicts = async (options) => {
+    const out = [];
+    for (const usd of asks) {
+      const verdict = await verdictOf(10, options, usd, 4);
+      // A rated run names each request's provider on its verdict (to count it at its rate): the one difference.
+      out.push(verdict && { ...verdict, stoppedUsd: verdict.stoppedUsd?.(0), chargedBy: undefined });
+    }
+    return out;
+  };
+  assert.deepEqual(await verdicts({ rateOf: () => 1 }), await verdicts({}));
+});
