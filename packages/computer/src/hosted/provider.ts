@@ -1576,7 +1576,10 @@ export class HostedProvider implements ComputerProvider {
 		if (!ran.ok) return ran;
 		const printed = `${ran.value.stdout} ${ran.value.stderr}`.trim();
 		const read = /^sha256 ([0-9a-f]{64})$/m.exec(ran.value.stdout)?.[1];
-		if (read !== sha256) return this.#bakedMismatch(baked, sha256, read, `exit ${ran.value.exitCode}: ${printed}`);
+		// Only verify's refusal forgets the image (its exit 7, or a sha256 line of another daemon); a read-back that said
+		// no sha256 otherwise refuses this create alone.
+		if (ran.value.exitCode === 7 || (read !== undefined && read !== sha256)) return this.#bakedMismatch(baked, sha256, read, `exit ${ran.value.exitCode}: ${printed}`);
+		if (read === undefined) return this.#fail("refused", `readying the daemon from the baked image ${baked.image} failed before it was read back (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}; the image is kept`);
 		if (pid1) {
 			if (ran.value.exitCode !== 0) return this.#fail("refused", `readying the daemon from the baked image ${baked.image} failed (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}`);
 			return this.#start(spec, ref, commands, want, signal, mark);
@@ -1600,12 +1603,16 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * A bridge that carried ready and ended before hello with no READY_DONE: ready failed, so init was never started.
-	 * Refused in ready's words, read from the bridge's stderr, as a one-shot ready's are: another sha256 (verify's exit
-	 * 7) or none forgets the image; a bus that would not close, or another failure, keeps it (its daemon was ours).
+	 * Refused in ready's words, read from the bridge's stderr, as a one-shot ready's are: a sha256 line of another daemon
+	 * (verify's exit 7, which always says it) forgets the image; anything else keeps it. No words at all (a log stream
+	 * that ended or broke) prove nothing of ready: the create fails vendor, never refused. Other words with no sha256
+	 * line, a bus that would not close, or another failure refuse this create alone.
 	 */
 	async #readyRefused(said: string, ready: BridgeReady): Promise<Result<never>> {
 		const read = /^sha256 ([0-9a-f]{64})$/m.exec(said)?.[1];
-		if (read !== ready.sha256) return this.#bakedMismatch(ready.baked, ready.sha256, read, said.trim());
+		if (read !== undefined && read !== ready.sha256) return this.#bakedMismatch(ready.baked, ready.sha256, read, said.trim());
+		if (said.trim() === "") return this.#fail("vendor", `the bridge that carried ready ended before ready said a word (its output stream ended or broke), so nothing is known of the daemon in the baked image ${ready.baked.image}; the image is kept`);
+		if (read === undefined) return this.#fail("refused", `readying the daemon from the baked image ${ready.baked.image} failed before it was read back: ${said.trim().slice(0, 500)}; the image is kept`);
 		const start = this.#startSaid({ exitCode: undefined, stdout: said, stderr: "" });
 		return start.ok ? this.#fail("refused", `starting the daemon failed: ${said.trim().slice(0, 500)}`) : start;
 	}
