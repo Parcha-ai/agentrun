@@ -26,6 +26,7 @@ __all__ = [
     "AgentTemplate",
     "AgentToolsItem",
     "AgentsResource",
+    "AnswerApprovalBody",
     "ApiKeysResource",
     "ApplyTemplateBody",
     "ApplyTemplateBodyOverrides",
@@ -42,6 +43,7 @@ __all__ = [
     "ApplyTemplateResponseObject2",
     "ApplyTemplateResponseObject2TriggersItem",
     "ApplyTemplateResponseObject2WebhookSecretsItem",
+    "ApproveLearningFileBody",
     "ArchiveAgentResponse",
     "ArchiveRunResponse",
     "BindSourceToolBody",
@@ -420,6 +422,7 @@ __all__ = [
     "GetAgentResponseSourceSync",
     "GetAgentResponseTemplate",
     "GetAgentResponseToolsItem",
+    "GetAuthSessionResponse",
     "GetCalendarResponse",
     "GetCapabilitiesResponse",
     "GetCapacityResponse",
@@ -506,6 +509,15 @@ __all__ = [
     "GetPricesResponseBrowserItem",
     "GetPricesResponseComputeItem",
     "GetRevisionSkillsResponse",
+    "GetRunBrowserResponse",
+    "GetRunBrowserResponseObject1",
+    "GetRunBrowserResponseObject2",
+    "GetRunBrowserResponseObject3",
+    "GetRunComputerResponse",
+    "GetRunComputerResponseObject1",
+    "GetRunComputerResponseObject2",
+    "GetRunComputerResponseObject2Ended",
+    "GetRunComputerResponseObject3",
     "GetRunExportResponse",
     "GetRunExportResponseAgent",
     "GetRunExportResponseCutsItem",
@@ -677,6 +689,8 @@ __all__ = [
     "GradeRunResponse",
     "GrantSourceSyncBody",
     "GrantSourceSyncResponse",
+    "HandBackRunBrowserBody",
+    "HandBackRunBrowserResponse",
     "HandBackRunComputerBody",
     "HandBackRunComputerResponse",
     "HarnessKeysResource",
@@ -969,6 +983,8 @@ __all__ = [
     "PullLocalModelResponseRecommended",
     "PutLearningCorrectionsBody",
     "PutLearningCorrectionsResponse",
+    "PutMcpPrivateHostsBody",
+    "PutMcpPrivateHostsResponse",
     "PutToolSettingsBody",
     "PutToolSettingsBodyAskPerson",
     "PutToolSettingsBodyBash",
@@ -1052,6 +1068,7 @@ __all__ = [
     "ResolveSourceSyncResponseSourceToolConnectionsItem",
     "ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem",
     "Resources",
+    "RestoreLearningFileBody",
     "RestoreSuggestionResponse",
     "RestoreSuggestionResponseAgent",
     "RestoreSuggestionResponseAgentInputsItem",
@@ -1286,6 +1303,8 @@ __all__ = [
     "StartCliLearningRunResponseLearningCheck",
     "StartCliLearningRunResponseLearningCheckWorkflow",
     "StartCliLearningRunResponseLearningWorkflowsItem",
+    "StartLearnedWorkflowReplayBody",
+    "StartLearnedWorkflowReplayResponse",
     "StartMcpOAuthBody",
     "StartMcpOAuthResponse",
     "StartRunBody",
@@ -1449,6 +1468,9 @@ __all__ = [
 ]
 
 
+ApproveLearningFileBody: TypeAlias = "dict[str, Any]"
+
+
 ArchiveAgentResponse: TypeAlias = "dict[str, Any]"
 
 
@@ -1603,6 +1625,7 @@ class Definition(_DefinitionRequired, total=False):
     output_schema: JsonObject
     workflow: JsonObject
     max_cost_usd: float
+    repo: str | None
     cli_learning: DefinitionCliLearning
     sdk: DefinitionSdk | DefinitionSdk2
     native: DefinitionNative
@@ -2127,6 +2150,7 @@ class DefinitionInput(_DefinitionInputRequired, total=False):
     output_schema: JsonObject
     workflow: JsonObject
     max_cost_usd: float
+    repo: str | None
     cli_learning: DefinitionInputCliLearning
     sdk: DefinitionInputSdk | DefinitionInputSdk2
     native: DefinitionInputNative
@@ -3472,6 +3496,9 @@ class ResolveSourceSyncResponseSourceToolConnectionsItemCandidatesItem(TypedDict
     auth: str
 
 
+RestoreLearningFileBody: TypeAlias = "dict[str, Any]"
+
+
 class ReviewSourceProjectBody(TypedDict):
     receipts: list[ReviewSourceProjectBodyReceiptsItem1 | ReviewSourceProjectBodyReceiptsItem2]
 
@@ -4065,6 +4092,15 @@ class SetSourceSyncResponseToolConnectionsItem(_SetSourceSyncResponseToolConnect
 class SetSourceSyncResponseToolConnectionsItemCandidatesItem(TypedDict):
     name: str
     auth: str
+
+
+class StartLearnedWorkflowReplayBody(TypedDict, total=False):
+    inputs: Literal["held"] | int
+
+
+class StartLearnedWorkflowReplayResponse(TypedDict):
+    replay: str
+    inputs: int
 
 
 UnarchiveAgentResponse: TypeAlias = "dict[str, Any]"
@@ -5439,6 +5475,18 @@ class FinishChatGPTSignInResponse(_FinishChatGPTSignInResponseRequired, total=Fa
     hint: str
 
 
+class _GetAuthSessionResponseRequired(TypedDict):
+    accounts: bool
+    secrets_writable: bool
+
+
+class GetAuthSessionResponse(_GetAuthSessionResponseRequired, total=False):
+    password_set: bool
+    signed_in: bool
+    setup_code: bool
+    secrets_reason: Literal["sign_in", "no_accounts", "token"]
+
+
 class GetCalendarResponse(TypedDict):
     configured: bool
     host: str | None
@@ -6111,6 +6159,7 @@ class _RunRequired(TypedDict):
 
 class Run(_RunRequired, total=False):
     effort: Effort
+    existing: Literal[True]
     sdk: RunSdk | RunSdk2
     cli_learning: RunCliLearning
     native: RunNative
@@ -6674,6 +6723,14 @@ class _PullLocalModelResponsePullRequired(TypedDict):
 
 class PullLocalModelResponsePull(_PullLocalModelResponsePullRequired, total=False):
     error: str
+
+
+class PutMcpPrivateHostsBody(TypedDict):
+    hosts: list[str]
+
+
+class PutMcpPrivateHostsResponse(TypedDict):
+    hosts: list[str]
 
 
 class _PutWorkspaceArchilBodyRequired(TypedDict):
@@ -8047,6 +8104,15 @@ class GetRevisionSkillsResponse(TypedDict):
     skills: dict[str, str]
 
 
+class _AnswerApprovalBodyRequired(TypedDict):
+    decision: Literal["allow", "deny"]
+
+
+class AnswerApprovalBody(_AnswerApprovalBodyRequired, total=False):
+    note: str
+    confirm_destructive: Literal[True]
+
+
 ArchiveRunResponse: TypeAlias = "dict[str, Any]"
 
 
@@ -8129,6 +8195,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
+    pane: Literal["codex"]
 
 
 class ExternalRef(TypedDict):
@@ -8282,6 +8349,58 @@ class RunFile(_RunFileRequired, total=False):
 GetRunResponse: TypeAlias = "Run"
 
 
+GetRunBrowserResponse: TypeAlias = "GetRunBrowserResponseObject1 | GetRunBrowserResponseObject2 | GetRunBrowserResponseObject3"
+
+
+class GetRunBrowserResponseObject1(TypedDict):
+    state: Literal["off"]
+    reason: str
+
+
+class GetRunBrowserResponseObject2(TypedDict):
+    state: Literal["none"]
+
+
+class GetRunBrowserResponseObject3(TypedDict):
+    state: Literal["live"]
+    viewer: str
+
+
+GetRunComputerResponse: TypeAlias = "GetRunComputerResponseObject1 | GetRunComputerResponseObject2 | GetRunComputerResponseObject3"
+
+
+class _GetRunComputerResponseObject1Required(TypedDict):
+    state: Literal["off"]
+    hold: Literal["agent", "pending", "person"]
+
+
+class GetRunComputerResponseObject1(_GetRunComputerResponseObject1Required, total=False):
+    why: str
+
+
+class _GetRunComputerResponseObject2Required(TypedDict):
+    state: Literal["none"]
+    kind: Literal["browser", "desktop", "phone"]
+    hold: Literal["agent", "pending", "person"]
+    session: Literal["unopened", "opening", "closed"]
+
+
+class GetRunComputerResponseObject2(_GetRunComputerResponseObject2Required, total=False):
+    ended: GetRunComputerResponseObject2Ended
+
+
+class GetRunComputerResponseObject2Ended(TypedDict):
+    at: str
+    why: str
+
+
+class GetRunComputerResponseObject3(TypedDict):
+    state: Literal["live"]
+    kind: Literal["browser", "desktop", "phone"]
+    viewer: str
+    hold: Literal["agent", "pending", "person"]
+
+
 class _GradeRunBodyRequired(TypedDict):
     correct: bool
 
@@ -8412,6 +8531,14 @@ class GetRunGraphResponseTotals(TypedDict):
     decisions: int
     effects: int
     elapsed_ms: int | None
+
+
+class HandBackRunBrowserBody(TypedDict):
+    outcome: Literal["done", "cancelled"]
+
+
+class HandBackRunBrowserResponse(TypedDict):
+    outcome: Literal["done", "cancelled"]
 
 
 class HandBackRunComputerBody(TypedDict, total=False):
@@ -8643,6 +8770,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
+    pane: Literal["codex"]
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -12927,6 +13055,7 @@ class GetWrappedResponseSecrets(TypedDict):
 
 # Each operation as the runtime sends it, by operationId.
 OPERATIONS: dict[str, Operation] = {
+    "approveLearningFile": Operation(method="POST", path="/agents/{agent_id}/learning/files/{file}/approve", path_params=("agent_id", "file"), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="text", secret=False, public_fields=(), tagged=True),
     "archiveAgent": Operation(method="POST", path="/agents/{agent_id}/archive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "bindSourceTool": Operation(method="POST", path="/agents/{agent_id}/source/tools", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "connectNative": Operation(method="POST", path="/native/connect", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -12947,9 +13076,11 @@ OPERATIONS: dict[str, Operation] = {
     "moveSourceAgent": Operation(method="POST", path="/agents/{agent_id}/source/move", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getAgentPackage": Operation(method="GET", path="/agents/{agent_id}/package", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resolveSourceSync": Operation(method="POST", path="/agents/{agent_id}/source/resolve", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "restoreLearningFile": Operation(method="POST", path="/agents/{agent_id}/learning/files/{file}/restore", path_params=("agent_id", "file"), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="text", secret=False, public_fields=(), tagged=True),
     "reviewSourceProject": Operation(method="POST", path="/agents/{agent_id}/source/project-review", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listRuns": Operation(method="GET", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor", "status", "scope", "label"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setSourceSync": Operation(method="PATCH", path="/agents/{agent_id}/source", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "startLearnedWorkflowReplay": Operation(method="POST", path="/agents/{agent_id}/learning/workflows/{name}/revisions/{digest}/replays", path_params=("agent_id", "name", "digest"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "unarchiveAgent": Operation(method="POST", path="/agents/{agent_id}/unarchive", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "updateDefinition": Operation(method="PUT", path="/agents/{agent_id}/definition", path_params=("agent_id",), multi_segment=(), query=(), headers=("If-Match",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=True),
     "verifyNative": Operation(method="POST", path="/agents/{agent_id}/native/verify", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13009,6 +13140,7 @@ OPERATIONS: dict[str, Operation] = {
     "discardSuggestion": Operation(method="POST", path="/suggestions/{suggestion_id}/discard", path_params=("suggestion_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "disconnectGitHub": Operation(method="DELETE", path="/integrations/github", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "finishChatGPTSignIn": Operation(method="POST", path="/settings/chatgpt/sign-in/finish", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "getAuthSession": Operation(method="GET", path="/auth/session", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getCalendar": Operation(method="GET", path="/settings/calendar", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getChatGPTSignIn": Operation(method="GET", path="/settings/chatgpt", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getClaudeLogin": Operation(method="GET", path="/settings/claude-login", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13035,6 +13167,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRunningComputers": Operation(method="GET", path="/computers/running", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listSuggestions": Operation(method="GET", path="/suggestions", path_params=(), multi_segment=(), query=("repo", "status"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "pullLocalModel": Operation(method="POST", path="/settings/local-model/pull", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "putMcpPrivateHosts": Operation(method="PUT", path="/settings/mcp-servers/oauth/private-hosts", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putWorkspaceArchil": Operation(method="PUT", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "receiveHook_composio": Operation(method="POST", path="/hooks/composio/{hook}", path_params=("hook",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("*/*",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreSuggestion": Operation(method="POST", path="/suggestions/{suggestion_id}/restore", path_params=("suggestion_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13071,6 +13204,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRevisions": Operation(method="GET", path="/agents/{agent_id}/revisions", path_params=("agent_id",), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "setCurrent": Operation(method="POST", path="/agents/{agent_id}/current", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRevisionSkills": Operation(method="GET", path="/agents/{agent_id}/revisions/{revision}/skills", path_params=("agent_id", "revision"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "answerApproval": Operation(method="POST", path="/runs/{run_id}/approvals/{approval_id}", path_params=("run_id", "approval_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "archiveRun": Operation(method="POST", path="/runs/{run_id}/archive", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13081,8 +13215,11 @@ OPERATIONS: dict[str, Operation] = {
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunFiles": Operation(method="GET", path="/runs/{run_id}/files", path_params=("run_id",), multi_segment=(), query=("cut",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRunBrowser": Operation(method="GET", path="/runs/{run_id}/browser", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRunComputer": Operation(method="GET", path="/runs/{run_id}/computer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "gradeRun": Operation(method="PUT", path="/runs/{run_id}/grade", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunGraph": Operation(method="GET", path="/runs/{run_id}/graph", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "handBackRunBrowser": Operation(method="POST", path="/runs/{run_id}/browser/hand-back", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "handBackRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/hand-back", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearning": Operation(method="GET", path="/runs/{run_id}/learning", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearningDiff": Operation(method="GET", path="/runs/{run_id}/learning/diff", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),

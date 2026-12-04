@@ -78,7 +78,7 @@ const policy = {
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
  *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
  *  the test's. `answerMs`: how long the provider takes to answer. */
-async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0 } = {}) {
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
@@ -97,6 +97,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
       return Response.json({ ok: true, tokens: 1 });
     },
     ...(peers === null ? {} : { peers: peers ?? { mode, session } }),
+    ...(onRefused ? { onRefused } : {}),
   }, key);
   t.after(() => p.close());
   const peerLines = () => logs.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line));
@@ -469,13 +470,15 @@ test("enforced, a verdict that admits after its waits: the body is applied while
   assert.deepEqual(peerLines(), []);
 });
 
-test("a socket the pinned process's child keeps across exec is refused at the first look, though the child lets go of it later: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
+test("a socket the pinned process's child keeps across exec is refused at the first look, with no wait: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
   const { p, port, sent, peerLines } = await proxyFor(t);
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
-  // The child execs into another program at once, keeps the socket, and lets go of it 400 ms later, inside the wait.
-  const child = Number((await harness.run('exec-keep 400')).split(' ')[1]);
+  // The child execs into another program at once and keeps the socket until the test ends. It is refused at the first
+  // look: a proxy that waited for it would refuse after its rescans (asserted none below). A release on a timer raced the
+  // scan itself, which on a host with many processes outlasts a short one and reads a child that has let go.
+  const child = Number((await harness.run('exec-keep keep')).split(' ')[1]);
   t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
   const parent = exeOf(harness.pid);
   for (let i = 0; i < 200 && exeOf(child) === parent; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -494,9 +497,9 @@ test("a socket the pinned process's child keeps across exec and marks close-on-e
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
-  // The child execs into another program at once, keeps the socket, marks it close-on-exec as a child's copy is marked
-  // in the middle of its exec, and lets go of it 400 ms later, inside the wait.
-  const child = Number((await harness.run('exec-keep-cloexec 400')).split(' ')[1]);
+  // The child execs into another program at once, keeps the socket, and marks it close-on-exec as a child's copy is
+  // marked in the middle of its exec, and keeps it until the test ends.
+  const child = Number((await harness.run('exec-keep-cloexec keep')).split(' ')[1]);
   t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
   for (let i = 0; i < 400 && !cloexecOf(child, 9); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(cloexecOf(child, 9), "the exec'd child holds the socket close-on-exec before the request goes");
@@ -743,4 +746,38 @@ test('a socket of this process reads as its inode as it is accepted', { skip }, 
   const { inode } = await server.next(1);
   assert.match(inode, /^\d+$/);
   assert.equal(socketInodeNow(undefined), undefined);
+});
+
+/** The test's policy, refusing every body before it is sent. */
+const refusing = { ...policy, apply: () => { throw new host.ProxyRefusal(403, 'refused by the test policy'); } };
+
+test("a refusal of the policy's is told the host (onRefused) only for the session's own request: another process with the key tells nothing", { skip: skipPy }, async (t) => {
+  const told = [];
+  const { p, port, sent } = await proxyFor(t, { policy: refusing, onRefused: (refusal) => told.push(refusal) });
+  const harness = await connected(t, port);
+  p.admitProcess(harness.pid);
+  const outsider = await connected(t, port);
+  assert.equal(await status(outsider), '403');
+  assert.deepEqual(told, [], 'an outsider that read the key ends nothing');
+  assert.equal(await status(harness), '403');
+  assert.deepEqual(told, [{ status: 403, message: 'refused by the test policy', body: {} }], "the session's own request is told, with its body as sent");
+  assert.equal(sent.length, 0);
+});
+
+test("a side key's refusal tells nothing; with no peer check the session's key is the session's", async (t) => {
+  const told = [];
+  const { p } = await proxyFor(t, { peers: null, policy: refusing, onRefused: (refusal) => told.push(refusal) });
+  const ask = (key, body) => fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` }, body }).then((r) => r.status);
+  assert.equal(await ask(p.sideKey('host-check'), '{"a":1}'), 403);
+  assert.deepEqual(told, [], "the host's own request");
+  assert.equal(await ask(KEY, '{"a":1}'), 403);
+  assert.deepEqual(told, [{ status: 403, message: 'refused by the test policy', body: { a: 1 } }]);
+});
+
+test("a hook that throws is logged, and the request is refused as before", async (t) => {
+  const { p, logs } = await proxyFor(t, { peers: null, policy: refusing, onRefused: () => { throw new Error('host broke'); } });
+  const r = await fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: '{}' });
+  assert.equal(r.status, 403);
+  assert.match(await r.text(), /refused by the test policy/);
+  assert.ok(logs.some((line) => line.includes('onRefused threw')));
 });

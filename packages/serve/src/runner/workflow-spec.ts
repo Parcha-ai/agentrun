@@ -453,8 +453,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     const decisions = deps.decisionProvidersOf
       ? (await deps.decisionProvidersOf()) ?? undefined
       : (await decisionProvidersIn(claimedEnv)) ?? undefined;
-    // A decision's images load from the run's work folder (its Workspace), unless a test gives its own loader.
-    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageLoader(claimed.work, claimed.documents) : undefined);
+    // A decision's images load from the run's work folder (its Workspace), unless a test gives its own loader. One read
+    // from the documents folder is kept in the run's folder at its ref, where the run's graph links it (graph-view.ts).
+    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageLoader(claimed.work, claimed.documents, { keep: true }) : undefined);
     let decisionCap: RunDecisions | undefined;
     // The run's paid tool calls on its one cap (TOOL_SESSION), wired at harnessReady: a call node's hold and its request.
     let paidTools: RunTools | undefined;

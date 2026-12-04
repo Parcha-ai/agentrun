@@ -111,12 +111,15 @@ const REMOVAL_SCRIPT = `rm -rf -- "${PRIVATE_DIR}\${2:?}" || exit 1; [ "$(cat "\
  *  points back at $P, and no git runs after it. The owner file is written before anything is checked out or moved:
  *  between two filesystems (/tmp and the run's mount) mv copies, then removes, and a copy cut short (a stop, the
  *  deadline, a full disk) leaves a folder the checkout's removal still knows as this claim's. */
-const GIT_PRELUDE = `export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+/** GIT_PRELUDE's git calls, `g` and `net`, with git's environment pinned (described below): the agent's repository
+ *  (agent-repo.ts) calls git the same way. */
+export const GIT_CALLS = `export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
 g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never "$@"; }
 net() {
   if [ -n "\${auth:-}" ]; then GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$scope.extraheader" GIT_CONFIG_VALUE_0="$auth" git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.allow=never -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= "$@"
   else g -c "protocol.\${url%%:*}.allow=always" -c http.sslVerify=true -c http.proxy= "$@"; fi
-}
+}`;
+const GIT_PRELUDE = `${GIT_CALLS}
 here=$(pwd) || exit 10
 export GIT_CEILING_DIRECTORIES="$here"
 rm -rf "\${dir:?}" || exit 10
@@ -136,7 +139,7 @@ land() { mv "$P/.git"/* .git/; }`;
  *  the run's PATH holds (/usr/local/bin, which an image or an agent with root can fill). A PATH and not absolute names:
  *  it covers every program the scripts run, not git alone, and a machine whose git is elsewhere (Homebrew's on a Mac)
  *  still finds it after them. The box's image and the vendors' Debian images have both in /usr/bin. */
-function checkoutEnv(): Readonly<Record<string, string>> {
+export function checkoutEnv(): Readonly<Record<string, string>> {
   const env = shellEnv();
   const rest = (env.PATH ?? "").split(":").filter((dir) => dir !== "" && dir !== "/usr/bin" && dir !== "/bin");
   return { ...env, PATH: ["/usr/bin", "/bin", ...rest].join(":") };
@@ -215,7 +218,7 @@ export interface PrCheckoutOptions {
 const noCheckout = (note: string): PrCheckout => ({ note, end: async () => {} });
 
 /** The words of a failed exec, with the secrets cut and its last lines kept. */
-const tail = (text: string, secrets: readonly string[]): string => {
+export const tail = (text: string, secrets: readonly string[]): string => {
   let cut = text;
   for (const secret of secrets) cut = cut.split(secret).join("[redacted]");
   const lines = cut.trim().split("\n").filter(Boolean);

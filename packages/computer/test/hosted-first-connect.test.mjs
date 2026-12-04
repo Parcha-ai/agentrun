@@ -2,8 +2,11 @@
 // create opened and checked from inside (hello, the daemon's report, the network gate) is the one the first connect
 // answers, with no read of the machine, no new bridge and no new hello. It is bound to the computer's ref (its machine id
 // and its name), shared with network none's tripwire while its probe runs, and closed when the computer is released or
-// deleted, or once the caller and the probe are both done with it. Against the one fake host (test/fake-host.mjs).
+// deleted, or once the caller and the probe are both done with it; a first lease no connect took within KEPT_UNTAKEN_MS
+// is closed then. Against the one fake host (test/fake-host.mjs).
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -354,11 +357,282 @@ test("create's connection is closed when the computer is deleted another way: ne
 	assert.equal(after.bridges, 0);
 });
 
+// The tripwire's probe shares create's connection with the caller's first traffic. A big answer draining through the
+// vendor's stream holds every frame behind it, the probe's answer too, past the probe's bound (probeMs and the call's
+// slack, CALL_SLACK_MS in src/hosted/process.ts): such a probe is tried once more on a bridge of its own.
+const CALL_SLACK_MS = 5_000;
+const PROBE_MS = 300;
+const STALL_MS = PROBE_MS + CALL_SLACK_MS + 500;
+/** A provider whose probe (the second exec.run) answers once asked.resolve() is called: after the test stalls the bridge. */
+function probeHeld(box = {}) {
+	const asked = deferred();
+	let runs = 0;
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		box,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+		},
+	});
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+	return { fake, provider, asked };
+}
+const probesTried = (fake, id) => fake.requests.filter(({ machine, method, params }) => machine === id && method === "exec.run" && params.argv[1] === "probe" && params.argv.includes("--connect")).length;
+const deletesOf = (fake, id) => fake.calls.filter(([name, at]) => name === "delete" && at === id).length;
+
+test("network none: a probe whose answer is held behind the caller's traffic on create's connection past its bound is tried once more on a bridge of its own: the tripwire passes, the computer is kept, the daemon is told to cancel the first, and the second bridge is killed once its probe ends", async () => {
+	const { fake, provider, asked } = probeHeld();
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	const call = connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await ref.tripwire;
+	assert.deepEqual(wire, { ok: true, value: undefined }, "a healthy computer passes");
+	assert.notEqual(fake.machines.get(ref.id).deleted, true, "and is kept");
+	assert.equal(deletesOf(fake, ref.id), 0, "no delete sent");
+	assert.equal(probesTried(fake, ref.id), 2, "the outside addresses tried twice: on create's connection, then on a bridge of its own");
+	assert.equal(fake.bridges, 2, "create's bridge and the probe's own");
+	assert.ok(fake.notices.some(({ machine, method }) => machine === ref.id && method === "$/cancelRequest"), "the daemon is told to cancel the first probe");
+	await turn();
+	assert.equal(kills(fake, ref.id), 1, "the probe's own bridge killed once its probe ended; create's still the caller's");
+	assert.equal((await call).ok, true, "the caller's call answers once the stream drains");
+	await connection.close();
+	assert.equal(kills(fake, ref.id), 2);
+	made(await provider.release(ref, "delete"));
+});
+
+test("network none: the probe tried again on a bridge of its own still deletes a computer that reaches an outside address, in the probe's words", async () => {
+	const { fake, provider, asked } = probeHeld({ reached: ["1.1.1.1:443"] });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /was deleted: network: declared none, read back an answer from 1\.1\.1\.1:443/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	assert.equal(probesTried(fake, ref.id), 2);
+	await connection.close();
+});
+
+test("network none: a probe that never answers, on create's connection or on a bridge of its own, deletes the computer, in words that say both", async () => {
+	const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, box: { tripwire: "hang" } });
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+	const ref = made(await create(provider));
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /could not try the outside addresses, so it proves nothing: the probe in computer-[0-9a-f]{12} did not answer within 0\.3 s on create's connection, nor on a bridge of its own/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	assert.equal(probesTried(fake, ref.id), 2);
+	assert.equal(fake.bridges, 2);
+});
+
+test("network none: a probe held past its bound whose bridge of its own does not open deletes the computer, in words that say both", async () => {
+	const asked = deferred();
+	let [runs, hellos] = [0, 0];
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+			// The second hello is the retry's bridge's (create's is the first, and the first connect takes create's
+			// connection with none): it never answers, so that bridge does not open.
+			if (method === "hello" && ++hellos === 2) await new Promise(() => {});
+		},
+	});
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /the probe in computer-[0-9a-f]{12} did not answer within 0\.3 s on create's connection, and a bridge of its own did not open: .*hello/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	assert.equal(probesTried(fake, ref.id), 1, "tried once: its own bridge never opened");
+	assert.equal(fake.bridges, 2, "create's bridge and the one that did not open");
+	await connection.close();
+});
+
+/** Resolves with the tripwire's answer and its ms since start, or with { late: true } once ms pass. */
+async function tripwireWithin(ref, start, ms) {
+	let timer;
+	const late = new Promise((resolve) => (timer = setTimeout(() => resolve({ late: true }), ms)));
+	const wire = await Promise.race([ref.tripwire.then((value) => ({ value, ms: performance.now() - start })), late]);
+	clearTimeout(timer);
+	return wire;
+}
+// The tripwire's slow path ends within twice the probe's bound: once on create's connection, once more on a bridge of
+// its own, that bridge's open and close inside the second.
+const TWICE_BOUND_MS = 2 * (PROBE_MS + CALL_SLACK_MS);
+
+test("network none: the probe tried again on a bridge of its own whose open hangs ends within twice the probe's bound, its hello included, and deletes the computer in words that say both", { timeout: 30_000 }, async () => {
+	const asked = deferred();
+	let [runs, hellos] = [0, 0];
+	// The open that gives up on its hello kills its bridge, and that kill hangs too.
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		killHangs: true,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+			if (method === "hello" && ++hellos === 2) await new Promise(() => {});
+		},
+	});
+	// helloMs and requestMs (a failed open's kill) well past twice the bound: the retry's open is held to the retry's own
+	// deadline.
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS, helloMs: 20_000, requestMs: 20_000 } });
+	const ref = made(await create(provider));
+	const start = performance.now();
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await tripwireWithin(ref, start, TWICE_BOUND_MS + 2_000);
+	assert.notEqual(wire.late, true, `the tripwire ended within ${TWICE_BOUND_MS} ms and its slack`);
+	assert.equal(wire.value.ok, false);
+	assert.match(wire.value.error.message, /did not answer within 0\.3 s on create's connection, and a bridge of its own did not open within 5\.3 s/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	void connection.close();
+});
+
+test("network none: the probe tried again on a bridge of its own whose kill hangs answers once its probe does, within twice the probe's bound", { timeout: 30_000 }, async () => {
+	const asked = deferred();
+	let runs = 0;
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		killHangs: true,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+		},
+	});
+	// requestMs, which bounds a bridge's kill, well past twice the bound: the retry never waits on its bridge's kill.
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS, requestMs: 20_000 } });
+	const ref = made(await create(provider));
+	const start = performance.now();
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await tripwireWithin(ref, start, TWICE_BOUND_MS + 2_000);
+	assert.notEqual(wire.late, true, `the tripwire ended within ${TWICE_BOUND_MS} ms and its slack, its bridge's kill still hanging`);
+	assert.deepEqual(wire.value, { ok: true, value: undefined }, "a healthy computer passes");
+	assert.equal(probesTried(fake, ref.id), 2);
+	void connection.close();
+});
+
+test("network none: a probe the daemon answers is never tried again, whatever it says: one that ran out its own time, reached an outside address, errored, exited non-zero or wrote no report deletes the computer with no second bridge", async () => {
+	for (const [box, words] of [
+		[{ tripwire: "timed out" }, /the probe in computer-[0-9a-f]{12} did not end within 0\.3 s$/],
+		[{ reached: ["1.1.1.1:443"] }, /read back an answer from 1\.1\.1\.1:443/],
+		[{ tripwire: "error" }, /the probe in computer-[0-9a-f]{12} failed: exec\.run: the probe could not be started$/],
+		[{ tripwire: "exit 1" }, /the probe in computer-[0-9a-f]{12} exited with 1: computerd probe: socket: too many open files$/],
+		[{ tripwire: "garbage" }, /the probe in computer-[0-9a-f]{12} /],
+	]) {
+		const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, box });
+		const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS } });
+		const ref = made(await create(provider));
+		const wire = await ref.tripwire;
+		assert.equal(wire.ok, false, JSON.stringify(box));
+		assert.match(wire.error.message, words, JSON.stringify(box));
+		assert.equal(fake.machines.get(ref.id).deleted, true, JSON.stringify(box));
+		assert.equal(probesTried(fake, ref.id), 1, `${JSON.stringify(box)}: tried once`);
+		assert.equal(fake.bridges, 1, `${JSON.stringify(box)}: no second bridge`);
+	}
+});
+
+// How long create's connection waits for the computer's first connect (KEPT_UNTAKEN_MS in src/hosted/provider.ts): a
+// first lease no connect took by then is closed, so a process that creates and never connects is held no longer.
+const KEPT_UNTAKEN_MS = 10_000;
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+test("create's connection that no connect took within KEPT_UNTAKEN_MS is closed then: its bridge killed, a later connect reads the machine and opens its own; one a connect took inside the bound stays its caller's past it; one network none's probe still holds keeps its bridge for the probe alone", async () => {
+	const untaken = setup();
+	const taken = setup();
+	// A probe whose bound (probeMs and the call's slack) runs past KEPT_UNTAKEN_MS, held until after it.
+	const probing = deferred();
+	let runs = 0;
+	const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, onStep: async (method) => method === "exec.run" && ++runs === 2 && (await probing.promise) });
+	const probed = { fake, provider: new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: KEPT_UNTAKEN_MS } }) };
+	const [a, b, c] = [made(await create(untaken.provider, OPEN)), made(await create(taken.provider, OPEN)), made(await create(probed.provider))];
+	const connection = made(await taken.provider.connect(b));
+	await sleep(KEPT_UNTAKEN_MS - 1_000);
+	assert.equal(kills(untaken.fake, a.id), 0, "kept for the first connect until the bound");
+	await sleep(1_500);
+	assert.equal(kills(untaken.fake, a.id), 1, "closed at the bound: its bridge killed");
+	const later = await connectCounted(untaken.fake, untaken.provider, a);
+	assert.deepEqual([later.gets, later.bridges, later.hellos], [1, 1, 1], "nothing kept: a later connect reads the machine and opens its own");
+	await made(later.connected).close();
+
+	assert.equal(kills(taken.fake, b.id), 0, "a connection a connect took inside the bound is never closed by it");
+	assert.equal((await connection.client.call("ping", {})).ok, true, "it answers past the bound");
+	await connection.close();
+	assert.equal(kills(taken.fake, b.id), 1, "its caller's close kills it");
+
+	assert.equal(kills(probed.fake, c.id), 0, "the probe still holds create's bridge past the bound");
+	const other = await connectCounted(probed.fake, probed.provider, c);
+	assert.deepEqual([other.gets, other.bridges], [1, 1], "its first lease was closed at the bound: a connect opens its own");
+	probing.resolve();
+	assert.deepEqual(await c.tripwire, { ok: true, value: undefined }, "the probe passes on its own lease");
+	await turn();
+	assert.equal(kills(probed.fake, c.id), 1, "create's bridge killed once the probe is done");
+	await made(other.connected).close();
+	for (const [{ provider }, ref] of [[untaken, a], [taken, b], [probed, c]]) made(await provider.release(ref, "delete"));
+});
+
+// A process that creates a computer and never connects to it, on a fake whose bridges hold node's event loop as a real
+// host's do (holdsLoop): the fake's own streams are in memory, so without it the process would exit whatever the provider
+// kept open, and these would prove nothing.
+const CHILD = `
+const [mode, daemonPath, fakeUrl, providerUrl] = process.argv.slice(1);
+const { fakeHost, NETWORK_DESCRIPTOR } = await import(fakeUrl);
+const { HostedProvider } = await import(providerUrl);
+const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, holdsLoop: true });
+const provider = new HostedProvider(fake.host, { daemonPath, timeouts: ${JSON.stringify(TIMEOUTS)} });
+const made = await provider.create({ image: "img", lifetimeMs: 600_000, network: "open" }, { requestId: "child" });
+if (!made.ok) throw new Error(made.error.message);
+if (mode === "release" && !(await provider.release(made.value, "delete")).ok) throw new Error("the release failed");
+process.stdout.write("created\\n");
+`;
+/** The child's exit (its code), and how long after its create answered (after, ms); killed past the bound and 8 s. */
+async function childExit(mode) {
+	const urls = [new URL("./fake-host.mjs", import.meta.url).href, new URL("../dist/hosted/provider.js", import.meta.url).href];
+	const child = spawn(process.execPath, ["--input-type=module", "-e", CHILD, mode, DAEMON_PATH, ...urls], { stdio: ["ignore", "pipe", "pipe"] });
+	let [created, said] = [undefined, ""];
+	child.stdout.on("data", (bytes) => bytes.toString().includes("created") && (created ??= Date.now()));
+	child.stderr.on("data", (bytes) => (said += bytes));
+	const cap = setTimeout(() => child.kill("SIGKILL"), KEPT_UNTAKEN_MS + 8_000);
+	const [code, signal] = await once(child, "close");
+	clearTimeout(cap);
+	return { code, after: created === undefined ? undefined : Date.now() - created, said: signal === "SIGKILL" ? "still running past the bound and 8 s: killed" : said };
+}
+
+test("a process that creates a computer and never connects to it exits once KEPT_UNTAKEN_MS has passed: create's connection holds it no longer", async () => {
+	const { code, after, said } = await childExit("keep");
+	assert.equal(code, 0, said);
+	assert.ok(after >= KEPT_UNTAKEN_MS - 1_000, `held by create's bridge until the bound: exited ${after} ms after its create`);
+	assert.ok(after <= KEPT_UNTAKEN_MS + 3_000, `exited ${after} ms after its create, past the bound`);
+});
+
+test("a process that creates a computer and releases it exits at once: the release closed create's connection, and nothing waits for the bound", async () => {
+	const { code, after, said } = await childExit("release");
+	assert.equal(code, 0, said);
+	assert.ok(after < 3_000, `exited ${after} ms after its release`);
+});
+
 test("a create that fails after its daemon answered leaves no connection kept: the computer deleted, its bridge killed", async () => {
+	let lists = 0;
 	const { fake, provider } = setup({
-		onStep: (method) => {
-			// The read of the name after the daemon answered (converge.last) fails: create gives the computer up.
-			if (method === "list" && fake.events.some(({ what }) => what === "daemon exec.run")) throw new Error("503: the listing is down");
+		onStep: async (method) => {
+			// The last read of the name (converge.last, the third listing: the request's, then the first read's) fails once
+			// the daemon answered: create gives the computer up.
+			if (method !== "list" || ++lists !== 3) return;
+			for (let i = 0; i < 500 && !fake.events.some(({ what }) => what === "daemon exec.run"); i++) await turn();
+			throw new Error("503: the listing is down");
 		},
 	});
 	const refused = await create(provider, OPEN);
@@ -366,4 +640,19 @@ test("a create that fails after its daemon answered leaves no connection kept: t
 	const [m] = [...fake.machines.values()];
 	assert.equal(m.deleted, true);
 	assert.equal(kills(fake, m.id), 1, "its bridge killed");
+});
+
+test("a create aborted after its daemon answered, before it answers, keeps nothing: the computer deleted, its bridge killed, and a connect to it reads the machine and is refused", async () => {
+	const { fake, provider } = setup();
+	const ending = new AbortController();
+	// The reads from inside have ended and create's connection is kept: the caller aborts before create answers.
+	const refused = await provider.create(OPEN, { requestId: `first-${++requests}`, signal: ending.signal, mark: (step) => step === "inside" && ending.abort() });
+	assert.equal(refused.ok, false, "create was aborted");
+	assert.equal(refused.error.code, "aborted", refused.error.message);
+	const [m] = [...fake.machines.values()];
+	assert.equal(m.deleted, true);
+	assert.equal(kills(fake, m.id), 1, "its bridge killed");
+	const after = await connectCounted(fake, provider, { name: m.labels["agentrun.computer.name"], id: m.id });
+	assert.equal(after.connected.ok, false, "no connection was kept for it");
+	assert.deepEqual([after.gets, after.bridges, after.hellos], [1, 0, 0], "connect read the machine, and opened nothing");
 });

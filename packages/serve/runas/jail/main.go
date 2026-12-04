@@ -25,7 +25,7 @@
 //	agentrun-jail pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... -- PROGRAM [ARGS...]
 //
 // confines a coding CLI that runs for hours, starts its own processes, writes its folders and reaches its own ports:
-// pane.go. pane-rows is its probe, run as the program of a pane.
+// pane.go. pane-rows is its probe, run as the program of a pane; pane-tty, its probe of a terminal made outside it.
 //
 // Unlike agentrun-runas beside it, this binary has no file capabilities and every uid may run it: a run's process
 // starts it, whatever uid that run has. Build with CGO_ENABLED=0.
@@ -95,6 +95,8 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		return cmdPaneChild(args[1:], stderr)
 	case "pane-rows":
 		return cmdPaneRows(args[1:], stdout, stderr)
+	case "pane-tty":
+		return cmdPaneTty(args[1:], stdout, stderr)
 	}
 	return usage(stderr)
 }

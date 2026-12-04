@@ -177,6 +177,52 @@ test('namesInScope follows the scope rules rename carries: a route\'s choice in 
   refuses(() => edit.namesInScope(allKinds, '/root/steps/99'), 'PATH_NOT_FOUND');
 });
 
+test('setWorkflowField writes the document\'s input or output in its place, keeps every other path\'s bytes, removes the input, and refuses anything else', () => {
+  const output = edit.setWorkflowField(keyed, 'output', { schemaId: 'Notes', path: 'outs' });
+  keepsNodes(keyed, output, []);
+  assert.equal(json(output.doc), json({ ...keyed, output: { schemaId: 'Notes', path: 'outs' } }), 'only the output changes, in its place');
+  for (const key of Object.keys(keyed).filter((key) => key !== 'output')) assert.equal(output.doc[key], keyed[key], `${key} is the input's own value`);
+  assert.deepEqual(validate(output.doc).issues ?? [], []);
+  const input = edit.setWorkflowField(keyed, 'input', { schemaId: 'In' });
+  keepsNodes(keyed, input, []);
+  assert.equal(json(input.doc), json(keyed));
+  assert.deepEqual(validate(input.doc).issues ?? [], []);
+  const other = edit.setWorkflowField(keyed, 'input', { schemaId: 'Notes' });
+  assert.equal(json(other.doc), json({ ...keyed, input: { schemaId: 'Notes' } }));
+  const { input: _, ...none } = keyed;
+  const removed = edit.setWorkflowField(keyed, 'input', undefined);
+  assert.equal(json(removed.doc), json(none));
+  assert.equal(removed.doc.root, keyed.root);
+  assert.deepEqual(Object.keys(edit.setWorkflowField(none, 'input', { schemaId: 'In' }).doc).at(-1), 'input', 'an input it adds comes last');
+  const child = edit.setWorkflowField(allKinds, 'output', { schemaId: 'Any' });
+  assert.equal(json(child.doc), json({ ...allKinds, output: { schemaId: 'Any' } }), 'a path left out reads the whole state');
+  assert.equal(child.doc.root, allKinds.root, 'a child workflow\'s own output is its node\'s, untouched');
+  refuses(() => edit.setWorkflowField(keyed, 'output', undefined), 'FIELD_INVALID', '/output');
+  refuses(() => edit.setWorkflowField(keyed, 'output', { path: 'outs' }), 'FIELD_INVALID', '/output');
+  refuses(() => edit.setWorkflowField(keyed, 'output', 'Notes'), 'FIELD_INVALID', '/output');
+  refuses(() => edit.setWorkflowField(keyed, 'input', ['In']), 'FIELD_INVALID', '/input');
+  refuses(() => edit.setWorkflowField(keyed, 'input', { schemaId: ' ' }), 'FIELD_INVALID', '/input');
+  refuses(() => edit.setWorkflowField(keyed, 'output', { schemaId: 'Notes', path: 3 }), 'FIELD_INVALID', '/output');
+  for (const field of ['name', 'schemas', 'root', 'v']) refuses(() => edit.setWorkflowField(keyed, field, { schemaId: 'Notes' }), 'FIELD_INVALID', '');
+  refuses(() => edit.setWorkflowField(null, 'output', { schemaId: 'Notes' }), 'DOCUMENT_INVALID');
+});
+
+test('outputNames lists what the output\'s path may read: the input keys and the keys written outside a map\'s body or a child workflow', () => {
+  assert.deepEqual(names(edit.outputNames(keyed)), ['topic <- input', 'items <- input', 'draft <- /root/steps/0', 'verdict <- /root/steps/1', 'verdict$answers <- /root/steps/1', 'tally <- /root/steps/2', 'outs <- /root/steps/3']);
+  const all = names(edit.outputNames(allKinds));
+  for (const name of ['notes <- /root/steps/1', 'triaged <- /root/steps/7', 'outs <- /root/steps/10', 'failed <- /root/steps/10']) assert.ok(all.includes(name), `${name} in ${json(all)}`);
+  assert.ok(!all.some((name) => / <- \/root\/steps\/10\/body/.test(name)), `nothing a map's body or a child workflow writes: ${json(all)}`);
+  // A terminal writes a fixed key: a report or a prose artifact its report_markdown, a file artifact its artifact.
+  assert.ok(all.includes('report_markdown <- /root/steps/13'), `a report's report_markdown: ${json(all)}`);
+  assert.deepEqual(names(edit.outputNames(doc('artifact.workflow.json'))), ['topic <- input', 'seed <- /root/steps/0', 'report_markdown <- /root/steps/1']);
+  const filed = deepFreeze({ ...keyed, output: { schemaId: 'Any', path: 'artifact' }, root: { node: 'chain', steps: [
+    { node: 'call', label: 'render', via: 'shell', command: 'render.sh', as: 'render', deadline_s: 5, produces: ['out/deck.pdf'] },
+    { node: 'artifact', label: 'deck', type: 'pdf', path: 'out/deck.pdf' },
+  ] } });
+  assert.equal(validate(filed).ok, true, json(validate(filed).errors));
+  assert.deepEqual(names(edit.outputNames(filed)), ['topic <- input', 'items <- input', 'render <- /root/steps/0', 'artifact <- /root/steps/1']);
+});
+
 test('readsOf marks a whole-string placeholder with "?" optional, as the engine fills it, and no other read', () => {
   const marked = deepFreeze({ ...keyed, root: { node: 'chain', steps: [
     { node: 'agent', label: 'draft', instructions: 'x', state: { plan: '{plan?}', notes: '{topic}', text: 'see {items}' }, out: 'Notes' },

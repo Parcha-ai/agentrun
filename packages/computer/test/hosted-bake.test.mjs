@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -607,7 +608,7 @@ const shellRoot = (name) => {
 	writeFileSync(daemon, DAEMON_BYTES);
 	const sh = (words, env = {}) => {
 		const ran = spawnSync(words[0], words.slice(1), { env: { PATH: `${bin}:${process.env.PATH}`, ...env }, encoding: "utf8" });
-		return { code: ran.status, out: ran.stdout + ran.stderr };
+		return { code: ran.status, out: ran.stdout + ran.stderr, stdout: ran.stdout, stderr: ran.stderr };
 	};
 	return { root, daemon, sh };
 };
@@ -642,31 +643,128 @@ test("verify, run by sh: the daemon at its path read back and held to the sha256
 	}
 });
 
-test("ready, run by sh: one command reads the daemon back, closes the session buses, then starts init; a daemon that reads another sha256 starts nothing", async () => {
+test("ready, run by sh: one command reads the daemon back, makes init's home and socket folder, closes the session buses, then starts init; a daemon that reads another sha256 starts nothing and makes nothing", async () => {
 	const { root, daemon, sh } = shellRoot("computer-ready-");
 	try {
 		const started = join(root, "started");
+		// An image Daytona built has neither (no install ran in it): ready makes them, as install does.
+		const home = join(root, "work");
+		const sockets = join(root, "run", "agentrun");
 		const ready = (sha256) => {
 			const words = [...hostedCommands({ sha256, sockets: [`${root}/dbus-*`] }).ready];
 			const at = 5 + Number(words[4]);
-			words[at] = daemon;
-			const sockets = at + 5;
-			assert.equal(words[sockets], "1");
-			assert.equal(words[sockets + 1], `${root}/dbus-*`);
+			assert.deepEqual(words.slice(at, at + 2), ["/work", "/run/agentrun"], "init's home and socket folder, then verify's arguments");
+			words[at] = home;
+			words[at + 1] = sockets;
+			words[at + 2] = daemon;
+			const buses = at + 7;
+			assert.equal(words[buses], "1");
+			assert.equal(words[buses + 1], `${root}/dbus-*`);
 			// start's log, then init: here a stand-in that leaves a file.
-			return [...words.slice(0, sockets + 2), join(root, "init.log"), "touch", started];
+			return [...words.slice(0, buses + 2), join(root, "init.log"), "touch", started];
 		};
 		const wrong = sh(ready("0".repeat(64)));
 		assert.equal(wrong.code, 7, wrong.out);
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		assert.equal(existsSync(started), false, "init never started");
+		assert.equal(existsSync(home) || existsSync(sockets), false, "nothing made for a daemon that did not read back");
 		const good = sh(ready(SHA256));
 		assert.equal(good.code, 0, good.out);
 		assert.match(good.out, new RegExp(`^sha256 ${SHA256}$`, "m"));
+		assert.equal(statSync(home).isDirectory() && statSync(sockets).isDirectory(), true, "init's home and socket folder made");
 		const until = Date.now() + 5_000;
 		while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.equal(existsSync(started), true, "init started, once the daemon read back");
 	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("ready-stdio, run by sh: ready && the bridge; every word of ready on stderr and none on stdout (the protocol's first frame is the first byte there), then the done line; a ready that fails (another sha256) runs no bridge, says no done line, and exits with ready's code", async () => {
+	const { root, daemon, sh } = shellRoot("computer-ready-stdio-");
+	const server = createServer();
+	try {
+		const started = join(root, "started");
+		const bridged = join(root, "bridged");
+		const home = join(root, "work");
+		const sockets = join(root, "run", "agentrun");
+		// The bridge's socket folder, with a daemon's socket listening in it: ready-stdio waits for it before the bridge.
+		const listen = join(root, "listen");
+		mkdirSync(listen);
+		await new Promise((done) => server.listen(join(listen, "computerd.sock"), done));
+		// The bridge's daemon: a stand-in that leaves a file and writes one line, as computerd stdio carries the first frame.
+		const bridge = join(root, "bridge");
+		writeFileSync(bridge, `#!/bin/sh\ntouch '${bridged}'\necho "frame $1"\n`);
+		chmodSync(bridge, 0o755);
+		const fused = (sha256) => {
+			const words = [...hostedCommands({ sha256, sockets: [`${root}/dbus-*`] }).readyStdio];
+			assert.deepEqual(words.slice(4, 6), ["/opt/agentrun/computerd", "/run/agentrun"], "the bridge's daemon and socket folder, then ready's arguments");
+			words[4] = bridge;
+			words[5] = listen;
+			const at = 7 + Number(words[6]);
+			words[at] = home;
+			words[at + 1] = sockets;
+			words[at + 2] = daemon;
+			const buses = at + 7;
+			assert.equal(words[buses + 1], `${root}/dbus-*`);
+			return [...words.slice(0, buses + 2), join(root, "init.log"), "touch", started];
+		};
+		const wrong = sh(fused("0".repeat(64)));
+		assert.equal(wrong.code, 7, wrong.out);
+		assert.equal(wrong.stdout, "", "nothing on stdout");
+		assert.match(wrong.stderr, new RegExp(`reads sha256 ${SHA256}, not ${"0".repeat(64)}, so it is not started`));
+		assert.doesNotMatch(wrong.stderr, /ready: the daemon read back and init started/);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal(existsSync(bridged), false, "no bridge after a ready that failed");
+		assert.equal(existsSync(started), false, "init never started");
+		const good = sh(fused(SHA256));
+		assert.equal(good.code, 0, good.out);
+		assert.equal(good.stdout, "frame stdio\n", "stdout is the bridge's alone: no word of ready before the first frame");
+		assert.match(good.stderr, new RegExp(`^sha256 ${SHA256}$`, "m"), "ready's words on stderr");
+		assert.match(good.stderr, /^ready: the daemon read back and init started$/m, "the done line, on stderr");
+		assert.equal(existsSync(bridged), true, "the bridge ran, once ready passed");
+		const until = Date.now() + 5_000;
+		while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(existsSync(started), true, "init started");
+	} finally {
+		server.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("ready-stdio, run by sh: the bridge waits for init's socket (stdio dials once, and init has only just started)", async () => {
+	const { root, daemon, sh } = shellRoot("computer-ready-wait-");
+	const pidFile = join(root, "init.pid");
+	try {
+		const listen = join(root, "listen");
+		mkdirSync(listen);
+		const socket = join(listen, "computerd.sock");
+		// init's stand-in: listens on the socket 300 ms after it starts, as a daemon that takes a moment to come up.
+		const init = join(root, "init.mjs");
+		writeFileSync(init, `import { writeFileSync } from "node:fs"; import { createServer } from "node:net"; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => createServer().listen(${JSON.stringify(socket)}), 300); setTimeout(() => process.exit(0), 10000);\n`);
+		// The bridge's stand-in says whether the socket was there as it started.
+		const bridge = join(root, "bridge");
+		writeFileSync(bridge, `#!/bin/sh\nif [ -S '${socket}' ]; then echo "frame $1"; else echo "no socket"; fi\n`);
+		chmodSync(bridge, 0o755);
+		const words = [...hostedCommands({ sha256: SHA256, sockets: [`${root}/dbus-*`] }).readyStdio];
+		words[4] = bridge;
+		words[5] = listen;
+		const at = 7 + Number(words[6]);
+		words[at] = join(root, "work");
+		words[at + 1] = join(root, "run", "agentrun");
+		words[at + 2] = daemon;
+		const buses = at + 7;
+		const ran = sh([...words.slice(0, buses + 2), join(root, "init.log"), process.execPath, init]);
+		assert.equal(ran.code, 0, ran.out);
+		assert.equal(ran.stdout, "frame stdio\n", "the bridge started once init's socket was there");
+	} finally {
+		if (existsSync(pidFile)) {
+			try {
+				process.kill(Number(readFileSync(pidFile, "utf8")));
+			} catch {
+				// It ended on its own.
+			}
+		}
 		rmSync(root, { recursive: true, force: true });
 	}
 });

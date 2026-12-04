@@ -100,6 +100,8 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   if (ending) await tx.run("DELETE FROM run_live WHERE run_id = ?", claim.runId);
   // And its computer sessions' viewer hand-overs, every kind: a run read ended never names a viewer.
   if (ending) await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", claim.runId);
+  // And its agent sessions' hand-overs (agent-attach.ts): a run read ended takes no attach.
+  if (ending) await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", claim.runId);
   for (const each of also) {
     switch (each.table) {
       case "channel_posts": {

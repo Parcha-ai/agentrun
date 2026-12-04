@@ -41,7 +41,8 @@ installEnvProxy();
 const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve validate-template DIR
-       agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
+       agentrun-serve install-harness HARNESS [--data DIR]
+       agentrun-serve install-harness --list
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
        agentrun-serve sentry-check [--data DIR] [--message TEXT]
@@ -281,15 +282,25 @@ if (process.argv[2] === "install-harness") {
   const usage = (message: string): never => (console.error(`agentrun-serve install-harness: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" } }, allowPositionals: true });
+      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" }, list: { type: "boolean" } }, allowPositionals: true });
     } catch (error) {
       return usage((error as Error).message);
     }
   };
   const { values, positionals } = read();
   if (values.recipe !== undefined && positionals.length) usage("it takes a harness's name or --recipe FILE, not both.");
-  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const { acpPackage: shipping } = await import("./acp-package.js");
+  // The harnesses it installs by name, and the one list of them: the owner-installed harnesses (harness-owned.ts), each
+  // one's id, label, install and what its install checks, then the recipes the ACP package ships. `--list` prints their
+  // names, one a line, so the agentrun command names what its own server installs and keeps no list of its own.
+  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
+  const installable = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])];
+  if (values.list) {
+    if (values.recipe !== undefined || positionals.length) usage("--list takes nothing else.");
+    console.log(installable.join("\n"));
+    process.exit(0);
+  }
+  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const shipped = positionals.length === 1 ? shipping()?.bundledRecipePath?.(positionals[0]!) : undefined;
   // A recipe's harness (harness-recipe.ts): the recipe loaded under its five rules first, so a refused one downloads
   // nothing; then its release for this platform, as the Goose install does it. Which recipe resolved is said first.
@@ -313,9 +324,7 @@ if (process.argv[2] === "install-harness") {
       process.exit(1);
     }
   }
-  // The owner-installed harnesses (harness-owned.ts), each one's id, label, install and what its install checks.
-  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
-  const names = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])].join(" or ");
+  const names = installable.join(" or ");
   if (positionals.length !== 1) usage(`it takes one harness: ${names}.`);
   const chosen = installers.find((each) => each.id === positionals[0]);
   if (!chosen) usage(`it installs ${names}, not ${positionals[0]}: claude-agent and codex install on first use, and pi and opencode come with AgentRun.`);
