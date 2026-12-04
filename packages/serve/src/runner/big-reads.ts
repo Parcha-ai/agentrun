@@ -11,6 +11,7 @@
 // past READ_MAX is not held: its read fails in words naming its size (FrameTooLarge, as a page past the frame did).
 import { deserialize } from "node:v8";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
+import type { LoopEnd } from "./loop-contract.js";
 import type { JournalReads } from "../store/store.js";
 
 const MIB = 1024 * 1024;
@@ -133,6 +134,22 @@ export async function commitWithin<T>(send: () => Promise<T>): Promise<T> {
     }
     throw error;
   }
+}
+
+/** The claim's start as the run's process answers it (run-child.ts): `start`'s end, unless a commit of the claim was
+ *  refused as past the frame (`refused`, commitWithin's TurnTooLarge). That failed the run's Session (pi: any commit error
+ *  is final), so the loop ends interrupted or throws in the Session's words ("Session failed after a storage error"):
+ *  either way the start answers the TurnTooLarge, so the run ends saying what was too large. Any other end stands. */
+export async function startAnswer(start: Promise<LoopEnd>, refused: () => TurnTooLarge | undefined): Promise<LoopEnd> {
+  let end: LoopEnd;
+  try {
+    end = await start;
+  } catch (error) {
+    throw refused() ?? error;
+  }
+  const tooLarge = refused();
+  if (tooLarge && end.state === "interrupted") throw tooLarge;
+  return end;
 }
 
 /** A journal's reads for run `runId` as its process makes them: each `call(read, args)` to the runner with the arguments

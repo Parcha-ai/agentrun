@@ -114,3 +114,21 @@ test("a turn whose commit is past the channel's frame (several full-size images)
   assert.deepEqual(await commitWithin(() => child.call("journal", "commit", [[turn[0][0]]])), { result: { ok: true }, seqs: [] });
   assert.equal(runner.closed, false);
 });
+
+test("the claim's start answers a refused turn's TurnTooLarge whether the loop then ends interrupted or throws; any other end stands", async () => {
+  const { TurnTooLarge } = await import("../dist/runner/run-channel.js");
+  const { startAnswer } = await import("../dist/runner/big-reads.js");
+  const tooLarge = new TurnTooLarge("turn result too large (37748811 bytes, frame 33554432)");
+  const failed = new Error("Session failed after a storage error; close and reopen it");
+  // A tool task's commit refused: the Session closed, the loop ends interrupted.
+  await assert.rejects(startAnswer(Promise.resolve({ state: "interrupted" }), () => tooLarge), (error) => error === tooLarge);
+  // A reply's commit refused: the loop throws in the Session's words.
+  await assert.rejects(startAnswer(Promise.reject(failed), () => tooLarge), (error) => error === tooLarge);
+  // Nothing refused: the loop's end, or its throw, as it was.
+  assert.deepEqual(await startAnswer(Promise.resolve({ state: "interrupted" }), () => undefined), { state: "interrupted" });
+  await assert.rejects(startAnswer(Promise.reject(failed), () => undefined), (error) => error === failed);
+  // An end the loop wrote (a later pass's own Session) stands.
+  const ended = { state: "failed", error: { code: "x", message: "its own words" } };
+  assert.equal(await startAnswer(Promise.resolve(ended), () => tooLarge), ended);
+  assert.deepEqual(await startAnswer(Promise.resolve({ state: "ended" }), () => tooLarge), { state: "ended" });
+});
