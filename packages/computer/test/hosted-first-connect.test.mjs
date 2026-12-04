@@ -459,6 +459,70 @@ test("network none: a probe held past its bound whose bridge of its own does not
 	await connection.close();
 });
 
+/** Resolves with the tripwire's answer and its ms since start, or with { late: true } once ms pass. */
+async function tripwireWithin(ref, start, ms) {
+	let timer;
+	const late = new Promise((resolve) => (timer = setTimeout(() => resolve({ late: true }), ms)));
+	const wire = await Promise.race([ref.tripwire.then((value) => ({ value, ms: performance.now() - start })), late]);
+	clearTimeout(timer);
+	return wire;
+}
+// The tripwire's slow path ends within twice the probe's bound: once on create's connection, once more on a bridge of
+// its own, that bridge's open and close inside the second.
+const TWICE_BOUND_MS = 2 * (PROBE_MS + CALL_SLACK_MS);
+
+test("network none: the probe tried again on a bridge of its own whose open hangs ends within twice the probe's bound, its hello included, and deletes the computer in words that say both", { timeout: 30_000 }, async () => {
+	const asked = deferred();
+	let [runs, hellos] = [0, 0];
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+			if (method === "hello" && ++hellos === 2) await new Promise(() => {});
+		},
+	});
+	// helloMs and requestMs (a failed open's kill) well past twice the bound: the retry's open is held to the retry's own
+	// deadline.
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS, helloMs: 20_000, requestMs: 20_000 } });
+	const ref = made(await create(provider));
+	const start = performance.now();
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await tripwireWithin(ref, start, TWICE_BOUND_MS + 2_000);
+	assert.notEqual(wire.late, true, `the tripwire ended within ${TWICE_BOUND_MS} ms and its slack`);
+	assert.equal(wire.value.ok, false);
+	assert.match(wire.value.error.message, /did not answer within 0\.3 s on create's connection, and a bridge of its own did not open within 5\.3 s/);
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+	void connection.close();
+});
+
+test("network none: the probe tried again on a bridge of its own whose kill hangs answers once its probe does, within twice the probe's bound", { timeout: 30_000 }, async () => {
+	const asked = deferred();
+	let runs = 0;
+	const fake = fakeHost({
+		descriptor: NETWORK_DESCRIPTOR,
+		killHangs: true,
+		onStep: async (method) => {
+			if (method === "exec.run" && ++runs === 2) await asked.promise;
+		},
+	});
+	// requestMs, which bounds a bridge's kill, well past twice the bound: the retry never waits on its bridge's kill.
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: PROBE_MS, requestMs: 20_000 } });
+	const ref = made(await create(provider));
+	const start = performance.now();
+	const connection = made(await provider.connect(ref));
+	fake.stall(ref.id, STALL_MS);
+	void connection.client.call("ping", {});
+	asked.resolve();
+	const wire = await tripwireWithin(ref, start, TWICE_BOUND_MS + 2_000);
+	assert.notEqual(wire.late, true, `the tripwire ended within ${TWICE_BOUND_MS} ms and its slack, its bridge's kill still hanging`);
+	assert.deepEqual(wire.value, { ok: true, value: undefined }, "a healthy computer passes");
+	assert.equal(probesTried(fake, ref.id), 2);
+	void connection.close();
+});
+
 test("network none: a probe the daemon answers is never tried again, whatever it says: one that ran out its own time, reached an outside address, errored, exited non-zero or wrote no report deletes the computer with no second bridge", async () => {
 	for (const [box, words] of [
 		[{ tripwire: "timed out" }, /the probe in computer-[0-9a-f]{12} did not end within 0\.3 s$/],
