@@ -48,9 +48,17 @@ describe("the workflow views' folder", () => {
     expect(outsideOf(imports)).toEqual([]);
   });
   it("finds every form of import from outside it, a side-effect import among them", () => {
-    const planted = [
-      { path: "ui/chip.tsx", text: 'import "@/lib/setup";\nimport { a } from "@/lib/a";\nexport { b } from "../../lib/b";\nconst c = import("@/lib/c");\nimport "./inside.css";' },
-    ];
+    // Each line joined from parts, so that a scan of this test file's own imports (the image build's, in
+    // packages/serve/test/docker-context.test.mjs) never reads them as imports of its own.
+    const line = (...parts: string[]) => parts.join("");
+    const text = [
+      line("import ", '"@/lib/setup"', ";"),
+      line("import { a } from ", '"@/lib/a"', ";"),
+      line("export { b } from ", '"../../lib/b"', ";"),
+      line("const c = import(", '"@/lib/c"', ");"),
+      line("import ", '"./inside.css"', ";"),
+    ].join("\n");
+    const planted = [{ path: "ui/chip.tsx", text }];
     expect(outsideOf(importsOf(planted))).toEqual(["ui/chip.tsx: @/lib/setup", "ui/chip.tsx: @/lib/a", "ui/chip.tsx: ../../lib/b", "ui/chip.tsx: @/lib/c"]);
   });
   it("takes only npm packages the console itself depends on", () => {
