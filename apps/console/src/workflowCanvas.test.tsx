@@ -534,6 +534,16 @@ describe("the canvas: the workflow's input", () => {
     expect(JSON.parse(text()).schemas.Input.default).toEqual({ documents: "hello" });
     expect(JSON.parse(exampleInput(JSON.parse(text()))!.text)).toEqual({ documents: "hello" });
   });
+  it("keeps a refused name's draft with its field when another field is removed", async () => {
+    const { text } = await mount(json(withInput({ type: "object", properties: { a: { type: "string" }, b: { type: "string" }, c: { type: "string" } } })));
+    await typeInto(nameOf("b"), "a");
+    await leave(nameOf("b"));
+    expect(panel()!.querySelector("[role=alert]")).toBeTruthy();
+    await press(named("Remove a"));
+    expect(Object.keys(JSON.parse(text()).schemas.Input.properties)).toEqual(["b", "c"]);
+    expect(nameOf("c").value).toBe("c");
+    expect(panel()!.querySelector<HTMLInputElement>("[data-input-field=b] input")!.value).toBe("a");
+  });
   it("leaves to the JSON a schema with rules beyond its fields, and draws nothing for JSON that is not a workflow", async () => {
     await mount(json(withInput({ type: "object", properties: { task: { type: "string" } }, allOf: [{ required: ["task"] }] })));
     expect(panel()!.textContent).toContain("rules beyond its fields (allOf)");
