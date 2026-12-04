@@ -1668,7 +1668,10 @@ export class Triggers {
     if (!firing) throw firingRefused("not_found", `Trigger ${triggerId} has no firing ${key}.`, "trigger_firing.firing_id");
     const delivered = (f: FiringRow | undefined) => f?.status === "sent" && f.runId === runId && f.startBy === null;
     if (delivered(firing)) return { key, replayed: true };
-    const conversation = trigger.target.kind === "start_run" && this.adapter(trigger.source).conversation?.(trigger.source) ? talkOf(firing.attrs)?.key : undefined;
+    // A firing the host took (sent) was handed as its conversation's message, so it keeps that conversation even if the
+    // owner turned conversations off since; a due one is handed by the source as it is now, as drive hands it.
+    const talking = firing.status === "sent" || this.adapter(trigger.source).conversation?.(trigger.source);
+    const conversation = trigger.target.kind === "start_run" && talking ? talkOf(firing.attrs)?.key : undefined;
     const row = firing.status === "due" && conversation !== undefined ? await this.store.triggers.conversation(triggerId, conversation) : undefined;
     const handedTo = firing.status === "sent"
       ? firing.startBy !== null && this.clock.now() <= firing.startBy ? firing.runId : null

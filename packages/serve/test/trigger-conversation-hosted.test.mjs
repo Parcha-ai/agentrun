@@ -140,6 +140,46 @@ test("demo: with a launch hook a conversation's next event is handed to the host
   assert.equal(hook.got.filter((got) => got.sent.firing_id === busy.body.key).length, 2, "handed twice under one webhook-id");
 });
 
+test("a message the host took for a conversation's completed run is delivered to that conversation after the owner turns source.conversation off: the run opens again with it, the firing sent", { timeout: 240_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const clock = fakeClock(new Date().toISOString());
+  const secret = mintSecret();
+  let api;
+  const hook = await hookServer(t, async (res, sent) => {
+    if (sent.kind === undefined) {
+      const run = await api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, max_cost_usd: 0.5, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } });
+      return answerJson(res, run.status < 300 ? 202 : 500, {});
+    }
+    return answerJson(res, 202, {});
+  });
+  const served = await serve(t, { triggerClock: clock, launchHook: { url: hook.url, secret } });
+  api = served.api;
+  await made(api, "threads");
+  const created = await api("POST", "/triggers", conversational("threads"));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: signing } = created.body;
+  const opened = await post(served.baseUrl, id, { conversation: THREAD, text: "What changed in the deploy?" }, signing);
+  const runId = (await firingOnce(api, id, opened.body.key, (f) => f.status === "started", "the opener started")).run_id;
+  await follow(api, runId, ["completed"]);
+
+  // The host takes the next event for the completed run; before it delivers, the owner turns conversations off.
+  const next = await post(served.baseUrl, id, { conversation: THREAD, text: "And the rollback?" }, signing);
+  await firingOnce(api, id, next.body.key, (f) => f.status === "sent", "the host took the message");
+  const hand = handOf(hook, next.body.key);
+  assert.equal(hand.sent.conversation, THREAD);
+  const off = await api("PATCH", `/triggers/${id}`, { source: { kind: "webhook", conversation: false } });
+  assert.equal(off.status, 200, JSON.stringify(off.body));
+
+  // Its delivery keeps the conversation it was handed with: the completed run opens again with the message.
+  const delivered = await api("POST", `/runs/${runId}/messages`, { content: hand.sent.input.content, trigger_firing: { trigger_id: id, firing_id: next.body.key } });
+  assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
+  assert.equal(delivered.body.message_id, next.body.key);
+  const after = await follow(api, runId, ["completed"], { done: (rows) => saying(rows, "And the rollback?").length > 0 });
+  assert.equal(saying(after.rows, "And the rollback?").length, 1);
+  const kept = (await api("GET", `/triggers/${id}/firings/${next.body.key}`)).body;
+  assert.deepEqual([kept.status, kept.run_id], ["sent", runId], JSON.stringify(kept));
+});
+
 test("trigger_firing on a message is accepted only for a firing handed for that run: a message_run trigger's event is handed with its target run and no conversation; a wrong run, firing, trigger or field, or an Idempotency-Key beside it, is 422 on trigger_firing", { timeout: 120_000 }, async (t) => {
   withEnv(t, SEAL);
   const hook = await hookServer(t, (res) => answerJson(res, 202, {}));
