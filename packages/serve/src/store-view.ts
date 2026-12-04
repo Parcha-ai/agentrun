@@ -76,7 +76,7 @@ import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOv
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
-import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
+import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
@@ -837,11 +837,32 @@ export function billableUsdOf(usd: unknown, absorbed: number | null): number | n
  *  at work (StoreRun.absorbedAtWork), the `absorbed_usd` of a run still at work here, so it is read with `own`; a run
  *  that ended since reads both from the snapshot. */
 export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null): Promise<{ all: RunAllIn | undefined; tools_usd: number | null; absorbed_usd: number | null }> {
-  const read = await store.snapshot(async (snapshot) => {
+  // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
+  // no transaction open.
+  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork), async (snapshot) => {
+    buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
     return { mine, ...(mine ? await paidPartsOverStore(snapshot, runId, atWork) : { tools_usd: null, absorbed_usd: null }) };
-  });
+  }, readAheadSaid("cost", runId));
   return { all: read.mine && (await runAllInOf(store, read.mine)), tools_usd: read.tools_usd, absorbed_usd: read.absorbed_usd };
+}
+
+/** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures
+ *  (runOwnOverStore: its row, revision, launch and ledger rows, read and summed as they are, a few rows each), then what
+ *  paidPartsOverStore reads (its row, launch, journal, claims' attempts and decisions), read and not summed, past the same
+ *  early returns: a run at work whose view gave `atWork` reads no journal. */
+async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined): Promise<void> {
+  if (!(await runOwnOverStore(store, runId, own))) return;
+  const runRow = await store.runs.get(runId);
+  if (!runRow) return;
+  const launch = await launchOf(store, runId);
+  if (runRow.importedFrom || launch?.native || launch?.sdk) return;
+  const ended = FINAL_STATES.includes(runRow.state);
+  if (!ended && atWork !== undefined) return;
+  await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
+  if (store.runAttempts) await store.runAttempts.forRun(runId);
+  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
 }
 
 /** How a run's cost was reached (metrics.ts CostBasis): by how its model requests were priced, as its booking says, while
@@ -892,14 +913,25 @@ function healOf(endCost: RunCost | undefined, runRow: RunRow): StoreRun["heal"] 
  *  row, its launch and its journal alone, so a sweep over many runs reads no timeline and no learning. True when
  *  it wrote the booking's figure; a failed read or write throws, for the sweep to count. */
 export async function healedOverStore(store: Store, runId: string): Promise<boolean> {
-  const heal = await store.snapshot(async (snapshot) => {
+  // Read in one snapshot, its booking summed after it commits (read-ahead.ts outsideSnapshot), so the start sweep over
+  // many runs never holds a transaction open while it sums one.
+  const heal = await outsideSnapshot(store, async (snapshot) => {
+    const runRow = await snapshot.runs.get(runId);
+    // readRun's reads alone (readRunReads): a running run's spend is summed by the build, after the snapshot commits.
+    const row = runRow && (await readRunReads(snapshot, runId, BACKGROUND_CONTEXT));
+    if (!runRow || !row) return;
+    await launchOf(snapshot, runId);
+    await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
+  }, async (snapshot) => {
     const runRow = await snapshot.runs.get(runId);
     const row = runRow && (await readRun(snapshot, runId, BACKGROUND_CONTEXT));
     if (!runRow || !row) return undefined;
     const launch = await launchOf(snapshot, runId);
-    const booked = bookedCostOf(row, Boolean(launch?.native), (await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT)).entries);
+    const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
+    buildsOutside.seen?.("heal");
+    const booked = bookedCostOf(row, Boolean(launch?.native), records.entries);
     return healOf(booked?.requests ? booked : undefined, runRow);
-  });
+  }, readAheadSaid("heal", runId));
   return heal !== undefined && (await store.runs.healCost(runId, heal, heal));
 }
 
