@@ -8,6 +8,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { deferred, fakeHost, NETWORK_DESCRIPTOR, VERSION } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
@@ -223,6 +225,33 @@ test("network none: a caller's lease, closed by its client or its connection whi
 		assert.equal(kills(fake, ref.id), 1, `${by}: killed once, when both are done`);
 		made(await provider.release(ref, "delete"));
 	}
+});
+
+test("network none: a lease holds none of its finished calls: their answers can be collected while the lease stays open", async () => {
+	setFlagsFromString("--expose-gc");
+	const gc = runInNewContext("gc");
+	const probing = deferred();
+	let runs = 0;
+	const { provider } = setup({ onStep: async (method) => method === "exec.run" && ++runs === 2 && (await probing.promise) });
+	const ref = made(await create(provider));
+	const connection = made(await provider.connect(ref));
+	const answers = [];
+	for (let i = 0; i < 50; i++) {
+		const answer = await connection.client.call("ping", {});
+		assert.equal(answer.ok, true, "the call answers");
+		answers.push(new WeakRef(answer));
+	}
+	for (let i = 0; i < 10; i++) {
+		gc();
+		await new Promise((done) => setImmediate(done));
+	}
+	// What the lease keeps grows with its calls; a constant few (the first and the latest) may be held elsewhere.
+	const kept = answers.filter((held) => held.deref() !== undefined).length;
+	assert.ok(kept <= 2, `no finished call's answer is kept by the open lease: ${kept} of 50 still reachable`);
+	probing.resolve();
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
+	await connection.close();
+	made(await provider.release(ref, "delete"));
 });
 
 test("the first connect's client close is its connection's close: with no probe beside it, it kills the bridge, once, and the connection's close after it adds nothing", async () => {
