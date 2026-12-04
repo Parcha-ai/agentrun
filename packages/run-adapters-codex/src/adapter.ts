@@ -158,7 +158,7 @@ export async function resumedRollout(journal: NativeJournal): Promise<string[]> 
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   if (options.webSearch !== undefined && options.webSearch !== "live") throw new TypeError("agentrun-harness-codex: webSearch is \"live\" or absent");
-  const headersWrong = hostHeaderProblems(options.provider.headers);
+  const headersWrong = hostHeaderProblems(options.provider?.headers);
   if (headersWrong.length) throw new Error(`agentrun-harness-codex: provider.headers: ${headersWrong.join("; ")}`);
   // The skills first: a skill Codex would skip or list under another name is the host's to fix, binary or not.
   const skills = options.skills ?? [];

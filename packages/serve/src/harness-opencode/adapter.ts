@@ -113,7 +113,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
   const skills = options.skills ?? [];
   const skillsWrong = skillProblems(skills);
   if (skillsWrong.length) throw new Error(`opencode: ${skillsWrong.join("; ")}`);
-  const headersWrong = hostHeaderProblems(options.provider.headers);
+  const headersWrong = hostHeaderProblems(options.provider?.headers);
   if (headersWrong.length) throw new Error(`opencode: provider.headers: ${headersWrong.join("; ")}`);
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (OpenCodePinMismatch, OpenCodeNotInstalled). A test's stand-in runs no OpenCode.
