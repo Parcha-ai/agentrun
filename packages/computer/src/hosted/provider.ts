@@ -1855,15 +1855,32 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Network none's tripwire probe once more, on a bridge into ref of its own, after first found no answer on create's
-	 * connection, shared with the caller (a stream backed up behind a big answer looks so); the bridge is closed once it
-	 * ends. Its answer is the tripwire's, whatever it is; neither answering, or a bridge that does not open, says both.
+	 * connection, shared with the caller (a stream backed up behind a big answer looks so). The whole retry, its bridge's
+	 * open included, is held to one bound, the probe's (probeMs and the call's slack), so the tripwire ends within twice
+	 * that; the bridge is closed once its probe ends, never waited on. Its answer is the tripwire's, whatever it is;
+	 * neither answering, or a bridge that does not open, says both.
 	 */
 	async #probeAlone(ref: ComputerRef, first: { error: ComputerError }): Promise<Result<ProbeReport>> {
-		const opened = await this.#open(ref);
-		if (!opened.ok) return this.#fail("timeout", `${first.error.message} on create's connection, and a bridge of its own did not open: ${opened.error.message}`);
-		const again = await this.#probe(opened.value, ref.name);
-		await opened.value.close().catch(() => undefined);
-		return !again.ok && again.unanswered ? this.#fail("timeout", `${first.error.message} on create's connection, nor on a bridge of its own`) : again;
+		const { probeMs, helloMs } = this.#timeouts;
+		const withinMs = probeMs + CALL_SLACK_MS;
+		const deadline = AbortSignal.timeout(withinMs);
+		let bridged = false;
+		// Past the deadline the retry goes on alone: an open that lands late finds the deadline gone, so its probe ends at
+		// once and its bridge is closed.
+		const retry = (async () => {
+			const opened = await this.#open(ref, deadline, Math.min(helloMs, withinMs));
+			if (!opened.ok) return opened;
+			bridged = true;
+			const again = await this.#probe(opened.value, ref.name, deadline);
+			void opened.value.close().catch(() => undefined);
+			return { again };
+		})();
+		const ran = await untilAborted(retry, [deadline]);
+		const both = `${first.error.message} on create's connection`;
+		if (ran === undefined || (!("again" in ran) && deadline.aborted)) return bridged ? this.#fail("timeout", `${both}, nor on a bridge of its own`) : this.#fail("timeout", `${both}, and a bridge of its own did not open within ${seconds(withinMs)}`);
+		if (!("again" in ran)) return this.#fail("timeout", `${both}, and a bridge of its own did not open: ${ran.error.message}`);
+		const { again } = ran;
+		return !again.ok && (again.unanswered || (deadline.aborted && again.error.code === "aborted")) ? this.#fail("timeout", `${both}, nor on a bridge of its own`) : again;
 	}
 
 	/**
