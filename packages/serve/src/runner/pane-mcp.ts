@@ -87,8 +87,9 @@ export interface PaneMcpOptions {
   readonly now?: () => number;
 }
 
-/** The server, started: its URL (for Codex's config), its bearer token (for Codex's environment), and its close. */
-export type PaneMcp = { readonly url: string; readonly token: string; close(): Promise<void> };
+/** The server, started: its URL (for Codex's config), its bearer token (for Codex's environment), the tools it offers
+ *  (a pi session's policy admits them by name), and its close. */
+export type PaneMcp = { readonly url: string; readonly token: string; readonly tools: readonly (keyof typeof PANE_MCP_TOOLS)[]; close(): Promise<void> };
 
 /** `value` with every string in it redacted. */
 function redactDeep(value: unknown, redact: (text: string) => string): unknown {
@@ -195,6 +196,7 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
   return {
     url: `http://${LOOPBACK}:${port}/mcp`,
     token,
+    tools: [...(opts.web ? WEB_TOOLS : []), ...(opts.repo ? (["push_branch", "open_pull_request"] as const) : [])],
     close: () => new Promise<void>((resolve) => (http.close(() => resolve()), http.closeAllConnections())),
   };
 }

@@ -49,7 +49,7 @@ c.on("data", (d) => {
 });
 `;
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0 } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined };
   let status = "queued";
   const server = createServer(async (req, res) => {
@@ -61,6 +61,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder" } = {}) {
       return res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status: "queued" }));
     }
     if (req.method === "GET" && req.url === "/v2/runs/run-7") seen.reads += 1;
+    // A server still opening its store answers 503 (a restart's first seconds).
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.reads <= startingReads) return res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: "unavailable", message: "AgentRun is starting: its store is opening. Send the request again in 2 s.", retryable: true } }));
     if (req.method === "GET" && req.url === "/v2/runs/run-7") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "run-7", status }));
     seen.other.push(`${req.method} ${req.url}`);
     res.writeHead(404).end();
@@ -121,6 +123,19 @@ test("agentrun codex attaches within a moment of the session coming up, and read
   const late = seen.attachedAt - (seen.firstProbe + 2_300);
   assert.ok(late < 1_000, `the session came up 2.3 s after the first probe and was attached ${late} ms later`);
   assert.ok(seen.reads <= 3, `the run read ${seen.reads} times in 2.3 s`);
+});
+
+test("a server still starting (503 on the run's read, its store opening) is waited for like a pane not yet up, not a failure", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-starting");
+  const { seen, base } = await standIn(t, { readyAtMs: 4_500, startingReads: 2 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex]);
+  assert.equal(out.code, 0, out.err);
+  assert.ok(seen.reads >= 3, `read past the 503s: ${seen.reads}`);
+  assert.ok(seen.attachedAt !== undefined, "attached once the session came up");
+  assert.match(out.err, /agentrun codex: starting\n/, "the wait says the server is starting");
 });
 
 test("agentrun codex --run attaches again, in a new conversation as codex opens one; flags are checked before any request", { timeout: 60_000 }, async (t) => {
@@ -254,7 +269,7 @@ function codexIn(dir, env) {
 }
 
 test("owner/name from a GitHub origin, https or ssh, with or without .git; any other host or form is no GitHub repo", async () => {
-  const { githubRepo } = await import("../lib/codex.mjs");
+  const { githubRepo } = await import("../lib/pane.mjs");
   const cases = {
     "https://github.com/acme/widget.git": "acme/widget",
     "https://github.com/acme/widget": "acme/widget",
@@ -276,7 +291,7 @@ test("owner/name from a GitHub origin, https or ssh, with or without .git; any o
 });
 
 test("an agent's id from its repo's name: kept to the letters an id takes, and past the ids already taken", async () => {
-  const { agentIdOf } = await import("../lib/codex.mjs");
+  const { agentIdOf } = await import("../lib/pane.mjs");
   assert.equal(agentIdOf("acme/widget", new Set()), "widget");
   assert.equal(agentIdOf("acme/widget", new Set(["widget", "widget-2"])), "widget-3");
   assert.equal(agentIdOf("acme/Widget.js", new Set()), "Widget-js");

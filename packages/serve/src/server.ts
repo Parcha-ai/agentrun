@@ -1,6 +1,6 @@
 import { modelsInFlight } from "./in-flight.js";
 import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
-import { CODEX_TUI_FLAG, PANE_SANDBOX_ENV, paneIssues } from "./attach-clis.js";
+import { type AttachCli, CODEX_TUI_FLAG, PANE_SANDBOX_ENV, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -8049,20 +8049,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
-    // EXPERIMENTAL (agent-attach.ts): the owner's own Codex TUI attaching to a pane's live Codex session (a launch's
-    // pane), on the server's token: the run's runner handed the session over in the store, its token sealed. The socket
-    // ends with the session's claim.
-    const agentAttach = /^\/v2\/runs\/([^/]+)\/attach\/(codex)$/.exec(raw);
+    // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's, or pi's: `agentrun pi`) attaching to a pane's live
+    // session (a launch's pane), on the server's token: the run's runner handed the session over in the store, its token
+    // sealed. The socket ends with the session's claim.
+    const agentAttach = /^\/v2\/runs\/([^/]+)\/attach\/(codex|pi)$/.exec(raw);
     if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
       if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
       if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
       const runId = agentAttach[1]!;
       let piping = false;
       void (async () => {
-        // A parked pane is woken, and its session waited for, while the socket stays open.
+        // A parked pane is woken, and its session waited for, while the socket stays open: not past the client's end (its
+        // FIN alone leaves the socket half open, never closed) or the server's stop.
         const gone = new AbortController();
         socket.once("close", () => gone.abort());
-        const handover = await paneAttach(store, sealKey, runId, "codex", { signal: gone.signal });
+        socket.once("end", () => gone.abort());
+        const handover = await paneAttach(store, sealKey, runId, agentAttach[2] as AttachCli, { signal: AbortSignal.any([gone.signal, stopping.signal]) });
         if (!handover) return deny("404 Not Found");
         if (socket.destroyed || closing) return void socket.destroy();
         viewers.watch(socket, async () => !(await runOver(store, runId)));

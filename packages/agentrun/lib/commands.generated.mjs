@@ -3204,10 +3204,11 @@ export const COMMANDS = [
         "name": "pane",
         "type": "string",
         "enum": [
-          "codex"
+          "codex",
+          "pi"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live Codex session, for an agent whose computer is a sandbox and whose model is on a Responses route. Its agent loop runs on the runner; every command runs in a sandbox made when the session first runs one, with the run's folder mounted. The person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. Its agent loop runs on the runner; every command, and every call of a pi session's own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422."
       }
     ],
     "hasBody": true,
@@ -3904,10 +3905,11 @@ export const COMMANDS = [
         "name": "pane",
         "type": "string",
         "enum": [
-          "codex"
+          "codex",
+          "pi"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live Codex session, for an agent whose computer is a sandbox and whose model is on a Responses route. Its agent loop runs on the runner; every command runs in a sandbox made when the session first runs one, with the run's folder mounted. The person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. Its agent loop runs on the runner; every command, and every call of a pi session's own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422."
       }
     ],
     "hasBody": true,

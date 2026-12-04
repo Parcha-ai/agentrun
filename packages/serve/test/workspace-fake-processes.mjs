@@ -1,8 +1,8 @@
 // Real processes behind a fake computer's process calls (workspace-fake-computer.mjs), as computerd answers them: a
-// program started in its own process group, with /workspace/<path> mapped onto the bound host folder; stdout and stderr
-// kept whole and read by offset, a read waiting up to waitMs for bytes or the end; a signal to the program's group;
-// and, as computerd's guard does, every process the program left killed once it ends, so nothing it started outlives
-// it. Only what the attached Workspace's exec calls: start, write (stdin, for a process started with `stdin`), read,
+// program started in its own process group, with /workspace/<path> mapped onto the bound host folder (its cwd, and each
+// argument that is such a path); stdout and stderr kept whole and read by offset, a read waiting up to waitMs for bytes
+// or the end; a signal to the program's group; and, as computerd's guard does, every process the program left killed
+// once it ends, so nothing it started outlives it. Only what the attached Workspace's exec calls: start, write (stdin, for a process started with `stdin`), read,
 // signal, wait. A start with waitMs answers a program that ended in it whole (ended), as computerd's process.startWait.
 import { spawn } from "node:child_process";
 import { join } from "node:path";
@@ -36,8 +36,10 @@ export function realProcesses(computer, root) {
     for (const stream of ["stdout", "stderr"]) output[stream] = await computer.overrides["process.read"]({ id: started.id, stream, offset: 0 });
     return { ...started, ended: { exit: { running: false, ...entry.exit }, output } };
   };
+  // An argument that is a path in /workspace (a pi pane's file tool names its file so) is the same path on the bound folder.
+  const inBox = (arg) => (arg === "/workspace" || arg.startsWith("/workspace/") ? host(arg) : arg);
   const start = ({ argv, cwd = "/workspace", env = {}, stdin = false }) => new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd: host(cwd), env: { ...BASE_ENV, ...env }, detached: true, stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"] });
+    const child = spawn(argv[0], argv.slice(1).map(inBox), { cwd: host(cwd), env: { ...BASE_ENV, ...env }, detached: true, stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"] });
     child.stdin?.on("error", () => {});
     const id = `p${next++}`;
     const entry = { child, out: { stdout: [], stderr: [] }, size: { stdout: 0, stderr: 0 }, exit: undefined, closed: false };
