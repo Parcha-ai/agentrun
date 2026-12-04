@@ -333,7 +333,7 @@ function heldLine(fee: Fee, heldUsd: number): Fee {
 /** The line of a request held at `held`, once its Pay says what the cap did (`charge`) with what its send said (`sent`):
  *  never billed, $0, saying why; an answer its provider does not bill, what the cap booked ($0), saying so and why;
  *  billed at what its provider said it cost, in its words, never above the hold; billed with no words of its
- *  provider's, the held line as it is; a settle that failed, the hold, saying so and what the charge would have been. */
+ *  provider's, the held line's words at what the cap billed, never above the hold; a settle that failed, the hold, saying so and what the charge would have been. */
 function lineOf(held: Fee, sent: Sent, charge: Charge, voice: FeeVoice): Fee {
   const unbilled = (why: string) => `not billed (${voice === "decision" ? why : `not sent: ${why}`})`;
   if (charge.kind === "unsent") return { ...held, usd: 0, basis: unbilled(charge.why) };
@@ -341,7 +341,7 @@ function lineOf(held: Fee, sent: Sent, charge: Charge, voice: FeeVoice): Fee {
     const usd = Math.min(charge.usd, held.usd);
     return usd === 0 ? { ...held, usd, basis: `not billed (${sent.why ?? "its provider does not bill this answer"})` } : { ...held, usd };
   }
-  if (charge.kind === "billed") return charge.basis === undefined ? held : { ...held, usd: Math.min(charge.usd, held.usd), basis: charge.basis };
+  if (charge.kind === "billed") return { ...held, usd: Math.min(charge.usd, held.usd), basis: charge.basis ?? held.basis };
   const stands = `${held.basis}; its settle failed, so the hold stands`;
   if (voice === "decision") {
     const would = "unbilled" in sent ? { usd: 0, basis: unbilled(sent.unbilled) } : (sent.cost ?? held);
