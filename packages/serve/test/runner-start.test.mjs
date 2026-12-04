@@ -25,7 +25,7 @@
 //     there is nothing of runEnv's in it to pin.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -124,9 +124,10 @@ async function storePlant(t, { agent = { instructions: "Answer.", tools: ["bash"
 
 /** The launcher started as `agentrun-serve runner ...args`, its environment built whole (no NODE_TEST_CONTEXT from this
  *  test runner), in `cwd` (this process's by default): its lines on stdout and stderr, and its exit. */
-function runnerChild(t, args, extra = {}, { cwd } = {}) {
+/** A runner child's environment: no test runner context, a config home of its own. */
+function runnerEnv(t, extra = {}) {
   const config = scratch(t, "agentrun-runner-config-");
-  const env = {
+  return {
     PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
     HOME: config,
     XDG_CONFIG_HOME: config,
@@ -134,6 +135,10 @@ function runnerChild(t, args, extra = {}, { cwd } = {}) {
     AGENTRUN_SEAL_KEY: SEAL,
     ...extra,
   };
+}
+
+function runnerChild(t, args, extra = {}, { cwd } = {}) {
+  const env = runnerEnv(t, extra);
   const child = spawn("sh", [LAUNCHER, "runner", ...args], { env, stdio: ["ignore", "pipe", "pipe"], ...(cwd ? { cwd } : {}) });
   const out = [];
   const err = [];
@@ -260,6 +265,23 @@ test("on the server's store the runner says what its cgroup allows, that it is r
   assert.ok(child.out.indexOf(said[0]) < child.out.indexOf(memory) - 1, "before the ready line");
   child.child.kill("SIGTERM");
   assert.deepEqual(await child.exited, { code: 0, signal: null });
+});
+
+test("with its stdout a regular file (its other lines then queued, line-out.ts), what its cgroup allows is still written before the ready line", async (t) => {
+  const dir = await serverData(t);
+  const file = join(scratch(t, "agentrun-runner-out-"), "out.log");
+  const fd = openSync(file, "w");
+  const child = spawn("sh", [LAUNCHER, "runner", "--data", dir], { env: runnerEnv(t, { AGENTRUN_RUNNER_NAME: "runner-file" }), stdio: ["ignore", fd, "pipe"] });
+  closeSync(fd);
+  const exited = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
+  endsWithTest(t, child, exited);
+  const lines = () => readFileSync(file, "utf8").split("\n");
+  await until(() => lines().some((line) => READY.test(line)), "the ready line", 30_000);
+  const out = lines();
+  const said = out.findIndex((line) => / event=runner_cgroup runner=runner-file /.test(line));
+  assert.ok(said >= 0 && said < out.findIndex((line) => READY.test(line)), out.join("\n"));
+  child.kill("SIGTERM");
+  assert.deepEqual(await exited, { code: 0, signal: null });
 });
 
 test("two runners on one store claim under their own names; SIGTERM hands the held run back at once, and a third runner claims it", async (t) => {

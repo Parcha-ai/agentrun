@@ -829,8 +829,9 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // memoryEnder): one run ended in words, before the OOM kill ends every run on it.
   const ender = startMemoryEnder({ read: () => containerMemory(), runs: () => started.runner.endable(), write: (line) => outLine(line, null), runner: started.runner.name });
   const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
-  // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only.
-  outLine(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }), null);
+  // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the
+  // stream the ready line is written to, so it is before it wherever stdout is (a file's lines from outLine are queued).
+  console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.

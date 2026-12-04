@@ -59,7 +59,10 @@ test("each of the three is needed: a cgroup not writable, a subtree_control not 
 
 test("cgroup v1, or no membership to read, is said as such and never delegable", () => {
   const v1 = mount({ membership: "12:memory:/docker/abc\n11:pids:/docker/abc\n" }).report();
-  assert.deepEqual(v1, { version: "v1", dir: "/docker/abc", writable: false, subtreeControl: false, controllers: [], delegable: false });
+  assert.deepEqual(v1, { version: "v1", dir: "/docker/abc", writable: false, subtreeControl: false, controllers: ["memory", "pids"], delegable: false });
+  // v1 without the memory controller is still v1: any controller's hierarchy says it, a named one's name left out.
+  const bare = mount({ membership: "4:pids:/docker/def\n3:cpu,cpuacct:/docker/def\n1:name=systemd:/docker/def\n" }).report();
+  assert.deepEqual(bare, { version: "v1", dir: "/docker/def", writable: false, subtreeControl: false, controllers: ["pids", "cpu", "cpuacct"], delegable: false });
   const none = mount({ membership: undefined }).report();
   assert.equal(none.version, "none");
   assert.equal(none.delegable, false);

@@ -14,6 +14,7 @@ export interface CgroupReport {
   readonly dir: string;
   readonly writable: boolean;
   readonly subtreeControl: boolean;
+  /** v2: its cgroup.controllers. v1: the controllers its membership names a hierarchy of. */
   readonly controllers: readonly string[];
   readonly delegable: boolean;
 }
@@ -33,12 +34,13 @@ export function cgroupReport(
   },
   membership: () => string = () => readFileSync(SELF_CGROUP, "utf8"),
 ): CgroupReport {
-  let paths: { v2?: string; v1?: string } = {};
+  let text = "";
   try {
-    paths = cgroupPaths(membership());
+    text = membership();
   } catch {
     // No membership to read: no cgroup said.
   }
+  const paths = cgroupPaths(text);
   const of = (path: string): string | undefined => {
     try {
       return read(path);
@@ -50,14 +52,24 @@ export function cgroupReport(
   const at = `${root}${below}`;
   const controllers = paths.v2 === undefined ? undefined : of(`${at}/cgroup.controllers`);
   if (controllers === undefined) {
-    const version = paths.v1 !== undefined ? "v1" : "none";
-    return { version, dir: cgroupDirs(paths.v1)[0] || "/", writable: false, subtreeControl: false, controllers: [], delegable: false };
+    const v1 = v1Hierarchies(text);
+    const dir = paths.v1 ?? v1[0]?.path;
+    return { version: v1.length > 0 ? "v1" : "none", dir: cgroupDirs(dir)[0] || "/", writable: false, subtreeControl: false, controllers: v1.flatMap((one) => one.controllers), delegable: false };
   }
   const list = controllers.split(/\s+/).filter(Boolean);
   const dirWritable = writable(at);
   const subtreeControl = writable(`${at}/cgroup.subtree_control`);
   return { version: "v2", dir: below || "/", writable: dirWritable, subtreeControl, controllers: list, delegable: dirWritable && subtreeControl && list.includes("memory") };
 }
+
+/** The cgroup v1 hierarchies `membership` (/proc/self/cgroup) names, any controller's: its `id:controllers:path` lines
+ *  other than the unified one, a named hierarchy's `name=` left out of its controllers. */
+const v1Hierarchies = (membership: string): { controllers: string[]; path: string }[] =>
+  membership
+    .split("\n")
+    .map((line) => line.split(":"))
+    .filter(([id, controllers, ...rest]) => id !== "0" && controllers !== undefined && controllers !== "" && rest.length > 0)
+    .map(([, controllers, ...rest]) => ({ controllers: controllers!.split(",").filter((one) => !one.startsWith("name=")), path: rest.join(":") }));
 
 /** The report's fields for its log line (`event=runner_cgroup`). */
 export const cgroupFields = (report: CgroupReport): Record<string, string> => ({
