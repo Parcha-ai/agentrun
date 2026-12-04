@@ -95,7 +95,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["POST", "/v2/settings/mcp-servers/composio/toolkits"], ["POST", "/v2/settings/mcp-servers/composio/tools"],
     // A trigger's reads and its turn on or off (PATCH takes `enabled` alone here), for one auto-paused to be seen and
     // turned on again: an API-only server has no console to do it in.
-    ["GET", "/v2/triggers"], ["HEAD", "/v2/triggers"], ["GET", "/v2/triggers/trg_1"], ["GET", "/v2/triggers/trg_1/firings"], ["GET", "/v2/triggers/trg_1/firings/fir_1"], ["PATCH", "/v2/triggers/trg_1"],
+    ["GET", "/v2/triggers"], ["HEAD", "/v2/triggers"], ["GET", "/v2/triggers/trg_1"], ["GET", "/v2/triggers/trg_1/firings"], ["GET", "/v2/triggers/trg_1/firings/fir_1"], ["GET", "/v2/triggers/trg_1/conversations/C1"], ["PATCH", "/v2/triggers/trg_1"],
     // The launch hook's host releases a firing it took and will start no run for.
     ["POST", "/v2/triggers/trg_1/firings/fir_1/release"],
     // An ended run's share bundle (`agentrun share`'s one request, its ?restore= on the same route), cut as the console's.

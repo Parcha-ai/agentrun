@@ -3987,6 +3987,11 @@ next waiting event that opens starts the thread's run in its place, and one that
 keeps a thread 30 days after its last event, and its 1,000 latest threads: past either, the thread's next event that
 opens starts a new run. A trigger moved to another agent forgets its threads.
 
+`GET /v2/triggers/{trigger_id}/conversations/{key}` reads a thread as the trigger does: `{key, state, run_id, last_at}`,
+`state` being `none` (no run to reach), `opening` (its first event has not started its run yet) or `open` (`run_id`
+takes its events). A thread the trigger does not keep reads `none`, so a client keeps no thread state of its own: it
+asks here for the run to stop, say. It is token-readable and scoped to the workspace as the firing read is.
+
 ### Composio triggers
 
 A trigger with `source: {kind: "composio", server, event, config}` starts a run on an event in an app that a saved

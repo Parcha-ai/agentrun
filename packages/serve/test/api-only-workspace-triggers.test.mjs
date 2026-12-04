@@ -81,6 +81,7 @@ test("a scoped request makes, reads, lists, fires and deletes its own agent's sc
     ["GET", "/v2/triggers/{id}", {}],
     ["GET", "/v2/triggers/{id}/firings", {}],
     ["GET", `/v2/triggers/{id}/firings/fir_${"0".repeat(32)}`, {}],
+    ["GET", "/v2/triggers/{id}/conversations/C1", {}],
     ["PATCH", "/v2/triggers/{id}", { body: { enabled: false } }],
     ["POST", "/v2/triggers/{id}/fire", { headers: { "idempotency-key": "fire-1" } }],
     ["DELETE", "/v2/triggers/{id}", {}],
@@ -108,6 +109,8 @@ test("a scoped request makes, reads, lists, fires and deletes its own agent's sc
   assert.ok(firing, "one firing");
   assert.equal((await send(server, "GET", `/v2/triggers/${id}/firings/${firing.key}`, W1)).body.key, firing.key, "W1 reads its firing by its key");
   assert.equal((await send(server, "GET", `/v2/triggers/${id}/firings/${firing.key}`, W2)).status, 404, "W2 does not");
+  assert.equal((await send(server, "GET", `/v2/triggers/${id}/conversations/C1`, W1)).body.state, "none", "W1 reads its trigger's conversation");
+  assert.equal((await send(server, "GET", `/v2/triggers/${id}/conversations/C1`, W2)).status, 404, "W2 does not");
 
   assert.equal((await send(server, "DELETE", `/v2/triggers/${id}`, W1)).status, 204);
   assert.equal((await send(server, "GET", `/v2/triggers/${id}`, W1)).status, 404);

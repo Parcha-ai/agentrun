@@ -2340,6 +2340,29 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-trigger-conversation"
+    ],
+    "operationId": "getTriggerConversation",
+    "method": "GET",
+    "path": "/triggers/{trigger_id}/conversations/{key}",
+    "pathParams": [
+      "trigger_id",
+      "key"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "One conversation of a webhook trigger with `conversation`, by its key: its state and its run"
+  },
+  {
+    "command": [
+      "local",
       "get-trigger-firing"
     ],
     "operationId": "getTriggerFiring",

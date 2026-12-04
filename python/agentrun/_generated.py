@@ -608,6 +608,7 @@ __all__ = [
     "GetToolSettingsResponseBrowser",
     "GetToolSettingsResponseWebFetch",
     "GetToolSettingsResponseWebSearch",
+    "GetTriggerConversationResponse",
     "GetTriggerFiringResponse",
     "GetTriggerFiringResponseError",
     "GetTriggerResponse",
@@ -5740,6 +5741,13 @@ class GetSuggestionResponseGithub(TypedDict):
     install_url: str | None
     permissions_url: str | None
     installation_url: str | None
+
+
+class GetTriggerConversationResponse(TypedDict):
+    key: str
+    state: Literal["none", "opening", "open"]
+    run_id: str | None
+    last_at: str | None
 
 
 class _GetTriggerFiringResponseRequired(TypedDict):
@@ -12969,6 +12977,7 @@ OPERATIONS: dict[str, Operation] = {
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getTriggerFiring": Operation(method="GET", path="/triggers/{trigger_id}/firings/{firing_id}", path_params=("trigger_id", "firing_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceArchil": Operation(method="GET", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "gitHubCallback": Operation(method="GET", path="/integrations/github/callback", path_params=(), multi_segment=(), query=("code", "state"), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
@@ -13499,6 +13508,10 @@ class LocalResource(Group):
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""
         return self._call("getSuggestion", (suggestion_id,), None, {"name": name}, timeout=timeout)
+
+    def get_trigger_conversation(self, trigger_id: str, key: str, *, timeout: float | None = None) -> GetTriggerConversationResponse:
+        """One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key})."""
+        return self._call("getTriggerConversation", (trigger_id, key), None, None, timeout=timeout)
 
     def get_trigger_firing(self, trigger_id: str, firing_id: str, *, timeout: float | None = None) -> GetTriggerFiringResponse:
         """One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id})."""

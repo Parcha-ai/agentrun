@@ -10,7 +10,8 @@ import { test } from "node:test";
 import { ApiError } from "../dist/errors.js";
 import { webhook } from "../dist/trigger-webhook.js";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { firings, made, until } from "./trigger-support.mjs";
+import { firings, hookServer, made, until } from "./trigger-support.mjs";
+import { mintSecret } from "../dist/standard-webhooks.js";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
@@ -134,4 +135,35 @@ test("a conversation trigger needs a start_run target: with message_run it is a 
   const moved = await api("PATCH", `/triggers/${made2.body.id}`, { target: { kind: "message_run", run_id: run.body.run_id ?? run.body.id, input: { content: "Hi." } } });
   assert.equal(moved.status, 422, JSON.stringify(moved.body));
   assert.ok(moved.body.error.fields.some((f) => f.field === "source.conversation"), JSON.stringify(moved.body));
+});
+
+test("GET /triggers/{id}/conversations/{key} reads a thread's state through conversationState: none for one never opened, opening while the launch hook's host holds its opener with no run, open with its run once the host starts it; 404 only for an unknown trigger", { timeout: 120_000 }, async (t) => {
+  withEnv(t, SEAL);
+  const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
+  const { api, baseUrl } = await serve(t, { runner: false, launchHook: { url: hook.url, secret: mintSecret() } });
+  await made(api, "threads");
+  const created = await api("POST", "/triggers", conversational("threads"));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const { id, signing_secret: secret } = created.body;
+  const read = async (key) => {
+    const { status, body } = await api("GET", `/triggers/${id}/conversations/${encodeURIComponent(key)}`);
+    assert.equal(status, 200, JSON.stringify(body));
+    return body;
+  };
+
+  assert.deepEqual(await read(THREAD), { key: THREAD, state: "none", run_id: null, last_at: null }, "never opened: none, 200");
+
+  const opened = await post(baseUrl, id, { conversation: THREAD, text: "Deploy?" }, secret);
+  assert.equal(opened.status, 202, JSON.stringify(opened.body));
+  await until(async () => (await api("GET", `/triggers/${id}/firings/${opened.body.key}`)).body.status === "sent", 30_000, "the host took the opener with no run");
+  const opening = await read(THREAD);
+  assert.deepEqual([opening.state, opening.run_id], ["opening", null], JSON.stringify(opening));
+  assert.match(opening.last_at, /^\d{4}-\d\d-\d\dT/);
+
+  const run = await api("POST", "/agents/threads/runs", { input: { content: "Deploy?" }, max_cost_usd: 0.5, trigger_firing: { trigger_id: id, firing_id: opened.body.key } });
+  assert.ok(run.status < 300, JSON.stringify(run.body));
+  const runId = run.body.run_id ?? run.body.id;
+  assert.deepEqual(await read(THREAD), { key: THREAD, state: "open", run_id: runId, last_at: opening.last_at }, "open with the host's run");
+
+  assert.equal((await api("GET", `/triggers/trg_${"0".repeat(26)}/conversations/${encodeURIComponent(THREAD)}`)).status, 404, "an unknown trigger");
 });

@@ -516,6 +516,14 @@ export class Triggers {
     return firingView(row);
   }
 
+  /** Conversation `key` of trigger `id` as a sender reads it: its state (conversationState), its run while it is open,
+   *  and its last event's time. One the trigger does not keep reads as none. */
+  async conversation(id: string, key: string) {
+    await this.need(id);
+    const { row, state } = await this.conversationOf(id, key);
+    return { key, state, run_id: state === "open" ? row!.runId : null, last_at: row ? iso(row.lastAt) : null };
+  }
+
   async create(body: Json, own: TriggerOwn = {}) {
     const now = this.clock.now();
     const { issues, source, target, settings } = readBody(this.adapters, body, now, this.deps.budgetProviders);

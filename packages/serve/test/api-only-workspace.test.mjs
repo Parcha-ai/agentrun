@@ -191,6 +191,7 @@ const TABLE = {
   getTrigger: { triggers: true },
   listTriggerFirings: { triggers: true },
   getTriggerFiring: { triggers: true },
+  getTriggerConversation: { triggers: true },
   createTrigger: { triggers: true },
   updateTrigger: { triggers: true },
   deleteTrigger: { triggers: true },
