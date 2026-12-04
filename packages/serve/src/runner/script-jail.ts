@@ -15,9 +15,10 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { type CodemodeRemoteExchange, type CodemodeRemoteMessage, type CodemodeRemoteRequest, MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, RemoteCodemodeSandbox } from "@earendil-works/pi-codemode";
+import { servePath } from "../serve-file.js";
 
 /** The setting, the binary it names, and the jail's own path in the image. */
 export const SCRIPT_JAIL_ENV = "AGENTRUN_SCRIPT_JAIL";
@@ -49,8 +50,11 @@ const ENGINES: Record<ScriptLanguage, string> = { javascript: "@earendil-works/p
 /** An engine this install lacks (Python's Monty is opt-in). */
 export class EngineMissing extends Error {}
 
-const HOST = fileURLToPath(new URL("./script-host.js", import.meta.url));
-const VALUES = fileURLToPath(new URL("./script-values.js", import.meta.url));
+// Named from the package's root, never from this module's own URL: the packed bundle (scripts/pack-stage.mjs) puts this
+// code in a shared chunk, and the host in a file of its own (ALONE there). tsc's host imports script-values.js beside it;
+// the bundle's holds that code, and no such file is there.
+const HOST = servePath("dist/runner/script-host.js");
+const HOST_FILES = [HOST, fileURLToPath(new URL("./script-values.js", pathToFileURL(HOST)))].filter((file) => existsSync(file));
 
 /** The nearest package.json above `file`: Node reads it for the module's type. */
 function packageJsonOf(file: string): string | undefined {
@@ -110,8 +114,8 @@ function engineRoot(name: string): string {
 
 const readSets = new Map<ScriptLanguage, string[]>();
 
-/** What the jail lets the child read and run, for `language`: Node, what its loader and OpenSSL read, the host's two
- *  files and its package.json, and the engine with its dependencies. EngineMissing where the engine is not installed. */
+/** What the jail lets the child read and run, for `language`: Node, what its loader and OpenSSL read, the host's files
+ *  and its package.json, and the engine with its dependencies. EngineMissing where the engine is not installed. */
 export function readsFor(language: ScriptLanguage): string[] {
   const known = readSets.get(language);
   if (known) return known;
@@ -119,7 +123,7 @@ export function readsFor(language: ScriptLanguage): string[] {
   const packages = new Set<string>();
   closure(engine, packages);
   const manifest = packageJsonOf(HOST);
-  const reads = [realpathSync(process.execPath), ...sharedObjects(), ...["/etc/ld.so.cache", "/etc/ssl/openssl.cnf", "/usr/lib/ssl/openssl.cnf", "/usr/local/ssl/openssl.cnf"].filter((path) => existsSync(path)), HOST, VALUES, ...(manifest ? [manifest] : []), ...packages];
+  const reads = [realpathSync(process.execPath), ...sharedObjects(), ...["/etc/ld.so.cache", "/etc/ssl/openssl.cnf", "/usr/lib/ssl/openssl.cnf", "/usr/local/ssl/openssl.cnf"].filter((path) => existsSync(path)), ...HOST_FILES, ...(manifest ? [manifest] : []), ...packages];
   const set = [...new Set(reads)];
   readSets.set(language, set);
   return set;

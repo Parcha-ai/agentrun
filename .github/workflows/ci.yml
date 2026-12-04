@@ -688,6 +688,17 @@ jobs:
           node --test --test-concurrency=4 --import=./test/fixtures/sqlite-guard-register.mjs
           test/script-jail.test.mjs test/codemode-python.test.mjs test/meta-tools.test.mjs
           test/codemode-computer.test.mjs test/codemode-computer-served.test.mjs
+      # The same from the bundle npm packs (scripts/pack-stage.mjs), the one the image runs: the script host is a file of
+      # its own there, importing no chunk, and a script in either language runs jailed on it.
+      - name: A codemode script jailed from the packed bundle (packages/serve)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        env:
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TELEMETRY: '0'
+        run: >-
+          node --test --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
+          test/pack-stage.test.mjs
 
   image-custody:
     # A run of the image holds its own model's key and nothing else, runs as a uid of its own, and reaches neither the data
