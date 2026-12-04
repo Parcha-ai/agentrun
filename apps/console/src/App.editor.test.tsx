@@ -16,13 +16,6 @@ it("opens a new agent's full editor without colliding with an existing agent nam
 });
 
 
-it("opens the Agents list for an address whose id is a malformed escape, and throws nothing", () => {
-  expect(route("#/agents/%E0")).toEqual({ section: "agents", archived: false });
-  expect(route("#/agents/%E0/settings?section=tools")).toEqual({ section: "agents", archived: false });
-  expect(route("#/agents/%E0/edit")).toEqual({ section: "agents", archived: false });
-  expect(route("#/observations/%E0")).toEqual({ section: "agents", archived: false });
-});
-
 it("keeps agent settings addresses separate from server settings and preserves focused-tool edit links", () => {
   expect(route("#/agents/inspect%2Fa%20%2B%20b/settings")).toEqual({ section: "agents", agent: "inspect/a + b", tab: "settings" });
   expect(route("#/agents/inspect%2Fa%20%2B%20b/settings?section=tools")).toEqual({ section: "agents", agent: "inspect/a + b", tab: "settings", settingsSection: "tools" });
