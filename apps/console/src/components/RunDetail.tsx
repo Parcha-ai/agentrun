@@ -51,8 +51,9 @@ export type RunDetailProps = {
   outputSchema?: Record<string, unknown>;
   /** Reads a file's text (the authenticated bytes from /v2/runs/{id}/files/{path}). */
   readFile?: (file: RunFile) => Promise<string>;
-  /** A run file's URL on this origin (/v2/runs/{id}/files/{path}): the Screen tab's Export of a recording. */
-  fileUrl?: (path: string) => string;
+  /** A run file's URL on this origin (/v2/runs/{id}/files/{path}): the Screen tab's Export of a recording. None for a
+   *  path the host refuses to address (client.ts fileUrl: a "." or ".." segment): that file has no link and no player. */
+  fileUrl?: (path: string) => string | undefined;
   openFile?: RunFile | null;
   actions?: RunActions;
   /** The run beside another page, which has its own way back: the header has no breadcrumb and its title is a section's. */
@@ -176,7 +177,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const show = async (file: RunFile) => {
     const token = reads.begin();
     // An image, a video or a sound shows from its file URL: it is never read as text.
-    if (fileUrl && isMedia(viewKind(file))) return setOpen({ file, text: "" });
+    if (isMedia(viewKind(file)) && fileUrl?.(file.path) !== undefined) return setOpen({ file, text: "" });
     setOpen({ file, text: null });
     if (!readFile) return;
     // The read is the run's cut read (client.ts readFile): a file it refuses says why, in the viewer's words (unshownFile).
@@ -267,7 +268,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     const places = new Map<string, { path: string; at: number }>();
     if (!view.final || !fileUrl) return places;
     for (const recording of run.recordings ?? []) {
-      if (!recording.finished) continue;
+      if (!recording.finished || fileUrl(recording.path) === undefined) continue;
       for (const { step, at } of videoSteps(rows, recording)) { const span = stepCall(step) ? spanOf.get(step.row.id) : undefined; if (span && !places.has(span)) places.set(span, { path: recording.path, at }); }
     }
     return places;

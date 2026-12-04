@@ -2,7 +2,8 @@
 // runs one fixed sequence of searches and fetches and gives what each answered: the answer, the text the model reads,
 // and the receipt with each try's timing zeroed (the one field a clock decides).
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import { createWeb, searchText, webFetchText } from "../../dist/index.js";
+import { createWeb } from "../../dist/index.js";
+import { searchText, webFetchText } from "../../dist/server.js";
 import fakeParallel, { CANARY, resetFauxParallel } from "./faux-parallel.mjs";
 import { network } from "./fake-network.mjs";
 

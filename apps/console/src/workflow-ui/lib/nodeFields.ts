@@ -32,7 +32,23 @@ export type FieldInput =
   | { kind: "json"; takes?: "object" | "array" };
 /** One field of the form: its name in the node's JSON, whether the node's kind needs it, its input, and what the schema
  *  says it is for. */
-export type NodeField = { name: string; required: boolean; input: FieldInput; description?: string };
+/** A field the form draws: its name in the document, the words it is labelled with, whether its kind requires it, its
+ *  input and what the schema says it is for. */
+export type NodeField = { name: string; label: string; required: boolean; input: FieldInput; description?: string };
+
+// The few field names whose words, split as they are, read badly: a unit, an initialism, a shortened word.
+const FIELD_LABELS: Readonly<Record<string, string>> = {
+  timeoutMs: "Timeout (ms)", deadline_s: "Deadline (s)", budget_usd: "Budget (USD)", sopSection: "SOP section",
+  maxIters: "Max iterations", expect_iters: "Expected iterations",
+};
+/** The words a field is labelled with: its name split at each capital and underscore, the first word capitalised
+ *  (`failedAs`: "Failed as"), or the name as it is where it splits into no words. The label shows them uppercase in CSS
+ *  alone, so what a screen reader names the field is these words. */
+export function fieldLabel(name: string): string {
+  if (Object.hasOwn(FIELD_LABELS, name)) return FIELD_LABELS[name]!;
+  const words = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/[\s_]+/).filter(Boolean).map((word) => word.toLowerCase());
+  return words.length ? [words[0]!.charAt(0).toUpperCase() + words[0]!.slice(1), ...words.slice(1)].join(" ") : name;
+}
 
 // The schema says a field is a string; it cannot say the string is prose or code that runs to several lines.
 const LONG_TEXT: ReadonlySet<string> = new Set(["instructions", "code", "command", "summary", "describe"]);
@@ -96,7 +112,7 @@ export function nodeFields(node: WorkflowNodeJson, schema: WorkflowJsonSchema = 
     const own = variant?.properties?.[name];
     const field = own ? resolved(schema, own) : undefined;
     const description = field?.description?.replace(/`/g, "").replace(/\s+/g, " ").trim();
-    return { name, required: required.includes(name), input: field ? inputOf(schema, name, field) : { kind: "json" }, ...(description ? { description } : {}) };
+    return { name, label: fieldLabel(name), required: required.includes(name), input: field ? inputOf(schema, name, field) : { kind: "json" }, ...(description ? { description } : {}) };
   });
 }
 
@@ -123,23 +139,23 @@ export function draftOf(input: FieldInput, value: unknown): string {
 }
 
 /** What a field's typed text writes: the value (undefined for an empty field, which removes it), or why the text is not
- *  one the schema takes. */
-export function readDraft(name: string, input: FieldInput, text: string): { ok: true; value: unknown } | { ok: false; message: string } {
+ *  one the schema takes, said of the field by `label`, the words it is labelled with. */
+export function readDraft(label: string, input: FieldInput, text: string): { ok: true; value: unknown } | { ok: false; message: string } {
   if (text.trim() === "" && input.kind !== "text") return { ok: true, value: undefined };
   switch (input.kind) {
     case "number": {
       const value = Number(text);
-      if (!Number.isFinite(value)) return { ok: false, message: `${name} takes a number.` };
-      if (input.integer && !Number.isInteger(value)) return { ok: false, message: `${name} takes a whole number.` };
-      if (input.min !== undefined && value < input.min) return { ok: false, message: `${name} takes a number of at least ${input.min}.` };
-      if (input.above !== undefined && value <= input.above) return { ok: false, message: `${name} takes a number above ${input.above}.` };
+      if (!Number.isFinite(value)) return { ok: false, message: `${label} takes a number.` };
+      if (input.integer && !Number.isInteger(value)) return { ok: false, message: `${label} takes a whole number.` };
+      if (input.min !== undefined && value < input.min) return { ok: false, message: `${label} takes a number of at least ${input.min}.` };
+      if (input.above !== undefined && value <= input.above) return { ok: false, message: `${label} takes a number above ${input.above}.` };
       return { ok: true, value };
     }
     case "json": {
       let value: unknown;
       try { value = JSON.parse(text); } catch (error) { return { ok: false, message: `Not JSON: ${error instanceof Error ? error.message : String(error)}` }; }
-      if (input.takes === "object" && !isObject(value)) return { ok: false, message: `${name} takes a JSON object.` };
-      if (input.takes === "array" && !Array.isArray(value)) return { ok: false, message: `${name} takes a JSON array.` };
+      if (input.takes === "object" && !isObject(value)) return { ok: false, message: `${label} takes a JSON object.` };
+      if (input.takes === "array" && !Array.isArray(value)) return { ok: false, message: `${label} takes a JSON array.` };
       return { ok: true, value };
     }
     default: return { ok: true, value: text === "" ? undefined : text };

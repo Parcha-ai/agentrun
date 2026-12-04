@@ -10,6 +10,7 @@ import { getSealedKey, putSealedKey, removeSealedKey } from "../server-keys.js";
 import type { SealedKeys } from "../store/index.js";
 import { isObject, unknownFields } from "../validate.js";
 import { ADDRESS_MAX, CALENDAR_ROW, NO_CALENDAR } from "./names.js";
+import { BODY_FIELDS } from "../body-fields.js";
 
 export type CalendarStore = { sealedKeys: Pick<SealedKeys, "get" | "put" | "remove">; flush?(): Promise<void> };
 /** The calendar as the server keeps it: its address (https, or http to a loopback fake), and its own name
@@ -141,7 +142,7 @@ export async function removeCalendar(store: CalendarStore): Promise<void> {
 /** A PUT's or a test's body, `{url}`, read: its address, or 422 in words. */
 export function bodyAddress(body: unknown): string {
   if (!isObject(body)) throw invalid([{ field: "", reason: "wrong_type", message: "The body is {url}: the calendar's iCal address." }]);
-  const unknown = unknownFields(body, ["url"]);
+  const unknown = unknownFields(body, BODY_FIELDS.saveCalendar);
   if (unknown.length) throw invalid(unknown);
   return addressOf(body.url);
 }
