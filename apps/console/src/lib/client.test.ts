@@ -278,6 +278,23 @@ describe("review fixes", () => {
     expect(onSignedOut).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses a file ref with a . or .. segment, which the URL would climb out of the run's files with", async () => {
+    // Encoded or not, a URL drops "." and climbs "..": /v2/runs/r1/files/../../r2/files/x is r2's file, read under the
+    // reader's own credentials. A tool's output names its pages, so a ref is not the server's own word.
+    const { fn, calls } = fakeFetch(() => new Response(new Uint8Array([1]), { status: 200, headers: { "content-type": "image/png" } }));
+    const client = createClient({ fetch: fn });
+    for (const ref of ["../../r2/files/x.png", "pages/../../../r2/files/x.png", "./x.png", "pages/.", "..", "pages/./1.png"]) {
+      await expect(client.readFileBlob("r1", ref), ref).rejects.toThrow(`Not a run file's path: ${ref}`);
+      await expect(client.readFile("r1", ref), ref).rejects.toThrow(`Not a run file's path: ${ref}`);
+      expect(() => client.fileUrl("r1", ref), ref).toThrow(`Not a run file's path: ${ref}`);
+    }
+    expect(calls).toEqual([]);
+    // A name that only starts or ends with dots is a name.
+    await client.readFileBlob("r1", "pages/..1/.x/a..png");
+    expect(calls.map((c) => c.url)).toEqual(["/v2/runs/r1/files/pages/..1/.x/a..png"]);
+    expect(client.fileUrl("r1", ".hidden/1.png")).toBe("/v2/runs/r1/files/.hidden/1.png");
+  });
+
   it("keeps following a settled run while the server says it has more rows", async () => {
     const first = running.body as unknown as TimelinePage;
     const pages = [{ ...first, final: true, has_more: true }, { ...first, reset: false, rows: [], final: true, has_more: false, next_after: first.next_after + 1 }];
