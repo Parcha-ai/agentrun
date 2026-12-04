@@ -984,13 +984,15 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   Where your vendor builds an image itself from a Dockerfile, give `build(req, ctx)` in `snapshot`'s place
   (`BakeBuild`, Daytona's way): `FROM` the spec's image pinned to its digest, the daemon's bytes and an entrypoint
   script copied in, each held to its sha256 as the build copies it, root's and mode 755. There is no seed machine. The
-  build's name holds the entrypoint's sha256 with the daemon's, so a changed script is a new image. A create of it
-  sends `MachineRequest.env` (`AGENTRUN_DAEMON_SHA256`, `AGENTRUN_INIT_ARGS`, and `AGENTRUN_WORKSPACE` for a synced
-  folder: nothing secret), and the entrypoint (`bakedStart`, `src/hosted/scripts.ts`) holds the daemon to that sha256,
-  closes the session buses and starts init as the machine boots. The adapter then runs no command before the
-  daemon's bridge. An entrypoint that started nothing says why in init's log, and the create is refused in those
-  words at once: the image is forgotten when its daemon read another sha256, and kept when only a bus would not
-  close. A host whose names are unique (`HostFacts.uniqueNames`: a create of a name it holds is refused `exists`)
+  build's name holds the entrypoint's sha256 with the daemon's, so a changed script is a new image. The entrypoint
+  (`bakedStart`, `src/hosted/scripts.ts`) only idles, and a create of the image starts as one of a snapshot does: one
+  `ready` command holds the daemon to the create's sha256, passed as its argument, then starts init. So a create
+  sends nothing of its own to the machine, and a vendor's pool of machines booted ahead of it can serve it. Your
+  host may keep such a pool on a bake's image in `build` and `find`, and delete it in `forget` before the image
+  (Daytona's warm pool, `src/daytona-bake.ts`): only ever on the image of the name it was given, never another.
+  Where your vendor runs a whole command in one call, give `run(id, argv, ctx)` beside `exec`: the adapter runs every
+  command with no input through it, as root, and your host never retries it, since a command may start init. A
+  vendor that gives one output gives it as `stdout`. A host whose names are unique (`HostFacts.uniqueNames`: a create of a name it holds is refused `exists`)
   lists nothing before its create, and its convergence reads run beside the start; a `create` that answers its
   `Machine` saves the read of it.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has

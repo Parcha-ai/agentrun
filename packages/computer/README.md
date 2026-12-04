@@ -521,7 +521,7 @@ in the kernel's tool registry, keyed by these groups.
   | id | label | kinds | keys (required unless marked) | mounts | metered |
   | --- | --- | --- | --- | --- | --- |
   | docker | Docker | sandbox, desktop | none | bind | no |
-  | daytona | Daytona | sandbox | `DAYTONA_API_KEY`; `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_ARCHIL_EGRESS`, `DAYTONA_ATTACH_EGRESS`, `DAYTONA_PUBLIC_EGRESS`, `DAYTONA_LISTED_MS` (optional) | none (`unmounted`: archil); archil with `DAYTONA_ARCHIL_EGRESS` (`mountsWith`) | yes |
+  | daytona | Daytona | sandbox | `DAYTONA_API_KEY`; `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_ARCHIL_EGRESS`, `DAYTONA_ATTACH_EGRESS`, `DAYTONA_PUBLIC_EGRESS`, `DAYTONA_LISTED_MS`, `DAYTONA_WARM_POOL` (optional) | none (`unmounted`: archil); archil with `DAYTONA_ARCHIL_EGRESS` (`mountsWith`) | yes |
   | modal | Modal | sandbox | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | archil | yes |
   | e2b | E2B | sandbox, desktop | `E2B_API_KEY`; `AGENTRUN_E2B_DOMAIN`, `AGENTRUN_E2B_API_URL`, `AGENTRUN_E2B_TEMPLATE` (optional) | archil | yes |
   | orgo | Orgo | desktop (Linux; Windows and macOS with `os`) | `ORGO_API_KEY` | none | yes |
@@ -1598,29 +1598,60 @@ lines (`src/daytona-bake.ts`):
   registered from a digest, or `default` is not built from, and its creates install as before.
 - `COPY` the daemon and `baked-start` into `/opt/agentrun`.
 - `RUN sha256sum -c` of both against the sha256 the provider computed, then make them root's, mode 755.
-- `ENTRYPOINT ["sh", "/opt/agentrun/baked-start"]`.
+- `ENTRYPOINT ["sh", "/opt/agentrun/baked-start"]`. It only idles (`exec sleep 2147483647`): nothing starts as the
+  sandbox boots, so a warm pool's sandbox, booted before any create, is the same as one booted for it.
 
 The build context goes to Daytona's object storage with the keys `GET /object-storage/push-access` hands out, in one
 SigV4-signed PUT (`src/hosted/s3-put.ts`); those keys sign that put alone and reach no log, note or error. The key
 needs `write:snapshots`, plus `delete:snapshots` for the sweep. Without them the build is refused, said once on
-`onNote`, and creates install as before. A create of the built image sends the daemon's sha256 and init's flags as the
-sandbox's env, and `baked-start` checks the daemon against that sha256 and starts init as the sandbox boots. The
-provider runs no command before the daemon's bridge, and the bridge writes `hello` and the daemon's four reads before
-its log stream opens. The stream reads the command's log file from its start: `session/execute.go:51` creates the file
-before the command runs, `session/log.go:43` opens it on each upgrade, and `internal/util/log_reader.go:15-26` reads
-from offset 0 (daytonaio/daytona@b5a5d9e7). A name Daytona holds is refused 409, so a create lists nothing first. The
-convergence reads run beside the start, and the POST's answer stands for the read of the sandbox.
+`onNote`, and creates install as before.
 
-A built image is never in Daytona's default pool. A pooled sandbox has booted with no env, so it could not start the
-daemon anyway. Measured in the test org on 12-03, N=20 interleaved from agentrun-box-91bc4d1eed97 (the vendor's create,
-then everything after it, p50/p90/max ms):
+A create on connect exec sends no env (a warm pool serves only such a create). A create of the built image runs one
+command, `ready`, as root: it makes the root-only paths root's, reads the daemon back and holds it to the sha256 the
+provider passes as the command's argument, closes the session buses in `/tmp` and starts init with the run's flags. A
+daemon that reads another sha256 starts nothing (exit 7): the create is refused, the sandbox deleted and the image
+forgotten, and the next create installs the daemon. Every command with no input runs in one `POST
+/toolbox/{id}/process/execute` (`MachineHost.run`), `ready` and the install of a create that is not baked alike: one
+request where a session command is four. The toolbox pipes the command into its shell's stdin, runs it in a process
+group of its own, kills that group after `timeout` seconds (a 408), and answers the exit code and the output, stdout
+and stderr in one (`apps/daemon/pkg/toolbox/process/execute.go:55-99`, daytonaio/daytona@b5a5d9e7). So the line ends
+`</dev/null`, its `timeout` is the provider's `execMs` in whole seconds, and it is never sent twice: a second `ready`
+is a second start. Init is started under `setsid` with its output in its log, so it is out of the killed group and
+holds no pipe the toolbox waits on.
+
+The bridge then writes `hello` and the daemon's four reads before its log stream opens. The stream reads the command's
+log file from its start: `session/execute.go:51` creates the file before the command runs, `session/log.go:43` opens it
+on each upgrade, and `internal/util/log_reader.go:15-26` reads from offset 0 (daytonaio/daytona@b5a5d9e7). A name
+Daytona holds is refused 409, so a create lists nothing first. The convergence reads run beside the start, and the
+POST's answer stands for the read of the sandbox.
+
+`warmPool` (serve's `DAYTONA_WARM_POOL`; a whole number, default 0) keeps that many sandboxes of the current bake's
+snapshot started in `DAYTONA_TARGET`, which it needs. Daytona hands a pooled sandbox to a create of that snapshot that
+names the pool's target and sends no env. Measured on our account on 12-03, with a settled pool and the provider's own
+create body (name, labels, `public`, `ttlMinutes`, `autoStopInterval`, `autoDeleteInterval`): 4/4 served with
+`networkBlockAll` true and 4/4 with it false, the POST 62-118 ms. A create with env, or with no target, was never
+served. Creates closer together than the pool refills are not served: about 1 s apart, 3 of 12 were. The provider
+makes the pool (`POST /warm-pools {snapshot, pool, target}`) once the bake reads active, in the build or the first
+find of the process, and sets its size (`PATCH /warm-pools/{id} {pool}`) where it differs. In the sweep it deletes
+the pools on the old bake's snapshot by id (`DELETE /warm-pools/{id}`), then the snapshot; pools it cannot list keep
+the snapshot for the next sweep. It only ever touches a pool whose `snapshot` is its own bake's name or id, whole:
+never a pool on another snapshot, whoever made it. A pool it cannot make is said on `onNote`, and creates start cold.
+At 0 it makes no pool call at all, so a pool left from an earlier value is the operator's to delete. Each pooled
+sandbox is billed as a running one. api.json names no permission of its own for `/warm-pools`.
+
+Measured in the test org on 12-04, N=20 a row, interleaved, from agentrun-box-91bc4d1eed97 (the vendor's create, then
+everything after it, p50/p90/max ms):
 
 | | create | after create | whole start |
 | --- | --- | --- | --- |
-| install per create (main) | 59/78/111, from the pool | 2059/2823/5332 | 2125/2868/5390 |
-| built image | 884/2886/9124 | 317/544/1398 | 1215/3196/9668 |
+| install per create (main) | 64/90/116 | 2245/2914/4799 | 2297/2986/4891 |
+| built image, no pool | 967/2138/9704 | 457/1157/1172 | 1870/2595/10194 |
+| built image, a warm pool of 2 (19 of 20 served) | 54/82/1145 | 399/1079/1336 | 487/1218/1462 |
 
-The first create after the build was the 9.1 s one.
+With a pool, `ready` took 73-411 ms after the create and the bridge's `hello` 106-680 ms. Those two make the spread,
+and the spread is two clusters: 12 starts in 232-518 ms and 8 in 1042-1336 ms. A second run (N=10, runner recorded)
+shows it follows the runner: one runner gave 263-322 ms, another 300-417 ms, and one gave 1071 ms. Same proxy, same
+target; every toolbox call on the slow runner was slower.
 
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
