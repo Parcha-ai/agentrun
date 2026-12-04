@@ -1,7 +1,7 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the agentrun MCP server a pane's Codex session is given
 // (codex-attach.ts sessionConfig `[mcp_servers.agentrun]`), so the agent publishes its work without ever holding a GitHub
 // token, and reaches the web from the server. Its tools:
-//   - web_search {objective?, queries?, n?}: the run's own web_search (web-search.ts searchFor, the search providers the
+//   - web_search {objective, queries?, query?, n?}: the run's own web_search (web-search.ts searchFor, the search providers the
 //     server's plane picks, on the claim's keys); Codex's own search never runs in a pane (a code-mode model's goes to a
 //     provider endpoint the run's model proxy does not serve), so this is the pane's one search;
 //   - web_fetch {url, offset?, max_chars?, objective?}: one public page read by the server, the run's own web_fetch
