@@ -12,12 +12,12 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AGY_PIN, AGY_RATER_MODEL, AGY_SIDE_MODEL, geminiPolicy, pinnedRelease, verifyPinnedBinary } from "@parcha/agentrun-harness-acp";
+import { AGY_PIN, AGY_RATER_MODEL, AGY_SIDE_MODEL, agyToolName, geminiPolicy, pinnedRelease, verifyPinnedBinary } from "@parcha/agentrun-harness-acp";
 import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startAgyAttach, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
+const { startAgyAttach, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_SETTINGS_DIR } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
@@ -129,6 +129,22 @@ async function fakeGemini(t) {
   t.after(() => new Promise((resolve) => server.close(resolve)));
   return { url: `http://127.0.0.1:${server.address().port}`, requests };
 }
+
+test("an agent's own MCP servers reach agy: each in its config and agent file on the pane's token, its granted tools offered by the policy; none, none", () => {
+  const files = { name: SANDBOX_MCP, url: "http://127.0.0.1:4200/mcp", token: "files-token", tools: ["read", "bash"] };
+  const mcp = { name: "agentrun", url: "http://127.0.0.1:4100/mcp", token: "pane-token", tools: ["web_search"], timeoutSec: 600, servers: [{ name: "calc", url: "http://127.0.0.1:4100/mcp/calc", tools: ["add"] }] };
+  const servers = agyServersOf(files, mcp);
+  assert.deepEqual(servers.map((server) => server.name), [SANDBOX_MCP, "agentrun", "calc"]);
+  assert.deepEqual(servers[2], { name: "calc", url: "http://127.0.0.1:4100/mcp/calc", token: "pane-token", tools: ["add"], timeoutSec: 600 });
+  assert.equal(servers[0].token, "files-token", "the file server on its own token");
+  assert.deepEqual(JSON.parse(agyMcpConfig(servers)).mcpServers.calc, { serverUrl: "http://127.0.0.1:4100/mcp/calc", headers: { Authorization: "Bearer pane-token" } });
+  assert.match(agyAgentFile(servers, "x"), /name: "calc"[\s\S]*"add":\n {8}eager: true/);
+  assert.deepEqual(agyPolicyServers(SANDBOX_MCP, files.tools, mcp), { [SANDBOX_MCP]: ["read", "bash"], agentrun: ["web_search"], calc: ["add"] });
+  assert.deepEqual(agyPolicyServers(SANDBOX_MCP, files.tools, { ...mcp, servers: [] }), { [SANDBOX_MCP]: ["read", "bash"], agentrun: ["web_search"] }, "no server, no tool");
+  const policy = geminiPolicy({ model: "gemini-4-neon", tools: [], servers: agyPolicyServers(SANDBOX_MCP, files.tools, mcp) });
+  const offered = policy.apply({ contents: [], tools: [{ functionDeclarations: ["mcp_calc_add", "mcp_calc_other", agyToolName("read", SANDBOX_MCP)].map((name) => ({ name })) }] }, { method: "POST", path: "/v1beta/models/gemini-4-neon:streamGenerateContent" });
+  assert.deepEqual(offered.tools[0].functionDeclarations.map((d) => d.name), ["mcp_calc_add", agyToolName("read", SANDBOX_MCP)], "the granted tool is offered, an ungranted one of the same server is not");
+});
 
 test("-c finds the run's last conversation when the run wakes on a runner whose data is elsewhere: by the run's folder, never another run's", async (t) => {
   const home = scratch(t, "agy-last");

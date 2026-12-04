@@ -716,10 +716,13 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
   const { MODEL_PROVIDER } = await import("../dist/model.js");
   const [model] = agyModels();
   assert.ok(model, "the ACP package lists agy's models");
+  // The agent has an MCP server of its own (calc): the pane serves it, and agy connects it beside the session's.
+  const { revised } = await agentMcp(t);
   const { server, logged, entries, dir } = await paneRun(t, {
     idleMs: 1_500,
+    revised,
     launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
-    hosted: { paneAgy: { binary: FAKE_AGY } },
+    hosted: { paneAgy: { binary: FAKE_AGY }, mcpLoopback: true },
   });
   const said = () => logged.join("\n");
   const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
@@ -735,7 +738,7 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
 
   const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
   const [, id, servers] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP (\S+)/);
-  assert.equal(servers, ["agentrun", SANDBOX_MCP].sort().join(","), "agy's own MCP config names the session's servers, which it connects at its start");
+  assert.equal(servers, ["agentrun", SANDBOX_MCP, "calc"].sort().join(","), "agy's own MCP config names the session's servers and the agent's own, which it connects at its start");
   const kept = async () => JSON.stringify(await states());
   await until(async () => (await kept()).includes(`conversations/${id}.db`) && (await kept()).includes(`brain/${id}/plan.md`), `its conversation's state kept: ${said()}`);
   assert.ok(!(await kept()).includes(".db-shm"), "a database's shared memory is never kept");

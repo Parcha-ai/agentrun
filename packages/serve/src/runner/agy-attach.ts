@@ -8,10 +8,11 @@
 // Three places, as every pane: the loop (agy) here; every command and file in the agent's sandbox, never here; the web
 // and the run's MCP tools on the server. agy runs a custom agent of the session's own (`pane`, in its working directory's
 // .agents/agents/pane.md) with agy's default prompt sections and built-in tools excluded (`excludeDefaultComponents`):
-// it offers the model none of its own tools that read or run anything here. Its tools are two MCP servers', each tool
-// declared to the model up front (`tools.<name>.eager`, as `mcp_<server>_<tool>`): the session's own `sandbox` server
-// (pane-mcp.ts: pi's read, write and edit, and bash, each run in the sandbox through the session's tool bridge) and the
-// pane's `agentrun` server (the server's web_search and web_fetch, push_branch, open_pull_request). Each server is named
+// it offers the model none of its own tools that read or run anything here. Its tools are MCP servers', each tool
+// declared to the model up front (`tools.<name>.eager`, as `mcp_<server>_<tool>`): the session's own file server
+// (pty-pane.ts SANDBOX_MCP; pane-mcp.ts: pi's read, write and edit, and bash, each run in the sandbox through the session's
+// tool bridge), the pane's `agentrun` server (the server's web_search and web_fetch, push_branch, open_pull_request), and
+// each of the agent's own MCP servers the pane serves (its granted tools, behind the pane's token). Each server is named
 // twice: in agy's own MCP config in its home (.gemini/config/mcp_config.json), which agy connects at its start, and in
 // the agent file, whose entry of the same name declares its tools eager. agy's terminal UI connects an agent file's own
 // servers only when the first message is sent, and that turn's tools are fixed before they answer: the first turn of
@@ -69,8 +70,9 @@ export type AgyAttachOptions = PtyPaneCommon & {
   readonly effort?: string;
   /** What the model is told (the agent's repository, as found or made). */
   readonly instructions?: string;
-  /** The pane's MCP server (pane-mcp.ts). */
-  readonly mcp?: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number };
+  /** The pane's MCP server (pane-mcp.ts), and the agent's own MCP servers it serves behind the same token, each under its
+   *  name (PaneMcp.servers): the tools the agent was granted. */
+  readonly mcp?: AgyMcp;
   readonly path?: string;
   /** The pinned agy binary (the driver's prepare: harness-agy.ts, checked). */
   readonly binary: string;
@@ -111,6 +113,27 @@ const scalar = (text: string) => JSON.stringify(text);
 
 /** An MCP server as the agent file names it: its URL, its bearer token, its tools declared up front, its time limit. */
 export type AgyServer = { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number };
+
+/** The pane's MCP server as agy is given it, with the agent's own servers it serves (pane-drivers.ts claudeMcpOf). */
+export type AgyMcp = { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[]; readonly timeoutSec?: number; readonly servers?: readonly { readonly name: string; readonly url: string; readonly tools: readonly string[] }[] };
+
+/** Every MCP server agy connects, in its MCP config and its agent file: the session's file server on its own token, the
+ *  pane's server, and each of the agent's own servers on the pane's token (each served at its own URL), with its time
+ *  limit. */
+export function agyServersOf(files: { readonly name: string; readonly url: string; readonly token: string; readonly tools: readonly string[] }, mcp: AgyMcp | undefined): AgyServer[] {
+  const limit = mcp?.timeoutSec ? { timeoutSec: mcp.timeoutSec } : {};
+  return [
+    { name: files.name, url: files.url, token: files.token, tools: files.tools },
+    ...(mcp ? [{ name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, ...limit }] : []),
+    ...(mcp?.servers ?? []).map((server) => ({ name: server.name, url: server.url, token: mcp!.token, tools: server.tools, ...limit })),
+  ];
+}
+
+/** The tools agy's Gemini policy lets the model be offered, by server: the session's file server's, the pane's and each
+ *  of the agent's own servers' (its granted tools). */
+export function agyPolicyServers(filesName: string, filesTools: readonly string[], mcp: AgyMcp | undefined): Record<string, readonly string[]> {
+  return { [filesName]: filesTools, ...(mcp ? { [mcp.name]: mcp.tools } : {}), ...Object.fromEntries((mcp?.servers ?? []).map((server) => [server.name, server.tools])) };
+}
 
 /** The custom agent's file: agy's defaults excluded, the servers of agy's own MCP config inherited (agyMcpConfig: these
  *  same servers, connected at agy's start), each of their tools eager, and `body` its whole prompt. */
@@ -207,7 +230,7 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
       acp.geminiPolicy({
         model: opts.route.model,
         tools: [],
-        servers: { [SANDBOX_MCP]: sandboxTools, ...(opts.mcp ? { [opts.mcp.name]: opts.mcp.tools } : {}) },
+        servers: agyPolicyServers(SANDBOX_MCP, sandboxTools, opts.mcp),
         // Its side models, sent on the session's model and booked: its tool rater takes its first look at each tool call on
         // AGY_SIDE_MODEL (its title model too) and escalates to AGY_RATER_MODEL. Refused, every tool call waits on the
         // rater and the turn stalls.
@@ -218,13 +241,10 @@ export async function startAgyAttach(opts: AgyAttachOptions): Promise<AgyAttach>
       await agyHomeFiles(opts.home, opts.cwd);
       const told = [
         "You are a coding agent in a terminal, working on the agent's workspace with the person at the keyboard.",
-        `Your working directory, ${opts.cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${opts.cwd}). Use the ${sandbox.name} tools for files and commands; the ${opts.mcp?.name ?? "agentrun"} tools search and fetch the web, and push a branch or open a pull request.`,
+        `Your working directory, ${opts.cwd}, is the agent's workspace: every command you run and every file you read or write is in the agent's sandbox, where the same files are at ${BOX_CWD} (and at ${opts.cwd}). Use the ${sandbox.name} tools for files and commands; the ${opts.mcp?.name ?? "agentrun"} tools search and fetch the web, and push a branch or open a pull request.${opts.mcp?.servers?.length ? ` The agent's own tools are on ${opts.mcp.servers.map((server) => server.name).join(", ")}.` : ""}`,
         ...(opts.instructions ? [opts.instructions] : []),
       ].join("\n\n");
-      const servers: AgyServer[] = [
-        { name: sandbox.name, url: sandbox.url, token: sandbox.token, tools: sandbox.tools },
-        ...(opts.mcp ? [{ name: opts.mcp.name, url: opts.mcp.url, token: opts.mcp.token, tools: opts.mcp.tools, ...(opts.mcp.timeoutSec ? { timeoutSec: opts.mcp.timeoutSec } : {}) }] : []),
-      ];
+      const servers = agyServersOf(sandbox, opts.mcp);
       await mkdir(join(opts.cwd, ".agents", "agents"), { recursive: true, mode: 0o700 });
       await writeFile(agentFile, agyAgentFile(servers, told), { mode: 0o600 });
       await mkdir(join(opts.home, ".gemini", "config"), { recursive: true, mode: 0o700 });

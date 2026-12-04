@@ -347,7 +347,7 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
       route: model,
       binary: prepared,
       ...(host.paneAgy?.spawn ? { spawn: host.paneAgy.spawn as never } : {}),
-      ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec } } : {}),
+      ...(mcp ? { mcp: { name: mcp.name, url: mcp.url, token: mcp.token, tools: mcp.tools, timeoutSec: mcp.timeoutSec, servers: mcp.servers } } : {}),
     });
   },
 };
