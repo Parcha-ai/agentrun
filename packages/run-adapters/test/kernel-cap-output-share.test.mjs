@@ -119,3 +119,30 @@ test("with spend, the share is of what is left", async () => {
   const verdict = await judge(3, { spentUsd: 1.5 });
   assert.equal(verdict.outputTokensMax, (await judge(1.5)).outputTokensMax);
 });
+
+test("a share the cap sized below the request's own ask is the cap's cut, named with the least cap that sends it whole", async () => {
+  const cut = await judge(1.5);
+  assert.ok(cut.outputTokensMax < SHARE.most, JSON.stringify(cut));
+  assert.equal(cut.capCut?.capUsd, 1.5, JSON.stringify(cut));
+  // At that cap its share sends the same request whole, and a cent less does not: two requests' worst cases at 65,535.
+  const raised = await judge(cut.capCut.raiseToUsd);
+  assert.equal(raised.outputTokensMax, SHARE.most, `sent whole at ${cut.capCut.raiseToUsd}: ${JSON.stringify(raised)}`);
+  assert.equal(raised.capCut, undefined, JSON.stringify(raised));
+  assert.ok((await judge(cut.capCut.raiseToUsd - 0.01)).outputTokensMax < SHARE.most);
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - 2 * worst(SHARE.most)) < 0.01, `${cut.capCut.raiseToUsd} ~ ${2 * worst(SHARE.most)}`);
+});
+
+test("a request sent at the share's floor is the cap's cut too, after what the run spent", async () => {
+  const cut = await judge(2, { spentUsd: 1 });
+  assert.equal(cut.outputTokensMax, SHARE.least, JSON.stringify(cut));
+  assert.equal(cut.capCut?.capUsd, 2, JSON.stringify(cut));
+  assert.ok(Math.abs(cut.capCut.raiseToUsd - (1 + 2 * worst(SHARE.most))) < 0.01, JSON.stringify(cut));
+  assert.equal((await judge(cut.capCut.raiseToUsd, { spentUsd: 1 })).outputTokensMax, SHARE.most);
+});
+
+test("a share at its ceiling, or one its model key sized, names no cut of the cap's", async () => {
+  assert.equal((await judge(10)).capCut, undefined, "room: sent whole");
+  const keyed = await judge(3, {}, { modelKeyUsd: () => 1.5 });
+  assert.ok(keyed.outputTokensMax < SHARE.most, JSON.stringify(keyed));
+  assert.equal(keyed.capCut, undefined, `the key sized it, and a higher cap would not: ${JSON.stringify(keyed)}`);
+});
