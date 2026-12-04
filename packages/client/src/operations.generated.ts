@@ -130,6 +130,7 @@ export type DefinitionInput = {
   output_schema?: JsonObject;
   workflow?: JsonObject;
   max_cost_usd?: number;
+  repo?: string | null;
   cli_learning?: {
     runtime: "codex" | "claude-code";
     connection_id: string;
@@ -718,6 +719,7 @@ export type Run = {
   error: RunError | null;
   cost: Cost;
   poll_after_ms: number;
+  existing?: true;
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -1038,6 +1040,7 @@ export type RunCreateInline = {
     ask?: boolean;
     reason?: string;
   }>;
+  pane?: "codex";
 };
 
 export type ExternalRef = {
@@ -1144,6 +1147,7 @@ export type RunCreate = {
     ask?: boolean;
     reason?: string;
   }>;
+  pane?: "codex";
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;

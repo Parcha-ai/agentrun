@@ -1623,6 +1623,7 @@ class Definition(_DefinitionRequired, total=False):
     output_schema: JsonObject
     workflow: JsonObject
     max_cost_usd: float
+    repo: str | None
     cli_learning: DefinitionCliLearning
     sdk: DefinitionSdk | DefinitionSdk2
     native: DefinitionNative
@@ -2147,6 +2148,7 @@ class DefinitionInput(_DefinitionInputRequired, total=False):
     output_schema: JsonObject
     workflow: JsonObject
     max_cost_usd: float
+    repo: str | None
     cli_learning: DefinitionInputCliLearning
     sdk: DefinitionInputSdk | DefinitionInputSdk2
     native: DefinitionInputNative
@@ -6155,6 +6157,7 @@ class _RunRequired(TypedDict):
 
 class Run(_RunRequired, total=False):
     effort: Effort
+    existing: Literal[True]
     sdk: RunSdk | RunSdk2
     cli_learning: RunCliLearning
     native: RunNative
@@ -8190,6 +8193,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
+    pane: Literal["codex"]
 
 
 class ExternalRef(TypedDict):
@@ -8764,6 +8768,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
+    pane: Literal["codex"]
     trigger_firing: RunCreateTriggerFiring
 
 

@@ -7,20 +7,39 @@
 // agent's own triggers do not; naming one the agent is not bound to is refused in words. A start that names none takes the
 // agent's repository when it is bound to exactly one. A trigger rule with no such condition takes every repository the App
 // is installed on: the agent is then bound to all of them (`open`), a start may name any, and none is taken by default.
-import { isObject } from "./validate.js";
+// An agent may also name its own repository (its definition's `repo`, a plain binding with no trigger): it joins the ones
+// its triggers name.
+//
+// A leaf module: validate.ts reads REPO_NAME and agentRepoIssue from here, so this imports nothing of serve's.
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** `owner/name`, as github.ts githubTargetOf reads a repository. */
 export const REPO_NAME = /^[^/\s]+\/[^/\s]+$/;
+
+/** A GitHub owner (a user or an organization: letters, digits and single dashes inside, at most 39) and a repository's
+ *  name (letters, digits, ".", "_" and "-", at most 100, never "." or ".."), as GitHub spells them. */
+const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const GITHUB_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+
+/** Why `value` is no repository an agent's definition may name as its own (`repo`), or undefined when it is one:
+ *  `owner/name` (REPO_NAME), each part as GitHub spells one, since the server's clone and push build its URL from it. */
+export function agentRepoIssue(value: unknown): string | undefined {
+  if (typeof value !== "string" || !REPO_NAME.test(value)) return "is a GitHub repository as owner/name";
+  const [owner = "", name = ""] = value.split("/");
+  if (!GITHUB_OWNER.test(owner) || !GITHUB_NAME.test(name) || name === "." || name === "..") return "is a GitHub repository as owner/name, each part as GitHub spells one (letters, digits and dashes for the owner; letters, digits, \".\", \"_\" and \"-\" for the name)";
+  return undefined;
+}
 
 /** What an agent's GitHub triggers bind it to: the repositories they name, and whether one takes events from any. */
 export type RepoBinding = { readonly repos: readonly string[]; readonly open: boolean };
 
 const FULL_NAME = "/repository/full_name";
 
-/** `agentId`'s binding, from the triggers (their source and target as stored): none (no repos, not open) for an agent no
- *  GitHub trigger starts. */
-export function bindingOf(triggers: readonly { readonly source: unknown; readonly target: unknown }[], agentId: string): RepoBinding {
-  const repos: string[] = [];
+/** `agentId`'s binding, from the triggers (their source and target as stored) and its own repository (`own`, its
+ *  definition's `repo`): none (no repos, not open) for an agent no GitHub trigger starts and that names none. */
+export function bindingOf(triggers: readonly { readonly source: unknown; readonly target: unknown }[], agentId: string, own?: string): RepoBinding {
+  const repos: string[] = own !== undefined && REPO_NAME.test(own) ? [own] : [];
   let open = false;
   for (const { source, target } of triggers) {
     if (!isObject(target) || target.kind !== "start_run" || target.agent_id !== agentId) continue;
