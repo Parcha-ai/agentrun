@@ -731,3 +731,40 @@ test("ready-stdio, run by sh: ready && the bridge; every word of ready on stderr
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("ready-stdio, run by sh: the bridge waits for init's socket (stdio dials once, and init has only just started)", async () => {
+	const { root, daemon, sh } = shellRoot("computer-ready-wait-");
+	const pidFile = join(root, "init.pid");
+	try {
+		const listen = join(root, "listen");
+		mkdirSync(listen);
+		const socket = join(listen, "computerd.sock");
+		// init's stand-in: listens on the socket 300 ms after it starts, as a daemon that takes a moment to come up.
+		const init = join(root, "init.mjs");
+		writeFileSync(init, `import { writeFileSync } from "node:fs"; import { createServer } from "node:net"; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => createServer().listen(${JSON.stringify(socket)}), 300); setTimeout(() => process.exit(0), 10000);\n`);
+		// The bridge's stand-in says whether the socket was there as it started.
+		const bridge = join(root, "bridge");
+		writeFileSync(bridge, `#!/bin/sh\nif [ -S '${socket}' ]; then echo "frame $1"; else echo "no socket"; fi\n`);
+		chmodSync(bridge, 0o755);
+		const words = [...hostedCommands({ sha256: SHA256, sockets: [`${root}/dbus-*`] }).readyStdio];
+		words[4] = bridge;
+		words[5] = listen;
+		const at = 7 + Number(words[6]);
+		words[at] = join(root, "work");
+		words[at + 1] = join(root, "run", "agentrun");
+		words[at + 2] = daemon;
+		const buses = at + 7;
+		const ran = sh([...words.slice(0, buses + 2), join(root, "init.log"), process.execPath, init]);
+		assert.equal(ran.code, 0, ran.out);
+		assert.equal(ran.stdout, "frame stdio\n", "the bridge started once init's socket was there");
+	} finally {
+		if (existsSync(pidFile)) {
+			try {
+				process.kill(Number(readFileSync(pidFile, "utf8")));
+			} catch {
+				// It ended on its own.
+			}
+		}
+		rmSync(root, { recursive: true, force: true });
+	}
+});
