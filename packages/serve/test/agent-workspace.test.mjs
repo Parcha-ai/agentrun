@@ -88,7 +88,7 @@ test("an agent's definition names its repository: kept by an edit that leaves it
   }
 });
 
-test("a pane on an inline agent's run (POST /runs) is refused, 422 on its pane field, and starts nothing: an inline start takes no one-live-pane hold, so its panes would share the agent's checkout", { timeout: 120_000 }, async (t) => {
+test("a pane on an inline agent's run (POST /runs), Codex's or pi's, is refused, 422 on its pane field, and starts nothing: an inline start takes no one-live-pane hold, so its panes would share the agent's checkout", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
   const server = await serve(t, { runner: false });
   const inline = (pane) => server.api("POST", "/runs", {
@@ -97,9 +97,11 @@ test("a pane on an inline agent's run (POST /runs) is refused, 422 on its pane f
     input: { content: "" },
     ...(pane ? { pane } : {}),
   });
-  const refused = await inline("codex");
-  assert.equal(refused.status, 422, JSON.stringify(refused.body));
-  assert.ok(JSON.stringify(refused.body).includes("pane"), JSON.stringify(refused.body));
+  for (const cli of ["codex", "pi"]) {
+    const refused = await inline(cli);
+    assert.equal(refused.status, 422, `${cli}: ${JSON.stringify(refused.body)}`);
+    assert.ok(JSON.stringify(refused.body).includes("a pane starts on a saved agent"), `${cli}: ${JSON.stringify(refused.body)}`);
+  }
   assert.deepEqual((await server.api("GET", "/runs")).body.runs, [], "nothing started");
   const plain = await inline();
   assert.equal(plain.status, 202, `the same inline agent's run that is no pane starts: ${JSON.stringify(plain.body)}`);

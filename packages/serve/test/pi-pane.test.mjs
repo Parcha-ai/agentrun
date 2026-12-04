@@ -164,7 +164,7 @@ async function messagesGateway(t) {
 }
 
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
-async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {} } = {}) {
+async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code." } = {}) {
   const dir = scratch(t, "pi-pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -174,7 +174,7 @@ async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp,
   });
   // `revised(server)`: what the test's revision adds to the body, and its MCP pin (a save's), made on the server's store.
   const { body: more = {}, ...pinned } = revised ? await revised(server) : {};
-  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
+  await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions, computer: { kind: "sandbox", provider: "e2b" }, ...more }, ...pinned });
   // The run's resolved tool plane, as the server lays it at launch: its web tools on keyless Firecrawl (a fake of it here).
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
   const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "pi", plane };
@@ -398,6 +398,38 @@ test("a pi pane: claimed and handed over; a turn's bash runs in the sandbox on t
   assert.equal(runReadState(row, "agentic"), "stopped", "the stopped pane reads as ended");
   assert.equal(await paneAttach(server, SEAL_KEY, RUN, "pi", { waitMs: 0 }), undefined, "no attach wakes it");
   assert.ok(row.costUsd > parked.costUsd, "the woken claim's request booked on the same run");
+});
+
+test("a pi pane's system prompt carries the agent's own instructions, as a headless run's does; its sandbox found lost is let go, so the next tool call makes a new one, and a loss told again for the one let go drops nothing", { timeout: 180_000 }, async (t) => {
+  const { server, sandbox, logged, requests } = await piPaneRun(t, { instructions: "Answer as the pane-instructions fixture says." });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "pi"), `the session handed over: ${said()}`, 60_000);
+  const client = await rpcClient(t, handover);
+  const turn = async (n, command) => {
+    await client.send({ type: "prompt", message: `RUN:${command}` });
+    const ends = await until(() => {
+      const now = client.seen.filter((m) => m.type === "agent_end");
+      return now.length >= n ? now : undefined;
+    }, `turn ${n}'s end: ${said()}`);
+    return ends;
+  };
+  await turn(1, "echo first");
+  assert.match(JSON.stringify(requests[0]), /Answer as the pane-instructions fixture says\./, "the agent's instructions reach pi's system prompt");
+  assert.equal(sandbox.made.length, 1, "one sandbox made for the call");
+  assert.equal(typeof sandbox.lost[0], "function", "the pane's claim is told of a loss");
+  sandbox.lost[0]("the sandbox was lost");
+  await until(() => sandbox.released() === 1, `the lost sandbox let go: ${said()}`);
+  assert.match(said(), /the sandbox goes \(it was lost: the sandbox was lost\)/);
+  sandbox.lost[0]("the sandbox was lost");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(sandbox.released(), 1, "a loss told again for the one already let go drops nothing");
+  await turn(2, "echo second");
+  const end = client.seen.filter((m) => m.type === "tool_execution_end").at(-1);
+  assert.equal(end.isError, false, JSON.stringify(end));
+  assert.match(JSON.stringify(end.result), /second/);
+  assert.equal(sandbox.made.length, 2, "the next tool call made a new sandbox");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
 test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at its proxy, on the proxy's key, and are booked", { timeout: 120_000 }, async (t) => {

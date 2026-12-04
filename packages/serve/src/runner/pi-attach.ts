@@ -72,8 +72,9 @@ export const PI_PANE_EXTENSION = fileURLToPath(new URL("./pi-pane-extension.js",
 export type PiAttachOptions = {
   readonly runId: string;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool call needs one and the session has
-   *  none (the pane loop's makeBox, Codex's too). */
-  readonly makeBox: () => Promise<CodexBox>;
+   *  none (the pane loop's makeBox, Codex's too). `lost` is told, with serve's words, when its provider is found to have
+   *  lost it: the session lets it go then, so the next tool call makes a new one. */
+  readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** pi's agent folder (PI_CODING_AGENT_DIR): its session files under sessions/, kept by the caller. Its models.json and
    *  settings.json are written fresh here. Never removed here. */
   readonly agentDir: string;
@@ -267,7 +268,16 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
     // The session's sandbox, got when a tool call first needs one.
     // Let go on the session's one clock, as Codex's is: never while a tool call or a model turn runs.
     const clock = opts.clock ?? activityClock();
-    const box = sharedBox<CodexBox>(() => opts.makeBox(), opts.boxIdleMs ?? BOX_IDLE_MS, clock, log && ((line) => log(`pi-attach: ${line}`)));
+    // A sandbox its provider lost is let go (only while it is still the current one), so the next tool call makes a new
+    // one rather than every call answering the loss, as Codex's is.
+    const box = sharedBox<CodexBox>(async () => {
+      let self: (CodexBox & { release(): Promise<void> }) | undefined;
+      const made = await opts.makeBox((words) => {
+        if (self) void box.drop(`it was lost: ${words}`, self);
+      });
+      self = made;
+      return made;
+    }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, log && ((line) => log(`pi-attach: ${line}`)));
     stops.push(() => box.drop("the session stopped"));
     /** `work` on the sandbox's client, work on the session's clock while it runs. */
     const inBox = async <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => {

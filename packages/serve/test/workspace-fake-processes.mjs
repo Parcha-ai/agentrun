@@ -91,15 +91,19 @@ export function realProcesses(computer, root, { tmp } = {}) {
  *  `released` counts the releases. */
 export function sandboxForClaim({ tmp } = {}) {
   const made = [];
+  // What each claim was given to tell when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
+  const lost = [];
   let released = 0;
   return {
     made,
+    lost,
     released: () => released,
     forClaim: async (_launch, _store, deps) => {
       const spec = await deps.workspace.mountSpec();
       if (spec?.kind !== "bind") throw new Error(`the fake sandbox binds a folder of this machine (Mode 1), not ${JSON.stringify(spec)}`);
       const computer = realProcesses(fakeComputer(spec.path), spec.path, { tmp });
       made.push(computer);
+      lost.push(deps.onLost);
       return { computer: { kind: "sandbox", computer, check: { readBackOf } }, release: async () => void (released += 1) };
     },
   };
