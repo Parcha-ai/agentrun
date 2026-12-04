@@ -99,6 +99,39 @@ test("a read past what the runner may hold for all its runs waits for another ru
   await assert.rejects(one.hold(new Uint8Array(FRAME)), FrameTooLarge, "and holds nothing more");
 });
 
+test("reads asked at once take their room one at a time: two that fit only one after the other never both hold", async () => {
+  const runner = readRoom(8 * FRAME);
+  const held = heldReads(FRAME, { max: 3 * FRAME, runner });
+  const got = [];
+  const both = [held.hold(new Uint8Array(2 * FRAME)), held.hold(new Uint8Array(2 * FRAME))].map((asked) => asked.then((standIn) => (got.push(standIn), standIn)));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(got.length, 1, "the second waits for the room the first took");
+  assert.equal(runner.held, 2 * FRAME);
+  await pulledWhole(got[0]);
+  await Promise.all(both);
+  assert.equal(got.length, 2);
+  assert.equal(runner.held, 2 * FRAME, "the second holds once the first was let go, never both at once");
+  held.close();
+  assert.equal(runner.held, 0);
+});
+
+test("the answers waiting for room are bounded as the held ones are: past the runner's room in waiting bytes, a read is refused at once", async () => {
+  const runner = readRoom(4 * FRAME);
+  const full = heldReads(FRAME, { runner });
+  const first = await full.hold(new Uint8Array(4 * FRAME));
+  const two = heldReads(FRAME, { runner });
+  const waiting = two.hold(new Uint8Array(3 * FRAME));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(runner.waited, 3 * FRAME, "one read waits, its bytes counted");
+  const three = heldReads(FRAME, { runner });
+  await assert.rejects(three.hold(new Uint8Array(2 * FRAME)), (error) => error instanceof ReadsBusy && error.message === `a read of ${2 * FRAME} bytes found no room among the answers not yet pulled (the run's 0 of 268435456 bytes, the runner's ${4 * FRAME} of ${4 * FRAME}), and ${3 * FRAME} bytes already wait for it; read it again`);
+  await pulledWhole(first);
+  assert.equal((await waiting).size, 3 * FRAME, "the waiting read holds once there is room");
+  assert.equal(runner.waited, 0);
+  for (const one of [full, two, three]) one.close();
+  assert.equal(runner.held, 0);
+});
+
 test("a read with no room within its wait fails as ReadsBusy naming what is held, never FrameTooLarge, and what is held stays readable", async () => {
   const runner = readRoom(8 * FRAME);
   const held = heldReads(FRAME, { max: 3 * FRAME, roomMs: 40, runner });
@@ -169,7 +202,7 @@ test("a turn whose commit is past the channel's frame (several full-size images)
   assert.equal(runner.closed, false);
 });
 
-test("the claim's start answers a refused turn's TurnTooLarge, and a read refused for room as interrupted, whether the loop then ends interrupted or throws; any other end stands", async () => {
+test("the claim's start answers a refused turn's TurnTooLarge, or a read refused for room's ReadsBusy, whether the loop then ends interrupted or throws; any other end stands", async () => {
   const { TurnTooLarge } = await import("../dist/runner/run-channel.js");
   const { startAnswer } = await import("../dist/runner/big-reads.js");
   const tooLarge = new TurnTooLarge("turn result too large (37748811 bytes, frame 33554432)");
@@ -185,9 +218,9 @@ test("the claim's start answers a refused turn's TurnTooLarge, and a read refuse
   const ended = { state: "failed", error: { code: "x", message: "its own words" } };
   assert.equal(await startAnswer(Promise.resolve(ended), () => tooLarge), ended);
   assert.deepEqual(await startAnswer(Promise.resolve({ state: "ended" }), () => tooLarge), { state: "ended" });
-  // A read refused for room: the claim ends interrupted, so the run stays running and its next claim reads again.
+  // A read refused for room is answered the same way: the runner bounds its claims again (runner.ts READS_BUSY_TRIES).
   const busy = new ReadsBusy("a read of 1 bytes found no room");
-  assert.deepEqual(await startAnswer(Promise.reject(failed), () => busy), { state: "interrupted" });
-  assert.deepEqual(await startAnswer(Promise.resolve({ state: "interrupted" }), () => busy), { state: "interrupted" });
+  await assert.rejects(startAnswer(Promise.reject(failed), () => busy), (error) => error === busy);
+  await assert.rejects(startAnswer(Promise.resolve({ state: "interrupted" }), () => busy), (error) => error === busy);
   assert.equal(await startAnswer(Promise.resolve(ended), () => busy), ended);
 });

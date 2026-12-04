@@ -9,9 +9,10 @@
 // The runner holds each such answer in memory until its last piece is pulled, its run's channel ends, or no piece was
 // asked for in READ_PIECE_MS, whichever is first. It holds at most READ_MAX bytes of them for a run at once, and
 // RUNNER_READ_MAX for all its runs. A read with no room under either waits for answers to be let go (READ_ROOM_MS at
-// most), so reads at once never end a run; one still without room after that fails as ReadsBusy, a refusal of that read
-// alone, never the run's for good. One answer past READ_MAX is not held: its read fails in words naming its size
-// (FrameTooLarge, as a page past the frame did), since every read of that record would.
+// most), so reads at once do not end a claim; one still without room after that fails as ReadsBusy: its claim ends and
+// the run is claimed again with a backoff, up to READS_BUSY_TRIES claims in a row (runner.ts), then fails as reads-busy.
+// One answer past READ_MAX is not held: its read fails in words naming its size (FrameTooLarge, as a page past the frame
+// did), since every read of that record would.
 import { deserialize } from "node:v8";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { LoopEnd } from "./loop-contract.js";
@@ -32,20 +33,23 @@ export const RUNNER_READ_MAX = 4 * READ_MAX;
 export const READ_ROOM_MS = 2 * READ_PIECE_MS;
 
 /** A read whose answer found no room among the answers held, the run's or its runner's, within READ_ROOM_MS: that read
- *  is refused (its process's Session with it), never the run for good (runner.ts FOR_GOOD); its resume reads again. */
+ *  is refused (its process's Session with it), and the claim ends; the run is claimed again with a backoff, up to
+ *  READS_BUSY_TRIES claims in a row on one runner (runner.ts), then it fails as reads-busy. */
 export class ReadsBusy extends RangeError {
   override name = "ReadsBusy";
 }
 
-/** Bytes held against a bound, and the reads waiting for room under it: one a run's (heldReads), one its runner's. */
+/** Bytes held against a bound, the bytes of answers waiting for room under it (`waited`: each already serialized, so
+ *  in memory too), and the wakes of those waiting: one a run's (heldReads), one its runner's. */
 export interface ReadRoom {
   readonly max: number;
   held: number;
+  waited: number;
   readonly waiting: Set<() => void>;
 }
 
 export function readRoom(max: number): ReadRoom {
-  return { max, held: 0, waiting: new Set() };
+  return { max, held: 0, waited: 0, waiting: new Set() };
 }
 
 /** The room every run's answers on this runner share (pageCapOf's default). */
@@ -101,27 +105,43 @@ export function heldReads(frame: number, options: { readonly max?: number; reado
     freed(own, length);
     freed(runner, length);
   };
-  /** Room for `length` more bytes under both bounds, waited for until `roomMs` from now. */
+  const fits = (length: number) => own.held + length <= own.max && runner.held + length <= runner.max;
+  /** Room for `length` more bytes under both bounds, waited for until `roomMs` from now, and taken (both rooms' `held`)
+   *  in the same step that found it, so no other read finds the same room. The bytes waiting count against the runner's
+   *  `waited`, at most its `max`: past that the read is refused at once, so what waits is bounded as what is held. */
   const room = async (length: number) => {
-    const until = Date.now() + roomMs;
-    while (own.held + length > own.max || runner.held + length > runner.max) {
-      if (closed) throw ended();
-      const left = until - Date.now();
-      if (left <= 0) {
-        throw new ReadsBusy(`a read of ${length} bytes found no room in ${roomMs / 1000} s among the answers not yet pulled (the run's ${own.held} of ${own.max} bytes, the runner's ${runner.held} of ${runner.max}); read it again`);
+    if (!fits(length)) {
+      if (runner.waited + length > runner.max) {
+        throw new ReadsBusy(`a read of ${length} bytes found no room among the answers not yet pulled (the run's ${own.held} of ${own.max} bytes, the runner's ${runner.held} of ${runner.max}), and ${runner.waited} bytes already wait for it; read it again`);
       }
-      await new Promise<void>((resolve) => {
-        const wake = () => {
-          clearTimeout(timer);
-          own.waiting.delete(wake);
-          runner.waiting.delete(wake);
-          resolve();
-        };
-        const timer = setTimeout(wake, left);
-        own.waiting.add(wake);
-        runner.waiting.add(wake);
-      });
+      runner.waited += length;
+      try {
+        const until = Date.now() + roomMs;
+        while (!fits(length)) {
+          if (closed) throw ended();
+          const left = until - Date.now();
+          if (left <= 0) {
+            throw new ReadsBusy(`a read of ${length} bytes found no room in ${roomMs / 1000} s among the answers not yet pulled (the run's ${own.held} of ${own.max} bytes, the runner's ${runner.held} of ${runner.max}); read it again`);
+          }
+          await new Promise<void>((resolve) => {
+            const wake = () => {
+              clearTimeout(timer);
+              own.waiting.delete(wake);
+              runner.waiting.delete(wake);
+              resolve();
+            };
+            const timer = setTimeout(wake, left);
+            own.waiting.add(wake);
+            runner.waiting.add(wake);
+          });
+        }
+      } finally {
+        runner.waited -= length;
+      }
     }
+    if (closed) throw ended();
+    own.held += length;
+    runner.held += length;
   };
   return {
     async hold(bytes) {
@@ -129,15 +149,17 @@ export function heldReads(frame: number, options: { readonly max?: number; reado
       if (bytes.length > max) throw new FrameTooLarge(`one record of ${bytes.length} bytes is larger than the ${max} a read may carry`);
       if (bytes.length > runner.max) throw new FrameTooLarge(`one record of ${bytes.length} bytes is larger than the ${runner.max} the runner may hold`);
       await room(bytes.length);
-      if (closed) throw ended();
+      if (closed) {
+        freed(own, bytes.length);
+        freed(runner, bytes.length);
+        throw ended();
+      }
       const entry: { bytes: Uint8Array | undefined; timer: ReturnType<typeof setTimeout> | undefined } = { bytes, timer: undefined };
       const arm = () => {
         clearTimeout(entry.timer);
         entry.timer = setTimeout(() => letGo(entry), idleMs);
         entry.timer.unref?.();
       };
-      own.held += bytes.length;
-      runner.held += bytes.length;
       live.add(entry);
       arm();
       const size = bytes.length;
@@ -203,26 +225,21 @@ export async function commitWithin<T>(send: () => Promise<T>): Promise<T> {
 }
 
 /** The claim's start as the run's process answers it (run-child.ts): `start`'s end, unless one of the claim's journal
- *  calls was refused (`refused`, the first). Either refusal failed the run's Session (pi: any storage error is final), so
- *  the loop ends interrupted or throws in the Session's words ("Session failed after a storage error"); the start then
- *  answers for the refusal instead. A commit past the frame (commitWithin's TurnTooLarge) is thrown, so the run ends
- *  saying what was too large. A read with no room for its answer (heldReads' ReadsBusy) ends the claim interrupted, so
- *  the run stays running and its next claim reads again. Any other end stands. */
+ *  calls was refused (`refused`, the first): a commit past the frame (commitWithin's TurnTooLarge) or a read with no room
+ *  for its answer (heldReads' ReadsBusy). Either failed the run's Session (pi: any storage error is final), so the loop
+ *  ends interrupted or throws in the Session's words ("Session failed after a storage error"); the start throws the
+ *  refusal instead, so the runner ends the claim by what was refused (runner.ts TURN_TOO_LARGE, READS_BUSY). Any other
+ *  end stands. */
 export async function startAnswer(start: Promise<LoopEnd>, refused: () => TurnTooLarge | ReadsBusy | undefined): Promise<LoopEnd> {
-  const answered = (refusal: TurnTooLarge | ReadsBusy): LoopEnd => {
-    if (refusal instanceof ReadsBusy) return { state: "interrupted" };
-    throw refusal;
-  };
   let end: LoopEnd;
   try {
     end = await start;
   } catch (error) {
-    const refusal = refused();
-    if (!refusal) throw error;
-    return answered(refusal);
+    throw refused() ?? error;
   }
   const refusal = refused();
-  return refusal && end.state === "interrupted" ? answered(refusal) : end;
+  if (refusal && end.state === "interrupted") throw refusal;
+  return end;
 }
 
 /** A journal's reads for run `runId` as its process makes them: each `call(read, args)` to the runner with the arguments
