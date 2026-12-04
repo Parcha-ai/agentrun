@@ -614,6 +614,7 @@ export type Cost = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   unknown?: "booking_unread";
   tokens?: {
@@ -1010,6 +1011,7 @@ export type RunCreateInline = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
@@ -1100,6 +1102,7 @@ export type RunCreate = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
@@ -1292,6 +1295,7 @@ export type Capabilities = {
   budgets: {
     limits: boolean;
     ceiling?: boolean;
+    rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -5593,6 +5597,7 @@ export type RaiseRunCapResponse = {
       provider: string;
       usd: number;
     }>;
+    rates?: Record<string, number>;
   };
   resumed: boolean;
   message_id?: string;
@@ -6875,6 +6880,7 @@ export type CreateTriggerBody = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7016,6 +7022,7 @@ export type CreateTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7266,6 +7273,7 @@ export type GetTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7459,6 +7467,7 @@ export type ListTriggersResponse = {
           provider: string;
           usd: number;
         }>;
+        rates?: Record<string, number>;
       };
       effort?: Effort;
       max_cost_usd?: number;
@@ -7681,6 +7690,7 @@ export type UpdateTriggerBody = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
@@ -7819,6 +7829,7 @@ export type UpdateTriggerResponse = {
         provider: string;
         usd: number;
       }>;
+      rates?: Record<string, number>;
     };
     effort?: Effort;
     max_cost_usd?: number;
