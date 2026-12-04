@@ -51,8 +51,10 @@ function running(t, store, timing = {}) {
 test("a refusal is written under the claim the runner holds now: the one its last renew returned, as its delivery writes one", { timeout: 60_000 }, async (t) => {
   const { server, runners: [store] } = await stores({ runners: 1 });
   const renewed = [];
+  const sent = [];
   const { store: watched, takes } = takingRow(store, async () => {}, {
     renewMany: async (claims, options) => {
+      sent.push(...claims);
       const results = await store.renewMany(claims, options);
       renewed.push(...results.filter((one) => !(one instanceof Error)));
       return results;
@@ -62,7 +64,8 @@ test("a refusal is written under the claim the runner holds now: the one its las
   await queue(server, "run-1");
   const loop = await until(() => faux.loops[0]?.claim && faux.loops[0], "the run's loop started");
   const first = loop.claim;
-  await until(() => renewed.some((one) => one.until > first.until), "a renew moved the claim on");
+  // A renew the runner sent under a claim a renew returned: it holds that claim now (not only the store's answer seen).
+  await until(() => sent.some((one) => one.until > first.until), "the runner holds a claim a renew moved on");
   await loop.deps.refuse(ROW, "not now");
   assert.equal(takes.length, 1, "written once");
   const { claim } = takes[0];
