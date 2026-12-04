@@ -564,6 +564,49 @@ test("a pause, then a stop, whose workflow task is not live here for longer than
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 0 }, "the second node's request was never sent");
 });
 
+/** The workflow extension with its task's stop answering a cancel "not-live" until the engine has taken a pause (its stop,
+ *  "pause", answered "paused") and for `afterMs` more, as a task not live here to take the cancel yet would; every answer
+ *  the task itself gave is kept in `answers`, in order, as [action, answer]. */
+const cancelAfterPause = (answers, afterMs) => {
+  let pausedAt;
+  return (host) => {
+    const real = createWorkflowExtension(host);
+    return {
+      ...real,
+      stop: async (harness, key, action, context, source) => {
+        if (action === "cancel" && (pausedAt === undefined || Date.now() - pausedAt < afterMs)) return "not-live";
+        const answer = await real.stop(harness, key, action, context, source);
+        answers.push([action, answer]);
+        if (action === "pause" && answer === "paused") pausedAt ??= Date.now();
+        return answer;
+      },
+    };
+  };
+};
+
+// A pause, then a person's stop, and the engine takes the pause before the stop lands (its cancel not taken here yet). The
+// stop on record ends the run, so the claim does not park on the pause: it waits for the stop's outcome, and the run ends
+// stopped in that one claim, with no pause entry written.
+test("a stop on record when the engine takes a pause: the claim does not park on the pause, and the run ends stopped with no pause entry written", async (t) => {
+  const origin = scriptedOrigin();
+  origin.hold("first.2");
+  const arrived = origin.arrived("first.2");
+  const answers = [];
+  const { server } = await worldWith(t, origin, twoNodes(), { workflowsOf: cancelAfterPause(answers, 500) });
+  await arrived;
+  await send(server, "pause");
+  await sleep(DELIVERED_MS);
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  await sleep(DELIVERED_MS);
+  origin.release("first.2");
+  const row = await rowWhen(server, endedRow, "the stopped run ends", 15_000);
+  assert.deepEqual(answers[0], ["pause", "paused"], `the engine took the pause before the stop landed: ${JSON.stringify(answers)}`);
+  assert.equal(row.state, "stopped", JSON.stringify({ state: row.state, summary: row.summary }));
+  const kinds = (await entriesOf(server, ROOT_CONVERSATION_ID)).map((entry) => entry.kind);
+  assert.ok(!kinds.includes(KINDS.pause), `no pause entry: the claim waited for the stop instead of parking: ${JSON.stringify(kinds)}`);
+  assert.equal(origin.counts["second.1"], 0, `the second node's request was never sent: ${JSON.stringify(origin.counts)}`);
+});
+
 /** The workflow extension with its task's stop answering a cancel "not-live" in the first claim that asks one, as a task
  *  that claim never made would (a claim lost before the stop, on the tests' short lease, asks none); each of that
  *  claim's asks' time since its first is kept in `asks`. */
