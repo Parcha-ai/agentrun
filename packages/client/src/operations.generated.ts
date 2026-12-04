@@ -1422,6 +1422,7 @@ export type Capabilities = {
         reason?: string;
         note?: string;
         route?: "parallel" | "openrouter";
+        models?: Array<string>;
       }>;
     };
   };

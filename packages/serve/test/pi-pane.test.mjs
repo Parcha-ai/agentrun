@@ -23,7 +23,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, ROLLOUT } = await import("../dist/runner/pane-loop.js");
-const { clientCommand, clientLine, DIALOG_CLOSED, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION } = await import("../dist/runner/pi-attach.js");
+const { clientCommand, clientLine, DIALOG_CLOSED, piModels, PI_CLIENT_COMMANDS, PI_RPC_COMMANDS, PI_VERSION, withSandboxOutputs } = await import("../dist/runner/pi-attach.js");
 const { PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { CODEX_TUI_FLAG, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
@@ -82,6 +82,14 @@ test("pi's models.json: the run's model as its one model at the proxy, pi holdin
   const messages = piModels({ provider: { api: "anthropic-messages", origin: "https://upstream.invalid", credential: () => "secret" }, model: "claude-x" }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun;
   assert.equal(messages.baseUrl, "http://127.0.0.1:9", "Anthropic's client adds /v1/messages itself");
   assert.equal(messages.authHeader, true, "the proxy knows a session's request by its bearer key");
+  // A direct Anthropic route: its `like` says only what the model takes as input; the model's own settings from the
+  // route, so pi offers its thinking levels and compacts by its own window.
+  const levels = { off: null, low: "low", medium: "medium", high: "high" };
+  const direct = piModels({ provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => "secret" }, model: "claude-y", contextWindow: 1_000_000, outputCeiling: 128_000, reasoning: true, thinkingLevelMap: levels, like: { input: ["text", "image"] } }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun.models[0];
+  assert.deepEqual([direct.reasoning, direct.contextWindow, direct.maxTokens, direct.thinkingLevelMap, direct.input], [true, 1_000_000, 128_000, levels, ["text", "image"]]);
+  // What `like` says wins: a translated route's window is the one its session takes (translatedWindow).
+  const translated = piModels({ provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "secret" }, model: "z", contextWindow: 1_000_000, outputCeiling: 64_000, reasoning: false, like: { contextWindow: 200_000 } }, "http://127.0.0.1:9", "KEY_ENV").providers.agentrun.models[0];
+  assert.deepEqual([translated.reasoning, translated.contextWindow, translated.maxTokens], [false, 200_000, 64_000]);
 });
 
 /** A loopback Responses gateway: the next of `plan`'s tool calls ({ name, arguments }) while it has one, else a bash
@@ -501,10 +509,18 @@ test("a pi pane's cut output: pi writes the whole of it in the claim's folder, w
   assert.equal(read?.isError, false, JSON.stringify(read));
   assert.match(JSON.stringify(read.result), /30000/, "the model's read reaches it");
 
-  // A person's !command, cut: the model's next request names the sandbox's file, kept there.
+  // A person's !command, cut: its answer names the sandbox's file, kept there as the answer comes, and so does the
+  // session's message a TUI draws it from again; the model's next request names the same file.
   const bash = await client.send({ type: "bash", command: "seq 1 40000" });
   assert.equal(bash.success, true, JSON.stringify(bash));
   assert.equal(bash.data.truncated, true);
+  const answered = bash.data.fullOutputPath;
+  assert.match(answered ?? "", /^\/tmp\/pi-bash-[0-9a-f]{16}\.log$/, `the answer names the sandbox's file: ${JSON.stringify(bash.data).slice(-300)}`);
+  assert.equal(readFileSync(join(boxTmp, answered.slice("/tmp/".length)), "utf8").split("\n").at(-2), "40000", "kept before the answer came");
+  const history = await client.send({ type: "get_messages" });
+  const recorded = history.data.messages.filter((m) => m.role === "bashExecution").at(-1);
+  assert.equal(recorded?.fullOutputPath, answered, "the session's message, as a client gets it");
+  assert.ok(!JSON.stringify(history).includes(data), "no folder of the runner's in the messages a client gets");
   const asked = requests.length;
   const nextFrom = client.seen.length;
   await client.send({ type: "prompt", message: "and that" });
@@ -514,6 +530,7 @@ test("a pi pane's cut output: pi writes the whole of it in the claim's folder, w
   named.delete(path);
   assert.equal(named.size, 1, `the !command's file named in the sandbox: ${told.slice(-600)}`);
   const [person] = named;
+  assert.equal(person, answered, "the model is told the file the person was");
   assert.ok(!told.includes(data), "and no folder of the runner's");
   assert.equal(readFileSync(join(boxTmp, person.slice("/tmp/".length)), "utf8").split("\n").at(-2), "40000");
 
@@ -645,6 +662,41 @@ test("the front's commands: deny by default, read against the pinned pi; a new R
   assert.deepEqual(clientCommand({ type: {}, id: "c7" }), { refuse: "a command with no type is not taken from a pane's client" });
   assert.deepEqual(clientCommand({ type: "get_state", id: {} }), { refuse: "a command whose id is not a string is not taken from a pane's client" });
   assert.equal(clientCommand(5), undefined);
+});
+
+test("an output file's path, as a client gets it: an answer's kept in the sandbox first and named there, or not named; a running tool's named where it will be kept, not kept yet; the sandbox's as it is; any other not named", async () => {
+  const spill = "/claims/c1/tmp";
+  const asked = [];
+  const keep = async (from) => {
+    asked.push(from);
+    if (from.endsWith("ffffffffffffffff.log")) throw new Error("over the size kept");
+    return `/tmp/${from.slice(spill.length + 1)}`;
+  };
+  const mine = `${spill}/pi-bash-0123456789abcdef.log`;
+  // A !command's answer: kept, then named by the sandbox's path.
+  const bash = await withSandboxOutputs(JSON.stringify({ type: "response", id: "b", command: "bash", success: true, data: { output: "…", truncated: true, fullOutputPath: mine } }), spill, keep);
+  assert.equal(JSON.parse(bash).data.fullOutputPath, "/tmp/pi-bash-0123456789abcdef.log");
+  assert.deepEqual(asked, [mine]);
+  // A session's messages: each of this pi's kept; one not kept, the sandbox's, an earlier claim's, another name.
+  const messages = [
+    { role: "bashExecution", fullOutputPath: `${spill}/pi-bash-ffffffffffffffff.log` },
+    { role: "bashExecution", fullOutputPath: "/tmp/pi-bash-1111111111111111.log" },
+    { role: "bashExecution", fullOutputPath: "/claims/c0/tmp/pi-bash-2222222222222222.log" },
+    { role: "bashExecution", fullOutputPath: `${spill}/notes.txt` },
+    { role: "toolResult", details: { fullOutputPath: `${spill}/pi-bash-3333333333333333.log` } },
+  ];
+  asked.length = 0;
+  const got = JSON.parse(await withSandboxOutputs(JSON.stringify({ type: "response", command: "get_messages", success: true, data: { messages } }), spill, keep)).data.messages;
+  assert.deepEqual(got.map((m) => m.fullOutputPath ?? m.details?.fullOutputPath), [undefined, "/tmp/pi-bash-1111111111111111.log", undefined, undefined, "/tmp/pi-bash-3333333333333333.log"]);
+  assert.deepEqual(asked.sort(), [`${spill}/pi-bash-3333333333333333.log`, `${spill}/pi-bash-ffffffffffffffff.log`]);
+  // A running tool's update: its file still being written, named where it will be kept and not kept now.
+  asked.length = 0;
+  const update = await withSandboxOutputs(JSON.stringify({ type: "tool_execution_update", partialResult: { details: { fullOutputPath: mine } } }), spill, keep);
+  assert.equal(JSON.parse(update).partialResult.details.fullOutputPath, "/tmp/pi-bash-0123456789abcdef.log");
+  assert.deepEqual(asked, [], "nothing kept while pi writes it");
+  // A line that cannot be read is withheld: it may hold a runner path.
+  assert.equal(await withSandboxOutputs(`stray "fullOutputPath": ${mine}`, spill, keep), undefined);
+  assert.equal(await withSandboxOutputs(`{"type":"response","data":{"fullOutputPath":"${mine}","n":${"[".repeat(200_000)}${"]".repeat(200_000)}}}`, spill, keep), undefined);
 });
 
 test("a pi pane's client reaches nothing of the runner's: a runner-only file and the runner's environment never reach a model request, a client, or a path it names", { timeout: 120_000 }, async (t) => {

@@ -187,3 +187,22 @@ test("the bridge: a request whose client goes while its body still arrives ends 
   assert.match(answer.text, /"done"/);
   assert.equal(readFileSync(join(root, "accent.txt"), "utf8"), "café ñandú", "the content as sent");
 });
+
+test("the bridge's /keep is the pane's own keep: asked the path a client names, it answers where that function kept it; its refusal is the request's failure; with no keep there is no /keep", async (t) => {
+  const asked = [];
+  const { bridge } = await bridged(t, {
+    keep: async (from, signal) => {
+      asked.push([from, signal instanceof AbortSignal]);
+      if (from.endsWith("refused.txt")) throw new Error("only an output file of this CLI's is kept");
+      return `/tmp/kept/${from.split("/").at(-1)}`;
+    },
+  });
+  const kept = await rawPost(bridge, "/keep", [Buffer.from(JSON.stringify({ path: "/runner/spill/out-1.txt" }))]);
+  assert.equal(kept.status, 200);
+  assert.match(kept.text, /"\/tmp\/kept\/out-1\.txt"/, kept.text);
+  const refused = await rawPost(bridge, "/keep", [Buffer.from(JSON.stringify({ path: "/runner/spill/refused.txt" }))]);
+  assert.match(refused.text, /only an output file of this CLI's is kept/, refused.text);
+  assert.deepEqual(asked, [["/runner/spill/out-1.txt", true], ["/runner/spill/refused.txt", true]]);
+  const { bridge: none } = await bridged(t);
+  assert.equal((await rawPost(none, "/keep", [Buffer.from(JSON.stringify({ path: "/runner/spill/out-1.txt" }))])).status, 404);
+});

@@ -107,6 +107,9 @@ export function fieldChoices(doc: WorkflowDocument, path: string, field: NodeFie
       ...(offer.available ? (offer.note ? { description: offer.note } : {}) : { description: offer.reason ?? "Does not run on this server.", ...(offer.id === value ? {} : { disabled: true }) }),
     })), "Not a provider this server lists.");
   }
+  // A route by value's otherwise names the branch taken when no branch matches: one of its branches.
+  const branches = field.name === "otherwise" ? routeBranches(doc, path) ?? [] : [];
+  if (branches.length) return keep(value, branches.map((name) => ({ value: name, label: name })), "Not a branch of this route.");
   const models = capabilities?.models;
   if (field.name === "tier" && models && field.input.kind === "enum") {
     return keep(value, field.input.options.map((tier) => {
@@ -168,6 +171,13 @@ export function answerRule(doc: WorkflowDocument, path: string, field: string, v
 export function judgedBranches(doc: WorkflowDocument, path: string): string[] | undefined {
   const node = graphOf(doc).nodes.find((entry) => entry.path === path);
   return node?.kind === "route" ? node.questions?.find((question) => question.id === "branch")?.options : undefined;
+}
+
+/** The branch names of the route at `path`, either form, in the document's order; undefined for any other node. A route
+ *  by value takes the branch named as the text at its valuePath; a judged route's question picks among the names. */
+export function routeBranches(doc: WorkflowDocument, path: string): string[] | undefined {
+  const node = nodeAt(doc, path);
+  return node?.node === "route" && isObject(node.branches) ? Object.keys(node.branches) : undefined;
 }
 
 /** Whether the node at `path` asks its out schema's properties as questions (a judge, a sift), as the DSL's graph reads
