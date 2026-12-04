@@ -18,7 +18,7 @@ import { WebSocket } from "ws";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed } = await import("../dist/runner/claude-attach.js");
+const { startClaudeAttach, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf } = await import("../dist/runner/pane-drivers.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
@@ -29,6 +29,7 @@ const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 const MODEL = "claude-sonnet-5-5";
 const required = process.env.AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY === "1";
 const JAIL = process.env.AGENTRUN_PANE_JAIL;
+const STAND_IN_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const cli = claudeAgentExecutable();
 const checked = cli ? verifyClaudeAgentCli(cli) : undefined;
 const problem = !cli ? "no pinned Claude Code CLI on this machine" : checked instanceof Error ? checked.message : undefined;
@@ -267,6 +268,33 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   await attach({ pty: "new", pick: true }, (text) => text.includes("Pane title") || /Resume|Search/.test(text));
   const picker = session.host.terminals().find((view) => view.id !== third.id);
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
+});
+
+test("a fresh claim's Claude pane passes the jail's probe: every path the jail is given is there at the probe, the shell prefix's folder too", { skip }, async (t) => {
+  const base = scratch(t, "claude-pane-fresh");
+  const dir = join(base, "private");
+  const session = await startClaudeAttach({
+    runId: "run-claude-fresh",
+    makeBox: async () => {
+      throw new Error("no sandbox in this test");
+    },
+    home: join(base, "claude-home"),
+    cwd: join(base, "pane-workspace"),
+    dir,
+    route: { provider: { api: "anthropic-messages", origin: "http://127.0.0.1:9", credential: () => "provider-key", auth: "x-api-key" }, model: MODEL },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => undefined },
+    hand: { put: async () => true, drop: async () => undefined },
+    binary: cli,
+    path: process.env.PATH,
+    // The stand-in refuses a --read or --write path that is missing, as the real jail does.
+    jail: STAND_IN_JAIL,
+    log: () => undefined,
+  });
+  t.after(() => session.stop());
+  // The probe held: the stand-in said tier B, which a Claude pane runs without (it needs /proc, tier A alone), not a
+  // failed probe, which would have thrown.
+  assert.match(session.isolation.why ?? "", /this host gives tier B alone/, JSON.stringify(session.isolation));
+  assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the prefix is in place before any terminal starts");
 });
 
 test("a runner file the CLI names itself (an @path in a prompt) stays out of its reach", { todo: "known-open: Claude Code reads an @path on the runner itself, as the server's user; closed where the pane's jail holds it (tier A), not on a host that gives tier B alone" }, () => {});
