@@ -2,7 +2,7 @@
 // the snapshot commits, and the view is built over the reads it kept, so no transaction stays open while the view's rows
 // render. These pin what that keeps and what it promises:
 // - the oracle: over a corpus of runs, the view built outside the snapshot is byte-equal to the view built inside one
-//   (the old path, which the build takes again when the read-ahead fails), and no read the build makes was missed;
+//   (the old path, reads and build in one snapshot, as readAheadTest.inside builds it), and no read the build makes was missed;
 // - no transaction is open while any of a view's timelines renders;
 // - one render of the run's timeline in the common case, two when a structured answer or a cut final answer asks for the
 //   run whole (the two share one Whole), and one journal read;
@@ -29,6 +29,18 @@ const depsOf = (held = []) => ({ origin: "https://run.test", serverSecrets: () =
 
 const user = async (journal, text, at) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "pi.user", model: [{ role: "user", content: text, timestamp: at }] } });
 const said = async (journal, text, at, cost = 0.01) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { cost: { total: cost } }, timestamp: at }] } });
+
+const { DECISION_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+const { decisionKey } = await import("../dist/workflow/decisions.js");
+const { wireName } = await import("../dist/catalog.js");
+const { mcpToolName } = await import("../dist/tool-names.js");
+
+/** A native binding on a remote connector, as /native/connect keeps it (native/binding.ts nativeBindingOf). */
+const NATIVE_REMOTE = { runtime: "claude-code", project: "/src/project", selector: { kind: "project" }, machine_id: "machine-1", connected: true, fingerprint: "fp-1", configuration: [], skills: [], mcp_servers: [], issues: [], capabilities: { launch: true }, remote: { connector_id: `rc_${"0".repeat(32)}`, target_id: "target-1" } };
+/** An MCP tool whose `mcp__<server>__<tool>` name is too long for a harness: called by its hashed wire name (catalog.ts). */
+const LONG_SERVER = "a-documentation-server-with-a-long-name";
+const LONG_TOOL = "search_every_page_of_the_documentation";
+const sessionDoc = (id, kind, key, value) => ({ type: "document.create", record: { id, kind, scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key !== undefined ? { key } : {}) }, content: { kind: "base", version: 1, value } });
 
 const SCHEMA = { type: "object", properties: { n: { type: "number" }, note: { type: "string" } }, required: ["n"] };
 
@@ -94,6 +106,60 @@ const CORPUS = {
     await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, { type: "entry", value: fired }, await said(journal, "Digested.", T0 + 1_000), { type: "entry", value: marker }, await user(journal, "A push landed.", T0 + 2_000), await said(journal, "Seen.", T0 + 3_000)], context);
     await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Seen.", costUsd: 0.02, endedAt: T0 + 4_000 });
   },
+  // Running, held by its runner, a browser it charged under an unheld tag: its absorbed lines read its claims' attempts
+  // (store-view.ts absorbedOfRecords).
+  "running-unheld-browser": async (store) => {
+    const { journal } = await started(store);
+    const charge = { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.browser_charged", data: { tool: "browser", charged_by: "browserbase", seconds: 60, tag: "unheld:bb-raced", final: true } };
+    await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, await user(journal, "Browse.", T0), await said(journal, "Browsing.", T0 + 1_000), { type: "entry", value: charge }], context);
+  },
+  // A native run on a remote connector: a factory read observes it through its connector (factory-activity.ts
+  // factoryObservation), never its runner.
+  "native-remote": async (store) => {
+    const { journal } = await started(store, {}, { native: NATIVE_REMOTE });
+    await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, await user(journal, "Work there.", T0), await said(journal, "Working there.", T0 + 1_000)], context);
+  },
+  // Looking back after its job ended: running, its job's end kept (lookingBackOf), so every reader serves that end.
+  "looking-back": async (store) => {
+    const { journal } = await started(store);
+    const kept = { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.end-of-run.job", data: { end: { state: "ended", outcome: "completed", summary: "Kept." }, endedAt: T0 + 2_000 } };
+    await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, await user(journal, "Do it.", T0), await said(journal, "Kept.", T0 + 1_000), { type: "entry", value: kept }], context);
+  },
+  // A connected CLI session's run (launch.cli_learning): observed, never managed.
+  cli: async (store) => {
+    const { claim, journal } = await started(store, {}, { cli_learning: { runtime: "codex-cli", instructions: "Answer." } });
+    await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, await user(journal, "From the terminal.", T0), await said(journal, "Answered.", T0 + 1_000)], context);
+    await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Answered.", costUsd: 0.01, endedAt: T0 + 2_000 });
+  },
+  // A call to an MCP tool by its hashed wire name, read back to its catalog name by the run's pin.
+  "mcp-hashed": async (store) => {
+    await store.agents.pinOnce("rev-1", { [LONG_SERVER]: { tools: [{ name: LONG_TOOL }] } });
+    const { claim, journal } = await started(store);
+    const name = wireName(mcpToolName(LONG_SERVER, LONG_TOOL));
+    const call = { id: await journal.mintId(), conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id: "c1", name, arguments: { query: "pins" } }], usage: { cost: { total: 0 } }, timestamp: T0 + 1_000 }] };
+    const result = { id: await journal.mintId(), conversationId: ROOT, kind: "pi.toolResult", model: [{ role: "toolResult", toolCallId: "c1", toolName: name, content: [{ type: "text", text: "Found." }], isError: false, timestamp: T0 + 1_500 }] };
+    await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, await user(journal, "Search.", T0), { type: "entry", value: call }, { type: "entry", value: result }, await said(journal, "Found it.", T0 + 2_000)], context);
+    await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Found it.", costUsd: 0.01, endedAt: T0 + 3_000 });
+  },
+  // A workflow whose decisions booked their own session (DECISION_SESSION) and kept their receipts.
+  "workflow-decisions": async (store) => {
+    const { claim, journal } = await started(store, {}, { input: {} });
+    const [WORKFLOW, DECISIONS] = [await journal.mintId(), await journal.mintId()];
+    const writes = [{ type: "conversation", value: { id: ROOT } }, { type: "conversation", value: { id: WORKFLOW } }, { type: "conversation", value: { id: DECISIONS } }];
+    const entry = async (conversationId, kind, data, model) => writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, ...(data === undefined ? {} : { data }), ...(model === undefined ? {} : { model }) } });
+    await entry(ROOT, "pi.user", undefined, [{ role: "user", content: "Run the workflow.", timestamp: T0 }]);
+    await entry(ROOT, "agentrun.session.key", { key: "workflow", conversation: WORKFLOW });
+    await entry(ROOT, "agentrun.session.key", { key: DECISION_SESSION, conversation: DECISIONS });
+    await entry(WORKFLOW, "runner.request", { turn: 1, model: "m", heldUsd: 0.04 });
+    await entry(WORKFLOW, "runner.turn", { turn: 1, usd: 0.01, bookedUsd: 0.01, rule: "answered" });
+    await entry(DECISIONS, "runner.request", { turn: 1, model: "decision:jev", heldUsd: 0.02 });
+    await entry(DECISIONS, "runner.turn", { turn: 1, usd: 0.02, bookedUsd: 0.02, rule: "answered" });
+    const receipt = { id: "d1", node: "check", kind: "judge", provider: "jev", status: "answered", rule: {}, answers: { q: { type: "noul", noul: 0.9 } }, at: iso(T0 + 5), cost_usd: 0.02 };
+    writes.push(sessionDoc(await journal.mintId(), "agentrun.decisions.count", undefined, { count: 1 }), sessionDoc(await journal.mintId(), "agentrun.decisions", decisionKey(0), receipt));
+    await entry(ROOT, "agentrun.end", { state: "ended", summary: "done", costUsd: 0.03 });
+    await commitWrites(journal, writes, context);
+    await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd: 0.03, endedAt: T0 + 10 });
+  },
   // A long run: more entries than a render goes between yields.
   long: async (store) => {
     const { claim, journal } = await started(store);
@@ -105,33 +171,31 @@ const CORPUS = {
 };
 
 /** The agent (its revision's body with `extra`) and run-1, claimed. */
-async function started(store, extra = {}) {
-  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Corpus", place: { mode: "runner" } } });
+async function started(store, extra = {}, launch = {}) {
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Corpus", place: { mode: "runner" }, ...launch } });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
   return { claim, journal: store.journal(claim) };
 }
 
 async function corpusRun(t, name) {
   const { store } = await storeOn(t);
-  const body = name.startsWith("structured") ? { instructions: "Answer.", outputSchema: SCHEMA } : { instructions: "Answer." };
-  await store.agents.create({ id: "agent-1", name: "First agent" }, { id: "rev-1", kind: "agentic", body });
+  const workflow = name.startsWith("workflow");
+  const body = workflow ? { workflow: { v: 2, name: "decide", root: { node: "chain", steps: [] } } } : name.startsWith("structured") ? { instructions: "Answer.", outputSchema: SCHEMA } : { instructions: "Answer." };
+  await store.agents.create({ id: "agent-1", name: "First agent" }, { id: "rev-1", kind: workflow ? "workflow" : "agentic", body });
   await CORPUS[name](store);
   return store;
 }
 
-/** `store`, whose read-ahead snapshot fails, so the view is built as it was before: reads and build in one snapshot. */
-function oldPath(store) {
-  return new Proxy(store, {
-    get(target, prop) {
-      const value = Reflect.get(target, prop, target);
-      if (prop !== "snapshot") return typeof value === "function" ? value.bind(target) : value;
-      return async (read) => {
-        const answer = await value.call(target, read);
-        if (answer !== null && typeof answer === "object" && typeof answer.freeze === "function") throw new Error("the oracle's old path");
-        return answer;
-      };
-    },
-  });
+const { readAheadTest } = await import("../dist/read-ahead.js");
+
+/** What `build` gives built as it was before: reads and build in one snapshot (read-ahead.ts readAheadTest). */
+async function oldPath(build) {
+  readAheadTest.inside = true;
+  try {
+    return await build();
+  } finally {
+    readAheadTest.inside = false;
+  }
 }
 
 /** `store`, counting what reaches it: `open` snapshots now, `journals` the journal reads made (readJournal, inside a
@@ -165,7 +229,7 @@ async function missesOf(run) {
   const warn = console.warn;
   console.warn = (...args) => {
     const line = args.join(" ");
-    if (line.includes("_read_ahead_miss")) misses.push(line);
+    if (line.includes("event=read_ahead_")) misses.push(line);
     else warn(...args);
   };
   try {
@@ -190,7 +254,8 @@ async function rendersOf(seen, run) {
 for (const name of Object.keys(CORPUS)) {
   test(`the oracle (${name}): the view built outside the snapshot is byte-equal to the view built inside one, with no read missed`, async (t) => {
     const held = name === "long-held" ? [KEY] : [];
-    const old = await viewOverStore(oldPath(await corpusRun(t, name)), "run-1", depsOf(held));
+    const before = await corpusRun(t, name);
+    const old = await oldPath(() => viewOverStore(before, "run-1", depsOf(held)));
     const fresh = await corpusRun(t, name);
     const { value: now, misses } = await missesOf(() => viewOverStore(fresh, "run-1", depsOf(held)));
     assert.ok(old, "the old path builds a view");
@@ -205,6 +270,22 @@ for (const name of Object.keys(CORPUS)) {
       assert.match(rows.findLast((row) => row.kind === "final_answer")?.text ?? "", /^a{3000} \[redacted\] b{2000}$/);
     }
     if (name.startsWith("structured")) assert.equal(now.result.structured_output?.n ?? now.result.output?.n, name === "structured" ? 42 : 7, `the structured answer: ${JSON.stringify(now.result)}`);
+  });
+}
+
+// A factory read (ViewDeps.factory) reads more: who observes the run now (a connector for a remote native run, else its
+// runner), its changes head and a running run's children.
+for (const name of ["running", "running-unheld-browser", "native-remote", "looking-back", "cli", "completed"]) {
+  test(`the oracle, read for a factory (${name}): byte-equal to the view built inside one snapshot, with no read missed`, async (t) => {
+    const deps = { ...depsOf(), factory: true };
+    const before = await corpusRun(t, name);
+    const old = await oldPath(() => viewOverStore(before, "run-1", deps));
+    const fresh = await corpusRun(t, name);
+    const { value: now, misses } = await missesOf(() => viewOverStore(fresh, "run-1", deps));
+    assert.deepEqual(misses, [], "every read the build made was read ahead");
+    assert.equal(JSON.stringify(now), JSON.stringify(old));
+    if (name === "native-remote") assert.equal(now.factory?.observation?.basis, "connector", `observed through its connector: ${JSON.stringify(now.factory)}`);
+    if (name === "cli") assert.equal(now.factory?.source, "cli", `a CLI session's run: ${JSON.stringify(now.factory)}`);
   });
 }
 
@@ -224,7 +305,8 @@ for (const name of Object.keys(CORPUS)) {
   test(`the Timeline's oracle (${name}): its rows built outside the snapshot are byte-equal to the rows built inside one, calls whole or not, with no read missed`, async (t) => {
     const deps = timelineDeps(name === "long-held" ? [KEY] : []);
     for (const calls of [false, true]) {
-      const old = await servedTimelineRows(deps, oldPath(await corpusRun(t, name)), "run-1", context, calls);
+      const before = await corpusRun(t, name);
+      const old = await oldPath(() => servedTimelineRows(deps, before, "run-1", context, calls));
       const fresh = await corpusRun(t, name);
       const { value: now, misses } = await missesOf(() => servedTimelineRows(deps, fresh, "run-1", context, calls));
       assert.deepEqual(misses, [], "every read the rows' build made was read ahead");
@@ -245,13 +327,13 @@ test("no transaction is open while the Timeline's rows render", async (t) => {
     assert.ok(renders.length >= 1 && renders.every((open) => open === 0), `${name}: the snapshots open at each render: ${renders}`);
   }
   const { store, seen } = counted(await corpusRun(t, "completed"));
-  const old = await rendersOf(seen, () => servedTimelineRows(timelineDeps([]), oldPath(store), "run-1", context));
+  const old = await rendersOf(seen, () => oldPath(() => servedTimelineRows(timelineDeps([]), store, "run-1", context)));
   assert.ok(old.length >= 1 && old.every((open) => open === 1), `the old path renders under an open snapshot: ${old}`);
 });
 
 test("the old path renders inside the snapshot: the counter tells the two apart", async (t) => {
   const { store, seen } = counted(await corpusRun(t, "completed"));
-  const renders = await rendersOf(seen, () => viewOverStore(oldPath(store), "run-1", depsOf()));
+  const renders = await rendersOf(seen, () => oldPath(() => viewOverStore(store, "run-1", depsOf())));
   assert.ok(renders.length >= 1 && renders.every((open) => open === 1), `renders under an open snapshot: ${renders}`);
 });
 
@@ -295,7 +377,7 @@ test("a long run's rows render letting the event loop run, the same rows as time
   assert.equal(TIMELINE_YIELD_EVERY, 256);
 });
 
-const { outsideSnapshot, readAheadOf, ReadAheadMiss } = await import("../dist/read-ahead.js");
+const { outsideSnapshot, readAheadOf, ReadAheadMiss, readAheadSaid, readAheadFallbacks, readPathOf } = await import("../dist/read-ahead.js");
 
 /** A store-shaped object whose reads count and answer with their arguments; `snapshot` hands it to its callback. */
 function fakeStore() {
@@ -321,9 +403,9 @@ test("a read-ahead keeps each read by its path and arguments, and once frozen, a
   one.freeze();
   assert.deepEqual(await one.store.runs.get("a"), { id: "a" }, "a kept read is served frozen");
   assert.deepEqual(await one.store.readJournal("a").records(), ["a"], "a kept reader's kept read is served frozen");
-  assert.throws(() => one.store.runs.get("b"), (error) => error instanceof ReadAheadMiss && error.read === 'runs.get("b")');
+  assert.throws(() => one.store.runs.get("b"), (error) => error instanceof ReadAheadMiss && error.read === 'runs.get(s"b")' && !error.message.includes('"b"'));
   assert.throws(() => one.store.readJournal("b"), ReadAheadMiss);
-  assert.deepEqual(one.misses, ['runs.get("b")', 'readJournal("b")']);
+  assert.deepEqual(one.misses, ['runs.get(s"b")', 'readJournal(s"b")']);
   assert.deepEqual(calls, ["runs.get a", "readJournal a", "records a"], "frozen, nothing reaches the store");
 });
 
@@ -350,15 +432,155 @@ test("outsideSnapshot builds over the kept reads after the snapshot; a miss, eve
   }, said);
   assert.equal(swallowed, "built");
   assert.deepEqual(openAt, [0, 1], "built again inside a snapshot");
-  assert.deepEqual(why, ['missed runs.get("b")']);
+  assert.deepEqual(why, ["missed runs.get"], "the method path, never its arguments");
 
   why.length = 0;
   await assert.rejects(outsideSnapshot(counting, ahead, async () => { throw new Error("the build's own"); }, said), /the build's own/);
   assert.deepEqual(why, [], "a build's own error is its own, not a miss");
+});
 
-  const failing = await outsideSnapshot(counting, async () => { throw new Error("read failed"); }, async (s) => (await s.runs.get("z")).id, said);
-  assert.equal(failing, "z");
-  assert.deepEqual(why, ["failed read: read failed"], "a read ahead that failed is told apart from a miss");
+test("a read-ahead that failed is tried once more in a new snapshot and then thrown, never built inside one; its line says the error's kind, never its message", async () => {
+  const { store } = fakeStore();
+  let open = 0;
+  let snapshots = 0;
+  const counting = { ...store, snapshot: async (read) => { open++; snapshots++; try { return await read(store); } finally { open--; } } };
+  const why = [];
+  const said = (w, fallback) => why.push(`${fallback} ${w}`);
+  class StoreDeadline extends Error {
+    name = "StoreDeadline";
+  }
+  const failingTimes = (n) => {
+    let left = n;
+    return async (s) => {
+      await s.runs.get("a");
+      if (left-- > 0) throw Object.assign(new StoreDeadline(`deadline reading secret-${left}`), {});
+    };
+  };
+  const openAt = [];
+  const build = async (s) => (openAt.push(open), (await s.runs.get("a")).id);
+
+  const once = await outsideSnapshot(counting, failingTimes(1), build, said);
+  assert.equal(once, "a");
+  assert.deepEqual(openAt, [0], "the second read-ahead built over, outside any snapshot");
+  assert.equal(snapshots, 2, "one snapshot per read-ahead, none for a build inside one");
+  assert.deepEqual(why, ["failed StoreDeadline"]);
+
+  why.length = 0;
+  openAt.length = 0;
+  snapshots = 0;
+  await assert.rejects(outsideSnapshot(counting, failingTimes(2), build, said), StoreDeadline);
+  assert.deepEqual(openAt, [], "never built: not inside a snapshot, not over a failed read-ahead");
+  assert.equal(snapshots, 2, "tried twice, no more");
+  assert.deepEqual(why, ["failed StoreDeadline", "failed StoreDeadline"]);
+  assert.ok(why.every((line) => !line.includes("secret")), "the error's message is never said");
+
+  why.length = 0;
+  const coded = Object.assign(new Error("terminating connection, row 42"), { code: "57P01" });
+  let left = 1;
+  await outsideSnapshot(counting, async (s) => { await s.runs.get("a"); if (left-- > 0) throw coded; }, build, said);
+  assert.deepEqual(why, ["failed 57P01"], "a driver's code is the kind");
+});
+
+test("a read-ahead's lines say a method path or an error's kind, never a value read or written", () => {
+  const lines = [];
+  const warn = console.warn;
+  console.warn = (line) => lines.push(line);
+  const before = { ...readAheadFallbacks };
+  try {
+    const say = readAheadSaid("view", "run-1");
+    const { store } = fakeStore();
+    const one = readAheadOf(store);
+    one.freeze();
+    let missed;
+    try {
+      one.store.readJournal("sk-canary-0000").records();
+    } catch (error) {
+      missed = error;
+    }
+    say(readPathOf(missed.read), "missed");
+    assert.ok(missed instanceof ReadAheadMiss && !missed.message.includes("sk-canary"), missed.message);
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^at=\S+ event=read_ahead_missed reader=view run=run-1 read=readJournal$/, "one logfmt line: the method path alone");
+  assert.equal(readAheadFallbacks.missed, before.missed + 1);
+  readAheadFallbacks.missed = before.missed;
+});
+
+test("a read-ahead's keys tell apart every two values a read can: undefined and null, a string and a bigint, NaN and Infinity and null, a string and an object", async () => {
+  const seen = [];
+  const store = { runs: { get: async (...args) => (seen.push(args), args) } };
+  const one = readAheadOf(store);
+  const fn = () => {};
+  class Cursor {}
+  const cursor = new Cursor();
+  const pairs = [
+    [[undefined], [null]],
+    [["5n"], [5n]],
+    [[5], ["5"]],
+    [[5], [5n]],
+    [[NaN], [null]],
+    [[Infinity], [null]],
+    [[-Infinity], [Infinity]],
+    [[0], [-0]],
+    [["#1"], [fn]],
+    [["#1"], [cursor]],
+    [[{ a: undefined }], [{ a: null }]],
+    [[{}], [{ a: undefined }]],
+    [[[undefined]], [[null]]],
+    [[[1, 2]], ["[1,2]"]],
+    [[new Date(5)], [5]],
+    [[new Date(5)], ["d5"]],
+    [[true], ["T"]],
+    [["a", "b"], ["a,b"]],
+    [["a"], ["a", undefined]],
+  ];
+  for (const [a, b] of pairs) {
+    const one = readAheadOf(store);
+    const x = await one.store.runs.get(...a);
+    const y = await one.store.runs.get(...b);
+    assert.equal(one.reads, 2, `told apart: ${String(a)} and ${String(b)}`);
+    assert.notEqual(x, y);
+  }
+  for (const [a, b] of [[[new Date(5)], [new Date(5)]], [[{ a: 1, b: [1n] }], [{ a: 1, b: [1n] }]], [[fn], [fn]], [[cursor], [cursor]], [[NaN], [NaN]]]) {
+    const one = readAheadOf(store);
+    await one.store.runs.get(...a);
+    await one.store.runs.get(...b);
+    assert.equal(one.reads, 1, `the same read: ${String(a)}`);
+  }
+  const copy = readAheadOf(store);
+  await copy.store.runs.get(new Cursor());
+  await copy.store.runs.get(new Cursor());
+  assert.equal(copy.reads, 2, "an object of a class is its identity: an equal copy is another read");
+  const cycle = { a: 1 };
+  cycle.self = cycle;
+  const looped = readAheadOf(store);
+  await looped.store.runs.get(cycle);
+  await looped.store.runs.get(cycle);
+  assert.equal(looped.reads, 1, "a value that holds itself is keyed, and keyed the same each time");
+  void one;
+});
+
+test("a journal reader the read-ahead opened stays open through the build however often it is closed, and release closes it once", async () => {
+  const closes = [];
+  let records = 0;
+  const reader = (id) => ({ records: async () => (records++, [id]), close: async (context) => void closes.push([id, context]) });
+  const store = { readJournal: (id) => reader(id), runs: { get: async (id) => ({ id }) } };
+  const one = readAheadOf(store);
+  const r = one.store.readJournal("r");
+  assert.deepEqual(await r.records(), ["r"]);
+  await r.close();
+  assert.deepEqual(await one.store.readJournal("r").records(), ["r"], "closed in the read-ahead, read again: kept");
+  await one.store.readJournal("r").close();
+  assert.deepEqual(closes, [], "its close is answered, the journal left open");
+  await one.release();
+  assert.deepEqual(closes, [["r", undefined]], "release closes each reader once");
+  one.freeze();
+  assert.deepEqual(await one.store.readJournal("r").records(), ["r"], "frozen, the kept read still answers");
+  await one.store.readJournal("r").close();
+  assert.equal(records, 1);
+  assert.deepEqual(closes, [["r", undefined]]);
 });
 
 test("a read-ahead's record is its own snapshot's: two with equal reads over two moments answer each its own, and a frozen one never reads another's", async () => {
@@ -385,7 +607,7 @@ test("each view reads ahead in its own snapshot: a view after a write sees the w
   await commitWrites(journal, [await said(journal, "Done now.", T0 + 2_000)], context);
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done now.", costUsd: 0.02, endedAt: T0 + 3_000 });
   const { value: second, misses: again } = await missesOf(() => viewOverStore(store, "run-1", depsOf()));
-  const old = await viewOverStore(oldPath(store), "run-1", depsOf());
+  const old = await oldPath(() => viewOverStore(store, "run-1", depsOf()));
   assert.deepEqual([...misses, ...again], []);
   assert.notEqual(first.status, second.status, `the second view reads the run ended: ${first.status} then ${second.status}`);
   assert.ok(JSON.stringify(second).includes("Done now.") && !JSON.stringify(first).includes("Done now."));

@@ -163,14 +163,15 @@ test("the gauge's counts are the process's own: a read ahead that failed in a vi
   const warned = [];
   console.warn = (line) => warned.push(line);
   try {
-    readAheadSaid("view_read_ahead_miss", "run=run-9")("read: the store went away", "failed");
+    readAheadSaid("view", "run-9")("StoreDeadline", "failed");
   } finally {
     console.warn = warn;
   }
   for (let i = 0; i < 200 && !lines.some((line) => fieldsOf(line).read_ahead_failed === "1"); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   gauge.stop();
   assert.ok(lines.some((line) => fieldsOf(line).read_ahead_failed === "1"), lines.join("\n"));
-  assert.deepEqual(warned, ["[serve] view_read_ahead_miss run=run-9 why=failed read=read: the store went away"]);
+  assert.equal(warned.length, 1);
+  assert.match(warned[0], /^at=\S+ event=read_ahead_failed reader=view run=run-9 read=StoreDeadline$/);
 });
 
 test("a delay the monitor recorded reads past its own 20 ms sampling interval, never below 0", () => {

@@ -78,7 +78,8 @@ import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harn
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
-import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
+import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
+import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startServerGauge } from "./server-gauge.js";
@@ -6040,7 +6041,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // store's pool, which requests may hold whole while the server is busy.
       const ready = store.readiness;
       const health = await healthOf(ready ?? store, data, minFreeBytes, undefined, ready ? () => runnersRefused(ready.runners) : refusedNow);
-      return send(res, health.status === "failing" ? 503 : 200, health);
+      // The read-aheads that went wrong since the start, counts alone (host.ts ReadAheadCounts): the image's exporter
+      // reports them from here.
+      return send(res, health.status === "failing" ? 503 : 200, { ...health, read_ahead: { missed: readAheadFallbacks.missed, failed: readAheadFallbacks.failed } } satisfies Health);
     }
     // Approving a learned workflow held for its owner's OK (a step calls a tool with no price) takes the owner's
     // signed-in page alone: never a token, which a run's process, an agent's MCP client or a script may hold, nor a

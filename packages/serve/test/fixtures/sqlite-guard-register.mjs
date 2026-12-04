@@ -20,6 +20,6 @@ try {
 }
 process.on("exit", () => {
   if (!fallbacks?.missed) return;
-  process.stderr.write(`read-ahead: ${fallbacks.missed} read(s) missed in this process (view_read_ahead_miss/timeline_read_ahead_miss lines above); the read-ahead list must make every read its build makes\n`);
+  process.stderr.write(`read-ahead: ${fallbacks.missed} read(s) missed in this process (event=read_ahead_missed lines above); the read-ahead list must make every read its build makes\n`);
   process.exitCode = 1;
 });
