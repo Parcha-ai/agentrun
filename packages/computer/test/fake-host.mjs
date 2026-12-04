@@ -142,6 +142,9 @@ const START = Date.now();
  *  - born(n): the creation time of the n-th machine made (1, 2, ...), or undefined for none; default the order made;
  *  - sha: "ok" or "lie"; install: the install's exit code; initFails: words init writes before it exits;
  *  - notListening: how many bridges find no daemon before one does;
+ *  - holdsLoop: each open bridge holds node's event loop until it ends, as a real host's does (its process's pipes or
+ *    its socket are handles node waits on); the fake's own streams are in memory and hold nothing, so without this a
+ *    process whose bridges were never closed exits all the same;
  *  - box: what the daemon reports (hello patch, uid, gid, status, interfaces, reached, accepted, quiet, raised, and
  *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's); what
  *    network none's gate reads of the probe: routes (default the loopback's alone; null reads routesError back),
@@ -207,6 +210,7 @@ export function fakeHost({
 	install = 0,
 	initFails,
 	notListening = 0,
+	holdsLoop = false,
 	box: boxPatch = {},
 	display = "ok",
 	lingers,
@@ -774,6 +778,10 @@ export function fakeHost({
 				return proc;
 			}
 			m.bridges = [...(m.bridges ?? []), proc];
+			if (holdsLoop) {
+				const handle = setInterval(() => {}, 1 << 30);
+				void proc.api.wait().then(() => clearInterval(handle));
+			}
 			// Its stdout in order: a frame waits while the bridge is held (fake.stall), and every frame after it waits behind it.
 			let sent = Promise.resolve();
 			const send = (line) =>

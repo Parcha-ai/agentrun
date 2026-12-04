@@ -4,6 +4,8 @@
 // and its name), shared with network none's tripwire while its probe runs, and closed when the computer is released or
 // deleted, or once the caller and the probe are both done with it. Against the one fake host (test/fake-host.mjs).
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -443,6 +445,85 @@ test("network none: a probe the daemon answers is never tried again, whatever it
 		assert.equal(probesTried(fake, ref.id), 1, `${JSON.stringify(box)}: tried once`);
 		assert.equal(fake.bridges, 1, `${JSON.stringify(box)}: no second bridge`);
 	}
+});
+
+// How long create's connection waits for the computer's first connect (KEPT_UNTAKEN_MS in src/hosted/provider.ts): a
+// first lease no connect took by then is closed, so a process that creates and never connects is held no longer.
+const KEPT_UNTAKEN_MS = 10_000;
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+test("create's connection that no connect took within KEPT_UNTAKEN_MS is closed then: its bridge killed, a later connect reads the machine and opens its own; one a connect took inside the bound stays its caller's past it; one network none's probe still holds keeps its bridge for the probe alone", async () => {
+	const untaken = setup();
+	const taken = setup();
+	// A probe whose bound (probeMs and the call's slack) runs past KEPT_UNTAKEN_MS, held until after it.
+	const probing = deferred();
+	let runs = 0;
+	const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, onStep: async (method) => method === "exec.run" && ++runs === 2 && (await probing.promise) });
+	const probed = { fake, provider: new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, probeMs: KEPT_UNTAKEN_MS } }) };
+	const [a, b, c] = [made(await create(untaken.provider, OPEN)), made(await create(taken.provider, OPEN)), made(await create(probed.provider))];
+	const connection = made(await taken.provider.connect(b));
+	await sleep(KEPT_UNTAKEN_MS - 1_000);
+	assert.equal(kills(untaken.fake, a.id), 0, "kept for the first connect until the bound");
+	await sleep(1_500);
+	assert.equal(kills(untaken.fake, a.id), 1, "closed at the bound: its bridge killed");
+	const later = await connectCounted(untaken.fake, untaken.provider, a);
+	assert.deepEqual([later.gets, later.bridges, later.hellos], [1, 1, 1], "nothing kept: a later connect reads the machine and opens its own");
+	await made(later.connected).close();
+
+	assert.equal(kills(taken.fake, b.id), 0, "a connection a connect took inside the bound is never closed by it");
+	assert.equal((await connection.client.call("ping", {})).ok, true, "it answers past the bound");
+	await connection.close();
+	assert.equal(kills(taken.fake, b.id), 1, "its caller's close kills it");
+
+	assert.equal(kills(probed.fake, c.id), 0, "the probe still holds create's bridge past the bound");
+	const other = await connectCounted(probed.fake, probed.provider, c);
+	assert.deepEqual([other.gets, other.bridges], [1, 1], "its first lease was closed at the bound: a connect opens its own");
+	probing.resolve();
+	assert.deepEqual(await c.tripwire, { ok: true, value: undefined }, "the probe passes on its own lease");
+	await turn();
+	assert.equal(kills(probed.fake, c.id), 1, "create's bridge killed once the probe is done");
+	await made(other.connected).close();
+	for (const [{ provider }, ref] of [[untaken, a], [taken, b], [probed, c]]) made(await provider.release(ref, "delete"));
+});
+
+// A process that creates a computer and never connects to it, on a fake whose bridges hold node's event loop as a real
+// host's do (holdsLoop): the fake's own streams are in memory, so without it the process would exit whatever the provider
+// kept open, and these would prove nothing.
+const CHILD = `
+const [mode, daemonPath, fakeUrl, providerUrl] = process.argv.slice(1);
+const { fakeHost, NETWORK_DESCRIPTOR } = await import(fakeUrl);
+const { HostedProvider } = await import(providerUrl);
+const fake = fakeHost({ descriptor: NETWORK_DESCRIPTOR, holdsLoop: true });
+const provider = new HostedProvider(fake.host, { daemonPath, timeouts: ${JSON.stringify(TIMEOUTS)} });
+const made = await provider.create({ image: "img", lifetimeMs: 600_000, network: "open" }, { requestId: "child" });
+if (!made.ok) throw new Error(made.error.message);
+if (mode === "release" && !(await provider.release(made.value, "delete")).ok) throw new Error("the release failed");
+process.stdout.write("created\\n");
+`;
+/** The child's exit (its code), and how long after its create answered (after, ms); killed past the bound and 8 s. */
+async function childExit(mode) {
+	const urls = [new URL("./fake-host.mjs", import.meta.url).href, new URL("../dist/hosted/provider.js", import.meta.url).href];
+	const child = spawn(process.execPath, ["--input-type=module", "-e", CHILD, mode, DAEMON_PATH, ...urls], { stdio: ["ignore", "pipe", "pipe"] });
+	let [created, said] = [undefined, ""];
+	child.stdout.on("data", (bytes) => bytes.toString().includes("created") && (created ??= Date.now()));
+	child.stderr.on("data", (bytes) => (said += bytes));
+	const cap = setTimeout(() => child.kill("SIGKILL"), KEPT_UNTAKEN_MS + 8_000);
+	const [code, signal] = await once(child, "close");
+	clearTimeout(cap);
+	return { code, after: created === undefined ? undefined : Date.now() - created, said: signal === "SIGKILL" ? "still running past the bound and 8 s: killed" : said };
+}
+
+test("a process that creates a computer and never connects to it exits once KEPT_UNTAKEN_MS has passed: create's connection holds it no longer", async () => {
+	const { code, after, said } = await childExit("keep");
+	assert.equal(code, 0, said);
+	assert.ok(after >= KEPT_UNTAKEN_MS - 1_000, `held by create's bridge until the bound: exited ${after} ms after its create`);
+	assert.ok(after <= KEPT_UNTAKEN_MS + 3_000, `exited ${after} ms after its create, past the bound`);
+});
+
+test("a process that creates a computer and releases it exits at once: the release closed create's connection, and nothing waits for the bound", async () => {
+	const { code, after, said } = await childExit("release");
+	assert.equal(code, 0, said);
+	assert.ok(after < 3_000, `exited ${after} ms after its release`);
 });
 
 test("a create that fails after its daemon answered leaves no connection kept: the computer deleted, its bridge killed", async () => {
