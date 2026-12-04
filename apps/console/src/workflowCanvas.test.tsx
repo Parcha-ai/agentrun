@@ -429,6 +429,26 @@ describe("the canvas: the server's issues", () => {
     expect(b?.getAttribute("aria-label")).toMatch(/b's code does not parse/);
     expect(box.querySelector("[data-issue-path='/root/steps/0']")?.getAttribute("aria-label")).toMatch(/a is taken/);
   });
+  it("draws a warning the server writes as `CODE at <pointer>: <message>` on the node it names, and any other on none", async () => {
+    vi.useFakeTimers();
+    const route = { node: "route", label: "r", valuePath: "v", branches: { "x: y": { body: code("c") }, z: { body: code("d") } } };
+    const doc = flow({ node: "chain", steps: [code("a"), code("b"), route] });
+    const warnings = [
+      'STATE_PATH_UNPRODUCED at /root/steps/1: root.steps[1] (b): interpolates {answer} but no upstream node produces "answer"',
+      // A ":" in the pointer (here a branch's name) is written %3A, so the pointer ends at the first ":".
+      "STATE_PATH_UNPRODUCED at /root/steps/2/branches/x%3A y/body: root.steps[2].branches.x: y (c): interpolates {nowhere}",
+      'map "m": each item\'s result is its whole state',
+    ];
+    const validate = vi.fn(async (): Promise<WorkflowCheck> => ({ ok: true, issues: [], warnings }));
+    await mount(json(doc), { validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    const marks = [...box.querySelectorAll<HTMLElement>("[data-issue-path]")];
+    expect(marks.map((m) => m.getAttribute("data-issue-path"))).toEqual(["/root/steps/1", "/root/steps/2/branches/x: y/body"]);
+    expect(marks[0].getAttribute("aria-label")).toBe('1 warning on b: root.steps[1] (b): interpolates {answer} but no upstream node produces "answer"');
+    expect(marks[1].getAttribute("aria-label")).toMatch(/^1 warning on c: root\.steps\[2\]\.branches\.x: y \(c\): interpolates \{nowhere\}$/);
+    // The text the server sent still lists the one it pins on no node.
+    expect(box.textContent).toContain('map "m": each item\'s result is its whole state');
+  });
 });
 
 describe("the canvas, read-only and while the JSON is broken", () => {
