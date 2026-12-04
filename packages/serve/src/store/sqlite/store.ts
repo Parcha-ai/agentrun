@@ -174,6 +174,9 @@ const FINAL = FINAL_STATES.map((state) => `'${state}'`).join(", ");
  *  retry_at, not passed at the `?` it binds (the triggers' clock). It holds its trigger's room as a run in progress
  *  (roomTaken, waiting's free, held) and stays in the history (prune). */
 const holdsRoom = (f: string): string => `(${f}.status = 'sent' AND ${f}.run_id IS NULL AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
+/** Firing `f` is one its launch hook's host took and may still act on, at the `?` it binds: a start (holdsRoom) or a
+ *  message it has not delivered yet (sent to its run, with a startBy). Either stays in the history, attrs and all (prune). */
+const awaitsHost = (f: string): string => `(${f}.status = 'sent' AND ${f}.retry_at IS NOT NULL AND ${f}.retry_at >= ?)`;
 /** A trigger's firing whose message to the run the `?` binds is not written yet: due, or one the launch hook's host took
  *  for that run (sent to it with a startBy: triggers.ts handMessage), which the host's delivery writes once. The write
  *  clears retry_at, so a second delivery finds it written. */
@@ -1416,7 +1419,7 @@ class SqliteStore implements Store {
           if (!was || (change.from !== undefined && was.status !== change.from)) return undefined;
           // holdsAt: holdsRoom's own predicate, at that time.
           if (change.holdsAt !== undefined && !(was.status === "sent" && was.run_id === null && was.retry_at !== null && was.retry_at >= change.holdsAt)) return undefined;
-          if (change.startByWas !== undefined && !(was.status === "sent" && was.run_id === null && was.retry_at === change.startByWas)) return undefined;
+          if (change.startByWas !== undefined && !(was.status === "sent" && was.retry_at === change.startByWas)) return undefined;
           if (change.noRun && was.run_id !== null) return undefined;
           const settled = change.status !== undefined && change.status !== "due";
           // Out of due, a firing keeps no retry, wait, payload or attrs (unless keepAttrs), nor the reason its last try gave
@@ -1467,7 +1470,7 @@ class SqliteStore implements Store {
         }),
       pending: async () =>
         (await db.all<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0)) ORDER BY at, ${d.firingOrder}`)).map(firingOf),
-      message: async ({ triggerId, key, conversation }, runId, command, bound) => {
+      message: async ({ triggerId, key, conversation }, runId, command, bound, launchSealed) => {
         const sent = await db.transaction(async (tx) => {
           const at = now();
           await d.lockRow(tx, "triggers", "id", triggerId);
@@ -1487,6 +1490,8 @@ class SqliteStore implements Store {
           await lockCommandsOf(tx, runId);
           const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
           if (!row) throw new RunFinal(runId);
+          // A host's delivery's launch secrets, in the message's own write, as command() writes a message's.
+          if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           await tx.run(`UPDATE trigger_firings SET status = 'sent', run_id = ?, reason = NULL, ${clear} WHERE trigger_id = ? AND key = ?`, runId, triggerId, key);
           await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", at, triggerId);
           return { sent: true as const, commandId: row!.id };
@@ -1529,13 +1534,13 @@ class SqliteStore implements Store {
           const at = now();
           await d.lockRow(tx, "triggers", "id", triggerId);
           // Past the newest `history` shown firings: never a due one, a failure not yet told, a started one whose run has
-          // not ended, or a sent one its host may still start (holdsRoom). The rest leave the history: kept for their
-          // key's day when a sender's key names them, else gone.
+          // not ended, or a sent one its host may still start or deliver (awaitsHost). The rest leave the history: kept for
+          // their key's day when a sender's key names them, else gone.
           const old = await tx.all<{ key: string; by: string | null }>(
             `SELECT f.key, f.by FROM trigger_firings f LEFT JOIN runs r ON r.id = f.run_id
              WHERE f.trigger_id = ? AND f.shown = 1 AND f.status != 'due' AND NOT (f.status = 'failed' AND (f.notified IS NULL OR f.notified = 0))
                AND NOT (f.status = 'started' AND r.id IS NOT NULL AND r.state NOT IN (${FINAL}))
-               AND NOT ${holdsRoom("f")}
+               AND NOT ${awaitsHost("f")}
                AND f.key NOT IN (SELECT key FROM trigger_firings WHERE trigger_id = ? AND shown = 1 ORDER BY at DESC, ${d.firingOrder} DESC LIMIT ?)`,
             triggerId, clockNow, triggerId, history,
           );

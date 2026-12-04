@@ -980,9 +980,11 @@ export interface FiringChange {
    *  startBy not passed. Read in the settle's own transaction: a host start that pushes a startBy out (triggers.ts
    *  handedStart) leaves a firing whose window closed, or whose run started, meanwhile as it is. */
   readonly holdsAt?: number;
-  /** Written only while the firing is sent with no run and its startBy is still this one, read in the settle's own
-   *  transaction: a host start that pushed a startBy out and wrote no run puts it back (triggers.ts handedStart), unless
-   *  its run started, or another start moved it, meanwhile. */
+  /** Written only while the firing is sent and its startBy is still this one, read in the settle's own transaction: a
+   *  host start that pushed a startBy out and wrote no run puts it back (triggers.ts handedStart), unless its run
+   *  started, or another start moved it, meanwhile; a host's delivery that the run refused ends a message firing only
+   *  while no other delivery of it was written (which clears its startBy: triggers.ts undelivered). A start firing that
+   *  is sent has no run, so for one this is also "with no run". */
   readonly startByWas?: number;
   /** Written only while the firing has no run, read in the settle's own transaction (with `from`, a firing's start by a
    *  run written apart from it, triggers.ts handedRan): one a release failed, or another run started, meanwhile is left
@@ -1186,8 +1188,9 @@ export interface Triggers {
    *  `bound.reason` and nothing is queued. Undefined when the firing is gone, or neither due nor one its launch hook's
    *  host took for `runId` (sent to it with a startBy, which this write clears: triggers.ts handMessage). A run that has ended takes no
    *  message (RunFinal, as command()), and nothing is written; nor does one its `conversation` no longer reaches
-   *  (ConversationMoved, MessageFiring). */
-  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
+   *  (ConversationMoved, MessageFiring). `launchSealed`: a host's delivery's launch secrets, written with the command row
+   *  as command() writes a message's. */
+  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
   /** Every due firing waiting for its trigger's room (waits_on), oldest first, each with whether the room is there at
    *  `now` (the triggers' clock): fewer of what holds its trigger's room (roomTaken) than its max_active_runs, or no
    *  max_active_runs (cleared while the firing waited: the engine's own check decides). One read for all of them. */

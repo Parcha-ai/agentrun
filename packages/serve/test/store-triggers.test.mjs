@@ -249,3 +249,37 @@ test("a conversation's opener: recorded with its firing only on the row as read,
   await store.triggers.keepConversation({ triggerId: "trg-1", key: "C3", runId: "run-d", at: at + 4 });
   assert.deepEqual([(await store.triggers.conversation("trg-1", "C3")).runId, (await store.triggers.conversation("trg-1", "C3")).opener], ["run-d", null]);
 });
+
+test("a message firing its launch hook's host took (sent to its run, with a start_by) is delivered once: the message's write takes it only for that run, clears its start_by and seals the host's launch secrets in the same write; a second write takes nothing; a refusal's settle guarded on the start_by it read writes nothing after it; and the history keeps it, attrs and all, until its start_by", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  const due = (key) => ({ key, by: "webhook", nominalAt: clock.now, status: "due", attrs: { conversation: "C1" } });
+  await store.triggers.record("trg-1", [due("k-1")]);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-1", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  await store.triggers.record("trg-1", [due("k-2")]);
+  const startBy = clock.now + 600_000;
+  const taken = await store.triggers.settle("trg-1", "k-2", { status: "sent", runId: "run-1", keepAttrs: true, startBy, from: "due" }, { reset: true });
+  assert.deepEqual([taken.firing.status, taken.firing.runId, taken.firing.startBy, taken.firing.attrs], ["sent", "run-1", startBy, { conversation: "C1" }]);
+
+  // Past the history, within its start_by: kept with its attrs (its conversation), which the host's delivery reads.
+  await store.triggers.record("trg-1", [{ key: "k-new", by: "schedule", nominalAt: clock.now, status: "skipped" }]);
+  await store.triggers.prune("trg-1", { history: 0, dayMs: 0, keepByKey: () => false, now: startBy });
+  assert.deepEqual((await store.triggers.firing("trg-1", "k-2"))?.attrs, { conversation: "C1" }, "kept while its host may deliver it");
+
+  const steer = { kind: "steer", body: { text: "And the rollback?" } };
+  const bound = { max: 5, reason: "full" };
+  const firing = { triggerId: "trg-1", key: "k-2", conversation: "C1" };
+  assert.equal(await store.triggers.message(firing, "run-other", steer, bound), undefined, "taken for its own run alone");
+  const seen = [];
+  const sealed = (current) => (seen.push(current), new Uint8Array([7]));
+  const sent = await store.triggers.message(firing, "run-1", steer, bound, sealed);
+  assert.equal(sent?.sent, true, JSON.stringify(sent));
+  assert.equal(seen.length, 1, "the host's launch secrets sealed in the message's own write");
+  const now = await store.triggers.firing("trg-1", "k-2");
+  assert.deepEqual([now.status, now.runId, now.startBy], ["sent", "run-1", null], "delivered: its start_by cleared");
+  assert.equal(await store.triggers.message(firing, "run-1", steer, bound, sealed), undefined, "a second delivery takes nothing");
+  assert.equal(seen.length, 1);
+  assert.equal((await store.commands("run-1", 0)).length, 1, "one message");
+  assert.equal(await store.triggers.settle("trg-1", "k-2", { status: "skipped", reason: "waits on a person", from: "sent", startByWas: startBy }), undefined, "a refusal read before the delivery leaves it delivered");
+  assert.equal((await store.triggers.firing("trg-1", "k-2")).status, "sent");
+});

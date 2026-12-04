@@ -231,8 +231,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
     // moved to another agent since) writes nothing (ConversationMoved).
     const firing = { triggerId, key, conversation };
+    // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
-      const done = await store.triggers.message(firing, run.id, command, bound);
+      const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
     try {
@@ -351,14 +352,14 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         const triggerId = (from as { trigger_id: string }).trigger_id;
         // Its text is cut of what the run holds, read in the turn that writes it: a firing hands no key, but its text (its
         // content, the payload it carries) may say one the run was handed, which the run's end erases. A host's delivery
-        // is cut of what its own secrets hand too; they are sealed for no turn, since this message opens none.
+        // is cut of what its own secrets hand too, and they are sealed in the queued row's own write.
         const queued = await deps.runWrite(run.agentId, run.id, async () => message(store, run, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), options?.handed?.values), {
           answers: false,
           origin: from,
           requestId: key,
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           queue: async (command) => {
-            const done = await store.triggers.message({ triggerId, key }, run.id, command, bound);
+            const done = await store.triggers.message({ triggerId, key }, run.id, command, bound, options?.handed?.sealed);
             return done && "skipped" in done ? { skipped: done.skipped } : undefined;
           },
         }));

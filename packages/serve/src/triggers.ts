@@ -1679,9 +1679,10 @@ export class Triggers {
   }
 
   /** Firing `firing`, which run `runId` took no message of (handedMessage), ended as send and converse end one: a
-   *  conversation's event skipped in the words of `why`, a message_run's firing failed. Only while it is as it was read. */
+   *  conversation's event skipped in the words of `why`, a message_run's firing failed. Only while it is as it was read:
+   *  still due, or still sent with the startBy read (another delivery of it, written meanwhile, cleared that). */
   private async undelivered(triggerId: string, firing: FiringRow, runId: string, conversation: string | undefined, why: string | Error): Promise<void> {
-    const from = { from: firing.status };
+    const from = firing.status === "sent" && firing.startBy !== null ? { from: firing.status, startByWas: firing.startBy } : { from: firing.status };
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, ...from });
     else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, from);
   }
