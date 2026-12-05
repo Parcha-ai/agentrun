@@ -556,7 +556,8 @@ if (process.env.FAKE_FAIL) {
   process.stderr.write("Error: failed to connect to remote app server at \`" + sock + "\`\\n");
   process.exit(1);
 }
-const alt = !args.includes("--no-alt-screen");
+const config = readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8");
+const alt = !args.includes("--no-alt-screen") && !/^alternate_screen = "never"$/m.test(config);
 process.stdout.write(alt ? "\\x1b[?1049h\\x1b[H\\x1b[2JCODEX-SCREEN\\r\\n" : "INLINE-TRANSCRIPT\\r\\n");
 setTimeout(() => {
   if (alt) process.stdout.write("\\x1b[?1049l");
@@ -631,6 +632,14 @@ test("a summary longer than the room kept for it, a Codex that fails before draw
   assert.equal(inline.code, 0, inline.text);
   assert.match(inline.text, /INLINE-TRANSCRIPT/, `a TUI drawn inline keeps its transcript:\n${inline.text}`);
   assert.match(inline.text, /To reconnect, run:/, "and its summary, as today");
+
+  // A Codex home of the person's own (AGENTRUN_CODEX_HOME): its config, not the CLI's, says how Codex draws.
+  const own = join(dir, "own-codex-home");
+  mkdirSync(own);
+  writeFileSync(join(own, "config.toml"), '[tui]\nalternate_screen = "never"\n');
+  const ownHome = await inTmux(t, dir, { ...env, AGENTRUN_CODEX_HOME: own }, args);
+  assert.equal(ownHome.code, 0, ownHome.text);
+  assert.match(ownHome.text, /INLINE-TRANSCRIPT/, `a TUI drawn inline under the person's own Codex home keeps its transcript:\n${ownHome.text}`);
 });
 
 test("the TUI's config puts Codex on its own screen: the person's [tui] table kept, their alternate_screen replaced", async () => {
@@ -641,6 +650,9 @@ test("the TUI's config puts Codex on its own screen: the person's [tui] table ke
   assert.equal(own.match(/alternate_screen/g).length, 1, "one key: a second would be a config Codex refuses");
   assert.equal(tuiConfig('[tui.notifications]\nx = 1\n').match(/^\[tui\]$/gm).length, 1);
   assert.equal(tuiConfig('[tui] # mine\ntheme = "dark"\n').match(/^\[tui\]/gm).length, 1, "a header with a comment is the same table");
+  const quoted = tuiConfig('[tui]\n"alternate_screen" = "never"\ntheme = "dark"\n');
+  assert.equal(quoted.match(/alternate_screen/g).length, 1, `a quoted key is the same key: ${quoted}`);
+  assert.match(quoted, /\[tui\]\ntheme = "dark"\nalternate_screen = "always"\n/);
 });
 
 // The conversation left, by its thread: the relay reads it from what the TUI and the session say through it (the

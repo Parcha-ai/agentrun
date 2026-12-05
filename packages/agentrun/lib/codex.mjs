@@ -62,7 +62,8 @@ export function tuiConfig(own) {
       open = true;
       continue;
     }
-    if (table && key && key[1] === "alternate_screen" && /^\[\s*tui\s*\]/.test(kept.findLast((k) => k.startsWith("[")))) continue;
+    // The person's alternate_screen, bare or quoted (the same TOML key): ALT_SCREEN replaces it.
+    if (table && key && key[1].replace(/^"(.*)"$/, "$1") === "alternate_screen" && /^\[\s*tui\s*\]/.test(kept.findLast((k) => k.startsWith("[")))) continue;
     if (table === undefined ? key && OWN_KEYS.has(key[1]) : table && key) kept.push(line.trim());
   }
   const top = [];
@@ -119,13 +120,14 @@ export function summaryRows(sock, columns) {
 }
 
 /** Room under the cursor for what Codex prints once it leaves its screen, on a terminal (`out` a TTY) where Codex draws on
- *  its own screen (no --no-alt-screen): `rows` blank rows (the summary's, bounded by the terminal's height), the cursor
+ *  its own screen (no --no-alt-screen, and the TUI's config is the CLI's: no `ownHome`): `rows` blank rows (the summary's, bounded by the terminal's height), the cursor
  *  back at their top and saved there (DECSC). Codex enters its screen from that cursor and is put back on it as it
  *  leaves. `wipe()` returns there and erases down (DECRC, ED): the summary, with nothing above it. A summary longer than
  *  the room scrolls the screen, and the rows wiped are then its last ones: what the terminal showed before is kept
  *  either way. Undefined where there is no such room to keep. */
-export function leaveRoom(out, args, sock) {
-  if (out?.isTTY !== true || args.includes("--no-alt-screen")) return undefined;
+export function leaveRoom(out, args, sock, ownHome) {
+  // A Codex home of the person's own (AGENTRUN_CODEX_HOME) has its own config, not ALT_SCREEN: Codex may draw inline.
+  if (out?.isTTY !== true || args.includes("--no-alt-screen") || ownHome) return undefined;
   const rows = Math.min(summaryRows(sock, out.columns || 80), Math.max((out.rows || 24) - 2, 0));
   if (rows < 1) return undefined;
   out.write(`${"\n".repeat(rows)}\x1b[${rows}A\x1b7`);
@@ -375,7 +377,7 @@ export const CODEX = {
     // of this machine's.
     const work = join(dir, "workspace");
     mkdirSync(work, { mode: 0o700 });
-    const room = leaveRoom(io.stdout, args, sock);
+    const room = leaveRoom(io.stdout, args, sock, env.AGENTRUN_CODEX_HOME !== undefined);
     const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(args)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const ignore = () => {};
     process.on("SIGINT", ignore);
