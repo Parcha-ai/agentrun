@@ -14,14 +14,24 @@ import { usePlaceholders } from "./usePlaceholders";
 // ("{plan?}"), or words with placeholders in them. JSON types a value that
 // is not text. Each change hands the whole state on, for the form to write as one edit of the field. The last key
 // removed leaves `{}`, which gives the node nothing; where no state gives the node the whole workflow state (`whole`),
-// that is its own action, which removes the field.
+// that is its own action, which removes the field. A decision node's images are drawn the same way: a token for each
+// key and the image's path picked as a value, never JSON.
 
-/** The picker's values for a value typed as text and as JSON: a placeholder always has braces, so no name's is either. */
-const TEXT = "*", JSON_VALUE = "#";
+/** The picker's values for a value typed as text and as JSON: a placeholder always has braces, so no name's is either.
+ *  An extra value is the picker's after AS_IS, a quote no image token holds, so a token `*` or `#` is no other choice. */
+const TEXT = "*", JSON_VALUE = "#", AS_IS = '"';
 
-export function StateMapField({ label, value, whole, complete, onValue, onError }: {
+/** What a map's rows are called: a key's (`key`), its value's (`value`), the action that adds one (`add`) and what the
+ *  new key's field asks for (`hint`). A node's state is the default; a decision node's images are tokens and images. */
+export type MapWords = { key: string; value: string; add: string; hint: string };
+const STATE_WORDS: MapWords = { key: "state key", value: "value", add: "Add a key", hint: "The key's name" };
+
+/** `json`: whether a value may be JSON (a state's may; an image's is text). `extra`: values offered beside the names, as
+ *  they are written (a decision node's image tokens, which its state holds as they are). */
+export function StateMapField({ label, value, whole, complete, onValue, onError, words = STATE_WORDS, json: jsonValues = true, extra = [] }: {
   label: string; value: Record<string, unknown> | undefined; whole: boolean; complete: (prefix: string, deep?: boolean) => Completion[];
   onValue: (next: Record<string, unknown> | undefined) => void; onError: (message?: string) => void;
+  words?: MapWords; json?: boolean; extra?: readonly { value: string; label: string; description?: string }[];
 }) {
   const entries = Object.entries(value ?? {});
   // How a row's value was asked to be typed, kept until a name is picked for it.
@@ -29,8 +39,12 @@ export function StateMapField({ label, value, whole, complete, onValue, onError 
   const [adding, setAdding] = React.useState(false);
   const rows = useRowFocus(value);
   // Every name, and every path into one its schema lists, so a field of an earlier output is picked, not typed.
-  const options = complete("", true).map(({ name, from }) => ({ value: `{${name}}`, label: name, description: from }));
-  const listed = new Set(options.map((option) => option.value));
+  const named = complete("", true).map(({ name, from }) => ({ value: `{${name}}`, label: name, description: from }));
+  const options = [...named, ...extra.map((option) => ({ ...option, value: `${AS_IS}${option.value}` }))];
+  const listed = new Set(named.map((option) => option.value));
+  const asIs = new Set(extra.map((option) => option.value));
+  /** The choice a value is in the picker: a name's placeholder as it is, an extra value after AS_IS. */
+  const choiceOf = (v: string): string | undefined => listed.has(v) ? v : asIs.has(v) ? `${AS_IS}${v}` : undefined;
   const write = (next: [string, unknown][]) => { onError(); onValue(Object.fromEntries(next)); };
   const setValue = (key: string, next: unknown) => write(entries.map(([at, old]) => [at, at === key ? next : old]));
   const taken = (key: string): boolean => {
@@ -67,29 +81,29 @@ export function StateMapField({ label, value, whole, complete, onValue, onError 
     <div ref={rows.box} className="space-y-2">
       {(value === undefined ? whole : entries.length === 0) && <p data-state-note="" className="text-small text-muted-foreground">{value === undefined ? "Reads the whole workflow state." : "Reads nothing."}</p>}
       {entries.map(([key, v]) => {
-        const as = typed.get(key) ?? (typeof v !== "string" ? "json" : v !== "" && !listed.has(v) ? "text" : undefined);
+        const as = typed.get(key) ?? (typeof v !== "string" ? (jsonValues ? "json" : "text") : v !== "" && choiceOf(v) === undefined ? "text" : undefined);
         return (
           <div key={key} {...rows.row(key)} className="space-y-1.5">
             <div className="grid grid-cols-[minmax(0,9rem)_minmax(0,1fr)_auto] items-center gap-2">
-              <DraftText one code label={`state key ${key}`} value={key} onCommit={(to) => rename(key, to.trim())} />
-              <Picker label={`${key} value`} value={as === "json" ? JSON_VALUE : as === "text" ? TEXT : String(v)} placeholder="Pick a name" className="w-full"
+              <DraftText one code label={`${words.key} ${key}`} value={key} onCommit={(to) => rename(key, to.trim())} />
+              <Picker label={`${key} ${words.value}`} value={as === "json" ? JSON_VALUE : as === "text" ? TEXT : choiceOf(String(v)) ?? String(v)} placeholder="Pick a name" className="w-full"
                 options={[...options, { value: TEXT, label: "Other…", description: "Text: a path into a name, an optional read, or words with placeholders in them." },
-                  { value: JSON_VALUE, label: "JSON…", description: "A number, yes or no, null, a list or an object." }]}
+                  ...(jsonValues ? [{ value: JSON_VALUE, label: "JSON…", description: "A number, yes or no, null, a list or an object." }] : [])]}
                 onChange={(next) => {
                   setTyped((all) => new Map([...all].filter(([at]) => at !== key).concat(next === TEXT ? [[key, "text"]] : next === JSON_VALUE ? [[key, "json"]] : [])));
-                  if (next !== TEXT && next !== JSON_VALUE) setValue(key, next);
+                  if (next !== TEXT && next !== JSON_VALUE) setValue(key, next.startsWith(AS_IS) ? next.slice(AS_IS.length) : next);
                 }} />
               <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${key}`} onClick={() => write(entries.filter(([at]) => at !== key))}><X aria-hidden /></Button>
             </div>
-            {as === "text" && <ValueText label={`${key} value, typed`} value={typeof v === "string" ? v : JSON.stringify(v)} complete={complete} focus={typed.has(key)} onCommit={(text) => { setValue(key, text); return true; }} />}
-            {as === "json" && <ValueText label={`${key} value, JSON`} value={JSON.stringify(v)} complete={complete} focus={typed.has(key)} onCommit={(text) => json(key, text)} />}
+            {as === "text" && <ValueText label={`${key} ${words.value}, typed`} value={typeof v === "string" ? v : JSON.stringify(v)} complete={complete} focus={typed.has(key)} onCommit={(text) => { setValue(key, text); return true; }} />}
+            {as === "json" && <ValueText label={`${key} ${words.value}, JSON`} value={JSON.stringify(v)} complete={complete} focus={typed.has(key)} onCommit={(text) => json(key, text)} />}
           </div>
         );
       })}
       <div className="flex gap-2">
         {adding
-          ? <div {...rows.row("")} className="flex-1"><DraftText one code label="new state key" placeholder="The key's name" value="" onCommit={add} /></div>
-          : <Button type="button" size="xs" onClick={() => setAdding(true)}>Add a key</Button>}
+          ? <div {...rows.row("")} className="flex-1"><DraftText one code label={`new ${words.key}`} placeholder={words.hint} value="" onCommit={add} /></div>
+          : <Button type="button" size="xs" onClick={() => setAdding(true)}>{words.add}</Button>}
         {value !== undefined && whole && <Button type="button" size="xs" variant="ghost" onClick={() => { onError(); onValue(undefined); }}>Read the whole workflow state</Button>}
       </div>
     </div>
