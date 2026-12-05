@@ -15,7 +15,7 @@ import { KINDS } from "./kinds/index.mjs";
 import { cleanUp, cleanupChecks, sandboxCheck } from "./lib/cleanup.mjs";
 import { client, loadToken, mask, now } from "./lib/core.mjs";
 import { createReport } from "./lib/report.mjs";
-import { LIMITS, PLAN, SCENARIOS } from "./lib/scenarios.mjs";
+import { LIMITS, PLAN, SCENARIOS, searchUnjudged } from "./lib/scenarios.mjs";
 import { parkScenario, tuiKit, tuiScenario } from "./lib/tui.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -78,6 +78,7 @@ for (const name of kinds) {
     process.stdout.write(`# == ${name} ${sc}\n`);
     try { await SCENARIOS[sc](x); } catch (e) { R.check(sc, "scenario_crashed", false, e?.stack ?? String(e), { kind: name }); }
   }
+  searchUnjudged(x);
   if (want("tui") && !S.unsupported) {
     process.stdout.write(`# == ${name} tui\n`);
     if (!o.cli) R.skip("tui", "cli", "no --cli: the TUI walk needs the CLI under test", { kind: name });

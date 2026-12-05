@@ -3169,6 +3169,12 @@ export const COMMANDS = [
         ],
         "required": false,
         "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
+      },
+      {
+        "name": "AgentRun-Fetch-Group",
+        "type": "string",
+        "required": false,
+        "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
       }
     ],
     "bodyFlags": [
@@ -3921,6 +3927,12 @@ export const COMMANDS = [
         ],
         "required": false,
         "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
+      },
+      {
+        "name": "AgentRun-Fetch-Group",
+        "type": "string",
+        "required": false,
+        "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
       }
     ],
     "bodyFlags": [

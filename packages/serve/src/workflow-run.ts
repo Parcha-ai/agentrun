@@ -38,6 +38,24 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** One thing wrong with a workflow, at its JSON Pointer path (empty for its root). */
 export type WorkflowIssue = { path: string; code: string; message: string };
 
+/** The node at JSON Pointer `path` in `workflow`. */
+const nodeAt = (workflow: unknown, path: string): any => path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
+
+/** The pointer of the second node named `label`, as the durable runner names a node: a child workflow's steps
+ *  `<invocation>/<step>` (dsl recovery/driver.ts labelsOf); "" when none is found. */
+function secondLabelled(workflow: Workflow, label: string, inspect: (workflow: Workflow) => { nodes: Array<{ path: string; parent?: string; kind: string }> }): string {
+  const nodes = inspect(workflow).nodes;
+  const byPath = new Map(nodes.map((entry) => [entry.path, entry]));
+  const named = nodes.filter((entry) => {
+    const own = nodeAt(workflow, entry.path)?.label;
+    if (typeof own !== "string") return false;
+    let full = own;
+    for (let up = byPath.get(entry.parent ?? ""); up; up = byPath.get(up.parent ?? "")) if (up.kind === "workflow") full = `${nodeAt(workflow, up.path)?.label}/${full}`;
+    return full === label;
+  });
+  return named[1]?.path ?? "";
+}
+
 /**
  * Every issue a save of `workflow` as a workflow revision refuses, as POST /workflows/validate lists them, and its
  * warnings. The issues: the DSL's structural validation (code not run, no input), and what the durable runner refuses
@@ -57,7 +75,7 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
   if (tools) {
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
-      const node = entry.path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
+      const node = nodeAt(workflow, entry.path);
       if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node "${node.label}" uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
     }
   }
@@ -66,7 +84,8 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
   const driver = await openRecovery(memoryStore(), workflow as Workflow, { key: "check" });
   const refusal = driver.preStepRefusal;
   await driver.close();
-  if (refusal) issues.push(refusal.kind === "duplicate_label" ? { path: "", code: "DUPLICATE_LABEL", message: refusal.message } : { path: "", code: `DURABLE_${refusal.code}`, message: refusal.message });
+  // A label on two nodes is at the second one's pointer, so an editor draws it on that node.
+  if (refusal) issues.push(refusal.kind === "duplicate_label" ? { path: secondLabelled(workflow as Workflow, refusal.label, inspectWorkflow), code: "DUPLICATE_LABEL", message: refusal.message } : { path: "", code: `DURABLE_${refusal.code}`, message: refusal.message });
   return { issues, warnings };
 }
 

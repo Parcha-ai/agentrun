@@ -73,7 +73,12 @@ test("what the durable runner refuses before any step is an issue too: two nodes
   twice.root.steps[1].label = "Private label";
   twice.root.steps[0].label = "Private label";
   const { issues } = await workflowIssues(twice, TOOLS);
-  assert.deepEqual(issues.map(({ code }) => code), ["DUPLICATE_LABEL"]);
+  // At the second node's pointer, so an editor draws it on that node.
+  assert.deepEqual(issues.map(({ path, code }) => [path, code]), [["/root/steps/1", "DUPLICATE_LABEL"]]);
+  // A label repeated inside a route's branch is at that node's own pointer.
+  const nested = workflowDoc();
+  nested.root.steps[1].branches.slow.body.label = "stock";
+  assert.deepEqual(await codes(nested, TOOLS), [["/root/steps/1/branches/slow/body", "DUPLICATE_LABEL"]]);
 });
 
 test("a run in the driver's keyed layout is not read here, and a read with no journal or context is refused in words", async () => {
