@@ -6485,6 +6485,15 @@ export type GetTemplateResponse = {
     triggers: Array<Record<string, unknown>>;
     skills: Array<string>;
     evals: Array<string>;
+    samples?: Array<{
+      name: string;
+      title: string;
+      files: Array<{
+        path: string;
+        size: number;
+      }>;
+      input: Record<string, unknown>;
+    }>;
   };
   instructions: string;
   skill_files: Record<string, string>;
@@ -6602,6 +6611,15 @@ export type ImportTemplateResponse = {
     triggers: Array<Record<string, unknown>>;
     skills: Array<string>;
     evals: Array<string>;
+    samples?: Array<{
+      name: string;
+      title: string;
+      files: Array<{
+        path: string;
+        size: number;
+      }>;
+      input: Record<string, unknown>;
+    }>;
   };
   instructions: string;
   skill_files: Record<string, string>;
@@ -6712,6 +6730,15 @@ export type ListTemplatesResponse = {
     triggers: Array<Record<string, unknown>>;
     skills: Array<string>;
     evals: Array<string>;
+    samples?: Array<{
+      name: string;
+      title: string;
+      files: Array<{
+        path: string;
+        size: number;
+      }>;
+      input: Record<string, unknown>;
+    }>;
   }>;
 };
 

@@ -1797,7 +1797,7 @@ const NULLABLE_STRING = { type: ["string", "null"] };
 const TEMPLATE_ORIGIN_MARK = { "x-agentrun-serve": "template-import/1" };
 /** template-tiers-here/1: the models a package's subagents would run on here, as apply would keep them. */
 const TEMPLATE_TIERS_MARK = { "x-agentrun-serve": "template-tiers-here/1" };
-const TEMPLATE = closed({
+const TEMPLATE = closedWith({
   id: { type: "string", description: "Its id here, the one apply and delete take: a bundled package's name (`kyb`), an imported one's source without its ref (`github:<owner>/<repo>[/<path>]`), or an uploaded one's `upload:<name>` (POST /templates/import with `files`), so a bundled package and an imported one of the same name are two packages.", ...TEMPLATE_ORIGIN_MARK },
   bundled: { type: "boolean", description: "True for a package this server ships; false for one imported (POST /templates/import).", ...TEMPLATE_ORIGIN_MARK },
   source: { type: ["string", "null"], description: "An imported package's source as it was given, normalized: `github:<owner>/<repo>[/<path>][@<ref>]`; an uploaded one's, its id (`upload:<name>`). Null for a bundled one.", ...TEMPLATE_ORIGIN_MARK },
@@ -1885,6 +1885,15 @@ const TEMPLATE = closed({
   triggers: { type: "array", items: { type: "object" }, description: "The triggers apply makes on its agent: POST /triggers bodies with no agent_id, placeholders unfilled. A trigger's `enabled` may be `${parameters.<name>}`, a boolean parameter with a default: apply makes it on or off by that value." },
   skills: { type: "array", items: { type: "string" } },
   evals: { type: "array", items: { type: "string" }, description: `Its eval cases (evals/<case>/: prompt.md and graders of ${GRADER_TYPES.join(", ")}); none runs here.` },
+}, {
+  samples: {
+    type: "array", description: "Its samples (agent.md's `samples`): files under samples/ a person runs the agent on, each with its run's input. A run on one uploads each file (POST /files) and names them in `file_ids`, so each lands at inputs/<file>, with `input` as written. Absent: none.",
+    items: closed({
+      name: { type: "string" }, title: { type: "string" },
+      files: { type: "array", minItems: 1, maxItems: 20, items: closed({ path: { type: "string", description: "`samples/<file>`." }, size: { type: "integer", minimum: 0, description: "Its bytes." } }) },
+      input: { type: "object", description: "The run's input, checked against the package's input (a workflow package's: its workflow's)." },
+    }),
+  },
 });
 /** One file of an uploaded package (POST /templates/import `files`), and of an exported one. */
 const PACKAGE_FILE = closed({
