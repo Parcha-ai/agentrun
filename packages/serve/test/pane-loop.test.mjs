@@ -44,6 +44,7 @@ const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
+const FAKE_AGY_ASKS = fileURLToPath(new URL("./fixtures/fake-agy-asks.mjs", import.meta.url));
 const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
@@ -790,6 +791,53 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
 
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("an agy pane on OpenRouter (no model gateway), its model named as the start names it: each answer is booked at its price, so the run's $2 cap keeps letting it ask", { timeout: 120_000 }, async (t) => {
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  // OpenRouter, in this process: the route's translation (gemini-chat-fetch.ts) asks its chat completions here.
+  const asked = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
+    asked.push(JSON.parse(String(init.body)).model);
+    const chunks = [
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "gen-1", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100 } },
+    ];
+    return new Response(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+  });
+  const said = () => logged.join("\n");
+  // agy starts when a terminal attaches: its screen says what each turn was answered.
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  let ended;
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 }).then((r) => (ended = r));
+  await until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written) || ended, "both turns asked").catch((error) => assert.fail(`${error.message}: ${JSON.stringify(screen.written)} ${said()}`));
+  assert.equal(ended, undefined, `the terminal ended: ${JSON.stringify(ended)} ${JSON.stringify(screen.written)} ${said()}`);
+  input(Buffer.from([0x1d]));
+  await done;
+  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+  assert.match(screen.written, /ASKED 200 one\r/, "the first turn answered");
+  assert.match(screen.written, /ASKED AGAIN 200 one\r/, `the second turn answered, not refused for the cap: ${JSON.stringify(screen.written)}`);
+  await until(async () => (await turns()).length >= 2, `two answers booked: ${said()}`);
+  assert.doesNotMatch(said(), /spend_cap_reached/, "no request refused for the cap");
+  const booked = await turns();
+  assert.equal(booked.length, 2, JSON.stringify(booked));
+  // Gemini 4 Neon at Google's list price, which OpenRouter bills: $3 in, $15 out per million tokens.
+  for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
+  assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
 });
 
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
