@@ -38,6 +38,8 @@ export const ENTRIES = {
   "store/sqlite/worker": "serveFile",
   "workspace/grep-worker": "serveFile",
   "cli-learning/entry": "serveFile: the Claude Code and Codex hooks `learning connect` writes run it",
+  "runner/pi-pane-extension": "serveFile: a pane's pi loads it as its one extension (runner/pi-attach.ts)",
+  "runner/pane-sh": "serveFile: a Claude pane's Bash runs it as its shell prefix (runner/claude-attach.ts); it imports nothing",
   "native/remote-worker-bridge": "a worker command a remote host starts by path",
   // What an image built on this package imports by path: the server's own (docker/ffmpeg-check.mjs,
   // scripts/bake-harnesses.mjs, scripts/dial-conformance.mjs, docker/image-custody-check.mjs) and a derived image's

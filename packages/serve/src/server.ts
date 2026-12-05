@@ -1,5 +1,7 @@
-import { decidingNow, decisionPlaces, modelsInFlight } from "./in-flight.js";
+import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
+import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -55,14 +57,15 @@ import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import type { Revision, RunOrigin } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
 import { agentPackage } from "./agent-package.js";
 import { uuidv7 } from "./ids.js";
 import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, externalKey, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
-import { DECISION_ADAPTER, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
+import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
+import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
@@ -74,7 +77,7 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
-import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
+import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
@@ -92,6 +95,7 @@ import { askReplay, type ReplayAsk, ReplayRefused, replayView } from "./runner/p
 import { agentLearning, changeWorkflow, correctionsView, correctionsWrite, learningLog, pendingCount, readLearnedFile, sendText, statusesOf, textBody, workflowAtDigest, workflowRevisions } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
+import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -106,16 +110,16 @@ import { hostFix, hostName, isLoopbackName, loopbackNames, movedFix } from "./ho
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
-import { type ComputerOf, computerView, type JournalEntry, lapsedOf, sessionIn } from "./computer-view.js";
+import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredViewer, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
-import { durationMs, logLine } from "./print.js";
+import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
-import { keepPresence, messageFieldsKnown, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
+import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, modeOf, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
@@ -274,14 +278,14 @@ import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { addressForms, openCalendar } from "./calendar/address.js";
 import { calendarRoute } from "./calendar/routes.js";
-import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilSettingsFromEnv, inArchilMode, loadArchilSettings, noExecRegionOf, noExecWords, runDiskKept, runDiskKey } from "./archil-settings.js";
+import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, noExecRegionOf, noExecWords, runDiskKept, runDiskKey } from "./archil-settings.js";
 import { learningWorkKey } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals, settingsComputerRoute } from "./computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
-import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeRun, purgingKey } from "./agent-delete.js";
+import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeBegun, purgeRun, purgingKey } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
@@ -289,8 +293,9 @@ import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
-import { redacted, redactedOutput } from "./key-refusal.js";
+import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
+import { BODY_FIELDS, HANDED_SECRET_FIELDS, MESSAGE_FIELDS, RUN_FIELDS } from "./body-fields.js";
 
 export const CONTRACT = "agentrun.v2/0";
 
@@ -317,7 +322,9 @@ const MAX_WAIT_MS = 25_000;
 const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
+/** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
+export const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -1002,6 +1009,8 @@ export const ROUTES: readonly Route[] = [
   { method: "DELETE", pattern: /^\/triggers\/([^/]+)$/, name: "deleteTrigger" },
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/fire$/, name: "fireTrigger" },
   { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings$/, name: "listTriggerFirings" },
+  { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)$/, name: "getTriggerFiring" },
+  { method: "GET", pattern: /^\/triggers\/([^/]+)\/conversations\/([^/]+)$/, name: "getTriggerConversation" },
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)\/release$/, name: "releaseTriggerFiring" },
   { method: "POST", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "rotateTriggerSecret" },
   { method: "GET", pattern: /^\/templates$/, name: "listTemplates" },
@@ -1351,8 +1360,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  `raises`: a run's start takes `raises: "never"` (raises/1, paid-calls.ts Ledger.raises), so a caller sends it only
      *  to a server that takes it. `cap_pricing`: a run's start takes `cap_pricing: "expected"` (cappricing/1, the kernel
      *  cap's capPricing), likewise. `ceiling`: a run's start and a raise take `ceiling_usd` (ceiling/1), how far its host
-     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true },
+     *  may raise its cap without asking anyone, which the wrap-up counts to (kernel cap capReachOf). `rates`: a run's start
+     *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
+     *  its cap and allowances are the host's dollars. */
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, rates: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -1617,7 +1628,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A refused OLLAMA_HOST lists nothing (ollama-provider.ts baseOf): said once, at the start, in the base rule's words,
   // which never hold the value (a user or password in it stays unsaid).
   const ollamaRefused = ollamaHostRefused(base);
-  if (ollamaRefused) log ? log(logLine("ollama_host_refused", { line: ollamaRefused })) : void process.stderr.write(`agentrun-serve: ${ollamaRefused}\n`);
+  if (ollamaRefused) log ? log(logLine("ollama_host_refused", { line: ollamaRefused, level: "warn" })) : void process.stderr.write(`agentrun-serve: ${ollamaRefused}\n`);
   // The table, loaded once here: a harness module that is missing, names a built-in harness or gives half an entry refuses
   // the start, in words, before anything else opens.
   // The harness ids a definition may name here: the table's, the built-in ones and those the modules add, and one the
@@ -1660,7 +1671,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // held the loop.
   loopWatch.onStall((heldMs) => {
     const doing = loopDoing.during(heldMs).map((work) => `${work.label} ${work.ms}ms`).join(", ");
-    const line = logLine("server_loop_stall", { held_ms: Math.round(heldMs), doing: doing || "none" });
+    const line = logLine("server_loop_stall", { held_ms: Math.round(heldMs), doing: doing || "none", level: "warn" });
     log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
   });
   // The packages served: the bundled ones, read and checked before the start, and those imported here, which the store
@@ -1668,7 +1679,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const registry = new TemplateRegistry(templates);
   // The marketplace's list (marketplace.ts), read when the console or a caller asks for it, never at the start.
   const marketplace = new Marketplace(options.marketplace !== undefined ? options.marketplace : marketplaceUrlOf(process.env, Boolean(options.faux)));
-  await loadImported({ registry, store }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why })));
+  await loadImported({ registry, store }, (id, why) => log?.(logLine("template_import_skipped", { template: id, why, level: "warn" })));
   stopObservationRetention = await maintainObservations(new Observations(store), {
     onError: () => { process.stderr.write("agentrun-serve: observation retention failed; retrying on the next sweep\n"); },
   });
@@ -1730,7 +1741,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (refusedHosts.has(host) || refusedHosts.size >= 256) return;
     refusedHosts.add(host);
     const line = refusedHostWords(host);
-    log ? log(logLine("live_host_refused", { host, line })) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+    log ? log(logLine("live_host_refused", { host, line, level: "warn" })) : void process.stderr.write(`agentrun-serve: ${line}\n`);
   } };
   // A runner in a process of its own that relays its dials (dial-relay.ts): one whose attach listener said it is there
   // within RUNNER_STALE_MS on the store's clock (liveRelays), at a host this server dials.
@@ -1753,7 +1764,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const routeTick = options.apiOnly !== true
     ? setInterval(() => {
       const ticked: Promise<void> = attach.tick()
-        .catch((error: unknown) => attachLog("computer_route_tick_failed", { error: error instanceof Error ? error.message : String(error) }))
+        .catch((error: unknown) => attachLog("computer_route_tick_failed", { error: error instanceof Error ? error.message : String(error), level: "error" }))
         .finally(() => void routeTicks.delete(ticked));
       routeTicks.add(ticked);
     }, PAIRED_ROUTE_MS)
@@ -1812,14 +1823,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Their names alone, never an address. Nothing is said when there are none.
   const offList = options.apiOnly ? await offApiOnlyMcpServers(store) : [];
   if (offList.length) {
-    const fields = { count: offList.length, servers: offList.join(","), line: `runs that grant these per_run MCP servers the API token saved are refused, nothing sent, until ${API_ONLY_MCP_ORIGINS_ENV} lists their origin` };
+    const fields = { count: offList.length, servers: offList.join(","), line: `runs that grant these per_run MCP servers the API token saved are refused, nothing sent, until ${API_ONLY_MCP_ORIGINS_ENV} lists their origin`, level: "warn" };
     log ? log(logLine("api_only_mcp_off_list", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("api_only_mcp_off_list", fields)}\n`);
   }
   // And the Composio servers the token saved before its users were namespaced, which may call as the owner's user: refused
   // at every claim (composioOutsideNamespace) until deleted. Their names alone, never a user or an address.
   const outside = options.apiOnly ? await composioOutsideNamespaceServers(store) : [];
   if (outside.length) {
-    const fields = { count: outside.length, servers: outside.join(","), line: "runs that grant these Composio servers the API token saved before its Composio users were namespaced are refused, nothing sent: delete each, then save it again" };
+    const fields = { count: outside.length, servers: outside.join(","), line: "runs that grant these Composio servers the API token saved before its Composio users were namespaced are refused, nothing sent: delete each, then save it again", level: "warn" };
     log ? log(logLine("api_only_composio_outside_namespace", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("api_only_composio_outside_namespace", fields)}\n`);
   }
   // Said once at an API-only start with no launch hook, at error level: each decision its host would make that no one
@@ -1912,7 +1923,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   let learningJudgeStop: (() => Promise<void>) | undefined;
   if (options.apiOnly && options.launchHook) {
     const unbeside = besideLearningJudge(data, options.launchHook);
-    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line) => (log ? log(logLine("learning_judge", { line })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
       unbeside();
       await relay.close();
@@ -1969,7 +1980,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // setting changes, the drop here included. A server whose user may not use the saved login's folders (its home, or
   // those its env gives this machine's login: loginRefused) keeps it, refused in words, and logs why.
   const claudeSignIns = new ClaudeSignIns({ limitMs: options.claudeSignInLimitMs });
-  await dropRefusedLogin(claudeSignIns, store.settings, loginOff ?? oneOwner.refused(), base, (line) => (log ? log(logLine("claude_login", { line })) : void process.stderr.write(`agentrun-serve: ${line}\n`)));
+  await dropRefusedLogin(claudeSignIns, store.settings, loginOff ?? oneOwner.refused(), base, (line) => (log ? log(logLine("claude_login", { line, level: "warn" })) : void process.stderr.write(`agentrun-serve: ${line}\n`)));
   // The status checks' folders a server killed mid-check left in the temporary folder, each with a copy of the account
   // file (the harness's sweepClaudeStatusFolders): this user's alone, and only once the check has ended by the end it
   // wrote in its folder, so a check another server on this host runs now stays. Where the mode is there, as status
@@ -2040,9 +2051,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (mine === probes) probing = from;
       const started = performance.now();
       const next = await harnessOffers(offersEnvOf(env));
-      log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started) }));
       // Only the harnesses this server offers (harness-allow.ts): one it does not is in no list it shows.
       const allowed = await harnessesAllowed();
+      // The operator's log says which are off for serving others and the setting that offers them: the API's refusal
+      // names neither (harnessRefusal).
+      const off = "dropped" in allowed ? [...allowed.dropped] : [];
+      log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started), ...(off.length ? { off_serving_others: off.join(","), offered_by: SERVE_HARNESSES_ENV } : {}) }));
       if (mine !== probes) return;
       [offers, offersFrom, offeredNow] = [allowedOnly(allowed, next, (offer) => offer.id), from, allowed];
       recompose();
@@ -2061,7 +2075,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // server listens and knows its own address (ownOriginOf, below). Its items keep no console link (a list adds the one for
   // the address its request reached), so the origin here is never served.
   const lister = createLister(store, () => viewDepsFor(ownOriginOf()), {
-    log: (what, error) => log?.(logLine(what, { error: error.message })),
+    log: (what, error) => log?.(logLine(what, { error: error.message, level: "error" })),
     // Once per start: whether it relisted the failed runs' listings, and how many rows it marked (run-listing.ts).
     relisted: ({ keyed, marked }) => log?.(logLine("run_listing_relist", { keyed: String(keyed), marked })),
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
@@ -2277,7 +2291,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // in AgentRun's image (the deploy walk's) says the image's words; `probeContainer` pins it for a test.
   // The probe names Docker's architecture too, which says which computerd build a Docker computer binds (below).
   let dockerArch: string | undefined;
-  const found = await placeOffers(env, { keyOf: keyReader(store, seal.key, env), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}) });
+  const found = await placeOffers(env, { keyOf: keyReader(store, seal.key, env), settings: archilProviderSettings(await loadArchilSettings(store, env).catch(() => undefined)), fauxDocker, dockerArch: (arch) => (dockerArch = arch), ...(options.probeContainer ? { container: options.probeContainer } : {}) });
   // Docker answers here: the local box (on this machine's container engine) is available.
   const docker = found.some((offer) => LOCAL_BOXES.includes(offer.id) && offer.available);
   // Under --faux, the mountinfo a test gives (fauxMountinfo, or FAUX_MOUNTINFO_ENV in the process's own environment, which
@@ -2288,7 +2302,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // for a server in a container given Docker's socket; or none, and docker is unavailable, saying why. Under --faux, a
   // host's unless the test gives a container's mountinfo. Only on Linux: a container of a Docker's own is a Linux one.
   const dockerPaths: DockerPaths = fauxDocker || !docker || process.platform !== "linux" ? { here: true } : options.faux ? (fauxMountinfo ? await dockerPathsOf(env, data, { mountinfo: await readFile(fauxMountinfo, "utf8"), inContainer: true }) : { here: true }) : await dockerPathsOf(env, data);
-  if ("reason" in dockerPaths) log?.(logLine("box_paths", { reason: dockerPaths.reason }));
+  if ("reason" in dockerPaths) log?.(logLine("box_paths", { reason: dockerPaths.reason, level: "warn" }));
   // A run's Docker computer mounts the run's folder, and the computer's daemon, by this server's paths: as they are on
   // its Docker's own host, or as its named data volume's subpaths from a container of that Docker's (compose.yaml).
   // Any other layout, or a daemon of another machine (DOCKER_HOST, or the current context's endpoint: box-paths.ts
@@ -2310,7 +2324,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // containers it left. The close cuts a read in flight (its client killed) and stop() awaits the retry last, so the
   // read's container is removed within the stop's deadline (docker-host-addresses.ts REMOVE_MS).
   const boxesOf = (hostAddresses: { addresses: readonly string[]; why?: string } | undefined): BoxOffer[] => {
-    if (hostAddresses) log?.(logLine("docker_host_addresses", { addresses: hostAddresses.addresses.join(",") || "none", ...(hostAddresses.why ? { read: hostAddresses.why } : {}) }));
+    if (hostAddresses) log?.(logLine("docker_host_addresses", { addresses: hostAddresses.addresses.join(",") || "none", ...(hostAddresses.why ? { read: hostAddresses.why, level: "warn" } : {}) }));
     const dockerRefused = dockerUnrunnable ?? (hostAddresses && hostAddresses.addresses.length === 0 ? noHostAddresses(hostAddresses.why ?? "the read through Docker's socket found none") : undefined);
     // Each box with what it reaches (place-offers.ts withNetworks).
     const offers = withNetworks(found, boxAllow, { ...(dockerRefused !== undefined ? { refused: dockerRefused } : {}), ...(hostAddresses ? { hostAddresses: hostAddresses.addresses } : {}), faux: fauxDocker });
@@ -2390,6 +2404,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A provider's key set where the server starts is one of its secrets, held off process.env (secrets.ts): read by name
     // from what the server was started with, as computerReady below reads it.
     store, sealKey, tools: kindTools, mode: folderModeOf(store, process.env), noExec: () => noExecNow(), env: withSecrets(process.env, "own"),
+    // Archil's sandboxes in Mode 2's region (archil-settings.ts archilProviderSettings), read at each call as the claim reads it.
+    settings: async () => archilProviderSettings(await loadArchilSettings(store, process.env)),
     // Each with its route (who holds it, on which runner, and why a route was refused), and online while relayed.
     paired: { rows: () => store.pairedComputers.list(), viewOf: async (row, serves, runsRefused) => pairedView(row, attachHub, serves, runsRefused, await readRoute(store.settings, row.id), attach.relayedTo(row.id) !== undefined) },
     runnerApart: options.runnerApart === true,
@@ -2430,7 +2446,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const row = paired.find((one) => one.id === setting.provider);
     const offline = row ? pairedRefusal(row, { online: (id) => attachHub.online(id) || attach.relayedTo(id) !== undefined }) : undefined;
     if (offline) return { refused: offline };
-    return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), runnerKeys(), dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined));
+    return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), runnerKeys(), dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(await loadArchilSettings(store, process.env)));
   };
   /** Where a run of an agent with computer `setting` has its shell here now (resolve-computer.ts runShellOf, in the
    *  folder mode of now, over the registry the claim reads): what runnable.ts lets a sandbox-only tool on the runner by,
@@ -2618,7 +2634,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // are, so they stay held values its uploads are scrubbed with.
   await (options.shareHost ? webhooks.readSecrets() : webhooks.load());
   // Where an earlier version kept the webhook: no longer read.
-  if (existsSync(join(data, WEBHOOK_FILE))) log?.(logLine("webhook", { condition: "webhook_left_over", file: join(data, WEBHOOK_FILE), effect: "not read: the webhook is kept in the store now; set it again with PUT /v2/settings/webhook" }));
+  if (existsSync(join(data, WEBHOOK_FILE))) log?.(logLine("webhook", { condition: "webhook_left_over", file: join(data, WEBHOOK_FILE), effect: "not read: the webhook is kept in the store now; set it again with PUT /v2/settings/webhook", level: "warn" }));
   secretStores.add("webhook", () => webhooks.signingSecrets());
   // Slack (slack.ts): the webhook's outbox under its own channel, its URL the credential, sealed and cut like a secret.
   const slack = new SlackPosts(store, sealKey, (fields) => (log ? log(logLine("slack", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("slack", fields)}\n`)), {
@@ -2659,7 +2675,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       sweeping = sweeping.then(async () => {
         const removed = await archilFiles.sweep(uploadRetention, runKeepsUploads(store));
         if (removed.length) log?.(logLine("uploads_expired", { removed: removed.length }));
-      }).catch((error: Error) => void log?.(logLine("uploads_sweep_failed", { why: String(error?.message ?? error).slice(0, 300) })));
+      }).catch((error: Error) => void log?.(logLine("uploads_sweep_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })));
     };
     const uploadsTimer = setInterval(sweepUploads, UPLOAD_SWEEP_EVERY_MS);
     uploadsTimer.unref();
@@ -2681,7 +2697,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const installs: Record<string, HarnessInstall> = Object.fromEntries(installed.map(({ entry, pins }) => {
     const lock = options.harnessLocks?.[entry.id];
     // npm past its SIGTERM's grace (it waits on a tarball once it writes): killed, and the line says so.
-    const onKilled = () => log?.(logLine("harness_install_killed", { harness: entry.id, said: `npm did not stop within ${NPM_STOP_GRACE_MS / 1000} s of SIGTERM; killed` }));
+    const onKilled = () => log?.(logLine("harness_install_killed", { harness: entry.id, said: `npm did not stop within ${NPM_STOP_GRACE_MS / 1000} s of SIGTERM; killed`, level: "warn" }));
     return [entry.id, new HarnessInstall(entry, installDirOf(data, entry.id), pins, options.harnessInstall ?? ((entry, dir, pins, signal) => npmInstall(entry, dir, pins, { signal, onKilled, ...(lock ? { lock } : {}) })), (ms) => {
       log?.(logLine("harness_installed", { harness: entry.id, ms, dir: installDirOf(data, entry.id) }));
       void probe(`${entry.id}_installed`).catch(() => undefined);
@@ -2692,16 +2708,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // it), since no install runs again until the pin changes. Not waited for; the close waits for it (install.stop).
   for (const install of Object.values(installs)) void install.needed().catch(() => undefined);
   // A capped start prices each OpenRouter Decisions model a workflow pins (runnable.ts) from OpenRouter's public catalog,
-  // read once for this server (and again after a read that failed), through the faux one under --faux.
-  let pricing: Promise<{ priceOf(model: string): Promise<unknown> }> | undefined;
-  const readPrices = new Map<string, unknown>();
-  const decisionPrice = async (model: string): Promise<unknown> => {
+  // read once for this server (and again after a read that failed), through the faux one under --faux. The same read
+  // lists openrouter's models in capabilities (listedDecisionModels).
+  let pricing: Promise<PricedModels & ListedModels> | undefined;
+  // The provider once made, for a look that never waits.
+  let catalogHeld: (PricedModels & ListedModels) | undefined;
+  const catalogProvider = (): Promise<PricedModels & ListedModels> => {
     const making = (pricing ??= (async () => {
       const [{ openrouterProvider }, faux] = await Promise.all([import("@parcha/agentrun-decisions"), fauxFetch(fauxEnvOf(options), FAUX_OPENROUTER_ENV)]);
-      return openrouterProvider(faux ? { fetch: faux } : {});
+      return (catalogHeld = openrouterProvider(faux ? { fetch: faux } : {}));
     })());
     // One that could not be made is made again next time: a rejection is never kept.
-    const provider = await making.catch((error: unknown) => { if (pricing === making) pricing = undefined; throw error; });
+    return making.catch((error: unknown) => { if (pricing === making) pricing = undefined; throw error; });
+  };
+  const readPrices = new Map<string, unknown>();
+  const decisionPrice = async (model: string): Promise<unknown> => {
+    const provider = await catalogProvider();
     const price = await provider.priceOf(model);
     readPrices.set(model, price);
     return price;
@@ -2712,6 +2734,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  known until a start asks. */
   const PRICE_NOT_READ = { notRead: true } as const;
   const readDecisionPrice = async (model: string): Promise<unknown> => (readPrices.has(model) ? readPrices.get(model) : PRICE_NOT_READ);
+  /** OpenRouter's Decisions models as this server's catalog read last kept them, for capabilities: a look that never
+   *  waits on OpenRouter. While none is kept (no read yet, one under way, the last one failed) it starts the read, or
+   *  joins the one under way, without waiting for it, and answers undefined. Under --faux with no faux OpenRouter it
+   *  never reads OpenRouter's catalog. */
+  const listedDecisionModels = (): readonly string[] | undefined => {
+    if (options.faux && !options.fauxOpenrouter) return undefined;
+    const listed = catalogHeld?.listedModels();
+    if (listed === undefined) void catalogProvider().then((provider) => provider.readCatalog()).catch(() => undefined);
+    return listed;
+  };
+  /** `workflows` with openrouter's models laid on its offer where it runs here (listedDecisionModels): none where it does
+   *  not, and none while no catalog read is kept. */
+  const withListedModels = <W extends { decisions: { providers: DecisionOffer[] } }>(workflows: W): W => {
+    const listed = workflows.decisions.providers.some((offer) => offer.id === "openrouter" && offer.available) ? listedDecisionModels() : undefined;
+    return listed === undefined ? workflows : { ...workflows, decisions: { ...workflows.decisions, providers: workflows.decisions.providers.map((offer) => (offer.id === "openrouter" ? { ...offer, models: [...listed] } : offer)) } };
+  };
   // The run write half (runs-over-store): the server INSERTs a queued run and its launch (startRun), and writes command
   // rows (message/stop/cancel/raise/approve/archive) a run's runner reads and applies. No per-run process, no HTTP door,
   // no box relay here — a runner (its own process, sharing only this store) claims and runs every run. The leaves a start
@@ -2828,8 +2866,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     } },
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
     runnersRefused: refusedNow,
+    harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
     runBodyIssues,
-    boundRepos: async (agentId) => bindingOf(await store.triggers.list(agentId), agentId),
+    boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     pinnedOf,
     inputIssuesOf,
     explainRun,
@@ -2839,16 +2878,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
-    shareShort: async (revision, capUsd, limits, input) => {
+    shareShort: async (revision, capUsd, limits, input, rateOf) => {
       if (revision.kind !== "agentic") return undefined;
       const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
       const [{ shareShortOf }, { modelKeyUsdOf }, { offKeyProviders }] = await Promise.all([import("./cap-short.js"), import("./run-limits.js"), import("./prices.js")]);
       const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, offKeyProviders(env))) : capUsd;
-      return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""));
+      // On a run with rates, its budget and the request's price are both the host's dollars.
+      return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf);
     },
     pinFirst: (revision, agent) => pinFirst(revision, agent),
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
-    runFoldersOnArchil: async () => (await loadArchilSettings(store, process.env)) !== undefined,
     files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch) => archilFiles.place(runId, agentId, launch) },
     fallbackPlace: (kind, tools) => fallbackPlace(kind, tools),
     // The run's Archil disk for its launch record (run-launch.ts archilDisk): the body's, else its agent's when it has one.
@@ -2947,6 +2986,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // timeline route keeps its own stub (store-reads journal + SSE) until E2c's timeline lands.
   const runReadsDeps: RunReadsDeps = {
     runWorkspace: (_store, runId) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) }),
+    // A read of a run whose agent's purge runs (its disk deleted before its tombstone) is 410, as once it is purged.
+    gone: (_store, runId) => purgeBegun(store, runId),
     recordings: async (_store, runId) => {
       const run = await store.runs.get(runId);
       return run ? recordingsOnBoth(await recordingsWorkspace(recordingsFolder(data, run.agentId, runId)), await recordingsOnDisk(runId)) : null;
@@ -2976,12 +3017,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf())),
     // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
     // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
-    // The path is the run's own words (a route's branch names): one the run's cut would change is not given.
+    // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
     inFlight: async (forStore, runId, context) => {
       const entries = await runEntries(forStore, runId, context);
       if (!decidingNow(entries)) return modelsInFlight(entries);
       const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
-      return modelsInFlight(entries, cut === "unreadable" ? undefined : new Map([...decisionPlaces(pin)].filter(([, at]) => redactedOutput(at, cut.values) === at)));
+      return modelsInFlight(entries, placesShown(decisionPlaces(pin), cut));
     },
   });
   /** `text`, a person's words written into run `runId`, cut of `handed` and of what the run holds now, read inside runWrite:
@@ -3008,7 +3049,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refuseHarness,
     // Read when a firing's message is sent (declared below, with the delete turn).
     runWrite: (agentId, runId, work) => runWrite(agentId, runId, work),
-    cutHeld: (runId, text) => cutHeld(runId, text),
+    cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
     completedOutput: async (runId: string) => {
       const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()));
@@ -3064,6 +3105,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const named = req.headers[CALLER_HEADER];
     return tokenCaller(id, typeof named === "string" ? named : undefined);
   };
+  /** Whether the launch hook's host sent this request: a server token (AGENTRUN_TOKENS) opened it, and it names no person
+   *  (no AgentRun-Caller). A key made in the console, the owner's or the console's session, or a server token sent for a
+   *  person is not the host. MessageCreate's `trigger_firing` is taken only from it (HOST_FIRING_ONLY). */
+  const byHost = (req: IncomingMessage): boolean =>
+    tokenUsed.has(req) && !keyUsed.has(req) && !byOwnerSession(req) && !byConsoleSession(req) && req.headers[CALLER_HEADER] === undefined;
   // The share host's routes (share-host.ts), with its own store under DIR/shares: a token's id owns each share, and the
   // values it holds (its keys, its tokens) refuse an upload that carries one.
   const shareRoute = options.shareHost ? shareHost({
@@ -3131,7 +3177,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const peer = req.socket.remoteAddress ?? "unknown";
     if (forwardedSaid || req.headers["x-forwarded-for"] === undefined || (trusted?.(peer, 0) ?? false)) return;
     forwardedSaid = true;
-    log?.(logLine("forwarded_untrusted", { peer }));
+    log?.(logLine("forwarded_untrusted", { peer, level: "warn" }));
   };
   /** Whether `req` may be shown a secret this server mints (trigger-secrets-shown.ts): the caller that may write one. */
   const mayHoldSecrets = (req: IncomingMessage) => writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback });
@@ -3146,6 +3192,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A saved key is read by name from here, past the checks that refuse a start and before any run (a recovered one too)
   // is launched: each launch hands over what is saved then. One server in a process reads them: the last started.
   await probe("start");
+  // OpenRouter's catalog read now where openrouter runs here, so capabilities lists its models by the first answer
+  // that asks; not waited for.
+  withListedModels(caps.workflows);
   // What a stop left in the ChatGPT sign-in's row (a sign-in saved, its models unlisted or the sign-in it replaced not
   // yet revoked) is settled now, out of the start's way, once the first offers are made: models it lists make them
   // again (keysChanged). The server's alone: a runner's reader never settles.
@@ -3326,7 +3375,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   await (sealing === store && store.secureRewrite ? store.secureRewrite(sealKept) : sealKept().then((rewritten) => ({ rewritten, left: undefined })))
     .then(({ left }) => {
       if (!left) return;
-      const line = logLine("store", { condition: "store_scrub_not_done", reason: left });
+      const line = logLine("store", { condition: "store_scrub_not_done", reason: left, level: "warn" });
       if (log) log(line);
       else process.stderr.write(`agentrun-serve: ${line}\n`);
     })
@@ -3379,7 +3428,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   const scrubSaid = ({ left }: { left?: string }) => {
     if (!left) return;
-    const line = logLine("store", { condition: "store_scrub_not_done", reason: left });
+    const line = logLine("store", { condition: "store_scrub_not_done", reason: left, level: "warn" });
     if (log) log(line);
     else process.stderr.write(`agentrun-serve: ${line}\n`);
   };
@@ -3390,7 +3439,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const written = (await sealing.triggers.update(id, { source }, undefined, updatedAt === undefined ? { ifSource: read } : { ifUpdatedAt: updatedAt, ifSource: read })) !== undefined;
       // Once the trigger is written its seal stands: a failed save of the cached answers is said, never thrown (the seal
       // would be undone with the value's one copy). The map holds them masked already, so the next save writes them so.
-      if (written) await cachedMasked(id, source).catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error" }));
+      if (written) await cachedMasked(id, source).catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
       return written;
     }, async (work) => (sealing === store && store.secureRewrite ? scrubSaid(await store.secureRewrite(work, { vacuum: false })) : void (await work())))
     .catch((error: Error) => void (stopping.signal.aborted || process.stderr.write(`agentrun-serve: sealing the composio triggers' config by their events' schemas: ${error.message}\n`)));
@@ -3701,8 +3750,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  take minutes. Until the provider has deleted it, the agent's view shows it deleting, with why where a delete failed. */
   const reconcileComputer = (agentId: string): void => {
     void reconcileAgentComputer(store, agentId, (provider, image) => computersOf().providerFor(provider, image))
-      .then((done) => (done ? log?.(logLine("agent_computer", { agent: agentId, ...("deleted" in done ? { deleted: done.deleted } : { failed: done.failed }) })) : undefined))
-      .catch((error: unknown) => log?.(logLine("agent_computer", { agent: agentId, failed: error instanceof Error ? error.message : String(error) })));
+      .then((done) => (done ? log?.(logLine("agent_computer", { agent: agentId, ...("deleted" in done ? { deleted: done.deleted } : { failed: done.failed, level: "error" }) })) : undefined))
+      .catch((error: unknown) => log?.(logLine("agent_computer", { agent: agentId, failed: error instanceof Error ? error.message : String(error), level: "error" })));
   };
   /** The runs and agents a delete forgot the kept answers of (forgetKept), as "run:<id>" or "agent:<id>", with when: kept
    *  as long as a request under a key could still be at work (IDEMPOTENCY_TTL_S). */
@@ -3840,6 +3889,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
       // folder in it for a link while this runs, and the removal follows none.
       for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
+      // A workflow run's own folder under this machine's temporary folder (on Archil, with no documents folder: its work
+      // folder), when it is this server user's own; a runner's start sweeps one an ended run left (runner/workflow-temp.ts).
+      await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
+        throw new ApiError("unavailable", `The run's folder under ${tmpdir()} could not be removed (${(error as Error)?.message ?? String(error)}). ${again}`, { retry_after_ms: 5_000 });
+      });
       // Its settings: an SDK run's row, its browser wait's end and take, the Archil disk it resolved to, the learning work it
       // started (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
       // key copy erased before this, agent-delete.ts endLearningWork).
@@ -4098,7 +4152,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  `carried`: the names of the tool keys the run carries (run-keys.ts), each read as one this host holds. `held`: the
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
    *  returned for its launch, its start to answer it (computer-held.ts). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string } = {}): Promise<HeldRefusal | undefined> {
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<HeldRefusal | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -4115,6 +4169,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A harness this server does not offer (harness-allow.ts), first: every start (a run's create, an inline run, a
     // trigger's or a schedule's firing) comes through here before anything is queued.
     await refuseHarness(harnessOfBody(revision.body as { harness?: string }));
+    // A pane's process is its CLI's harness (attach-clis.ts PANE_HARNESS), whatever the agent's is: offered too, or no pane.
+    if (pane !== undefined) await refuseHarness(paneHarnessOf(pane));
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
@@ -4274,11 +4330,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
     const { unlearned, checked } = await saveRefusals(revision, previous, options);
     if (!checked) return { warnings: unlearned, stamp: {} };
-    const { blockers, listing, monid, usage, shape, harnessId } = checked;
+    const { blockers, listing, monid, usage, shape, harnessId, workflowWarnings } = checked;
     // An agent on a harness that installs on first use starts its install, if it is not in yet: its first run waits for less.
     const install = harnessId !== undefined && Object.hasOwn(installs, harnessId) ? installs[harnessId] : undefined;
     if (install) {
-      void install.ensure().catch((error: Error) => log?.(logLine("harness_install_failed", { harness: install.entry.id, message: error.message })));
+      // An install the server's stop cut (install.stop aborts its npm) is no failure of the server's: no level.
+      void install.ensure().catch((error: Error) => log?.(logLine("harness_install_failed", { harness: install.entry.id, message: error.message, ...(stopping.signal.aborted ? {} : { level: "error" }) })));
     }
     const mcpPin = listing.pin();
     // A computer every tool of which is set to deny, here or in the agent's own settings: its runs never start it.
@@ -4286,7 +4343,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
     // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
     const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, (revision.body as AgenticBody).model);
-    return { warnings: [...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
   }
 
   /** What refuses a definition being saved (422 by field) because it can never run here, thrown in the save's words: the
@@ -4294,15 +4351,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  apply refuses. It writes nothing: it lists the MCP servers the revision grants and pins its Monid grants (mcpListingOf,
    *  monidPinOf, reads that charge nothing), and the save stamps the pins. A revision that names no place is checked
    *  where it would run (fallbackPlace). `toolsUnnamed`: a create whose definition names no tools (the store has given it
-   *  its empty list by now), which would get a shell in the default box. `workspace`: the agent's (null: in none), whoever
+   *  its empty list by now), which would get a shell in the default box; or a workflow edit's, whose call nodes' tools
+   *  are then all listed. `workspace`: the agent's (null: in none), whoever
    *  asks: its MCP servers are the ones its runs call, and one in a workspace names no paired computer. A revision that
    *  asks to learn, on a server whose learning switch is off, saves with a warning that its runs learn nothing
    *  (`unlearned`), whatever kind of agent it is: every run's learning start reads the same switch and the same setting
    *  (runs-over-store.ts learningStartFor). `asker`: "package" for a template package's apply, whose refusal for want of a
    *  shell names agent.md's `computer` (place.ts noExecIssue), not a definition's. Answers `unlearned` and, for an agent
    *  this host runs (none for a native, CLI-learning or SDK agent, which runs elsewhere), what the save goes on with
-   *  (`checked`): the blockers it warns of, its MCP listing, its Monid pin and usage warnings, the shape it checked and its
-   *  harness. */
+   *  (`checked`): the blockers it warns of, its MCP listing, its Monid pin and usage warnings, the shape it checked, its
+   *  harness and a workflow's own warnings. */
   async function saveRefusals(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition" }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }) {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
@@ -4325,14 +4383,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
-    // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Asked
-    // with no tools list: its run binds every tool its call nodes name whether `tools` lists it or not (tools.ts
-    // grantedTools), so a call node's unlisted tool is validate's warning (TOOL_NOT_LISTED), never a reason to refuse a
-    // runnable workflow.
+    // runner's refusal), refuse its save before anything is written, each at its path under definition.workflow. Its
+    // warnings are validate's for the same tools, each at its pointer under definition.workflow (the whole workflow for
+    // one about no node): a call node's tool its tools leave out among them (TOOL_NOT_LISTED), which its run binds anyway
+    // (tools.ts grantedTools), so it never refuses a runnable workflow. A definition that names no tools is asked with
+    // none, as validate is with no `tools`: every tool is listed.
+    const workflowWarnings: InputIssue[] = [];
     if (revision.kind === "workflow") {
-      const { workflowIssues } = await import("./workflow-run.js");
-      const { issues } = await workflowIssues(body.workflow);
+      const [{ workflowIssues }, { parsePointerWarning }] = await Promise.all([import("./workflow-run.js"), import("@parcha/agentrun-dsl")]);
+      const { issues, warnings } = await workflowIssues(body.workflow, toolsUnnamed ? undefined : body.tools);
       if (issues.length) throw invalid(issues.map(({ path, code, message }) => ({ field: `definition.workflow${path}`, reason: "invalid", code, message })));
+      for (const text of warnings) {
+        const at = parsePointerWarning(text);
+        workflowWarnings.push(at ? { field: `definition.workflow${at.pointer}`, reason: "invalid", code: at.code, message: at.message } : { field: "definition.workflow", reason: "invalid", message: text });
+      }
     }
     const harnessId = revision.kind === "agentic" ? harnessOfBody(body) : undefined;
     const named = (revision.kind === "agentic" ? { kind: "agentic" as const, ...(body as AgenticBody) } : workflowShape(body as never)) as unknown as RevisionShape;
@@ -4360,7 +4424,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const never = blockers.filter((b) => !b.host).map(issueOf);
     if (noPlace && !never.some((issue) => issue.field === noPlace.field)) never.unshift(noPlace);
     if (never.length) throw invalid(never);
-    return { unlearned, checked: { blockers, listing, monid, usage, shape, harnessId } };
+    return { unlearned, checked: { blockers, listing, monid, usage, shape, harnessId, workflowWarnings } };
   }
 
   /** Why a new `revision` cannot be saved for want of a place, one of the checks a save and an apply's plan both make
@@ -4388,7 +4452,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const before = previous?.kind === "agentic" ? { grants: (previous.body as AgenticBody).tools ?? [], pin: previous.monidPin } : undefined;
     // The key as the server reads it (env: what it was started with, its handed secrets and its saved keys).
     const pinned = await pinMonid(tools, { key: env[MONID_KEY_ENV]?.trim(), fetch: send ?? (async () => { throw new Error("no fake of monid's API under faux"); }), signal: stopping.signal, shared: monidShared, ...(before ? { previous: before } : {}) });
-    if (pinned && "refused" in pinned) throw invalid(pinned.refused.map(({ tool, message }) => ({ field: tools.includes(tool) ? `definition.tools[${tools.indexOf(tool)}]` : "definition.tools", reason: "not_an_option", message })));
+    // A grant refused for what monid's read of it said has that cause as its reason (monid.ts): `unread`, the same save
+    // sent again may pin it; `refused`, monid refused it. One refused by this server's own rule is `not_an_option`.
+    if (pinned && "refused" in pinned) throw invalid(pinned.refused.map(({ tool, message, cause }) => ({ field: tools.includes(tool) ? `definition.tools[${tools.indexOf(tool)}]` : "definition.tools", reason: cause ?? "not_an_option", message })));
     return pinned && { monid: pinned.pin, warnings: pinned.warnings.map(({ tool, reason, message }) => ({ field: `definition.tools[${tools.indexOf(tool)}]`, reason, message })) };
   }
 
@@ -4437,10 +4503,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function reviseAgentOf(entry: AgentEntry, body: Json, options: { contract?: boolean; ifCurrent?: string | null; template?: TemplatePackage; fromPackage?: boolean } = {}): Promise<{ entry: AgentEntry; warnings: InputIssue[] }> {
     let warnings: InputIssue[] = [];
     const workspace = (await store.agents.workspace(entry.agent.id)) ?? null;
+    // A workflow edit that names no tools warns of none its call nodes use, as a create naming none does (saveRefusals).
+    // An agentic edit's place is checked on the tools it gives, so it is never asked as unnamed.
+    const unnamed = isObject(body.definition) && body.definition.tools === undefined;
     const check = async (revision: NewRevision, on: RevisionRow | null) => {
       // The pins of the revision this try builds on (commitAgent's read, a retry's newer one) carry what it kept. An apply
       // with agent_id is refused in its package's words, as its fresh apply is (createAgentOf).
-      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition" });
+      const saved = await saveable(revision, on, { workspace, asker: options.template ? "package" : "definition", toolsUnnamed: unnamed && revision.kind === "workflow" });
       warnings = saved.warnings;
       return saved.stamp;
     };
@@ -4926,12 +4995,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         try {
           await triggers.remove(id);
         } catch (undo) {
-          log?.(logLine("template_undo_failed", { template: pkg.name, trigger: id, message: (undo as Error).message }));
+          log?.(logLine("template_undo_failed", { template: pkg.name, trigger: id, message: (undo as Error).message, level: "error" }));
         }
       }
       // Archived through the trigger engine, as POST /agents/{id}/archive is: a trigger the undo could not remove is turned
       // off in that same store transaction with the reason agent_archived, never with none, and unarchive answers it.
-      if (!onto) await triggers.agentArchived(entry.agent.id).catch((undo: Error) => log?.(logLine("template_undo_failed", { template: pkg.name, agent: entry.agent.id, message: undo.message })));
+      if (!onto) await triggers.agentArchived(entry.agent.id).catch((undo: Error) => log?.(logLine("template_undo_failed", { template: pkg.name, agent: entry.agent.id, message: undo.message, level: "error" })));
       throw error;
     }
     // A pinned send whose destination parameter was not given is denied, never let go anywhere: said, by its gate name.
@@ -5000,7 +5069,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A workflow run's input against its workflow's input schema, as the DSL checks it before the first node. */
   function workflowInputIssues(validateWorkflow: typeof import("@parcha/agentrun-dsl").validateWorkflow, revision: Revision, input: Json): InputIssue[] {
     if (revision.kind !== "workflow") return [];
-    const checked = validateWorkflow(revision.body.workflow, { executeCode: false, input });
+    // The revision is stored: a reserved name its save would now refuse is no reason to refuse its run.
+    const checked = validateWorkflow(revision.body.workflow, { executeCode: false, input, reservedNames: "warn" });
     if (checked.ok) return [];
     return checked.issues.map((i) => {
       // An input problem has no path of its own; its message names the schema's path and why (the DSL's schemaProblems
@@ -5037,8 +5107,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  run's workspace (its agent's: null for none), whose servers its claim reads (mcp-workspace.ts runMcp), so each entry
    *  is checked against the server the run calls by that name, whoever starts it; omitted, the request's. */
   function handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed: (workspace?: string | null) => Promise<Handed> } {
-    if (body.mcp_auth === undefined && body.model_key === undefined && body.keys === undefined) return { body, handed: async () => ({}) };
-    const { mcp_auth, model_key, keys: given, ...rest } = body;
+    // What is taken off the body is HANDED_SECRET_FIELDS (body-fields.ts), the list body-fields.test.mjs holds to the
+    // documented bodies: a field read here but not listed there stays on the body, and its field check refuses it.
+    const secret = (field: string) => (HANDED_SECRET_FIELDS as readonly string[]).includes(field);
+    if (HANDED_SECRET_FIELDS.every((field) => body[field] === undefined)) return { body, handed: async () => ({}) };
+    const rest: Json = Object.fromEntries(Object.entries(body).filter(([field]) => !secret(field)));
+    const { mcp_auth, model_key, keys: given } = body;
     const handed = async (workspace?: string | null): Promise<Handed> => {
       const target = workspace === undefined ? workspaceNow() : (workspace ?? undefined);
       if (target !== workspaceNow()) return target === undefined ? outsideWorkspace(() => handed()) : inWorkspace(target, () => handed());
@@ -5209,6 +5283,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
       const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
+      // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
+      // and `existing`. Nothing was started, so nothing of this request's input is in it.
+      if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
     });
@@ -5337,7 +5414,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  trigger's firing's, which names itself as the run's `trigger`. Under `origin`, a key that already started a run
    *  gets that run (the agent store's run_origins). */
   /** `from`: who the run's first message is from when the person did not write it (a trigger's firing). */
-  async function startRunOf(entry: AgentEntry, body: Json, options: StartOptions = {}): Promise<RunRow> {
+  async function startRunOf(entry: AgentEntry, body: Json, options: StartOptions = {}): Promise<StartedRun> {
     // Every check the old start made, in the same order and words, now lives in the run write half (runs-over-store.startRun,
     // over StartDeps): the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this
     // host resolves, whether the revision can run here — then an INSERT of a queued run and its launch in one transaction,
@@ -5345,7 +5422,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const at = stepNow();
     const row = await startRun(store, startDepsFor(body), entry, body, options);
     // Its first step marks (step-marks.ts): the start's checks and INSERT, and the moment it is queued for a runner.
-    if (row.state === "queued") {
+    if (row.state === "queued" && !row.existing) {
       const mark = stepMarks(row.id, log);
       mark("run.create", at);
       mark("run.queued", stepNow());
@@ -5379,8 +5456,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"]);
-    issues.push(...holdIssues(body));
+    const issues = unknownFields(body, RUN_FIELDS);
+    issues.push(...holdIssues(body), ...paneIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.archil_disk !== undefined) {
@@ -5976,6 +6053,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.messages.said and .learn: whether every live runner's build knows the field (runner/presence.ts
       // messageFieldsKnown), since the runner that ends a run reads it, not this server; neither on a read that failed.
       const messageFields = await messageFieldsKnown(store.runners).catch(() => ({ said: false, learn: false }));
+      // harnesses[].available: false, with why, for one a live runner of an earlier build does not run (runner/presence.ts
+      // harnessBehind), as a start of it is refused then: such a runner would claim the run and fail it for good.
+      const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
       // store_schema: the store's version and runner floor now, beside this build's (Store.schemaState), for a deploy's
       // skew check; left out when the store cannot say (a read that failed).
       const state = await store.schemaState?.().catch(() => undefined);
@@ -5988,7 +6068,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.computers for a request in a workspace counts no paired computer's kind: none is its to use.
       // learning.kept and judged_by: whether what agents learn here is kept, and whether the launch hook's host judges it
       // first (learning-judge.ts learningKeptOf).
-      return send(res, 200, { ...answer, learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
+      // workflows.decisions: openrouter's models, from the catalog this server last read, never waited on.
+      return send(res, 200, { ...answer, harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
@@ -6002,7 +6083,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const hookAdapters = options.apiOnly ? adapters.filter((adapter) => adapter.settings?.scope === "trigger") : adapters;
       const takes = options.apiOnly ? (source: string, target: string) => apiOnlyTurnsOn(source, target, options.launchHook !== undefined) : undefined;
       // A body cut at its cap or its time is answered, then its socket closed: never read to its end.
-      const answer = await receivePush({ adapters: hookAdapters, hooked: (id) => triggers.hookSource(id, undefined, takes), ...(options.hookBodyMs !== undefined ? { bodyMs: options.hookBodyMs } : {}), ignored: (id, eventId) => triggers.ignored(id, eventId), listening: (kind) => triggers.listening(kind), notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined), receive: (id, eventId, payload, attrs) => triggers.receive(id, eventId, payload, attrs), scoped: (kind, scope) => triggers.scoped(kind, scope), setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field), refused: authFailed, say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)) }, req, ...((([, segment, sub]) => [segment!, sub] as const)(/^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path)!)));
+      const answer = await receivePush({ adapters: hookAdapters, hooked: (id) => triggers.hookSource(id, undefined, takes), ...(options.hookBodyMs !== undefined ? { bodyMs: options.hookBodyMs } : {}), ignored: (id, eventId) => triggers.ignored(id, eventId), listening: (kind) => triggers.listening(kind), notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined), receive: (id, eventId, payload, attrs, conversation) => triggers.receive(id, eventId, payload, attrs, conversation), scoped: (kind, scope) => triggers.scoped(kind, scope), setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field), refused: authFailed, say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)) }, req, ...((([, segment, sub]) => [segment!, sub] as const)(/^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path)!)));
       return send(res, answer.status, answer.body, answer.headers ?? {});
     }
     // A paired computer's driver trading its pairing code for its token: the code is its credential (computer-attach.ts),
@@ -6350,7 +6431,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "resolveSourceSync": {
         const body = await bodyOf(req);
-        if (Object.keys(body).some(key => !["revision", "snapshot"].includes(key)) || typeof body.revision !== "string" || typeof body.snapshot !== "string") throw new ApiError("input_invalid", "Choose the source snapshot and current agent revision you reviewed.");
+        if (Object.keys(body).some(key => !(BODY_FIELDS.resolveSourceSync as readonly string[]).includes(key)) || typeof body.revision !== "string" || typeof body.snapshot !== "string") throw new ApiError("input_invalid", "Choose the source snapshot and current agent revision you reviewed.");
         try {
           const entry = await agentWrite(id, () => sources.sync.useSource(id, { revision: body.revision as string, snapshot: body.snapshot as string }));
           return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
@@ -6518,7 +6599,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = await bodyOf(req);
         const moved = await agentWrite(id, async () => {
           const entry = await needAgent(id);
-          const extra = unknownFields(body, ["revision"]);
+          const extra = unknownFields(body, BODY_FIELDS.setCurrent);
           if (extra.length) throw invalid(extra);
           const revision = body.revision;
           if (typeof revision !== "string" || !ID.test(revision)) throw invalid([{ field: "revision", reason: revision === undefined ? "missing" : "wrong_type", message: "revision is a revision id of this agent" }]);
@@ -6633,11 +6714,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
         await refuseHarness(run.harness ?? DEFAULT_HARNESS);
         const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+        // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
+        // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
+        const hostFiring = body.trigger_firing !== undefined;
+        // Only the host's own request carries it (byHost): the message is written as the trigger's, into a run the caller
+        // need not own, so a key a person made, their session, or a token sent for a person never does.
+        if (hostFiring && !byHost(req)) throw new ApiError("forbidden", HOST_FIRING_ONLY, { fields: [{ field: "trigger_firing", reason: "forbidden", message: HOST_FIRING_ONLY }] });
+        if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
         const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
           const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
           const seal = await messageSeal(run, secrets);
-          const extra = unknownFields(body, ["content", "said", "learn"]);
+          const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
           if (extra.length) throw invalid(extra);
           const given = body.content;
           if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
@@ -6656,6 +6744,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const learn = body.learn;
           if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
           if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
+          if (hostFiring) {
+            // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
+            // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
+            // answers the same id, the firing's. Its launch secrets ride as a message's do.
+            const mode = modeOf(run);
+            const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
+              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
+            );
+            const { status, state } = await runStatusState(run.id);
+            return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
+          }
           // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
           // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
           // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
@@ -6676,7 +6775,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["max_cost_usd", "limits", "ceiling_usd"]);
+        const extra = unknownFields(body, BODY_FIELDS.raiseRunCap);
         if (extra.length) throw invalid(extra);
         // The ceiling the run stands under after the raise (ceiling/1), checked against the cap it raises to; none: the
         // raised cap alone.
@@ -6726,7 +6825,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
         const run = await needRun(id);
         const body = await bodyOf(req);
-        const issues: InputIssue[] = Object.keys(body).filter((k) => k !== "decision" && k !== "note" && k !== "confirm_destructive").map((k) => ({ field: k, reason: "not_allowed", message: `The body keeps no field ${k}.` }));
+        const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.answerApproval);
         if (body.confirm_destructive !== undefined && body.confirm_destructive !== true) issues.push({ field: "confirm_destructive", reason: "wrong_type", message: "confirm_destructive is true when sent: the second confirm of a destructive call's allow" });
         if (body.decision !== "allow" && body.decision !== "deny") issues.push({ field: "decision", reason: body.decision === undefined ? "missing" : "not_an_option", message: "decision is allow or deny" });
         if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) issues.push({ field: "note", reason: "wrong_type", message: "note is a string of at most 2000 characters" });
@@ -6741,7 +6840,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const row = ID.test(id) ? await store.runs.get(id) : undefined;
         if (!row) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["correct", "expected", "source", "label"]);
+        const extra = unknownFields(body, BODY_FIELDS.gradeRun);
         if (extra.length) throw invalid(extra);
         if (typeof body.correct !== "boolean") throw invalid([{ field: "correct", reason: body.correct === undefined ? "missing" : "wrong_type", message: "correct is true or false: whether the run's answer was right" }]);
         if (body.expected !== undefined && !isObject(body.expected)) throw invalid([{ field: "expected", reason: "wrong_type", message: "expected is an object: the fields a right answer's JSON holds" }]);
@@ -6775,8 +6874,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           }));
           // A grade of a run its learned workflow answered alone is an audit row too (runner/audit.ts gradeRow): the hold rule
           // reads it with the shadows'. A row not written now is logged, never the grade refused.
-          const said = (line: string) => log?.(logLine("audit", { run: row.id, said: line }));
-          await gradeRow({ store, agentId: row.agentId, revisionId: row.revisionId, context: ctx, shown: () => learningShown(row.agentId), log: said }, row, grade.correct, grade.expected).catch((error) => said(`the grade wrote no audit row (${(error as Error)?.message ?? error})`));
+          const said = (line: string, level?: "error") => log?.(logLine("audit", { run: row.id, said: line, ...(level ? { level } : {}) }));
+          await gradeRow({ store, agentId: row.agentId, revisionId: row.revisionId, context: ctx, shown: () => learningShown(row.agentId), log: said }, row, grade.correct, grade.expected).catch((error) => said(`the grade wrote no audit row (${(error as Error)?.message ?? error})`, "error"));
           return graded;
         });
         // Its workflow's name cut as GET /runs/{id}/learning cuts it (learningShown); withheld whole when that cut can't be
@@ -6815,7 +6914,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
               const link = await liveViewerLink(store, sealKey, run.id, answers(run.id));
               return link === undefined ? undefined : { kind: "browser" as const, viewer: link.viewer };
             }
-            return computerViewerLink(store, sealKey, run.id, answers(run.id));
+            return offeredViewer(await computerViewerLink(store, sealKey, run.id, answers(run.id)), parked);
           },
           computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own)),
           session: (kind) => sessionIn(kind, entries, run.terminal || (parked && kind !== "browser")),
@@ -6841,7 +6940,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // runner reads and applies.
         const run = await needRun(id);
         const body = await bodyOf(req);
-        const issues = unknownFields(body, ["outcome"]);
+        const issues = unknownFields(body, BODY_FIELDS.handBackRunBrowser);
         if (body.outcome !== "done" && body.outcome !== "cancelled") issues.push({ field: "outcome", reason: body.outcome === undefined ? "missing" : "not_an_option", message: "outcome is done or cancelled" });
         if (issues.length) throw invalid(issues);
         // The ask this answer targets, read over the run's hand-over entries and the hand-back commands before this write;
@@ -6868,7 +6967,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!options.apiOnly) throw new ApiError("not_found", "A run's viewer link is minted on an API-only server alone (AGENTRUN_API_ONLY=1): here its owner opens the live view in the console.");
         const run = await needRun(id);
         const body = await bodyOf(req);
-        const issues = unknownFields(body, []);
+        const issues = unknownFields(body, BODY_FIELDS.createRunComputerViewer);
         if (issues.length) throw invalid(issues);
         if (!options.publicUrl) throw new ApiError("unsupported_here", "A run's viewer link is on this server's public address, and AGENTRUN_PUBLIC_URL is unset: set it to the address your users' browsers open this server at.");
         if (await runOver(store, run.id)) throw new ApiError("computer_not_live", "This run has ended: its computer has no live view.");
@@ -6978,7 +7077,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "validateWorkflow": {
         const body = await bodyOf(req);
-        const extra = unknownFields(body, ["workflow", "tools"]);
+        const extra = unknownFields(body, BODY_FIELDS.validateWorkflow);
         if (extra.length) throw invalid(extra);
         if (!isObject(body.workflow)) throw invalid([{ field: "workflow", reason: body.workflow === undefined ? "missing" : "wrong_type", message: "workflow is the workflow definition, an object" }]);
         if (body.tools !== undefined && !(Array.isArray(body.tools) && body.tools.every((t) => typeof t === "string"))) throw invalid([{ field: "tools", reason: "wrong_type", message: "tools is a list of tool names" }]);
@@ -7015,7 +7114,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (error instanceof ApiError) throw error;
           // Fails closed: a scrub that failed, a read-back that found a value, or anything else that threw while the
           // bundle was made. Not one byte of it: a 500 with an empty body. The log names why, never a word of the run.
-          log?.(logLine("export_failed", { run: id, why: error instanceof ExportFailed ? error.message : (error as Error)?.name ?? "error" }));
+          log?.(logLine("export_failed", { run: id, why: error instanceof ExportFailed ? error.message : (error as Error)?.name ?? "error", level: "error" }));
           res.writeHead(500, { "cache-control": "no-store", "content-length": "0" });
           return void res.end();
         }
@@ -7361,7 +7460,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listComposioToolkits": {
         const done = new AbortController();
         res.once("close", () => done.abort());
-        return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal])), { "cache-control": "no-store" });
+        // The project's connected accounts go only to the console's page (the owner's session, or the accounts-off console
+        // session), never to an API token (one an API-only server lets list the toolkits), as every account of the
+        // project may be someone else's.
+        const asOwner = byOwnerSession(req) || byConsoleSession(req);
+        return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal]), asOwner), { "cache-control": "no-store" });
       }
       case "saveComposioServer": {
         // The name is checked before Composio is called: a refused name leaves nothing made there.
@@ -7665,7 +7768,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const body = await bodyOf(req);
         // An archived agent starts no run: refused before the replay is reserved, as a person's start is.
         const entry = await needRunnableAgent(id);
-        const extra = unknownFields(body, ["inputs"]);
+        const extra = unknownFields(body, BODY_FIELDS.startLearnedWorkflowReplay);
         if (extra.length) throw invalid(extra);
         const inputs = body.inputs === undefined ? "held" : body.inputs;
         if (inputs !== "held" && !(typeof inputs === "number" && Number.isInteger(inputs) && inputs >= 1 && inputs <= COMPILE_AFTER_MAX)) {
@@ -7870,7 +7973,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const said = await triggers.remove(id);
         // Its cached create answers are masked now and saved, so no later start has to find the trigger to mask them. A
         // failed save is said by a code; the map is masked already, so a replay is too.
-        if (maskCachedGone(id).length) await keep().catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error" }));
+        if (maskCachedGone(id).length) await keep().catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
         if (said) return send(res, 200, { deleted: true, ...(said as Record<string, unknown>) });
         return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
@@ -7889,6 +7992,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "listTriggerFirings":
         return send(res, 200, await triggers.firings(id));
+      case "getTriggerFiring":
+        return send(res, 200, await triggers.firing(id, decodeURIComponent(second!)));
+      case "getTriggerConversation":
+        return send(res, 200, await triggers.conversation(id, decodeURIComponent(second!)));
       case "releaseTriggerFiring":
         // The launch hook's host took the firing and will start no run for it: failed now, its trigger's room free. Its
         // words are kept and sent on (trigger.failed) as any stored string is, cut of every secret the server holds.
@@ -8003,7 +8110,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // has no such field.
       res.once("finish", () => {
         const by: Record<string, string> = byOwnerSession(req) ? { session: "owner" } : byConsoleSession(req) ? { session: "console" } : tokenUsed.has(req) ? { token: tokenUsed.get(req)! } : keyUsed.has(req) ? { api_key: keyUsed.get(req)! } : {};
-        log(logLine("request", { method, path, status: res.statusCode, ms: Math.round(performance.now() - started), ...by }));
+        log(logLine("request", { method, path, status: res.statusCode, ms: Math.round(performance.now() - started), ...by, ...requestLevel(res.statusCode) }));
       });
     }
     const fail = (error: unknown) => {
@@ -8127,6 +8234,32 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
+    // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's; pi's, `agentrun pi`; a Claude Code pane's terminal,
+    // `agentrun claude`) attaching to a pane's live session (a launch's pane), on the server's token: the run's runner
+    // handed the session over in the store, its token sealed. The socket ends with the session's claim.
+    const agentAttach = attachRoute(raw);
+    if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
+      if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
+      if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
+      // Not served in a workspace (workspace-scope.ts): a request that names one, or whose token must, is refused before
+      // anything reads the run, so a tenant's token never reaches another tenant's pane.
+      if (req.headers[WORKSPACE_HEADER] !== undefined || (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? ""))) return deny("403 Forbidden");
+      const runId = agentAttach[1]!;
+      let piping = false;
+      void (async () => {
+        // A parked pane is woken, and its session waited for, while the socket stays open: not past the client's end (its
+        // FIN alone leaves the socket half open, never closed) or the server's stop.
+        const gone = new AbortController();
+        socket.once("close", () => gone.abort());
+        socket.once("end", () => gone.abort());
+        const handover = await paneAttach(store, sealKey, runId, agentAttach[2], { signal: AbortSignal.any([gone.signal, stopping.signal]) });
+        if (!handover) return deny("404 Not Found");
+        if (socket.destroyed || closing) return void socket.destroy();
+        viewers.watch(socket, async () => !(await runOver(store, runId)));
+        proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), () => { piping = true; });
+      })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
+      return;
+    }
     // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
     // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes
     // its viewer credential (below); a browser's live view stays the console's.
@@ -8228,7 +8361,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // It serves: the public address it serves at is remembered now, and a change of it said (above).
   address.keep((said) => void process.stderr.write(`agentrun-serve: ${said}\n`));
   if (address.changed) {
-    const line = logLine("public_url_changed", { from: address.changed.from ?? "none", to: address.changed.to ?? "none", warning: publicAddressChanged });
+    const line = logLine("public_url_changed", { from: address.changed.from ?? "none", to: address.changed.to ?? "none", warning: publicAddressChanged, level: "warn" });
     if (log) log(line);
     else process.stderr.write(`agentrun-serve: ${line}\n`);
   }
@@ -8243,8 +8376,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     else process.stderr.write(`agentrun-serve: ${line}\n`);
   };
   costHealed = healEndedCosts(store, { stopped: () => costHealStopped })
-    .then(({ read, healed, failed }) => (read > 0 ? costHealSaid({ read, healed, failed }) : undefined))
-    .catch((error: Error) => costHealSaid({ condition: "cost_heal_failed", error: error.message }));
+    .then(({ read, healed, failed }) => (read > 0 ? costHealSaid({ read, healed, failed, ...(failed > 0 ? { level: "warn" } : {}) }) : undefined))
+    .catch((error: Error) => costHealSaid({ condition: "cost_heal_failed", error: error.message, level: "error" }));
   // A run's end and its wait are the outbound webhook's run.ended and run.needs_input (webhooks.ts). The runners write them
   // to the store and this server runs no run, so it follows the store's run-change feed (Store.runs.changedSince): every
   // run reaching a final state, or let go by its runner (parked, or running with none), once, in order, under a cursor
@@ -8336,7 +8469,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const sayUnread = (id: string, error: string) => {
     if (unreadSaid.has(id)) return;
     unreadSaid.add(id);
-    log?.(logLine("webhook", { condition: "run_notice_unread", run: id, error }));
+    log?.(logLine("webhook", { condition: "run_notice_unread", run: id, error, level: "error" }));
   };
   /** A run's end, told once the run reads final. False when it is not done (a read that failed, or its notice not saved). */
   const tellEnd = async (id: string): Promise<boolean> => {
@@ -8426,10 +8559,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       ? readChanges()
       : startFollowing().then(
           () => ((started = true), readChanges()),
-          (error: Error) => void (startSaid || ((startSaid = true), log?.(logLine("webhook", { condition: "catch_up_unread", error: error.message })))),
+          (error: Error) => void (startSaid || ((startSaid = true), log?.(logLine("webhook", { condition: "catch_up_unread", error: error.message, level: "error" })))),
         );
     endsRead = turn
-      .catch((error: Error) => log?.(logLine("webhook", { condition: "run_changes_unread", error: error.message })))
+      .catch((error: Error) => log?.(logLine("webhook", { condition: "run_changes_unread", error: error.message, level: "error" })))
       .finally(() => {
         if (!closing) (endsTimer = setTimeout(followChanges, RUN_CHANGES_POLL_MS)).unref();
       });

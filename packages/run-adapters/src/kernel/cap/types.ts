@@ -56,6 +56,10 @@ export interface ModelCapRequest {
    *  rate (price.ts pricingOf). Set only on a run that prices "expected" (BeforeRequestOptions.capPricing). Absent: its
    *  whole input priced uncached, the worst case. */
   readonly cachedInputTokens?: number;
+  /** The host's dollars one of its provider's dollars counts at against the cap (serve's `limits.rates`, the port's
+   *  rateOf): its price and every figure priced from it (its hold, least and uncut figure) are multiplied by it. Set only
+   *  on a run with rates. Absent: its provider's dollars, as ever. */
+  readonly rate?: number;
   /** What its provider adds server-side, by what it carries (tools, images). */
   readonly shape?: InputShape;
   /** What its hosted tools read into its input that its body does not hold (a native search's allowance). */

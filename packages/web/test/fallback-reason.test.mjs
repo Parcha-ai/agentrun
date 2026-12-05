@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { answers, dailyLimit, firecrawlServer, refusal } from "./fixtures/fake-firecrawl.mjs";
 import { EXA_CANARY, keyedServer, refused } from "./fixtures/fake-keyed.mjs";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
@@ -40,7 +40,7 @@ test("keyless Firecrawl rate-limited on a fetch: the page says until when, and s
 test("keyless Firecrawl's daily limit met on a search: a fetch says it is out of quota until 00:00 UTC", async (t) => {
   const fc = await firecrawlServer(t, (name) => (name === "firecrawl_search" ? dailyLimit("search") : answers(name)));
   const w = web.createWeb({ order: { search: ["firecrawl-keyless"], fetch: ["firecrawl-keyless", "direct"] }, endpoints: { "firecrawl-keyless": fc.url }, guard: guardOf(network()), now: () => START });
-  await w.search("widgets");
+  await w.search({ objective: "widgets" });
   const page = await w.fetch(PUBLIC);
   assert.deepEqual([page.answer.via, page.answer["firecrawl-keyless"]], ["direct", "not tried: out of quota until 00:00 UTC"]);
   assert.equal(lineOf(page.answer), "keyless Firecrawl gave no page (not tried: out of quota until 00:00 UTC); this one was fetched directly.");
@@ -70,7 +70,7 @@ test("a page another provider read after one gave none carries no reason: the li
 test("Parallel's own line is as it was where it is not limited, and a part of the page keeps every reason", async (t) => {
   const fc = await firecrawlServer(t, (name) => (name === "firecrawl_scrape" ? refusal("KEYLESS_LIMIT_REACHED", { retryAfter: 30 }) : answers(name)));
   const w = web.createWeb({ order: { search: [], fetch: ["firecrawl-keyless", "parallel", "direct"] }, endpoints: { "firecrawl-keyless": fc.url }, guard: guardOf(network()), now: () => START });
-  const page = await w.fetch(PUBLIC, { maxChars: 1_000 });
+  const page = await w.fetch(PUBLIC, { part: { maxChars: 1_000 } });
   assert.deepEqual(Object.keys(page.answer).slice(-3), ["via", "firecrawl-keyless", "parallel"], "after via, in the order asked");
   assert.deepEqual(web.webFetchText(page.answer).split("\n").slice(1, 3), [
     "keyless Firecrawl gave no page (rate-limited until 12:01 UTC); this one was fetched directly.",

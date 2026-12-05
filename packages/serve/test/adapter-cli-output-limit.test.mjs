@@ -11,7 +11,7 @@ import { observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
-const { cutAtLimit } = await import("../dist/runner/loop-contract.js");
+const { cutAtLimit, cutByCap } = await import("../dist/runner/loop-contract.js");
 /** What a run's read says of an answer the model's output limit cut, `tokens` its output. */
 const CUT = (tokens) => ({ reason: "output_limit", output_tokens: tokens, message: `The answer was cut at the model's output limit (${tokens} tokens).` });
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -103,7 +103,7 @@ test("a CLI turn whose final answer the run's cap cut (its output limited to wha
   assert.deepEqual([row.state, row.summary], ["failed", "the run's $0.50 cap stopped the model at 7 tokens before it finished its answer: raise the cap to at least $1.83 to let it finish"]);
   assert.deepEqual(said, [{ role: "model", text: "Dear Dana,", stopReason: "length", outputTokens: 7, capCut: { capUsd: 0.5, raiseToUsd: 1.83 } }], "the record keeps that the cap cut it");
   assert.deepEqual([view.status, view.error?.code], ["failed", "run_failed"]);
-  assert.ok(!("details" in view.error), `the cap cut it, not the model's output limit: no output_limit reason (${JSON.stringify(view.error)})`);
+  assert.deepEqual(view.error.details, { reason: "cap_cut" }, `the cap cut it, read from the answer's stop: details.reason cap_cut, never output_limit (${JSON.stringify(view.error)})`);
   assert.deepEqual(view.result, { output: null, final_answer: "Dear Dana," }, "the run's read serves what the cap let the model write, with no output-limit cut");
 });
 
@@ -129,6 +129,13 @@ test("a CLI turn that fails in the output limit's very words, its answer never c
   assert.deepEqual([row.summary, view.error?.code, view.error?.message], [cutAtLimit(7), "run_failed", cutAtLimit(7)], "the failure is served in exactly the cut's words");
   assert.ok(!("details" in view.error), `no output_limit reason from the words alone: ${JSON.stringify(view.error)}`);
   assert.ok(!view.result?.cut, "and no cut: a turn that failed still fails");
+});
+
+test("a CLI turn that fails in the cap cut's very words, its answer never cut, names no cap_cut reason: read from the answer's stop, never the words", async (t) => {
+  const words = cutByCap({ capUsd: 0.5, raiseToUsd: 1.83 }, 7);
+  const { row, view } = await runOnce(t, "The answer is", {}, { status: "failed", error: words });
+  assert.deepEqual([row.state, row.summary, view.error?.code, view.error?.message], ["failed", words, "run_failed", words]);
+  assert.ok(!("details" in view.error), `no cap_cut reason from the words alone: ${JSON.stringify(view.error)}`);
 });
 
 // A run looks back once its job has ended (its end-of-run step), and every reader serves the job's end meanwhile, kept on

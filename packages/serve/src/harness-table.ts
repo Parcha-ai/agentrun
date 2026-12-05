@@ -535,8 +535,8 @@ async function agyLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
 }
 
 /** agy's entry: as Goose's (moduleEntryOf over its launch, listed once installed and verified), its model a Gemini
- *  model of serve's gateway alone, one its package lists, the first by default (harness-agy.ts agyModel); its start's
- *  probe asks of that default. */
+ *  model of serve's gateway, or with none a Gemini model OpenRouter serves (on the route), one its package lists, the
+ *  first by default (harness-agy.ts agyModel); its start's probe asks of that default. */
 function agyEntryOf(facts: AdapterFacts): HarnessEntry {
   const base = moduleEntryOf(facts, agyLaunch, {
     missing: async (env) => {
@@ -551,10 +551,12 @@ function agyEntryOf(facts: AdapterFacts): HarnessEntry {
   });
   return Object.freeze({
     ...base,
-    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in agyModel(env, model),
-    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? agyModel(env, ref) : undefined),
+    // Its proxy forwards with the route's fetch (its facts' forwardsRoute): a Gemini model OpenRouter serves runs on it
+    // where the host has no gateway (agyModel's route).
+    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in agyModel(env, model, { route: true }),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? agyModel(env, ref, { route: true }) : undefined),
     refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
-      const chosen = given ? undefined : agyModel(env, undefined);
+      const chosen = given ? undefined : agyModel(env, undefined, { route: true });
       return base.refusal(env, given ?? (chosen && "model" in chosen ? { model: chosen.model, models: { getModel: () => undefined } } : undefined), options);
     },
   });

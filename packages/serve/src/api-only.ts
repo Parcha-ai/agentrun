@@ -77,7 +77,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
   "listComposioToolkits", "listComposioTools",
-  "listTriggers", "getTrigger", "listTriggerFirings", "updateTrigger",
+  "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
   // Refused in its own words (403): it reads the machine's session files, which a server behind a backend does not have to give.
   "getWrapped",
 ]);
@@ -275,7 +275,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",
-  "listTriggers", "getTrigger", "listTriggerFirings", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",
+  "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",
   "rotateTriggerSecret",
   "listSuggestions", "scanForSuggestions", "getSuggestion", "discardSuggestion", "restoreSuggestion", "createSuggestedAgent",
   "getGitHubConnection", "listGitHubRepositories",

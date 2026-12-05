@@ -21,7 +21,7 @@ Each package's README is its API reference. A package with no dependency on the 
 | `packages/jev` | `runJudge` adapter for Jev, and `jevProvider` (Jev as a `DecisionProvider`) |
 | `packages/pi-browser` | packages/pi-browser is the source; other repos copy FROM it. Real-Chrome suites run only in the `real-chrome` CI job (`pnpm --filter @parcha/pi-browser run test:chrome`) |
 | `packages/import` | `@parcha/agentrun-import`: readers for the coding-agent sessions under a home (Claude Code, Codex, pi) into serve's Session shape. A source is a `Reader` in `src/readers/` (`discover(home, env)` to locators `{ file, id? }`, `read(locator, cursor?)` to sessions and an opaque cursor), one line in the registry `src/readers/index.ts`. `normalizeUsage` is the one token reading (input excludes cache). `dist/cli.js <home> --known-answer` prints per-session totals, numbers only. Depends on no workspace package; `serve` depends on it at runtime |
-| `packages/web` | `@parcha/agentrun-web`: serve's `web_search` and `web_fetch` machinery (providers, breakers, the per-run page cache, the direct fetch, Parallel's prices). Imports no workspace package, pi package or vendor SDK: the provider order, keys, public-host guard (`Guard`, serve passes pi-browser's `publicFetch`, `publicCheck` and `readPage`), cap (`Pay`) and refusal words come in through `WebConfig` or a function's options. pi-browser is a dev dependency, for its tests only; `serve` depends on it at runtime |
+| `packages/web` | `@parcha/agentrun-web`: serve's `web_search` and `web_fetch` machinery (providers, breakers, the per-run page cache, the direct fetch, Parallel's prices). The entry is what a caller of `createWeb` names; what only a server imports is in `./server`. Imports no workspace package, pi package or vendor SDK: the provider order, keys, public-host guard (`Guard`, serve passes pi-browser's `publicFetch`, `publicCheck` and `readPage`), cap (`Pay`) and refusal words come in through `WebConfig` or a function's options. pi-browser is a dev dependency, for its tests only; `serve` depends on it at runtime |
 | `packages/serve` | v2 API at `/v2`, on loopback port 7340 by default, over one store; a runner (`src/runner/`, beside the server by default) claims and runs each run; `--faux` needs no key and its tests use it |
 | `packages/decisions` | Third-party decision models as `DecisionProvider`s (the seam and its conformance suite, `./testing`, are in `dsl`): `parallelProvider` for Parallel Decisions, key `PARALLEL_API_KEY` by name. A paid request is never re-sent unasked; a failure after sending is `outcome_unknown` and escalates as an interrupted decision. Tests use a fake fetch; `test/parallel.live.test.mjs` runs only with the key. Depends on `dsl` alone |
 | `packages/run-adapters`, `run-adapters-claude-agent`, `run-adapters-codex` | Host-neutral (`scripts/check-package-imports.mjs`). Code taken from vercel-labs/durable-harness is AgentRun's own since the port froze (2026-11-07): edit it in place. `vendor/durable-harness/UPSTREAM.json` records where each copy came from, each copy keeps its three-line header, and NOTICE keeps the attribution (`scripts/vendor-durable-harness.mjs` checks both). The Claude adapter pins an exact SDK/CLI pair, the Codex adapter Codex 0.164.0 (its key-holding proxy forwards only `POST /v1/responses`); their real-binary `test/tool-off.test.mjs` skips locally without the binary, and CI sets `AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY=1` and `AGENTRUN_CODEX_REQUIRE_BINARY=1` so it fails instead |
@@ -152,8 +152,15 @@ counterexample, never deleted.
 - The ship skill (`.agents/skills/ship/SKILL.md`) orchestrates that gate, native stacks and
   explicitly authorized delegated maintainer approval. Stack workers prepare only; the
   coordinator owns approval and queue submission.
-- This repository is public. Keep machine paths, internal hostnames, credentials and customer data
-  out of code, tests, commits and issues. `pnpm run export:source` rejects many of these.
+- This repository is public. Everything pushed is published: code, tests, fixtures, `changes/`
+  fragments, commit messages, branch names, issues, pull request titles and bodies, and review replies.
+  Keep out of all of them: machine paths, internal hostnames and credentials; anything from a hosted
+  deployment, such as run, agent, workspace, account or key IDs, agent, customer or person names,
+  prompts, tool answers, run files, versions in service, costs and usage; and links to internal
+  tools (chat, trackers, error monitoring, consoles). Describe a production failure as a
+  reproduction a reader can run from this repository, with made-up names. `pnpm run
+  export:source` rejects many of these in files; nothing checks commit messages or pull request
+  text, so reread them before every push and before opening a pull request.
 - Never publish from a local machine. Releases go through the reviewed workflow in
   [docs/releasing.md](docs/releasing.md).
 - Report vulnerabilities as described in [SECURITY.md](SECURITY.md), never in a public issue.

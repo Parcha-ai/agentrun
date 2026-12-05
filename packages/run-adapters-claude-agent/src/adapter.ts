@@ -15,7 +15,7 @@ import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type GateCall, type HostSkill, type HostTool, type ModelPort, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, keptCapCuts, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
@@ -413,33 +413,6 @@ function claudeTool(tool: HostTool, io: SessionIO, maxImageBytes: number, calls:
 }
 
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
-
-/** A ticket's or a turn entry's `capCut` when it is one (two money figures). */
-const capCutOf = (value: unknown): CapCut | undefined => {
-  if (typeof value !== "object" || value === null) return undefined;
-  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
-  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { capUsd, raiseToUsd } : undefined;
-};
-
-/** The runner's hooks, keeping the cap's cut (ModelTicket.capCut) of the last answer request they admitted: a request
- *  of the turn's own (never a side call, nor one that answers no turn). The CLI reads a cut answer only from its result,
- *  which never says that the cap limited it, so a turn whose final answer is cut asks these (`capCut`) at its end. */
-function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () => CapCut | undefined; reset: () => void } {
-  let last: CapCut | undefined;
-  const beforeRequest: ModelPort["beforeRequest"] = async (request) => {
-    const ticket = await hooks.beforeRequest(request);
-    if (!request.side && !request.unanswered) last = capCutOf((ticket as { capCut?: unknown } | undefined)?.capCut);
-    return ticket;
-  };
-  const kept = new Proxy(hooks, {
-    get(target, prop) {
-      if (prop === "beforeRequest") return beforeRequest;
-      const value = Reflect.get(target, prop, target) as unknown;
-      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
-    },
-  });
-  return { hooks: kept, capCut: () => last, reset: () => void (last = undefined) };
-}
 
 /** Root keywords the pinned CLI (2.1.286) drops a tool for, with no word to the model or the host: measured, a root
  *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */

@@ -14,7 +14,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
@@ -36,8 +36,8 @@ test("a paid call its runner lost mid-call, never rerun, is booked at the next c
       run: async () => {
         work.push("started");
         // Sent once its hold is booked and flushed (paidOn admits it first): the claim is lost from here.
-        const answer = await paidRequest(parallelSearchFee(1), async () => (work.push("sent"), await held, new Response("{}", { status: 200 })));
-        return answer.status;
+        const answer = await paidRequest(parallelSearchFee(1), async () => (work.push("sent"), await held, { billed: true }));
+        return answer.kind;
       },
     },
   };

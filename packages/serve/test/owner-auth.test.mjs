@@ -276,7 +276,7 @@ test("the owner's sign-in with an X-Forwarded-For from an address not trusted as
   };
   const none = await tried({});
   assert.equal(none.length, 1, `once a start, with no proxy trusted: ${none.join("\n")}`);
-  assert.match(none[0], / event=forwarded_untrusted peer=(::ffff:)?127\.0\.0\.1$/); // key-gate: loopback, the test's own connection
+  assert.match(none[0], / event=forwarded_untrusted peer=(::ffff:)?127\.0\.0\.1 level=warn$/); // key-gate: loopback, the test's own connection
   assert.equal((await tried({ trustedProxies: [`${CLIENT}/32`] })).length, 1, "a proxy trusted that is not the peer: still said");
   assert.deepEqual(await tried({ trustedProxies: ["loopback"] }), [], "from a trusted proxy: nothing to say");
   const render = await readFile(new URL("../../../render.yaml", import.meta.url), "utf8");
@@ -449,6 +449,9 @@ test("every route, called with no credential, enforces its public, owner, API or
       // A secret write takes the owner's session alone (secret-writes.ts): the token is 403 on it. Which requests are secret
       // writes is the operation's predicate's to say of this body: an MCP server's PUT with no credential in it is not.
       else if (writesSecret(route.name, body) && !headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the token: ${res.status} ${res.text}`);
+      // A key's revoke of itself (caller-revoke.test.mjs) revokes a bearer key alone: the session is 403 (it ends by
+      // signing out), and the server's own token 409 key_set_by_server, below.
+      else if (route.name === "revokeCaller" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An OAuth callback takes neither: only the cookie its own start set in the browser that started it.
       else if (route.name === "mcpOAuthCallback") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
       else assert.ok(![401, 403].includes(res.status), `${route.method} ${path} with ${headers.cookie ? "the session" : "the token"}: ${res.status} ${res.text}`);

@@ -130,3 +130,23 @@ test("the key's budget holds only while the run holds the key of its launch: a k
   assert.equal(modelKeyUsd(), undefined, "a key handed later carries none of the earlier spend: the cap alone");
   assert.equal(launchAllowancesOf({}, new Set(), () => true).modelKeyUsd, undefined, "no limits: no key budget");
 });
+
+test("on a run with rates, the start check prices its first request at its rate, on the server's keys too: $0.10 at 0.1 pays for agy's $0.55", async (t) => {
+  const env = await envOf(t);
+  const store = await storeWithAgy(t);
+  const asked = [];
+  const deps = {
+    ...startDeps(env, []),
+    shareShort: async (revision, capUsd, limits, input, rateOf) => {
+      const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, new Set())) : capUsd;
+      asked.push({ modelUsd, rated: rateOf !== undefined });
+      return shareShortOf(env, revision.body.harness, revision.body, modelUsd, JSON.stringify(input), rateOf);
+    },
+  };
+  const rated = (rates) => ({ input: { content: "hi" }, limits: { time_usd: 0, other_usd: 0.1, allowances: [], rates } });
+  const run = await startRun(store, deps, entryOf(), rated({ google: 0.1 }));
+  assert.equal(run.state, "queued", JSON.stringify(run));
+  assert.deepEqual(asked, [{ modelUsd: 0.1, rated: true }]);
+  // Through the gateway its first request names no charger yet, so it counts at the highest rate given: at 8, $0.10 is short.
+  await assert.rejects(startRun(store, deps, entryOf(), rated({ google: 0.1, daytona: 8 })), (error) => error.extra?.details?.reason === "model_budget_short");
+});

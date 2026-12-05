@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { explainCapability, planeFor, PROVIDERS, TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { FAUX_FIRECRAWL_ENV, ordersOf, RATE_LIMITED } from "../dist/web-run.js";
-import { firecrawlFetch, firecrawlScrape, firecrawlSearch } from "@parcha/agentrun-web";
+import { firecrawlFetch, firecrawlScrape, firecrawlSearch } from "@parcha/agentrun-web/server";
 import { fetchFor, webFetchTool } from "../dist/web-fetch.js";
 import { webFetch } from "./fixtures/serve-web.mjs";
 import { searchFor, webSearchTool } from "../dist/web-search.js";
