@@ -47,6 +47,8 @@ export interface BoxdMachines {
 	waitUntilReady(id: string, params: { timeout: number }): Promise<BoxdMachine>;
 	setEgressAllow(id: string, entries: string[]): Promise<string[]>;
 	setAutoHibernateTimeout(id: string, seconds: number): Promise<void>;
+	/** Replaces the machine's delete timer: seconds from now. */
+	setDeleteAfter(id: string, seconds: number): Promise<Date | null>;
 	updateLabels(id: string, params: { set: Record<string, string> }): Promise<Record<string, string>>;
 }
 
@@ -161,6 +163,8 @@ const BUILD_POLL_MS = 2_000;
 const GONE_MS = 120_000;
 /** The pause before a wait for a machine boxd read not found just after its create, as the SDK's own wait polls. */
 const NOT_YET_MS = 500;
+/** The least a found machine's timer is asked for by its id through boxd's not found, after a step before it failed. */
+const TIMER_MIN_MS = 2_000;
 
 /** The error with words added to its message (one that cannot be written stays as it was): the error is what the caller gets. */
 function withWords(error: unknown, words: string): unknown {
@@ -223,28 +227,113 @@ class BoxdHost implements MachineHost {
 	 * create that made nothing, so the step deletes the machine by its id (best effort) and throws its own error, the
 	 * delete's outcome added in words. boxd's delete timer, written in the same call that makes the machine, ends it at
 	 * req.backstopAt, so it ends even when the server that made it is gone.
+	 *
+	 * The SDK's create can throw not found with the machine made: where boxd's answer doesn't show the timer applied, the
+	 * SDK sets it by the new id in a second call, which can read the machine not found (#madeAnyway). That machine is
+	 * found by its name and the create goes on, its timer set here once boxd reads it ready.
 	 */
 	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
 		if (req.egress) throw new HostError("invalid", "a boxd computer reaches nothing outside, and this request asks it to");
 		const { org, size } = this.options;
-		const made = await this.creator.create({
-			name: req.name,
-			...(org === undefined ? {} : { org }),
-			labels: req.labels,
-			isolated: true,
-			config: { autoSuspendTimeout: 0, ...size },
-			...(req.image === BOXD_DEFAULT_IMAGE ? {} : { fromSnapshot: req.image }),
-			deleteAfter: Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000),
-		});
+		const deleteAfter = () => Math.ceil((Date.parse(req.backstopAt) - Date.now()) / 1000);
+		let made: { id: string };
+		let timer = true;
+		let ms = ctx.timeoutMs;
+		let end = 0;
 		try {
-			await this.#ready(made.id, ctx.timeoutMs, ctx.signal);
+			made = await this.creator.create({
+				name: req.name,
+				...(org === undefined ? {} : { org }),
+				labels: req.labels,
+				isolated: true,
+				config: { autoSuspendTimeout: 0, ...size },
+				...(req.image === BOXD_DEFAULT_IMAGE ? {} : { fromSnapshot: req.image }),
+				deleteAfter: deleteAfter(),
+			});
+		} catch (error) {
+			if (codeOf(error) !== "not_found") throw error;
+			end = Date.now() + ctx.timeoutMs;
+			made = await this.#madeAnyway(req, error, end, ctx.signal);
+			timer = false;
+			ms = Math.max(1, end - Date.now());
+		}
+		try {
+			await this.#ready(made.id, ms, ctx.signal);
+			if (!timer) {
+				await this.machines.setDeleteAfter(made.id, deleteAfter());
+				timer = true;
+			}
 			await this.machines.setEgressAllow(made.id, ["none"]);
 			await this.machines.setAutoHibernateTimeout(made.id, 0);
 		} catch (error) {
 			if (mayHaveMade(codeOfError(this, error))) throw error;
-			throw await this.#unmade(made.id, error);
+			if (timer) throw (await this.#unmade(made.id, error)).error;
+			// A found machine with no delete timer yet: its timer first, by its id, so it ends whatever the delete answers. A
+			// delete whose reply was lost, or that reads not found, proves nothing about a machine boxd reads not found for a
+			// moment, and a sweep by name could delete another create's replacement of the request: the sweep is the last
+			// resort, for a machine whose timer boxd refuses and whose delete boxd didn't answer.
+			const timed = await this.#timerById(made.id, deleteAfter, Math.max(end, Date.now() + TIMER_MIN_MS), ctx.signal);
+			const words = (value: unknown) => (value instanceof Error ? value.message : String(value));
+			if (timed === "set") withWords(error, "; its delete timer was set at the backstop by its id");
+			else if (timed === "gone") withWords(error, "; boxd read it not found by its id until the wait ended");
+			else withWords(error, `; its delete timer was refused by its id (${words(timed.refused)})`);
+			const unmade = await this.#unmade(made.id, error);
+			if (timed === "set" || timed === "gone" || unmade.deleted) throw unmade.error;
+			throw new HostError("vendor", `${words(unmade.error)}, but boxd didn't answer that delete and it has no delete timer, so it is left to the sweep by its name`);
 		}
 		return { id: made.id };
+	}
+
+	/**
+	 * A found machine's delete timer, set by its id: asked again NOT_YET_MS apart while boxd reads the machine not found,
+	 * until end. "gone" is a machine boxd read not found that whole while; any other failure is boxd's refusal.
+	 */
+	async #timerById(id: string, seconds: () => number, end: number, signal?: AbortSignal): Promise<"set" | "gone" | { refused: unknown }> {
+		for (;;) {
+			try {
+				await this.machines.setDeleteAfter(id, seconds());
+				return "set";
+			} catch (failed) {
+				if (codeOf(failed) !== "not_found") return { refused: failed };
+				if (signal?.aborted || Date.now() >= end) return "gone";
+				await pause(Math.min(NOT_YET_MS, Math.max(1, end - Date.now())), signal);
+			}
+		}
+	}
+
+	/**
+	 * The machine of a create the SDK threw not found from, found by its name in the org's list by the request's labels,
+	 * NOT_YET_MS apart until end. From a snapshot boxd no longer has, the not found is the create's own and made nothing:
+	 * it is thrown as it came, so the adapter evicts the baked image. Any other not found came after createVm answered
+	 * (the SDK's own call for the delete timer, by the new machine's id), so the machine is there and boxd lists it once
+	 * it reads it. One still unlisted at end is a timeout, with the SDK's words, for the adapter's sweep by name.
+	 */
+	async #madeAnyway(req: MachineRequest, error: unknown, end: number, signal?: AbortSignal): Promise<{ id: string }> {
+		const { org } = this.options;
+		const where = org === undefined ? {} : { org };
+		const words = error instanceof Error ? error.message : String(error);
+		if (req.image !== BOXD_DEFAULT_IMAGE) {
+			try {
+				await this.snapshots.get(req.image, where);
+			} catch (read) {
+				if (codeOf(read) === "not_found") throw error;
+			}
+		}
+		let last = "";
+		for (;;) {
+			if (signal?.aborted) throw new HostError("aborted", `the search for the machine ${req.name} boxd's create made was aborted`);
+			try {
+				const listed = [...(await this.machines.list({ ...where, labels: req.labels }))].find((machine) => machine.name === req.name && machineOf(machine).state !== "gone");
+				if (listed !== undefined) return { id: listed.id };
+				last = "";
+			} catch (failed) {
+				last = `; the last list failed (${failed instanceof Error ? failed.message : String(failed)})`;
+			}
+			if (Date.now() + NOT_YET_MS >= end) {
+				throw new HostError("timeout", `boxd's create of ${req.name} threw not found after making it (${words}), and boxd listed no machine by that name until the wait for it ended${last}`);
+			}
+			await pause(NOT_YET_MS, signal);
+		}
 	}
 
 	/**
@@ -275,16 +364,22 @@ class BoxdHost implements MachineHost {
 		}
 	}
 
-	/** The machine a failed create made, deleted by its id; the step's own error comes back, the delete's outcome in its message. */
-	async #unmade(id: string, error: unknown): Promise<unknown> {
+	/**
+	 * The machine a failed create made, deleted by its id; the step's own error comes back, the delete's outcome in its
+	 * message. deleted is a delete boxd answered: one that read not found is no proof about a machine this new.
+	 */
+	async #unmade(id: string, error: unknown): Promise<{ error: unknown; deleted: boolean }> {
 		let outcome: string;
+		let deleted = false;
 		try {
-			await this.delete(id);
+			await this.machines.delete(id);
+			deleted = true;
 			outcome = `the machine ${id} it made was deleted`;
 		} catch (failed) {
-			outcome = `the machine ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)})`;
+			if (codeOf(failed) !== "not_found") outcome = `the machine ${id} it made could not be deleted (${failed instanceof Error ? failed.message : String(failed)})`;
+			else outcome = `the machine ${id} it made was deleted`;
 		}
-		return withWords(error, `; ${outcome}`);
+		return { error: withWords(error, `; ${outcome}`), deleted };
 	}
 
 	/** machines.get takes an id alone, so a machine of another org is none of this provider's. Not found is none (adapter). */
