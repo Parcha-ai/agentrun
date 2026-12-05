@@ -1378,9 +1378,13 @@ test("a capped pane's request its CLI drops part way, with no reasoning it did n
   const booked = (await entries()).find((e) => e.kind === "runner.turn" && e.data.turn === first.data.turn);
   assert.equal(booked?.data.rule, "stopped", `booked as a stop: ${JSON.stringify(booked?.data)}`);
   assert.ok(booked.data.bookedUsd < first.data.heldUsd / 2 && !booked.data.atMost, `at what it can have streamed, well below its hold: ${JSON.stringify(booked.data)}`);
+  // Marked as a stop priced by what streamed (turnCostOf), so the run's cost reads that figure, never unknown.
+  assert.equal(booked.data.streamed, true, `marked streamed: ${JSON.stringify(booked.data)}`);
   assert.doesNotMatch(said(), /spend_cap_reached/, "no request was refused");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  const row = await server.runs.get(RUN);
+  assert.equal(typeof row.costUsd, "number", `the run's cost is known: ${JSON.stringify(row)}`);
 });
 
 test("a capped pane goes on sending after a request its gateway timed out: the cap reads the figure that request was booked at, its cost unknown", { timeout: 120_000 }, async (t) => {

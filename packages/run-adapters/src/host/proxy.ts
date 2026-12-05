@@ -2591,14 +2591,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const unseen = Math.max(0, hiddenTokens - reasonedBytes);
       const rate = policy.outputTokensPerSecondMost;
       const openMs = sentAt === undefined ? undefined : Math.max(0, (leftAt ?? clock()) - sentAt);
-      const unseenCounted = typeof rate === "number" && Number.isFinite(rate) && rate > 0 && openMs !== undefined ? Math.min(unseen, Math.ceil((rate * openMs) / 1000)) : unseen;
+      // Only for a streamed answer: a whole JSON body's content is not counted from it (contentBytesOf reads events), so
+      // one cut or with no usage keeps its budget and its hold.
+      const bounded = typeof rate === "number" && Number.isFinite(rate) && rate > 0 && openMs !== undefined && wholeBody !== true;
+      const unseenCounted = bounded ? Math.min(unseen, Math.ceil((rate * openMs) / 1000)) : unseen;
       // Told as the budget the host counts less the reasoning sent (stoppedHiddenTokens - stoppedReasoningBytes): that
       // part, bounded as above.
       const stopped = stoppedByClient && usd === null ? { stoppedAfterBytes: streamed, ...(hiddenTokens > 0 ? { stoppedHiddenTokens: Math.min(hiddenTokens, reasonedBytes + unseenCounted), stoppedReasoningBytes: reasonedBytes } : {}) } : {};
       // How it ended, for the runner to book it by (booking.ts). A stop counts what the stop fields above say of it: its
       // content, and the part of its hidden reasoning budget counted above. An answer that said no usage, on a policy
       // that states its model's speed, says the same of itself, so it is priced by them, never more than its hold.
-      const bounded = typeof rate === "number" && Number.isFinite(rate) && rate > 0;
       const ended: Ended = refusedIn !== undefined ? { end: "nothing", label: "refused", reason: refusedIn }
         : stoppedByClient && usd === null ? { end: "stopped", streamedTokens: streamed + unseenCounted }
         : !seen ? (isConnectCode(failedCode) ? { end: "nothing", label: "never_left" } : { end: "lost", label: "error_before" })

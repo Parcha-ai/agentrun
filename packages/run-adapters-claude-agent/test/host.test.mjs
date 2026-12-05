@@ -848,6 +848,30 @@ test("a Claude policy told no speed (outputTokensPerSecondMost null) counts a st
   assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as before');
 });
 
+test("a Claude answer that comes whole as JSON with no usage says nothing of what it streamed (its content is not counted from JSON): booked at its hold, never priced by time", { timeout: 30_000 }, async () => {
+  const model = 'claude-opus-5-5';
+  const thinker = anthropicPolicy({ model, tools: [], maxOutputTokens: 128_000 });
+  // A gateway's whole JSON answer, 6,000 tokens' worth of text, its usage left out.
+  const whole = JSON.stringify({ id: 'msg_j', type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'The ledger balances. '.repeat(1_200) }], stop_reason: 'end_turn' });
+  const answering = async () => new Response(whole, { headers: { 'content-type': 'application/json' } });
+  let report;
+  const done = new Promise((resolve) => (report = resolve));
+  const proxy = await startModelProxy({ policy: thinker, model, origin: 'https://provider.invalid', credential: () => 'provider-secret', price: priced, hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => report({ usage, ended }) }, fetch: answering }, 'session-key');
+  try {
+    await new Promise((resolve) => {
+      const req = request(`${proxy.url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01' } }, (res) => { res.resume(); res.on('end', resolve); res.on('error', resolve); });
+      req.on('error', resolve);
+      req.end(JSON.stringify(body({ model, max_tokens: 32_000 })));
+    });
+    const { ended } = await done;
+    assert.equal(ended.end, 'answered');
+    assert.equal(ended.usd, null, `its cost unknown: ${JSON.stringify(ended)}`);
+    assert.equal(ended.streamedTokens, undefined, `nothing said of what it streamed, so it books at its hold: ${JSON.stringify(ended)}`);
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("the content a Messages stream shows, as the policy reads each event: text, thinking and a tool call's JSON count their delta's bytes; a signature and every other event count none", () => {
   const event = (type, extra) => `event: ${type}\ndata: ${JSON.stringify({ type, ...extra })}`;
   const bytes = (e) => policy.contentBytesOf?.(e);
