@@ -644,6 +644,25 @@ describe("NodeForm, choices from the server", () => {
     drop(odd);
     expect(fieldOf(mount(allKinds, CALL, { options: { capabilities: served } }), "args").querySelector("textarea")).toBeTruthy();
   });
+  it("keeps a typed text argument's line breaks: an llm prompt is a box of several lines, Enter breaking the line", async () => {
+    const LLM_IN = { type: "object", required: ["prompt"], properties: { prompt: { type: "string", pattern: "\\S" }, maxTokens: { type: "integer", minimum: 1 } } };
+    const served = { ...capabilities, tools: capabilities.tools!.map((tool) => tool.name === "llm" ? { ...tool, input_schema: LLM_IN } : tool) };
+    const CALL = "/root/steps/9/branches/0";
+    const doc = setField(setField(allKinds, CALL, "tool", "llm").doc, CALL, "args", { prompt: "First line.\nSecond line." }).doc;
+    const onDoc = vi.fn<Edit>();
+    const host = mount(doc, CALL, { onDoc, options: { capabilities: served } });
+    const prompt = labelled(host, "prompt argument, typed") as HTMLTextAreaElement;
+    expect([prompt.tagName, prompt.value]).toEqual(["TEXTAREA", "First line.\nSecond line."]);
+    await type(prompt, "First line.\nSecond line.\nThird line.");
+    await enter(prompt);
+    expect(onDoc).not.toHaveBeenCalled();
+    await leave(prompt);
+    const next = setField(doc, CALL, "args", { prompt: "First line.\nSecond line.\nThird line." });
+    expect(onDoc.mock.calls).toEqual([[next.doc, next]]);
+    // A number stays one line, written on Enter.
+    await pick(picker(fieldOf(host, "args"), "maxTokens argument")!, "*");
+    expect((labelled(host, "maxTokens argument, typed") as HTMLElement).tagName).toBe("INPUT");
+  });
   it("keeps the plain field where the server offers nothing to choose", () => {
     const none: NonNullable<NodeFormOptions["capabilities"]> = { tools: [{ name: "read", available: true, calls: false }], workflows: { node_tools: [], decisions: { providers: [] } } };
     for (const [path, name] of [["/root/steps/4", "provider"], ["/root/steps/1", "tools"], ["/root/steps/9/branches/0", "tool"]] as const) {
