@@ -248,22 +248,22 @@ func servePaneSockets(listener int, stderr io.Writer, died chan<- struct{}) {
 			close(died)
 			return
 		}
-		answerSocket(listener, n)
+		answerSocket(listener, n, stderr)
 	}
 }
 
 // answerSocket answers one handed-over call: a socket() the pane's filter lets through (paneSocketAllowed, checked
 // again here), made here, held to loopback and installed as its answer; anything else EPERM.
-func answerSocket(listener int, n seccompNotif) {
+func answerSocket(listener int, n seccompNotif, stderr io.Writer) {
 	// socket() takes ints: the kernel reads each argument's low 32 bits, as the filter does.
 	family, kind, proto := uint32(n.data.args[0]), uint32(n.data.args[1]), uint32(n.data.args[2])
 	if n.data.arch != native.audit || uint32(n.data.nr) != native.nums["socket"] || !paneSocketAllowed(family, kind, proto) {
-		refuseCall(listener, n.id, syscall.EPERM)
+		refuseCall(listener, n.id, syscall.EPERM, stderr)
 		return
 	}
 	fd, err := loopbackSocket(int(family), int(kind), int(proto))
 	if err != nil {
-		refuseCall(listener, n.id, errnoOf(err))
+		refuseCall(listener, n.id, errnoOf(err), stderr)
 		return
 	}
 	defer syscall.Close(fd)
@@ -286,11 +286,10 @@ func answerSocket(listener int, n seccompNotif) {
 		return
 	}
 	if err != nil {
-		refuseCall(listener, n.id, errnoOf(err))
+		refuseCall(listener, n.id, errnoOf(err), stderr)
 		return
 	}
-	resp := seccompNotifResp{id: n.id, val: int64(got)}
-	ioctlPtr(listener, seccompIoctlNotifSend, unsafe.Pointer(&resp)) // ENOENT: the caller ended with the descriptor
+	sendAnswer(listener, seccompNotifResp{id: n.id, val: int64(got)}, stderr) // ENOENT: the caller ended with the descriptor
 }
 
 // loopbackSocket makes the socket a pane's call asked for, close-on-exec here whatever it asked, bound to the
@@ -314,9 +313,29 @@ func paneSocketAllowed(family, kind, proto uint32) bool {
 		(proto == 0 || proto == ipprotoTCP)
 }
 
-func refuseCall(listener int, id uint64, e syscall.Errno) {
-	resp := seccompNotifResp{id: id, errno: -int32(e)}
-	ioctlPtr(listener, seccompIoctlNotifSend, unsafe.Pointer(&resp))
+func refuseCall(listener int, id uint64, e syscall.Errno, stderr io.Writer) {
+	sendAnswer(listener, seccompNotifResp{id: id, errno: -int32(e)}, stderr)
+}
+
+// notifSend is NOTIF_SEND: a variable so a test can answer as the kernel does when a signal comes first.
+var notifSend = func(listener int, resp *seccompNotifResp) error {
+	return ioctlPtr(listener, seccompIoctlNotifSend, unsafe.Pointer(resp))
+}
+
+// sendAnswer sends a handed-over call its answer. NOTIF_SEND takes the listener's lock interruptibly, so a signal can
+// end it with EINTR before anything was sent: it is sent again until the kernel takes it. ENOENT is a caller already
+// gone. Any other error leaves the caller waiting on an answer nobody will send, so it is said.
+func sendAnswer(listener int, resp seccompNotifResp, stderr io.Writer) {
+	for {
+		err := notifSend(listener, &resp)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil && err != syscall.ENOENT {
+			say(stderr, "pane: a socket() call was not answered (%v): it waits until the pane ends", err)
+		}
+		return
+	}
 }
 
 func errnoOf(err error) syscall.Errno {

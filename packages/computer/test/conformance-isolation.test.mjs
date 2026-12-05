@@ -143,9 +143,9 @@ test("it fails where a program connects to a path unix socket that is not the co
 	assert.match(reasons(dgram)[ID], /\/run\/systemd\/journal\/socket \(dgram\)/);
 	// Review (#1994, PRRT_kwDOUmdVMs61HBO1): a search the probe could not finish proves nothing about what it did not see:
 	// the case fails, naming the root and why, even with every socket it found the computer's own.
-	const partial = await run({ vendorAgentPorts: [2280], pathSockets: own, socketSearchIncomplete: ["/workspace: the walk stopped after 50000 entries, its budget"] });
+	const partial = await run({ vendorAgentPorts: [2280], pathSockets: own, socketSearchIncomplete: ["/workspace: the walk stopped at its 12 s budget after 48211 entries (most under /workspace/node_modules 48190)"] });
 	assert.equal(statuses(partial)[ID], "fail");
-	assert.match(reasons(partial)[ID], /could not search .*\/workspace: the walk stopped after 50000 entries/);
+	assert.match(reasons(partial)[ID], /could not search .*\/workspace: the walk stopped at its 12 s budget after 48211 entries/);
 });
 
 test("it fails where something but computerd listens in the user's own network, naming the port; computerd's own listener passes, and every listener is recorded", async () => {
