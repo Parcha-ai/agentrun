@@ -80,7 +80,7 @@ async function open(name?: string, fake: Fake = {}) {
     },
     importTemplate: async (source: string, options: { dryRun?: boolean; trustPublisher?: boolean } = {}) => { imports.push({ source, options }); return fake.imported!(source, options); },
     deleteTemplate: async (id: string) => { deleted.push(id); fake.onDelete?.(id); },
-    getAgent: async (id: string) => ({ agent: fake.agent!(id), etag: '"r1"' }),
+    getAgent: async (id: string) => ({ agent: await fake.agent!(id), etag: '"r1"' }),
     listMcpServers: async () => {
       if (fake.serversDown?.now) throw new ClientError(503, "unavailable", "The store is not answering.");
       return { servers: (fake.servers ?? [{ name: "github", source: "github", toolkit: "github" }]).map((s) => ({ ...s, url: `https://${s.name}.example/mcp`, auth: { type: "none" }, tools: [], credential: null })) };
@@ -393,6 +393,24 @@ describe("applying a template", () => {
     await t.click(t.button(/^Run with samples$/));
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Run Certificate check");
     expect(picker(document, "Sample")).toBeTruthy();
+  });
+
+  it("reads the agent once for Run with samples: the button waits while it reads, so a closed run dialog never opens again", async () => {
+    const samples = [{ name: "clean", title: "A clean certificate", files: [{ path: "samples/clean.pdf", size: 2048 }], input: { documents: ["inputs/clean.pdf"] } }];
+    const workflow = { v: 2, name: "checks", input: { schemaId: "In" }, schemas: { In: { type: "object", properties: { documents: { type: "array", items: { type: "string" } } } } }, root: { node: "chain", steps: [] } };
+    const CHECKS: TemplateView = { ...NOTES, name: "checks", display_name: "Certificate check", workflow: "checks.workflow.json", harness: null, model: null, samples };
+    const reads: (() => void)[] = [];
+    const agent = (id: string) => new Promise((resolve) => { reads.push(() => resolve({ agent_id: id, revision: "r1", kind: "workflow", definition: { name: "Certificate check", workflow } })); });
+    const t = await open("checks", { templates: [CHECKS], playground: false, agent });
+    await t.click(t.button(/^Apply$/));
+    await t.click(t.button(/^Run with samples$/));
+    expect(t.button(/^Run with samples$/)!.disabled).toBe(true);
+    await t.click(t.button(/^Run with samples$/));
+    expect(reads).toHaveLength(1);
+    await act(async () => { reads.splice(0).forEach((go) => go()); });
+    await t.click([...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel")!);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(t.button(/^Run with samples$/)!.disabled).toBe(false);
   });
 
   it("says before Apply that the github server is not set up, and links to adding it as a GitHub App; set up, it says nothing", async () => {

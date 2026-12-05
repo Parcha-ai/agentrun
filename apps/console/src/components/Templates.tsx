@@ -467,11 +467,15 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
   const runsSamples = !!t.workflow && !!t.samples?.length;
   const [running, setRunning] = useState<{ agent: Agent; limits?: UploadLimits } | null>(null);
   const [runProblem, setRunProblem] = useState<string | null>(null);
+  // One read at a time: the button waits for it, so a second click never opens a dialog the person has closed.
+  const [opening, setOpening] = useState(false);
   // The agent made, and this server's upload limits (none when they can't be read: the server still refuses past them).
   const runSamples = (id: string) => {
-    setRunProblem(null);
+    if (opening) return;
+    setRunProblem(null); setOpening(true);
     const limits = Promise.resolve().then(() => v2.capabilities()).then((c) => c.limits, () => undefined);
-    Promise.all([v2.getAgent(id), limits]).then(([{ agent }, l]) => setRunning({ agent, ...(l ? { limits: l } : {}) }), (e) => setRunProblem(refusalText(e)));
+    Promise.all([v2.getAgent(id), limits]).then(([{ agent }, l]) => setRunning({ agent, ...(l ? { limits: l } : {}) }), (e) => setRunProblem(refusalText(e)))
+      .finally(() => setOpening(false));
   };
   const apply = async (onto?: string) => {
     if (!applies || blocked || waiting.length) return;
@@ -588,7 +592,7 @@ function ApplyTemplate({ v2, template: t, go, playground = false, draft, model: 
         )}
         <div className="mt-5" />
         <div className="flex flex-wrap items-center gap-2">
-          {runsSamples && <Button size="sm" variant="primary" onClick={() => runSamples(made.agent_id)}>Run with samples</Button>}
+          {runsSamples && <Button size="sm" variant="primary" onClick={() => runSamples(made.agent_id)} disabled={opening} aria-busy={opening || undefined}>Run with samples</Button>}
           <a href={agentHash(made.agent_id)} className="inline-flex border px-3 py-2 font-mono text-body font-semibold hover:bg-accent">Open the agent</a>
         </div>
         {runProblem && <p className="mt-2 text-body text-destructive-text" role="alert">The agent could not be read: {runProblem}</p>}

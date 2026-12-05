@@ -82,7 +82,13 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
       return { status: 0, problem: { message: e instanceof Error ? e.message : String(e) } };
     }
   };
-  const waitingSample = fetching || !!sampleProblem;
+  // A picked sample's files that are not attached and sent (an upload refused, a limit, a file removed): the run would
+  // miss them, so Start waits until the sample is picked again, or None.
+  const picked = sample && !fetching && !sampleProblem ? samples?.list.find((x) => x.name === sample) : undefined;
+  const sentNames = attachments.items.flatMap((x) => (x.file && !x.removing ? [x.name] : []));
+  const missing = attachments.busy ? [] : (picked?.files ?? []).map((f) => f.path.slice(f.path.lastIndexOf("/") + 1)).filter((n) => !sentNames.includes(n));
+  const sampleSaid = sampleProblem ?? (missing.length ? `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not attached: pick the sample again, or None to run without ${missing.length === 1 ? "it" : "them"}.` : undefined);
+  const waitingSample = fetching || !!sampleSaid;
   // More files than a run takes (a replaced sample's file whose delete failed is back): the person removes some first.
   const over = !!limits && attachments.fileIds.length > limits.max_files_per_run;
   const start = async () => {
@@ -103,11 +109,11 @@ export function WorkflowRunDialog({ agent, v2, go, onClose, upload = sendUpload,
       footer={<>
         <Button size="sm" onClick={onClose} disabled={sending}>Cancel</Button>
         <Button size="sm" variant="primary" onClick={() => void start()} disabled={!built.ok || sending || attachments.busy || waitingSample || over} aria-busy={sending || undefined}
-          title={attachments.busy || fetching ? "Waiting for the files to be sent" : sampleProblem ? "The sample's files could not be read: pick it again, or another" : over ? `A run takes at most ${limits!.max_files_per_run} files: remove some first` : undefined}><Play aria-hidden />Start run</Button>
+          title={attachments.busy || fetching ? "Waiting for the files to be sent" : sampleProblem ? "The sample's files could not be read: pick it again, or another" : missing.length ? "The sample's files are not all attached" : over ? `A run takes at most ${limits!.max_files_per_run} files: remove some first` : undefined}><Play aria-hidden />Start run</Button>
       </>}>
       <div className="space-y-4">
         {samples && (
-          <Field label="Sample" error={sampleProblem ?? undefined}
+          <Field label="Sample" error={sampleSaid}
             note="Its input and files, as the template serves them now: a newer version of the template than this agent's may differ.">
             <Picker label="Sample" value={sample} onChange={pickSample} placeholder="Pick a sample" small steady
               options={[{ value: "", label: "None" }, ...samples.list.map((s) => ({ value: s.name, label: s.title }))]} />

@@ -23,8 +23,8 @@ const workflowWith = (properties: Record<string, unknown>, example: Record<strin
 });
 
 function open(workflow: unknown, more: Record<string, unknown> = {}) {
-  const pending: { name: string; resolve: (f: UploadedFile) => void }[] = [];
-  const upload: Upload = (file) => new Promise((resolve) => { pending.push({ name: file.name, resolve }); });
+  const pending: { name: string; resolve: (f: UploadedFile) => void; reject: (e: Error) => void }[] = [];
+  const upload: Upload = (file) => new Promise((resolve, reject) => { pending.push({ name: file.name, resolve, reject }); });
   const startRun = vi.fn(async () => ({ status: 202, run: { run_id: "run_1" } }));
   const deleteUpload = vi.fn(async (_id: string) => "");
   const v2 = { startRun, deleteUpload } as unknown as Client;
@@ -45,13 +45,14 @@ function open(workflow: unknown, more: Record<string, unknown> = {}) {
     const p = pending[i]!;
     await act(async () => { p.resolve({ file_id: `file_${++n}`, path: p.name, size_bytes: 4, content_type: "application/pdf", sha256: "a".repeat(64), status: "ready" }); });
   };
+  const refused = async (i: number) => { await act(async () => { pending[i]!.reject(new Error("the store is full")); }); };
   const text = () => document.body.textContent ?? "";
   const click = async (label: RegExp) => {
     const b = [...document.querySelectorAll<HTMLElement>("button")].find((x) => label.test((x.getAttribute("aria-label") ?? x.textContent ?? "").trim()));
     expect(b, `a control ${label}`).toBeTruthy();
     await act(async () => { b!.click(); });
   };
-  return { input, attach, sent, text, click, startRun, pending, deleteUpload };
+  return { input, attach, sent, refused, text, click, startRun, pending, deleteUpload };
 }
 
 describe("WorkflowRunDialog", () => {
@@ -169,5 +170,27 @@ describe("WorkflowRunDialog", () => {
     const startButton = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Start run")!;
     expect(startButton.disabled).toBe(true);
     expect(startButton.title).toContain("at most 2 files");
+  });
+
+  it("holds Start while a sample's file did not upload, or was removed: the run would miss it; None, or the sample again, lets it go", async () => {
+    const samples: Sample[] = [
+      { name: "two", title: "Two files", files: [{ path: "samples/a.pdf", size: 4 }, { path: "samples/b.pdf", size: 4 }], input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] } },
+    ];
+    const fetchSample = async (_t: string, path: string) => new File(["%PDF"], path.slice(8));
+    const page = open(workflowWith({ documents: strings }, { documents: [] }), { samples: { template: "t", list: samples }, fetchSample });
+    const startButton = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Start run")!;
+    await pick(picker(document, "Sample")!, "two");
+    await page.sent(0);
+    await page.refused(1);
+    expect(startButton().disabled).toBe(true);
+    expect(page.text()).toContain("b.pdf is not attached");
+    await pick(picker(document, "Sample")!, "two");
+    await page.sent(2);
+    await page.sent(3);
+    expect(startButton().disabled).toBe(false);
+    await page.click(/^Remove a\.pdf$/);
+    expect(startButton().disabled).toBe(true);
+    await pick(picker(document, "Sample")!, "");
+    expect(startButton().disabled).toBe(false);
   });
 });
