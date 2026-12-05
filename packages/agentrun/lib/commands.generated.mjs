@@ -2340,6 +2340,29 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-template-sample"
+    ],
+    "operationId": "getTemplateSample",
+    "method": "GET",
+    "path": "/templates/{template}/samples/{file}",
+    "pathParams": [
+      "template",
+      "file"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": true,
+    "summary": "A file one of a template package's samples names"
+  },
+  {
+    "command": [
+      "local",
       "get-trigger-conversation"
     ],
     "operationId": "getTriggerConversation",

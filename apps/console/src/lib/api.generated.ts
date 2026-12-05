@@ -4425,6 +4425,10 @@ export interface operations {
       console_url: string;
     };
   };
+  getTemplateSample: {
+    body: never;
+    answer: never;
+  };
   getTimeline: {
     body: never;
     answer: components["TimelinePage"];

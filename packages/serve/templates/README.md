@@ -28,10 +28,11 @@ code-review/
 stream-router/
   agent.md                 front matter = the whole manifest; no body (a workflow package)
   router.workflow.json     the agent's workflow, which the manifest's `workflow` names
+  samples/<file>           optional: files a person runs the agent on, each named by a sample in `samples`
 ```
 
-Links and other special files are refused anywhere in the folder, and its only folders are `skills/`, `rules/` and
-`evals/` (a workflow package has none of them). The server checks evals for their layout only and runs none; `agentrun template eval DIR` runs them
+Links and other special files are refused anywhere in the folder, and its only folders are `skills/`, `rules/`,
+`evals/` (a workflow package has none of these three) and `samples/` ([Samples](#samples)). The server checks evals for their layout only and runs none; `agentrun template eval DIR` runs them
 ([Running the evals](#running-the-evals)).
 
 ## The packages this server ships
@@ -129,6 +130,28 @@ instructions.
   instructions go.
 - An export (`GET /v2/agents/{id}/package`) writes an agentic package only: a workflow agent's is `409
   not_exportable`.
+
+## Samples
+
+A package may ship files to run its agent on, agentic or workflow alike: each sits in `samples/` itself (no folders
+there) and is named by a sample in the manifest's `samples`, a list of 1 to 20:
+
+```yaml
+samples:
+  - name: two-notes                  # lowercase letters, digits and dashes, each sample's own
+    title: Two short notes           # 1 to 200 characters
+    files: [samples/a.txt, samples/b.txt]   # 1 to 20, a run's most; each attached lands at inputs/<file>
+    input: { documents: [inputs/a.txt, inputs/b.txt] }   # the run's input, as written
+```
+
+A sample's `input` is checked against the package's input (a workflow package's: its workflow's, as a run's input is
+before its first node), and each file it names must be in `samples/`; a file there that no sample names is refused, so
+nothing is inferred from an input's text. No sample file is named `message.md`: `inputs/message.md` is a run's opening
+message. The files are the package's, never the agent's: outside POST /v2/agents'
+limits, as `evals/` is, each at most 8 MiB and all of them at most 32 MiB (an import keeps at most 8 MiB of a package's
+files in all). `GET /v2/templates` lists each sample with its files' sizes, and `GET /v2/templates/{template}/samples/{file}`
+serves a file's bytes (a download, under the request's own workspace); a run on one uploads each file and names them
+in `file_ids`.
 
 ## Eval cases
 

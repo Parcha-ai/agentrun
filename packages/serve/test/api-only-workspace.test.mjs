@@ -166,6 +166,7 @@ const TABLE = {
   readLearningFile: { method: "GET", path: "/v2/agents/{agent}/learning/files/workflows%2Fanswer%2FREADME.md", row: "agent" },
   getRunLearning: { method: "GET", path: "/v2/runs/{run}/learning", row: "run" },
   getTemplate: { method: "GET", path: "/v2/templates/{template}", row: "template" },
+  getTemplateSample: { method: "GET", path: "/v2/templates/{template}/samples/a.txt", row: "template" },
   applyTemplate: { method: "POST", path: "/v2/templates/{template}/apply", row: "template", body: { parameters: {} } },
   deleteTemplate: { method: "DELETE", path: "/v2/templates/{template}", row: "template" },
   getFile: { method: "GET", path: "/v2/files/{file}", row: "file" },

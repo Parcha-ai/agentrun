@@ -1887,7 +1887,7 @@ const TEMPLATE = closedWith({
   evals: { type: "array", items: { type: "string" }, description: `Its eval cases (evals/<case>/: prompt.md and graders of ${GRADER_TYPES.join(", ")}); none runs here.` },
 }, {
   samples: {
-    type: "array", description: "Its samples (agent.md's `samples`): files under samples/ a person runs the agent on, each with its run's input. A run on one uploads each file (POST /files) and names them in `file_ids`, so each lands at inputs/<file>, with `input` as written. Absent: none.",
+    type: "array", description: "Its samples (agent.md's `samples`): files under samples/ a person runs the agent on, each with its run's input. A run on one uploads each file (POST /files, its bytes from GET /templates/{template}/samples/{file}) and names them in `file_ids`, so each lands at inputs/<file>, with `input` as written. Absent: none.",
     items: closed({
       name: { type: "string" }, title: { type: "string" },
       files: { type: "array", minItems: 1, maxItems: 20, items: closed({ path: { type: "string", description: "`samples/<file>`." }, size: { type: "integer", minimum: 0, description: "Its bytes." } }) },
@@ -4218,6 +4218,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ],
       responses: { "204": { description: "Removed." }, ...errors(401, 403, 404, 412, 429, 500) },
       "x-agentrun-options-second": "It shipped as (template, options) before it took `sha`: a call written that way still passes its options.",
+      ...TEMPLATE_MARK,
+    },
+  },
+  "/templates/{template}/samples/{file}": {
+    get: {
+      operationId: "getTemplateSample", tags: ["local"], summary: "A file one of a template package's samples names",
+      description: "Its bytes as the package holds them, for a run on the sample: upload it (POST /files) and name it in the run's `file_ids`. Served as a download (`content-disposition: attachment`), its type by its name. A file no sample names, or a package this request does not see, is 404.",
+      parameters: [
+        { name: "template", in: "path", required: true, schema: { type: "string" }, description: "The package's id (GET /templates `id`), URL-encoded." },
+        { name: "file", in: "path", required: true, schema: { type: "string" }, description: "The file's name in samples/ (a sample's `files[].path` without `samples/`), URL-encoded." },
+      ],
+      responses: { "200": { description: "The file's bytes.", content: RAW }, ...errors(401, 404, 429, 500) },
       ...TEMPLATE_MARK,
     },
   },

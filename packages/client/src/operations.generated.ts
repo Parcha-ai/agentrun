@@ -3892,6 +3892,8 @@ export type GetSuggestionResponse = {
   };
 };
 
+/** A file one of a template package's samples names (GET /templates/{template}/samples/{file}). */
+
 /** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
 export type GetTriggerConversationResponse = {
   key: string;
@@ -8364,6 +8366,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getTemplateSample: {"method":"GET","path":"/templates/{template}/samples/{file}","pathParams":["template","file"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTriggerFiring: {"method":"GET","path":"/triggers/{trigger_id}/firings/{firing_id}","pathParams":["trigger_id","firing_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceArchil: {"method":"GET","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8707,6 +8710,8 @@ export function resources(call: Call) {
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
+      /** A file one of a template package's samples names (GET /templates/{template}/samples/{file}). */
+      getTemplateSample: <S extends boolean = false>(template: string, file: string, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("getTemplateSample", [template, file], undefined, undefined, options),
       /** One conversation of a webhook trigger with `conversation`, by its key: its state and its run (GET /triggers/{trigger_id}/conversations/{key}). */
       getTriggerConversation: (triggerId: string, key: string, options?: RequestOptions): Promise<GetTriggerConversationResponse> => call("getTriggerConversation", [triggerId, key], undefined, undefined, options),
       /** One firing of the trigger, by its key: its run once started (GET /triggers/{trigger_id}/firings/{firing_id}). */
